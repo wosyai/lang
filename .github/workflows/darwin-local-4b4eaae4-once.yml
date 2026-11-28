@@ -1,0 +1,56 @@
+name: Darwin local Git one-off (4b4eaae4)
+on:
+  push:
+    branches: ['test/darwin-local-4b4eaae4-once']
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 4b4eaae49be79822c040c597eaa5595269085d54
+          persist-credentials: false
+      - name: Run exact private qualification
+        shell: bash
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/wosy-darwin-4b4eaae4.log"
+          (
+            set -euo pipefail
+            candidate=4b4eaae49be79822c040c597eaa5595269085d54
+            tree=66a5af60e441d1e27da84d39850ba79d4f3a033c
+            test "$(uname -s)" = Darwin
+            test "$(uname -m)" = arm64
+            test "$(git rev-parse HEAD)" = "$candidate"
+            test "$(git rev-parse 'HEAD^{tree}')" = "$tree"
+            test -z "$(git status --porcelain=v1)"
+            sw_vers
+            printf 'candidate=%s\ntree=%s\n' "$candidate" "$tree"
+            git --version
+            xcode-select -p
+            cargo -V
+            rustc -vV
+            rustc -vV | grep -qx 'host: aarch64-apple-darwin'
+            cargo test --release --locked -p wosy-project --lib darwin_git_package_transactions -- --nocapture
+          ) 2>&1 | tee "$report"
+          grep -Eq '^test .*::darwin_git_package_transactions \.\.\. ok$' "$report"
+          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$report"
+          printf 'PASS private darwin-local package fixture\n' | tee -a "$report"
+      - name: Hash the report
+        if: always()
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          if test -f wosy-darwin-4b4eaae4.log; then
+            shasum -a 256 wosy-darwin-4b4eaae4.log | tee wosy-darwin-4b4eaae4.log.sha256
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: wosy-darwin-4b4eaae4-report
+          path: ${{ runner.temp }}/wosy-darwin-4b4eaae4.log*
+          retention-days: 1
+          if-no-files-found: warn
