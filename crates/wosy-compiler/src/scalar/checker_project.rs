@@ -1766,58 +1766,125 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
     #[cfg(feature = "internal-checker")] completed_arrays: &mut CompletedPassiveStorage<'a>,
     #[cfg(feature = "internal-checker")] projected_storage: &mut super::checker_flow::ProjectedStorage,
 ) -> Result<StartupLane, ProjectCheck> {
+    struct Frame<'a> {
+        ordinal: usize,
+        module: &'a ScalarModule,
+        topology: &'a ModuleInitializationTopology,
+        steps: &'a [super::control::ModuleInitializationStep],
+        root_items: &'a [BlockItem],
+        next_step: usize,
+        next_item: usize,
+        storage: HashMap<ByteSpan,InitializerValue<'a>>,
+        #[cfg(feature = "internal-checker")]
+        passive_generation: usize,
+        #[cfg(feature = "internal-checker")]
+        completed_qualifiers: HashMap<ByteSpan,&'a SourceIdentity>,
+        #[cfg(feature = "internal-checker")]
+        awaiting_namespace: Option<(ByteSpan,&'a SourceIdentity)>,
+    }
+    impl<'a> Frame<'a> {
+        fn new(project: &'a ScalarProject, calls: &'a ProjectCallSiteResults, ordinal: usize) -> Result<Self,ProjectCheck> {
+            let module = project.modules.get(ordinal).ok_or(ProjectCheck::RootSourceOutsideInitOrder)?;
+            let region = calls.initialization_region(ordinal).ok_or(ProjectCheck::MissingRootOccurrences)?;
+            let ModuleInitializationDetail::Occurrences(topology) = &region.detail else {
+                return Err(ProjectCheck::MissingRootOccurrences);
+            };
+            let structure = &topology.structure;
+            let root_items = &structure.blocks.get(structure.root.0).ok_or(ProjectCheck::MissingRootOccurrences)?.items;
+            Ok(Self { ordinal,module,topology,steps:&region.steps,root_items,next_step:0,next_item:0,storage:HashMap::new(),
+                #[cfg(feature = "internal-checker")]
+                passive_generation:0,
+                #[cfg(feature = "internal-checker")]
+                completed_qualifiers:HashMap::new(),
+                #[cfg(feature = "internal-checker")]
+                awaiting_namespace:None,
+            })
+        }
+    }
+
     let ordinal = *ordinals.get(source).ok_or(ProjectCheck::RootSourceOutsideInitOrder)?;
     match visits[ordinal] {
         InitializationVisit::Completed => return Ok(StartupLane::Feasible),
         InitializationVisit::Started => return Err(ProjectCheck::Unsupported),
         InitializationVisit::Unseen => visits[ordinal] = InitializationVisit::Started,
     }
-    let module = &project.modules[ordinal];
-    let region = calls.initialization_region(ordinal).ok_or(ProjectCheck::MissingRootOccurrences)?;
-    let ModuleInitializationDetail::Occurrences(topology) = &region.detail else {
-        return Err(ProjectCheck::MissingRootOccurrences);
-    };
-    let structure = &topology.structure;
-    let mut checked_items = structure.blocks[structure.root.0].items.iter();
-    let mut storage = HashMap::new();
-    // A copy is only valid in the same contiguous passive initializer
-    // segment. Never defer analysis of possibly effectful intervening items.
-    #[cfg(feature = "internal-checker")]
-    let mut passive_generation = 0usize;
-    #[cfg(feature = "internal-checker")]
-    let mut completed_qualifiers = HashMap::new();
-    for (generation, step) in region.steps.iter().enumerate() {
-        #[cfg(not(feature = "internal-checker"))]
-        let _ = generation;
-        if let ModuleInitializationStepKind::NamespaceDispatch { target, binding_span, .. } = &step.kind {
+    let mut frames = vec![Frame::new(project,calls,ordinal)?];
+    while let Some(frame) = frames.last_mut() {
+        let ordinal = frame.ordinal;
+        let module = frame.module;
+        let source = &module.source;
+        let topology = frame.topology;
+        let structure = &topology.structure;
+        let generation = frame.next_step;
+        let Some(step) = frame.steps.get(generation) else {
+            if frame.next_item != frame.root_items.len() { return Err(ProjectCheck::MissingRootOccurrences); }
+            let completed = frames.pop().ok_or(ProjectCheck::MissingRootOccurrences)?;
+            visits[ordinal] = InitializationVisit::Completed;
+            #[cfg(not(feature = "internal-checker"))]
+            let _ = completed;
             #[cfg(feature = "internal-checker")]
-            { passive_generation = generation + 1; }
-            let NamespaceTarget::Bound(target) = target else {
-                return Err(ProjectCheck::Unsupported);
-            };
+            if COLLECT {
+                // Nominal copies can observe only the last passive
+                // generation. Known arrays keep their path-local overlay.
+                let mut storage = completed.storage;
+                let passive_generation = completed.passive_generation;
+                storage.retain(|range,value| match value {
+                    InitializerValue::PassiveAggregate { ty: ScalarType::Struct(_),generation,.. } =>
+                        *generation == passive_generation,
+                    InitializerValue::PassiveAggregate { ty,generation,depth,value }
+                        if matches!(ty, ScalarType::Array { .. }) && projected_storage.has_observed_aggregate(
+                            &wosy_syntax::SourceSpan::new(source.clone(),*range)) => {
+                        completed_arrays.entry(ordinal).or_default().insert(*range,InitializerValue::PassiveAggregate {
+                            ty,generation:*generation,depth:*depth,value:Rc::clone(value),
+                        });
+                        false
+                    }
+                    _ => false,
+                });
+                if !storage.is_empty() { completed_passive.insert(ordinal,storage); }
+            }
             #[cfg(feature = "internal-checker")]
-            if let Some(search) = failures.as_deref_mut().and_then(|effects| effects.startup_search.as_ref()) {
+            if let Some(parent) = frames.last_mut() {
+                let (binding,target) = parent.awaiting_namespace.take().ok_or(ProjectCheck::MissingRootOccurrences)?;
+                if target != source { return Err(ProjectCheck::RootSourceOutsideInitOrder); }
+                parent.completed_qualifiers.insert(binding,target);
+            }
+            continue;
+        };
+        frame.next_step += 1;
+        if let ModuleInitializationStepKind::NamespaceDispatch { target,binding_span,.. } = &step.kind {
+            #[cfg(feature = "internal-checker")]
+            { frame.passive_generation = generation + 1; }
+            let NamespaceTarget::Bound(target) = target else { return Err(ProjectCheck::Unsupported); };
+            #[cfg(feature = "internal-checker")]
+            if let Some(search) = failures.as_deref_mut().and_then(|effects| effects.startup_search.as_mut()) {
                 if source.project != target.project || source.package != target.package { return Err(ProjectCheck::Unsupported); }
                 search.borrow_mut().append(failure_search::PathStep::Namespace {
-                    binding: wosy_syntax::SourceSpan::new(source.clone(), *binding_span), target: target.clone(),
+                    binding:wosy_syntax::SourceSpan::new(source.clone(),*binding_span),target:target.clone(),
                 }).ok_or(ProjectCheck::Unsupported)?;
             }
             #[cfg(not(feature = "internal-checker"))]
             let _ = binding_span;
-            if walk_package_initialization::<COLLECT, PRIVATE_NESTED_SCALAR>(
-                project, calls, ordinals, visits, actual, target, failures,
-                #[cfg(feature = "internal-checker")] completed_passive,
-                #[cfg(feature = "internal-checker")] completed_arrays,
-                #[cfg(feature = "internal-checker")] projected_storage,
-            )? == StartupLane::Empty {
-                return Ok(StartupLane::Empty);
+            let next = *ordinals.get(target).ok_or(ProjectCheck::RootSourceOutsideInitOrder)?;
+            match visits[next] {
+                InitializationVisit::Completed => {
+                    #[cfg(feature = "internal-checker")]
+                    { frame.completed_qualifiers.insert(*binding_span,target); }
+                }
+                InitializationVisit::Started => return Err(ProjectCheck::Unsupported),
+                InitializationVisit::Unseen => {
+                    visits[next] = InitializationVisit::Started;
+                    #[cfg(feature = "internal-checker")]
+                    { frame.awaiting_namespace = Some((*binding_span,target)); }
+                    frames.push(Frame::new(project,calls,next)?);
+                }
             }
-            #[cfg(feature = "internal-checker")]
-            completed_qualifiers.insert(*binding_span,target);
             continue;
         }
-        let checked_item = checked_items.next().filter(|item| item.position == step.item)
+        let checked_item = frame.root_items.get(frame.next_item).filter(|item| item.position == step.item)
             .ok_or(ProjectCheck::MissingRootOccurrences)?;
+        frame.next_item += 1;
+        let storage = &mut frame.storage;
         if let (ModuleInitializationStepKind::BindingInitialization,
             Some(ScalarItem::Binding(binding)), BlockItemKind::Binding(checked)) =
             (&step.kind, module.items.get(step.item), &checked_item.kind)
@@ -1863,7 +1930,7 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                 { return None; }
                 let result = completed_nominal_initializer_copy(
                     topology, source, outputs.primary, &receiver.ty, visits, ordinals, project,
-                    &completed_qualifiers, completed_passive,
+                    &frame.completed_qualifiers, completed_passive,
                 )?;
                 super::checker_flow::charge_call_work(&mut effects.passive_literal_work,1)?;
                 Some(result)
@@ -1884,7 +1951,7 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
             });
             #[cfg(feature = "internal-checker")]
             if !passive_literal && !passive_scalar && passive_return.is_none() && passive_import.is_none() {
-                passive_generation = generation + 1;
+                frame.passive_generation = generation + 1;
                 // Namespace completion alone does not guarantee a value is
                 // unchanged across a later executable initializer.
                 completed_passive.clear();
@@ -1919,7 +1986,7 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                     || first.contextual_storage.is_some() || second.contextual_storage.is_some()
                 { return Err(ProjectCheck::Unsupported); }
                 let ActualCallResult::ResultPair(pair) = run_scalar_initializer_call(
-                    topology, actual, source, outputs.primary, &first.ty, Some(checked.receivers()), &storage, failures, visits, false, None,
+                    topology, actual, source, outputs.primary, &first.ty, Some(checked.receivers()), storage, failures, visits, false, None,
                 )? else { return Err(ProjectCheck::Unsupported); };
                 for (receiver, value) in [first, second].into_iter().zip(pair) {
                     let typed = initialized_proof_atom(&receiver.ty, value).ok_or(ProjectCheck::Unsupported)?;
@@ -1959,7 +2026,7 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                 #[cfg(feature = "internal-checker")]
                 (ty, _) if passive_import.is_some() => {
                     let (value,depth) = passive_import.ok_or(ProjectCheck::Unsupported)?;
-                    InitializerValue::PassiveAggregate { ty,generation:passive_generation,depth,value }
+                    InitializerValue::PassiveAggregate { ty,generation:frame.passive_generation,depth,value }
                 },
                 #[cfg(feature = "internal-checker")]
                 (ty, _) if passive_return.is_some() => {
@@ -1972,7 +2039,7 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                         trace.append(failure_search::PathStep::Return(site)).ok_or(ProjectCheck::Unsupported)?;
                     }
                     actual.note_reached(target);
-                    InitializerValue::PassiveAggregate { ty, generation: passive_generation, depth, value }
+                    InitializerValue::PassiveAggregate { ty, generation: frame.passive_generation, depth, value }
                 },
                 #[cfg(feature = "internal-checker")]
                 (ty, expression) if passive_literal => {
@@ -1980,7 +2047,7 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                     let mut preparation = PassiveLiteralPreparation {
                         occurrences: &topology.occurrences, structure: &topology.structure,
                         project, ordinals, work: &mut effects.passive_literal_work, maximum_depth: 0,
-                        copies: Some(PassiveCopySource::Current { topology, storage: &storage, generation: passive_generation }),
+                        copies: Some(PassiveCopySource::Current { topology, storage, generation: frame.passive_generation }),
                     };
                     let value = preparation.node(outputs.primary, ty, expression, 0).ok_or(ProjectCheck::Unsupported)?;
                     let value = match value {
@@ -1988,7 +2055,7 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                         literal => std::rc::Rc::new(literal),
                     };
                     InitializerValue::PassiveAggregate {
-                        ty, generation: passive_generation, depth: preparation.maximum_depth, value,
+                        ty, generation: frame.passive_generation, depth: preparation.maximum_depth, value,
                     }
                 }
                 #[cfg(feature = "internal-checker")]
@@ -2000,7 +2067,7 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                     && COLLECT && actual.permits_authored_startup_scalars() =>
                 {
                     let Some(value) = selected_startup_scalar(
-                        topology, actual, source, expression, outputs.primary, ty, &storage, failures, visits,
+                        topology, actual, source, expression, outputs.primary, ty, storage, failures, visits,
                     )? else { return Ok(StartupLane::Empty); };
                     value
                 }
@@ -2009,7 +2076,7 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                     && COLLECT && actual.permits_authored_startup_scalars() =>
                 {
                     let value = topology.initializer_predicates.get(&outputs.primary)
-                        .and_then(|predicate| evaluate_initializer_predicate(predicate, &storage, true))
+                        .and_then(|predicate| evaluate_initializer_predicate(predicate, storage, true))
                         .ok_or(ProjectCheck::Unsupported)?;
                     InitializerValue::Boolean(value)
                 }
@@ -2025,7 +2092,7 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                             wosy_syntax::SourceSpan::new(source.clone(), span))).ok_or(ProjectCheck::Unsupported)?;
                     }
                     let ActualCallResult::FixedArray(cells) = run_scalar_initializer_call(
-                        topology, actual, source, outputs.primary, ty, None, &storage, failures, visits, false, None,
+                        topology, actual, source, outputs.primary, ty, None, storage, failures, visits, false, None,
                     )? else { return Err(ProjectCheck::Unsupported); };
                     if let Some(trace) = &trace {
                         let mut trace = trace.borrow_mut();
@@ -2044,7 +2111,7 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                 (ty, ScalarExpression::IndexedRead { place: super::ScalarPlace::Index { index, .. }, .. })
                     if COLLECT && is_integer_type(ty) && actual.can_initialize_fixed_arrays() =>
                 {
-                    let value = initialized_fixed_array_cell(topology, &storage, outputs.primary, index, ty)
+                    let value = initialized_fixed_array_cell(topology, storage, outputs.primary, index, ty)
                         .ok_or(ProjectCheck::Unsupported)?;
                     InitializerValue::Integer { ty, value: Cow::Owned(value.clone()) }
                 }
@@ -2061,7 +2128,7 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                         && !failures.as_ref().and_then(|effects| effects.startup_search.as_ref())
                             .is_some_and(|search| search.borrow().wide_rank_recipe.is_some()) {
                         let qualified = matches!(expression, ScalarExpression::Call { receiver: Some(_), .. });
-                        actual.wide_ranked_startup_initializer(topology, source, outputs.primary, ty, &storage, qualified, visits)?
+                        actual.wide_ranked_startup_initializer(topology, source, outputs.primary, ty, storage, qualified, visits)?
                     } else { None };
                     #[cfg(not(feature = "internal-checker"))]
                     let wide = None;
@@ -2071,7 +2138,7 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                         value
                     } else if matches!(expression, ScalarExpression::Call { .. }) {
                         match run_scalar_initializer_call(
-                            topology, actual, source, outputs.primary, ty, None, &storage, failures, visits, receiver.contextual_storage.is_none(), Some(expression),
+                            topology, actual, source, outputs.primary, ty, None, storage, failures, visits, receiver.contextual_storage.is_none(), Some(expression),
                         )? {
                             ActualCallResult::Integer(value) => Cow::Owned(value),
                             #[cfg(feature = "internal-checker")]
@@ -2129,10 +2196,10 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
             };
         #[cfg(feature = "internal-checker")]
         {
-            passive_generation = generation + 1;
+            frame.passive_generation = generation + 1;
             completed_passive.clear();
             if COLLECT && try_observed_projected_storage_call(actual, topology, source, *expression,
-                visits, projected_storage, &storage, completed_arrays, ordinals, failures)? {
+                visits, projected_storage, storage, completed_arrays, ordinals, failures)? {
                 projected_storage.settle(|declaration, index, observed| {
                     if &declaration.source != source {
                         // A completed provider will not resume its local
@@ -2180,30 +2247,9 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                 projected_storage.forget();
             }
         }
-        if check_initializer_expression::<COLLECT, PRIVATE_NESTED_SCALAR>(topology, actual, source, &storage, *expression, 0, failures, visits)? == StartupLane::Empty {
+        if check_initializer_expression::<COLLECT, PRIVATE_NESTED_SCALAR>(topology, actual, source, storage, *expression, failures, visits)? == StartupLane::Empty {
             return Ok(StartupLane::Empty);
         }
-    }
-    visits[ordinal] = InitializationVisit::Completed;
-    #[cfg(feature = "internal-checker")]
-    if COLLECT {
-        // Nominal copy still observes only the last passive generation.
-        // Completed array backing outlives known observed calls, but its
-        // exact capability and overlay live only in ProjectedStorage.
-        storage.retain(|range,value| match value {
-            InitializerValue::PassiveAggregate { ty: ScalarType::Struct(_),generation,.. } =>
-                *generation == passive_generation,
-            InitializerValue::PassiveAggregate { ty,generation,depth,value }
-                if matches!(ty, ScalarType::Array { .. }) && projected_storage.has_observed_aggregate(
-                    &wosy_syntax::SourceSpan::new(source.clone(),*range)) => {
-                completed_arrays.entry(ordinal).or_default().insert(*range,InitializerValue::PassiveAggregate {
-                    ty,generation:*generation,depth:*depth,value:Rc::clone(value),
-                });
-                false
-            }
-            _ => false,
-        });
-        if !storage.is_empty() { completed_passive.insert(ordinal, storage); }
     }
     Ok(StartupLane::Feasible)
 }
@@ -2730,16 +2776,22 @@ fn try_observed_projected_storage_call(
     Ok(true)
 }
 
-fn check_initializer_expression<const COLLECT: bool, const PRIVATE_NESTED_SCALAR: bool>(
+enum InitializerStep {
+    Continue,
+    Empty,
+    Enter(super::reference::BlockOrdinal),
+}
+
+fn check_initializer_step<const COLLECT: bool, const PRIVATE_NESTED_SCALAR: bool>(
     topology: &ModuleInitializationTopology,
     actual: &mut CheckedCalls<'_, impl ActualIntegerObserver>,
     source: &SourceIdentity,
     storage: &HashMap<ByteSpan, InitializerValue<'_>>,
     expression: OccurrenceOrdinal,
-    depth: usize,
+    at_root: bool,
     failures: &mut Option<&mut OrderedFailures>,
     visits: &[InitializationVisit],
-) -> Result<StartupLane, ProjectCheck> {
+) -> Result<InitializerStep, ProjectCheck> {
     let structure = &topology.structure;
     #[cfg(feature = "internal-checker")]
     let allow_authored_startup = COLLECT && actual.permits_authored_startup_scalars();
@@ -2753,10 +2805,10 @@ fn check_initializer_expression<const COLLECT: bool, const PRIVATE_NESTED_SCALAR
         #[cfg(feature = "internal-checker")]
         if startup_trace_requested(failures) && !startup_trace_atomic(predicate) { return Err(ProjectCheck::Unsupported); }
         #[cfg(feature = "internal-checker")]
-        if proof_only && directive.operation == CheckerOperation::Require { return Ok(StartupLane::Feasible); }
+        if proof_only && directive.operation == CheckerOperation::Require { return Ok(InitializerStep::Continue); }
         let value = evaluate_initializer_predicate(predicate, storage, allow_authored_startup).ok_or(ProjectCheck::Unsupported)?;
         #[cfg(feature = "internal-checker")]
-        if proof_only { return Ok(if value { StartupLane::Feasible } else { StartupLane::Empty }); }
+        if proof_only { return Ok(if value { InitializerStep::Continue } else { InitializerStep::Empty }); }
         actual.had_obligations = true;
         if directive.operation.rejects(value, !value) {
             let span = topology.occurrences.get(expression.0).ok_or(ProjectCheck::MissingRootOccurrences)?.span;
@@ -2774,7 +2826,7 @@ fn check_initializer_expression<const COLLECT: bool, const PRIVATE_NESTED_SCALAR
             let capped = if let Some(search) = &mut effects.startup_search {
                 use failure_search::Admission::*;
                 match search.borrow_mut().admit(wosy_syntax::SourceSpan::new(source.clone(), span)).ok_or(ProjectCheck::Unsupported)? {
-                    Duplicate => return Ok(if directive.operation == CheckerOperation::Narrow { StartupLane::Empty } else { StartupLane::Feasible }),
+                    Duplicate => return Ok(if directive.operation == CheckerOperation::Narrow { InitializerStep::Empty } else { InitializerStep::Continue }),
                     Selected => false,
                     SelectedAndStop => true,
                 }
@@ -2796,10 +2848,10 @@ fn check_initializer_expression<const COLLECT: bool, const PRIVATE_NESTED_SCALAR
             #[cfg(feature = "internal-checker")]
             if capped && effects.startup_search.as_ref().is_some_and(|trace| trace.borrow().cannot_continue()) { return Err(ProjectCheck::StartupAuthoredLimitReached); }
             if directive.operation == CheckerOperation::Narrow {
-                return Ok(StartupLane::Empty);
+                return Ok(InitializerStep::Empty);
             }
         }
-        return Ok(StartupLane::Feasible);
+        return Ok(InitializerStep::Continue);
     }
     if let Some(region) = topology.conditionals.get(&expression) {
         let (condition, then_block, else_block) = match region {
@@ -2813,23 +2865,14 @@ fn check_initializer_expression<const COLLECT: bool, const PRIVATE_NESTED_SCALAR
         };
         let Some(value) = reached_startup_condition(
             topology, actual, source, *condition, storage, failures, visits, allow_authored_startup,
-        )? else { return Ok(StartupLane::Empty); };
+        )? else { return Ok(InitializerStep::Empty); };
         #[cfg(feature = "internal-checker")]
         if let Some(search) = failures.as_deref_mut().and_then(|effects| effects.startup_search.as_mut()) {
             let site = topology.occurrences.get(condition.0).ok_or(ProjectCheck::MissingRootOccurrences)?;
             search.borrow_mut().branch(wosy_syntax::SourceSpan::new(source.clone(), site.span), value).ok_or(ProjectCheck::Unsupported)?;
         }
         let selected = if value { Some(then_block) } else { else_block };
-        if let Some(selected) = selected {
-            if depth == MAX_INITIALIZER_BRANCH_DEPTH {
-                return Err(ProjectCheck::Unsupported);
-            }
-            let block = structure.blocks.get(selected.0).ok_or(ProjectCheck::MissingRootOccurrences)?;
-            return check_initializer_statements::<COLLECT, PRIVATE_NESTED_SCALAR>(
-                topology, actual, source, storage, &block.items, depth + 1, failures, visits,
-            );
-        }
-        return Ok(StartupLane::Feasible);
+        return Ok(selected.map_or(InitializerStep::Continue,InitializerStep::Enter));
     }
     #[cfg(feature = "internal-checker")]
     let startup_site = startup_trace_requested(failures).then_some(OrderedInitializerCall { topology, occurrence: expression });
@@ -2840,7 +2883,7 @@ fn check_initializer_expression<const COLLECT: bool, const PRIVATE_NESTED_SCALAR
         sink = RefCell::new(failures.as_deref_mut().ok_or(ProjectCheck::Unsupported)?);
         Some((source, OrderedCallCollection {
             #[cfg(feature = "internal-checker")]
-            outer: (PRIVATE_NESTED_SCALAR && depth == 0).then_some(OrderedInitializerCall { topology, occurrence: expression }),
+            outer: (PRIVATE_NESTED_SCALAR && at_root).then_some(OrderedInitializerCall { topology, occurrence: expression }),
             #[cfg(feature = "internal-checker")]
             startup_site,
             #[cfg(feature = "internal-checker")]
@@ -2857,31 +2900,59 @@ fn check_initializer_expression<const COLLECT: bool, const PRIVATE_NESTED_SCALAR
             None
         }
     }, collection, None, #[cfg(feature = "internal-checker")] proof_site)? {
-        ActualCallResult::Unit => Ok(StartupLane::Feasible),
-        ActualCallResult::EmptyUnit if COLLECT => Ok(StartupLane::Empty),
+        ActualCallResult::Unit => Ok(InitializerStep::Continue),
+        ActualCallResult::EmptyUnit if COLLECT => Ok(InitializerStep::Empty),
         _ => Err(ProjectCheck::Unsupported),
     }
 }
 
-fn check_initializer_statements<const COLLECT: bool, const PRIVATE_NESTED_SCALAR: bool>(
+fn check_initializer_expression<const COLLECT: bool, const PRIVATE_NESTED_SCALAR: bool>(
     topology: &ModuleInitializationTopology,
     actual: &mut CheckedCalls<'_, impl ActualIntegerObserver>,
     source: &SourceIdentity,
     storage: &HashMap<ByteSpan, InitializerValue<'_>>,
-    statements: &[BlockItem],
-    depth: usize,
+    expression: OccurrenceOrdinal,
     failures: &mut Option<&mut OrderedFailures>,
     visits: &[InitializationVisit],
 ) -> Result<StartupLane, ProjectCheck> {
-    for item in statements {
-        let BlockItemKind::Evaluation { expression } = item.kind else { return Err(ProjectCheck::Unsupported); };
-        if check_initializer_expression::<COLLECT, PRIVATE_NESTED_SCALAR>(
-            topology, actual, source, storage, expression, depth, failures, visits,
-        )? == StartupLane::Empty {
-            return Ok(StartupLane::Empty);
+    check_initializer_sequence::<COLLECT,PRIVATE_NESTED_SCALAR>(
+        topology,actual,source,storage,Some(expression),&[],failures,visits,
+    )
+}
+
+fn check_initializer_sequence<const COLLECT: bool, const PRIVATE_NESTED_SCALAR: bool>(
+    topology: &ModuleInitializationTopology,
+    actual: &mut CheckedCalls<'_, impl ActualIntegerObserver>,
+    source: &SourceIdentity,
+    storage: &HashMap<ByteSpan, InitializerValue<'_>>,
+    mut root: Option<OccurrenceOrdinal>,
+    statements: &[BlockItem],
+    failures: &mut Option<&mut OrderedFailures>,
+    visits: &[InitializationVisit],
+) -> Result<StartupLane, ProjectCheck> {
+    let mut current = statements.iter();
+    let mut pending = Vec::new();
+    loop {
+        let (expression,at_root) = if let Some(expression) = root.take() { (expression,true) }
+        else if let Some(item) = current.next() {
+            let BlockItemKind::Evaluation { expression } = item.kind else { return Err(ProjectCheck::Unsupported); };
+            (expression,false)
+        } else if let Some(parent) = pending.pop() {
+            current = parent;
+            continue;
+        } else { return Ok(StartupLane::Feasible); };
+        match check_initializer_step::<COLLECT,PRIVATE_NESTED_SCALAR>(
+            topology,actual,source,storage,expression,at_root,failures,visits,
+        )? {
+            InitializerStep::Continue => {}
+            InitializerStep::Empty => return Ok(StartupLane::Empty),
+            InitializerStep::Enter(block) => {
+                let block = topology.structure.blocks.get(block.0).ok_or(ProjectCheck::MissingRootOccurrences)?;
+                if current.len() != 0 { pending.push(current); }
+                current = block.items.iter();
+            }
         }
     }
-    Ok(StartupLane::Feasible)
 }
 
 // None is a reached call that pruned the startup lane, not an opaque condition.
@@ -2954,10 +3025,7 @@ fn selected_startup_scalar<'a>(
 ) -> Result<Option<InitializerValue<'a>>, ProjectCheck> {
     // Follow only the reached scalar arm. Its statement prefix uses the
     // startup Unit evaluator; only its checked final output produces a value.
-    let mut remaining = MAX_INITIALIZER_BRANCH_DEPTH;
     while let ScalarExpression::If { then_branch, else_branch, .. } = expression {
-        if remaining == 0 { return Err(ProjectCheck::Unsupported); }
-        remaining -= 1;
         let Some(ConditionalRegion::Value { condition, then_block, else_block, .. }) =
             topology.conditionals.get(&occurrence) else { return Err(ProjectCheck::Unsupported); };
         if topology.structure.conditional_output_projections.get(&occurrence)
@@ -2985,8 +3053,8 @@ fn selected_startup_scalar<'a>(
         if topology.structure.checked_types.expressions.get(&occurrence) != Some(expected) {
             return Err(ProjectCheck::Unsupported);
         }
-        if check_initializer_statements::<true, false>(
-            topology, actual, source, storage, statements, MAX_INITIALIZER_BRANCH_DEPTH - remaining, failures, visits,
+        if check_initializer_sequence::<true,false>(
+            topology,actual,source,storage,None,statements,failures,visits,
         )? == StartupLane::Empty {
             return Ok(None);
         }
@@ -3712,8 +3780,6 @@ fn evaluate_initializer_predicate(
         }
     }
 }
-
-const MAX_INITIALIZER_BRANCH_DEPTH: usize = 64;
 
 #[derive(Clone, Copy)]
 struct OrderedCallCollection<'a, 'visits> {
@@ -12170,7 +12236,7 @@ impl PreparedScalarOrderedCheck {
         if proof_free { return self.into_startup_authored_owner()?.run_report(cap); }
         match self.owner {
             PreparedConfiguredCheck::Named { owner, startup_count }
-                if (1..=MAX_ACTUAL_CALL_DEPTH).contains(&startup_count) =>
+                if startup_count != 0 =>
                 run_private_named_after_startup(&owner, self.scope, Some(cap), None)
                     .map(|(report, completion)| (report, Some(completion))).map_err(configured_ordered_error),
             PreparedConfiguredCheck::Contextual { owner, effects, startup_count: 1 | 2 } =>
@@ -12188,7 +12254,7 @@ impl PreparedScalarOrderedCheck {
     pub fn supports_private_proof_authored_dependency(&self) -> bool {
         match &self.owner {
             PreparedConfiguredCheck::Named { owner, startup_count }
-                if (1..=MAX_ACTUAL_CALL_DEPTH).contains(&startup_count) =>
+                if *startup_count != 0 =>
                 owner.context.is_none() && owner.proofs.values().any(|catalog| !catalog.definitions.is_empty()),
             PreparedConfiguredCheck::Contextual { startup_count: 1 | 2, .. }
                 | PreparedConfiguredCheck::Mixed { startup_count: 2 | 3, .. } => true,
@@ -14041,7 +14107,7 @@ fn run_private_named_after_startup(
     let startup = project.modules.get(..startup_count).ok_or(ProjectCheck::Unsupported)?;
     let dormant = &project.modules[startup_count..];
     let has_dormant = !dormant.is_empty();
-    if !(1..=MAX_ACTUAL_CALL_DEPTH).contains(&startup_count)
+    if startup_count == 0
         || (wide_bare && expected.is_some())
         || (has_dormant && (startup_count != 1 || dormant.len() != 1
             || scope != ScalarCheckerScope::CurrentPackage || expected.is_some()))
@@ -23892,16 +23958,25 @@ i32(i32) transform=fn(x) { x };
             let (records, completion) = prepare(&program).search_startup_authored(NonZeroUsize::new(3).unwrap()).unwrap();
             assert_eq!(completion, StartupAuthoredCompletion::Exhausted);
             assert_eq!(records.iter().map(|record| record.code()).collect::<Vec<_>>(), [&BigInt::from(0), &BigInt::from(43)]);
-            // This canonical reached call requires path capture that the first
-            // tranche does not have. It must not be visited past the first cap,
-            // and must not silently be treated as traced with quota still open.
+            // The established plain Unit continuation reaches the exact
+            // nested call only if there is quota after both startup items.
             let reached_later = program.replace("%%end", &format!(
                 "unit() later = fn {{ core.require(false, {second}); }}; unit() wrapper = fn {{ later(); }}; wrapper(); %%end"));
-            assert!(prepare(&reached_later).run().unwrap().directives.len() > 2);
-            assert_eq!(prepare(&reached_later).search_startup_authored(NonZeroUsize::MIN).unwrap().1,
-                StartupAuthoredCompletion::LimitReached);
-            assert!(matches!(prepare(&reached_later).search_startup_authored(NonZeroUsize::new(3).unwrap()),
-                Err(ScalarOrderedCheckerOutcome::Unsupported)));
+            let ordinary = prepare(&reached_later).run().unwrap();
+            assert_eq!(ordinary.directives.len(),3);
+            let (cut, end, early, _) = prepare(&reached_later).search_startup_authored_path(NonZeroUsize::MIN).unwrap();
+            assert_eq!(end,StartupAuthoredCompletion::LimitReached);
+            assert_eq!(cut,ordinary.directives[..1]);
+            assert_eq!(early.call_paths(),[Vec::new()]);
+            let (all, end, history, _) = prepare(&reached_later)
+                .search_startup_authored_path(NonZeroUsize::new(3).unwrap()).unwrap();
+            assert_eq!(end,StartupAuthoredCompletion::LimitReached);
+            assert_eq!(all,ordinary.directives);
+            let span = |call: &str| {
+                let start = reached_later.find(call).unwrap() as u32;
+                wosy_syntax::SourceSpan::new(app.clone(),ByteSpan::new(start,start + call.len() as u32))
+            };
+            assert!(history.call_paths().contains(&vec![span("wrapper()"),span("later()")]));
         }
     }
 
@@ -28025,9 +28100,99 @@ unit(u8) parent = fn(a) {
         let mut effects = OrderedFailures::default();
         let mut failures = Some(&mut effects);
         assert!(matches!(check_initializer_expression::<true, true>(topology, &mut actual, &app,
-            &HashMap::new(), narrow, 0, &mut failures, &[InitializationVisit::Started]),
+            &HashMap::new(), narrow, &mut failures, &[InitializationVisit::Started]),
             Err(ProjectCheck::Unsupported)));
         assert!(effects.records.is_empty());
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    fn startup_continuations_reach_unit_and_scalar_arms_beyond_former_depth() {
+        // Source lowering still uses recursive CST/AST walks. Give the
+        // fixture preparation room independent of libtest's default worker
+        // stack; the selected initializer continuations below are iterative.
+        std::thread::Builder::new().stack_size(16 * 1024 * 1024).spawn(|| {
+            use std::num::NonZeroUsize;
+            let app = source("src/main.w","initializer-continuations-deep-branch");
+            let delta = MAX_ACTUAL_CALL_DEPTH + 16;
+            let first = OUTPUT.replace(".code = 1",".code = 41");
+            let middle = OUTPUT.replace(".code = 1",".code = 42");
+            let last = OUTPUT.replace(".code = 1",".code = 43");
+            let nested = format!("{}if (true) {{ core.require(false, {first}); }}; core.require(false, {middle}); {}",
+                "if (true) { ".repeat(delta-1), "}; ".repeat(delta-1));
+            let program = format!("%%start
+    i8 selected = if (true) {{ {nested} 7 }} else {{ 0 }};
+    core.require(selected != 7, {last});
+    %%end");
+            let pruned = program.replace(&format!("core.require(false, {first})"),&format!("core.narrow(false, {first})"));
+            for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+                let prepare = |text: &str| prepare_loaded_scalar_ordered_local_proof_contexts(
+                    vec![(declarations(&app,text),Vec::new())],[],vec![app.clone()],
+                    ScalarPreparationInputs { target_layout },ScalarCheckerScope::MainFlowOnly,Vec::new(),
+                ).unwrap();
+                let all = prepare(&program).run().unwrap();
+                assert_eq!(all.directives.iter().map(|failure| failure.code().clone()).collect::<Vec<_>>(),
+                    [41,42,43].map(BigInt::from));
+                let (same,end,paths,_) = prepare(&program).search_startup_authored_path(NonZeroUsize::new(4).unwrap()).unwrap();
+                assert_eq!(same,all.directives);
+                assert_eq!(end,StartupAuthoredCompletion::Exhausted);
+                assert_eq!(paths.selected_steps().next().unwrap().iter().filter(|step|
+                    matches!(step,failure_search::PathStep::Branch { accepted:true,.. })).count(),delta + 1);
+                let (cut,end,_,_) = prepare(&pruned).search_startup_authored_path(NonZeroUsize::new(4).unwrap()).unwrap();
+                assert_eq!(end,StartupAuthoredCompletion::Exhausted);
+                let [only] = cut.as_slice() else { panic!("narrow prunes all suspended continuations"); };
+                assert_eq!(only.operation,ScalarCheckerOperation::Narrow);
+                assert_eq!(only.code(),&41.into());
+            }
+        }).unwrap().join().unwrap();
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    fn startup_continuations_visit_deep_namespaces_once_and_resume_named_owner() {
+        use std::num::NonZeroUsize;
+        let count = MAX_ACTUAL_CALL_DEPTH + 12;
+        let sources = (0..count).map(|index| source(&format!("src/layer_{index}.w"),"initializer-namespace-continuations"))
+            .collect::<Vec<_>>();
+        let root = &sources[0];
+        let tail = sources.last().unwrap();
+        let leaf_output = OUTPUT.replace(".code = 1",".code = 55");
+        let tail_text = format!("%%start
+core.require(false, {leaf_output});
+%%end");
+        let root_text = format!(r#"%%start
+            child = namespace demo "src/layer_1.w";
+            alias = namespace demo "src/layer_1.w";
+            i8(i8) fixed = fn(value) {{ if (value < 0) {{ 5 }} else {{ 5 }} }};
+            proof established for fixed(entry) -> (out) ensures (out == 5) {{}}
+            i8 observed = fixed(1);
+            core.require(observed != 5, {OUTPUT});
+        %%end"#);
+        let bind = |name: &str, target: &SourceIdentity| ScalarNamespaceBinding {
+            binding:name.into(),target:target.clone(),span:ByteSpan::new(0,0),
+        };
+        for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+            let prepare = || {
+                let mut layers = Vec::new();
+                for index in 1..count-1 {
+                    let text = format!(r#"%%start child = namespace demo "src/layer_{}.w"; %%end"#,index+1);
+                    layers.push((declarations(&sources[index],&text),vec![bind("child",&sources[index+1])]));
+                }
+                layers.push((declarations(tail,&tail_text),Vec::new()));
+                let (_, catalog) = crate::parse_proof_source(root.clone(),root_text.clone(),&[]).ok().unwrap();
+                prepare_loaded_scalar_ordered_local_proof_contexts(layers,
+                    [(catalog,vec![bind("child",&sources[1]),bind("alias",&sources[1])])],
+                    sources.clone(),ScalarPreparationInputs { target_layout },ScalarCheckerScope::CurrentPackage,Vec::new(),
+                ).unwrap()
+            };
+            assert!(prepare().supports_private_proof_authored_dependency());
+            let (report,end) = prepare().run_private_authored_root(NonZeroUsize::new(3).unwrap()).unwrap();
+            assert_eq!(end,Some(StartupAuthoredCompletion::Exhausted));
+            let [leaf,resumed] = report.directives.as_slice() else { panic!("leaf initializes once, then root resumes"); };
+            assert_eq!((&leaf.source,leaf.code()),(tail,&55.into()));
+            assert_eq!((&resumed.source,resumed.code()),(root,&1.into()));
+            assert!(report.diagnostics.is_empty() && report.symbolic_diagnostic.is_none());
+        }
     }
 
     #[cfg(feature = "internal-checker")]
@@ -37039,7 +37204,7 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
             };
             let mut output = OrderedFailures::default();
             let result = check_initializer_expression::<true, false>(
-                topology, &mut actual, &app, &HashMap::new(), outer_call, 0, &mut Some(&mut output), &visits,
+                topology, &mut actual, &app, &HashMap::new(), outer_call, &mut Some(&mut output), &visits,
             );
             assert!(matches!(result, Err(ProjectCheck::Unsupported)));
             assert!(output.records.is_empty());

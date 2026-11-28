@@ -7318,8 +7318,7 @@ impl ProjectCallSiteResults {
         dormant: Option<&SourceIdentity>,
     ) -> Option<HashMap<(&'a SourceIdentity, ByteSpan), Vec<OccurrenceOrdinal>>> {
         if forwarder.is_some() && (sources.len() != 2 || rank_self.is_none()) { return None; }
-        if !(1..=super::checker_flow::MAX_ACTUAL_CALL_DEPTH).contains(&sources.len())
-            || self.modules.len() != sources.len().checked_add(usize::from(dormant.is_some()))?
+        if sources.is_empty() || self.modules.len() != sources.len().checked_add(usize::from(dormant.is_some()))?
             || sources.first().copied() != Some(caller)
             || dormant.is_some_and(|source| sources.len() != 1 || sources.contains(&source)
                 || source.project != caller.project || source.package != caller.package
