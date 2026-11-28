@@ -458,10 +458,12 @@ impl<'a> ProjectedExtents<'a> {
                         transfers.insert(*transfer);
                         (*owner, EmittableProjectedBinding::Move { field: (*field).clone(), source: (*source).clone() })
                     }
-                    T::DetachField { owner, field, source, transfer, rhs } => {
-                        if !transfers.insert(*transfer) || !exact_detaches.insert(*transfer) { return None; }
+                    T::DetachField { owner, field: detached, source, transfer, rhs } => {
+                        // No implicit cross-field owner merge. Each lane may
+                        // take its own backing out and reinstall it, only.
+                        if detached != &field || !transfers.insert(*transfer) || !exact_detaches.insert(*transfer) { return None; }
                         (*owner, EmittableProjectedBinding::Detach {
-                            field: (*field).clone(), source: (*source).clone(), rhs: rhs.0,
+                            field: (*detached).clone(), source: (*source).clone(), rhs: rhs.0,
                         })
                     }
                     T::FieldReplacement { .. } => return None,
