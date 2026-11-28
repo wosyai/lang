@@ -42803,11 +42803,13 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
         let wright=sid("maps/wright.w");
         let paris=sid("maps/paris.w");
         for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
-            for case in ["hit","overcredit","miss","unknown z"] {
-                let gate=if case=="overcredit" {
-                    original.replacen("ring_score[race]+1","ring_score[race]+2",1)
-                } else { original.to_owned() };
-                assert_eq!(gate!=original,case=="overcredit");
+            for case in ["hit","overcredit","miss","unknown z","invalid shift"] {
+                let gate=match case {
+                    "overcredit"=>original.replacen("ring_score[race]+1","ring_score[race]+2",1),
+                    "invalid shift"=>original.replacen("1 << n","1 << (n+31)",1),
+                    _=>original.to_owned(),
+                };
+                assert_eq!(gate!=original,matches!(case,"overcredit"|"invalid shift"));
                 let text=format!("%%start\n{header}{shape}{storage}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{definitions}{gate}\n%%end",
                     line("i32 course ="),line("i32[3] stage_tick"),line("i32[3] next_gate"),line("i32[3] ring_score"),
                     line("i32 earned_gates"),line("i32 gate_flash ="),line("i32 gate_flash_until"),
@@ -42873,9 +42875,11 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
                     |storage,cell,ty|(*ty==ScalarType::I32).then(||storage.observed_flat_i32(cell)).flatten().map(|value|(int(value),1)),
                     |_,_,_|None);
                 let receipts=take_requirement_results();
+                let stop=dispatch.take_stop();
                 match case {
                     "hit"=>{
-                        assert!(outcome.is_some() && dispatch.take_stop().is_none());
+                        assert!(outcome.is_some() && stop.is_none(),
+                            "Flight known hit declined on {target_layout:?}: stop={stop:?}; decided requirements={receipts:?}");
                         assert!(matches!(receipts.as_slice(),[(_,true)]));
                         assert_eq!(state.observed_flat_i32(&cell("ring_score",0)),Some(2));
                         assert_eq!(state.observed_flat_i32(&cell("next_gate",0)),Some(2));
@@ -42891,16 +42895,21 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
                         assert_eq!(state.observed_field(&field("z",1)),Some(float(321.0)));
                     }
                     "overcredit"=>{
-                        assert!(outcome.is_none() && matches!(dispatch.take_stop(),Some(ProviderStop::RefutedRow {..})));
+                        assert!(outcome.is_none() && matches!(stop,Some(ProviderStop::RefutedRow {..})));
                         assert!(matches!(receipts.as_slice(),[(_,false)]));
                         assert_eq!(state,before,"refutation does not publish writes");
                     }
                     "miss"=>{
-                        assert!(outcome.is_some() && dispatch.take_stop().is_none() && receipts.is_empty());
+                        assert!(outcome.is_some() && stop.is_none() && receipts.is_empty());
                         assert_eq!(state,before);
                     }
+                    "invalid shift"=>{
+                        assert!(outcome.is_none() && stop.is_none());
+                        assert!(matches!(receipts.as_slice(),[(_,true)]), "must reach the real score requirement before the invalid shift");
+                        assert_eq!(state,before,"unsupported shift does not publish earlier score writes");
+                    }
                     _=>{
-                        assert!(outcome.is_none() && dispatch.take_stop().is_none() && receipts.is_empty());
+                        assert!(outcome.is_none() && stop.is_none() && receipts.is_empty());
                         assert_eq!(state,before);
                     }
                 }
