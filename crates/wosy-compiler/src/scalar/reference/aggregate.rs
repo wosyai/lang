@@ -3966,12 +3966,7 @@ impl LocalReceiptChoice {
             .chain(self.sibling_choices.iter().flat_map(|choice| choice.leaves.iter()))
     }
 
-    fn arm_choice(&self, call: CfgPointId) -> Option<OccurrenceOrdinal> {
-        if self.leaves.contains(&call) {
-            return Some(self.conditional);
-        }
-        self.sibling_choices.iter().find(|choice| choice.leaves.contains(&call)).map(|choice| choice.conditional)
-    }
+
 }
 
 pub(super) fn checked_mixed_local_choice(
@@ -4140,15 +4135,17 @@ impl Body<'_> {
         let mut saved_observations = Vec::new();
         let mut observations = 0;
         let mut guarded_primary = None;
-        const MAX_SIBLING_RECEIPTS: usize = 2;
-        let mut siblings = Vec::<(CfgPointId, &ReferenceBindingId, LocalSiblingState)>::new();
+        // The exact lexical binder identifies each independent receipt; a
+        // monotonically ordered birth list authenticates source order.
+        let mut sibling_slots = HashMap::<&ReferenceBindingId, usize>::new();
+        let mut siblings = Vec::<(CfgPointId, Option<usize>, LocalSiblingState)>::new();
         let mut sibling_calls = Vec::new();
         let mut sibling_choices = Vec::<LocalChoiceSibling>::new();
         for step in before_consume {
             let position = step.position;
             if let BlockItemKind::Evaluation { expression } = step.kind {
                 if let Some((identity, field)) = self.sites.prepared_lexical_member(expression) {
-                    if let Some((_, _, state)) = siblings.iter_mut().find(|(_, sibling, _)| *sibling == identity) {
+                    if let Some((_, _, state)) = sibling_slots.get(identity).and_then(|&index| siblings.get_mut(index)) {
                         if *state == LocalSiblingState::Retired || !structure.checked_types.expressions.get(&expression).is_some_and(ordinary_value)
                             || read.source_span.range != self.sites.occurrences.get(expression.0)?.span
                             || !matches!(&read.kind, CfgPointKind::ReadPlace { pointer_point: None, reads_origin: false,
@@ -4217,7 +4214,7 @@ impl Body<'_> {
                     if identity == holder && conditional.is_some_and(|(_, _, alternative)| alternative.is_none()) {
                         Some((signature, slot, ty, identity, None))
                     } else {
-                        let index = siblings.iter().position(|(_, binding, _)| *binding == identity)?;
+                        let index = *sibling_slots.get(identity)?;
                         Some((signature, slot, ty, identity, Some(index)))
                     }
                 })();
@@ -4282,8 +4279,8 @@ impl Body<'_> {
                         retained_unless: conditional.map(|(condition, _, _)| condition),
                     };
                     if let Some(index) = sibling_index {
-                        let (birth, _, state) = &mut siblings[index];
-                        let sibling = sibling_choices.iter_mut().find(|choice| choice.join == *birth)?;
+                        let (_, choice_index, state) = &mut siblings[index];
+                        let sibling = sibling_choices.get_mut((*choice_index)?)?;
                         if *state == LocalSiblingState::Retired || sibling.consumer.replace(consumer).is_some() {
                             return None;
                         }
@@ -4308,7 +4305,7 @@ impl Body<'_> {
             if let Some((step, next_receiver)) = relay_step {
                 let BindingInitialization::Outputs(step_init) = &step.initialization else { return None };
                 if let Some(ConditionalRegion::Value { condition, .. }) = self.sites.conditionals.get(&step_init.primary) {
-                    if siblings.len() == MAX_SIBLING_RECEIPTS || !step_init.secondary.is_empty()
+                    if !step_init.secondary.is_empty()
                         || structure.checked_types.expressions.get(&step_init.primary) != Some(&next_receiver.ty)
                         || structure.checked_types.expressions.get(condition) != Some(&ScalarType::Bool)
                         || read.source_span.range != self.sites.occurrences.get(condition.0)?.span
@@ -4324,10 +4321,11 @@ impl Body<'_> {
                         || !matches!(branch.kind, CfgPointKind::Branch { .. })
                         || sibling_join.id <= join.id || installed.scope != scope
                         || binding == holder || binding.declaration_span != next_receiver.span
-                        || siblings.iter().any(|(prior, owner, _)| *prior >= sibling_join.id || *owner == binding)
+                        || siblings.last().is_some_and(|(prior, _, _)| *prior >= sibling_join.id)
+                        || sibling_slots.insert(binding, siblings.len()).is_some()
                     { return None; }
                     let leaves = self.local_choice_leaves(step_init.primary, &next_receiver.ty, Some(*region))?;
-                    siblings.push((sibling_join.id, binding, LocalSiblingState::Unused));
+                    siblings.push((sibling_join.id, Some(sibling_choices.len()), LocalSiblingState::Unused));
                     sibling_choices.push(LocalChoiceSibling {
                         conditional: step_init.primary, item: position, join: sibling_join.id, leaves,
                         consumer: None, alternative_consumer: None,
@@ -4342,7 +4340,6 @@ impl Body<'_> {
                     || structure.checked_types.expressions.get(&step_init.primary) != Some(&returned.ty)
                 { return None; }
                 if signature.parameters.iter().all(ordinary_value) {
-                    if siblings.len() == MAX_SIBLING_RECEIPTS { return None; }
                     let (call, None) = exact_ordered_call_arguments(
                         points, read, scope, self.sites, step_init.primary, &signature.parameters, None,
                     )? else { return None };
@@ -4353,11 +4350,12 @@ impl Body<'_> {
                         || !facts.direct_receipt_bindings.get(&call.id).is_some_and(|(site, owner)|
                             *site == installed.id && owner == binding)
                         || binding == holder || binding.declaration_span != next_receiver.span
-                        || siblings.iter().any(|(prior, owner, _)| *prior >= call.id || *owner == binding)
+                        || siblings.last().is_some_and(|(prior, _, _)| *prior >= call.id)
+                        || sibling_slots.insert(binding, siblings.len()).is_some()
                     { return None; }
                     read = next(installed.id)?;
                     if read.scope != scope { return None; }
-                    siblings.push((call.id, binding, LocalSiblingState::Unused));
+                    siblings.push((call.id, None, LocalSiblingState::Unused));
                     sibling_calls.push(call.id);
                     continue;
                 }
@@ -4377,7 +4375,7 @@ impl Body<'_> {
                     || !facts.direct_receipt_bindings.get(&call.id).is_some_and(|(site, holder)|
                         *site == installed.id && holder == binding)
                     || binding == holder || binding.declaration_span != next_receiver.span
-                    || siblings.iter().any(|(_, owner, _)| *owner == binding)
+                    || sibling_slots.contains_key(binding)
                 { return None; }
                 read = next(installed.id)?;
                 if read.scope != scope { return None; }
@@ -4780,17 +4778,15 @@ impl Body<'_> {
         facts: &AggregateFlowResult, primary: &BTreeSet<CfgPointId>, recommits: &[LocalChoiceRecommit],
         siblings: &[CfgPointId], choices: &[LocalChoiceSibling],
     ) -> bool {
-        if choices.is_empty() {
-            // The single-choice common path needs no new allocation.
-            return primary.len() + recommits.len() + siblings.len() == facts.calls.len()
-                && recommits.iter().all(|step| !primary.contains(&step.point) && !siblings.contains(&step.point))
-                && siblings.iter().all(|point| !primary.contains(point));
+        if recommits.is_empty() && siblings.is_empty() && choices.is_empty() {
+            return primary.iter().eq(facts.calls.keys());
         }
-        let mut seen = BTreeSet::new();
-        primary.iter().copied().chain(recommits.iter().map(|step| step.point))
+        let seen = primary.iter().copied().chain(recommits.iter().map(|step| step.point))
             .chain(siblings.iter().copied()).chain(choices.iter().flat_map(|choice| choice.leaves.iter().copied()))
-            .all(|point| seen.insert(point))
-            && seen.len() == facts.calls.len()
+            .collect::<BTreeSet<_>>();
+        let expected_count = primary.len() + recommits.len() + siblings.len()
+            + choices.iter().map(|choice| choice.leaves.len()).sum::<usize>();
+        seen.len() == expected_count && seen.iter().eq(facts.calls.keys())
     }
 
     fn structured_owner_return(&self) -> Option<StructuredOwnerReturn> {
@@ -9981,6 +9977,7 @@ fn closed_aggregates<'a>(
         }).collect::<BTreeMap<_, _>>();
         let mut shared_transfer_coverage = BTreeMap::new();
         let local_choice = local_choices.get(&key);
+        let mut local_sibling_arms = HashMap::new();
         let orders_by_birth = local_choice.is_some_and(|choice| !choice.sibling_calls.is_empty() || !choice.sibling_choices.is_empty())
             || recommitted.range((key, CfgPointId(0))..=(key, CfgPointId(usize::MAX))).next().is_some();
         let mut ranked_releases = BTreeMap::<CfgPointId, BTreeMap<CfgPointId, ClosedOwnerRelease>>::new();
@@ -10007,6 +10004,11 @@ fn closed_aggregates<'a>(
                 return Err("local conditional temporary has no consumer".into());
             }
             for sibling in &choice.sibling_choices {
+                for &leaf in &sibling.leaves {
+                    if local_sibling_arms.insert(leaf, sibling.conditional).is_some() {
+                        return Err("duplicate selected sibling arm".into());
+                    }
+                }
                 plan.local_choice_arms.push((sibling.conditional.0, sibling.leaves.len()));
                 plan.local_choice_bindings.insert((choice.block.0, sibling.item), sibling.conditional.0);
                 let release_guard = if let Some(alternative) = sibling.alternative_consumer {
@@ -10062,7 +10064,9 @@ fn closed_aggregates<'a>(
             }
             let owner = OwnerSource::Call(point);
             let mut endpoints = call_endpoints.get(&point).into_iter().flatten().copied();
-            if let Some(conditional) = local_choice.and_then(|choice| choice.arm_choice(point)) {
+            let selected_arm = local_choice.filter(|choice| choice.leaves.contains(&point))
+                .map(|choice| choice.conditional).or_else(|| local_sibling_arms.get(&point).copied());
+            if let Some(conditional) = selected_arm {
                 if previous.is_some() || discharged_by_inputs.contains_key(&(key, point)) || endpoints.next().is_some() {
                     return Err(format!("local conditional aggregate has competing owner routes in {:?}", body.source));
                 }
@@ -10100,7 +10104,7 @@ fn closed_aggregates<'a>(
                 continue;
             }
 
-            let is_sibling = local_choice.is_some_and(|choice| choice.sibling_calls.contains(&point));
+            let is_sibling = local_choice.is_some_and(|choice| choice.sibling_calls.binary_search(&point).is_ok());
             if let Some(&[first, second]) = discharged_by_inputs.get(&(key, point)) {
                 if is_sibling {
                     return Err("selected sibling receipt must remain with its lexical binding".into());
@@ -11841,6 +11845,61 @@ mod tests {
         assert!(!could_call_fresh_recursive_array(Some(&row(ScalarType::U16, 3, ScalarType::U64, other_site)), &candidates));
         assert!(!could_call_fresh_recursive_array(Some(&row(ScalarType::U8, 2, ScalarType::U64, other_site)), &candidates));
         assert!(!could_call_fresh_recursive_array(Some(&row(ScalarType::U8, 3, ScalarType::Bool, other_site)), &candidates));
+    }
+
+    #[test]
+    fn prepared_sibling_receipts_have_exact_bindings_and_unbounded_birth_order() {
+        for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            for (count, wrong_use) in [(1, false), (2, false), (5, false), (5, true)] {
+                let mut work = String::new();
+                for i in 0..count {
+                    let init = if i % 2 == 0 { format!("make({i})") }
+                        else { format!("if (take) {{ make({i}) }} else {{ make(12) }}") };
+                    work.push_str(&format!("Parcel side{i} = {init};\n"));
+                }
+                for i in (0..count).rev() {
+                    let use_expr = if wrong_use && i == count - 1 { format!("side{i}") }
+                        else { format!("side{i}.stamp") };
+                    work.push_str(&format!("{use_expr};\n"));
+                }
+                let text = format!("%%start
+struct Parcel {{ u64 stamp; }}
+Parcel(u64) make = fn(stamp) {{ Parcel payload = {{ .stamp = stamp; }}; payload }};
+u64(bool) inspect = fn(take) {{
+    Parcel selected = if (take) {{ make(7) }} else {{ make(9) }};
+    {work}
+    selected.stamp
+}};
+%%end");
+                let source = SourceIdentity::new("project".into(), "workbench".into(), "src/sibling_choice.w".into(), "r1".into());
+                let parsed = crate::parse_source(source.clone(), text, &[]);
+                assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+                let prepared = prepare_scalar_project(
+                    vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
+                    vec![source.clone()], ScalarPreparationInputs { target_layout },
+                ).unwrap_or_else(|failure| panic!("{:?}", failure.diagnostics));
+                let module = &prepared.project().modules[0];
+                let item = module.items.iter().position(|decl|
+                    matches!(decl, ScalarItem::Function(f) if f.name == "inspect")).expect("exact fixture");
+                let sites = prepared.function_calls(0, item);
+                let build = analyze_scalar_build(&prepared);
+                assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+                let results = build.into_reference_results();
+                let result = results.function_result(0, item, None).expect("inspected route");
+                let body = Body { facts: Some(&result.aggregate), cfg: &result.cfg, sites, source: &source,
+                    is_monomorphic: true, supports_input_result: false };
+                let choice = body.local_receipt_choice(|_| None);
+                assert_eq!(choice.is_some(), !wrong_use, "layout={target_layout:?}, siblings={count}");
+                if let Some(choice) = choice {
+                    assert_eq!(choice.sibling_calls.len(), (count + 1) / 2);
+                    assert_eq!(choice.sibling_choices.len(), count / 2);
+                    assert_eq!(choice.all_producers().copied().collect::<BTreeSet<_>>(),
+                        result.aggregate.calls.keys().copied().collect());
+                    assert!(choice.sibling_calls.windows(2).all(|pair| pair[0] < pair[1]));
+                    assert!(choice.sibling_choices.windows(2).all(|pair| pair[0].join < pair[1].join));
+                }
+            }
+        }
     }
 
     #[test]
