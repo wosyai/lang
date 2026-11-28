@@ -907,3 +907,36 @@ fn check_cap_process_initializes_exact_passive_part_and_nested_literals() {
         }
     }
 }
+
+#[test]
+fn check_configured_opaque_builder_does_not_infer_no_escape_from_missing_exports() {
+    let app = r#"%%start
+        unit(i32) checked = fn(value) {
+            core.require(value < 4, {.stdout="independent";.stderr="";.code=27;.files=[];});
+        };
+        unit((unit(i32)),i32) dispatch = fn(callback,input) { callback(input); };
+        dispatch(checked,1);
+    %%end"#;
+    for (layout, profile_additions) in [
+        ("native",""),
+        ("wasm-wasip1",""),
+        ("wasm-wasip1","[targets.app.artifacts.main.profiles.dev.exports]\n"),
+        ("wasm-wasip1","[targets.app.artifacts.main.profiles.dev.exports]\nbrowser_entry = \"checked\"\n"),
+    ] {
+        let fixture = Fixture::new();
+        let manifest = format!(r#"
+[builders.never]
+command = ["wosy-check-must-not-invoke-this-builder"]
+args = []
+toolchain_identity = "opaque-check-fixture"
+{profile_additions}"#);
+        fixture.package("",layout,"dev",&manifest,app);
+        assert_terminal(&fixture.run(&["--main-flow-only"]),0,b"",b"");
+        for quota in [vec!["--declared-package"],vec!["--declared-package","--all-errors"]] {
+            assert_terminal(&fixture.run(&quota),27,b"independent",b"");
+        }
+        let universally_valid = app.replace("value < 4","value <= 2147483647");
+        fixture.package("",layout,"dev",&manifest,&universally_valid);
+        assert_terminal(&fixture.run(&["--declared-package","--all-errors"]),0,b"",b"");
+    }
+}

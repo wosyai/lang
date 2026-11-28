@@ -1095,8 +1095,9 @@ fn check_package_symbolic_roots<const COLLECT: bool, const ENTRY_EVIDENCE: bool,
     let (project, calls) = prepared.parts();
     let dormant = &project.modules[startup_count..];
     let CheckedInitialization { visits, mut reached, ordinals, mut had_obligations, .. } = initialization;
-    // An intended external entry remains independent of any actual startup call.
-    reached.retain(|target| !prepared.independent_entries().contains(target));
+    // A concrete startup visit neither covers an intended external wrapper
+    // nor rules out additional entry through an uncertified builder.
+    reached.retain(|target| !prepared.may_enter_independently(*target));
     let mut ordinary_local_callers = HashSet::new();
     let mut ordered_roots = if COLLECT {
         close_ordered_symbolic_roots(std::mem::take(&mut authored_roots), || {
@@ -1153,8 +1154,11 @@ fn check_package_symbolic_roots<const COLLECT: bool, const ENTRY_EVIDENCE: bool,
                 }
                 continue;
             }
+            // An opaque artifact does not establish the initialization or
+            // storage available to its potential independent entries.
+            let symbolic_visits = (!prepared.opaque_artifact_for(&module.source)).then_some(visits.as_slice());
             had_obligations |= check_unused_module::<COLLECT, ENTRY_EVIDENCE, _>(
-                project, calls, module, ordinal, &reached, selected, &ordinary_local_callers, failures.as_deref_mut(), Some(&visits), proof,
+                project, calls, module, ordinal, &reached, selected, &ordinary_local_callers, failures.as_deref_mut(), symbolic_visits, proof,
             )?;
         }
     }
@@ -6479,25 +6483,76 @@ pub(super) use prepared::PreparedCheckerProject;
 mod prepared {
     use super::*;
 
+    /// The requested wrappers and the enclosing artifact's completeness
+    /// are independent facts. A selectable external builder is opaque:
+    /// neither its command name nor its requested wrappers bound the
+    /// executable callable/escape inventory.
+    #[derive(Default)]
+    struct ArtifactEntries {
+        intended: HashSet<PreparedCallable>,
+        open_root: Option<SourceIdentity>,
+    }
+
+    impl ArtifactEntries {
+        fn opaque_for(&self, source: &SourceIdentity) -> bool {
+            self.open_root.as_ref().is_some_and(|root|
+                source.project == root.project && source.package == root.package)
+        }
+
+        fn may_enter_independently(&self, project: &ScalarProject, target: PreparedCallable) -> bool {
+            self.intended.contains(&target) || project.modules.get(target.0).is_some_and(|module|
+                self.opaque_for(&module.source)
+                && matches!(module.items.get(target.1), Some(ScalarItem::Function(_))))
+        }
+    }
+
     pub(in crate::scalar) struct PreparedCheckerProject {
         project: ScalarProject,
         calls: ProjectCallSiteResults,
-        independent_entries: HashSet<PreparedCallable>,
+        artifact_entries: ArtifactEntries,
     }
 
     impl PreparedCheckerProject {
         #[cfg(feature = "internal-checker")]
         pub(super) fn from_contextual_transport(prepared: super::super::PreparedScalarProject) -> Self {
             let (project, calls) = prepared.into_contextual_parts();
-            Self { project, calls, independent_entries: HashSet::new() }
+            Self { project, calls, artifact_entries: ArtifactEntries::default() }
         }
 
         pub(in crate::scalar) fn parts(&self) -> (&ScalarProject, &ProjectCallSiteResults) {
             (&self.project, &self.calls)
         }
 
+        pub(super) fn may_enter_independently(&self, target: PreparedCallable) -> bool {
+            self.artifact_entries.may_enter_independently(&self.project, target)
+        }
+
+        pub(super) fn opaque_artifact_for(&self, source: &SourceIdentity) -> bool {
+            self.artifact_entries.opaque_for(source)
+        }
+
+        #[cfg(all(test, feature = "internal-checker"))]
         pub(super) fn independent_entries(&self) -> &HashSet<PreparedCallable> {
-            &self.independent_entries
+            &self.artifact_entries.intended
+        }
+
+        #[cfg(feature = "internal-checker")]
+        pub(super) fn mark_opaque_artifact(
+            &mut self, root: &SourceIdentity, requested: Option<&std::collections::BTreeMap<String, String>>,
+        ) -> Result<(), ProjectCheck> {
+            // A stale or foreign content identity cannot change the proof
+            // boundary. The intended wrapper check remains a positive API;
+            // even an empty external export map is not a closure proof.
+            if !self.project.modules.iter().any(|module| &module.source == root)
+                || self.artifact_entries.open_root.as_ref().is_some_and(|prior| prior != root)
+            {
+                return Err(ProjectCheck::MissingRoot);
+            }
+            if let Some(requested) = requested.filter(|requested| !requested.is_empty()) {
+                self.add_wasm_entries(root, requested)?;
+            }
+            self.artifact_entries.open_root = Some(root.clone());
+            Ok(())
         }
 
         #[cfg(feature = "internal-checker")]
@@ -6508,7 +6563,7 @@ mod prepared {
                 .ok_or(ProjectCheck::MissingRoot)?;
             let entries = crate::scalar::wasm_root_exports::resolve_wasm_root_exports(&self.project, root, requested)
                 .map_err(|_| ProjectCheck::Unsupported)?;
-            self.independent_entries.extend(entries.into_iter().map(|entry| (ordinal, entry.declaration_item())));
+            self.artifact_entries.intended.extend(entries.into_iter().map(|entry| (ordinal, entry.declaration_item())));
             Ok(())
         }
 
@@ -6648,7 +6703,7 @@ mod prepared {
                 queries,
             ))
             .map_err(|rejected| ProjectCheck::Invalid(rejected.into_inspection().diagnostics))?;
-        Ok(PreparedCheckerProject { project, calls, independent_entries: HashSet::new() })
+        Ok(PreparedCheckerProject { project, calls, artifact_entries: ArtifactEntries::default() })
     }
 }
 
@@ -11915,18 +11970,27 @@ pub struct PreparedScalarOrderedCheck {
 
 #[cfg(feature = "internal-checker")]
 impl PreparedScalarOrderedCheck {
-    /// Add positive wrapper identities from the exact selected artifact.
+    /// Intended Wasm wrapper identities on an otherwise opaque artifact.
     /// A builder can still omit these or expose others; absence is not evidence.
     #[doc(hidden)]
     pub fn with_selected_wasm_entries(
-        mut self, root: &SourceIdentity, requested: &std::collections::BTreeMap<String, String>,
+        self, root: &SourceIdentity, requested: &std::collections::BTreeMap<String, String>,
     ) -> Result<Self, ScalarOrderedCheckerOutcome> {
-        if self.scope == ScalarCheckerScope::CurrentPackage && !requested.is_empty() {
+        self.with_selected_opaque_artifact(root, Some(requested))
+    }
+
+    /// Bind a configured command to an artifact produced by an external
+    /// builder. Requested wrappers do not certify the builder's output.
+    #[doc(hidden)]
+    pub fn with_selected_opaque_artifact(
+        mut self, root: &SourceIdentity, requested: Option<&std::collections::BTreeMap<String, String>>,
+    ) -> Result<Self, ScalarOrderedCheckerOutcome> {
+        if self.scope == ScalarCheckerScope::CurrentPackage {
             let owner = match &mut self.owner {
                 PreparedConfiguredCheck::Plain { owner, .. } | PreparedConfiguredCheck::Contextual { owner, .. } => owner,
                 PreparedConfiguredCheck::Mixed { owner, .. } | PreparedConfiguredCheck::Named { owner, .. } => &mut owner.prepared,
             };
-            owner.add_wasm_entries(root, requested).map_err(configured_ordered_error)?;
+            owner.mark_opaque_artifact(root, requested).map_err(configured_ordered_error)?;
         }
         Ok(self)
     }
@@ -12312,14 +12376,15 @@ fn plan_closed_authored_roots(
         }
         let body = calls.function_body(module, item, None).ok_or(ProjectCheck::Unsupported)?;
         if allow_startup_scalars && startup_count == 1 && module == 0
-            && !owner.independent_entries().contains(&(module, item)) && closed_startup_scalar_history(body) {
+            && !owner.may_enter_independently((module, item)) && closed_startup_scalar_history(body) {
             let ScalarItem::Function(function) = source.items.get(item).ok_or(ProjectCheck::Unsupported)?
                 else { return Err(ProjectCheck::Unsupported); };
             mandatory_startup_scalars.push((item, function.name_span));
             continue;
         }
-        if allow_startup_scalars && (mixed_guard_plan(project, calls, (module, item), body, module < startup_count).is_some()
-            || closed_dormant_float_plan(project, calls, (module, item), body, module < startup_count).is_some()) {
+        let symbolic_initialized = module < startup_count && !owner.opaque_artifact_for(&source.source);
+        if allow_startup_scalars && (mixed_guard_plan(project, calls, (module, item), body, symbolic_initialized).is_some()
+            || closed_dormant_float_plan(project, calls, (module, item), body, symbolic_initialized).is_some()) {
             super::checker_flow::charge_call_work(&mut history_work, body.occurrences.len()).ok_or(ProjectCheck::Unsupported)?;
         } else if !body.checker_returns_unit() || plan_finite_projected_history(project, calls, (module, item), &mut planned_histories, &mut history_work).is_none() {
             return Err(ProjectCheck::Unsupported);
@@ -13154,7 +13219,7 @@ fn run_startup_authored_path_with_binary(
             if proof_free_scalars.is_some_and(|required| required.iter().any(|target| !initialization.reached.contains(target))) {
                 return Err(ProjectCheck::Unsupported);
             }
-            collect_unreached_authored_paths(project, calls, owner.independent_entries(), count, &initialization, callable_roots,
+            collect_unreached_authored_paths(owner, count, &initialization, callable_roots,
                 &mut search, &mut effects)?
         },
         Err(ProjectCheck::StartupAuthoredLimitReached) if search.remaining() == 0 => (StartupAuthoredCompletion::LimitReached, true),
@@ -13176,17 +13241,18 @@ fn run_startup_authored_path_with_binary(
 
 #[cfg(feature = "internal-checker")]
 fn collect_unreached_authored_paths(
-    project: &ScalarProject, calls: &ProjectCallSiteResults, independent_entries: &HashSet<PreparedCallable>, count: usize,
+    owner: &PreparedCheckerProject, count: usize,
     initialization: &CheckedInitialization<'_>, callable_roots: &[PreparedCallable],
     search: &mut failure_search::StartUpSearch, effects: &mut OrderedFailures,
 ) -> Result<(StartupAuthoredCompletion, bool), ProjectCheck> {
+    let (project, calls) = owner.parts();
     let mut active = initialization.had_obligations;
     let mut completion = StartupAuthoredCompletion::Exhausted;
     let work = std::cell::Cell::new(0);
     let selected = RefCell::new((search, effects));
     use super::checker_flow::CallableHistoryCompletion;
     for &(ordinal, item) in callable_roots {
-        if initialization.reached.contains(&(ordinal, item)) && !independent_entries.contains(&(ordinal, item)) { continue; }
+        if initialization.reached.contains(&(ordinal, item)) && !owner.may_enter_independently((ordinal, item)) { continue; }
         let expected = if ordinal < count { InitializationVisit::Completed } else { InitializationVisit::Unseen };
         if initialization.visits.get(ordinal) != Some(&expected) {
             return Err(ProjectCheck::Unsupported);
@@ -13212,15 +13278,17 @@ fn collect_unreached_authored_paths(
         // Symbolic activation never marks an independent startup or
         // dormant obligation root reached.
         let nested_active = std::cell::Cell::new(false);
-        let graph = ClosedAuthoredHistories { project, calls, visits: &initialization.visits, work: &work,
+        let opaque = owner.opaque_artifact_for(&module.source);
+        let symbolic_visits = if opaque { &[][..] } else { initialization.visits.as_slice() };
+        let graph = ClosedAuthoredHistories { project, calls, visits: symbolic_visits, work: &work,
             observed: &nested_active, record: &record };
         let body = calls.function_body(ordinal, item, None).ok_or(ProjectCheck::Unsupported)?;
         let result = if let Some(plan) = mixed_guard_plan(project, calls, (ordinal, item), body,
-            expected == InitializationVisit::Completed)
+            !opaque && expected == InitializationVisit::Completed)
         {
             super::checker_flow::search_mixed_float_guard_root(body, &plan, &work)
         } else if let Some(plan) = closed_dormant_float_plan(project, calls, (ordinal, item), body,
-            expected == InitializationVisit::Completed) {
+            !opaque && expected == InitializationVisit::Completed) {
             search_closed_dormant_float(body, &plan, &work, |failure, steps| record((ordinal, item), failure, &[], steps))
         } else {
             graph.visit_unit((ordinal, item))
@@ -13343,6 +13411,11 @@ fn run_private_contextual_startup(
             && function.generic_parameters.is_empty() && function.overload_arms.is_empty()))
     { return Err(ProjectCheck::Unsupported); }
     let (_, mut roots) = package_obligation_roots(prepared, scope, startup_count, root)?;
+    if scope == ScalarCheckerScope::CurrentPackage && prepared.may_enter_independently(entry)
+        && roots.get(&entry.0).is_some_and(|items| items.contains(&entry.1))
+    {
+        return Err(ProjectCheck::Unsupported);
+    }
     if let Some(items) = roots.get_mut(&entry.0) {
         items.retain(|&item| item != entry.1);
     }
@@ -13359,11 +13432,15 @@ fn run_private_contextual_startup(
         None => failure_search::StartUpSearch::formal_only(root),
     };
     let (roster, reached_proofs) = prepare_private_contextual_roster(project, calls, entry, root_site, &effects.contextual_proofs)?;
+    let mut symbolic_reached = reached_proofs.clone();
+    if scope == ScalarCheckerScope::CurrentPackage {
+        symbolic_reached.retain(|target| !prepared.may_enter_independently(*target));
+    }
     let mut dormant = HashMap::<usize, HashSet<usize>>::new();
-    if reached_proofs.len() != effects.contextual_proofs.entries.len() {
+    if symbolic_reached.len() != effects.contextual_proofs.entries.len() {
         let callers = ordered_symbolic_callers(project, calls, root, None)?;
         for (&target, proof) in &effects.contextual_proofs.entries {
-            if reached_proofs.contains(&target) { continue; }
+            if symbolic_reached.contains(&target) { continue; }
             // Only zero-incoming theorem leaves can be specialized
             // independently of the real invocation roster. A guarded
             // theorem is not admitted to the incumbent unguarded observer.
@@ -13402,14 +13479,14 @@ fn run_private_contextual_startup(
         let Some(targets) = dormant.remove(&ordinal) else { continue; };
         let prior = effects.records.len();
         check_unused_module::<true, false, _>(
-            project, calls, &project.modules[ordinal], ordinal, &reached_proofs, targets,
+            project, calls, &project.modules[ordinal], ordinal, &symbolic_reached, targets,
             &HashSet::new(), Some(&mut effects), None, &mut (),
         )?;
         if effects.records.len() != prior { return Err(ProjectCheck::Unsupported); }
     }
     if !dormant.is_empty() || (scope == ScalarCheckerScope::CurrentPackage
         && effects.contextual_proofs.entries.iter().any(|(target, proof)|
-            !reached_proofs.contains(target) && !proof.examined_symbolic_root))
+            !symbolic_reached.contains(target) && !proof.examined_symbolic_root))
     { return Err(ProjectCheck::Unsupported); }
     let refuted = effects.contextual_proofs.entries.values().any(|proof| proof.refutation.is_some());
     let completion = match outcome {
@@ -13418,7 +13495,7 @@ fn run_private_contextual_startup(
             if refuted || callable_roots.is_empty() {
                 StartupAuthoredCompletion::Exhausted
             } else {
-                collect_unreached_authored_paths(project, calls, prepared.independent_entries(), startup_count, &initialization, &callable_roots,
+                collect_unreached_authored_paths(prepared, startup_count, &initialization, &callable_roots,
                     &mut search, &mut effects)?.0
             }
         }
@@ -13665,6 +13742,15 @@ fn run_private_mixed_root_context(
         Some(bridge)
     };
     let (_, roots) = package_obligation_roots(&owner.prepared, scope, startup_count, root)?;
+    // This exact mixed specialization establishes contextual theorems
+    // only from the concrete observed transport. It cannot certify that
+    // every independent entry inherits the same transport.
+    if scope == ScalarCheckerScope::CurrentPackage
+        && (leaves.iter().any(|target| owner.prepared.may_enter_independently(*target))
+            || (!roots.is_empty() && owner.prepared.may_enter_independently(entry)))
+    {
+        return Err(ProjectCheck::Unsupported);
+    }
     if roots.into_iter().any(|(module, items)| module != entry.0 || items.into_iter().any(|item| item != entry.1)) {
         return Err(ProjectCheck::Unsupported);
     }
@@ -13729,7 +13815,8 @@ fn run_private_mixed_root_context(
     let evidence = NamedOrderedEvidence { observed: observer };
     let startup_records = effects.records.len();
     let (symbolic_diagnostic, additional_symbolic_diagnostics) = if scope == ScalarCheckerScope::CurrentPackage {
-        let mut deferred = plans.iter().filter(|plan| !required.contains(&plan.target)).collect::<Vec<_>>();
+        let mut deferred = plans.iter().filter(|plan| !required.contains(&plan.target)
+            || owner.prepared.may_enter_independently(plan.target)).collect::<Vec<_>>();
         deferred.sort_unstable_by_key(|plan| plan.target);
         let mut symbolic = evidence.symbolic();
         for plan in deferred {
@@ -13850,7 +13937,8 @@ fn run_private_citation_catalog(
         // Clause order stays intact in each group; symbolic callable roots
         // are visited in their canonical declaration order.
         targets.sort_unstable_by_key(|plan| plan.target);
-        for plan in targets.into_iter().filter(|plan| !required.contains(&plan.target)) {
+        for plan in targets.into_iter().filter(|plan| !required.contains(&plan.target)
+            || owner.prepared.may_enter_independently(plan.target)) {
             active |= symbolic.try_collect(plan.target, plan.typed.body, plan.function, root, &mut effects,
                 SymbolicProofRuntime { project, calls, visits: None })?.ok_or(ProjectCheck::Unsupported)?;
         }
@@ -14194,7 +14282,8 @@ fn run_private_named_after_startup(
         let result = if let Some(evidence) = &evidence {
             let mut proof = evidence.symbolic();
             let mut symbolic_targets = HashSet::new();
-            for plan in plans.iter().filter(|plan| !invoked.contains(&plan.target) && symbolic_targets.insert(plan.target)) {
+            for plan in plans.iter().filter(|plan| (!invoked.contains(&plan.target)
+                || owner.prepared.may_enter_independently(plan.target)) && symbolic_targets.insert(plan.target)) {
                 // No invented completion/dependency access, only the original
                 // closed dormant theorem allowed by the resolved-edge census.
                 active |= proof.try_collect(plan.target, plan.typed.body, plan.function, plan.proof_source, &mut effects,
@@ -14203,7 +14292,7 @@ fn run_private_named_after_startup(
             proof.complete()?;
             NamedOrderedEvidence::finish_symbolic(proof)
         } else { (None, Vec::new()) };
-        if let Some(plan) = ranked.as_ref().filter(|_| !reached_rank) {
+        if let Some(plan) = ranked.as_ref().filter(|plan| !reached_rank || owner.prepared.may_enter_independently(plan.target)) {
             // The original typed proof runs independently; no startup reach,
             // no imported equality, no fake call/return or authored quota use.
             let ranked = closed_ranked_evidence::<false>(&owner.source, startup_count, plan,
@@ -23019,6 +23108,13 @@ i32(i32) transform=fn(x) { x };
                 let value = BigInt::from(value);
                 assert!(failure.witness.intervals_at(0, axis).unwrap().eq([(&value, &value)]));
             }
+            // The ordinary source-only observation has an initialized
+            // module. An opaque artifact's additional entry is not entitled
+            // to those visits (including ownership/backing of this table).
+            assert!(matches!(prepare(&wrong).with_selected_opaque_artifact(&owner, None).unwrap().run(),
+                Err(ScalarOrderedCheckerOutcome::Unsupported)));
+            assert!(matches!(prepare(&wrong).with_selected_opaque_artifact(&owner, None).unwrap()
+                .run_private_authored_root(NonZeroUsize::MIN), Err(ScalarOrderedCheckerOutcome::Unsupported)));
             for refused in [good.replace("row<3 && ", ""), good.replace("row>=0 && ", "")] {
                 assert!(matches!(prepare(&refused).run_private_authored_root(NonZeroUsize::MIN),
                     Err(ScalarOrderedCheckerOutcome::Unsupported)));
@@ -23806,6 +23902,74 @@ i32(i32) transform=fn(x) { x };
                 let lo = BigInt::from(4);
                 let hi = BigInt::from(i32::MAX);
                 assert!(failure.witness.intervals_at(0, 0).unwrap().eq([(&lo, &hi)]));
+            }
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    fn opaque_artifact_keeps_named_symbolic_domain_after_satisfying_startup() {
+        let app = source("src/main.w", "opaque-artifact-named-return");
+        let text = format!(r#"%%start
+            u8(u8) echo = fn(value) {{ if (value < 4) {{ value }} else {{ 7 }} }};
+            proof named for echo(entry) -> (out) ensures (out < 4) {{}}
+            u8 actual = echo(3);
+            core.require(actual == 3, {OUTPUT});
+        %%end"#);
+        for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            let prepare = |scope| {
+                let (_, parsed) = crate::parse_proof_source(app.clone(), text.clone(), &[]).ok().unwrap();
+                prepare_loaded_scalar_ordered_local_proof_contexts(
+                    Vec::new(), [(parsed, Vec::new())], vec![app.clone()],
+                    ScalarPreparationInputs { target_layout }, scope, Vec::new(),
+                ).unwrap().with_selected_opaque_artifact(&app, None).unwrap()
+            };
+            let run = |scope| prepare(scope).run_private_authored_root(std::num::NonZeroUsize::MIN).unwrap().0;
+            let main = run(ScalarCheckerScope::MainFlowOnly);
+            assert!(main.directives.is_empty() && main.diagnostics.is_empty() && main.symbolic_diagnostic.is_none());
+            let package = run(ScalarCheckerScope::CurrentPackage);
+            assert!(package.directives.is_empty() && package.diagnostics.is_empty());
+            assert!(package.symbolic_diagnostic.is_some());
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    fn opaque_artifact_cannot_close_an_unlisted_startup_callback() {
+        let app = source("src/main.w", "opaque-artifact-startup-callback");
+        let stale = source("src/main.w", "stale-artifact-startup-callback");
+        let text = |condition: &str| format!(r#"%%start
+            unit(i32) checked = fn(value) {{ core.require({condition}, {OUTPUT}); }};
+            unit((unit(i32)),i32) dispatch = fn(callback, input) {{ callback(input); }};
+            dispatch(checked, 1);
+        %%end"#);
+        let prepare = |layout, scope, condition: &str| prepare_loaded_scalar_ordered_local_proof_contexts(
+            vec![(declarations(&app, &text(condition)), Vec::new())], [], vec![app.clone()],
+            ScalarPreparationInputs { target_layout: layout }, scope, Vec::new(),
+        ).unwrap();
+        let no_exports = std::collections::BTreeMap::new();
+        for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            assert!(prepare(layout, ScalarCheckerScope::CurrentPackage, "value < 4")
+                .with_selected_opaque_artifact(&stale, None).is_err());
+            for exports in [None, Some(&no_exports)] {
+                let make = |scope, condition| prepare(layout, scope, condition)
+                    .with_selected_opaque_artifact(&app, exports).unwrap();
+                for scope in [ScalarCheckerScope::MainFlowOnly, ScalarCheckerScope::CurrentPackage] {
+                    let ordinary = make(scope, "value < 4").run().unwrap();
+                    let (first, _) = make(scope, "value < 4")
+                        .run_private_authored_root(std::num::NonZeroUsize::MIN).unwrap();
+                    assert_eq!(ordinary.directives, first.directives);
+                    assert_eq!(first.directives.len(), usize::from(scope == ScalarCheckerScope::CurrentPackage));
+                    if let [failure] = first.directives.as_slice() {
+                        let lo = BigInt::from(4);
+                        let hi = BigInt::from(i32::MAX);
+                        assert!(failure.witness.intervals_at(0, 0).unwrap().eq([(&lo, &hi)]));
+                    }
+                }
+                // Lack of a builder closure is not a blanket veto: an
+                // obligation proved independent of an invocation still passes.
+                let valid = make(ScalarCheckerScope::CurrentPackage, "value <= 2147483647").run().unwrap();
+                assert!(valid.directives.is_empty());
             }
         }
     }

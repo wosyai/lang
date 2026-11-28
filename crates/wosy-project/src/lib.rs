@@ -524,6 +524,7 @@ pub struct DirectDependencyCheckTarget {
     pub project: ProjectContext,
     pub configuration: ProjectConfiguration,
     pub layout: TargetLayout,
+    pub exports: Option<BTreeMap<String, String>>,
 }
 
 impl ProjectConfiguration {
@@ -681,8 +682,9 @@ impl ProjectConfiguration {
             .ok_or_else(|| format!("target {target} has no declared default_profile"))?;
         let (_, _, artifact, _) = child_configuration.artifact_profile(&target, profile)?;
         let layout = artifact.target_layout()?;
+        let exports = artifact.exports.clone();
         let git_checkout = self.git_package(dependency)?.map(|(_, checkout)| checkout.clone());
-        Ok(DirectDependencyCheckTarget { source_directory, git_checkout, project, configuration: child_configuration, layout })
+        Ok(DirectDependencyCheckTarget { source_directory, git_checkout, project, configuration: child_configuration, layout, exports })
     }
 
     pub fn git_package(&self, name: &str) -> Result<Option<(&ResolvedPackage, &packages::GitDirectory)>, String> {

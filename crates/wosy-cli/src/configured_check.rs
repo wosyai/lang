@@ -420,7 +420,7 @@ fn prepare_resolved_dependency_primary(
 ) -> Result<PreparedConfiguredCheckReceipt, ConfiguredCheckLoadError> {
     prepare_configured_proof_scope(
         &selection.project, &selection.configuration, selection.layout, ScalarCheckerScope::CurrentPackage,
-        DormantSelection::DeclaredPackage(selection.source_directory.clone()), selection.git_checkout.as_ref(), None,
+        DormantSelection::DeclaredPackage(selection.source_directory.clone()), selection.git_checkout.as_ref(), selection.exports.as_ref(),
     )
 }
 
@@ -465,9 +465,9 @@ fn prepare_configured_proof_scope(
     let check = prepare_loaded_scalar_ordered_local_proof_contexts(
         loaded.declarations, loaded.proofs.into_values(), loaded.initialization_order,
         ScalarPreparationInputs { target_layout }, scope, dormant,
-    ).and_then(|prepared| match (selected_root.as_ref(), exports) {
-        (Some(selected_root), Some(exports)) => prepared.with_selected_wasm_entries(selected_root, exports),
-        _ => Ok(prepared),
+    ).and_then(|prepared| match selected_root.as_ref() {
+        Some(selected_root) => prepared.with_selected_opaque_artifact(selected_root, exports),
+        None => Err(ScalarOrderedCheckerOutcome::Unsupported),
     });
     Ok(PreparedConfiguredCheckReceipt { root: root.to_owned(), check, texts: loaded.texts })
 }
