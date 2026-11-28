@@ -408,8 +408,16 @@ impl<'a> ScalarInferenceBuilder<'a> {
                             !self.index_root_is_raw(base)
                                 && !matches!(index.as_ref(), ScalarExpression::Integer { value, .. }
                                     if value >= &0.into() && value < &(*length).into()),
-                        Some(ScalarType::RuntimeArray { .. }) =>
-                            matches!(base.as_ref(), ScalarPlace::Name { .. }),
+                        Some(ScalarType::RuntimeArray { .. }) => match base.as_ref() {
+                            ScalarPlace::Name { .. } => true,
+                            ScalarPlace::Field {
+                                base: owner, field: super::ScalarFieldReference::Resolved(field), ..
+                            } if matches!(owner.as_ref(), ScalarPlace::Name { .. }) => matches!(
+                                self.occurrences.places.get(&std::ptr::from_ref(owner.as_ref())),
+                                Some(ScalarType::Struct(id)) if id == &field.structure
+                            ),
+                            _ => false,
+                        },
                         _ => false,
                     },
                     ScalarPlace::Dereference { pointer, .. } => self.occurrences.expressions

@@ -20450,7 +20450,7 @@ fn prepared_projected_access_and_scope_release_share_exact_edge_extents() {
             } else {
                 format!("Envelope local = {{ .storage = original; .stamp = {stamp}; }};")
             };
-            let text = format!("%%start
+            let text = |operations| format!("%%start
 struct Envelope {{ u64[] storage; u64 stamp; }}
 u64(u64) factory = fn(i) {{ i }};
 u64(u64) opaque = fn(n) {{ n }};
@@ -20461,19 +20461,32 @@ unit(bool,u64,u64,u64) inspect = fn(change, first, second, index) {{
         u64[] replacement = [factory; second];
         local.storage = replacement;
     }} else {{}};
-    u64 sample = local.storage[index];
-    local.storage[index] = sample;
-    u64 final_value = local.storage[index];
-    final_value;
+    {operations}
 }};
 %%end");
-            let parsed = crate::parse_source(source.clone(), text, &[]);
+            if !staged {
+                let parsed = crate::parse_source(source.clone(), text("index;"), &[]);
+                assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+                let prepared = crate::prepare_scalar_project_with_access(
+                    vec![(super::derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
+                    vec![source.clone()], super::ScalarPreparationInputs { target_layout },
+                    Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+                ).unwrap_or_else(|failure| panic!("{:?}", failure.diagnostics));
+                assert!(prepared.checked_access().is_none(), "construction and transfer alone do not require the access helper");
+            }
+            let parsed = crate::parse_source(source.clone(), text(
+                "u64 sample = local.storage[index];
+    local.storage[index] = sample;
+    u64 final_value = local.storage[index];
+    final_value;",
+            ), &[]);
             assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
             let prepared = crate::prepare_scalar_project_with_access(
                 vec![(super::derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
                 vec![source.clone()], super::ScalarPreparationInputs { target_layout },
                 Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
             ).unwrap_or_else(|failure| panic!("{:?}", failure.diagnostics));
+            assert!(prepared.checked_access().is_some(), "a typed runtime-array field index requires the existing checked-access component");
             let item = prepared.project().modules[0].items.iter().position(|item|
                 matches!(item, ScalarItem::Function(function) if function.name == "inspect")
             ).expect("typed inspect");
@@ -20508,7 +20521,7 @@ unit(bool,u64,u64,u64) inspect = fn(change, first, second, index) {{
             let mut sites: Vec<_> = facts.projected_array_accesses.iter().collect();
             sites.sort_unstable_by_key(|(point, _)| **point);
             let [(&read_before, site), (&store, _), (&read_after, _)] = sites.as_slice() else {
-                panic!("expected typed read, store, read preparation");
+                panic!("expected typed read, store, read preparation; enrolled sites: {sites:?}");
             };
             let owner = &site.owner;
             let field = &site.field;
