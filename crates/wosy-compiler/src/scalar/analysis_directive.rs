@@ -301,24 +301,30 @@ fn empty_unit(span: ByteSpan) -> ScalarExpression {
     })
 }
 
-pub(super) fn erase_runtime(items: &mut [ScalarItem], checked: &HashSet<*const ScalarExpression>) {
+pub(super) fn erase_runtime(items: &mut [ScalarItem], types: &mut inference::PreparationOccurrenceTyping) {
+    let checked = std::mem::take(&mut types.runtime_erased_directives);
     if checked.is_empty() { return; }
-    struct Erase<'a>(&'a HashSet<*const ScalarExpression>);
+    struct Erase<'a> {
+        checked: HashSet<*const ScalarExpression>,
+        types: &'a mut inference::PreparationOccurrenceTyping,
+    }
     impl Walk for Erase<'_> {
         fn enter_expr(&mut self, expression: &mut ScalarExpression) -> bool {
-            if !self.0.contains(&std::ptr::from_ref(expression)) { return true; }
+            if !self.checked.contains(&std::ptr::from_ref(expression)) { return true; }
             *expression = empty_unit(expression_span(expression));
+            self.types.record_erased_unit(expression);
             false
         }
     }
-    Erase(checked).root(items);
+    Erase { checked, types }.root(items);
 }
 
 /// Runtime liveness never changes authored static-use checks. Only total
 /// values for private proven-unobserved lexical slots can disappear.
 pub(super) fn erase_unused_contextual_state(
     modules: &mut [ScalarModule],
-    occurrence_types: &[inference::PreparationOccurrenceTyping],
+    occurrence_types: &mut [inference::PreparationOccurrenceTyping],
+    owners: &[inference::ScalarAssignmentOwners],
     formal_names: &HashMap<ReferenceBindingId, Option<String>>,
 ) {
     fn slot_atom(ty: &ScalarType) -> bool {
@@ -446,32 +452,52 @@ pub(super) fn erase_unused_contextual_state(
             true
         }
     }
-    if modules.len() != occurrence_types.len() { return; }
+    if modules.len() != occurrence_types.len() || modules.len() != owners.len() { return; }
     let mut sites = DropSites::default();
     let mut observers = Observers { names: formal_names, direct: HashSet::new(),
         inherited_names: HashSet::new(), unresolved_types: Vec::new() };
-    for (module, types) in modules.iter_mut().zip(occurrence_types) {
+    for (module, types) in modules.iter_mut().zip(occurrence_types.iter()) {
         Census { observers: &mut observers, sites: &mut sites, types }.root(&mut module.items);
     }
     let dead: HashSet<_> = sites.bindings.values().filter_map(|(id, name, ty)|
         (!observers.observes(id, name, ty)).then_some(id.clone())).collect();
     if dead.is_empty() { return; }
 
-    struct Remove<'a> { dead: &'a HashSet<ReferenceBindingId>, sites: DropSites }
+    struct Remove<'a> {
+        dead: &'a HashSet<ReferenceBindingId>,
+        sites: &'a DropSites,
+        types: &'a mut inference::PreparationOccurrenceTyping,
+        assignment_outputs: &'a mut ScalarAssignmentTyping,
+        owners: &'a inference::ScalarAssignmentOwners,
+        source: &'a SourceIdentity,
+    }
     impl Walk for Remove<'_> {
         fn enter_item(&mut self, item: &mut ScalarBlockItem) {
             let span = match item {
                 ScalarBlockItem::LocalBinding(binding) if self.sites.bindings.get(&std::ptr::from_ref(binding))
                     .is_some_and(|(id, _, _)|self.dead.contains(id)) => binding.span,
                 ScalarBlockItem::Assignment(assignment) if self.sites.assignments.get(&std::ptr::from_ref(assignment))
-                    .is_some_and(|id|self.dead.contains(id)) => assignment.span,
+                    .is_some_and(|id|self.dead.contains(id)) => {
+                    self.types.forget_erased_module_assignment(assignment);
+                    self.assignment_outputs.forget_erased_assignment(
+                        self.source, self.owners.function_span(assignment.span), assignment,
+                    );
+                    assignment.span
+                },
                 _ => return,
             };
+            // Do not compact the Vec: surviving expressions still own
+            // typed occurrence entries at their original addresses.
             *item = ScalarBlockItem::Expression(empty_unit(span));
+            let ScalarBlockItem::Expression(expression) = item else { unreachable!() };
+            self.types.record_erased_unit(expression);
         }
     }
-    let mut removal = Remove { dead: &dead, sites };
-    for module in modules { removal.root(&mut module.items); }
+    for ((module, types), owners) in modules.iter_mut().zip(occurrence_types).zip(owners) {
+        Remove { dead: &dead, sites: &sites, types, owners,
+            assignment_outputs: &mut module.resolved_assignment_outputs, source: &module.source,
+        }.root(&mut module.items);
+    }
 }
 
 #[cfg(test)]

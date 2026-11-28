@@ -3408,21 +3408,21 @@ fn typecheck_scalar_project_with_build_proofs(
     let occurrence_typing = if diagnostics.is_empty() {
         record_project_overload_selections(&mut project, &overloads);
         let mut erase_contextual = !build_proofs.is_empty();
-        let occurrence_typing = project
+        let mut occurrence_typing = project
             .modules
             .iter_mut()
             .zip(inferences)
             .map(|(module, inference)| {
-                let (callable_outputs, occurrences) = inference.finish();
+                let (callable_outputs, mut occurrences) = inference.finish();
                 module.resolved_assignment_outputs = callable_outputs;
                 erase_contextual |= !occurrences.runtime_erased_directives.is_empty();
-                analysis_directive::erase_runtime(&mut module.items, &occurrences.runtime_erased_directives);
+                analysis_directive::erase_runtime(&mut module.items, &mut occurrences);
                 occurrences
             })
             .collect::<Vec<_>>();
         if erase_contextual && occurrence_typing.iter().any(|module| module.runtime_contextual_locals) {
             analysis_directive::erase_unused_contextual_state(
-                &mut project.modules, &occurrence_typing, &contextual_formals.names,
+                &mut project.modules, &mut occurrence_typing, &owners, &contextual_formals.names,
             );
         }
         occurrence_typing

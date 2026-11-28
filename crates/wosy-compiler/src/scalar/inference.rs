@@ -42,7 +42,7 @@ impl ScalarAssignmentOwners {
         }
     }
 
-    fn function_span(&self, assignment_span: ByteSpan) -> Option<ByteSpan> {
+    pub(super) fn function_span(&self, assignment_span: ByteSpan) -> Option<ByteSpan> {
         self.spans
             .iter()
             .find(|owner| {
@@ -68,6 +68,17 @@ impl ScalarAssignmentTyping {
     pub fn is_empty(&self) -> bool {
         self.assignments.is_empty()
     }
+    pub(super) fn forget_erased_assignment(
+        &mut self, source: &SourceIdentity, owner: Option<ByteSpan>, assignment: &ScalarAssignment,
+    ) {
+        let Some(function_span) = owner else { return; };
+        for (output_index, target) in assignment.targets.iter().enumerate() {
+            self.assignments.remove(&ResolvedAssignmentOutputId {
+                source: source.clone(), function_span, target_span: target.target_span, output_index,
+            });
+        }
+    }
+
     pub(super) fn as_map(&self) -> &HashMap<ResolvedAssignmentOutputId, ScalarType> {
         &self.assignments
     }
@@ -136,6 +147,25 @@ impl PreparationOccurrenceTyping {
             return None;
         }
         self.checker_directives.remove(&std::ptr::from_ref(expression))
+    }
+
+    /// A lowering-created empty Unit node has no authored typing visit.
+    /// Register it at the final, in-tree address, never at a temporary address.
+    pub(super) fn record_erased_unit(&mut self, expression: &ScalarExpression) {
+        debug_assert!(matches!(expression, ScalarExpression::Block(block)
+            if !block.unsafe_context && block.items.is_empty() && block.final_output_values.is_empty()));
+        let key = std::ptr::from_ref(expression);
+        self.expressions.insert(key, CheckedExpressionType { ty: ScalarType::Unit, contextual: false });
+        self.calls.remove(&key);
+        self.tail_conditional_outputs.remove(&key);
+        self.members.remove(&key);
+        self.literal_fields.remove(&key);
+        self.value_fields.remove(&key);
+        self.folded_expressions.remove(&key);
+    }
+
+    pub(super) fn forget_erased_module_assignment(&mut self, assignment: &ScalarAssignment) {
+        self.module_assignments.remove(&std::ptr::from_ref(assignment));
     }
 
     pub(super) fn checked_expression_type(

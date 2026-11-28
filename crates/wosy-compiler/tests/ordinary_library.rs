@@ -1098,7 +1098,8 @@ fn build_erases_dead_total_context_work_but_preserves_live_and_effectful_context
     let authored=blank.replace("fn {};", &format!("fn {{ {snippet} }};"));
     let live=authored.replace("core.require(", "if (core.context.credits!=2) { core.system_panic(); }; core.require(");
     let shared=authored.replace("core.context.credits=core.context.credits +@ 1;", "core.context.credits=bump(core.context.credits);");
-    assert_ne!(authored,live); assert_ne!(authored,shared);
+    let checked=authored.replace("core.context.credits +@ 1", "core.context.credits / count");
+    assert_ne!(authored,live); assert_ne!(authored,shared); assert_ne!(authored,checked);
     for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         let baseline=build_with_analysis_erasure(blank,target).unwrap();
         assert_eq!(build_with_analysis_erasure(&authored,target).unwrap(),baseline);
@@ -1107,5 +1108,50 @@ fn build_erases_dead_total_context_work_but_preserves_live_and_effectful_context
         let shared=build_with_analysis_erasure(&shared,target).unwrap();
         assert_ne!(shared,baseline); assert!(shared.contains("contextual") && shared.contains("call i32"), "{shared}");
         assert!(!shared.contains("logical"), "{shared}");
+        // A checked division that could trap is not dead proof work.
+        let checked=build_with_analysis_erasure(&checked,target).unwrap();
+        assert_ne!(checked,baseline); assert!(checked.contains("contextual"), "{checked}");
+    }
+}
+
+#[test]
+fn dead_context_swaps_only_its_own_occurrences_before_live_calls_and_assignments() {
+    use wosy_compiler::{derive_scalar_build_declarations_from_cst, ScalarBlockItem, ScalarExpression, ScalarItem};
+    let source=SourceIdentity::new("local".into(),"app".into(),"main.w".into(),"contextual-occurrences".into());
+    let code=r#"%%start
+        i32 tally=0;
+        unit(i32) add = fn(value) { tally=tally+value; };
+        unit() run = fn {
+            if (true) {
+                i32 core.context.discarded=1;
+                core.context.discarded=core.context.discarded +@ 2;
+                core.require(core.context.discarded==3,{.stdout="";.stderr="";.code=19;.files=[];});
+                add(5);
+                tally=tally+1;
+            };
+            add(7);
+        };
+        run();
+    %%end"#;
+    for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+        let parsed=parse_source(source.clone(),code.into(),&[]);
+        assert!(parsed.diagnostics.is_empty(),"{:?}",parsed.diagnostics);
+        let declarations=derive_scalar_build_declarations_from_cst(parsed.result.canonical_cst());
+        let prepared=prepare_scalar_project(vec![(declarations,vec![])],vec![source.clone()],ScalarPreparationInputs{target_layout}).unwrap();
+        let module=&prepared.project().modules[0];
+        assert_eq!(module.resolved_assignment_outputs.len(),2,"only the two actual tally stores remain");
+        let function=module.items.iter().find_map(|item| match item {
+            ScalarItem::Function(f) if f.name=="run"=>Some(f),_=>None,
+        }).unwrap();
+        let ScalarBlockItem::Expression(ScalarExpression::UnitIf {then_branch,..})=&function.body.items[0] else {panic!("ordinary conditional")};
+        assert!(matches!(then_branch.items.as_slice(),[
+            ScalarBlockItem::Expression(ScalarExpression::Block(install)),
+            ScalarBlockItem::Expression(ScalarExpression::Block(update)),
+            ScalarBlockItem::Expression(ScalarExpression::Block(require)),
+            ScalarBlockItem::Expression(ScalarExpression::Call {name,..}),
+            ScalarBlockItem::Assignment(_),
+        ] if [install,update,require].iter().all(|block|block.items.is_empty()) && name=="add"));
+        let validation=analyze_scalar_build(&prepared);
+        assert!(validation.diagnostics().is_empty(),"{:?}",validation.diagnostics());
     }
 }
