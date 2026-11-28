@@ -922,7 +922,7 @@ fn check_configured_opaque_builder_does_not_infer_no_escape_from_missing_exports
         unit(i32) checked = fn(value) {
             core.require(value < 4, {.stdout="independent";.stderr="";.code=27;.files=[];});
         };
-        unit(i32) fallback = fn(value) { };
+        i32(i32) fallback = fn(value) { value };
         unit((unit(i32)),i32) dispatch = fn(callback,input) { callback(input); };
         dispatch(checked,1);
     %%end"#;
