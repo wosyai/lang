@@ -24,7 +24,7 @@ def run(*args):
 
 with tempfile.TemporaryDirectory(prefix="projected-owner-", dir=ir_dir) as tmp:
     work = Path(tmp)
-    for row in ("direct", "moved", "ordinary", "composed", "recursive", "loan-only", "two-fields", "partial", "branch-partial", "indexed-partial", "lexical-retire", "ordinary-fallible"):
+    for row in ("direct", "moved", "ordinary", "composed", "recursive", "loan-only", "two-fields", "partial", "branch-partial", "indexed-partial", "lexical-retire", "ordinary-fallible", "projected-return"):
         mode = "two-fields" if row in ("partial", "branch-partial", "indexed-partial", "lexical-retire") else row
         runtime = fixtures / ("ordinary-fallible-returned-array.c" if row == "ordinary-fallible"
                               else "projected-owner-qualification.c")

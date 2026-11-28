@@ -129,16 +129,17 @@ pub(super) struct ProjectedOwnerEmitter<'ctx> {
     accesses: BTreeSet<usize>,
     borrows: BTreeSet<usize>,
     released: bool,
+    returned: bool,
 }
 
 impl<'ctx> ProjectedOwnerEmitter<'ctx> {
     pub(super) fn new(plan: ClosedProjectedOwner) -> Self {
         Self { plan, generated: BTreeMap::new(), vacant: BTreeSet::new(), fields: BTreeMap::new(), bindings: BTreeSet::new(),
-            replacements: BTreeSet::new(), accesses: BTreeSet::new(), borrows: BTreeSet::new(), released: false }
+            replacements: BTreeSet::new(), accesses: BTreeSet::new(), borrows: BTreeSet::new(), released: false, returned: false }
     }
 
     pub(super) fn finish(self) -> Result<(), String> {
-        if !self.released || !self.generated.is_empty() || !self.fields.is_empty() || !self.vacant.is_empty()
+        if !self.released || self.returned != self.plan.returning.is_some() || !self.generated.is_empty() || !self.fields.is_empty() || !self.vacant.is_empty()
             || self.bindings.len() != self.plan.bindings.len()
             || self.replacements.len() != self.plan.replacements.len()
             || self.accesses.len() != self.plan.accesses.len() || self.borrows.len() != self.plan.borrows.len()
@@ -198,7 +199,9 @@ pub(super) fn uses_ordinary_cleanup(plan: Option<&crate::scalar::ClosedBody>) ->
             && plan.releases.is_empty() && plan.input_releases.is_empty()
             && plan.checked_backing_producer.is_none() && plan.checked_backing_wrapper.is_none()
             && plan.checked_backing_consumer.is_none() && !plan.guarded_array_descriptor_leaf
-            && !plan.array_descriptor_identity && !plan.array_descriptor_return && plan.identity_relay.is_none()
+            && !plan.array_descriptor_identity
+            && (!plan.array_descriptor_return || plan.projected_array_return.is_some())
+            && plan.identity_relay.is_none()
             && plan.array_descriptor_forward.is_none() && plan.guarded_array_descriptor_forward.is_none()
             && plan.private_runtime_read_forward.is_none() && plan.borrowed_extent_forward.is_none())
 }
@@ -487,6 +490,40 @@ pub(super) fn capture_borrow<'ctx>(
         .ok_or("projected loan lacks a live owner pair")?;
     let pair = slot.current(context, state)?;
     if !pair.matches(state.target_layout, element) { return Err("projected loan changed signed extent domain".into()); }
+    state.projected_owner = Some(frame);
+    Ok(pair)
+}
+
+pub(super) fn capture_return<'ctx>(
+    _context: &'ctx Context, state: &mut EmitState<'ctx, '_>, block: &ScalarBlock,
+    result: &EmitValue<'ctx>, outputs: &crate::ScalarOutputSequence,
+) -> Result<ProjectedArrayPair<'ctx>, String> {
+    let nodes = state.body_call_nodes.ok_or("projected descriptor return lacks authored occurrences")?;
+    let mut frame = state.projected_owner.take().ok_or("projected descriptor return has no owner plan")?;
+    let returned = frame.plan.returning.as_ref().ok_or("projected descriptor lacks a typed result")?;
+    let element = frame.plan.elements.get(&returned.field).ok_or("projected return lacks element type")?;
+    let mut expressions = block.final_expressions();
+    let (expression, _) = expressions.next().ok_or("projected descriptor return lacks expression")?;
+    if !nodes.is_root_block(block) || expressions.next().is_some()
+        || nodes.expression_ordinal(expression) != Some(returned.ordinal)
+        || nodes.lexical_expression_binding(expression) != Some(&returned.owner)
+        || !matches!(outputs.outputs.as_slice(), [output] if matches!(&output.ty,
+            ScalarType::RuntimeArray { element: actual, .. } if actual.as_ref() == element))
+        || frame.returned
+    { return Err("projected descriptor return changed its resolved output".into()); }
+    let NamedPair { name, pair } = frame.generated.remove(&returned.owner)
+        .ok_or("projected descriptor return lost its detached owner")?;
+    let source = (returned.source.clone(), returned.field.clone());
+    if !frame.vacant.remove(&source) || frame.fields.remove(&source).is_none()
+        || !matches!(result, EmitValue::Basic(BasicValueEnum::PointerValue(backing)) if *backing == pair.backing)
+        || !matches!(state.storage.get(&name), Some((backing, ScalarType::RuntimeArray { element: actual, .. }))
+            if *backing == pair.backing && actual.as_ref() == element)
+        || !pair.matches(state.target_layout, element)
+        // emit_project_final_outputs has already recorded this exact lexical
+        // owner's transfer; root cleanup must never free it a second time.
+        || state.runtime_array_owners.get(&name) != Some(&false)
+    { return Err("projected descriptor return did not carry its exact moved backing".into()); }
+    frame.returned = true;
     state.projected_owner = Some(frame);
     Ok(pair)
 }

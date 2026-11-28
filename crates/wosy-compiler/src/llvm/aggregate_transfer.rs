@@ -992,9 +992,11 @@ pub(super) fn definition_type<'ctx>(
         };
         let forward = plan.guarded_array_descriptor_forward.is_some();
         let choice = plan.guarded_array_descriptor_producer_choice.is_some();
+        let projected = plan.projected_array_return.is_some();
         if (forward && choice)
+            || (projected && (forward || choice || plan.literal_array.is_some()))
             || ((forward || choice) && (parameters.as_slice() != [ScalarType::U64] || plan.literal_array.is_some()))
-            || (!(forward || choice) && !matches!(plan.literal_array, Some(ClosedLiteralArray::FreshLeaf { .. })))
+            || (!(forward || choice || projected) && !matches!(plan.literal_array, Some(ClosedLiteralArray::FreshLeaf { .. })))
             || !matches!(outputs.outputs.as_slice(), [crate::ScalarOutput { ty: ScalarType::RuntimeArray { .. }, .. }])
             || !dynamic_return_outputs(function.span, cfg).is_empty()
         {
@@ -2770,6 +2772,18 @@ pub(super) fn commit_return<'ctx>(
     result: &EmitValue<'ctx>,
     outputs: &crate::ScalarOutputSequence,
 ) -> Result<(), String> {
+    if state.aggregate.as_ref().is_some_and(|frame| frame.plan.projected_array_return.is_some()) {
+        let pair = super::projected_owner::capture_return(context, state, block, result, outputs)?;
+        let descriptor = array_descriptor_type(context);
+        let value = state.builder.build_insert_value(descriptor.get_undef(), pair.backing(), 0, "projected_return_backing")
+            .map_err(builder_error)?.into_struct_value();
+        let value = state.builder.build_insert_value(value, pair.extent(), 1, "projected_return_extent")
+            .map_err(builder_error)?.into_struct_value();
+        if state.aggregate.as_mut().expect("projected descriptor return").array_descriptor_result.replace(value).is_some() {
+            return Err("duplicate projected descriptor return".into());
+        }
+        return Ok(());
+    }
     let Some(aggregate) = &mut state.aggregate else {
         return Ok(());
     };

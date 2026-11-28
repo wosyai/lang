@@ -3534,6 +3534,7 @@ pub(crate) struct ClosedBody {
     pub(crate) literal_array: Option<ClosedLiteralArray>,
     pub(crate) replacement_extent_observation: Option<usize>,
     pub(crate) array_descriptor_return: bool,
+    pub(crate) projected_array_return: Option<crate::scalar::control::ClosedProjectedOwner>,
     pub(crate) guarded_array_descriptor_leaf: bool,
     pub(crate) guarded_array_descriptor_forward: Option<usize>,
     pub(crate) guarded_array_descriptor_producer_choice: Option<usize>,
@@ -7682,6 +7683,7 @@ fn closed_aggregates<'a>(
     module_at: impl Fn(usize) -> Option<ModuleInput<'a>>,
     result_at: impl Fn(BodyKey, &'a ScalarFunction) -> Option<(Option<&'a AggregateFlowResult>, &'a ScalarReferenceCfg)>,
     initializers: impl Iterator<Item = &'a ModuleInitializationRegion> + Clone,
+    projected_returns: &BTreeMap<BodyKey, crate::scalar::control::ClosedProjectedOwner>,
 ) -> Result<ClosedAggregates, String> {
     let mut ordinary = OrdinaryCohorts::default();
     let mut bodies = BTreeMap::new();
@@ -8386,6 +8388,7 @@ fn closed_aggregates<'a>(
     #[derive(Clone, Copy)]
     enum GuardedArrayRoute {
         Fresh(ClosedLiteralArray),
+        Projected,
         Forward(OccurrenceOrdinal),
         Choice(OccurrenceOrdinal),
     }
@@ -8422,6 +8425,11 @@ fn closed_aggregates<'a>(
             })();
             return (allocation.extent == FreshArrayExtent::Formal)
                 .then_some((GuardedArrayRoute::Fresh(route), Vec::new(), &output.ty, signed));
+        }
+        if let Some(plan) = projected_returns.get(&target) {
+            let returned = plan.returning.as_ref()?;
+            let element = plan.elements.get(&returned.field)?;
+            return Some((GuardedArrayRoute::Projected, Vec::new(), &output.ty, Some(element)));
         }
         let root = sites.structure.blocks.get(sites.structure.root.0)?;
         let [item] = root.items.as_slice() else { return None; };
@@ -8479,6 +8487,9 @@ fn closed_aggregates<'a>(
     let mut ready = Vec::new();
     let mut groups = Vec::new();
     let mut groups_by_target = BTreeMap::<BodyKey, Vec<usize>>::new();
+    let guarded_targets = guarded_array_requests.iter().map(|(_, cfg, point, _)|
+        target_body(&declarations, cfg, *point).ok_or_else(invalid)).collect::<Result<Vec<_>, _>>()?;
+    let mut descriptor_children = BTreeMap::new();
     let mut pending = guarded_array_requests.into_iter().map(|(caller, cfg, point, occurrence)|
         Ok((target_body(&declarations, cfg, point).ok_or_else(invalid)?, (caller, occurrence.0), None)))
         .collect::<Result<Vec<_>, String>>()?;
@@ -8523,17 +8534,33 @@ fn closed_aggregates<'a>(
         ordinary.transport_uses.entry(target).or_insert_with(|| Some(Vec::new()));
         guarded_array_cohorts.insert(target, (route, ty, BTreeSet::from([incoming])));
         if dependencies.is_empty() {
-            if !matches!(route, GuardedArrayRoute::Fresh(_)) { return Err(invalid()); }
+            if !matches!(route, GuardedArrayRoute::Fresh(_) | GuardedArrayRoute::Projected) { return Err(invalid()); }
             if let Some(element) = signed {
                 signed_descriptor_sources.insert(target, element);
             }
             ready.push(target);
         } else {
             unresolved.insert(target, dependencies.len());
+            if !projected_returns.is_empty() {
+                descriptor_children.insert(target, dependencies.iter().map(|(child, _)| *child).collect::<Vec<_>>());
+            }
             for (child, occurrence) in dependencies {
                 waiting.entry(child).or_default().push(target);
                 pending.push((child, (target, occurrence.0), Some(ty)));
             }
+        }
+    }
+    if !projected_returns.is_empty() {
+        let mut guarded = guarded_targets;
+        let mut seen = BTreeSet::new();
+        while let Some(target) = guarded.pop() {
+            if !seen.insert(target) { continue; }
+            if guarded_array_cohorts.get(&target).is_some_and(|(route, ..)|
+                matches!(route, GuardedArrayRoute::Projected))
+            {
+                return Err("fallible receiver cannot use an ordinary projected result producer".into());
+            }
+            guarded.extend(descriptor_children.get(&target).into_iter().flatten().copied());
         }
     }
     // Only fresh leaves seed completion. A relay/selection is authorized
@@ -8964,10 +8991,10 @@ fn closed_aggregates<'a>(
             result.bodies.entry(body).or_default().ordinary_fallible_inline_roots.insert(ordinal);
         }
         install_literal_array_plans(&literal_array_callers, &bodies, &declarations, &mut result);
-        for (&target, (route, _, callers)) in &guarded_array_cohorts {
-            let signed = reservations.target_layout.zip(signed_descriptor_sources.get(&target))
+        for (&target_key, (route, _, callers)) in &guarded_array_cohorts {
+            let signed = reservations.target_layout.zip(signed_descriptor_sources.get(&target_key))
                 .map(|(layout, element)| (layout, (*element).clone()));
-            let target = result.bodies.entry(target).or_default();
+            let target = result.bodies.entry(target_key).or_default();
             target.signed_array_descriptor_result = signed.clone();
             if target.array_descriptor_identity {
                 return Err("conflicting guarded owned array producer plan".into());
@@ -8979,6 +9006,10 @@ fn closed_aggregates<'a>(
                     }
                     target.literal_array = Some(route);
                     target.guarded_array_descriptor_leaf = true;
+                }
+                GuardedArrayRoute::Projected => {
+                    target.projected_array_return = Some(projected_returns.get(&target_key)
+                        .ok_or("missing projected descriptor producer proof")?.clone());
                 }
                 GuardedArrayRoute::Forward(call) => {
                     if target.literal_array.is_some() { return Err("conflicting guarded owned array relay plan".into()); }
@@ -11762,6 +11793,7 @@ pub(in crate::scalar) fn close_installed(
         |module| (module == 0).then_some(ModuleInput { source: &program.source, items: &program.items, structs: &program.structs, calls }),
         |(_, item, arm), function| Some((facts.0.get(&(item, arm)), &function.reference_cfg)),
         std::iter::once(&calls.initialization),
+        &BTreeMap::new(),
     )
 }
 
@@ -11771,7 +11803,36 @@ impl ProjectReferenceResults {
         project: &ScalarProject,
         calls: &ProjectCallSiteResults,
         reservations: &AggregateReservations,
+        enable_projected_returns: bool,
     ) -> Result<ClosedAggregates, String> {
+        let mut projected_returns = BTreeMap::new();
+        if enable_projected_returns && reservations.checked_access {
+            for (&key @ (module, item, arm), &ordinary) in &reservations.bodies {
+                if !ordinary || arm.is_some() { continue; }
+                let Some(ScalarItem::Function(function)) = project.modules.get(module).and_then(|row| row.items.get(item))
+                    else { continue; };
+                if !crate::scalar::typecheck::is_module_private_name(&function.name)
+                    || function.body.unsafe_context || !function.generic_parameters.is_empty() || !function.overload_arms.is_empty()
+                { continue; }
+                let ScalarType::Callable { parameters, outputs } = &function.signature else { continue; };
+                if parameters.as_slice() != [ScalarType::U64]
+                    || !matches!(outputs.outputs.as_slice(), [output] if matches!(output.ty, ScalarType::RuntimeArray { .. }))
+                { continue; }
+                let Some(sites) = calls.modules.get(module).and_then(|sites| sites.as_ref().ok())
+                    .and_then(|sites| sites.function_body(item, None)) else { continue; };
+                if !sites.declared_unsafe_calls.is_empty() { continue; }
+                let Some(root) = sites.structure.blocks.get(sites.structure.root.0) else { continue; };
+                let mut outputs = root.final_outputs();
+                let Some(output) = outputs.next().filter(|slot| slot.output == 0) else { continue; };
+                if outputs.next().is_some() { continue; }
+                let Some(query) = self.projected_array_extents(module, item, None) else { continue; };
+                let Some(field) = query.detached_return_field(output.expression) else { continue; };
+                let Some(lanes) = crate::scalar::static_calls::projected_fields(project, field) else { continue; };
+                if let Some(plan) = query.closed_returned_owner(&lanes, output.expression) {
+                    projected_returns.insert(key, plan);
+                }
+            }
+        }
         closed_aggregates(
             reservations,
             |module| {
@@ -11781,6 +11842,7 @@ impl ProjectReferenceResults {
             },
             |(module, item, arm), _| self.function_result(module, item, arm).map(|result| (Some(&result.aggregate), &result.cfg)),
             reservations.modules.iter().filter_map(|module| calls.modules.get(*module)?.as_ref().ok().map(|module| &module.initialization)),
+            &projected_returns,
         )
     }
 }

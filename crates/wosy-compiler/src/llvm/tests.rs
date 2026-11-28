@@ -20821,3 +20821,86 @@ define i64 @wosy_ordinary_fallible(i64 %count, i64 %start) {{
         }
     }
 }
+
+#[test]
+fn projected_owner_returns_detached_backing_and_extent_to_exact_ordinary_receiver() {
+    use inkwell::{memory_buffer::MemoryBuffer, values::{CallSiteValue, InstructionOpcode}};
+    let source = SourceIdentity::new(
+        "project".into(), "workbench".into(), "src/projected-owner-returned.w".into(), "r1".into(),
+    );
+    let text = include_str!("../../tests/fixtures/projected-owner-returned.w");
+    let guarded = text.replace("u64[] held = _extract(count);
+    held[index] = 97;
+    held[index]",
+        "u64[] held =? _extract(count);
+    if (&held == null) { 0 } else { held[index] = 97; held[index] }");
+    assert_ne!(guarded, text);
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        for (fallible, authored) in [(false, text), (true, guarded.as_str())] {
+            let parsed = parse_source(source.clone(), authored.to_owned(), &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            let prepared = crate::prepare_scalar_project_with_access(
+                vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
+                vec![source.clone()], ScalarPreparationInputs { target_layout: layout },
+                Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+            ).unwrap_or_else(|failure| panic!("{:?}", failure.diagnostics));
+            let mut checked = analyze_scalar_build(&prepared);
+            assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
+            checked.enable_projected_owner_lowering();
+            let emitted = emit_scalar_build_project_llvm(&checked);
+            if fallible {
+                let error = match emitted {
+                    Err(error) => error,
+                    Ok(_) => panic!("ordinary projected allocation must not silently become fallible"),
+                };
+                assert_eq!(error, "fallible receiver cannot use an ordinary projected result producer");
+                continue;
+            }
+            let ir = emitted.unwrap().to_text();
+            let context = Context::create();
+            let module = context.create_module_from_ir(
+                MemoryBuffer::create_from_memory_range_copy(ir.as_bytes(), "detached projected result"),
+            ).unwrap();
+            module.verify().unwrap();
+            let symbol = project_function_name(&source, "observe");
+            let extract = module.get_function(&project_function_name(&source, "_extract")).unwrap();
+            let observe = module.get_function(&symbol).unwrap();
+            let alloc = module.get_function(super::CORE_ALLOC_SYMBOL).unwrap();
+            let free = module.get_function(super::CORE_FREE_SYMBOL).unwrap();
+            let helper = prepared.checked_access().unwrap();
+            let bounds = module.get_function(&project_function_name(&helper.source, &helper.in_extent)).unwrap();
+            fn calls<'ctx>(
+                body: inkwell::values::FunctionValue<'ctx>,
+                target: inkwell::values::FunctionValue<'ctx>,
+            ) -> Vec<inkwell::values::InstructionValue<'ctx>> {
+                body.get_basic_blocks().into_iter().flat_map(|block|
+                    std::iter::successors(block.get_first_instruction(), |instruction| instruction.get_next_instruction()))
+                    .filter(|&instruction| CallSiteValue::try_from(instruction).ok()
+                        .is_some_and(|call| call.get_called_fn_value() == Some(target))).collect()
+            }
+            assert_eq!(calls(extract, alloc).len(), 1);
+            assert!(calls(extract, free).is_empty(), "callee transfers, not retires, its exact backing");
+            assert!(calls(observe, alloc).is_empty(), "receiving the pair does not allocate again");
+            assert_eq!(calls(observe, free).len(), 1);
+            assert!(extract.get_type().get_return_type().unwrap().is_struct_type());
+            let [producer] = calls(observe, extract).try_into().unwrap();
+            let guards = calls(observe, bounds);
+            assert_eq!(guards.len(), 2);
+            for guard in guards {
+                let count = known_field_operand(guard, 1).unwrap().as_instruction_value().unwrap();
+                assert_eq!(count.get_opcode(), InstructionOpcode::ExtractValue);
+                assert_eq!(known_field_operand(count, 0).unwrap().as_instruction_value(), Some(producer));
+            }
+            if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
+                let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+                let adapter = format!(r#"
+define i64 @wosy_projected_return(i64 %count, i64 %index) {{
+    %value = call i64 @{symbol}(i64 %count, i64 %index)
+    ret i64 %value
+}}
+"#);
+                write_projected_owner_qualification(out, target, "projected-return", &ir, &adapter);
+            }
+        }
+    }
+}

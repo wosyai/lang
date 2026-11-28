@@ -5,7 +5,7 @@ static _Alignas(64) u64 pool[3][capacity];
 static const u64 untouched = 0xbad0cafeULL;
 static unsigned allocations, releases, live, peak, expected_allocations;
 static unsigned counts[3], origin, index, confirm;
-#if defined(COMPOSED) || defined(RECURSIVE) || defined(LOAN_ONLY) || defined(TWO_FIELDS)
+#if defined(COMPOSED) || defined(RECURSIVE) || defined(LOAN_ONLY) || defined(TWO_FIELDS) || defined(PROJECTED_RETURN)
 static u64 expected_cells[3][capacity];
 #endif
 
@@ -35,7 +35,7 @@ void __wosy_core_free(void *pointer) {
     ensure(id < allocations && pointer == pool[id]);
     for (unsigned i = 0; i < capacity; ++i) {
         u64 expected = untouched;
-#if defined(COMPOSED) || defined(RECURSIVE) || defined(LOAN_ONLY) || defined(TWO_FIELDS)
+#if defined(COMPOSED) || defined(RECURSIVE) || defined(LOAN_ONLY) || defined(TWO_FIELDS) || defined(PROJECTED_RETURN)
         expected = expected_cells[id][i];
 #elif defined(ORDINARY)
         if (i == index) expected = 7;
@@ -73,7 +73,19 @@ static void end(void) {
 #endif
 }
 
-#ifdef TWO_FIELDS
+#ifdef PROJECTED_RETURN
+extern u64 wosy_projected_return(u64 length, u64 index);
+
+static void returned(unsigned count, unsigned index) {
+    ensure(index < count);
+    begin(count, 0, 1);
+    for (unsigned i = 0; i < capacity; ++i)
+        expected_cells[0][i] = i < count ? i : untouched;
+    expected_cells[0][index] = 97;
+    ensure(wosy_projected_return(count, index) == 97);
+    end();
+}
+#elif defined(TWO_FIELDS)
 extern void wosy_two_fields(int change, u64 left, u64 right, u64 fresh, u64 i, u64 j, u64 sentinel);
 
 static void fields(int change, unsigned left, unsigned right, unsigned fresh, unsigned i, unsigned j) {
@@ -176,7 +188,11 @@ static void qualified(int take, unsigned first, unsigned second, unsigned source
 #endif
 
 int check(void) {
-#ifdef TWO_FIELDS
+#ifdef PROJECTED_RETURN
+    returned(3, 2);
+    returned(12, 10);
+    returned(7, 6);
+#elif defined(TWO_FIELDS)
     fields(0, 4, 9, 8, 3, 7);
     fields(0, 9, 4, 5, 8, 2);
     fields(1, 4, 6, 10, 9, 5);

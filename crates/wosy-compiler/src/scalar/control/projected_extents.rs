@@ -76,6 +76,17 @@ pub(crate) struct EmittableProjectedBorrow {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct EmittableProjectedReturn {
+    pub(crate) owner: ReferenceBindingId,
+    pub(crate) source: ReferenceBindingId,
+    pub(crate) field: ScalarStructFieldId,
+    pub(crate) ordinal: usize,
+    read: CfgPointId,
+    moved: CfgPointId,
+    output: CfgPointId,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct ClosedProjectedOwner {
     pub(crate) bindings: HashMap<(usize, usize, usize), Vec<EmittableProjectedBindingEvent>>,
     pub(crate) replacements: HashMap<usize, EmittableProjectedReplacement>,
@@ -83,6 +94,7 @@ pub(crate) struct ClosedProjectedOwner {
     pub(crate) borrows: HashMap<usize, EmittableProjectedBorrow>,
     pub(crate) elements: BTreeMap<ScalarStructFieldId, ScalarType>,
     pub(crate) releases: Vec<(ReferenceBindingId, ScalarStructFieldId)>,
+    pub(crate) returning: Option<EmittableProjectedReturn>,
     pub(crate) detached_releases: BTreeMap<ScalarStructFieldId, ReferenceBindingId>,
 }
 
@@ -394,9 +406,48 @@ impl<'a> ProjectedExtents<'a> {
         &self, lanes: &BTreeMap<ScalarStructFieldId, ScalarType>,
         borrows: HashMap<usize, EmittableProjectedBorrow>,
     ) -> Option<ClosedProjectedOwner> {
+        self.closed_owners_with_return(lanes, borrows, None)
+    }
+
+    pub(in crate::scalar) fn detached_return_field(&self, ordinal: OccurrenceOrdinal) -> Option<&ScalarStructFieldId> {
+        let &read = self.facts.evaluations.get(&ordinal)?;
+        let CfgPointKind::Read { binding } = &self.cfg.points.get(read.0)?.kind else { return None; };
+        self.facts.detached_projected_arrays.get(binding).map(|(_, field)| field)
+    }
+
+    pub(in crate::scalar) fn closed_returned_owner(
+        &self, lanes: &BTreeMap<ScalarStructFieldId, ScalarType>, ordinal: OccurrenceOrdinal,
+    ) -> Option<ClosedProjectedOwner> {
+        use CfgPointKind as K;
+        let &read = self.facts.evaluations.get(&ordinal)?;
+        let K::Read { binding } = &self.cfg.points.get(read.0)?.kind else { return None; };
+        let (source, field) = self.facts.detached_projected_arrays.get(binding)?;
+        if !lanes.contains_key(field) { return None; }
+        let moved = point_of_exact_move(self.cfg, read)?;
+        let [output] = self.cfg.points.get(moved.0)?.successors.as_slice() else { return None; };
+        if !matches!(self.cfg.points.get(output.0)?.kind,
+            K::ReturnOutput { output: 0, value_point, checked: false } if value_point == read)
+        { return None; }
+        self.closed_owners_with_return(lanes, HashMap::new(), Some(EmittableProjectedReturn {
+            owner: binding.clone(), source: source.clone(), field: field.clone(),
+            ordinal: ordinal.0, read, moved, output: *output,
+        }))
+    }
+
+    fn closed_owners_with_return(
+        &self, lanes: &BTreeMap<ScalarStructFieldId, ScalarType>,
+        borrows: HashMap<usize, EmittableProjectedBorrow>, returning: Option<EmittableProjectedReturn>,
+    ) -> Option<ClosedProjectedOwner> {
         use CfgPointKind as K;
         use ProjectedOwnerTransition as T;
-        let exit = self.cfg.points.last()?.id;
+        let exit = if let Some(returned) = &returning {
+            let [exit] = self.cfg.points.get(returned.output.0)?.successors.as_slice() else { return None; };
+            let last = self.cfg.points.last()?;
+            if !matches!(last.kind, K::Return) || self.cfg.points.get(exit.0)?.successors.as_slice() != [last.id] {
+                return None;
+            }
+            *exit
+        } else { self.cfg.points.last()?.id };
         if !matches!(self.cfg.points.get(exit.0)?.kind, K::ScopeExit) { return None; }
         let mut neutral = BTreeSet::new();
         let mut typed_effects = BTreeSet::new();
@@ -427,6 +478,7 @@ impl<'a> ProjectedExtents<'a> {
         let mut bindings: HashMap<_, Vec<EmittableProjectedBindingEvent>> = HashMap::new();
         let mut replacements = HashMap::new();
         let mut releases = Vec::new();
+        let mut terminal_owners = BTreeSet::new();
         let mut detached_releases = BTreeMap::new();
         let mut owners = BTreeSet::new();
         let mut transfers = BTreeSet::new();
@@ -451,14 +503,25 @@ impl<'a> ProjectedExtents<'a> {
                 roots.push(Probe::Before(loan.issuance, &loan.owner, fields));
                 anchors.push(&loan.owner);
             }
+            let field_return = returning.as_ref().filter(|output| &output.field == field);
+            if let Some(result) = field_return {
+                anchors.push(&result.source);
+                roots.push(Probe::Before(result.read, &result.owner, &[]));
+                transfers.insert(result.moved);
+            }
             let retired = self.retirement_owner(exit, field, anchors)?;
-            roots.push(Probe::Before(exit, retired, fields));
+            if let Some(result) = field_return {
+                if retired != &result.source { return None; }
+            } else {
+                roots.push(Probe::Before(exit, retired, fields));
+            }
             let transitions = self.closed_lineage(roots, &neutral, &mut crossed_births, &mut crossed_detaches)?;
-            let (retirements, detached_exit) = self.verify_closed_owner_flow(&transitions, exit, retired, field, &borrows)?;
+            let (retirements, detached_exit) = self.verify_closed_owner_flow(&transitions, exit, retired, field, &borrows, field_return)?;
             if let Some(detached) = detached_exit {
                 detached_releases.insert(field.clone(), detached);
             }
-            releases.push((retired.clone(), field.clone()));
+            terminal_owners.insert(retired.clone());
+            if field_return.is_none() { releases.push((retired.clone(), field.clone())); }
             let mut lane_binds = 0;
             for (&(block, item, position), definition) in &self.facts.definitions {
                 let bind = match *definition {
@@ -511,8 +574,7 @@ impl<'a> ProjectedExtents<'a> {
             }
             if lane_binds + lane_replacements != transitions.len() { return None; }
         }
-        let terminal = &releases.first()?.0;
-        if releases.iter().any(|(owner, _)| owner != terminal) || !crossed_births.is_subset(&births)
+        if terminal_owners.len() != 1 || !crossed_births.is_subset(&births)
             || !crossed_detaches.is_subset(&exact_detaches)
         { return None; }
         for events in bindings.values() {
@@ -548,6 +610,8 @@ impl<'a> ProjectedExtents<'a> {
                     if !self.facts.projected_array_accesses.contains_key(&point.id)
                         && !point_of_exact_move(self.cfg, point.id).is_some_and(|moved| exact_detaches.contains(&moved))
                     { return None; },
+                K::ReturnOutput { .. } if returning.as_ref().is_some_and(|result| result.output == point.id) => {},
+                K::Return if returning.is_some() && point.successors.is_empty() => {},
                 K::Call { .. } | K::Borrow { .. } if typed_effects.contains(&point.id) => {},
                 K::Call { .. } | K::AssignThrough { .. } | K::MoveThrough { .. }
                 | K::DeferredMoveThrough { .. } | K::DeferredArrayElement { .. }
@@ -559,13 +623,14 @@ impl<'a> ProjectedExtents<'a> {
             }
         }
         Some(ClosedProjectedOwner { bindings, replacements, accesses, borrows,
-            elements: lanes.clone(), releases, detached_releases })
+            elements: lanes.clone(), releases, returning, detached_releases })
     }
 
     fn verify_closed_owner_flow(
         &self, transitions: &BTreeMap<CfgPointId, ProjectedOwnerTransition<'_>>,
         release: CfgPointId, released_owner: &ReferenceBindingId, field: &ScalarStructFieldId,
         borrows: &HashMap<usize, EmittableProjectedBorrow>,
+        returning: Option<&EmittableProjectedReturn>,
     ) -> Option<(BTreeMap<CfgPointId, bool>, Option<ReferenceBindingId>)> {
         use CfgPointKind as K;
         use ProjectedOwnerTransition as Transition;
@@ -575,6 +640,7 @@ impl<'a> ProjectedExtents<'a> {
             pending: std::collections::BTreeSet<CfgPointId>,
             loan_until: Option<CfgPointId>,
             vacant: BTreeSet<&'a ReferenceBindingId>,
+            transferred_result: bool,
         }
         let mut moves = BTreeMap::new();
         let mut retirements = BTreeMap::new();
@@ -595,6 +661,12 @@ impl<'a> ProjectedExtents<'a> {
         *entries.first_mut()? = Some(Live::default());
         for point in &self.cfg.points {
             let mut live = entries.get_mut(point.id.0)?.take()?;
+            if let Some(result) = returning.filter(|result| result.moved == point.id) {
+                if live.loan_until.is_some() || !live.pending.is_empty() || live.transferred_result
+                    || live.owners.remove(&result.owner) != Some(false) || !live.vacant.remove(&result.source)
+                { return None; }
+                live.transferred_result = true;
+            }
             if let Some((source, projected, detach)) = moves.get(&point.id) {
                 if live.loan_until.is_some() { return None; }
                 if live.owners.remove(source) != Some(*projected) || !live.pending.insert(point.id)
@@ -645,7 +717,8 @@ impl<'a> ProjectedExtents<'a> {
             if live.loan_until.is_some() && point.successors.len() != 1 { return None; }
             if matches!(point.kind, K::ScopeExit) {
                 if !live.pending.is_empty() || live.loan_until.is_some() { return None; }
-                if point.id == release {
+                if point.id == release && returning.is_some() && !live.transferred_result { return None; }
+                if point.id == release && returning.is_none() {
                     match live.owners.remove(released_owner) {
                         Some(true) => {},
                         None if live.vacant.remove(released_owner) => {

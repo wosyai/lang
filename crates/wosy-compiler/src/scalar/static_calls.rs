@@ -585,7 +585,7 @@ impl<'a> ScalarBuildValidation<'a> {
 
 
     pub(crate) fn aggregate(&self, reservations: &AggregateReservations) -> Result<ClosedAggregates, String> {
-        let mut result = self.results.closed_aggregates(&self.prepared.project, &self.prepared.calls, reservations)?;
+        let mut result = self.results.closed_aggregates(&self.prepared.project, &self.prepared.calls, reservations, self.projected_owner_lowering_enabled())?;
         result.install_private_runtime_reads(&self.private_runtime_reads, reservations)?;
         Ok(result)
     }
