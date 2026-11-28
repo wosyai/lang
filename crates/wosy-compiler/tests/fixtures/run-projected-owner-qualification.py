@@ -1,0 +1,44 @@
+"""Run the benign projected-owner IR artifacts with the pinned Linux LLVM tools.
+
+First create an output directory and set WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR
+to it while running the two llvm::tests::projected_owner_ Rust checks. Then pass
+that directory and the existing .wosy-toolchain directory to this script.
+"""
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+ir_dir, toolchain = (Path(arg).resolve(strict=True) for arg in sys.argv[1:3])
+runtime = Path(__file__).with_name("projected-owner-qualification.c").resolve(strict=True)
+llvm = toolchain / "llvm/usr"
+clang = llvm / "bin/clang-18"
+link = llvm / "bin/wasm-ld-18"
+env = os.environ | {"LD_LIBRARY_PATH": str(llvm / "lib/x86_64-linux-gnu")}
+
+
+def run(*args):
+    subprocess.run(list(map(str, args)), check=True, env=env)
+
+
+with tempfile.TemporaryDirectory(prefix="projected-owner-", dir=ir_dir) as tmp:
+    work = Path(tmp)
+    for row in ("direct", "moved", "ordinary"):
+        flags = ("-DORDINARY",) if row == "ordinary" else ()
+        native = work / "check-native"
+        run(clang, "-O0", *flags, runtime, ir_dir / f"native64-{row}.ll", "-o", native)
+        run(native)
+        print(f"Native64 {row}: expected values, sizes, retirements and pool sentinels", flush=True)
+
+        target = "--target=wasm32-unknown-wasi"
+        authored, stub, wasm = work / "wosy.o", work / "trace.o", work / "check.wasm"
+        run(clang, target, "-O0", "-c", ir_dir / f"wasm32-{row}.ll", "-o", authored)
+        run(clang, target, "-O0", "-DWASI", "-ffreestanding", *flags, "-c", runtime, "-o", stub)
+        run(link, "--no-entry", "--export=check", authored, stub, "-o", wasm)
+        run("node", "--input-type=module", "-e", """
+import fs from "node:fs";
+const {instance:{exports:e}} = await WebAssembly.instantiate(fs.readFileSync(process.argv[1]));
+if (e.check() !== 0) throw new Error("projected-owner qualification failed");
+""", wasm)
+        print(f"Wasm32 {row}: expected values, sizes, retirements and pool sentinels", flush=True)

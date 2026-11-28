@@ -19945,27 +19945,18 @@ fn projected_owner_checked_lowering_keeps_one_pair_for_access_and_lexical_cleanu
     );
     for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         for moved in [false, true] {
-            let binding = if moved {
-                "Envelope initial = { .storage = original; .stamp = 7; }; Envelope local = initial;"
+            let direct = include_str!("../../tests/fixtures/projected-owner-qualification.w");
+            let text = if moved {
+                let text = direct.replacen(
+                    "Envelope local = { .storage = original; .stamp = 7; };",
+                    "Envelope initial = { .storage = original; .stamp = 7; }; Envelope local = initial;",
+                    1,
+                );
+                assert_ne!(text, direct, "the staged block must exercise a whole aggregate move");
+                text
             } else {
-                "Envelope local = { .storage = original; .stamp = 7; };"
+                direct.to_owned()
             };
-            let text = format!("%%start
-struct Envelope {{ u64[] storage; u64 stamp; }}
-u64(u64) factory = fn(i) {{ i }};
-unit(bool,u64,u64,u64) inspect = fn(take, first, second, index) {{
-    u64[] original = [factory; first];
-    {binding}
-    u64 sample = local.storage[index];
-    if (take) {{
-        u64[] replacement = [factory; second];
-        local.storage = replacement;
-    }} else {{}};
-    local.storage[index] = sample;
-    u64 final_value = local.storage[index];
-    final_value;
-}};
-%%end");
             let parsed = parse_source(source.clone(), text, &[]);
             assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
             let prepared = crate::prepare_scalar_project_with_access(
@@ -20030,18 +20021,33 @@ unit(bool,u64,u64,u64) inspect = fn(take, first, second, index) {{
             }
             assert_eq!(calls(free).len(), 2, "one prior field and one final field retirement");
             let checks = calls(bounds);
-            assert_eq!(checks.len(), 3, "one stdlib helper per authored indexed operation");
-            for guard in checks {
+            assert_eq!(checks.len(), 4, "one stdlib helper per authored indexed operation");
+            for (guard, formal) in checks.into_iter().zip([3, 4, 4, 5]) {
+                let selector = known_field_operand(guard, 0).unwrap().as_instruction_value().unwrap();
+                assert_eq!(selector.get_opcode(), InstructionOpcode::Load);
+                assert_eq!(
+                    known_field_stored_value(&instructions, known_field_operand(selector, 0).unwrap()),
+                    inspect.get_nth_param(formal),
+                    "the shipped helper sees the original selector",
+                );
                 let count = known_field_operand(guard, 1).unwrap().as_instruction_value().unwrap();
                 assert_eq!(count.get_opcode(), InstructionOpcode::ExtractValue);
                 let pair = known_field_operand(count, 0).unwrap().as_instruction_value().unwrap();
                 assert_eq!(pair.get_opcode(), InstructionOpcode::Load);
                 assert_eq!(known_field_operand(pair, 0), Some(pair_slot), "access loads the joined pair");
-                assert!(std::iter::successors(guard.get_next_instruction(), |instruction| instruction.get_next_instruction())
-                    .any(|instruction| instruction.get_opcode() == InstructionOpcode::GetElementPtr
-                        && known_field_operand(instruction, 0).and_then(|value| value.as_instruction_value())
+                let address = std::iter::successors(guard.get_next_instruction(), |instruction| instruction.get_next_instruction())
+                    .find(|instruction| instruction.get_opcode() == InstructionOpcode::GetElementPtr
+                        && known_field_operand(*instruction, 0).and_then(|value| value.as_instruction_value())
                             .is_some_and(|backing| backing.get_opcode() == InstructionOpcode::ExtractValue
-                                && known_field_operand(backing, 0) == known_field_operand(count, 0))));
+                                && known_field_operand(backing, 0) == known_field_operand(count, 0)))
+                    .expect("checked address uses the same backing/count pair");
+                let address_index = known_field_operand(address, 1).unwrap().as_instruction_value().unwrap();
+                if layout == ScalarTargetLayout::WASM32 {
+                    assert_eq!(address_index.get_opcode(), InstructionOpcode::Trunc);
+                    assert_eq!(known_field_operand(address_index, 0).unwrap().as_instruction_value(), Some(selector));
+                } else {
+                    assert_eq!(address_index, selector);
+                }
             }
             let releases = calls(free);
             for &release in &releases {
@@ -20056,6 +20062,19 @@ unit(bool,u64,u64,u64) inspect = fn(take, first, second, index) {{
             assert!(std::iter::successors(replacement_release.get_next_instruction(),
                 |instruction| instruction.get_next_instruction()).any(|instruction| instruction == second_pair),
                 "retire the previous field before installing the replacement pair");
+            if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
+                let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+                let row = if moved { "moved" } else { "direct" };
+                let inspect = project_function_name(&source, "inspect");
+                let adapter = format!(r#"
+define void @wosy_qualification(i32 %take, i64 %first, i64 %second, i64 %origin, i64 %index, i64 %confirm) {{
+    %choose = icmp ne i32 %take, 0
+    call void @{inspect}(i1 %choose, i64 %first, i64 %second, i64 %origin, i64 %index, i64 %confirm)
+    ret void
+}}
+"#);
+                write_projected_owner_qualification(out, target, row, &ir, &adapter);
+            }
         }
     }
 }
@@ -20086,5 +20105,29 @@ u64(u64,u64) observe = fn(count,index) {
         checked.enable_projected_owner_lowering();
         let with_opt_in = emit_scalar_build_project_llvm(&checked).unwrap().into_text();
         assert_eq!(with_opt_in, baseline);
+        if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
+            let target = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+            let observe = project_function_name(&source, "observe");
+            let adapter = format!(r#"
+define i64 @wosy_ordinary(i64 %count, i64 %index) {{
+    %value = call i64 @{observe}(i64 %count, i64 %index)
+    ret i64 %value
+}}
+"#);
+            write_projected_owner_qualification(out, target, "ordinary", &with_opt_in, &adapter);
+        }
     }
+}
+
+fn write_projected_owner_qualification(
+    out: std::ffi::OsString, target: &str, row: &str, ir: &str, adapter: &str,
+) {
+    let controlled = ir.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
+    assert_ne!(controlled, ir, "qualification must not run the generated main");
+    let ir = controlled + adapter;
+    let context = Context::create();
+    context.create_module_from_ir(inkwell::memory_buffer::MemoryBuffer::create_from_memory_range_copy(
+        ir.as_bytes(), "projected owner qualification",
+    )).unwrap().verify().unwrap();
+    std::fs::write(std::path::PathBuf::from(out).join(format!("{target}-{row}.ll")), ir).unwrap();
 }
