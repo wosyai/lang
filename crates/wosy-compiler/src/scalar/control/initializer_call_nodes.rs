@@ -1139,6 +1139,11 @@ impl<'a> CallableBodyCallNodes<'a> {
         Some((cfg.primary_call_point(OccurrenceOrdinal(call))?, binding))
     }
 
+    pub(in crate::scalar) fn belongs_to(&self, calls: &FunctionCallSites, body: &ScalarBlock) -> bool {
+        self.proof_nodes.calls.is_some_and(|bound| std::ptr::eq(bound, calls))
+            && self.proof_nodes.blocks.get(&std::ptr::from_ref(body)) == Some(&calls.structure.root)
+    }
+
     pub(crate) fn place_ordinal(&self, place: &ScalarPlace) -> Option<usize> {
         self.proof_nodes.places.get(&std::ptr::from_ref(place)).map(|ordinal| ordinal.0)
     }

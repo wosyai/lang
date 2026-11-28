@@ -543,6 +543,30 @@ fn finish_project_validation(
     }
 }
 
+// Exact source-to-helper handoff. It does not authorize emitting a checked
+// address until lowering also has the actual backing/extent pair.
+pub(super) struct ProjectedCheckedIndexBody<'a> {
+    nodes: &'a control::CallableBodyCallNodes<'a>,
+    evidence: control::projected_extents::ProjectedExtents<'a>,
+    helper: &'a CheckedAccessDeclarations,
+}
+
+impl<'a> ProjectedCheckedIndexBody<'a> {
+    pub(super) fn resolve(
+        &self, place: &super::ScalarPlace,
+    ) -> Option<(&'a CheckedAccessDeclarations, control::projected_extents::PreparedProjectedAccess<'a>)> {
+        let super::ScalarPlace::Index { base, index, .. } = place else { return None; };
+        let super::ScalarPlace::Field { base: owner, field: super::ScalarFieldReference::Resolved(field), .. } =
+            base.as_ref() else { return None; };
+        let control::NamedPlaceRootIdentity::Lexical(binding) = self.nodes.named_place_root(owner)? else { return None; };
+        let ordinal = reference::OccurrenceOrdinal(self.nodes.place_ordinal(place)?);
+        let selector = reference::OccurrenceOrdinal(self.nodes.expression_ordinal(index)?);
+        let prepared = self.evidence.access_at_place(ordinal)?;
+        (prepared.owner == binding && prepared.field == field && prepared.index == selector)
+            .then_some((self.helper, prepared))
+    }
+}
+
 pub struct ScalarBuildValidation<'a> {
     prepared: &'a PreparedScalarProject,
     results: reference::ProjectReferenceResults,
@@ -604,6 +628,20 @@ impl<'a> ScalarBuildValidation<'a> {
         };
         self.prepared
             .bind_body_with_proof(module, item, None, &function.body, proof)
+    }
+
+    pub(super) fn projected_checked_index_body<'b>(
+        &'b self, module: usize, item: usize, nodes: &'b control::CallableBodyCallNodes<'b>,
+    ) -> Option<ProjectedCheckedIndexBody<'b>> {
+        if !self.diagnostics.is_empty() { return None; }
+        let ScalarItem::Function(function) = self.prepared.project.modules.get(module)?.items.get(item)? else { return None; };
+        if !nodes.belongs_to(self.prepared.calls.function_body(module, item, None)?, &function.body) {
+            return None;
+        }
+        Some(ProjectedCheckedIndexBody { nodes,
+            evidence: self.results.projected_array_extents(module, item, None)?,
+            helper: self.prepared.checked_access()?,
+        })
     }
 
     pub(crate) fn reference_cfg(

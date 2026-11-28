@@ -21,6 +21,7 @@ pub(in crate::scalar) struct PreparedProjectedAccess<'a> {
     pub(in crate::scalar) owner: &'a ReferenceBindingId,
     pub(in crate::scalar) field: &'a ScalarStructFieldId,
     pub(in crate::scalar) place: OccurrenceOrdinal,
+    pub(in crate::scalar) index: OccurrenceOrdinal,
     pub(in crate::scalar) evaluated_index: CfgPointId,
     pub(in crate::scalar) store_rhs: Option<CfgPointId>,
     pub(in crate::scalar) extents: ProjectedExtentEdges,
@@ -78,6 +79,7 @@ pub(in crate::scalar) struct ProjectedExtents<'a> {
     predecessors: Vec<Vec<CfgPointId>>,
     initialized: HashMap<CfgPointId, Option<CfgPointId>>,
     installed: HashMap<CfgPointId, Option<CfgPointId>>,
+    authored_accesses: HashMap<OccurrenceOrdinal, Option<CfgPointId>>,
     forwarded: RefCell<BTreeMap<(ReferenceBindingId, ScalarStructFieldId), ForwardedExtentCache>>,
 }
 
@@ -110,7 +112,12 @@ impl<'a> ProjectedExtents<'a> {
         for &FrozenInstall { rhs, install } in facts.installs.values() {
             installed.entry(install).and_modify(|rhs| *rhs = None).or_insert(Some(rhs));
         }
-        Some(Self { cfg, facts, predecessors, initialized, installed, forwarded: RefCell::default() })
+        let mut authored_accesses = HashMap::new();
+        for (&point, access) in &facts.projected_array_accesses {
+            authored_accesses.entry(access.place).and_modify(|point| *point = None).or_insert(Some(point));
+        }
+        Some(Self { cfg, facts, predecessors, initialized, installed, authored_accesses,
+            forwarded: RefCell::default() })
     }
 
     pub(in crate::scalar) fn incoming(
@@ -131,7 +138,11 @@ impl<'a> ProjectedExtents<'a> {
 
     // The selected access obtains the existing evaluated index and the
     // constructor's exact extent; it does not certify index < extent.
-    pub(in crate::scalar) fn access(&self, point: CfgPointId) -> Option<PreparedProjectedAccess<'_>> {
+    pub(in crate::scalar) fn access_at_place(&self, place: OccurrenceOrdinal) -> Option<PreparedProjectedAccess<'a>> {
+        self.access(self.authored_accesses.get(&place).copied().flatten()?)
+    }
+
+    pub(in crate::scalar) fn access(&self, point: CfgPointId) -> Option<PreparedProjectedAccess<'a>> {
         use CfgPointKind as K;
         let authored = self.facts.projected_array_accesses.get(&point)?;
         let event = self.cfg.points.get(point.0)?;
@@ -152,7 +163,7 @@ impl<'a> ProjectedExtents<'a> {
         self.install_corridor(authored.evaluated_index, point, &[])?;
         let extents = self.forwarded_edges(point, &authored.owner, field)?;
         Some(PreparedProjectedAccess { owner: &authored.owner, field, place: authored.place,
-            evaluated_index: authored.evaluated_index, store_rhs: authored.store_rhs, extents })
+            index: authored.index, evaluated_index: authored.evaluated_index, store_rhs: authored.store_rhs, extents })
     }
 
     // Retirement is only a candidate for the compiler's existing scope-exit

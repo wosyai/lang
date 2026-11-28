@@ -20492,6 +20492,37 @@ unit(bool,u64,u64,u64) inspect = fn(change, first, second, index) {{
             ).expect("typed inspect");
             let checked = super::analyze_scalar_build(&prepared);
             assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
+            {
+                let ScalarItem::Function(function) = &prepared.project().modules[0].items[item] else { unreachable!(); };
+                let nodes = checked.bind_original_project_body(0, item, function).expect("canonical body");
+                let handoff = checked.projected_checked_index_body(0, item, &nodes).expect("typed helper handoff");
+                let authored: Vec<_> = function.body.items.iter().filter_map(|statement| match statement {
+                    ScalarBlockItem::LocalBinding(ScalarBinding { value: ScalarExpression::IndexedRead { place, .. }, .. }) => Some(place),
+                    ScalarBlockItem::Assignment(assignment) => match assignment.targets.as_slice() {
+                        [target] if matches!(target.place, ScalarPlace::Index { .. }) => Some(&target.place),
+                        _ => None,
+                    },
+                    _ => None,
+                }).collect();
+                let [read, store, next_read] = authored.as_slice() else { panic!("three original indexed places"); };
+                assert!(handoff.resolve(&(**read).clone()).is_none(), "a cloned place is not an authored occurrence");
+                if barrier {
+                    assert!(authored.iter().all(|place| handoff.resolve(place).is_none()));
+                } else {
+                    for (site, is_store) in [(*read, false), (*store, true), (*next_read, false)] {
+                        let (helper, proof) = handoff.resolve(site).expect("exact source occurrence to helper");
+                        assert!(std::ptr::eq(helper, prepared.checked_access().unwrap()));
+                        assert_eq!(proof.store_rhs.is_some(), is_store);
+                        assert_eq!(proof.extents.incoming.len(), 2);
+                    }
+                }
+                if !staged {
+                    let cloned = function.clone();
+                    let cloned_nodes = checked.bind_original_project_body(0, item, &cloned).expect("shape-matched body");
+                    assert!(checked.projected_checked_index_body(0, item, &cloned_nodes).is_none(),
+                        "shape-matched nodes from a cloned body cannot select original CFG facts");
+                }
+            }
             let result = checked.into_reference_results();
             let cfg = result.reference_cfg(0, item, None).expect("inspect CFG");
             let facts = result.callable_point_facts(0, item, None).expect("inspect typed facts");
