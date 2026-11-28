@@ -3413,6 +3413,7 @@ fn emit_project_unit_if<'ctx, 'module>(
         .builder
         .build_conditional_branch(condition, then_block, merge)
         .map_err(builder_error)?;
+    let incoming_projected = super::projected_owner::branch_owners(state);
     state.builder.position_at_end(then_block);
     let enrolled = aggregate_transfer::begin_literal_array_unit(
         state, expression, then_branch, None, crate::scalar::ArrayWriterSide::Then,
@@ -3423,6 +3424,7 @@ fn emit_project_unit_if<'ctx, 'module>(
         .builder
         .build_unconditional_branch(merge)
         .map_err(builder_error)?;
+    super::projected_owner::join_arms(state, incoming_projected)?;
     state.builder.position_at_end(merge);
     aggregate_transfer::finish_conditional_receipts(context, state, expression, then_end, bypass)?;
     aggregate_transfer::finish_literal_array_unit(state, enrolled)?;
@@ -3476,7 +3478,9 @@ where
     )?;
     let incoming_owners = state.return_owner_flags.clone();
     state.return_owner_flags = incoming_owners.clone();
+    let incoming_projected = super::projected_owner::branch_owners(state);
     let then_value = emit(state, then_branch)?;
+    let then_projected = super::projected_owner::branch_owners(state);
     let then_owners = state.return_owner_flags.clone();
     state
         .builder
@@ -3488,7 +3492,9 @@ where
         state, expression, then_branch, Some(else_branch), crate::scalar::ArrayWriterSide::Else,
     )?;
     state.return_owner_flags = incoming_owners.clone();
+    super::projected_owner::enter_other_arm(state, incoming_projected);
     let else_value = emit(state, else_branch)?;
+    super::projected_owner::join_arms(state, then_projected)?;
     let else_owners = state.return_owner_flags.clone();
     state
         .builder

@@ -4395,7 +4395,8 @@ fn emit_project_block_at<'ctx, 'module>(
                 emit_project_block_item(context, state, item, module, modules)?;
             }
             ScalarBlockItem::LocalBinding(binding) => {
-                if ownership::move_guarded_runtime_owner(context, state, binding)?
+                if projected_owner::detach_binding(context, state, binding)?
+                    || ownership::move_guarded_runtime_owner(context, state, binding)?
                     || store_widened_local_array(context, state, binding, Some(ProjectCallScope { module, modules }))?
                     || store_generated_runtime_array(context, state, binding, ProjectCallScope { module, modules })? {
                     continue;

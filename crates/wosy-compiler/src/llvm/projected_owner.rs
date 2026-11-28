@@ -3,6 +3,7 @@
 use super::*;
 use inkwell::values::{IntValue, StructValue};
 
+#[derive(Clone)]
 pub(super) struct ProjectedArrayPair<'ctx> {
     backing: PointerValue<'ctx>,
     extent: IntValue<'ctx>,
@@ -36,6 +37,7 @@ impl<'ctx> ProjectedArrayPair<'ctx> {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct ProjectedPairSlot<'ctx> {
     pair: PointerValue<'ctx>,
     domain: memory::SignedRuntimeAddressDomain,
@@ -111,6 +113,7 @@ impl<'ctx> ProjectedPairSlot<'ctx> {
 use crate::scalar::control::{ClosedProjectedOwner, EmittableProjectedBinding};
 use crate::scalar::{ReferenceBindingId, ScalarStructFieldId};
 
+#[derive(Clone)]
 struct NamedPair<'ctx> {
     name: String,
     pair: ProjectedArrayPair<'ctx>,
@@ -144,6 +147,47 @@ impl<'ctx> ProjectedOwnerEmitter<'ctx> {
         }
         Ok(())
     }
+}
+
+// This state represents one emitted predecessor, not the whole compile
+// traversal. Authored occurrence census intentionally stays outside it.
+pub(super) struct BranchOwners<'ctx> {
+    generated: BTreeMap<ReferenceBindingId, NamedPair<'ctx>>,
+    vacant: BTreeSet<(ReferenceBindingId, ScalarStructFieldId)>,
+    fields: BTreeMap<(ReferenceBindingId, ScalarStructFieldId), ProjectedPairSlot<'ctx>>,
+}
+
+pub(super) fn branch_owners<'ctx>(state: &EmitState<'ctx, '_>) -> Option<BranchOwners<'ctx>> {
+    let frame = state.projected_owner.as_ref()?;
+    Some(BranchOwners { generated: frame.generated.clone(), vacant: frame.vacant.clone(),
+        fields: frame.fields.clone() })
+}
+
+pub(super) fn enter_other_arm<'ctx>(
+    state: &mut EmitState<'ctx, '_>, incoming: Option<BranchOwners<'ctx>>,
+) {
+    if let (Some(frame), Some(incoming)) = (&mut state.projected_owner, incoming) {
+        for entry in incoming.generated.values() {
+            state.runtime_array_owners.insert(entry.name.clone(), true);
+        }
+        frame.generated = incoming.generated;
+        frame.vacant = incoming.vacant;
+        frame.fields = incoming.fields;
+    }
+}
+
+pub(super) fn join_arms<'ctx>(
+    state: &EmitState<'ctx, '_>, other: Option<BranchOwners<'ctx>>,
+) -> Result<(), String> {
+    if let (Some(frame), Some(other)) = (&state.projected_owner, other) {
+        if frame.vacant != other.vacant
+            || !frame.fields.iter().map(|(key, slot)| (key, slot.pair))
+                .eq(other.fields.iter().map(|(key, slot)| (key, slot.pair)))
+            || !frame.generated.iter().map(|(key, entry)| (key, &entry.name, entry.pair.backing, entry.pair.extent))
+                .eq(other.generated.iter().map(|(key, entry)| (key, &entry.name, entry.pair.backing, entry.pair.extent)))
+        { return Err("projected ownership disagrees across conditional predecessors".into()); }
+    }
+    Ok(())
 }
 
 // Two ownership emitters must never claim the same scope. A body with
@@ -277,17 +321,10 @@ pub(super) fn detach_binding<'ctx>(
         else { return Ok(false); };
     let [receiver] = binding.receivers.as_slice() else { return Err("projected partial move lost its receiver".into()); };
     let nodes = state.body_call_nodes.ok_or("projected partial move lacks its occurrence")?;
-    let ScalarExpression::Member { receiver: base, name, .. } = &binding.value else {
-        return Err("projected partial move changed its field expression".into());
-    };
-    let nominal = state.structs.iter().find(|structure| structure.id == field.structure)
-        .and_then(|structure| structure.fields.get(field.index))
-        .filter(|member| member.id == *field && member.name == *name)
-        .ok_or("projected partial move changed its nominal field")?;
     if receiver.name_span != event.owner.declaration_span
         || nodes.expression_ordinal(&binding.value) != Some(*rhs)
+        || nodes.lexical_member(&binding.value) != Some((source, field))
         || !matches!(&receiver.ty, ScalarType::RuntimeArray { element, .. } if element.as_ref() == &event.element)
-        || !matches!(state.storage.get(base), Some((_, ScalarType::Struct(id))) if id == &nominal.id.structure)
     { return Err("projected partial move changed its source or receiver".into()); }
     let event = event.clone();
     let lane = (source.clone(), field.clone());
