@@ -306,11 +306,12 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
     ) -> Result<(), ProjectCheck> {
         let watched = self.watched;
         let mut stack: Vec<(Job<'_, '_, '_>, usize)> = Vec::new();
+        let mut pending = HashSet::new();
         let mut next = Some(first);
         loop {
             if let Some(current) = next.take() {
                 charge_call_work(&mut self.qualified.work, 1).ok_or(ProjectCheck::Unsupported)?;
-                if current == requesting || stack.iter().any(|(job, _)| job.target == current) {
+                if current == requesting || pending.contains(&current) {
                     return Err(ProjectCheck::Unsupported);
                 }
                 if self.qualified.verified.lookup_unique(current).is_none() && !self.qualified.verdicts.contains_key(&current) {
@@ -320,9 +321,9 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                         let summary = ranked_symbolic_equality(provider.plan, source).ok_or(ProjectCheck::Unsupported)?;
                         self.qualified.verified.insert(summary);
                     } else {
-                        if stack.len() == MAX_SYMBOLIC_SUMMARY_LINEAGE { return Err(ProjectCheck::Unsupported); }
                         let job = Job::discover(watched, current, runtime).ok_or(ProjectCheck::Unsupported)?;
                         job.export_issuer().ok_or(ProjectCheck::Unsupported)?;
+                        pending.insert(current);
                         stack.push((job, 0));
                     }
                 }
@@ -334,6 +335,7 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                 next = Some(edge.0);
             } else {
                 let (job, _) = stack.pop().ok_or(ProjectCheck::Unsupported)?;
+                pending.remove(&job.target);
                 self.verify_qualified_job(job, runtime)?;
             }
         }
@@ -1148,14 +1150,18 @@ mod tests {
         index.insert_linked(make(1), (0, 0), true).unwrap();
         index.insert_linked(make(2), (0, 0), true).unwrap();
         index.insert_dependency_links(make(4), [(1, 0), (2, 0)], true).unwrap();
-        assert_eq!(index.derived.get(&(4, 0)).unwrap().as_slice(), &[((0, 0), 1), ((1, 0), 1), ((2, 0), 1)]);
+        assert_eq!(index.dependents.get(&(0, 0)).unwrap().as_slice(), &[(1, 0), (2, 0)]);
+        assert_eq!(index.dependents.get(&(1, 0)).unwrap().as_slice(), &[(4, 0)]);
+        assert_eq!(index.dependents.get(&(2, 0)).unwrap().as_slice(), &[(4, 0)]);
         index.insert_linked(make(5), (4, 0), true).unwrap();
         index.insert(make(1));
         assert!(index.lookup((0, 0)).is_some() && index.lookup((2, 0)).is_some());
         assert!(index.lookup((4, 0)).is_none() && index.lookup((5, 0)).is_none());
+        index.insert(make(4));
         index.insert(make(0));
         assert!(index.lookup((2, 0)).is_none());
-        assert!(index.lookup((3, 0)).is_some());
+        assert!(index.lookup((4, 0)).is_some() && index.lookup_unique((4, 0)).is_none());
+        assert!(index.lookup((5, 0)).is_none() && index.lookup((3, 0)).is_some());
         assert!(index.insert_linked(make(1), (0, 0), true).is_none());
         let mut mixed = SymbolicSummaryIndex::default();
         mixed.insert(make(0));
@@ -1212,7 +1218,7 @@ mod tests {
                 ], vec![app.clone(), mid.clone(), lib.clone()], ScalarPreparationInputs { target_layout }, scope, Vec::new())
             };
             let package = ScalarCheckerScope::CurrentPackage;
-            let run_chain = |count: usize| {
+            let run_chain = |count: usize, falsify_last: bool| {
                 let mut owners = vec![mid.clone()];
                 owners.extend((1..count).map(|index| {
                     SourceIdentity::new("project".into(), "package".into(), format!("src/relay{index}.w"), index.to_string())
@@ -1229,7 +1235,9 @@ mod tests {
                         (relay.replace("src/lib.w", &format!("src/relay{}.w", index + 1))
                             .replace("leaf.descend(input, 2, input, 4)", "leaf.relay(input)"), next)
                     } else {
-                        (relay.to_owned(), &lib)
+                        let text = if falsify_last { relay.replace("ensures (out == 7)", "ensures (out == 8)") }
+                            else { relay.to_owned() };
+                        (text, &lib)
                     };
                     catalogs.push((parser(owner, &text), vec![edge("leaf", child)]));
                 }
@@ -1239,9 +1247,16 @@ mod tests {
                     Vec::new(), catalogs, order, ScalarPreparationInputs { target_layout }, package, Vec::new(),
                 )
             };
-            let capped = run_chain(MAX_SYMBOLIC_SUMMARY_LINEAGE).unwrap();
-            assert!(capped.active && capped.symbolic_diagnostic.is_none() && capped.directives.is_empty());
-            assert!(matches!(run_chain(MAX_SYMBOLIC_SUMMARY_LINEAGE + 1), Err(ScalarOrderedCheckerOutcome::Unsupported)));
+            for count in [4, 5, 16] {
+                let covered = run_chain(count, false).unwrap();
+                assert!(covered.active && covered.symbolic_diagnostic.is_none() && covered.directives.is_empty());
+            }
+            let checked = run_chain(16, true).unwrap();
+            let failure = checked.symbolic_diagnostic.unwrap();
+            let last = SourceIdentity::new("project".into(),"package".into(),"src/relay15.w".into(),"15".into());
+            assert_eq!(failure.proof.source,last);
+            assert_eq!(failure.returned,7.into());
+            assert!(checked.directives.is_empty() && checked.additional_symbolic_diagnostics.is_empty());
             let covered = run(main, relay, library, package).unwrap();
             assert!(covered.active && covered.directives.is_empty() && covered.symbolic_diagnostic.is_none());
             // No theorem is authored for this Unit root. A real ordered

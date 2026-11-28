@@ -8275,43 +8275,52 @@ fn ranked_scalar_return_origin(calls: &FunctionCallSites) -> Option<RankedScalar
 }
 
 #[cfg(feature = "internal-checker")]
-const MAX_SYMBOLIC_SUMMARY_LINEAGE: usize = 4;
-
-#[cfg(feature = "internal-checker")]
 #[derive(Default)]
 struct SymbolicSummaryIndex<'a> {
     first: Option<VerifiedSymbolicSummary<'a>>,
     other: HashMap<PreparedCallable, VerifiedSymbolicSummary<'a>>,
-    // Stamps never leave this verification invocation. Provenance is
-    // flattened at issuance so a reuse neither recurses nor runs a solver.
+    // An issuer is unique only before a second receipt for the same target.
+    // Derived receipts depend on already-verified issuers; retain only direct
+    // reverse edges and invalidate once on replacement, not on each lookup.
     generation: HashMap<PreparedCallable, usize>,
-    derived: HashMap<PreparedCallable, Vec<(PreparedCallable, usize)>>,
+    dependents: HashMap<PreparedCallable, Vec<PreparedCallable>>,
+    invalid: HashSet<PreparedCallable>,
 }
 
 #[cfg(feature = "internal-checker")]
 impl<'a> SymbolicSummaryIndex<'a> {
     fn insert(&mut self, summary: VerifiedSymbolicSummary<'a>) {
-        let stamp = self.generation.entry(summary.target).or_default();
+        let target = summary.target;
+        let stamp = self.generation.entry(target).or_default();
         *stamp = stamp.saturating_add(1);
-        // Preserve legacy first-summary behavior. Competing issuances never
-        // authorize a dependent receipt (a unique generation is required).
-        self.derived.remove(&summary.target);
+        // The first summary has no provider and preserves legacy direct
+        // lookup. A competing issuance never authorizes a new dependency.
+        if *stamp > 1 {
+            self.invalidate_dependents(target);
+            self.invalid.remove(&target);
+        }
         if self.first.is_none() {
             self.first = Some(summary);
         } else {
-            self.other.insert(summary.target, summary);
+            self.other.insert(target, summary);
         }
     }
 
-    fn lineage_is_current(&self, target: PreparedCallable) -> bool {
-        self.derived.get(&target).is_none_or(|lineage| {
-            self.generation.get(&target) == Some(&1)
-                && lineage.iter().all(|(ancestor, stamp)| self.generation.get(ancestor) == Some(stamp))
-        })
+    fn invalidate_dependents(&mut self, provider: PreparedCallable) {
+        let Some(mut pending) = self.dependents.remove(&provider) else { return; };
+        while let Some(target) = pending.pop() {
+            // Edges can only name a target's first issuance. In a diamond an
+            // already-replaced consumer's stale edge cannot revoke its new,
+            // independently proved direct receipt.
+            if self.generation.get(&target) != Some(&1) || !self.invalid.insert(target) {
+                continue;
+            }
+            if let Some(next) = self.dependents.remove(&target) { pending.extend(next); }
+        }
     }
 
     fn lookup(&self, target: PreparedCallable) -> Option<&VerifiedSymbolicSummary<'a>> {
-        self.lineage_is_current(target).then_some(())?;
+        if self.invalid.contains(&target) { return None; }
         self.first.as_ref().filter(|summary| summary.target == target)
             .or_else(|| self.other.get(&target))
     }
@@ -8342,24 +8351,19 @@ impl<'a> SymbolicSummaryIndex<'a> {
     ) -> Option<()> {
         let target = summary.target;
         if self.generation.contains_key(&target) { return None; }
-        let mut lineage = Vec::new();
+        let mut direct = HashSet::new();
         for (provider, qualified) in providers {
             let ordered = if qualified { target.0 != provider.0 } else { target.0 == provider.0 && provider.1 < target.1 };
-            if !ordered || self.lookup_unique(provider).is_none() {
-                return None;
-            }
-            let ancestors = self.derived.get(&provider).map(Vec::as_slice).unwrap_or_default();
-            for entry in ancestors.iter().copied().chain(std::iter::once((provider, 1))) {
-                if entry.0 == target { return None; }
-                if !lineage.contains(&entry) {
-                    if lineage.len() >= MAX_SYMBOLIC_SUMMARY_LINEAGE { return None; }
-                    lineage.push(entry);
-                }
-            }
+            if !ordered || self.lookup_unique(provider).is_none() { return None; }
+            direct.insert(provider);
         }
-        if lineage.is_empty() { return None; }
+        if direct.is_empty() { return None; }
+        // The target has never issued and every provider already has a unique
+        // current receipt. Such insertion cannot create a dependency cycle.
         self.insert(summary);
-        self.derived.insert(target, lineage);
+        for provider in direct {
+            self.dependents.entry(provider).or_default().push(target);
+        }
         Some(())
     }
 
@@ -30644,6 +30648,72 @@ core.require(false, {leaf_output});
         let different = actual.replace("proof second for advance(entry) -> (out) where (entry <= 100)",
             "proof second for advance(entry) -> (out) where (entry <= 99)");
         assert!(matches!(run(&different, ScalarCheckerScope::MainFlowOnly), Err(ProjectCheck::Unsupported)));
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    fn authored_parallel_scalar_rotation_uses_every_preassignment_value() {
+        let app = source("src/main.w","wide-ordinary-parallel");
+        let slots = (0..48).map(|slot| format!("slot{slot}")).collect::<Vec<_>>();
+        let bindings = slots.iter().enumerate().map(|(slot,name)|
+            format!("u8 {name} = {};",if slot==0 { "entry".to_owned() } else { slot.to_string() })).collect::<String>();
+        let right = slots.iter().skip(1).chain(slots.first()).cloned().collect::<Vec<_>>().join(",");
+        let left = slots.join(",");
+        let text = format!("%%start unit(u8) rotate = fn(entry) {{ {bindings} {left} = {right}; core.require(slot0 == 1, {OUTPUT}); }}; %%end");
+        let wrong = text.replace("slot0 == 1","slot0 == 2");
+        for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+            let run = |text,scope| {
+                let owner = prepare_loaded_scalar_ordered_local_proof_contexts(
+                    vec![(declarations(&app,text),Vec::new())],[],vec![app.clone()],
+                    ScalarPreparationInputs { target_layout },scope,Vec::new(),
+                ).unwrap();
+                owner.run().unwrap()
+            };
+            let yes = run(&text,ScalarCheckerScope::CurrentPackage);
+            assert!(yes.active && yes.directives.is_empty());
+            let no = run(&wrong,ScalarCheckerScope::CurrentPackage);
+            let [failure] = no.directives.as_slice() else { panic!("rotated slot0 carries exactly old slot1"); };
+            assert_eq!(&wrong[failure.condition.start as usize..failure.condition.end as usize],"slot0 == 2");
+            assert_eq!(failure.code(),&1.into());
+            let none = run(&wrong,ScalarCheckerScope::MainFlowOnly);
+            assert!(!none.active && none.directives.is_empty());
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    fn authored_wide_affine_return_preserves_actual_and_symbolic_input() {
+        let app = source("src/main.w","wide-affine-authored");
+        let mut source = String::from("%%start\nu16(u16) advance = fn(value) { u16 local0 = value;");
+        for step in 1..=72 {
+            source.push_str(&format!("u16 local{step} = local{} + 1;",step-1));
+        }
+        source.push_str("local72 };\nproof bound for advance(entry) -> (out) where (entry <= 100) ensures (out <= 172) {}\n");
+        let actual = format!("{source}u16 first = advance(99); u16 second = advance(100); core.require(first == 171, {OUTPUT}); core.require(second == 172, {OUTPUT}); %%end");
+        let abstract_exit = format!("{source}%%end");
+        for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+            let run = |text:&str,scope| {
+                let (_,proof) = crate::parse_proof_source(app.clone(),text.to_owned(),&[]).ok().unwrap();
+                check_loaded_ordered_proof_diagnostics(Vec::new(),vec![(proof,Vec::new())],vec![app.clone()],
+                    ScalarPreparationInputs { target_layout },scope)
+            };
+            for scope in [ScalarCheckerScope::MainFlowOnly,ScalarCheckerScope::CurrentPackage] {
+                let yes = run(&actual,scope).unwrap();
+                assert!(yes.active && yes.diagnostics.is_empty() && yes.directives.is_empty());
+                let wrong = actual.replace("out <= 172","out <= 171");
+                let no = run(&wrong,scope).unwrap();
+                let [failure] = no.diagnostics.as_slice() else { panic!("only advance(100) refutes the goal"); };
+                assert_eq!(failure.invocation.returned,172.into());
+                let at=failure.invocation.call.range;
+                assert_eq!(&wrong[at.start as usize..at.end as usize],"advance(100)");
+            }
+            let wrong = abstract_exit.replace("out <= 172","out <= 171");
+            let no = run(&wrong,ScalarCheckerScope::CurrentPackage).unwrap();
+            let failure = no.symbolic_diagnostic.unwrap();
+            assert_eq!(failure.returned,172.into());
+            let hundred = BigInt::from(100);
+            assert!(failure.witness.intervals_at(0,0).unwrap().eq([(&hundred,&hundred)]));
+        }
     }
 
     #[cfg(feature = "internal-checker")]

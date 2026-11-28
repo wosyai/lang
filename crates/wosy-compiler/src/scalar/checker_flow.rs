@@ -1726,8 +1726,6 @@ struct IntegerAffineAxes {
     members: Vec<(usize, Rc<IntegerAffineTransform>)>,
 }
 
-const MAX_AFFINE_MEMBERS: usize = 8;
-
 impl IntegerAffineAxes {
     fn member(&self, axis: usize) -> Option<&Rc<IntegerAffineTransform>> {
         let i = self.members.binary_search_by_key(&axis, |(member, _)| *member).ok()?;
@@ -2149,7 +2147,6 @@ impl IntegerRow {
             charge_call_work(work, self.equal_axes().len().saturating_add(1))?;
             return Some(AffineAppend::Alias(anchor));
         }
-        if count == MAX_AFFINE_MEMBERS { return None; }
         // Charge mapped intervals, copy-on-write members, new member/domain
         // storage, and any composed transform before allocating the plan.
         let stored = if inner.is_some() { 4 } else { 3 };
@@ -2163,7 +2160,7 @@ impl IntegerRow {
             AffineAppend::Alias(anchor) => self.append_alias(anchor, Rc::clone(&self.cells[anchor])),
             AffineAppend::Member { anchor, transform } => {
                 let class = self.affine.get_or_insert_with(|| Rc::new(IntegerAffineAxes { anchor, members: Vec::new() }));
-                debug_assert!(class.anchor == anchor && class.members.len() < MAX_AFFINE_MEMBERS);
+                debug_assert_eq!(class.anchor, anchor);
                 let output = self.cells.len();
                 let domain = Rc::new(transform.apply(&self.cells[anchor], false));
                 Rc::make_mut(class).members.push((output, transform));
@@ -2235,12 +2232,19 @@ impl IntegerRow {
         Some(())
     }
 
+    #[cfg(feature = "internal-checker")]
+    fn charge_link_lookup(&self, work: &mut usize) -> Option<()> {
+        let depth = |count: usize| (usize::BITS - count.leading_zeros()) as usize;
+        let aliases = depth(self.equal_axes().len());
+        let affine = self.affine.as_ref().map_or(0, |class| 1 + depth(class.members.len()));
+        charge_call_work(work, aliases.saturating_add(affine).saturating_mul(2))
+    }
+
     // The pair receipt is anchored to this caller row. Reconstruct the first
     // restriction, then validate rather than overwrite the second if linked.
     #[cfg(feature = "internal-checker")]
     fn require_independent_named_pair(&self, work: &mut usize) -> Option<()> {
-        let lookup = (usize::BITS - self.equal_axes().len().leading_zeros()) as usize;
-        charge_call_work(work, lookup.saturating_mul(2).saturating_add(MAX_AFFINE_MEMBERS + 1))?;
+        self.charge_link_lookup(work)?;
         let left = self.canonical_axis(0);
         let right = self.canonical_axis(1);
         (self.entry.is_none() && left != right
@@ -2387,8 +2391,8 @@ impl IntegerRow {
         if survivors <= 1 {
             return Some((equal, AffineOverwrite::Replace(None)));
         }
-        // At most MAX_AFFINE_MEMBERS+1 endpoints; pay for the list,
-        // ordering, one inverse, and at most one composition per endpoint.
+        // Pay for the actual endpoint list, ordering, one inverse and at
+        // most one composition per endpoint.
         let order_levels = usize::BITS - survivors.leading_zeros();
         charge_call_work(work, survivors.saturating_mul(4 + order_levels as usize).saturating_add(2))?;
         let mut ordered: Vec<_> = std::iter::once(class.anchor)
@@ -7260,11 +7264,8 @@ pub(super) fn collect_exact_integer_return_requirements<'a>(
 #[cfg(feature = "internal-checker")]
 pub(super) fn pure_affine_proof_body(calls: &FunctionCallSites) -> bool {
     let structure = &calls.structure;
-    // Charge repeated producer activations through a fixed admitted body
-    // size as well as the existing per-path comparison/row work meters.
-    const MAX_PURE_PROOF_OCCURRENCES: usize = 256;
     structure.checker_has_affine_scalar_local && !structure.checker_has_finite_scalar_local
-        && calls.occurrences.len() <= MAX_PURE_PROOF_OCCURRENCES && structure.checker_directives.is_empty()
+        && structure.checker_directives.is_empty()
         && !structure.has_ordinary_contextual_places() && !structure.checker_has_bool_contextual_declaration
         && structure.checker_selected_snapshots.is_empty()
         && calls.call_occurrences.is_empty() && calls.allocation_length_calls.is_empty() && calls.assignments.is_empty()
@@ -10704,8 +10705,7 @@ fn transfer_imported_pair_returns(
         if let [Some(first), Some(second)] = axes {
             // These receipts were proved as independent rectangles. Do not
             // flatten an equality or affine link between the actual arguments.
-            let lookup = (usize::BITS - row.equal_axes().len().leading_zeros()) as usize;
-            charge_call_work(work, lookup.saturating_mul(2).saturating_add(MAX_AFFINE_MEMBERS + 1))?;
+            row.charge_link_lookup(work)?;
             if row.linked_axes(first, second) { return None; }
         }
         let mut matched = false;
@@ -11923,10 +11923,9 @@ enum ParallelScalarSource {
 fn ordinary_parallel_assignment(
     calls: &FunctionCallSites, roots: &mut IntegerRoots<'_>, position: BlockPosition, state: IntegerInputs,
 ) -> Option<IntegerInputs> {
-    const MAX_PARALLEL_SCALARS: usize = 16;
     let group = calls.assignments.get(&(position.block, position.item))?;
     let count = group.destinations().len();
-    if !(2..=MAX_PARALLEL_SCALARS).contains(&count) || group.rhs_evaluations().len() != count
+    if count < 2 || group.rhs_evaluations().len() != count
         || group.projected_outputs().len() != 0 || roots.projected_entry_axis.is_some()
     {
         return None;
@@ -11980,13 +11979,12 @@ impl IntegerInputs {
             // pre-write row. No destination changes until all RHS origins
             // for this row (including reused old destinations) are resolved.
             let mut representatives = vec![None; width];
-            let mut replacement = IntegerRow::new(Vec::with_capacity(width));
-            replacement.projected_from = row.projected_from;
+            let mut cells = Vec::with_capacity(width);
             let mut aliases = Vec::new();
             for (axis, source) in changes.iter().enumerate() {
                 let old = match source {
                     Some(ParallelScalarSource::Literal(value)) => {
-                        replacement.cells.push(value.clone());
+                        cells.push(value.clone());
                         continue;
                     }
                     Some(ParallelScalarSource::Copy(source)) => *source,
@@ -11999,10 +11997,12 @@ impl IntegerInputs {
                 } else {
                     representatives[origin] = Some(axis);
                 }
-                replacement.cells.push(domain);
+                cells.push(domain);
             }
-            replacement.equal_axes = (!aliases.is_empty()).then(|| Rc::new(aliases));
-            *row = replacement;
+            row.cells = cells;
+            row.equal_axes = (!aliases.is_empty()).then(|| Rc::new(aliases));
+            // The proof is attached to the pre-write local bindings only.
+            row.closed_radix = None;
         }
         Some(self)
     }
@@ -13630,6 +13630,8 @@ fn simultaneous_parallel_rows_keep_old_origins_and_relations() {
     let old_second = domain(7, 9);
     let mut row = IntegerRow::new(vec![old_first.clone(), old_second]);
     row.append_alias(0, old_first);
+    row.callable_history = 37;
+    row.storage = Some(Rc::new(ProjectedStorage::default()));
     let changes = [
         Some(ParallelScalarSource::Copy(1)),
         Some(ParallelScalarSource::Copy(0)),
@@ -13640,6 +13642,8 @@ fn simultaneous_parallel_rows_keep_old_origins_and_relations() {
     assert!(updated.includes_signed(&[8, 2, 2]));
     assert!(!updated.includes_signed(&[2, 8, 2]));
     assert!(!updated.includes_signed(&[8, 2, 3]));
+    assert_eq!(updated.0[0].callable_history,37);
+    assert_eq!(updated.0[0].storage,row.storage);
     assert_eq!(updated.row_equal_axes(0).unwrap(), [(2, 1)]);
     assert!(work > 0);
     let mut exhausted = FORMER_TRANSFER_CEILING;
@@ -13697,24 +13701,24 @@ fn affine_class_composes_and_refines_from_non_anchor_members() {
 }
 
 #[test]
-fn affine_class_cap_allows_identity_alias_and_releases_truncated_members() {
-    let domain = IntegerSet::from_type(&ScalarType::U8).unwrap()
+fn wide_affine_class_allows_identity_alias_and_releases_truncated_members() {
+    let members = 128usize;
+    let domain = IntegerSet::from_type(&ScalarType::U16).unwrap()
         .keep(&BinaryOperator::LessEqual, &4.into()).unwrap();
     let mut row = IntegerRow::new(vec![Rc::new(domain)]);
-    for index in 1..=MAX_AFFINE_MEMBERS {
+    for index in 1..=members {
         row.test_append_affine(0, Rc::new(IntegerAffineTransform { reflected: false, offset: index.into() })).unwrap();
     }
-    assert_eq!(row.affine.as_ref().unwrap().members.len(), MAX_AFFINE_MEMBERS);
-    let next = Rc::new(IntegerAffineTransform { reflected: false, offset: (MAX_AFFINE_MEMBERS + 1).into() });
-    assert_eq!(row.test_append_affine(0, Rc::clone(&next)), None);
-    let cancel = Rc::new(IntegerAffineTransform { reflected: false, offset: -BigInt::from(MAX_AFFINE_MEMBERS) });
-    row.test_append_affine(MAX_AFFINE_MEMBERS, cancel).unwrap();
-    assert_eq!(row.canonical_axis(MAX_AFFINE_MEMBERS + 1), 0);
-    row.replace_domain(MAX_AFFINE_MEMBERS, Rc::new(IntegerSet::singleton(&(MAX_AFFINE_MEMBERS + 2).into())));
+    assert_eq!(row.affine.as_ref().unwrap().members.len(), members);
+    let next = Rc::new(IntegerAffineTransform { reflected: false, offset: (members + 1).into() });
+    let cancel = Rc::new(IntegerAffineTransform { reflected: false, offset: -BigInt::from(members) });
+    row.test_append_affine(members, cancel).unwrap();
+    assert_eq!(row.canonical_axis(members + 1), 0);
+    row.replace_domain(members, Rc::new(IntegerSet::singleton(&(members + 2).into())));
     assert_eq!(row[0].singleton_value(), Some(&2.into()));
-    assert_eq!(row[MAX_AFFINE_MEMBERS + 1].singleton_value(), Some(&2.into()));
-    row.truncate(MAX_AFFINE_MEMBERS);
-    assert_eq!(row.affine.as_ref().unwrap().members.len(), MAX_AFFINE_MEMBERS - 1);
+    assert_eq!(row[members + 1].singleton_value(), Some(&2.into()));
+    row.truncate(members);
+    assert_eq!(row.affine.as_ref().unwrap().members.len(), members - 1);
     assert_eq!(row.test_append_affine(0, next), Some(()));
 }
 
