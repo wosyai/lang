@@ -18177,6 +18177,18 @@ impl ProjectReferenceResults {
         Some(&self.function_result(module, item, arm)?.proof_points)
     }
 
+    /// Private analysis query. Select both tables from the same checked
+    /// callable; CFG and occurrence IDs are not transferable across bodies.
+    pub(super) fn projected_array_extents(
+        &self,
+        module: usize,
+        item: usize,
+        arm: Option<usize>,
+    ) -> Option<super::control::projected_extents::ProjectedExtents<'_>> {
+        let body = self.function_result(module, item, arm)?;
+        super::control::projected_extents::ProjectedExtents::new(&body.cfg, &body.proof_points)
+    }
+
     fn function_result(
         &self,
         module_ordinal: usize,
@@ -20152,6 +20164,8 @@ u64(u64,u64) inspect = fn(first, second) {
         let result = checked.into_reference_results();
         let cfg = result.reference_cfg(0, 2, None).expect("inspect CFG");
         let proof = result.callable_point_facts(0, 2, None).expect("inspect typed occurrences");
+        assert!(result.projected_array_extents(0, 2, None).is_some());
+        assert!(result.projected_array_extents(0, 3, None).is_none());
         let mut generated: Vec<_> = proof.generated_array_extents.iter().collect();
         generated.sort_unstable_by_key(|(construction, _)| **construction);
         let [(&old_point, &old), (&new_point, &new)] = generated.as_slice() else {
