@@ -83,6 +83,7 @@ pub(crate) struct ClosedProjectedOwner {
     pub(crate) borrows: HashMap<usize, EmittableProjectedBorrow>,
     pub(crate) elements: BTreeMap<ScalarStructFieldId, ScalarType>,
     pub(crate) releases: Vec<(ReferenceBindingId, ScalarStructFieldId)>,
+    pub(crate) detached_releases: BTreeMap<ScalarStructFieldId, ReferenceBindingId>,
 }
 
 #[cfg(test)]
@@ -426,6 +427,7 @@ impl<'a> ProjectedExtents<'a> {
         let mut bindings: HashMap<_, Vec<EmittableProjectedBindingEvent>> = HashMap::new();
         let mut replacements = HashMap::new();
         let mut releases = Vec::new();
+        let mut detached_releases = BTreeMap::new();
         let mut owners = BTreeSet::new();
         let mut transfers = BTreeSet::new();
         let mut installs = BTreeSet::new();
@@ -452,7 +454,10 @@ impl<'a> ProjectedExtents<'a> {
             let retired = self.retirement_owner(exit, field, anchors)?;
             roots.push(Probe::Before(exit, retired, fields));
             let transitions = self.closed_lineage(roots, &neutral, &mut crossed_births, &mut crossed_detaches)?;
-            let retirements = self.verify_closed_owner_flow(&transitions, exit, retired, field, &borrows)?;
+            let (retirements, detached_exit) = self.verify_closed_owner_flow(&transitions, exit, retired, field, &borrows)?;
+            if let Some(detached) = detached_exit {
+                detached_releases.insert(field.clone(), detached);
+            }
             releases.push((retired.clone(), field.clone()));
             let mut lane_binds = 0;
             for (&(block, item, position), definition) in &self.facts.definitions {
@@ -554,14 +559,14 @@ impl<'a> ProjectedExtents<'a> {
             }
         }
         Some(ClosedProjectedOwner { bindings, replacements, accesses, borrows,
-            elements: lanes.clone(), releases })
+            elements: lanes.clone(), releases, detached_releases })
     }
 
     fn verify_closed_owner_flow(
         &self, transitions: &BTreeMap<CfgPointId, ProjectedOwnerTransition<'_>>,
         release: CfgPointId, released_owner: &ReferenceBindingId, field: &ScalarStructFieldId,
         borrows: &HashMap<usize, EmittableProjectedBorrow>,
-    ) -> Option<BTreeMap<CfgPointId, bool>> {
+    ) -> Option<(BTreeMap<CfgPointId, bool>, Option<ReferenceBindingId>)> {
         use CfgPointKind as K;
         use ProjectedOwnerTransition as Transition;
         #[derive(Default, Clone, PartialEq, Eq)]
@@ -573,6 +578,7 @@ impl<'a> ProjectedExtents<'a> {
         }
         let mut moves = BTreeMap::new();
         let mut retirements = BTreeMap::new();
+        let mut detached_exit = None;
         for transition in transitions.values() {
             let (source, transfer, projected, detach) = match transition {
                 Transition::Construction { .. } => continue,
@@ -639,8 +645,25 @@ impl<'a> ProjectedExtents<'a> {
             if live.loan_until.is_some() && point.successors.len() != 1 { return None; }
             if matches!(point.kind, K::ScopeExit) {
                 if !live.pending.is_empty() || live.loan_until.is_some() { return None; }
-                if point.id == release && live.owners.remove(released_owner) != Some(true) {
-                    return None;
+                if point.id == release {
+                    match live.owners.remove(released_owner) {
+                        Some(true) => {},
+                        None if live.vacant.remove(released_owner) => {
+                            // The aggregate shell is not the owner anymore.
+                            // Retire only the unique detached lexical owner
+                            // leaving this same exact scope.
+                            let mut rest = live.owners.iter();
+                            let (&detached, false) = rest.next()? else { return None; };
+                            if rest.next().is_some()
+                                || !self.facts.scope_exit_bindings.as_ref()?.get(&point.id)?.contains(detached)
+                                || !self.facts.detached_projected_arrays.get(detached).is_some_and(|(source, actual)|
+                                    source == released_owner && actual == field)
+                            { return None; }
+                            live.owners.remove(detached);
+                            detached_exit = Some(detached.clone());
+                        }
+                        _ => return None,
+                    }
                 }
                 if self.facts.scope_exit_bindings.as_ref()?.get(&point.id)
                     .is_some_and(|leaving| live.owners.keys().any(|owner| leaving.contains(owner)))
@@ -665,7 +688,7 @@ impl<'a> ProjectedExtents<'a> {
                 }
             }
         }
-        Some(retirements)
+        Some((retirements, detached_exit))
     }
 
     // Keep joins as predecessor edges, not a merged count or a copied

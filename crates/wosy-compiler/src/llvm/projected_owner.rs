@@ -498,10 +498,20 @@ pub(super) fn release_root<'ctx>(
         || !state.body_call_nodes.is_some_and(|nodes| nodes.is_root_block(block))
     { return Ok(()); }
     let mut frame = state.projected_owner.take().expect("projected root cleanup");
-    for release in &frame.plan.releases {
-        let slot = frame.fields.remove(release)
+    let releases = frame.plan.releases.clone();
+    for release in releases {
+        let slot = frame.fields.remove(&release)
             .ok_or("root cleanup lacks a selected projected owner")?;
-        let pair = slot.current(context, state)?;
+        let detached = frame.plan.detached_releases.get(&release.1).cloned();
+        let pair = match (frame.vacant.remove(&release), detached) {
+            (false, None) => slot.current(context, state)?,
+            (true, Some(detached)) => {
+                let element = frame.plan.elements.get(&release.1)
+                    .ok_or("detached retirement lacks its element type")?.clone();
+                take_generated(state, &mut frame, &detached, &element)?
+            }
+            _ => return Err("projected cleanup disagrees with detached ownership".into()),
+        };
         release_pair(context, state, pair)?;
     }
     frame.released = true;

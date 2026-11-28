@@ -20635,11 +20635,16 @@ fn projected_owner_keeps_same_type_sibling_fields_independent_across_join_move_a
     u64 saved = detached[slot];
     detached[slot] = saved + 91;", 1);
         assert_ne!(indexed_partial, partial);
+        let lexical_retire = text.replacen("    u64 observed = moved.left[left_index];", "
+    u64[] final_left = moved.left;
+    u64 observed = final_left[left_index];", 1);
+        assert_ne!(lexical_retire, text);
         for (row, authored) in [
             ("two-fields", text.to_owned()),
             ("partial", partial),
             ("branch-partial", branch_partial),
             ("indexed-partial", indexed_partial),
+            ("lexical-retire", lexical_retire),
             ("conflict", text.replacen(RIGHT_LOAN, "
     *!(u64[]) overlap = &!original.right;
     _step(&!original.right,right_index,right_value);
@@ -20675,6 +20680,11 @@ fn projected_owner_keeps_same_type_sibling_fields_independent_across_join_move_a
             assert_eq!(owner.replacements.values().filter(|replacement| replacement.retire_previous).count(), 1);
             assert_eq!(owner.replacements.values().filter(|replacement| !replacement.retire_previous).count(),
                 match row { "partial" | "indexed-partial" => 1, "branch-partial" => 2, _ => 0 });
+            assert_eq!(owner.detached_releases.len(), usize::from(row == "lexical-retire"));
+            if row == "lexical-retire" {
+                assert!(owner.detached_releases.contains_key(&left.1));
+                assert!(!owner.detached_releases.contains_key(&right.1));
+            }
             assert_eq!(owner.borrows.values().map(|borrow| &borrow.field)
                 .collect::<std::collections::BTreeSet<_>>().len(), 2);
             let ir = emit_scalar_build_project_llvm(&checked).unwrap().to_text();
