@@ -8228,7 +8228,7 @@ fn scalar_return_origins(
     if !calls.checker_pure_calling_frame() { return None; }
     let [result] = calls.boundary.results.as_slice() else { return None; };
     let occurrences = &calls.call_occurrences;
-    if !is_integer_type(&result.ty) || !(1..=4).contains(&occurrences.len()) { return None; }
+    if !is_integer_type(&result.ty) || occurrences.is_empty() { return None; }
     let structure = &calls.structure;
     let root = structure.blocks.get(structure.root.0)?;
     let (output, bindings) = root.items.split_last()?;
@@ -8239,13 +8239,11 @@ fn scalar_return_origins(
         return None;
     }
     let mut origins = Vec::with_capacity(bindings.len());
-    let mut seen = HashSet::new();
-    for binding in bindings {
+    for (binding, occurrence) in bindings.iter().zip(occurrences) {
         let BlockItemKind::Binding(region) = &binding.kind else { return None; };
         let [receiver] = region.receivers() else { return None; };
         let origin = structure.checker_integer_call_locals.get(&(structure.root, binding.position))?;
-        let occurrence = occurrences.iter().find(|occurrence| occurrence.ordinal == origin.call)?;
-        if !seen.insert(origin.call) || receiver.contextual_storage.is_some() || !is_integer_type(&receiver.ty) {
+        if occurrence.ordinal != origin.call || receiver.contextual_storage.is_some() || !is_integer_type(&receiver.ty) {
             return None;
         }
         let &callee = structure.checker_direct_targets.get(&origin.call)?;

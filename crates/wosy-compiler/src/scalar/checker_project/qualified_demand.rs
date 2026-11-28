@@ -92,12 +92,8 @@ fn qualified_boolean_condition(
     allowed: &impl Fn(&ReferenceBindingId, &ScalarType) -> bool,
 ) -> Option<()> {
     use super::super::reference::CheckerOrdinaryBoolean as Bool;
-    const MAX_BOOLEAN_NODES: usize = 16;
     let mut pending = vec![predicate];
-    let mut nodes = 0;
     while let Some(node) = pending.pop() {
-        nodes += 1;
-        if nodes > MAX_BOOLEAN_NODES { return None; }
         match node {
             Bool::Constant(_) => {}
             Bool::Integer(integer) if allowed(&integer.binding, &integer.ty) => {}
@@ -111,23 +107,18 @@ fn qualified_boolean_condition(
     Some(())
 }
 
-// Preflight only the bounded obligations and canonical Unit control regions
+// Preflight obligations and canonical Unit control regions
 // dominated by the imported prefix. The integer walker, not this shape check,
 // selects rows and visits actual reachable requirements in checker order.
 fn qualified_requirement_suffix(
     calls: &FunctionCallSites, root_items: &[BlockItem],
     origin_binding: impl Fn(&ReferenceBindingId, &ScalarType) -> bool,
 ) -> Option<bool> {
-    const MAX_REQUIREMENTS: usize = 4;
-    const MAX_CONDITIONALS: usize = 4;
     let body = &calls.structure;
-    if !(1..=MAX_REQUIREMENTS).contains(&body.checker_directives.len()) {
-        return None;
-    }
+    if body.checker_directives.is_empty() { return None; }
     let mut remaining = vec![root_items.iter()];
     let mut blocks = HashSet::new();
     let mut obligations = HashSet::new();
-    let mut branches = 0;
     let mut prepared_comparisons = false;
     while let Some(items) = remaining.last_mut() {
         let Some(item) = items.next() else { remaining.pop(); continue; };
@@ -140,8 +131,6 @@ fn qualified_requirement_suffix(
             }
             continue;
         }
-        branches += 1;
-        if branches > MAX_CONDITIONALS { return None; }
         let (condition, then_block, else_block) = match calls.conditionals.get(&expression)? {
             ConditionalRegion::Unit { condition, then_block, .. } => (*condition, *then_block, None),
             ConditionalRegion::Value { condition, then_block, else_block, .. }
@@ -486,21 +475,21 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
         let body = &calls.structure;
         let Some(root) = body.blocks.get(body.root.0) else { return Ok(None); };
         let count = calls.call_occurrences.len();
-        if !(1..=4).contains(&count) || root.unsafe_context || root.items.len() <= count {
+        if count == 0 || root.unsafe_context || root.items.len() <= count {
             return Ok(None);
         }
         let (bindings, requirements) = root.items.split_at(count);
         let mut origins = Vec::with_capacity(count);
-        let mut seen = HashSet::with_capacity(count);
-        for binding in bindings {
+        let mut issuers = HashSet::new();
+        for (binding, occurrence) in bindings.iter().zip(&calls.call_occurrences) {
             let BlockItemKind::Binding(region) = &binding.kind else { return Ok(None); };
             let [receiver] = region.receivers() else { return Ok(None); };
             let Some(origin) = body.checker_integer_call_locals.get(&(body.root, binding.position)) else { return Ok(None); };
             let Some(&callee) = body.checker_direct_targets.get(&origin.call) else { return Ok(None); };
-            let Some(occurrence) = calls.call_occurrences.iter().find(|item| item.ordinal == origin.call) else { return Ok(None); };
-            if callee.0 == target.0 || !seen.insert(origin.call)
+            if callee.0 == target.0 || occurrence.ordinal != origin.call
                 || !is_integer_type(&receiver.ty) || receiver.contextual_storage.is_some()
-                || Job::discover(watched, callee, runtime).and_then(|job| job.export_issuer()).is_none()
+                || issuers.insert(callee)
+                    && Job::discover(watched, callee, runtime).and_then(|job| job.export_issuer()).is_none()
             {
                 return Ok(None);
             }
@@ -529,10 +518,11 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
             (Some([binding]), [formal]) if is_integer_type(&formal.ty) => Some((binding, &formal.ty)),
             _ => None,
         };
+        let imported: HashMap<_,_> = origins.iter().map(|((_,_,origin,_),ty)| (&origin.binding,*ty)).collect();
         let Some(prepared_comparisons) = qualified_requirement_suffix(calls, requirements, |binding, predicate_type| {
             caller_formals.is_some_and(|(formal, ty)| binding == formal && predicate_type == ty)
                 || enum_match.is_some_and(|(_, output, ty)| binding == output && predicate_type == ty)
-                || origins.iter().any(|((_, _, origin, _), ty)| binding == &origin.binding && predicate_type == *ty)
+                || imported.get(binding) == Some(&predicate_type)
         }) else {
             return Ok(None);
         };
@@ -605,6 +595,50 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qualified_requirement_visits_wide_prefix_and_live_guards_in_source_order() {
+        let [main,provider] = ["main","flow"].map(|name|
+            SourceIdentity::new("project".into(),"package".into(),format!("src/{name}.w"),name.into()));
+        let library = r#"%%start
+            u8(u8) get = fn(input) { input };
+            proof same for get(entry) -> (out) where (entry <= 8) ensures (out == core.old(entry)) {}
+        %%end"#;
+        let mut source = String::from(r#"%%start
+            calc = namespace package "src/flow.w";
+            unit() check = fn {
+        "#);
+        for index in 0..8 {
+            source.push_str(&format!("u8 seen{index} = calc.get({index});"));
+        }
+        let out = |code| format!(r#"{{ .stdout = ""; .stderr = ""; .code = {code}; .files = []; }}"#);
+        let guard = (0..8).map(|index| format!("seen{index} == {index}")).chain(["seen0 <= 1".to_owned()])
+            .collect::<Vec<_>>().join(" && ");
+        source.push_str(&format!("if ({guard}) {{ core.require(seen7 == 7, {}); }};",out(30)));
+        for index in 0..8 {
+            source.push_str(&format!("if (seen{index} <= 7) {{ core.require(seen{index} == {index}, {}); }};",out(40+index)));
+        }
+        source.push_str("}; %%end");
+        let wrong = source.replace("core.require(seen7 == 7","core.require(seen7 == 8");
+        for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+            let run = |text:&str,scope| {
+                let parse = |source: &SourceIdentity, text:&str|
+                    crate::parse_proof_source(source.clone(),text.to_owned(),&[]).ok().unwrap().1;
+                let edge = ScalarNamespaceBinding { binding:"calc".into(),target:provider.clone(),span:ByteSpan::new(0,0) };
+                check_loaded_scalar_ordered_local_proof_contexts(Vec::new(),[
+                    (parse(&main,text),vec![edge]),(parse(&provider,library),Vec::new())],
+                    vec![main.clone(),provider.clone()],ScalarPreparationInputs { target_layout },scope,Vec::new()).unwrap()
+            };
+            let pass = run(&source,ScalarCheckerScope::CurrentPackage);
+            assert!(pass.active && pass.directives.is_empty() && pass.symbolic_diagnostic.is_none());
+            let no = run(&wrong,ScalarCheckerScope::CurrentPackage);
+            assert_eq!(no.directives.iter().map(|failure|failure.code().clone()).collect::<Vec<_>>(),[30.into(),47.into()]);
+            assert!(no.directives.iter().all(|failure|
+                failure.source == main && &wrong[failure.condition.start as usize..failure.condition.end as usize]=="seen7 == 8"));
+            let idle = run(&wrong,ScalarCheckerScope::MainFlowOnly);
+            assert!(!idle.active && idle.directives.is_empty());
+        }
+    }
 
     #[test]
     fn qualified_entry_relationships_reexport_ordered_composed_proofs() {
