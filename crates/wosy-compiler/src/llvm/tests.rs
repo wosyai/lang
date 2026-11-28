@@ -20629,10 +20629,17 @@ fn projected_owner_keeps_same_type_sibling_fields_independent_across_join_move_a
         let branch_partial = partial.replacen("    original.left = detached;", "
     if (change) { original.left = detached; } else { original.left = detached; };", 1);
         assert_ne!(branch_partial, partial);
+        let indexed_partial = partial.replacen("    u64[] detached = original.left;", "
+    u64[] detached = original.left;
+    u64 slot = left_count - left_count;
+    u64 saved = detached[slot];
+    detached[slot] = saved + 91;", 1);
+        assert_ne!(indexed_partial, partial);
         for (row, authored) in [
             ("two-fields", text.to_owned()),
             ("partial", partial),
             ("branch-partial", branch_partial),
+            ("indexed-partial", indexed_partial),
             ("conflict", text.replacen(RIGHT_LOAN, "
     *!(u64[]) overlap = &!original.right;
     _step(&!original.right,right_index,right_value);
@@ -20667,7 +20674,7 @@ fn projected_owner_keeps_same_type_sibling_fields_independent_across_join_move_a
             assert!(owner.replacements.values().all(|replacement| replacement.field == left.1));
             assert_eq!(owner.replacements.values().filter(|replacement| replacement.retire_previous).count(), 1);
             assert_eq!(owner.replacements.values().filter(|replacement| !replacement.retire_previous).count(),
-                match row { "partial" => 1, "branch-partial" => 2, _ => 0 });
+                match row { "partial" | "indexed-partial" => 1, "branch-partial" => 2, _ => 0 });
             assert_eq!(owner.borrows.values().map(|borrow| &borrow.field)
                 .collect::<std::collections::BTreeSet<_>>().len(), 2);
             let ir = emit_scalar_build_project_llvm(&checked).unwrap().to_text();
@@ -20704,8 +20711,13 @@ fn projected_owner_keeps_same_type_sibling_fields_independent_across_join_move_a
             let helper = prepared.checked_access().unwrap();
             let guard = module.get_function(&project_function_name(&helper.source, &helper.in_extent)).unwrap();
             let checks = calls(guard);
-            assert_eq!(checks.len(), 3);
-            for (check, expected_slot) in checks.into_iter().zip([first, other, first]) {
+            let checked_slots = if row == "indexed-partial" {
+                vec![other, other, first, other, first]
+            } else {
+                vec![first, other, first]
+            };
+            assert_eq!(checks.len(), checked_slots.len());
+            for (check, expected_slot) in checks.into_iter().zip(checked_slots) {
                 let count = known_field_operand(check, 1).unwrap().as_instruction_value().unwrap();
                 assert_eq!(count.get_opcode(), InstructionOpcode::ExtractValue);
                 let load = known_field_operand(count, 0).unwrap().as_instruction_value().unwrap();

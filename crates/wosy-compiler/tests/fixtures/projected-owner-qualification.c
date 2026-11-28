@@ -84,6 +84,9 @@ static void fields(int change, unsigned left, unsigned right, unsigned fresh, un
     for (unsigned a = 0; a < expected_allocations; ++a)
         for (unsigned n = 0; n < capacity; ++n)
             expected_cells[a][n] = n < counts[a] ? n : untouched;
+#ifdef INDEXED_PARTIAL
+    expected_cells[0][0] = 91;
+#endif
     expected_cells[1][j] = 57;
     expected_cells[1][0] = 57;
     expected_cells[current][i] = 57;

@@ -62,6 +62,7 @@ pub(crate) struct EmittableProjectedAccess {
     pub(crate) owner: ReferenceBindingId,
     pub(crate) selector: usize,
     pub(crate) field: ScalarStructFieldId,
+    pub(crate) detached: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -258,9 +259,15 @@ impl<'a> ProjectedExtents<'a> {
                 && self.install_corridor(rhs, authored.evaluated_index, &[]).is_some() => target,
             _ => return None,
         };
-        let [ReferencePlaceProjection::Field(super::super::ScalarFieldReference::Resolved(field)),
-            ReferencePlaceProjection::Index(_)] = target.projections.as_slice() else { return None; };
-        if &authored.owner != &target.binding || field != &authored.field
+        let exact = match (&authored.detached_from, target.projections.as_slice()) {
+            (None, [ReferencePlaceProjection::Field(crate::scalar::ScalarFieldReference::Resolved(field)),
+                ReferencePlaceProjection::Index(_)]) => field == &authored.field,
+            (Some(source), [ReferencePlaceProjection::Index(_)]) =>
+                self.facts.detached_projected_arrays.get(&authored.owner)
+                    .is_some_and(|(actual, field)| actual == source && field == &authored.field),
+            _ => false,
+        };
+        if !exact || authored.owner != target.binding
             || self.facts.evaluations.get(&authored.index) != Some(&authored.evaluated_index)
         { return None; }
         self.install_corridor(authored.evaluated_index, point, &[])?;
@@ -399,6 +406,7 @@ impl<'a> ProjectedExtents<'a> {
             if access.store_rhs.is_some() { neutral.insert(point); }
             if accesses.insert(access.place.0, EmittableProjectedAccess {
                 owner: access.owner.clone(), selector: access.index.0, field: access.field.clone(),
+                detached: access.detached_from.is_some(),
             }).is_some() { return None; }
         }
         for (&call, borrow) in &borrows {
@@ -428,12 +436,19 @@ impl<'a> ProjectedExtents<'a> {
         let mut exact_detaches = BTreeSet::new();
         for (field, element) in lanes {
             let fields = std::slice::from_ref(field);
-            let observation_roots = self.facts.projected_array_accesses.iter().filter_map(|(&point, access)|
-                (&access.field == field).then_some((point, &access.owner)))
-                .chain(borrows.values().filter_map(|loan|
-                    (&loan.field == field).then_some((loan.issuance, &loan.owner))));
-            let (mut roots, anchors): (Vec<_>, Vec<_>) = observation_roots
-                .map(|(point, owner)| (Probe::Before(point, owner, fields), owner)).unzip();
+            let indexed = self.facts.projected_array_accesses.iter().filter_map(|(&point, access)|
+                (&access.field == field).then_some((point, access)));
+            let mut roots = Vec::new();
+            let mut anchors = Vec::new();
+            for (point, access) in indexed {
+                let requested = if access.detached_from.is_some() { &[][..] } else { fields };
+                roots.push(Probe::Before(point, &access.owner, requested));
+                anchors.push(access.detached_from.as_ref().unwrap_or(&access.owner));
+            }
+            for loan in borrows.values().filter(|loan| &loan.field == field) {
+                roots.push(Probe::Before(loan.issuance, &loan.owner, fields));
+                anchors.push(&loan.owner);
+            }
             let retired = self.retirement_owner(exit, field, anchors)?;
             roots.push(Probe::Before(exit, retired, fields));
             let transitions = self.closed_lineage(roots, &neutral, &mut crossed_births, &mut crossed_detaches)?;
@@ -611,7 +626,9 @@ impl<'a> ProjectedExtents<'a> {
                 }
             }
             if let Some(access) = self.facts.projected_array_accesses.get(&point.id).filter(|access| &access.field == field) {
-                if live.loan_until.is_some() || live.owners.get(&access.owner) != Some(&true) { return None; }
+                if live.loan_until.is_some()
+                    || live.owners.get(&access.owner) != Some(&access.detached_from.is_none())
+                { return None; }
             }
             if let Some(borrow) = loan_starts.get(&point.id) {
                 if !live.pending.is_empty() || live.owners.get(&borrow.owner) != Some(&true)
@@ -735,6 +752,9 @@ impl<'a> ProjectedExtents<'a> {
                         let [ReferencePlaceProjection::Field(crate::scalar::ScalarFieldReference::Resolved(field))] =
                             place.projections.as_slice() else { return None; };
                         let rhs = self.expression_at.get(&value).copied().flatten()?;
+                        if !self.facts.detached_projected_arrays.get(binding).is_some_and(|(owner, source_field)|
+                            owner == &place.binding && source_field == field)
+                        { return None; }
                         Some(Some(Transition::DetachField { owner: binding, field,
                             source: &place.binding, transfer: point_of_exact_move(self.cfg, value)?, rhs }))
                     },

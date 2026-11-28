@@ -3995,22 +3995,33 @@ impl<'a> ReferenceFlowBuilder<'a> {
             _ => return,
         };
         let ScalarPlace::Index { base, .. } = place else { return; };
-        let ScalarPlace::Field { base: root, field: ScalarFieldReference::Resolved(field), .. } =
-            base.as_ref() else { return; };
-        let ScalarPlace::Name { span, .. } = root.as_ref() else { return; };
-        let field_ordinal = self.place_ordinal(OccurrenceParent::Place(ordinal), OccurrenceEdge::PlaceBase);
-        let root_ordinal = self.place_ordinal(OccurrenceParent::Place(field_ordinal), OccurrenceEdge::PlaceBase);
-        let index = self.expression_ordinal(OccurrenceParent::Place(ordinal), OccurrenceEdge::PlaceIndex);
+        let base_ordinal = self.place_ordinal(OccurrenceParent::Place(ordinal), OccurrenceEdge::PlaceBase);
         let checked = &self.call_sites.structure.checked_types;
-        let Some(ScalarType::RuntimeArray { element, .. }) = checked.places.get(&field_ordinal) else { return; };
+        let Some(ScalarType::RuntimeArray { element, .. }) = checked.places.get(&base_ordinal) else { return; };
+        let index = self.expression_ordinal(OccurrenceParent::Place(ordinal), OccurrenceEdge::PlaceIndex);
         if checked.places.get(&ordinal) != Some(element.as_ref()) || !aggregate::ordinary_value(element)
-            || !matches!(checked.places.get(&root_ordinal), Some(ScalarType::Struct(id)) if id == &field.structure)
             || checked.expressions.get(&index) != Some(&ScalarType::U64)
         { return; }
-        let Ok(Some(PreparedPlaceRoot::Lexical(owner))) = self.prepared_place_root(root_ordinal, *span) else { return; };
+        let (owner, field, detached_from) = match base.as_ref() {
+            ScalarPlace::Field { base: root, field: ScalarFieldReference::Resolved(field), .. } => {
+                let ScalarPlace::Name { span, .. } = root.as_ref() else { return; };
+                let root_ordinal = self.place_ordinal(OccurrenceParent::Place(base_ordinal), OccurrenceEdge::PlaceBase);
+                if !matches!(checked.places.get(&root_ordinal), Some(ScalarType::Struct(id)) if id == &field.structure) {
+                    return;
+                }
+                let Ok(Some(PreparedPlaceRoot::Lexical(owner))) = self.prepared_place_root(root_ordinal, *span) else { return; };
+                (owner.clone(), field.clone(), None)
+            }
+            ScalarPlace::Name { span, .. } if !self.proof_points.detached_projected_arrays.is_empty() => {
+                let Ok(Some(PreparedPlaceRoot::Lexical(owner))) = self.prepared_place_root(base_ordinal, *span) else { return; };
+                let Some((source, field)) = self.proof_points.detached_projected_arrays.get(owner) else { return; };
+                (owner.clone(), field.clone(), Some(source.clone()))
+            }
+            _ => return,
+        };
         let Some(&evaluated_index) = self.proof_points.evaluations.get(&index) else { return; };
         self.proof_points.projected_array_accesses.insert(point, super::control::ProjectedArrayAccess {
-            owner: owner.clone(), field: field.clone(), place: ordinal, index, evaluated_index, store_rhs,
+            owner, field, detached_from, place: ordinal, index, evaluated_index, store_rhs,
         });
     }
 
@@ -4235,7 +4246,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 let canonical = self.proof_place(place, ordinal).into_owned();
                 self.record_runtime_array_field_site(point, ordinal, &canonical, None);
             } else if pointer_point.is_none() && matches!(place, ScalarPlace::Index { base, .. }
-                if matches!(base.as_ref(), ScalarPlace::Field { .. }))
+                if matches!(base.as_ref(), ScalarPlace::Field { .. })
+                    || (!self.proof_points.detached_projected_arrays.is_empty()
+                        && matches!(base.as_ref(), ScalarPlace::Name { .. })))
             {
                 self.record_projected_array_access(point, ordinal, None);
             }
@@ -6536,6 +6549,17 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 }
             }
         }
+        if self.capture_call_points && self.capture_private_runtime_reads
+            && matches!(&receiver.ty, ScalarType::RuntimeArray { .. })
+        {
+            if let (Some((source, field)), Some(bind)) = (
+                calls.prepared_lexical_member(primary_ordinal), self.cursor,
+            ) {
+                if let CfgPointKind::Bind { binding: detached } = &self.cfg.points[bind.0].kind {
+                    self.proof_points.detached_projected_arrays.insert(detached.clone(), (source.clone(), field.clone()));
+                }
+            }
+        }
         if let Some((output, count, placeholder)) = widened_factory {
             let bind = self.cursor.expect("widened array definition");
             self.aggregate_facts.literal_array_bind = Some(aggregate::LiteralArrayBind {
@@ -7131,7 +7155,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 self.record_runtime_array_field_site(install, slot.destination, &canonical, None);
             } else if capture.is_none() && assignment.targets.len() == 1 && assignment.values.len() == 1
                 && position == 0 && matches!(target.place, ScalarPlace::Index { ref base, .. }
-                    if matches!(base.as_ref(), ScalarPlace::Field { .. }))
+                    if matches!(base.as_ref(), ScalarPlace::Field { .. })
+                        || (!self.proof_points.detached_projected_arrays.is_empty()
+                            && matches!(base.as_ref(), ScalarPlace::Name { .. })))
             {
                 self.record_projected_array_access(install, slot.destination, Some(rhs_point));
             }

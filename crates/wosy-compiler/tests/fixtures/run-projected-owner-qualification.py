@@ -24,11 +24,13 @@ def run(*args):
 
 with tempfile.TemporaryDirectory(prefix="projected-owner-", dir=ir_dir) as tmp:
     work = Path(tmp)
-    for row in ("direct", "moved", "ordinary", "composed", "recursive", "loan-only", "two-fields", "partial", "branch-partial", "ordinary-fallible"):
-        mode = "two-fields" if row in ("partial", "branch-partial") else row
+    for row in ("direct", "moved", "ordinary", "composed", "recursive", "loan-only", "two-fields", "partial", "branch-partial", "indexed-partial", "ordinary-fallible"):
+        mode = "two-fields" if row in ("partial", "branch-partial", "indexed-partial") else row
         runtime = fixtures / ("ordinary-fallible-returned-array.c" if row == "ordinary-fallible"
                               else "projected-owner-qualification.c")
         flags = ("-D" + mode.upper().replace("-", "_"),) if mode not in ("direct", "moved", "ordinary-fallible") else ()
+        if row == "indexed-partial":
+            flags += ("-DINDEXED_PARTIAL",)
         native = work / "check-native"
         run(clang, "-O0", *flags, runtime, ir_dir / f"native64-{row}.ll", "-o", native)
         run(native)

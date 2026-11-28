@@ -434,13 +434,26 @@ pub(super) fn capture_index<'ctx>(
     let Some(ordinal) = nodes.place_ordinal(place) else { return Ok(None); };
     let Some(access) = frame.plan.accesses.get(&ordinal) else { return Ok(None); };
     let crate::ScalarPlace::Index { base, index, .. } = place else { return Err("projected index changed place shape".into()); };
+    if frame.plan.elements.get(&access.field) != Some(element)
+        || nodes.expression_ordinal(index) != Some(access.selector) || !frame.accesses.insert(ordinal)
+    { return Err("projected index differs from its prepared type or selector".into()); }
+    if access.detached {
+        if !matches!(base.as_ref(), crate::ScalarPlace::Name { .. })
+            || !matches!(nodes.named_place_root(base), Some(crate::scalar::control::NamedPlaceRootIdentity::Lexical(owner))
+                if owner == &access.owner)
+        { return Err("detached index changed its prepared lexical owner".into()); }
+        let entry = frame.generated.get(&access.owner).ok_or("detached index lost its exact pair")?;
+        if state.runtime_array_owners.get(&entry.name) != Some(&true)
+            || state.storage.get(&entry.name).is_none_or(|(base, _)| base != &entry.pair.backing)
+            || !entry.pair.matches(state.target_layout, element)
+        { return Err("detached index lost its live construction".into()); }
+        return Ok(Some(entry.pair.clone()));
+    }
     let crate::ScalarPlace::Field { base: owner, field: ScalarFieldReference::Resolved(field), .. } = base.as_ref()
         else { return Err("projected index lost its checked field".into()); };
-    if field != &access.field || frame.plan.elements.get(field) != Some(element)
-        || nodes.expression_ordinal(index) != Some(access.selector)
+    if field != &access.field
         || !matches!(nodes.named_place_root(owner), Some(crate::scalar::control::NamedPlaceRootIdentity::Lexical(owner)) if owner == &access.owner)
-        || !frame.accesses.insert(ordinal)
-    { return Err("projected index differs from its prepared owner or selector".into()); }
+    { return Err("projected index differs from its prepared owner or field".into()); }
     let key = (access.owner.clone(), field.clone());
     let frame = state.projected_owner.take().expect("selected projected index");
     if frame.vacant.contains(&key) { return Err("projected index observed a moved field".into()); }
