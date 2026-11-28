@@ -2,6 +2,7 @@
 use super::*;
 use std::{num::NonZeroUsize, os::unix::fs::{DirBuilderExt, PermissionsExt}, path::Path, sync::Arc, time::{Duration, Instant}};
 use wosy_cli::{
+    artifact_inputs::ExecutedOrdinaryGeneration,
     local_build_daemon::{compare_owned_child, establish_local_build_source, stage_local_build_source, SourceStoreCustody},
     source_recovery::ClientSourceLimits,
     source_state::{AcknowledgedSourceGeneration, SqliteSourceState},
@@ -56,7 +57,6 @@ pub(super) fn build(
     llvm.write_text(&mut partition).map_err(|e| e.to_string())?;
     let pending = pending_builder_inputs(config, config_identity.into(), target, profile, artifact,
         artifact_profile, observations.to_vec(), blake3::hash(&partition).to_hex().to_string(), &ordinary_paths.output)?;
-    let runtime_ir = wosy_compiler::core_runtime(&artifact_profile.backend, &artifact_profile.output)?;
     let comparison = match selected_source(root, target, profile, Some(&pending), false) {
         Ok(comparison) => comparison,
         Err(error) => {
@@ -64,7 +64,7 @@ pub(super) fn build(
             None
         }
     };
-    publish_generation(root, target, profile, ordinary_paths, pending, &partition, runtime_ir, comparison, false, None)
+    publish_generation(root, target, profile, ordinary_paths, pending, &partition, comparison, false, None)
 }
 
 struct SelectedOrdinarySource {
@@ -105,8 +105,7 @@ pub(super) fn try_retained_partition(
         Ok(Some((pending, bytes, selected)))
     })();
     let Ok(Some((pending, bytes, selected))) = candidate else { return Ok(false); };
-    let runtime = wosy_compiler::core_runtime(&artifact_profile.backend, &artifact_profile.output)?;
-    publish_generation(root, target, profile, paths, pending, &bytes, runtime, Some(selected), true, None)
+    publish_generation(root, target, profile, paths, pending, &bytes, Some(selected), true, None)
 }
 
 pub(super) fn try_selected_comptime(
@@ -202,60 +201,53 @@ pub(super) fn try_selected_comptime(
     {
         return Ok(false);
     }
-    let (source, pending, partition, runtime, compiler_partition) = result.into_builder_inputs();
+    let (source, pending, partition, _runtime, compiler_partition) = result.into_builder_inputs();
     let selected = SelectedOrdinarySource { state, acknowledged: source, compiler_partition: None };
-    publish_generation(root, target, profile, paths, pending, &partition, runtime, Some(selected),
+    publish_generation(root, target, profile, paths, pending, &partition, Some(selected),
         false, Some(compiler_partition))
 }
 
 fn publish_generation(
     root: &Path, target: &str, profile: &str, ordinary_paths: &BuilderInputPaths,
-    mut pending: PendingBuilderInputs, partition: &[u8], runtime_ir: &str,
+    mut pending: PendingBuilderInputs, partition: &[u8],
     mut comparison: Option<SelectedOrdinarySource>, warm: bool,
     comptime_partition: Option<wosy_cli::source_state::SelectedComptimePartitionReceipt>,
 ) -> Result<bool, String> {
     fs::create_dir_all(&ordinary_paths.output).map_err(|e| e.to_string())?;
     let destination = sibling_store(&ordinary_paths.output);
     private_directory(&destination)?;
-    let mut stage = StagedArtifactGeneration::create(&destination).map_err(|e| e.to_string())?;
+    let stage = StagedArtifactGeneration::create(&destination).map_err(|e| e.to_string())?;
     let paths = BuilderInputPaths::new(stage.output_dir());
     pending.manifest.executable = paths.output.join("main");
     let selected_comptime = pending.manifest.comptime.is_some();
-    if warm || selected_comptime {
-        let Some(selected) = comparison.as_mut() else { return Ok(false); };
+    if comparison.is_none() && (warm || selected_comptime) { return Ok(false); }
+    if let Some(selected) = comparison.as_mut() {
         if !selected.state.revalidate_ordinary_build_inputs(&selected.acknowledged, profile, &pending, Duration::from_secs(120)).unwrap_or(false) {
-            return Ok(false);
+            return if warm || selected_comptime { Ok(false) }
+                else { Err("workspace changed before incremental build".into()) };
         }
         if warm {
             eprintln!("incremental build reused compiler LLVM for {}", selected.acknowledged.selection().root.hex());
         }
     }
-    stage.materialize_llvm_inputs(partition, runtime_ir.as_bytes()).map_err(|e| e.to_string())?;
-    let builder_started = Instant::now();
-    invoke_unpublished_builder(root, &paths, &pending)?;
-    let builder_elapsed = builder_started.elapsed();
-    fs::remove_file(&paths.pending_manifest).map_err(|e| e.to_string())?;
+    let compiler_key = if selected_comptime {
+        comptime_partition.as_ref().and_then(|partition| partition.key())
+    } else {
+        comparison.as_ref().and_then(|selected| selected.compiler_partition)
+    };
+    let source = comparison.as_ref().map(|selected| selected.acknowledged.clone());
+    let execution = ExecutedOrdinaryGeneration::execute(root, stage, pending, partition, source, compiler_key.as_ref())?;
+    let builder_elapsed = execution.builder_elapsed();
     match comparison {
-        Some(SelectedOrdinarySource { mut state, acknowledged: source, compiler_partition }) => {
-            let key = if selected_comptime {
-                comptime_partition.as_ref().and_then(|partition| partition.key())
-            } else {
-                compiler_partition
-            };
-            if let Some(key) = key {
-                let _ = stage.record_compiler_partition(&key, &pending.manifest.identity.llvm_input_identity);
-            }
-            if state.publish_ordinary_build_generation(&source, profile, &pending, stage,
+        Some(SelectedOrdinarySource { mut state, .. }) => {
+            if state.publish_ordinary_build_generation(profile, execution,
                 Duration::from_secs(120), usize::MAX).map_err(|e| e.to_string())?.is_none() {
                 return Err("workspace changed during incremental build".into());
             }
         }
         None => {
-            // Same publication slot and writer reservation as a verified
-            // build. A comparison miss never grants reuse of old binaries.
-            let prepared = stage.prepare(&pending.manifest).map_err(|e| e.to_string())?;
-            validate_current_generation(root, target, profile, &paths.output.join("artifact-manifest.json"))?;
-            prepared.publish().map_err(|e| e.to_string())?;
+            execution.publish_without_selection(|manifest|
+                validate_current_generation(root, target, profile, manifest))?;
         }
     }
     if let Some(partition) = comptime_partition {
@@ -266,7 +258,7 @@ fn publish_generation(
     Ok(true)
 }
 
-fn validate_current_generation(root: &Path, target: &str, profile: &str, manifest: &Path) -> Result<(), String> {
+pub(super) fn validate_current_generation(root: &Path, target: &str, profile: &str, manifest: &Path) -> Result<(), String> {
     let (current, document) = ProjectConfiguration::load_with_manifest(root)?;
     let identity = project_configuration_identity(document.raw().as_bytes(), &current)?;
     let (_, artifact, artifact_profile, _) = current.artifact_profile(target, profile)?;

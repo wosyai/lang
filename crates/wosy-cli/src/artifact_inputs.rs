@@ -3,6 +3,48 @@ use std::{borrow::Cow, path::{Path, PathBuf}};
 use wosy_project::{ArtifactConfig, ArtifactIdentity, ArtifactManifest, ArtifactProfile, BuilderConfig,
     ProjectConfiguration, SourceObservation};
 
+#[cfg(target_os = "linux")]
+mod ordinary_generation;
+#[cfg(target_os = "linux")]
+pub use ordinary_generation::ExecutedOrdinaryGeneration;
+
+/// Invoke the already-selected builder without publishing a generation.
+pub fn invoke_unpublished_builder(
+    root: &std::path::Path,
+    paths: &BuilderInputPaths,
+    inputs: &PendingBuilderInputs,
+) -> Result<(), String> {
+    let pending_bytes = serde_json::to_vec_pretty(&inputs.manifest).map_err(|error| error.to_string())?;
+    std::fs::write(&paths.pending_manifest, pending_bytes).map_err(|error| error.to_string())?;
+    let arguments = paths.arguments();
+    invoke_direct(root, &inputs.builder.command, &inputs.builder.args, &arguments.each_ref().map(|arg| arg.as_ref()))
+}
+
+fn invoke_direct(
+    root: &std::path::Path,
+    command: &[String],
+    configured_args: &[String],
+    args: &[&str],
+) -> Result<(), String> {
+    let executable = command
+        .first()
+        .ok_or_else(|| "configured command is empty".to_owned())?;
+    let mut process = std::process::Command::new(executable);
+    process
+        .current_dir(root)
+        .args(command.iter().skip(1))
+        .args(configured_args)
+        .args(args);
+    let status = process
+        .status()
+        .map_err(|error| format!("failed to invoke {executable}: {error}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("{executable} exited with {status}"))
+    }
+}
+
 pub struct BuilderInputPaths {
     pub output: PathBuf,
     pub partition: PathBuf,

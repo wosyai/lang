@@ -984,36 +984,35 @@ impl SqliteSourceState {
             && matches_ordinary_builder(live.builder, &selection.target, profile, ordinary)?)
     }
 
-    /// Publish the completed ordinary builder in a new generation, without
-    /// invoking a driver or moving the prior reader's artifact. The caller
-    /// owns the selected local store and its ordinary builder invocation.
+    /// Consume custody of an actual builder result; no submitted stage or
+    /// exit-status assertion can bypass execution. Source authority is
+    /// checked again before the current pointer becomes visible.
     pub fn publish_ordinary_build_generation(
         &mut self,
-        source: &AcknowledgedSourceGeneration,
         profile: &str,
-        ordinary: &PendingBuilderInputs,
-        stage: wosy_project::StagedArtifactGeneration,
+        execution: crate::artifact_inputs::ExecutedOrdinaryGeneration,
         timeout: Duration,
         max_authored_source_bytes: usize,
     ) -> Result<Option<PathBuf>> {
         let deadline = llvm_deadline(profile, timeout)?;
+        let Some((source, ordinary, prepared)) = execution.into_selected_parts() else {
+            return Ok(None);
+        };
         let selection = source.selection();
-        if ordinary.manifest.comptime.as_ref().is_some_and(|item| item.source_root != selection.root.0)
-            || ordinary.manifest.executable != stage.output_dir().join("main")
-            || !stage.is_workspace_subdirectory(&self.project)?
+        if Path::new(&selection.project) != self.project
+            || ordinary.manifest.comptime.as_ref().is_some_and(|item| item.source_root != selection.root.0)
         {
             return Ok(None);
         }
-        let prepared = stage.prepare(&ordinary.manifest)?;
         let Ok(live) = self.capture_live(&selection.target, profile, deadline, max_authored_source_bytes, true)? else {
             return Ok(None);
         };
         if live.captured.selection() != selection || live.captured.source.generation() != source.generation()
-            || !matches_ordinary_builder(live.builder, &selection.target, profile, ordinary)?
+            || !matches_ordinary_builder(live.builder, &selection.target, profile, &ordinary)?
         {
             return Ok(None);
         }
-        let Some(_held) = self.hold_publication_selection(source)? else { return Ok(None); };
+        let Some(_held) = self.hold_publication_selection(&source)? else { return Ok(None); };
         require_diagnostic_time(deadline)?;
         Ok(Some(prepared.publish()?))
     }

@@ -1,6 +1,7 @@
 use super::*;
-use std::{num::NonZeroUsize, sync::Arc, time::Duration};
+use std::{num::NonZeroUsize, os::unix::fs::DirBuilderExt, sync::Arc, time::Duration};
 use wosy_cli::{
+    artifact_inputs::ExecutedOrdinaryGeneration,
     source_recovery::ClientSourceLimits,
     source_state::{AcknowledgedOrdinaryLlvm, AuthorizedOrdinaryBuilderPeer, ReplaySource, SqliteSourceState},
 };
@@ -30,6 +31,10 @@ test -s "$2"
 test -s "$4"
 test -s "$5"
 printf 'invoked\n' >> builder.invocations
+if [ -e fail-generation ]; then
+    printf 'partial' > "$3/main"
+    exit 72
+fi
 printf 'fixture artifact' > "$3/main"
 "#).unwrap();
     fs::write(root.join("wosy.toml"), r#"
@@ -117,6 +122,65 @@ main_artifact = "main"
             assert_eq!(fs::read(output.join("main")).unwrap(), b"fixture artifact");
             assert_eq!(load_artifact_manifest(&output.join("artifact-manifest.json")).unwrap(), inputs.manifest);
             assert!(!output.join("artifact-manifest.pending.json").exists());
+
+            let generations = output.join("incremental");
+            fs::DirBuilder::new().mode(0o700).create(&generations).unwrap();
+            let stage = || wosy_project::StagedArtifactGeneration::create(&generations).unwrap();
+            let pending = |stage: &wosy_project::StagedArtifactGeneration| {
+                let mut manifest = inputs.manifest.clone();
+                manifest.executable = stage.output_dir().join("main");
+                PendingBuilderInputs { manifest, builder: inputs.builder.clone() }
+            };
+            let run = |source, stage: wosy_project::StagedArtifactGeneration| {
+                let inputs = pending(&stage);
+                ExecutedOrdinaryGeneration::execute(&root, stage, inputs, plan.partition().as_bytes(), source, None)
+            };
+            let selected_generation = plan.source().clone();
+            let candidate = stage();
+            let mismatched = pending(&candidate);
+            assert!(ExecutedOrdinaryGeneration::execute(&root, candidate, mismatched, b"wrong partition",
+                Some(selected_generation.clone()), None).err().unwrap().contains("LLVM identity"));
+            assert_eq!(fs::read(root.join("builder.invocations")).unwrap(), b"invoked\n");
+            let first = run(Some(selected_generation.clone()), stage()).unwrap();
+            let first = client.publish_ordinary_build_generation("dev", first, ttl, 1 << 20).unwrap().unwrap();
+            let reader = wosy_project::SelectedArtifactGeneration::open(&generations).unwrap().unwrap();
+            assert_eq!(reader.manifest_path(), first);
+            let retained_binary = reader.manifest().executable.clone();
+
+            fs::write(root.join("fail-generation"), "").unwrap();
+            assert!(run(Some(selected_generation.clone()), stage()).err().unwrap().contains("72"));
+            fs::remove_file(root.join("fail-generation")).unwrap();
+            let stale = run(Some(selected_generation.clone()), stage()).unwrap();
+            for contents in ["%%start\ni32 answer = 43;\n%%end\n", "%%start\ni32 answer = 42;\n%%end\n"] {
+                fs::write(root.join("main.w"), contents).unwrap();
+                let cut = client.stage("app").unwrap();
+                let pending = client.replay("app", ReplaySource::Pending).unwrap().unwrap();
+                store.publish(cut.root, &pending.source.delta).await.unwrap();
+                assert!(client.acknowledge("app", cut.pending.unwrap()).unwrap());
+            }
+            let again = client.capture_acknowledged_source("app").unwrap().unwrap();
+            assert_eq!(again.selection(), selected_generation.selection());
+            assert_ne!(again.generation(), selected_generation.generation());
+            assert!(client.publish_ordinary_build_generation("dev", stale, ttl, 1 << 20).unwrap().is_none());
+            assert_eq!(wosy_project::SelectedArtifactGeneration::open(&generations).unwrap().unwrap().manifest_path(), first);
+            assert_eq!(fs::read(&retained_binary).unwrap(), b"fixture artifact");
+
+            let stale_fallback = run(None, stage()).unwrap();
+            fs::write(root.join("main.w"), "%%start\ni32 answer = 43;\n%%end\n").unwrap();
+            assert!(stale_fallback.publish_without_selection(|manifest|
+                ordinary_incremental::validate_current_generation(&root, "app", "dev", manifest))
+                .err().unwrap().contains("stale"));
+            assert_eq!(wosy_project::SelectedArtifactGeneration::open(&generations).unwrap().unwrap().manifest_path(), first);
+            fs::write(root.join("main.w"), "%%start\ni32 answer = 42;\n%%end\n").unwrap();
+
+            let selected_cannot_fallback = run(Some(again), stage()).unwrap();
+            assert!(selected_cannot_fallback.publish_without_selection(|_| panic!("not a fallback")).is_err());
+            let fallback = run(None, stage()).unwrap();
+            let published = fallback.publish_without_selection(|manifest|
+                ordinary_incremental::validate_current_generation(&root, "app", "dev", manifest)).unwrap();
+            assert_ne!(published, first);
+            assert_eq!(fs::read(retained_binary).unwrap(), b"fixture artifact");
+            assert_eq!(fs::read(root.join("builder.invocations")).unwrap(), b"invoked\n".repeat(7));
         }
         drop(worker);
         Arc::try_unwrap(store).ok().unwrap().close().await.unwrap();

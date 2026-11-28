@@ -19,7 +19,7 @@ use wosy_compiler::{
     parse_source_with_snapshot, prepare_scalar_project, publication, serialize_publication,
     LlvmPartition, ParseOutput, ScalarArtifactEmission, ScalarNamespaceBinding, ScalarPreparationInputs, ScalarTargetLayout,
 };
-use wosy_cli::artifact_inputs::{expected_artifact_compiler_identity, llvm_identity, pending_builder_inputs,
+use wosy_cli::artifact_inputs::{expected_artifact_compiler_identity, invoke_unpublished_builder, llvm_identity, pending_builder_inputs,
     project_configuration_identity, BuilderInputPaths, PendingBuilderInputs};
 use wosy_project::{
     artifact_manifest_path, discover_root, load_artifact_manifest, publish_artifact,
@@ -272,18 +272,6 @@ fn finalize_ordinary_build(
     publish_artifact(&paths.output, executable, identity, source_observations)?;
     fs::remove_file(paths.pending_manifest).map_err(|error| error.to_string())?;
     Ok(())
-}
-
-/// Invoke the already-selected builder without publishing a generation.
-fn invoke_unpublished_builder(
-    root: &std::path::Path,
-    paths: &BuilderInputPaths,
-    inputs: &PendingBuilderInputs,
-) -> Result<(), String> {
-    let pending_bytes = serde_json::to_vec_pretty(&inputs.manifest).map_err(|error| error.to_string())?;
-    fs::write(&paths.pending_manifest, pending_bytes).map_err(|error| error.to_string())?;
-    let arguments = paths.arguments();
-    invoke_direct(root, &inputs.builder.command, &inputs.builder.args, &arguments.each_ref().map(|arg| arg.as_ref()))
 }
 
 struct HashingWriter<W> {
@@ -733,31 +721,6 @@ fn render_project_diagnostics(
             );
             texts.get(&key).map(String::as_str)
         });
-    }
-}
-
-fn invoke_direct(
-    root: &std::path::Path,
-    command: &[String],
-    configured_args: &[String],
-    args: &[&str],
-) -> Result<(), String> {
-    let executable = command
-        .first()
-        .ok_or_else(|| "configured command is empty".to_owned())?;
-    let mut process = std::process::Command::new(executable);
-    process
-        .current_dir(root)
-        .args(command.iter().skip(1))
-        .args(configured_args)
-        .args(args);
-    let status = process
-        .status()
-        .map_err(|error| format!("failed to invoke {executable}: {error}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("{executable} exited with {status}"))
     }
 }
 
