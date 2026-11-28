@@ -9,6 +9,23 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 15
     steps:
+      - name: Record native Darwin path API availability
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -s)" = Darwin
+          sw_vers
+          sysctl -n kern.version
+          printf 'macOS SDK: %s\n' "$(xcrun --sdk macosx --show-sdk-version)"
+          macros="$(printf '#include <fcntl.h>\n' | xcrun --sdk macosx clang -dM -E -x c -)"
+          for macro in O_RESOLVE_BENEATH O_NOFOLLOW_ANY; do
+            if grep -q "^#define ${macro}[[:space:]]" <<< "$macros"; then
+              printf '%s: present\n' "$macro"
+            else
+              printf '%s: absent\n' "$macro"
+            fi
+          done
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           ref: b298357e29d9fb81cf01a6da4cd8b9c74416e377
