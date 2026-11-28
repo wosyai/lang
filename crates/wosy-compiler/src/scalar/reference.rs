@@ -3984,10 +3984,16 @@ impl<'a> ReferenceFlowBuilder<'a> {
     }
 
     fn record_projected_array_access(
-        &mut self, point: CfgPointId, ordinal: OccurrenceOrdinal, place: &ScalarPlace,
-        store_rhs: Option<CfgPointId>,
+        &mut self, point: CfgPointId, ordinal: OccurrenceOrdinal, store_rhs: Option<CfgPointId>,
     ) {
         if !self.capture_call_points || !self.capture_private_runtime_reads { return; }
+        // Both CFG producers already own the canonical place. Borrow it
+        // only after entering capture; no second projection tree is built.
+        let place = match (&self.cfg.points[point.0].kind, store_rhs) {
+            (CfgPointKind::ReadPlace { place, pointer_point: None, .. }, None) => place,
+            (CfgPointKind::Assign { target, rhs_point, .. }, Some(rhs)) if *rhs_point == rhs => &target.place,
+            _ => return,
+        };
         let ScalarPlace::Index { base, .. } = place else { return; };
         let ScalarPlace::Field { base: root, field: ScalarFieldReference::Resolved(field), .. } =
             base.as_ref() else { return; };
@@ -4231,8 +4237,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             } else if pointer_point.is_none() && matches!(place, ScalarPlace::Index { base, .. }
                 if matches!(base.as_ref(), ScalarPlace::Field { .. }))
             {
-                let canonical = self.proof_place(place, ordinal).into_owned();
-                self.record_projected_array_access(point, ordinal, &canonical, None);
+                self.record_projected_array_access(point, ordinal, None);
             }
         }
         if checked_pointee && pointer_point.is_some() {
@@ -7128,8 +7133,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 && position == 0 && matches!(target.place, ScalarPlace::Index { ref base, .. }
                     if matches!(base.as_ref(), ScalarPlace::Field { .. }))
             {
-                let canonical = self.proof_place(&target.place, slot.destination).into_owned();
-                self.record_projected_array_access(install, slot.destination, &canonical, Some(rhs_point));
+                self.record_projected_array_access(install, slot.destination, Some(rhs_point));
             }
             if let CfgPointKind::AssignThrough { pointer_point, .. } = self.cfg.points[install.0].kind {
                 let (index_place, field_store) = match &target.place {
@@ -20477,6 +20481,28 @@ unit(bool,u64,u64,u64) inspect = fn(change, first, second, index) {{
             let result = checked.into_reference_results();
             let cfg = result.reference_cfg(0, item, None).expect("inspect CFG");
             let facts = result.callable_point_facts(0, item, None).expect("inspect typed facts");
+            if !staged {
+                // Run the identical typed body through the ordinary capture
+                // modes and assert that the projected handoff is not enrolled.
+                for capture in [
+                    ReferenceCapture { call_points: false, private_runtime_reads: true },
+                    ReferenceCapture { call_points: true, private_runtime_reads: false },
+                ] {
+                    let module = &prepared.project().modules[0];
+                    let ScalarItem::Function(function) = &module.items[item] else { unreachable!(); };
+                    let mut errors = Vec::new();
+                    let inactive = derive_function_reference_result(
+                        &source, function, &HashSet::new(), prepared.function_calls(0, item),
+                        &module.structs, &module.enums, None, capture, &mut errors,
+                    );
+                    assert!(errors.is_empty(), "{errors:?}");
+                    assert_eq!(inactive.cfg.points.iter().filter(|point| matches!(&point.kind,
+                        K::ReadPlace { place: ScalarPlace::Index { .. }, .. })).count(), 2);
+                    assert!(inactive.cfg.points.iter().any(|point| matches!(&point.kind,
+                        K::Assign { target, .. } if matches!(target.place, ScalarPlace::Index { .. }))));
+                    assert!(inactive.proof_points.projected_array_accesses.is_empty());
+                }
+            }
             let query = result.projected_array_extents(0, item, None).expect("private projection query");
             let mut sites: Vec<_> = facts.projected_array_accesses.iter().collect();
             sites.sort_unstable_by_key(|(point, _)| **point);
