@@ -236,7 +236,9 @@ fn build_command(target: Option<&str>, profile: &str) -> Result<(), String> {
         source_identity,
         llvm_input_identity,
     )?;
-    let executable = output_dir.join("main");
+    let executable = output_dir.join(if cfg!(windows)
+        && artifact_profile.backend == "llvm" && artifact_profile.output == "native"
+    { "main.exe" } else { "main" });
     let pending_manifest = output_dir.join("artifact-manifest.pending.json");
     let pending = wosy_project::ArtifactManifest {
         identity,

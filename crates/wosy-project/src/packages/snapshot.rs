@@ -1,12 +1,20 @@
-use super::{GitDirectory, GitProject, LockedPackage, PackageLock, LOCKFILE};
+#[cfg(target_os = "linux")]
+use super::GitDirectory;
+use super::{GitProject, LockedPackage, PackageLock, LOCKFILE};
 use super::graph::GitRequirement;
+#[cfg(windows)]
+#[path = "snapshot_windows.rs"]
+pub(super) mod windows;
 use std::cell::OnceCell;
 use std::collections::BTreeSet;
 use std::fs::File;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
+#[cfg(not(windows))]
+use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(super) const MANIFEST: &str = "wosy.toml";
@@ -16,6 +24,8 @@ pub(super) const MANIFEST: &str = "wosy.toml";
 pub(crate) struct ProjectSnapshot {
     root: PathBuf,
     directory_lock: Option<File>,
+    #[cfg(windows)]
+    pub(super) windows: windows::Snapshot,
     lock: Result<Option<Vec<u8>>, String>,
     parsed: OnceCell<Result<Option<PackageLock>, String>>,
 }
@@ -26,7 +36,45 @@ impl ProjectSnapshot {
     }
 
     pub(super) fn writer(root: &Path) -> Result<Self, String> {
+        #[cfg(windows)]
+        {
+            let _ = root;
+            Err("this project metadata operation currently requires Unix".to_owned())
+        }
+        #[cfg(not(windows))]
         Self::open(root, true)
+    }
+
+    pub(super) fn add_writer(root: &Path) -> Result<Self, String> {
+        #[cfg(windows)]
+        return Self::open(root, true);
+        #[cfg(not(windows))]
+        Self::writer(root)
+    }
+
+    #[cfg(all(windows, test))]
+    pub(super) fn held_windows_sync(root: &Path) -> Result<Self, String> {
+        Self::open_windows(root, true, false)
+    }
+
+    #[cfg(windows)]
+    fn open_windows(root: &Path, writer: bool, clean: bool) -> Result<Self, String> {
+        let root = root.canonicalize()
+            .map_err(|error| format!("cannot resolve project root {}: {error}", root.display()))?;
+        let windows = windows::Snapshot::open(&root, writer)
+            .map_err(|error| format!("cannot lock project metadata: {error}"))?;
+        if clean { windows.require_clean_pair().map_err(|error| error.to_string())?; }
+        Ok(Self { root, directory_lock: None, windows, lock: Ok(None), parsed: OnceCell::new() }.capture_lock())
+    }
+
+    #[cfg(windows)]
+    pub(super) fn native_writer(root: &Path) -> Result<Self, String> {
+        let root = root.canonicalize().map_err(|error| format!("cannot resolve project root: {error}"))?;
+        let windows = windows::Snapshot::open(&root, true)
+            .map_err(|error| format!("cannot lock project metadata: {error}"))?;
+        windows::native_git_backend::resume(&windows, &root)?;
+        windows.require_clean_pair().map_err(|error| error.to_string())?;
+        Ok(Self { root, directory_lock: None, windows, lock: Ok(None), parsed: OnceCell::new() }.capture_lock())
     }
 
     pub(super) fn sync(root: &Path) -> Result<Self, String> {
@@ -34,21 +82,38 @@ impl ProjectSnapshot {
         Self::open(root, cfg!(unix))
     }
 
+    #[cfg(windows)]
+    fn open(root: &Path, writer: bool) -> Result<Self, String> {
+        Self::open_windows(root, writer, true)
+    }
+
+    #[cfg(not(windows))]
     fn open(root: &Path, writer: bool) -> Result<Self, String> {
         let root = root.canonicalize()
             .map_err(|error| format!("cannot resolve project root {}: {error}", root.display()))?;
+
         let directory_lock = platform::lock_file(&root, writer)
             .map_err(|error| format!("cannot lock project metadata: {error}"))?;
-        let mut snapshot = Self {
+        let snapshot = Self {
             root,
             directory_lock,
+
             lock: Ok(None),
             parsed: OnceCell::new(),
         };
+        Ok(snapshot.capture_lock())
+    }
+
+    #[cfg(all(windows, test))]
+    fn from_selected_windows_generation(root: PathBuf, windows: windows::Snapshot) -> Self {
+        Self { root, directory_lock: None, windows, lock: Ok(None), parsed: OnceCell::new() }.capture_lock()
+    }
+
+    fn capture_lock(mut self) -> Self {
         // Capture the bytes under the guard, but do not treat unrelated legacy
         // files as Wosy pin data until the package graph makes them relevant.
-        snapshot.lock = snapshot.read_bytes(LOCKFILE);
-        Ok(snapshot)
+        self.lock = self.read_bytes(LOCKFILE);
+        self
     }
 
     pub(crate) fn manifest(&self) -> Result<String, String> {
@@ -61,7 +126,11 @@ impl ProjectSnapshot {
     }
 
     fn read_bytes(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
-        let mut file = match platform::existing(&self.root, self.directory_lock.as_ref(), name) {
+        #[cfg(windows)]
+        let opened = self.windows.existing(name);
+        #[cfg(not(windows))]
+        let opened = platform::existing(&self.root, self.directory_lock.as_ref(), name);
+        let mut file = match opened {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(format!("cannot open {name}: {error}")),
@@ -109,7 +178,9 @@ impl ProjectSnapshot {
                 .map_err(|error| format!("cannot clone project directory handle: {error}"))?;
             Ok(GitProject { root: self.root.clone(), directory: GitDirectory::new(file)? })
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        { windows::native_git_backend::read_project(&self.windows, &self.root) }
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             Err("Git dependency sync and loading are currently supported only on Linux".to_owned())
         }
@@ -126,7 +197,15 @@ impl ProjectSnapshot {
         Ok(())
     }
 
-    pub(super) fn replace_local_manifest(&self, content: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    pub(super) fn replace_local_manifest(&self, prior: &str, content: &str) -> Result<(), String> {
+        let lock = self.lock_bytes()?;
+        self.windows.publish(prior.as_bytes(), lock, content.as_bytes())
+            .map_err(|error| format!("cannot publish {MANIFEST}: {error}"))
+    }
+
+    #[cfg(not(windows))]
+    pub(super) fn replace_local_manifest(&self, _prior: &str, content: &str) -> Result<(), String> {
         let permissions = platform::open_manifest_to_replace(&self.root, self.directory_lock.as_ref())
             .and_then(|file| file.metadata())
             .map_err(|error| format!("cannot replace {MANIFEST}: {error}"))?
@@ -163,6 +242,7 @@ impl Drop for ProjectSnapshot {
     }
 }
 
+#[cfg(not(windows))]
 mod platform {
     use super::*;
 
@@ -173,7 +253,7 @@ mod platform {
         Ok(Some(file))
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     pub(super) fn lock_file(_: &Path, writer: bool) -> io::Result<Option<File>> {
         if writer {
             Err(io::Error::new(io::ErrorKind::Unsupported, "project metadata writes require a directory lock"))
@@ -233,7 +313,7 @@ mod platform {
         }
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     mod operations {
         use super::*;
         pub(in crate::packages::snapshot) fn existing(root: &Path, _: Option<&File>, name: &str) -> io::Result<File> {
@@ -257,5 +337,6 @@ mod platform {
         }
     }
 
+    #[cfg(not(windows))]
     pub(super) use operations::{create, existing, open_manifest_to_replace, remove, replace};
 }

@@ -13,14 +13,45 @@ use super::snapshot::MANIFEST;
 
 /// Add one explicit direct dependency and pin every newly reached Git package.
 /// This command plans in a disposable stage; only dep sync installs packages.
+#[cfg(windows)]
 pub fn add_dependency(root: &Path, source: &str, package_path: Option<&str>) -> Result<(), String> {
-    let snapshot = ProjectSnapshot::writer(root)?;
+    use super::snapshot::windows::native_git_backend::Writer;
+    let snapshot = ProjectSnapshot::native_writer(root)?;
+    let native = std::cell::RefCell::new(None);
+    add_dependency_from(&snapshot, source, package_path, || {
+        let mut slot = native.borrow_mut();
+        let writer = slot.insert(Writer::open(&snapshot.windows, snapshot.root())?);
+        writer.project()
+    }, |_, _, prior, manifest, lock| {
+        let held = native.borrow();
+        let writer = held.as_ref().ok_or("native Git add lost its exclusive writer")?;
+        snapshot.require_unchanged(prior)?;
+        writer.publish_add(prior, snapshot.lock_bytes()?, manifest, lock)
+    })
+}
+
+#[cfg(not(windows))]
+pub fn add_dependency(root: &Path, source: &str, package_path: Option<&str>) -> Result<(), String> {
+    let snapshot = ProjectSnapshot::add_writer(root)?;
+    add_dependency_from(&snapshot, source, package_path, || snapshot.git_project(), |project, stage, prior, manifest, lock| {
+        publish_metadata(&snapshot, project, stage, prior, manifest, lock, || {})
+    })
+}
+
+pub(super) fn add_dependency_from(
+    snapshot: &ProjectSnapshot,
+    source: &str,
+    package_path: Option<&str>,
+    open: impl Fn() -> Result<GitProject, String>,
+    publish: impl FnOnce(&GitProject, &super::git_sync::Stage, &str, &str, Option<&str>) -> Result<(), String>,
+) -> Result<(), String> {
     let original_manifest = snapshot.manifest()?;
     let old = ImDocument::parse(original_manifest.clone()).map_err(|error| error.to_string())?;
     let root_name = manifest_name(&old)?;
     let old_declarations = project_dependencies(snapshot.root(), &root_name, &old)?;
     let mut preview = Preview {
-        snapshot: &snapshot,
+        snapshot,
+        open: &open,
         git: None,
         pins: PackageLock::default(),
         staging: Staging::default(),
@@ -34,24 +65,7 @@ pub fn add_dependency(root: &Path, source: &str, package_path: Option<&str>) -> 
     if name == root_name || old_declarations.contains_key(&name) {
         return Err(format!("project already declares package {name}"));
     }
-    let mut updated = old.into_mut();
-    let dependencies = updated.entry("dependencies")
-        .or_insert(Item::Table(Table::new()))
-        .as_table_mut().ok_or_else(|| "dependencies must be a table".to_owned())?;
-    let mut entry = Table::new();
-    match &source {
-        DependencySource::Local { path } => {
-            let path = path.to_str().ok_or_else(|| "local dependency path must be UTF-8".to_owned())?;
-            entry["path"] = value(path);
-        }
-        DependencySource::Git(source) => {
-            entry["git"] = value(&source.origin);
-            if source.package_path != "." {
-                entry["path"] = value(&source.package_path);
-            }
-        }
-    }
-    dependencies.insert(&name, Item::Table(entry));
+    let updated = manifest_with_dependency(old, &name, &source)?;
     let declaration = DependencyDeclaration {
         name,
         source,
@@ -66,18 +80,39 @@ pub fn add_dependency(root: &Path, source: &str, package_path: Option<&str>) -> 
         let original = snapshot.parsed_lock()?;
         let updated_lock = (original != Some(&preview.pins)).then(|| preview.pins.render());
         let staging = preview.staging.workspace(project)?;
-        publish_metadata(
-            &snapshot, project, staging, &original_manifest, updated_manifest.as_str(), updated_lock.as_deref(), || {},
-        )
+        publish(project, staging, &original_manifest, updated_manifest.as_str(), updated_lock.as_deref())
     } else {
         // No Git input or lock update: no Git descriptor operations are needed.
         snapshot.require_unchanged(&original_manifest)?;
-        snapshot.replace_local_manifest(&updated_manifest)
+        snapshot.replace_local_manifest(&original_manifest, &updated_manifest)
     }
+}
+
+pub(super) fn manifest_with_dependency(old: ImDocument<String>, name: &str, source: &DependencySource) -> Result<toml_edit::DocumentMut, String> {
+    let mut updated = old.into_mut();
+    let dependencies = updated.entry("dependencies")
+        .or_insert(Item::Table(Table::new()))
+        .as_table_mut().ok_or_else(|| "dependencies must be a table".to_owned())?;
+    let mut entry = Table::new();
+    match source {
+        DependencySource::Local { path } => {
+            let path = path.to_str().ok_or_else(|| "local dependency path must be UTF-8".to_owned())?;
+            entry["path"] = value(path);
+        }
+        DependencySource::Git(source) => {
+            entry["git"] = value(&source.origin);
+            if source.package_path != "." {
+                entry["path"] = value(&source.package_path);
+            }
+        }
+    }
+    dependencies.insert(name, Item::Table(entry));
+    Ok(updated)
 }
 
 struct Preview<'a> {
     snapshot: &'a ProjectSnapshot,
+    open: &'a dyn Fn() -> Result<GitProject, String>,
     git: Option<GitProject>,
     pins: PackageLock,
     staging: Staging,
@@ -118,7 +153,7 @@ impl Preview<'_> {
     fn ensure_git(&mut self) -> Result<(), String> {
         if self.git.is_none() {
             self.pins = self.snapshot.parsed_lock()?.cloned().unwrap_or_default();
-            self.git = Some(self.snapshot.git_project()?);
+            self.git = Some((self.open)()?);
         }
         Ok(())
     }

@@ -1,3 +1,7 @@
+#[cfg(windows)]
+#[path = "packages/windows_fs.rs"]
+mod windows_fs;
+
 use super::{
     dependency_document, dependency_package_table, load_dependency_package, parse_dependencies, DependencyDeclaration, DependencySource, GitSource, ResolvedPackage,
 };
@@ -170,10 +174,16 @@ impl PackageLock {
 struct GitProject {
     root: PathBuf,
     directory: GitDirectory,
+    #[cfg(windows)]
+    selected_deps: Option<GitDirectory>,
 }
 
 impl GitProject {
     fn installed(&self, name: &str, pin: &LockedPackage) -> Result<Option<git_sync::Installation>, String> {
+        #[cfg(windows)]
+        if let Some(deps) = &self.selected_deps {
+            return git_sync::verify_installed_deps(&self.root, &self.directory, deps, name, pin);
+        }
         git_sync::verify_installed(&self.root, &self.directory, name, pin)
     }
 
@@ -185,6 +195,17 @@ pub(super) fn resolve_installed(
     package: &str,
     dependencies: &BTreeMap<String, DependencyDeclaration>,
 ) -> Result<BTreeMap<String, ResolvedPackage>, String> {
+    resolve_installed_from(snapshot, root, package, dependencies, || snapshot.git_project())
+}
+
+fn resolve_installed_from(
+    snapshot: &ProjectSnapshot,
+    root: &Path,
+    package: &str,
+    dependencies: &BTreeMap<String, DependencyDeclaration>,
+    open_git: impl FnOnce() -> Result<GitProject, String>,
+) -> Result<BTreeMap<String, ResolvedPackage>, String> {
+    let mut open_git = Some(open_git);
     let mut git = None;
     let resolution = graph::resolve(root, package, dependencies, |binding, parent, declaration| {
         let name = declaration.name.as_str();
@@ -193,7 +214,7 @@ pub(super) fn resolve_installed(
             graph::Binding::Git(requirement) => {
                 let pin = snapshot.pin_for(name, requirement)?;
                 if git.is_none() {
-                    git = Some(snapshot.git_project()?);
+                    git = Some(open_git.take().expect("first Git dependency opens project")()?);
                 }
                 let git = git.as_ref().expect("opened Git project");
                 let stack = patches::PatchStack::load(&git.directory, name)?.identity();
