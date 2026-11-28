@@ -3960,6 +3960,31 @@ impl ClosedBody {
     }
 }
 
+// Reuse the typed occurrence inventory across the primary choice and its
+// independent siblings. Ambiguous rows never select an arbitrary witness.
+struct LocalChoiceOccurrences<'a> {
+    regions: HashMap<OccurrenceOrdinal, Option<&'a ConditionalInputRegion>>,
+    calls: HashMap<OccurrenceOrdinal, Option<CfgPointId>>,
+}
+
+impl<'a> LocalChoiceOccurrences<'a> {
+    fn from_facts(facts: &'a AggregateFlowResult) -> Self {
+        let mut regions = HashMap::new();
+        for region in facts.conditional_input_regions.values() {
+            regions.entry(region.expression).and_modify(|row| *row = None).or_insert(Some(region));
+        }
+        let mut calls = HashMap::new();
+        for (&point, &occurrence) in &facts.calls {
+            calls.entry(occurrence).and_modify(|row| *row = None).or_insert(Some(point));
+        }
+        Self { regions, calls }
+    }
+
+    fn region(&self, expression: OccurrenceOrdinal) -> Option<ConditionalInputRegion> {
+        self.regions.get(&expression).copied().flatten().copied()
+    }
+}
+
 impl LocalReceiptChoice {
     fn all_producers(&self) -> impl Iterator<Item = &CfgPointId> {
         self.leaves.iter().chain(&self.sibling_calls)
@@ -4137,6 +4162,7 @@ impl Body<'_> {
         let mut guarded_primary = None;
         // The exact lexical binder identifies each independent receipt; a
         // monotonically ordered birth list authenticates source order.
+        let occurrences = LocalChoiceOccurrences::from_facts(facts);
         let mut sibling_slots = HashMap::<&ReferenceBindingId, usize>::new();
         let mut siblings = Vec::<(CfgPointId, Option<usize>, LocalSiblingState)>::new();
         let mut sibling_calls = Vec::new();
@@ -4324,7 +4350,7 @@ impl Body<'_> {
                         || siblings.last().is_some_and(|(prior, _, _)| *prior >= sibling_join.id)
                         || sibling_slots.insert(binding, siblings.len()).is_some()
                     { return None; }
-                    let leaves = self.local_choice_leaves(step_init.primary, &next_receiver.ty, Some(*region))?;
+                    let leaves = self.local_choice_leaves(step_init.primary, &next_receiver.ty, Some(region.branch), &occurrences)?;
                     siblings.push((sibling_join.id, Some(sibling_choices.len()), LocalSiblingState::Unused));
                     sibling_choices.push(LocalChoiceSibling {
                         conditional: step_init.primary, item: position, join: sibling_join.id, leaves,
@@ -4440,7 +4466,7 @@ impl Body<'_> {
         }
         let saved_count = saved_observations.len();
         if siblings.iter().any(|(_, _, state)| *state == LocalSiblingState::Unused) { return None; }
-        let leaves = self.local_choice_leaves(init.primary, &receiver.ty, None)?;
+        let leaves = self.local_choice_leaves(init.primary, &receiver.ty, None, &occurrences)?;
         if !Self::covers_local_choice_calls(facts, &leaves, &recommits, &sibling_calls, &sibling_choices) {
             return None;
         }
@@ -4694,7 +4720,7 @@ impl Body<'_> {
         { return None; }
         let origins = facts.inputs.get(&(consumer.id, output.expression.0, 0, ArgumentProvenance::Unmoved))?;
         if origins.len() != 1 || !origins.contains(&None) { return None; }
-        let leaves = self.local_choice_leaves(conditional, parameter, None)?;
+        let leaves = self.local_choice_leaves(conditional, parameter, None, &LocalChoiceOccurrences::from_facts(facts))?;
         if leaves.len() != facts.calls.len() { return None; }
         Some(LocalReceiptChoice {
             block: structure.root, item: None, conditional, leaves,
@@ -4705,37 +4731,46 @@ impl Body<'_> {
     }
 
     fn local_choice_leaves(
-        &self, conditional: OccurrenceOrdinal, ty: &ScalarType, independent: Option<ConditionalInputRegion>,
+        &self, conditional: OccurrenceOrdinal, ty: &ScalarType, independent: Option<CfgPointId>,
+        occurrences: &LocalChoiceOccurrences<'_>,
     ) -> Option<BTreeSet<CfgPointId>> {
-        let facts = self.facts?;
         let structure = &self.sites.structure;
         let points = &self.cfg.points;
         let root = points.first()?.scope;
         let next = |id| points.get(linear_successor(points, id)?.0);
-        // Index exact typed occurrences once. Multiple graph rows for
-        // the same occurrence do not authorize selecting one arbitrarily.
-        let mut regions = HashMap::new();
-        for region in facts.conditional_input_regions.values() {
-            regions.entry(region.expression).and_modify(|row| *row = None).or_insert(Some(region));
-        }
-        let mut calls = HashMap::new();
-        for (&point, &occurrence) in &facts.calls {
-            calls.entry(occurrence).and_modify(|row| *row = None).or_insert(Some(point));
-        }
-        let find_region = |expression| regions.get(&expression).copied().flatten();
         let typed_arms = |expression| match self.sites.conditionals.get(&expression)? {
             ConditionalRegion::Value { then_block, else_block, .. } => Some([*then_block, *else_block]),
             _ => None,
         };
-        let mut pending = vec![(conditional, root)];
+        let mut pending = vec![(conditional, root, None)];
         let mut seen = HashSet::new();
         let mut leaves = BTreeSet::new();
-        while let Some((expression, scope)) = pending.pop() {
+        while let Some((expression, scope, nested_entry)) = pending.pop() {
             // Repeated occurrences still fail closure; tree size does not.
             if !seen.insert(expression) {
                 return None;
             }
-            let region = independent.or_else(|| find_region(expression).copied())?;
+            let region = occurrences.region(expression)?;
+            if expression == conditional && independent.is_some_and(|branch| branch != region.branch) {
+                return None;
+            }
+            if independent.is_some() {
+                let branch = points.get(region.branch.0)?;
+                if branch.scope != scope || !matches!(branch.kind, CfgPointKind::Branch { .. })
+                    || branch.successors.as_slice() != region.entries
+                { return None; }
+                if let Some(entry) = nested_entry {
+                    let read = next(entry)?;
+                    let Some(ConditionalRegion::Value { condition, .. }) =
+                        self.sites.conditionals.get(&expression) else { return None; };
+                    if read.scope != scope || next(read.id)?.id != region.branch
+                        || read.source_span.range != self.sites.occurrences.get(condition.0)?.span
+                        || !matches!((self.sites.prepared_plain_name(*condition), &read.kind),
+                            (Some(PlainNameIdentity::Lexical(expected)), CfgPointKind::Read { binding }) if expected == binding)
+                        || structure.checked_types.expressions.get(condition) != Some(&ScalarType::Bool)
+                    { return None; }
+                }
+            }
             let join = points.get(region.join.0)?;
             if join.scope != scope || !matches!(join.kind, CfgPointKind::Join)
                 || join.source_span.range != self.sites.occurrences.get(expression.0)?.span
@@ -4749,7 +4784,7 @@ impl Body<'_> {
                     || terminal.scope != entry.scope || entry.scope == scope
                     || !matches!(terminal.kind, CfgPointKind::ScopeExit) || next(terminal.id)?.id != join.id
                 { return None; }
-                if let Some(reaching_call) = calls.get(&output.expression) {
+                if let Some(reaching_call) = occurrences.calls.get(&output.expression) {
                     let id = (*reaching_call)?;
                     if points.get(id.0)?.scope != entry.scope || next(id)?.id != terminal.id || !leaves.insert(id) {
                         return None;
@@ -4762,12 +4797,11 @@ impl Body<'_> {
                         if call.id != id { return None; }
                     }
                 } else {
-                    if independent.is_some() { return None; }
-                    let child = find_region(output.expression)?;
+                    let child = occurrences.region(output.expression)?;
                     if points.get(child.join.0)?.scope != entry.scope || next(child.join)?.id != terminal.id {
                         return None;
                     }
-                    pending.push((output.expression, entry.scope));
+                    pending.push((output.expression, entry.scope, Some(entry.id)));
                 }
             }
         }
@@ -7233,8 +7267,14 @@ fn install_literal_array_plans(
 fn recommit_extent_occurrence(
     body: &Body<'_>, point: CfgPointId, ordinal: OccurrenceOrdinal, position: usize,
 ) -> Option<OccurrenceOrdinal> {
-    let CfgPointKind::Call { output: 0, argument_points, .. } = &body.cfg.initial_points.get(point.0)?.kind
-    else { return None };
+    let call = body.cfg.initial_points.get(point.0)?;
+    let CfgPointKind::Call { output: 0, argument_points, .. } = &call.kind else { return None };
+    if call.id != point || call.source_span.source != *body.source
+        || call.source_span.range != body.sites.occurrences.get(ordinal.0)?.span
+        || body.facts?.array_calls.get(&point).map(|(call, _, _)| *call) != Some(ordinal)
+    {
+        return None;
+    }
     let OccurrenceNode::Expression(argument) = *body.sites.structure.edges.get(&(
         OccurrenceParent::Expression(ordinal), OccurrenceEdge::CallArgument(position),
     ))? else { return None };
@@ -7250,8 +7290,13 @@ fn formal_recommit_extent(
     let PlainNameIdentity::Lexical(identity) = body.sites.prepared_plain_name(argument)? else { return None };
     let CfgPointKind::Call { argument_points, .. } = &body.cfg.initial_points.get(point.0)?.kind
     else { return None };
-    let CfgPointKind::Read { binding } = &body.cfg.initial_points.get(argument_points[position].0)?.kind
-    else { return None };
+    let read = body.cfg.initial_points.get(argument_points[position].0)?;
+    let CfgPointKind::Read { binding } = &read.kind else { return None };
+    if read.source_span.source != *body.source
+        || read.source_span.range != body.sites.occurrences.get(argument.0)?.span
+    {
+        return None;
+    }
     let formal = body.sites.boundary.parameters.iter().find(|slot| slot.span == identity.declaration_span)?;
     (binding == identity && identity.source == *body.source && formal.ty == ScalarType::U64
         && identity.function_span == body.cfg.initial_points.first()?.source_span.range)
@@ -11854,7 +11899,7 @@ mod tests {
                 let mut work = String::new();
                 for i in 0..count {
                     let init = if i % 2 == 0 { format!("make({i})") }
-                        else { format!("if (take) {{ make({i}) }} else {{ make(12) }}") };
+                        else { format!("if (take) {{ make({i}) }} else {{ if (take) {{ make(11) }} else {{ make(12) }} }}") };
                     work.push_str(&format!("Parcel side{i} = {init};\n"));
                 }
                 for i in (0..count).rev() {
@@ -11862,13 +11907,25 @@ mod tests {
                         else { format!("side{i}.stamp") };
                     work.push_str(&format!("{use_expr};\n"));
                 }
+                let forward = count == 5 && !wrong_use;
+                let continuation = if forward {
+                    "Parcel delivered = relay(selected);
+                     u64 saved1 = read_amount(&delivered);
+                     u64 saved2 = read_amount(&delivered);
+                     u64 saved3 = read_amount(&delivered);
+                     saved1 + (saved2 + saved3)"
+                } else {
+                    "selected.stamp"
+                };
                 let text = format!("%%start
 struct Parcel {{ u64 stamp; }}
 Parcel(u64) make = fn(stamp) {{ Parcel payload = {{ .stamp = stamp; }}; payload }};
+Parcel(Parcel) relay = fn(incoming) {{ incoming }};
+u64(*Parcel) read_amount = fn(view) {{ (*view).stamp }};
 u64(bool) inspect = fn(take) {{
     Parcel selected = if (take) {{ make(7) }} else {{ make(9) }};
     {work}
-    selected.stamp
+    {continuation}
 }};
 %%end");
                 let source = SourceIdentity::new("project".into(), "workbench".into(), "src/sibling_choice.w".into(), "r1".into());
@@ -11888,13 +11945,29 @@ u64(bool) inspect = fn(take) {{
                 let result = results.function_result(0, item, None).expect("inspected route");
                 let body = Body { facts: Some(&result.aggregate), cfg: &result.cfg, sites, source: &source,
                     is_monomorphic: true, supports_input_result: false };
-                let choice = body.local_receipt_choice(|_| None);
+                let (relay_item, relay) = module.items.iter().enumerate().find_map(|(item, decl)| match decl {
+                    ScalarItem::Function(f) if f.name == "relay" => Some((item, f)),
+                    _ => None,
+                }).expect("exact relay declaration");
+                let relay_result = results.function_result(0, relay_item, None).expect("prepared relay");
+                let relay_body = Body { facts: Some(&relay_result.aggregate), cfg: &relay_result.cfg,
+                    sites: prepared.function_calls(0, relay_item), source: &source,
+                    is_monomorphic: true, supports_input_result: false };
+                let relay_slot = relay_body.exact_identity_relay_slot().expect("authentic identity relay");
+                let choice = body.local_receipt_choice(|point| match &result.cfg.points.get(point.0)?.kind {
+                    CfgPointKind::Call { target: ResolvedCallTarget::ModuleCallable {
+                        source: actual, declaration_span, concrete: ConcreteCallSelection::Declaration,
+                    }, .. } if *actual == source && *declaration_span == relay.name_span => Some(relay_slot),
+                    _ => None,
+                });
                 assert_eq!(choice.is_some(), !wrong_use, "layout={target_layout:?}, siblings={count}");
                 if let Some(choice) = choice {
                     assert_eq!(choice.sibling_calls.len(), (count + 1) / 2);
                     assert_eq!(choice.sibling_choices.len(), count / 2);
-                    assert_eq!(choice.all_producers().copied().collect::<BTreeSet<_>>(),
-                        result.aggregate.calls.keys().copied().collect());
+                    assert_eq!(choice.all_producers().copied().chain(choice.recommits.iter().map(|step| step.point))
+                        .collect::<BTreeSet<_>>(), result.aggregate.calls.keys().copied().collect());
+                    assert_eq!(choice.recommits.len(), usize::from(forward));
+                    assert_eq!(result.aggregate.local_choice_reader_calls.len(), if forward { 3 } else { 0 });
                     assert!(choice.sibling_calls.windows(2).all(|pair| pair[0] < pair[1]));
                     assert!(choice.sibling_choices.windows(2).all(|pair| pair[0].join < pair[1].join));
                 }
@@ -12111,7 +12184,7 @@ Parcel(Parcel) relay = fn(input) {{ input }};
                         let ambiguous = Body { facts: Some(&result.aggregate), cfg: &result.cfg, sites, source: &source,
                             is_monomorphic: true, supports_input_result: false };
                         let root_type = &sites.structure.checked_types.expressions[&choice.conditional];
-                        assert!(ambiguous.local_choice_leaves(choice.conditional, root_type, None).is_none(),
+                        assert!(ambiguous.local_choice_leaves(choice.conditional, root_type, None, &LocalChoiceOccurrences::from_facts(&result.aggregate)).is_none(),
                             "same typed call occurrence at two points cannot be credited");
                     }
                 }
@@ -12121,6 +12194,12 @@ Parcel(Parcel) relay = fn(input) {{ input }};
 
     #[test]
     fn recursive_array_replacement_closes_typed_owner_receipts() {
+        for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            check_recursive_array_replacement_receipts(target);
+        }
+    }
+
+    fn check_recursive_array_replacement_receipts(target_layout: ScalarTargetLayout) {
         let text = include_str!("../../../tests/fixtures/recursive-replacement.w");
         let source = SourceIdentity::new("project".into(), "workbench".into(), "src/recursive_replacement.w".into(), "r1".into());
         let parsed = crate::parse_source(source.clone(), text.into(), &[]);
@@ -12128,7 +12207,7 @@ Parcel(Parcel) relay = fn(input) {{ input }};
         let prepared = prepare_scalar_project(
             vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
             vec![source.clone()],
-            ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+            ScalarPreparationInputs { target_layout },
         ).unwrap_or_else(|failure| panic!("{:?}", failure.diagnostics));
         let module = &prepared.project().modules[0];
         let mut results = BTreeMap::new();
@@ -12163,6 +12242,17 @@ Parcel(Parcel) relay = fn(input) {{ input }};
         assert_eq!(facts.array_returns.len(), 2, "return paths: {:?}", facts.array_returns);
         assert_eq!(facts.array_rebinds.len(), 2, "recommits: {:?}", facts.array_rebinds);
         assert_eq!(facts.array_calls.len(), 2, "calls: {:?}", facts.array_calls);
+        let mut calls = facts.array_calls.iter().map(|(&point, (occurrence, _, _))| (point, *occurrence));
+        let (first, first_occurrence) = calls.next().expect("first typed producer");
+        let (second, second_occurrence) = calls.next().expect("second typed producer");
+        let body = &bodies[&key];
+        for (point, actual, foreign) in [(first, first_occurrence, second_occurrence),
+            (second, second_occurrence, first_occurrence)] {
+            let extent_slot = if target_body(&declarations, body.cfg, point) == Some(key) { 2 } else { 1 };
+            assert!(recommit_extent_occurrence(body, point, actual, extent_slot).is_some());
+            assert!(recommit_extent_occurrence(body, point, foreign, extent_slot).is_none(),
+                "a peer call's equally typed extent must not be substituted");
+        }
         assert_eq!(fresh_recursive_recommit(&bodies[&key], key, &bodies, &declarations),
             Some(RecommittedArrayExtent::Formal(2)), "recursive result declined: {:?}", facts.array_returns);
         let caller = &results[&lookup["recursive_replacement"]].0;
