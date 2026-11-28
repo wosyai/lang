@@ -218,8 +218,14 @@ impl PristinePackage {
 #[path = "windows_git_https.rs"]
 mod windows_git_https;
 
+#[cfg(target_os = "macos")]
+#[path = "darwin_git_local.rs"]
+mod darwin_git_local;
+
 struct AuthorizedSource<'a> {
     origin: &'a str,
+    #[cfg(target_os = "macos")]
+    local: darwin_git_local::LocalOrigin,
     #[cfg(windows)]
     transport: windows_git_https::Transport,
 }
@@ -230,6 +236,8 @@ impl<'a> AuthorizedSource<'a> {
         let _ = project;
         Ok(Self {
             origin: &source.origin,
+            #[cfg(target_os = "macos")]
+            local: darwin_git_local::LocalOrigin::open(&project.directory, &source.origin)?,
             #[cfg(windows)]
             transport: windows_git_https::Transport::open(&project.directory, &source.origin)?,
         })
@@ -381,6 +389,7 @@ impl Staging {
         source: &GitSource,
         revision: &GitOid,
     ) -> Result<PristinePackage, String> {
+        #[cfg(not(target_os = "macos"))]
         let authority = AuthorizedSource::open(git, source)?;
         let (checkout, unused_repository, stage) = {
             let staging = self.workspace(git)?;
@@ -391,6 +400,8 @@ impl Staging {
         let repository = if let Some(repository) = self.exact.get(&key) {
             repository.clone()
         } else {
+            #[cfg(target_os = "macos")]
+            let authority = AuthorizedSource::open(git, source)?;
             fetch_exact(&git.directory, &stage, &unused_repository, &authority, revision)?;
             self.exact.insert(key, unused_repository.clone());
             unused_repository
@@ -432,6 +443,7 @@ impl Staging {
         source: &GitSource,
         history: bool,
     ) -> Result<(PristinePackage, GitOid), String> {
+        #[cfg(not(target_os = "macos"))]
         let authority = AuthorizedSource::open(git, source)?;
         let (checkout, unused_repository, stage) = {
             let staging = self.workspace(git)?;
@@ -441,13 +453,24 @@ impl Staging {
         let (repository, revision) = if let Some(existing) = self.tips.get(&source.origin) {
             existing.clone()
         } else {
-            let mut command = authority.command(&git.directory, &stage, None)?;
-            command.args(["clone", "--quiet", "--bare", "--single-branch", "--no-tags", "--no-local", "--template="]);
-            if !history {
-                command.arg("--depth=1");
-            }
-            checked_output(command.arg("--").arg(authority.origin).arg(unused_repository.legacy_path(&stage)?), "clone")?;
-            let revision = read_oid(&git.directory, &stage, &unused_repository, "HEAD^{commit}")?;
+            #[cfg(target_os = "macos")]
+            let revision = {
+                // Local Darwin acquisition imports a complete object store,
+                // so both ordinary selection and update have ancestry.
+                let _ = history;
+                let authority = AuthorizedSource::open(git, source)?;
+                authority.local.import(&stage, &unused_repository, None)?
+            };
+            #[cfg(not(target_os = "macos"))]
+            let revision = {
+                let mut command = authority.command(&git.directory, &stage, None)?;
+                command.args(["clone", "--quiet", "--bare", "--single-branch", "--no-tags", "--no-local", "--template="]);
+                if !history {
+                    command.arg("--depth=1");
+                }
+                checked_output(command.arg("--").arg(authority.origin).arg(unused_repository.legacy_path(&stage)?), "clone")?;
+                read_oid(&git.directory, &stage, &unused_repository, "HEAD^{commit}")?
+            };
             let resolved = (unused_repository, revision);
             self.exact.insert((source.origin.clone(), resolved.1.clone()), resolved.0.clone());
             self.tips.insert(source.origin.clone(), resolved.clone());
@@ -1403,26 +1426,8 @@ pub(super) fn staged_git_command(
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let _ = project;
-        let mut command = Command::new("git");
         let held_repository = held_stage_dir(stage, &repo.0, false)?;
-        held_repository.enter_in(&mut command);
-        // Object reads and index transforms never need network or caller Git
-        // configuration. The only repository is the one staged by this run.
-        scrub_git_environment(&mut command);
-        command.env("GIT_ALLOW_PROTOCOL", "file")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_ATTR_NOSYSTEM", "1");
-        for key in ["GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_SYSTEM",
-            "GIT_CONFIG", "GIT_TEMPLATE_DIR", "GIT_EXEC_PATH", "GIT_ATTR_SOURCE"] {
-            command.env_remove(key);
-        }
-        for (key, _) in std::env::vars_os() {
-            if key.to_str().is_some_and(|name| name.starts_with("GIT_CONFIG_KEY_")
-                || name.starts_with("GIT_CONFIG_VALUE_")) {
-                command.env_remove(key);
-            }
-        }
+        let mut command = isolated_git_in(&held_repository);
         command.arg("--git-dir").arg(".");
         Ok(command)
     }
@@ -1431,6 +1436,34 @@ pub(super) fn staged_git_command(
         let path = repo.legacy_path(stage)?;
         git_command(project, stage, Some(&path))
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn isolated_git_in(directory: &GitDirectory) -> Command {
+    let mut command = Command::new("git");
+    directory.enter_in(&mut command);
+    // The repository is an explicitly selected private stage. Git commands
+    // here may not discover caller configuration, attributes or transports.
+    scrub_git_environment(&mut command);
+    command.env("GIT_ALLOW_PROTOCOL", "")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_ATTR_NOSYSTEM", "1");
+    for key in ["GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_SYSTEM",
+        "GIT_CONFIG", "GIT_TEMPLATE_DIR", "GIT_EXEC_PATH", "GIT_ATTR_SOURCE",
+        "GIT_DEFAULT_HASH", "GIT_DEFAULT_REF_FORMAT", "GIT_TEST_DEFAULT_HASH",
+        "GIT_TEST_DEFAULT_REF_FORMAT", "GIT_TRACE", "GIT_TRACE2", "GIT_TRACE2_EVENT",
+        "GIT_TRACE2_PERF", "GIT_TRACE_PACKET", "GIT_TRACE_PACK_ACCESS"] {
+        command.env_remove(key);
+    }
+    for (key, _) in std::env::vars_os() {
+        if key.to_str().is_some_and(|name| name.starts_with("GIT_CONFIG_KEY_")
+            || name.starts_with("GIT_CONFIG_VALUE_")) {
+            command.env_remove(key);
+        }
+    }
+    command
 }
 
 fn scrub_git_environment(command: &mut Command) {
@@ -1514,6 +1547,18 @@ fn read_oid(project: &GitDirectory, stage: &GitDirectory, repository: &StagedRep
     GitOid::from_rev_parse(&output.stdout)
 }
 
+#[cfg(target_os = "macos")]
+fn fetch_exact(
+    _: &GitDirectory,
+    stage: &GitDirectory,
+    repository: &StagedRepository,
+    source: &AuthorizedSource<'_>,
+    revision: &GitOid,
+) -> Result<(), String> {
+    source.local.import(stage, repository, Some(revision)).map(|_| ())
+}
+
+#[cfg(not(target_os = "macos"))]
 fn fetch_exact(
     project: &GitDirectory,
     stage: &GitDirectory,

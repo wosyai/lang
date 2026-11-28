@@ -36,15 +36,61 @@ fn openat(dir: &File, path: &CStr, flags: libc::c_int) -> io::Result<File> {
     }
 }
 
-pub(super) fn open_relative(dir: &File, path: &Path) -> io::Result<File> {
-    // Do not emulate a single, beneath/no-mount multifile lookup by chaining
-    // separate lookups from movable parents. Admit a single basename only.
-    let name = component(path)?;
-    let file = openat(dir, &name, OPEN_READ)?;
-    if file.metadata()?.dev() != dir.metadata()?.dev() {
+// Darwin's public fcntl.h defines O_RESOLVE_BENEATH for descendant
+// lookups, but the pinned libc crate does not export that constant.
+const O_RESOLVE_BENEATH: libc::c_int = 0x0000_1000;
+
+fn fstatfs(file: &File) -> io::Result<libc::statfs> {
+    let mut state = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+    // SAFETY: the borrowed fd is live and state has the exact Darwin ABI.
+    result(unsafe { libc::fstatfs(file.as_raw_fd(), state.as_mut_ptr()) })?;
+    // SAFETY: the kernel initialized the structure; unused bytes were zeroed.
+    Ok(unsafe { state.assume_init() })
+}
+
+fn same_mount(root: &libc::statfs, dev: u64, file: &File) -> io::Result<()> {
+    let observed = fstatfs(file)?;
+    // Require the same device and mount point. Do not accept a descendant
+    // which walked onto another mount, even if it is later moved into view.
+    if file.metadata()?.dev() != dev
+        || observed.f_mntonname != root.f_mntonname
+        || observed.f_mntfromname != root.f_mntfromname
+    {
         return Err(io::Error::from_raw_os_error(libc::EXDEV));
     }
-    Ok(file)
+    Ok(())
+}
+
+pub(super) fn open_relative(dir: &File, path: &Path) -> io::Result<File> {
+    let mut parts = path.components().peekable();
+    if matches!(parts.peek(), Some(std::path::Component::CurDir)) { parts.next(); }
+    if path == Path::new(".") { return openat(dir, c".", OPEN_READ | libc::O_DIRECTORY); }
+    if parts.peek().is_none() || parts.clone().any(|item| !matches!(item, std::path::Component::Normal(_))) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Darwin package path must stay beneath its held directory"));
+    }
+    let mount = fstatfs(dir)?;
+    let dev = dir.metadata()?.dev();
+    let full = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
+    // One kernel lookup for beneath/no-symlink confinement; the per-component
+    // held walk independently refuses a mount crossing. Require both to see
+    // exactly the same object. Never substitute a later path observation.
+    let exact = openat(dir, &full, OPEN_READ | libc::O_NOFOLLOW_ANY | O_RESOLVE_BENEATH)?;
+    same_mount(&mount, dev, &exact)?;
+    if parts.clone().count() == 1 { return Ok(exact); }
+    let mut held = dir.try_clone()?;
+    while let Some(part) = parts.next() {
+        let std::path::Component::Normal(name) = part else { unreachable!("validated component"); };
+        let name = component(Path::new(name))?;
+        let flags = OPEN_READ | if parts.peek().is_some() { libc::O_DIRECTORY } else { 0 };
+        let next = openat(&held, &name, flags)?;
+        same_mount(&mount, dev, &next)?;
+        held = next;
+    }
+    if identity(&held)? != identity(&exact)? {
+        return Err(io::Error::other("Darwin package path changed during held lookup"));
+    }
+    Ok(exact)
 }
 
 pub(super) fn identity(file: &File) -> io::Result<Vec<u8>> {

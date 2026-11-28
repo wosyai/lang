@@ -180,9 +180,21 @@ impl ProjectSnapshot {
         }
         #[cfg(windows)]
         { windows::native_git_backend::read_project(&self.windows, &self.root) }
-        #[cfg(not(any(target_os = "linux", windows)))]
+        #[cfg(all(test, target_os = "macos"))]
         {
-            Err("Git dependency sync and loading are currently supported only on Linux".to_owned())
+            // Native qualification exercises the real transaction code. Do
+            // not claim public support before the exact Darwin run passes.
+            let file = self.directory_lock.as_ref().expect("Darwin directory lock").try_clone()
+                .map_err(|error| format!("cannot clone Darwin project directory handle: {error}"))?;
+            Ok(GitProject { root: self.root.clone(), directory: GitDirectory::new(file)? })
+        }
+        #[cfg(all(target_os = "macos", not(test)))]
+        {
+            Err("native macOS Git package transactions require Darwin qualification".to_owned())
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        {
+            Err("Git package transactions are unsupported on this host".to_owned())
         }
     }
 
