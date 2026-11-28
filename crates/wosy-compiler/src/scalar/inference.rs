@@ -78,6 +78,7 @@ impl ScalarAssignmentTyping {
 // AST nodes; intervening ownership moves preserve their Vec buffers, and overload selections
 // update fields in place. Keys are compared only and never dereferenced or published.
 pub(super) struct PreparationOccurrenceTyping {
+    pub(super) runtime_erased_directives: std::collections::HashSet<*const ScalarExpression>,
     module_assignments: HashMap<*const ScalarAssignment, Vec<ScalarType>>,
     calls: HashMap<*const ScalarExpression, CheckedCallSignature>,
     tail_conditional_outputs: HashMap<*const ScalarExpression, Vec<ScalarType>>,
@@ -341,6 +342,12 @@ impl<'a> ScalarInferenceBuilder<'a> {
     #[cfg(feature = "internal-checker")]
     pub(super) fn shared_snapshot_type(&self, id: super::ScalarStructId) -> std::rc::Rc<super::ScalarStructId> {
         self.occurrences.snapshot_types.get(&id).cloned().unwrap_or_else(|| std::rc::Rc::new(id))
+    }
+
+    pub(super) fn record_runtime_erased_directive(&mut self, expression: &ScalarExpression) {
+        if !self.suppress_checked_occurrences {
+            self.occurrences.runtime_erased_directives.insert(std::ptr::from_ref(expression));
+        }
     }
 
     #[cfg(any(test, feature = "internal-checker"))]

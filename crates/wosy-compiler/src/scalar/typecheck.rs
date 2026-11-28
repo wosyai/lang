@@ -3383,6 +3383,87 @@ pub(super) fn expression_type_in_module(
     ty
 }
 
+// Ordinary compilation validates analysis syntax and types, but does not
+// require singleton Check output or carry any hypothetical effects to lowering.
+fn check_runtime_analysis_directive(
+    directive: Result<super::analysis_directive::CheckerDirective<'_>, super::analysis_directive::CheckerDirectiveShapeError>,
+    expression: &ScalarExpression,
+    module: &ScalarModuleTyping<'_>,
+    modules: &[ScalarModuleTyping<'_>],
+    diagnostics: &mut Vec<super::Diagnostic>,
+    inference: &mut ScalarInferenceBuilder<'_>,
+    mut check: impl FnMut(&ScalarExpression, Option<&ScalarType>, &mut Vec<super::Diagnostic>, &mut ScalarInferenceBuilder<'_>) -> ScalarType,
+) -> ScalarType {
+    use super::analysis_directive::CheckerFileContent;
+    let directive = match directive {
+        Ok(directive) => directive,
+        Err(error) => {
+            diagnostics.push(module_diagnostic(module, "B0003", error.kind.message(), error.span));
+            return ScalarType::Error;
+        }
+    };
+    let before = diagnostics.len();
+    let cond = check(directive.condition, Some(&ScalarType::Bool), diagnostics, inference);
+    expect_module_type(module, &ScalarType::Bool, &cond, expression_span(directive.condition), diagnostics);
+    let [Some(stdout), Some(stderr), Some(code)] = [directive.output.stdout, directive.output.stderr, directive.output.code] else {
+        diagnostics.push(module_diagnostic(module, "B0003", "checker output requires stdout, stderr, code and files", expression_span(expression)));
+        return ScalarType::Error;
+    };
+    let Some(files) = directive.output.files else {
+        diagnostics.push(module_diagnostic(module, "B0003", "checker output requires stdout, stderr, code and files", expression_span(expression)));
+        return ScalarType::Error;
+    };
+    let code_type = check(code, None, diagnostics, inference);
+    expect_module_integer(module, &code_type, expression_span(code), diagnostics);
+    fn text(
+        node: &ScalarExpression, module: &ScalarModuleTyping<'_>, modules: &[ScalarModuleTyping<'_>],
+        diagnostics: &mut Vec<super::Diagnostic>, inference: &mut ScalarInferenceBuilder<'_>,
+        check: &mut impl FnMut(&ScalarExpression, Option<&ScalarType>, &mut Vec<super::Diagnostic>, &mut ScalarInferenceBuilder<'_>) -> ScalarType,
+    ) {
+        if matches!(node, ScalarExpression::Utf8 { .. }) { return; }
+        let ty = check(node, None, diagnostics, inference);
+        if !is_error_type(&ty) && utf8_type_from_context(module, modules, &ty).is_none() {
+            diagnostics.push(module_diagnostic(module, "B0003", "checker output text requires a utf8 value", expression_span(node)));
+        }
+    }
+    fn state(
+        node: &ScalarExpression, module: &ScalarModuleTyping<'_>, diagnostics: &mut Vec<super::Diagnostic>,
+        inference: &mut ScalarInferenceBuilder<'_>,
+        check: &mut impl FnMut(&ScalarExpression, Option<&ScalarType>, &mut Vec<super::Diagnostic>, &mut ScalarInferenceBuilder<'_>) -> ScalarType,
+    ) {
+        match node {
+            ScalarExpression::StructLiteral { fields, .. } => {
+                let mut seen = BTreeSet::new();
+                for field in fields {
+                    if !seen.insert(field.name.as_str()) {
+                        diagnostics.push(module_diagnostic(module, "B0003", "duplicate checker state field", field.name_span));
+                    }
+                    state(&field.value, module, diagnostics, inference, check);
+                }
+            }
+            ScalarExpression::ArrayLiteral { elements, .. } => for element in elements {
+                state(element, module, diagnostics, inference, check);
+            },
+            ScalarExpression::Utf8 { .. } => {}
+            ScalarExpression::Call { receiver: Some(receiver), name, type_arguments, arguments, .. }
+                if receiver == "core" && name == "source" && type_arguments.is_empty() && arguments.is_empty() => {}
+            _ => { let _ = check(node, None, diagnostics, inference); }
+        }
+    }
+    text(stdout, module, modules, diagnostics, inference, &mut check);
+    text(stderr, module, modules, diagnostics, inference, &mut check);
+    for file in files {
+        text(file.path, module, modules, diagnostics, inference, &mut check);
+        match file.content {
+            CheckerFileContent::Text(node) => text(node, module, modules, diagnostics, inference, &mut check),
+            CheckerFileContent::State(node) => state(node, module, diagnostics, inference, &mut check),
+        }
+    }
+    if cond != ScalarType::Bool || diagnostics.len() != before { return ScalarType::Error; }
+    inference.record_runtime_erased_directive(expression);
+    ScalarType::Unit
+}
+
 fn check_expression_type_in_module(
     expression: &ScalarExpression,
     scope: &BTreeMap<String, ScalarType>,
@@ -3395,6 +3476,21 @@ fn check_expression_type_in_module(
     overloads: &ScalarTypingView<'_>,
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> ScalarType {
+    #[cfg(any(test, feature = "internal-checker"))]
+    let analysis_mode = inference.checker_directives_enabled();
+    #[cfg(not(any(test, feature = "internal-checker")))]
+    let analysis_mode = false;
+    if !analysis_mode {
+        if let Some(directive) = super::analysis_directive::CheckerDirective::from_expression(expression) {
+            return check_runtime_analysis_directive(
+                directive, expression, module, modules, diagnostics, inference,
+                |value, expected, diagnostics, inference| expression_type_in_module_expected(
+                    value, expected, scope, visible_names, folded_names, module, modules,
+                    diagnostics, unsafe_context, overloads, inference,
+                ),
+            );
+        }
+    }
     #[cfg(any(test, feature = "internal-checker"))]
     if inference.checker_directives_enabled() {
         if let Some(directive) = super::checker_directive::CheckerDirective::from_expression(expression) {

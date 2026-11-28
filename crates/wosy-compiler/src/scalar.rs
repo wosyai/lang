@@ -2725,6 +2725,7 @@ mod contextual;
 mod declarations;
 mod proof_typing;
 mod proof_match;
+mod analysis_directive;
 pub(crate) mod runtime_enum_match;
 mod analysis_budget;
 use declarations::ScalarDeclarationEnvironment;
@@ -3413,6 +3414,7 @@ fn typecheck_scalar_project_with_build_proofs(
             .map(|(module, inference)| {
                 let (callable_outputs, occurrences) = inference.finish();
                 module.resolved_assignment_outputs = callable_outputs;
+                analysis_directive::erase_runtime(&mut module.items, &occurrences.runtime_erased_directives);
                 occurrences
             })
             .collect()

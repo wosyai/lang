@@ -1,3 +1,4 @@
+pub(super) use super::analysis_directive::{CheckerDirective, CheckerFileContent, CheckerOperation, CheckerOutput};
 use std::collections::{hash_map::Entry, HashMap};
 
 use num_bigint::BigInt;
@@ -6,12 +7,6 @@ use super::{
     checker_flow::CheckerPredicate, control::CheckedCallSignature, symbolic_integer::IntegerRelation, typecheck::expression_span,
     ByteSpan, ReferenceBindingId, ScalarExpression, ScalarType,
 };
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum CheckerOperation {
-    Require,
-    Narrow,
-}
 
 impl CheckerOperation {
     pub(super) fn rejects(self, any_passing: bool, any_failing: bool) -> bool {
@@ -254,96 +249,6 @@ pub(super) struct CheckedDirectiveMarker {
     pub(super) output: CheckedLiteralOutput,
 }
 
-pub(super) struct CheckerDirective<'a> {
-    pub(super) operation: CheckerOperation,
-    pub(super) condition: &'a ScalarExpression,
-    pub(super) output: CheckerOutput<'a>,
-}
-
-pub(super) struct CheckerOutput<'a> {
-    pub(super) stdout: Option<&'a ScalarExpression>,
-    pub(super) stderr: Option<&'a ScalarExpression>,
-    pub(super) code: Option<&'a ScalarExpression>,
-    pub(super) files: Option<Vec<CheckerFileOutput<'a>>>,
-    files_literal: Option<ByteSpan>,
-}
-
-pub(super) struct CheckerFileOutput<'a> {
-    pub(super) path: &'a ScalarExpression,
-    pub(super) content: CheckerFileContent<'a>,
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-pub(super) enum CheckerFileContent<'a> {
-    State(&'a ScalarExpression),
-    Text(&'a ScalarExpression),
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct CheckerDirectiveShapeError {
-    pub(super) span: ByteSpan,
-    pub(super) kind: CheckerDirectiveShapeErrorKind,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum CheckerDirectiveShapeErrorKind {
-    CallShape,
-    ExpectedRecord,
-    ExpectedList,
-    UnknownField,
-    DuplicateField,
-    MissingPath,
-    ExpectedOneContent,
-}
-
-impl<'a> CheckerDirective<'a> {
-    pub(super) fn from_expression(
-        expression: &'a ScalarExpression,
-    ) -> Option<Result<Self, CheckerDirectiveShapeError>> {
-        let ScalarExpression::Call {
-            receiver,
-            name,
-            type_arguments,
-            arguments,
-            span,
-            ..
-        } = expression
-        else {
-            return None;
-        };
-        let operation = match (receiver.as_deref(), name.as_str()) {
-            (Some("core"), "require") => CheckerOperation::Require,
-            (Some("core"), "narrow") => CheckerOperation::Narrow,
-            _ => return None,
-        };
-        let [condition, output] = arguments.as_slice() else {
-            return Some(Err(error(*span, CheckerDirectiveShapeErrorKind::CallShape)));
-        };
-        if !type_arguments.is_empty() {
-            return Some(Err(error(*span, CheckerDirectiveShapeErrorKind::CallShape)));
-        }
-        Some(CheckerOutput::from_expression(output).map(|output| Self {
-            operation,
-            condition,
-            output,
-        }))
-    }
-}
-
-impl CheckerDirectiveShapeErrorKind {
-    pub(super) fn message(self) -> &'static str {
-        match self {
-            Self::CallShape => "checker directive requires a condition and an output record",
-            Self::ExpectedRecord => "checker directive requires a record literal",
-            Self::ExpectedList => "checker output files require a list literal",
-            Self::UnknownField => "unknown checker output field",
-            Self::DuplicateField => "duplicate checker output field",
-            Self::MissingPath => "checker output file requires a path",
-            Self::ExpectedOneContent => "checker output file requires exactly one of state or text",
-        }
-    }
-}
-
 #[derive(Default)]
 #[doc(hidden)]
 pub struct CheckedOutputTargets<'a> {
@@ -452,26 +357,6 @@ impl CheckerOutput<'_> {
     }
 }
 
-impl<'a> CheckerOutput<'a> {
-    fn from_expression(expression: &'a ScalarExpression) -> Result<Self, CheckerDirectiveShapeError> {
-        let [stdout, stderr, code, files] =
-            record_fields(expression, ["stdout", "stderr", "code", "files"])?;
-        let files_literal = files.map(expression_span);
-        let files = files
-            .map(|expression| {
-                let ScalarExpression::ArrayLiteral { elements, .. } = expression else {
-                    return Err(error(
-                        expression_span(expression),
-                        CheckerDirectiveShapeErrorKind::ExpectedList,
-                    ));
-                };
-                elements.iter().map(CheckerFileOutput::from_expression).collect()
-            })
-            .transpose()?;
-        Ok(Self { stdout, stderr, code, files, files_literal })
-    }
-}
-
 const MAX_PORTABLE_OUTPUT_PATH_BYTES: usize = 4096;
 const MAX_PORTABLE_OUTPUT_COMPONENT_BYTES: usize = 255;
 const MAX_PORTABLE_OUTPUT_COMPONENTS: usize = 64;
@@ -501,48 +386,10 @@ fn portable_relative_output_path(path: &str) -> bool {
     })
 }
 
-impl<'a> CheckerFileOutput<'a> {
-    fn from_expression(expression: &'a ScalarExpression) -> Result<Self, CheckerDirectiveShapeError> {
-        let [path, state, text] = record_fields(expression, ["path", "state", "text"])?;
-        let span = expression_span(expression);
-        let path = path.ok_or_else(|| error(span, CheckerDirectiveShapeErrorKind::MissingPath))?;
-        let content = match (state, text) {
-            (Some(state), None) => CheckerFileContent::State(state),
-            (None, Some(text)) => CheckerFileContent::Text(text),
-            _ => return Err(error(span, CheckerDirectiveShapeErrorKind::ExpectedOneContent)),
-        };
-        Ok(Self { path, content })
-    }
-}
-
-fn record_fields<'a, const N: usize>(
-    expression: &'a ScalarExpression,
-    names: [&str; N],
-) -> Result<[Option<&'a ScalarExpression>; N], CheckerDirectiveShapeError> {
-    use CheckerDirectiveShapeErrorKind::*;
-    let ScalarExpression::StructLiteral { fields, .. } = expression else {
-        return Err(error(expression_span(expression), ExpectedRecord));
-    };
-    let mut values = [None; N];
-    for field in fields {
-        let index = names
-            .iter()
-            .position(|name| *name == field.name.as_str())
-            .ok_or_else(|| error(field.name_span, UnknownField))?;
-        if values[index].replace(&field.value).is_some() {
-            return Err(error(field.name_span, DuplicateField));
-        }
-    }
-    Ok(values)
-}
-
-fn error(span: ByteSpan, kind: CheckerDirectiveShapeErrorKind) -> CheckerDirectiveShapeError {
-    CheckerDirectiveShapeError { span, kind }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::analysis_directive::CheckerDirectiveShapeErrorKind;
     use crate::scalar::{derive_scalar_declarations_from_cst, ScalarBlockItem, ScalarItem, ScalarType};
     use crate::parse_source;
     use wosy_syntax::SourceIdentity;

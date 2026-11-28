@@ -208,6 +208,7 @@ pub(crate) fn prepare(source: &SourceIdentity, enums: &[ScalarEnum], body: &CstN
             let fail = || diagnostic(source, wosy_syntax::byte_span(&previous),
                 "runtime match initializer requires a prefix of ordinary primitive locals");
             analysis_budget::charge_call_work(work, 1).ok_or_else(|| error("runtime match prefix exceeds analysis limits"))?;
+            if super::analysis_directive::is_directive_statement(&previous) { continue; }
             let previous = previous.children().find(|node| node.kind() == SyntaxKind::LocalBinding).ok_or_else(fail)?;
             let receivers = previous.children().find(|node| node.kind() == SyntaxKind::ReceiverList).ok_or_else(fail)?;
             let mut receivers = receivers.children();
@@ -543,9 +544,15 @@ impl Plan {
         &self, preceding: &[ScalarBlockItem], nodes: &super::control::CallableBodyCallNodes<'_>,
         facts: &super::control::CallablePointFacts,
     ) -> bool {
-        if preceding.len() != self.prefix.len() { return false; }
+        let mut prefix = self.prefix.iter();
         let mut work = 0;
-        self.prefix.iter().zip(preceding).all(|(input, item)| {
+        preceding.iter().all(|item| {
+            if let ScalarBlockItem::Expression(expression @ ScalarExpression::Block(block)) = item {
+                return !block.unsafe_context && block.items.is_empty() && block.terminated_items.is_empty()
+                    && block.final_output_values.is_empty()
+                    && nodes.canonical_expression_type(expression) == Some(&ScalarType::Unit);
+            }
+            let Some(input) = prefix.next() else { return false; };
             let ScalarBlockItem::LocalBinding(binding) = item else { return false; };
             !binding.is_allocation && binding.contextual_storage().is_none()
                 && binding.receivers.len() == 1 && binding.output_values.len() == 1
@@ -556,7 +563,7 @@ impl Plan {
                     Some(super::control::BindingDefinition::Initialized { value, .. })
                         if nodes.evaluation_point(facts, &binding.value) == Some(value))
                 && pure_prefix_value(&binding.value, &mut work)
-        })
+        }) && prefix.next().is_none()
     }
 
     pub(super) fn authenticates_initializer(&self, source: &SourceIdentity, function: &ScalarFunction,

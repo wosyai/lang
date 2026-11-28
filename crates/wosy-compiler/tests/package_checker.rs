@@ -166,20 +166,41 @@ fn internal_checker_keeps_pass_invalid_unsupported_and_no_checks_distinct() {
 }
 
 #[test]
-fn build_preparation_does_not_enable_checker_directives() {
+fn same_source_require_is_checked_but_never_changes_ordinary_build() {
+    use wosy_compiler::{analyze_scalar_build, derive_scalar_build_declarations_from_cst, emit_scalar_build_single_module_llvm_text};
     let identity = source();
-    let text = format!("unit() selected = fn {{ core.require(true, {OUTPUT}); }}; selected();");
-    let parsed = parse_source(identity.clone(), format!("%%start\n{text}\n%%end"), &[]);
-    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
-    let declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
-    assert!(prepare_scalar_project(
-        vec![(declarations, Vec::new())],
-        vec![identity],
-        ScalarPreparationInputs { target_layout: ScalarTargetLayout::WASM32 },
-    ).is_err());
-    assert_eq!(check(&text), ScalarCheckerOutcome::Passed);
+    let runtime = "i32 answer = 7;";
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let inputs = || ScalarPreparationInputs { target_layout };
+        let parse = |text: &str| {
+            let parsed = parse_source(identity.clone(), format!("%%start\n{text}\n%%end"), &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            parsed
+        };
+        let emit = |text: &str| {
+            let parsed = parse(text);
+            let declarations = derive_scalar_build_declarations_from_cst(parsed.result.canonical_cst());
+            let prepared = prepare_scalar_project(vec![(declarations, vec![])], vec![identity.clone()], inputs())
+                .expect("ordinary build should typecheck, not evaluate the directive");
+            let validated = analyze_scalar_build(&prepared);
+            assert!(validated.diagnostics().is_empty(), "{:?}", validated.diagnostics());
+            emit_scalar_build_single_module_llvm_text(&validated).unwrap()
+        };
+        let baseline = emit(runtime);
+        for expected in [7, 8] {
+            let text = format!("{runtime} core.require(answer == {expected}, {OUTPUT});");
+            assert_eq!(emit(&text), baseline);
+            let parsed = parse(&text);
+            let declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+            let outcome = check_scalar_package(vec![(declarations, vec![])], vec![identity.clone()], inputs(), ScalarCheckerScope::default());
+            if expected == 7 {
+                assert_eq!(outcome, ScalarCheckerOutcome::Passed);
+            } else {
+                assert!(matches!(outcome, ScalarCheckerOutcome::Failed(failure) if failure.operation == ScalarCheckerOperation::Require));
+            }
+        }
+    }
 }
-
 
 #[test]
 fn malformed_initialization_order_cannot_be_reported_as_no_checks() {

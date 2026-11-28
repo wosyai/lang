@@ -945,3 +945,89 @@ fn ordinary_build_erases_named_proofs_before_runtime_diagnostics_and_emits_the_s
     let malformed = parse_source(source, "%%start\nproof bad for identity(v) -> (out) ensures (out == 7) {\n%%end".into(), &[]);
     assert!(!malformed.diagnostics.is_empty());
 }
+
+fn build_with_analysis_erasure(text: &str, target_layout: ScalarTargetLayout) -> Result<String, String> {
+    use wosy_compiler::{derive_scalar_build_declarations_from_cst, emit_scalar_build_single_module_llvm_text};
+    let source = SourceIdentity::new("local".into(), "app".into(), "main.w".into(), "pinned-source".into());
+    let parsed = parse_source(source.clone(), format!("%%start\n{text}\n%%end"), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let declarations = derive_scalar_build_declarations_from_cst(parsed.result.canonical_cst());
+    let prepared = prepare_scalar_project(vec![(declarations, vec![])], vec![source], ScalarPreparationInputs { target_layout })
+        .map_err(|diagnostics| format!("{diagnostics:?}"))?;
+    let validated = analyze_scalar_build(&prepared);
+    if !validated.diagnostics().is_empty() {
+        return Err(format!("{:?}", validated.diagnostics()));
+    }
+    emit_scalar_build_single_module_llvm_text(&validated).map_err(|error| format!("{error:?}"))
+}
+
+#[test]
+fn build_erases_hypothetical_calls_and_data_but_retains_the_shared_actual_effect() {
+    let baseline = r#"
+        i32 count = 0;
+        i32(i32) effect = fn(v) { count = count + v; count };
+        i32 exported = effect(7);
+        unit(i32) exercise = fn(v) { count = count + v; };
+        exercise(exported);
+    "#;
+    let output = r#"{ .stdout = "proof-only-marker"; .stderr = "not a runtime message"; .code = 27;
+        .files = [{ .path = "state.json"; .state = { .source = core.source(); .value = effect(exported); }; }]; }"#;
+    let authored = baseline.replace("fn(v) { count = count + v; };", &format!(
+        "fn(v) {{ core.narrow(effect(v) >= 0, {output}); count = count + v; }};"
+    ));
+    let authored = format!("{authored} core.require(effect(exported) == 14, {output});");
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let expected = build_with_analysis_erasure(baseline, target).unwrap();
+        assert!(expected.contains("call i32"), "{expected}");
+        assert_eq!(build_with_analysis_erasure(&authored, target).unwrap(), expected);
+        for (from, to) in [
+            ("effect(exported) == 14", "7"),
+            (".code = 27;", ".code = false;"),
+            (".stderr = \"not a runtime message\";", ".stderr = false;"),
+            (".stdout = \"proof-only-marker\";", ""),
+            (".value = effect(exported);", ".value = missing;"),
+            (".value = effect(exported);", ".value = 1; .value = 2;"),
+        ] {
+            let malformed = authored.replace(from, to);
+            assert_ne!(authored, malformed);
+            assert!(build_with_analysis_erasure(&malformed, target).is_err(), "unexpected success: {malformed}");
+        }
+    }
+}
+
+#[test]
+fn build_erases_checked_directives_around_sealed_enum_match_and_generic_body() {
+    let baseline = r#"
+        enum copy Region { left(u8, u16); right(u16, u8); }
+        (u16)(bool, u8) choose = fn(flag, input) {
+            u16 selected = match (if (flag) { Region.left(input, 256) } else { Region.right(513, input | 2) }) {
+                right(wide, narrow) { wide }
+                left(narrow, wide) { wide ^ 1 }
+            };
+            u16 transformed = selected +@ 2;
+            transformed
+        };
+        generic T;
+        T(T) echo = fn(value) { value };
+        u8 witness = echo<u8>(1);
+        u16 a = choose(true, 17);
+        u16 b = choose(false, 24);
+        if (a != 259 || b != 515 || witness != 1) { core.system_panic(); };
+    "#;
+    let output = r#"{ .stdout = ""; .stderr = "unused analysis"; .code = 4; .files = []; }"#;
+    let authored = baseline
+        .replace("u16 selected", &format!("core.require(flag, {output}); u16 selected"))
+        .replace("u16 transformed", &format!("core.narrow(selected > 0, {output}); u16 transformed"))
+        .replace("fn(value) { value };", &format!("fn(value) {{ core.require(true, {output}); value }};"));
+    assert_ne!(baseline, authored);
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        assert_eq!(
+            build_with_analysis_erasure(&authored, target).unwrap(),
+            build_with_analysis_erasure(baseline, target).unwrap()
+        );
+        let malformed = authored.replace("core.require(flag,", "core.require(7,");
+        assert_ne!(authored, malformed);
+        let error = build_with_analysis_erasure(&malformed, target).expect_err("malformed condition must be typechecked");
+        assert!(!error.contains("requires a prefix"), "{error}");
+    }
+}
