@@ -838,15 +838,11 @@ struct ContextualProofHeader {
 }
 
 #[cfg(feature = "internal-checker")]
-const MAX_CONTEXTUAL_PROOFS: usize = 4;
-
-#[cfg(feature = "internal-checker")]
 fn contextual_proof_headers(canonical: &CanonicalCstRoot, allow_explicit: bool) -> Result<Vec<ContextualProofHeader>, ProjectCheck> {
     let root = child(&canonical.root, SyntaxKind::Root)?;
     let mut headers = Vec::new();
     let mut names = HashSet::new();
     for declaration in root.children().filter(|node| node.kind() == SyntaxKind::ProofDecl) {
-        if headers.len() == MAX_CONTEXTUAL_PROOFS { return Err(ProjectCheck::Unsupported); }
         let proof_name = module_proof_name(&declaration).ok_or(ProjectCheck::InvalidProof)?;
         if !names.insert(proof_name.text().to_owned()) { return Err(ProjectCheck::InvalidProof); }
         headers.push(contextual_proof_header(&declaration, allow_explicit)?);
@@ -964,13 +960,32 @@ fn prepare_contextual_effects(
 ) -> Result<OrderedFailures, ProjectCheck> {
     let (project, calls) = prepared.parts();
     let mut contextual_proofs = ContextualProofCohort::default();
+    // The common single-proof route needs only one lookup. For a cohort,
+    // index exact owners and scan each demanded owner's declarations once.
+    let modules = (headers.len() > 1).then(|| project.modules.iter().enumerate()
+        .map(|(ordinal,module)| (&module.source,(ordinal,module))).collect::<HashMap<_,_>>());
+    let mut functions = HashMap::new();
     for (proof_source, header) in headers {
-        let (module_index, module) = project.modules.iter().enumerate().find(|(_, module)| module.source == proof_source)
-            .ok_or(ProjectCheck::MissingRoot)?;
-        let (item, function) = module.items.iter().enumerate().find_map(|(item, candidate)| match candidate {
-            super::ScalarItem::Function(function) if function.name == header.name.text() => Some((item, function)),
-            _ => None,
-        }).ok_or(ProjectCheck::InvalidProof)?;
+        let (module_index, module) = match &modules {
+            Some(modules) => modules.get(&proof_source).copied(),
+            None => project.modules.iter().enumerate().find(|(_, module)| module.source == proof_source),
+        }.ok_or(ProjectCheck::MissingRoot)?;
+        let (item, function) = if modules.is_some() {
+            functions.entry(module_index).or_insert_with(|| {
+                let mut index = HashMap::new();
+                for (item,candidate) in module.items.iter().enumerate() {
+                    if let super::ScalarItem::Function(function) = candidate {
+                        index.entry(function.name.as_str()).or_insert((item,function));
+                    }
+                }
+                index
+            }).get(header.name.text()).copied()
+        } else {
+            module.items.iter().enumerate().find_map(|(item, candidate)| match candidate {
+                super::ScalarItem::Function(function) if function.name == header.name.text() => Some((item, function)),
+                _ => None,
+            })
+        }.ok_or(ProjectCheck::InvalidProof)?;
         let body = calls.function_body(module_index, item, None).ok_or(ProjectCheck::MissingRootOccurrences)?;
         let (formal, ty) = body.contextual_formal().ok_or(ProjectCheck::Unsupported)?;
         let explicit_parameter = match (header.explicit.as_ref(), body.boundary.parameters.as_slice()) {
@@ -6457,7 +6472,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                             if !is_integer_type(ty) || !is_integer_type(expected) {
                                 return Err(ProjectCheck::Unsupported);
                             }
-                            super::checker_flow::charge_call_work(&mut tap.work, MAX_CONTEXTUAL_PROOFS).ok_or(ProjectCheck::Unsupported)?;
+                            super::checker_flow::charge_call_work(&mut tap.work, 1).ok_or(ProjectCheck::Unsupported)?;
                             let call = site.topology.occurrences.get(call.0).ok_or(ProjectCheck::Unsupported)?.span;
                             *count = count.checked_add(1).ok_or(ProjectCheck::Unsupported)?;
                             tap.events.push(MixedStartupEvent::Scalar {
@@ -7417,9 +7432,6 @@ pub(crate) fn derive_configured_scalar_proof_declarations_from_cst(canonical: &C
     let mut names = HashSet::new();
     let mut duplicate = None;
     for node in root.children().filter(|node| node.kind() == SyntaxKind::ProofDecl) {
-        if contextual_proofs.len() + ordinary_count == 2 * MAX_CONTEXTUAL_PROOFS {
-            return derive_scalar_proof_declarations_using_headers(canonical, Vec::new());
-        }
         if let Some(name) = module_proof_name(&node) {
             if !names.insert(name.text().to_owned()) { duplicate = Some(wosy_syntax::byte_span(&node)); }
         }
@@ -7429,7 +7441,7 @@ pub(crate) fn derive_configured_scalar_proof_declarations_from_cst(canonical: &C
         }
     }
     if contextual_proofs.is_empty() || ordinary_count == 0 {
-        if contextual_proofs.len() > MAX_CONTEXTUAL_PROOFS || duplicate.is_some() {
+        if duplicate.is_some() {
             contextual_proofs.clear();
         }
         return derive_scalar_proof_declarations_using_headers(canonical, contextual_proofs);
@@ -7442,7 +7454,8 @@ pub(crate) fn derive_configured_scalar_proof_declarations_from_cst(canonical: &C
         declarations.diagnostics.push(super::contextual::reported_error(
             wosy_syntax::SourceSpan::new(declarations.source().clone(), span), "duplicate proof name in the configured source"));
     }
-    definitions.retain(|node| !contextual_proofs.iter().any(|header| header.proof == wosy_syntax::byte_span(node)));
+    let contextual_spans: HashSet<_> = contextual_proofs.iter().map(|header| header.proof).collect();
+    definitions.retain(|node| !contextual_spans.contains(&wosy_syntax::byte_span(node)));
     ScalarProofDeclarations { declarations, definitions, contextual_proofs, configured_mixed_catalog: true, configured_contextual_root: false }
 }
 
@@ -7459,14 +7472,18 @@ pub(crate) fn derive_configured_root_scalar_proof_declarations_from_cst(canonica
     let mut declarations = super::derive_scalar_declarations(canonical, false, false, false, Some(&mut boundary), Some(&mut definitions), true);
     let mut configured_contextual_root = false;
     if let Some(boundary) = boundary {
-        let targets = definitions.iter().take(MAX_CONTEXTUAL_PROOFS + 1).map(proof_target_tokens)
-            .collect::<Result<Vec<_>, _>>();
-        let supported_candidate = !declarations.contextual_places.declarations.is_empty() && targets.as_ref().is_ok_and(|targets| targets.len() <= MAX_CONTEXTUAL_PROOFS
-            && declarations.items.iter().any(|item| {
+        let supported_candidate = !declarations.contextual_places.declarations.is_empty() && (|| {
+            let mut local = HashSet::new();
+            for definition in &definitions {
+                let (namespace, target) = proof_target_tokens(definition).ok()?;
+                if namespace.is_none() { local.insert(target.text().to_owned()); }
+            }
+            Some(declarations.items.iter().any(|item| {
                 let ScalarItem::Binding(binding) = item else { return false; };
                 let ScalarExpression::Call { receiver: None, name, .. } = &binding.value else { return false; };
-                targets.iter().any(|(namespace, target)| namespace.is_none() && target.text() == name)
-            }));
+                local.contains(name)
+            }))
+        })().unwrap_or(false);
         // This syntax check only decides whether to forward a provisional
         // candidate. Actual admission requires the canonical typed target.
         if supported_candidate {
@@ -11797,7 +11814,6 @@ fn prepare_mixed_scalar_contextual(
     let [(context_owner, _), ..] = headers.as_slice() else { return Err(ProjectCheck::Unsupported); };
     let startup_count = initialization_order.len();
     if startup_count != if context_owner == &catalog.source || configured_root { 2 } else { 3 }
-        || catalog.definitions.len() > MAX_CONTEXTUAL_PROOFS
         || (&catalog.source == root) != configured_root || context_owner == root
         || headers.iter().any(|(owner, _)| owner != context_owner)
     {
@@ -11938,9 +11954,6 @@ fn prepare_configured_ordered_check<const LOCAL_CATALOGS: bool>(
         for (proof, namespaces) in proofs {
             if (proof.contextual_proofs.is_empty() || proof.configured_mixed_catalog) && !proof.definitions.is_empty() {
                 ordinary.push(ModuleProofCatalog { source: proof.declarations.source().clone(), definitions: proof.definitions });
-            }
-            if headers.len().checked_add(proof.contextual_proofs.len()).ok_or(ProjectCheck::Unsupported)? > MAX_CONTEXTUAL_PROOFS {
-                return Err(ProjectCheck::Unsupported);
             }
             headers.extend(proof.contextual_proofs.into_iter().map(|header| (proof.declarations.source().clone(), header)));
             sources.push((proof.declarations, namespaces));
@@ -13774,7 +13787,7 @@ fn run_private_mixed_root_context(
         || project.modules.iter().any(|module| module.source.project != root.project || module.source.package != root.package)
     { return Err(ProjectCheck::Unsupported); }
     let Some((context_source, _)) = headers.first() else { return Err(ProjectCheck::Unsupported); };
-    if headers.len() > MAX_CONTEXTUAL_PROOFS || headers.iter().any(|(source, _)| source != context_source) {
+    if headers.iter().any(|(source, _)| source != context_source) {
         return Err(ProjectCheck::Unsupported);
     }
     let context_ordinal = *ordinals.get(context_source).ok_or(ProjectCheck::Unsupported)?;
@@ -37772,6 +37785,71 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
                 let dormant = run(root, &bad, scope).unwrap();
                 assert!(dormant.contextual_diagnostic.is_some());
                 assert_eq!(dormant.symbolic_diagnostic.is_some(), scope == ScalarCheckerScope::CurrentPackage);
+            }
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    fn wide_mixed_contextual_catalog_preserves_authored_source_and_scope() {
+        let app = source("src/main.w","wide-mixed-context-root");
+        let provider = source("src/accounting.w","wide-mixed-context-provider");
+        let root = format!(r#"%%start
+            accounting = namespace app "src/accounting.w";
+            unit() entry = fn {{
+                u8 core.context.credit = 3;
+                accounting.spend();
+                core.require(core.context.credit == 2, {OUTPUT});
+            }};
+            u8 exact = accounting.score0(4);
+            core.require(exact == 4, {OUTPUT});
+            entry();
+        %%end"#);
+        let mut code = String::from(r#"%%start
+            unit() consume = fn { core.context.credit = core.context.credit - 1; };
+            unit() spend = fn { consume(); };
+            proof debit for consume() -> (null)
+                ensures (core.context.credit == core.old(core.context.credit) - 1) {}
+        "#);
+        for index in 0..6 {
+            code.push_str(&format!(r#"
+                u8(u8) score{index} = fn(value) {{ value }};
+                proof exact{index} for score{index}(entry) -> (out) where (entry == 4) ensures (out == 4) {{}}
+                unit() preserve{index} = fn {{
+                    if (core.context.credit == 11) {{ core.context.credit = 11; }};
+                }};
+                proof preserve_state{index} for preserve{index}() -> (null)
+                    ensures (core.context.credit == core.old(core.context.credit) + 0) {{}}
+            "#));
+        }
+        code.push_str("%%end");
+        let wrong = code.replace("unit() preserve5 = fn {
+                    if (core.context.credit == 11) { core.context.credit = 11; }",
+            "unit() preserve5 = fn {
+                    if (core.context.credit == 11) { core.context.credit = 2; }");
+        assert_ne!(wrong,code);
+        for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+            let run = |text:&str, scope| {
+                let (_,root) = crate::parse_proof_source(app.clone(),root.clone(),&[]).ok().unwrap();
+                let (_,deck) = crate::parse_configured_proof_source(provider.clone(),text.to_owned(),&[]).ok().unwrap();
+                let edge = ScalarNamespaceBinding { binding: "accounting".into(), target: provider.clone(), span: ByteSpan::new(0,0) };
+                check_loaded_scalar_ordered_local_proof_contexts(Vec::new(),[(deck,Vec::new()),(root,vec![edge])],
+                    vec![app.clone(),provider.clone()],ScalarPreparationInputs { target_layout },scope,Vec::new())
+            };
+            for scope in [ScalarCheckerScope::MainFlowOnly,ScalarCheckerScope::CurrentPackage] {
+                let all = run(&code,scope).unwrap();
+                assert!(all.active && all.directives.is_empty() && all.diagnostics.is_empty()
+                    && all.contextual_diagnostic.is_none() && all.symbolic_diagnostic.is_none());
+                let changed = run(&wrong,scope).unwrap();
+                if scope == ScalarCheckerScope::MainFlowOnly {
+                    assert!(changed.contextual_diagnostic.is_none());
+                } else {
+                    let failure = changed.contextual_diagnostic.unwrap();
+                    assert!(failure.symbolic && failure.call.source == provider);
+                    assert_eq!((&failure.entry,&failure.exit),(&11.into(),&2.into()));
+                    assert_eq!(&wrong[failure.call.range.start as usize..failure.call.range.end as usize],"preserve5");
+                    assert!(changed.additional_contextual_diagnostics.is_empty());
+                }
             }
         }
     }
