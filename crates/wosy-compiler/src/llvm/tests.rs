@@ -20080,6 +20080,53 @@ define void @wosy_qualification(i32 %take, i64 %first, i64 %second, i64 %origin,
 }
 
 #[test]
+fn projected_owner_checked_plain_result_load_precedes_exact_cleanup() {
+    use inkwell::{memory_buffer::MemoryBuffer, values::{CallSiteValue, InstructionOpcode}};
+    let source = SourceIdentity::new(
+        "project".into(), "workbench".into(), "src/projected-checked-result.w".into(), "r1".into(),
+    );
+    let facility = include_str!("../../tests/fixtures/projected-owner-qualification.w");
+    let authored = facility.replace("unit(bool,", "u64(bool,")
+        .replace("local.storage[confirm] = final_value;", "local.storage[confirm] = final_value; local.storage[confirm]");
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let parsed = parse_source(source.clone(), authored.clone(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = crate::prepare_scalar_project_with_access(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
+            vec![source.clone()], ScalarPreparationInputs { target_layout },
+            Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+        ).unwrap_or_else(|failure| panic!("{:?}", failure.diagnostics));
+        let mut checked = analyze_scalar_build(&prepared);
+        assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
+        checked.enable_projected_owner_lowering();
+        let ir = emit_scalar_build_project_llvm(&checked).unwrap().into_text();
+        let context = Context::create();
+        let module = context.create_module_from_ir(
+            MemoryBuffer::create_from_memory_range_copy(ir.as_bytes(), "projected checked scalar return"),
+        ).unwrap();
+        module.verify().unwrap();
+        let inspect = module.get_function(&project_function_name(&source, "inspect")).unwrap();
+        let helper = prepared.checked_access().unwrap();
+        let bounds = module.get_function(&project_function_name(&helper.source, &helper.in_extent)).unwrap();
+        let free = module.get_function(super::CORE_FREE_SYMBOL).unwrap();
+        let tail = inspect.get_basic_blocks().into_iter().find_map(|block|
+            block.get_terminator().filter(|term| term.get_opcode() == InstructionOpcode::Return)
+                .map(|term| (block, term))).unwrap();
+        let result = known_field_operand(tail.1, 0).unwrap().as_instruction_value().unwrap();
+        assert_eq!(result.get_opcode(), InstructionOpcode::Load);
+        let path = std::iter::successors(tail.0.get_first_instruction(), |op| op.get_next_instruction())
+            .collect::<Vec<_>>();
+        let last_check = path.iter().rposition(|&op| CallSiteValue::try_from(op).ok()
+            .is_some_and(|call| call.get_called_fn_value() == Some(bounds))).unwrap();
+        let cleanup = path.iter().rposition(|&op| CallSiteValue::try_from(op).ok()
+            .is_some_and(|call| call.get_called_fn_value() == Some(free))).unwrap();
+        let returned = path.iter().position(|&op| op == result).unwrap();
+        assert!(last_check < returned && returned < cleanup);
+        assert!(ir.contains("projected_array_pair"));
+    }
+}
+
+#[test]
 fn projected_owner_opt_in_keeps_nonselected_checked_index_lowering_unchanged() {
     let source = SourceIdentity::new(
         "project".into(), "workbench".into(), "src/nonprojected-checked-lowering.w".into(), "r1".into(),

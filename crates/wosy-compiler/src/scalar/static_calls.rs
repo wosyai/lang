@@ -657,14 +657,18 @@ impl<'a> ScalarBuildValidation<'a> {
             || !nodes.belongs_to(self.prepared.calls.function_body(module, item, None)?, &function.body)
         { return None; }
         let ScalarType::Callable { outputs, .. } = &function.signature else { return None; };
-        if !matches!(outputs.outputs.as_slice(), [output] if output.ty == ScalarType::Unit) { return None; }
+        let [output] = outputs.outputs.as_slice() else { return None; };
+        let unit = output.ty == ScalarType::Unit;
+        if !unit && !reference::aggregate::ordinary_value(&output.ty) { return None; }
         if let Some(owner) = self.private_runtime_reads.projected.get(&(module, item, None)) {
             return Some(owner.clone());
         }
         let facts = self.results.callable_point_facts(module, item, None)?;
         let access = facts.projected_array_accesses.values().next()?;
         let lanes = projected_fields(&self.prepared.project, &access.field)?;
-        self.results.projected_array_extents(module, item, None)?.closed_owners(&lanes, HashMap::new())
+        let extents = self.results.projected_array_extents(module, item, None)?;
+        if unit { extents.closed_owners(&lanes, HashMap::new()) }
+        else { extents.closed_plain_scalar_owner(&lanes) }
     }
 
     #[cfg(test)]

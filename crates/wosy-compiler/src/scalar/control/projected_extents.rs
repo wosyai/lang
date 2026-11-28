@@ -406,7 +406,7 @@ impl<'a> ProjectedExtents<'a> {
         &self, lanes: &BTreeMap<ScalarStructFieldId, ScalarType>,
         borrows: HashMap<usize, EmittableProjectedBorrow>,
     ) -> Option<ClosedProjectedOwner> {
-        self.closed_owners_with_return(lanes, borrows, None)
+        self.closed_owners_with_return(lanes, borrows, None, None)
     }
 
     pub(in crate::scalar) fn detached_return_field(&self, ordinal: OccurrenceOrdinal) -> Option<&ScalarStructFieldId> {
@@ -431,12 +431,31 @@ impl<'a> ProjectedExtents<'a> {
         self.closed_owners_with_return(lanes, HashMap::new(), Some(EmittableProjectedReturn {
             owner: binding.clone(), source: source.clone(), field: field.clone(),
             ordinal: ordinal.0, read, moved, output: *output,
-        }))
+        }), None)
+    }
+
+    // The caller has matched an ordinary non-owning scalar output against
+    // the resolved signature. Certify its exact marker and final cleanup;
+    // other forms (including reference/aggregate output) take their own path.
+    pub(in crate::scalar) fn closed_plain_scalar_owner(
+        &self, lanes: &BTreeMap<ScalarStructFieldId, ScalarType>,
+    ) -> Option<ClosedProjectedOwner> {
+        use CfgPointKind as K;
+        let [.., output, exit, end] = self.cfg.points.as_slice() else { return None; };
+        if !matches!(output.kind, K::ReturnOutput { output: 0, checked: false, value_point }
+                if value_point < output.id)
+            || output.successors.as_slice() != [exit.id]
+            || exit.successors.as_slice() != [end.id]
+            || !matches!(end.kind, K::Return)
+            || !end.successors.is_empty()
+        { return None; }
+        self.closed_owners_with_return(lanes, HashMap::new(), None, Some((output.id, exit.id)))
     }
 
     fn closed_owners_with_return(
         &self, lanes: &BTreeMap<ScalarStructFieldId, ScalarType>,
         borrows: HashMap<usize, EmittableProjectedBorrow>, returning: Option<EmittableProjectedReturn>,
+        plain_scalar_tail: Option<(CfgPointId, CfgPointId)>,
     ) -> Option<ClosedProjectedOwner> {
         use CfgPointKind as K;
         use ProjectedOwnerTransition as T;
@@ -447,9 +466,11 @@ impl<'a> ProjectedExtents<'a> {
                 return None;
             }
             *exit
-        } else { self.cfg.points.last()?.id };
+        } else if let Some((_, exit)) = plain_scalar_tail { exit }
+        else { self.cfg.points.last()?.id };
         if !matches!(self.cfg.points.get(exit.0)?.kind, K::ScopeExit) { return None; }
         let mut neutral = BTreeSet::new();
+        if let Some((output, _)) = plain_scalar_tail { neutral.insert(output); }
         let mut typed_effects = BTreeSet::new();
         let mut accesses = HashMap::new();
         for &point in self.facts.projected_array_accesses.keys() {
@@ -611,7 +632,8 @@ impl<'a> ProjectedExtents<'a> {
                         && !point_of_exact_move(self.cfg, point.id).is_some_and(|moved| exact_detaches.contains(&moved))
                     { return None; },
                 K::ReturnOutput { .. } if returning.as_ref().is_some_and(|result| result.output == point.id) => {},
-                K::Return if returning.is_some() && point.successors.is_empty() => {},
+                K::ReturnOutput { .. } if plain_scalar_tail.is_some_and(|(output, _)| output == point.id) => {},
+                K::Return if (returning.is_some() || plain_scalar_tail.is_some()) && point.successors.is_empty() => {},
                 K::Call { .. } | K::Borrow { .. } if typed_effects.contains(&point.id) => {},
                 K::Call { .. } | K::AssignThrough { .. } | K::MoveThrough { .. }
                 | K::DeferredMoveThrough { .. } | K::DeferredArrayElement { .. }
