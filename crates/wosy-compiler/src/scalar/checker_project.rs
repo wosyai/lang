@@ -11274,6 +11274,7 @@ impl ActualIntegerObserver for RankedOrderedEvidence<'_, '_> {
 enum QualifiedRankVerification {
     Unexamined,
     Established,
+    Refuted,
     Unavailable,
 }
 
@@ -11290,22 +11291,71 @@ struct RankedOrderedSymbolic<'a, 'proof> {
 
 #[cfg(feature = "internal-checker")]
 impl RankedOrderedSymbolic<'_, '_> {
-    fn verify_qualified_demand(&mut self) -> Result<(), ProjectCheck> {
+    fn verify_qualified_demand(&mut self, source: &SourceIdentity) -> Result<Option<SymbolicProofDiagnostic>, ProjectCheck> {
         match self.verification {
-            QualifiedRankVerification::Established => return Ok(()),
-            QualifiedRankVerification::Unavailable => return Err(ProjectCheck::Unsupported),
+            QualifiedRankVerification::Established => return Ok(None),
+            QualifiedRankVerification::Unavailable | QualifiedRankVerification::Refuted => return Err(ProjectCheck::Unsupported),
             QualifiedRankVerification::Unexamined => {}
         }
-        // No consumer conclusion or other proof enters this closed
-        // verification. Never publish/reorder a provider diagnostic here.
+        // A demanded proof is checked with its own typed domain. Its
+        // refutation remains unpublished until the scheduled provider root.
         self.verification = QualifiedRankVerification::Unavailable;
-        if !matches!(self.plan.verify_induction_return_witness(self.rank),
-            Ok(RankedInductionOutcome::Premise(InductionPremise::Established | InductionPremise::Unreachable)))
-        {
-            return Err(ProjectCheck::Unsupported);
+        match self.plan.verify_induction_return_witness(self.rank)? {
+            RankedInductionOutcome::Premise(InductionPremise::Established | InductionPremise::Unreachable) => {
+                self.verification = QualifiedRankVerification::Established;
+                Ok(None)
+            }
+            RankedInductionOutcome::Refuted(witness) => {
+                let failure = self.refutation_diagnostic(witness, self.plan.function.name_span, source, 0)?;
+                self.verification = QualifiedRankVerification::Refuted;
+                Ok(Some(failure))
+            }
+            _ => Err(ProjectCheck::Unsupported),
         }
-        self.verification = QualifiedRankVerification::Established;
-        Ok(())
+    }
+
+    fn refutation_diagnostic(
+        &self, base: RankedBaseWitness<'_>, name: ByteSpan, source: &SourceIdentity, directive_position: usize,
+    ) -> Result<SymbolicProofDiagnostic, ProjectCheck> {
+        let proof_span = |range| wosy_syntax::SourceSpan { source: base.proof_source.clone(), range };
+        let callable_span = |range| wosy_syntax::SourceSpan { source: source.clone(), range };
+        let (goal, failed_step) = match base.rejected {
+            RankedBaseRejection::Goal(range) => (range, None),
+            RankedBaseRejection::AuthoredShow(range) => {
+                let goal = child(&child(self.plan.proof, SyntaxKind::ProofEnsures)?, SyntaxKind::Expression)?;
+                (wosy_syntax::byte_span(&goal), Some(proof_span(range)))
+            }
+        };
+        let (witness, ieee_entry) = match base.entry {
+            RankedBaseEntry::Integer(coordinates) => {
+                let axes = self.rank.entries().map(|(slot, binding)| (binding.clone(), slot.ty.clone())).collect();
+                (ScalarCheckerIntegerWitness { equal_axes: Vec::new(), axes, state: IntegerInputs::entry_point(&coordinates) }, None)
+            }
+            RankedBaseEntry::Ieee(atom) => {
+                let (_, binding) = self.rank.float_entry().ok_or(ProjectCheck::Unsupported)?;
+                let value = match atom {
+                    ranked_float::Atom::Single(bits) => ScalarCheckerIeeeValue::F32(bits),
+                    ranked_float::Atom::Double(bits) => ScalarCheckerIeeeValue::F64(bits),
+                };
+                // The legacy integer receipt has no numerical
+                // coordinates for a typed floating-point entry.
+                (ScalarCheckerIntegerWitness { equal_axes: Vec::new(), axes: Vec::new(), state: IntegerInputs::closed() },
+                    Some(ScalarCheckerIeeeEntry { binding: wosy_syntax::SourceSpan::new(binding.source.clone(), binding.declaration_span), value }))
+            }
+        };
+        Ok(SymbolicProofDiagnostic {
+            quantified_witness: None,
+            proof: proof_span(wosy_syntax::byte_span(self.plan.proof)),
+            goal: proof_span(goal), failed_step,
+            callable: callable_span(name),
+            output: wosy_syntax::SourceSpan { source: base.return_source.clone(), range: base.return_span },
+            directive_position,
+            witness,
+            ieee_entry,
+            returned: base.returned.clone(),
+            returned_literal: None,
+            result_slot: None, returned_pair: None, other_output: None,
+        })
     }
 }
 
@@ -11365,7 +11415,7 @@ impl SymbolicRootProof for RankedOrderedSymbolic<'_, '_> {
         }
         let outcome = match self.verification {
             QualifiedRankVerification::Established => RankedInductionOutcome::Premise(InductionPremise::Established),
-            QualifiedRankVerification::Unavailable => return Err(ProjectCheck::Unsupported),
+            QualifiedRankVerification::Unavailable | QualifiedRankVerification::Refuted => return Err(ProjectCheck::Unsupported),
             QualifiedRankVerification::Unexamined => self.plan.verify_induction_return_witness(self.rank)?,
         };
         match outcome {
@@ -11381,46 +11431,8 @@ impl SymbolicRootProof for RankedOrderedSymbolic<'_, '_> {
                 Ok(Some(true))
             }
             RankedInductionOutcome::Refuted(base) => {
-                self.verification = QualifiedRankVerification::Unavailable;
-                let proof_span = |range| wosy_syntax::SourceSpan { source: base.proof_source.clone(), range };
-                let callable_span = |range| wosy_syntax::SourceSpan { source: source.clone(), range };
-                let (goal, failed_step) = match base.rejected {
-                    RankedBaseRejection::Goal(range) => (range, None),
-                    RankedBaseRejection::AuthoredShow(range) => {
-                        let goal = child(&child(self.plan.proof, SyntaxKind::ProofEnsures)?, SyntaxKind::Expression)?;
-                        (wosy_syntax::byte_span(&goal), Some(proof_span(range)))
-                    }
-                };
-                let (witness, ieee_entry) = match base.entry {
-                    RankedBaseEntry::Integer(coordinates) => {
-                        let axes = self.rank.entries().map(|(slot, binding)| (binding.clone(), slot.ty.clone())).collect();
-                        (ScalarCheckerIntegerWitness { equal_axes: Vec::new(), axes, state: IntegerInputs::entry_point(&coordinates) }, None)
-                    }
-                    RankedBaseEntry::Ieee(atom) => {
-                        let (_, binding) = self.rank.float_entry().ok_or(ProjectCheck::Unsupported)?;
-                        let value = match atom {
-                            ranked_float::Atom::Single(bits) => ScalarCheckerIeeeValue::F32(bits),
-                            ranked_float::Atom::Double(bits) => ScalarCheckerIeeeValue::F64(bits),
-                        };
-                        // The legacy integer receipt has no numerical
-                        // coordinates for a typed floating-point entry.
-                        (ScalarCheckerIntegerWitness { equal_axes: Vec::new(), axes: Vec::new(), state: IntegerInputs::closed() },
-                            Some(ScalarCheckerIeeeEntry { binding: wosy_syntax::SourceSpan::new(binding.source.clone(), binding.declaration_span), value }))
-                    }
-                };
-                self.failure = Some(SymbolicProofDiagnostic {
-                    quantified_witness: None,
-                    proof: proof_span(wosy_syntax::byte_span(self.plan.proof)),
-                    goal: proof_span(goal), failed_step,
-                    callable: callable_span(function.name_span),
-                    output: wosy_syntax::SourceSpan { source: base.return_source.clone(), range: base.return_span },
-                    directive_position: effects.records.len(),
-                    witness,
-                    ieee_entry,
-                    returned: base.returned.clone(),
-                    returned_literal: None,
-                    result_slot: None, returned_pair: None, other_output: None,
-                });
+                self.verification = QualifiedRankVerification::Refuted;
+                self.failure = Some(self.refutation_diagnostic(base, function.name_span, source, effects.records.len())?);
                 Ok(Some(true))
             }
             _ => Err(ProjectCheck::Unsupported),
@@ -11581,12 +11593,22 @@ impl SymbolicRootProof for MixedOrderedSymbolic<'_, '_, '_> {
         runtime: SymbolicProofRuntime<'_>,
     ) -> Result<Option<bool>, ProjectCheck> {
         let (active, failure, additional) = if let Some(rank) = self.ranked.get_mut(&target) {
-            let active = rank.try_collect(target, calls, function, source, effects, runtime)?;
-            if let Some(summary) = rank.verified.take() {
-                let equalities = self.bare.as_mut().map_or(&mut self.ranked_only_equalities, |bare| &mut bare.equalities);
-                equalities.insert(summary);
+            if let Some(failure) = self.bare.as_mut()
+                .map(|bare| bare.qualified.take_ranked_refutation(target, effects.records.len())).transpose()?.flatten()
+            {
+                (Some(true), Some(failure), Vec::new())
+            } else {
+                let active = rank.try_collect(target, calls, function, source, effects, runtime)?;
+                if let Some(summary) = rank.verified.take() {
+                    let equalities = self.bare.as_mut().map_or(&mut self.ranked_only_equalities, |bare| &mut bare.equalities);
+                    equalities.insert(summary);
+                }
+                let failure = rank.failure.take();
+                if failure.is_some() {
+                    if let Some(bare) = &mut self.bare { bare.qualified.record_ranked_refutation(target, None)?; }
+                }
+                (active, failure, Vec::new())
             }
-            (active, rank.failure.take(), Vec::new())
         } else if let Some(bare) = &mut self.bare {
             let active = bare.try_collect_in_catalog(target, calls, function, source, effects, runtime, &mut self.ranked)?;
             (active, bare.failure.take(), std::mem::take(&mut bare.additional_failures))
@@ -33990,11 +34012,27 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
         }).eq(["next", "next"]));
         for provider in [
             both.replace("quota == 7", "quota == 8"),
-            both.replace("core.show(out == 9)", "core.show(out == 8)"),
             both.split("            proof finishing").next().unwrap().to_owned() + "%%end",
         ] {
             assert!(matches!(run(&layered, &provider, &lib, package), Err(ScalarOrderedCheckerOutcome::Unsupported)));
         }
+        let wrong_show = both.replace("core.show(out == 9)", "core.show(out == 8)");
+        let report = run(&layered, &wrong_show, &lib, package).unwrap();
+        assert!(report.directives.is_empty() && report.additional_symbolic_diagnostics.is_empty());
+        let failure = report.symbolic_diagnostic.unwrap();
+        assert_eq!(failure.returned,BigInt::from(9));
+        assert_eq!(failure.proof.source,lib);
+        let at = failure.failed_step.unwrap();
+        assert_eq!(&wrong_show[at.range.start as usize..at.range.end as usize],"core.show(out == 8)");
+        let wrong_goal = library.replace("out == 7) decreases", "out == 8) decreases");
+        let report = run(main, &wrong_goal, &lib, package).unwrap();
+        assert!(report.directives.is_empty() && report.additional_symbolic_diagnostics.is_empty());
+        let failure = report.symbolic_diagnostic.unwrap();
+        assert_eq!(failure.returned,BigInt::from(7));
+        assert_eq!(failure.goal.source,lib);
+        let at = failure.goal.range;
+        assert_eq!(&wrong_goal[at.start as usize..at.end as usize],"out == 8");
+        assert!(failure.failed_step.is_none());
         let idle = run(&wrong, library, &lib, ScalarCheckerScope::MainFlowOnly).unwrap();
         assert!(!idle.active && idle.directives.is_empty() && idle.symbolic_diagnostic.is_none());
         let no_rank = library.split("            proof rank").next().unwrap().to_owned() + "%%end";
@@ -34002,7 +34040,6 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
             (main.replace("input, 2, input, 4", "input, 2, input, 5"), library.to_owned(), lib.clone()),
             (main.replace("where (input <= 3)", "where (input <= 4)"), library.to_owned(), lib.clone()),
             (main.to_owned(), no_rank, lib.clone()),
-            (main.to_owned(), library.replace("out == 7) decreases", "out == 8) decreases"), lib.clone()),
             (main.to_owned(), library.replace("where (page <= 3 && slot <= 3 && left <= 3 && (quota == 4 || quota == 6))", "where (false)"), lib.clone()),
             (main.replace("                observed", &format!("                core.require(false, {OUTPUT}); observed")),
                 library.to_owned(), lib.clone()),

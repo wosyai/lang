@@ -40,6 +40,24 @@ impl Cache<'_> {
         Ok(refuter)
     }
 
+    pub(super) fn record_ranked_refutation(&mut self, target: PreparedCallable, failure: Option<SymbolicProofDiagnostic>) -> Result<(), ProjectCheck> {
+        let scheduled = failure.is_none();
+        if self.verdicts.insert(target, Verdict { active: true, scheduled, evidence: Evidence::Refuted, failure }).is_some() {
+            return Err(ProjectCheck::Unsupported);
+        }
+        Ok(())
+    }
+
+    pub(super) fn take_ranked_refutation(&mut self, target: PreparedCallable, position: usize) -> Result<Option<SymbolicProofDiagnostic>, ProjectCheck> {
+        let Some(verdict) = self.verdicts.get_mut(&target) else { return Ok(None); };
+        if verdict.evidence != Evidence::Refuted || std::mem::replace(&mut verdict.scheduled, true) {
+            return Err(ProjectCheck::Unsupported);
+        }
+        let mut failure = verdict.failure.take().ok_or(ProjectCheck::Unsupported)?;
+        failure.directive_position = position;
+        Ok(Some(failure))
+    }
+
     pub(super) fn complete(&self) -> Result<(), ProjectCheck> {
         for (&target, verdict) in &self.verdicts {
             if !verdict.scheduled || verdict.failure.is_some() { return Err(ProjectCheck::Unsupported); }
@@ -317,9 +335,12 @@ impl<'proof, 'case> SelectedSymbolicProof<'proof, 'case> {
                 if self.qualified.verified.lookup_unique(current).is_none() && !self.qualified.verdicts.contains_key(&current) {
                     if let Some(provider) = ranked.get_mut(&current) {
                         let source = &runtime.project.modules.get(current.0).ok_or(ProjectCheck::MissingRoot)?.source;
-                        provider.verify_qualified_demand()?;
-                        let summary = ranked_symbolic_equality(provider.plan, source).ok_or(ProjectCheck::Unsupported)?;
-                        self.qualified.verified.insert(summary);
+                        if let Some(failure) = provider.verify_qualified_demand(source)? {
+                            self.qualified.record_ranked_refutation(current, Some(failure))?;
+                        } else {
+                            let summary = ranked_symbolic_equality(provider.plan, source).ok_or(ProjectCheck::Unsupported)?;
+                            self.qualified.verified.insert(summary);
+                        }
                     } else {
                         let job = Job::discover(watched, current, runtime).ok_or(ProjectCheck::Unsupported)?;
                         job.export_issuer().ok_or(ProjectCheck::Unsupported)?;
@@ -1218,7 +1239,7 @@ mod tests {
                 ], vec![app.clone(), mid.clone(), lib.clone()], ScalarPreparationInputs { target_layout }, scope, Vec::new())
             };
             let package = ScalarCheckerScope::CurrentPackage;
-            let run_chain = |count: usize, falsify_last: bool| {
+            let run_chain = |count: usize, falsify_last: bool, ranked_library: &str| {
                 let mut owners = vec![mid.clone()];
                 owners.extend((1..count).map(|index| {
                     SourceIdentity::new("project".into(), "package".into(), format!("src/relay{index}.w"), index.to_string())
@@ -1241,21 +1262,29 @@ mod tests {
                     };
                     catalogs.push((parser(owner, &text), vec![edge("leaf", child)]));
                 }
-                catalogs.push((parser(&lib, library), Vec::new()));
+                catalogs.push((parser(&lib, ranked_library), Vec::new()));
                 let order = std::iter::once(app.clone()).chain(owners).chain(std::iter::once(lib.clone())).collect();
                 check_loaded_scalar_ordered_local_proof_contexts(
                     Vec::new(), catalogs, order, ScalarPreparationInputs { target_layout }, package, Vec::new(),
                 )
             };
             for count in [4, 5, 16] {
-                let covered = run_chain(count, false).unwrap();
+                let covered = run_chain(count, false, library).unwrap();
                 assert!(covered.active && covered.symbolic_diagnostic.is_none() && covered.directives.is_empty());
             }
-            let checked = run_chain(16, true).unwrap();
+            let checked = run_chain(16, true, library).unwrap();
             let failure = checked.symbolic_diagnostic.unwrap();
             let last = SourceIdentity::new("project".into(),"package".into(),"src/relay15.w".into(),"15".into());
             assert_eq!(failure.proof.source,last);
             assert_eq!(failure.returned,7.into());
+            assert!(checked.directives.is_empty() && checked.additional_symbolic_diagnostics.is_empty());
+            let false_rank = library.replace("if (left == 0) { 7 }", "if (left == 0) { 8 }");
+            let checked = run_chain(16, false, &false_rank).unwrap();
+            let failure = checked.symbolic_diagnostic.unwrap();
+            assert_eq!((&failure.proof.source,&failure.output.source),(&lib,&lib));
+            assert_eq!(failure.returned,8.into());
+            let zero = BigInt::from(0);
+            assert!(failure.witness.intervals_at(0,2).unwrap().eq([(&zero,&zero)]));
             assert!(checked.directives.is_empty() && checked.additional_symbolic_diagnostics.is_empty());
             let covered = run(main, relay, library, package).unwrap();
             assert!(covered.active && covered.directives.is_empty() && covered.symbolic_diagnostic.is_none());
