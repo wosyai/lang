@@ -19956,11 +19956,11 @@ u64(u64) factory = fn(i) {{ i }};
 unit(bool,u64,u64,u64) inspect = fn(take, first, second, index) {{
     u64[] original = [factory; first];
     {binding}
+    u64 sample = local.storage[index];
     if (take) {{
         u64[] replacement = [factory; second];
         local.storage = replacement;
     }} else {{}};
-    u64 sample = local.storage[index];
     local.storage[index] = sample;
     u64 final_value = local.storage[index];
     final_value;
@@ -20009,11 +20009,24 @@ unit(bool,u64,u64,u64) inspect = fn(take, first, second, index) {{
             }).collect();
             assert_eq!(pair_stores.len(), 2, "one whole pair install on each construction path");
             assert_eq!(known_field_operand(pair_stores[0].0, 1), known_field_operand(pair_stores[1].0, 1));
-            for (_, backing, count) in pair_stores {
+            let pair_slot = known_field_operand(pair_stores[0].0, 1).unwrap();
+            let (first_pair, second_pair) = (pair_stores[0].0, pair_stores[1].0);
+            assert_ne!(first_pair.get_parent(), second_pair.get_parent(),
+                "replacement installs only on its own CFG branch");
+            for ((_, backing, count), parameter) in pair_stores.into_iter().zip([1, 2]) {
                 let size = known_field_operand(backing, 0).unwrap().as_instruction_value().unwrap();
                 assert_eq!(size.get_opcode(), InstructionOpcode::Mul);
                 assert!(size.get_operands().any(|operand|
                     operand.and_then(|operand| operand.value()) == Some(count)));
+                let count_load = count.as_instruction_value().unwrap();
+                assert_eq!(count_load.get_opcode(), InstructionOpcode::Load);
+                let count_slot = known_field_operand(count_load, 0).unwrap();
+                assert_eq!(known_field_stored_value(&instructions, count_slot), inspect.get_nth_param(parameter),
+                    "each paired extent reuses its own distinct authored argument");
+                assert_eq!(instructions.iter().copied().filter(|instruction|
+                    instruction.get_opcode() == InstructionOpcode::Load
+                        && known_field_operand(*instruction, 0) == Some(count_slot)).count(), 1,
+                    "an allocation count is evaluated once, not reloaded at any access");
             }
             assert_eq!(calls(free).len(), 2, "one prior field and one final field retirement");
             let checks = calls(bounds);
@@ -20023,16 +20036,26 @@ unit(bool,u64,u64,u64) inspect = fn(take, first, second, index) {{
                 assert_eq!(count.get_opcode(), InstructionOpcode::ExtractValue);
                 let pair = known_field_operand(count, 0).unwrap().as_instruction_value().unwrap();
                 assert_eq!(pair.get_opcode(), InstructionOpcode::Load);
+                assert_eq!(known_field_operand(pair, 0), Some(pair_slot), "access loads the joined pair");
                 assert!(std::iter::successors(guard.get_next_instruction(), |instruction| instruction.get_next_instruction())
                     .any(|instruction| instruction.get_opcode() == InstructionOpcode::GetElementPtr
                         && known_field_operand(instruction, 0).and_then(|value| value.as_instruction_value())
                             .is_some_and(|backing| backing.get_opcode() == InstructionOpcode::ExtractValue
                                 && known_field_operand(backing, 0) == known_field_operand(count, 0))));
             }
-            for release in calls(free) {
+            let releases = calls(free);
+            for &release in &releases {
                 let backing = known_field_operand(release, 0).unwrap().as_instruction_value().unwrap();
                 assert_eq!(backing.get_opcode(), InstructionOpcode::ExtractValue);
+                let pair = known_field_operand(backing, 0).unwrap().as_instruction_value().unwrap();
+                assert_eq!(pair.get_opcode(), InstructionOpcode::Load);
+                assert_eq!(known_field_operand(pair, 0), Some(pair_slot));
             }
+            let replacement_release = releases.into_iter().find(|release|
+                release.get_parent() == second_pair.get_parent()).expect("replacement retirement");
+            assert!(std::iter::successors(replacement_release.get_next_instruction(),
+                |instruction| instruction.get_next_instruction()).any(|instruction| instruction == second_pair),
+                "retire the previous field before installing the replacement pair");
         }
     }
 }

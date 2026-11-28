@@ -5276,7 +5276,7 @@ fn emit_assignment<'ctx, 'module>(
     let values = materialize_assignment_values(
         context,
         state,
-        &assignment.values,
+        assignment,
         |position| expected.get(position).and_then(Option::as_ref),
         |state, value, expected| match expected {
             Some(ty) => emit_typed_expression(context, state, value, ty),
@@ -5392,7 +5392,7 @@ fn emit_project_assignment<'ctx, 'module>(
     let values = materialize_assignment_values(
         context,
         state,
-        &assignment.values,
+        assignment,
         |position| expected.get(position).and_then(|(ty, _)| ty.as_ref()),
         |state, value, expected| match expected {
             Some(ty) => emit_project_typed_expression(context, state, value, ty, module, modules),
@@ -5989,7 +5989,7 @@ fn emit_checked_place_guard<'ctx>(
 fn materialize_assignment_values<'ctx, 'module, 'expected>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
-    expressions: &[ScalarExpression],
+    assignment: &ScalarAssignment,
     expected: impl Fn(usize) -> Option<&'expected ScalarType>,
     emit: impl FnMut(
         &mut EmitState<'ctx, 'module>,
@@ -6000,7 +6000,7 @@ fn materialize_assignment_values<'ctx, 'module, 'expected>(
     let mut emit = emit;
     let mut position = 0;
     let mut values = Vec::new();
-    for expression in expressions {
+    for expression in &assignment.values {
         let (checked_rebind_destination, literal_array_replacement, fresh_recommit) = state.aggregate.as_ref()
             .and_then(|aggregate| {
                 let call = state.body_call_nodes.and_then(|nodes| nodes.expression_ordinal(expression))?;
@@ -6106,7 +6106,14 @@ fn materialize_assignment_values<'ctx, 'module, 'expected>(
                 position += 1;
                 continue;
             }
-            let value = if literal_array_replacement.is_some()
+            let value = if projected_owner::retain_direct_replacement_rhs(
+                state, assignment, expression, &ty, &value,
+            )? {
+                // This exact scalar lexical RHS was already evaluated into a
+                // stable pointer. Keep its SSA identity through the delayed
+                // destination evaluation and ownership transition.
+                value
+            } else if literal_array_replacement.is_some()
                 && matches!(&value, EmitValue::Basic(BasicValueEnum::StructValue(_)))
             {
                 // The sealed call result is an already evaluated paired SSA

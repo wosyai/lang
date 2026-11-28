@@ -263,6 +263,35 @@ fn release_pair<'ctx>(
     })
 }
 
+// A general assignment snapshots values through a temporary. The selected
+// single-value lexical replacement already evaluated its backing into a
+// stable SSA pointer. Retain it, so the installation can authenticate the
+// exact pointer minted with the extent rather than a temporary reload.
+pub(super) fn retain_direct_replacement_rhs<'ctx>(
+    state: &EmitState<'ctx, '_>, assignment: &ScalarAssignment, rhs: &ScalarExpression,
+    ty: &ScalarType, value: &EmitValue<'ctx>,
+) -> Result<bool, String> {
+    let Some(frame) = state.projected_owner.as_ref() else { return Ok(false); };
+    let [target] = assignment.targets.as_slice() else { return Ok(false); };
+    let Some(nodes) = state.body_call_nodes else { return Ok(false); };
+    let Some(replacement) = nodes.place_ordinal(&target.place)
+        .and_then(|ordinal| frame.plan.replacements.get(&ordinal))
+    else { return Ok(false); };
+    let [authored] = assignment.values.as_slice() else {
+        return Err("selected projected replacement is not a single-value assignment".into());
+    };
+    let Some(source) = frame.generated.get(&replacement.source) else {
+        return Err("selected projected replacement has no staged construction".into());
+    };
+    if !std::ptr::eq(rhs, authored) || nodes.lexical_expression_binding(rhs) != Some(&replacement.source)
+        || !matches!(ty, ScalarType::RuntimeArray { element, .. } if element.as_ref() == &frame.plan.element)
+        || !matches!(value, EmitValue::Basic(BasicValueEnum::PointerValue(backing)) if *backing == source.pair.backing)
+    {
+        return Err("selected projected replacement did not evaluate its canonical backing".into());
+    }
+    Ok(true)
+}
+
 pub(super) fn replace<'ctx>(
     context: &'ctx Context, state: &mut EmitState<'ctx, '_>, target: &crate::ScalarPlace,
     rhs: &ScalarExpression, destination: PointerValue<'ctx>, ty: &ScalarType, value: &EmitValue<'ctx>,
