@@ -20332,11 +20332,26 @@ fn projected_owner_composes_accesses_and_retirement_across_consecutive_join_move
             }).expect("composed owning body");
             let nodes = checked.bind_original_project_body(0, item, function).unwrap();
             let closed = checked.closed_projected_owner(0, item, &nodes);
-            if !witness.is_empty() {
-                assert!(closed.is_none(), "{control} cannot be merged into the retirement plan");
+            if control == "opaque effect" {
+                assert!(closed.is_none(), "opaque effects cannot enter this retirement plan");
                 continue;
             }
-            let closed = closed.expect("sequential typed moves share one exact root retirement");
+            let closed = closed.expect("sequential typed moves keep exact root retirements");
+            if control != "composed" {
+                let [moved, independent] = closed.releases.as_slice() else { panic!("two root retirements"); };
+                assert_ne!(moved.0, independent.0);
+                assert_eq!(moved.1, independent.1);
+                assert!(closed.vacant_releases.is_empty() && closed.detached_releases.is_empty());
+                assert_eq!(closed.accesses.len(), 7);
+                let artifact = emit_scalar_build_project_llvm(&checked).unwrap();
+                let module = Context::create();
+                let ir = artifact.into_text();
+                let body = module.create_module_from_ir(
+                    MemoryBuffer::create_from_memory_range_copy(ir.as_bytes(), "disjoint projected roots"),
+                ).unwrap();
+                body.verify().unwrap();
+                continue;
+            }
             assert_eq!(closed.bindings.len(), 7);
             assert_eq!(closed.replacements.len(), 2);
             assert_eq!(closed.accesses.len(), 6);

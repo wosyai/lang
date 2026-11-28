@@ -32,6 +32,7 @@ Each diagnostic carries a code, a message, and labeled spans.
 - `B0003 a field of a temporary is not an assignable or borrowable place`: you can read `(make(42)).value`. To assign to or borrow that field, bind the returned struct to a local first.
 - `B0003 array elements cannot be moved individually`: the element is not a Copy value. Borrow the element instead of moving it, or move the whole array.
 - `B0003 fallible allocation requires an exact proven null guard for its local binding`: guard the original fallible binding against `null` before reading it.
+- `erased runtime array field requires a prepared ownership route`: build cannot lower the field with its owning backing and extent. This is a compiler support limit, not an out-of-bounds diagnostic.
 
 A checked null dereference or out-of-bounds access can instead fail **at
 runtime** through `core.system_panic()`, not with a `B0003` diagnostic. See

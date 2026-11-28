@@ -36,6 +36,8 @@ u8 item = bytes[0];
 bytes[1] = 6;
 ```
 
+A runtime allocation evaluates its length once; its static type is `u8[]`. Moving the array or an owning field carries that backing, its extent, and the obligation to release it.
+
 Array literals require a fixed-array context and an element count equal to the declared length. Index expressions are typed as `u64`. The base of an indexed place must be an array.
 
 ## Pointers and references
