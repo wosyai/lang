@@ -19936,3 +19936,132 @@ u8 observed = observe();
         eprintln!("fixed backing target {target:?}\n{ir}");
     }
 }
+
+#[test]
+fn projected_owner_checked_lowering_keeps_one_pair_for_access_and_lexical_cleanup() {
+    use inkwell::{memory_buffer::MemoryBuffer, values::{CallSiteValue, InstructionOpcode}};
+    let source = SourceIdentity::new(
+        "project".into(), "workbench".into(), "src/projected-checked-lowering.w".into(), "r1".into(),
+    );
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        for moved in [false, true] {
+            let binding = if moved {
+                "Envelope initial = { .storage = original; .stamp = 7; }; Envelope local = initial;"
+            } else {
+                "Envelope local = { .storage = original; .stamp = 7; };"
+            };
+            let text = format!("%%start
+struct Envelope {{ u64[] storage; u64 stamp; }}
+u64(u64) factory = fn(i) {{ i }};
+unit(bool,u64,u64,u64) inspect = fn(take, first, second, index) {{
+    u64[] original = [factory; first];
+    {binding}
+    if (take) {{
+        u64[] replacement = [factory; second];
+        local.storage = replacement;
+    }} else {{}};
+    u64 sample = local.storage[index];
+    local.storage[index] = sample;
+    u64 final_value = local.storage[index];
+    final_value;
+}};
+%%end");
+            let parsed = parse_source(source.clone(), text, &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            let prepared = crate::prepare_scalar_project_with_access(
+                vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
+                vec![source.clone()], ScalarPreparationInputs { target_layout: layout },
+                Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+            ).unwrap_or_else(|failure| panic!("{:?}", failure.diagnostics));
+            let mut checked = analyze_scalar_build(&prepared);
+            assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
+            checked.enable_projected_owner_lowering();
+            let partition = emit_scalar_build_project_llvm(&checked).expect("closed projected checked lowering");
+            let context = Context::create();
+            let ir = partition.to_text();
+            let module = context.create_module_from_ir(
+                MemoryBuffer::create_from_memory_range_copy(ir.as_bytes(), "projected checked owner"),
+            ).unwrap();
+            module.verify().unwrap();
+            let inspect = module.get_function(&project_function_name(&source, "inspect")).unwrap();
+            let helper = prepared.checked_access().unwrap();
+            let bounds = module.get_function(&project_function_name(&helper.source, &helper.in_extent)).unwrap();
+            let alloc = module.get_function(super::CORE_ALLOC_SYMBOL).unwrap();
+            let free = module.get_function(super::CORE_FREE_SYMBOL).unwrap();
+            let instructions = inspect.get_basic_blocks().into_iter().flat_map(|block|
+                std::iter::successors(block.get_first_instruction(), |instruction| instruction.get_next_instruction()))
+                .collect::<Vec<_>>();
+            let calls = |target| instructions.iter().copied().filter(|&instruction|
+                CallSiteValue::try_from(instruction).ok()
+                    .is_some_and(|call| call.get_called_fn_value() == Some(target))).collect::<Vec<_>>();
+            let allocations = calls(alloc);
+            assert_eq!(allocations.len(), 2);
+            let pair_stores: Vec<_> = instructions.iter().copied().filter_map(|store| {
+                if store.get_opcode() != InstructionOpcode::Store { return None; }
+                let pair = known_field_operand(store, 0)?.as_instruction_value()?;
+                if pair.get_opcode() != InstructionOpcode::InsertValue { return None; }
+                let first = known_field_operand(pair, 0)?.as_instruction_value()?;
+                if first.get_opcode() != InstructionOpcode::InsertValue { return None; }
+                let backing = known_field_operand(first, 1)?.as_instruction_value()?;
+                if !allocations.contains(&backing) { return None; }
+                let count = known_field_operand(pair, 1)?;
+                Some((store, backing, count))
+            }).collect();
+            assert_eq!(pair_stores.len(), 2, "one whole pair install on each construction path");
+            assert_eq!(known_field_operand(pair_stores[0].0, 1), known_field_operand(pair_stores[1].0, 1));
+            for (_, backing, count) in pair_stores {
+                let size = known_field_operand(backing, 0).unwrap().as_instruction_value().unwrap();
+                assert_eq!(size.get_opcode(), InstructionOpcode::Mul);
+                assert!(size.get_operands().any(|operand|
+                    operand.and_then(|operand| operand.value()) == Some(count)));
+            }
+            assert_eq!(calls(free).len(), 2, "one prior field and one final field retirement");
+            let checks = calls(bounds);
+            assert_eq!(checks.len(), 3, "one stdlib helper per authored indexed operation");
+            for guard in checks {
+                let count = known_field_operand(guard, 1).unwrap().as_instruction_value().unwrap();
+                assert_eq!(count.get_opcode(), InstructionOpcode::ExtractValue);
+                let pair = known_field_operand(count, 0).unwrap().as_instruction_value().unwrap();
+                assert_eq!(pair.get_opcode(), InstructionOpcode::Load);
+                assert!(std::iter::successors(guard.get_next_instruction(), |instruction| instruction.get_next_instruction())
+                    .any(|instruction| instruction.get_opcode() == InstructionOpcode::GetElementPtr
+                        && known_field_operand(instruction, 0).and_then(|value| value.as_instruction_value())
+                            .is_some_and(|backing| backing.get_opcode() == InstructionOpcode::ExtractValue
+                                && known_field_operand(backing, 0) == known_field_operand(count, 0))));
+            }
+            for release in calls(free) {
+                let backing = known_field_operand(release, 0).unwrap().as_instruction_value().unwrap();
+                assert_eq!(backing.get_opcode(), InstructionOpcode::ExtractValue);
+            }
+        }
+    }
+}
+
+#[test]
+fn projected_owner_opt_in_keeps_nonselected_checked_index_lowering_unchanged() {
+    let source = SourceIdentity::new(
+        "project".into(), "workbench".into(), "src/nonprojected-checked-lowering.w".into(), "r1".into(),
+    );
+    let text = "%%start
+u64(u64,u64) observe = fn(count,index) {
+    u64[count] values;
+    values[index] = 7;
+    values[index]
+};
+%%end";
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let parsed = parse_source(source.clone(), text.to_owned(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = crate::prepare_scalar_project_with_access(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
+            vec![source.clone()], ScalarPreparationInputs { target_layout },
+            Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+        ).unwrap_or_else(|failure| panic!("{:?}", failure.diagnostics));
+        let mut checked = analyze_scalar_build(&prepared);
+        assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
+        let baseline = emit_scalar_build_project_llvm(&checked).unwrap().into_text();
+        checked.enable_projected_owner_lowering();
+        let with_opt_in = emit_scalar_build_project_llvm(&checked).unwrap().into_text();
+        assert_eq!(with_opt_in, baseline);
+    }
+}

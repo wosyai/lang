@@ -1,0 +1,341 @@
+//! Private paired geometric storage for closed projected-owner lowering.
+//! No lexical pointer/extent tables are consulted to mint a new pair.
+use super::*;
+use inkwell::values::{IntValue, StructValue};
+
+pub(super) struct ProjectedArrayPair<'ctx> {
+    backing: PointerValue<'ctx>,
+    extent: IntValue<'ctx>,
+    domain: memory::SignedRuntimeAddressDomain,
+}
+
+impl<'ctx> ProjectedArrayPair<'ctx> {
+    // The backing and count come from the same successfully lowered
+    // construction. The domain authenticates the existing target offset path.
+    pub(super) fn from_construction(
+        construction: &ownership::RuntimeArrayConstruction<'ctx>,
+        layout: ScalarTargetLayout,
+        element: &ScalarType,
+    ) -> Result<Self, String> {
+        let domain = construction.signed
+            .filter(|domain| domain.matches_consumer(layout, element))
+            .ok_or("projected array lacks its construction address domain")?;
+        Ok(Self { backing: construction.backing, extent: construction.length, domain })
+    }
+
+    pub(super) fn backing(&self) -> PointerValue<'ctx> {
+        self.backing
+    }
+
+    pub(super) fn extent(&self) -> IntValue<'ctx> {
+        self.extent
+    }
+
+    pub(super) fn matches(&self, layout: ScalarTargetLayout, element: &ScalarType) -> bool {
+        self.domain.matches_consumer(layout, element)
+    }
+}
+
+pub(super) struct ProjectedPairSlot<'ctx> {
+    pair: PointerValue<'ctx>,
+    domain: memory::SignedRuntimeAddressDomain,
+    target: ScalarTargetLayout,
+    element: ScalarType,
+}
+
+impl<'ctx> ProjectedPairSlot<'ctx> {
+    fn tuple_type(context: &'ctx Context) -> inkwell::types::StructType<'ctx> {
+        context.struct_type(&[
+            context.ptr_type(AddressSpace::default()).into(),
+            context.i64_type().into(),
+        ], false)
+    }
+
+    pub(super) fn reserve(
+        context: &'ctx Context,
+        state: &EmitState<'ctx, '_>,
+        layout: ScalarTargetLayout,
+        element: &ScalarType,
+    ) -> Result<Self, String> {
+        let domain = memory::SignedRuntimeAddressDomain::for_construction(layout, element)?;
+        if !domain.matches_consumer(layout, element) {
+            return Err("unsupported projected runtime-array element domain".into());
+        }
+        let pair = entry_alloca(state, Self::tuple_type(context).into(), "projected_array_pair")?;
+        Ok(Self { pair, domain, target: layout, element: element.clone() })
+    }
+
+    // A single descriptor write on each authenticated incoming predecessor;
+    // never publish pointer and length in independently selected slots.
+    pub(super) fn publish(
+        &self,
+        context: &'ctx Context,
+        state: &EmitState<'ctx, '_>,
+        pair: ProjectedArrayPair<'ctx>,
+    ) -> Result<(), String> {
+        if !pair.matches(self.target, &self.element) {
+            return Err("projected array pair differs from its reserved domain".into());
+        }
+        let tuple = Self::tuple_type(context).get_undef();
+        let tuple = state.builder.build_insert_value(tuple, pair.backing, 0, "projected_array_backing")
+            .map_err(builder_error)?.into_struct_value();
+        let tuple = state.builder.build_insert_value(tuple, pair.extent, 1, "projected_array_extent")
+            .map_err(builder_error)?.into_struct_value();
+        state.builder.build_store(self.pair, tuple).map_err(builder_error)?;
+        Ok(())
+    }
+
+    // Call only after the closed owner route has established the slot is
+    // initialized on every incoming path. This is not a bounds authorization.
+    pub(super) fn current(
+        &self,
+        context: &'ctx Context,
+        state: &EmitState<'ctx, '_>,
+    ) -> Result<ProjectedArrayPair<'ctx>, String> {
+        let tuple = state.builder.build_load(Self::tuple_type(context), self.pair, "projected_array_pair")
+            .map_err(builder_error)?.into_struct_value();
+        self.unpack(state, tuple)
+    }
+
+    fn unpack(
+        &self, state: &EmitState<'ctx, '_>, tuple: StructValue<'ctx>,
+    ) -> Result<ProjectedArrayPair<'ctx>, String> {
+        let backing = state.builder.build_extract_value(tuple, 0, "projected_array_backing")
+            .map_err(builder_error)?.into_pointer_value();
+        let extent = state.builder.build_extract_value(tuple, 1, "projected_array_extent")
+            .map_err(builder_error)?.into_int_value();
+        Ok(ProjectedArrayPair { backing, extent, domain: self.domain })
+    }
+}
+
+use crate::scalar::control::{ClosedProjectedOwner, EmittableProjectedBinding};
+use crate::scalar::{ReferenceBindingId, ScalarStructFieldId};
+
+struct NamedPair<'ctx> {
+    name: String,
+    pair: ProjectedArrayPair<'ctx>,
+}
+
+pub(super) struct ProjectedOwnerEmitter<'ctx> {
+    plan: ClosedProjectedOwner,
+    generated: BTreeMap<ReferenceBindingId, NamedPair<'ctx>>,
+    fields: BTreeMap<(ReferenceBindingId, ScalarStructFieldId), ProjectedPairSlot<'ctx>>,
+    bindings: BTreeSet<(usize, usize, usize)>,
+    replacements: BTreeSet<usize>,
+    accesses: BTreeSet<usize>,
+    released: bool,
+}
+
+impl<'ctx> ProjectedOwnerEmitter<'ctx> {
+    pub(super) fn new(plan: ClosedProjectedOwner) -> Self {
+        Self { plan, generated: BTreeMap::new(), fields: BTreeMap::new(), bindings: BTreeSet::new(),
+            replacements: BTreeSet::new(), accesses: BTreeSet::new(), released: false }
+    }
+
+    pub(super) fn finish(self) -> Result<(), String> {
+        if !self.released || !self.generated.is_empty() || !self.fields.is_empty()
+            || self.bindings.len() != self.plan.bindings.len()
+            || self.replacements.len() != self.plan.replacements.len()
+            || self.accesses.len() != self.plan.accesses.len()
+        {
+            return Err("incomplete closed projected owner lowering".into());
+        }
+        Ok(())
+    }
+}
+
+// Two ownership emitters must never claim the same scope. A body with
+// pre-existing specialized transfer or retirement keeps its original route.
+pub(super) fn uses_ordinary_cleanup(plan: Option<&crate::scalar::ClosedBody>) -> bool {
+    !aggregate_transfer::requires_scoped_function_emission(plan)
+        && plan.is_none_or(|plan| plan.literal_array.is_none() && plan.local_array_failure.is_none()
+            && plan.releases.is_empty() && plan.input_releases.is_empty()
+            && plan.checked_backing_producer.is_none() && plan.checked_backing_wrapper.is_none()
+            && plan.checked_backing_consumer.is_none() && !plan.guarded_array_descriptor_leaf
+            && !plan.array_descriptor_identity && !plan.array_descriptor_return && plan.identity_relay.is_none()
+            && plan.array_descriptor_forward.is_none() && plan.guarded_array_descriptor_forward.is_none()
+            && plan.private_runtime_read_forward.is_none() && plan.borrowed_extent_forward.is_none())
+}
+
+fn selected_binding(
+    state: &EmitState<'_, '_>, binding: &crate::ScalarBinding,
+) -> Option<(usize, usize, usize)> {
+    let frame = state.projected_owner.as_ref()?;
+    let (block, item) = state.body_call_nodes?.binding_position(binding)?;
+    let key = (block, item, 0);
+    frame.plan.bindings.contains_key(&key).then_some(key)
+}
+
+pub(super) fn record_construction<'ctx>(
+    state: &mut EmitState<'ctx, '_>, binding: &crate::ScalarBinding,
+    element: &ScalarType, construction: &ownership::RuntimeArrayConstruction<'ctx>,
+) -> Result<(), String> {
+    let Some(key) = selected_binding(state, binding) else { return Ok(()); };
+    let frame = state.projected_owner.as_mut().expect("selected projected owner");
+    let event = &frame.plan.bindings[&key];
+    let EmittableProjectedBinding::Generated { construction: authored } = &event.kind else {
+        return Err("projected construction has a different prepared binding".into());
+    };
+    let [receiver] = binding.receivers.as_slice() else {
+        return Err("projected construction lacks its single ordinary receiver".into());
+    };
+    if !frame.bindings.insert(key) || element != &frame.plan.element
+        || receiver.name_span != event.owner.declaration_span
+        || state.body_call_nodes.and_then(|nodes| nodes.expression_ordinal(&binding.value)) != Some(*authored)
+    {
+        return Err("projected construction differs from its prepared occurrence".into());
+    }
+    let pair = ProjectedArrayPair::from_construction(construction, state.target_layout, element)?;
+    if frame.generated.insert(event.owner.clone(), NamedPair { name: receiver.name.clone(), pair }).is_some() {
+        return Err("duplicate projected allocation construction".into());
+    }
+    Ok(())
+}
+
+fn take_generated<'ctx>(
+    state: &mut EmitState<'ctx, '_>, frame: &mut ProjectedOwnerEmitter<'ctx>,
+    source: &ReferenceBindingId,
+) -> Result<ProjectedArrayPair<'ctx>, String> {
+    let NamedPair { name, pair } = frame.generated.remove(source)
+        .ok_or("missing exclusive projected allocation source")?;
+    let Some((backing, ScalarType::RuntimeArray { element, .. })) = state.storage.get(&name) else {
+        return Err("projected move lost its ordinary lexical allocation".into());
+    };
+    if *backing != pair.backing || element.as_ref() != &frame.plan.element
+        || state.runtime_array_allocations.get(&name) != Some(&true)
+        || state.runtime_array_owners.get(&name) != Some(&true)
+    {
+        return Err("projected move source differs from its canonical backing".into());
+    }
+    state.runtime_array_owners.insert(name, false);
+    Ok(pair)
+}
+
+pub(super) fn finish_binding<'ctx>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, '_>, binding: &crate::ScalarBinding,
+) -> Result<(), String> {
+    let Some(key) = selected_binding(state, binding) else { return Ok(()); };
+    let mut frame = state.projected_owner.take().expect("selected projected owner");
+    let event = frame.plan.bindings[&key].clone();
+    let [receiver] = binding.receivers.as_slice() else { return Err("projected field binding lost its receiver".into()); };
+    if !frame.bindings.insert(key) || receiver.name_span != event.owner.declaration_span {
+        return Err("projected field binding differs from its prepared occurrence".into());
+    }
+    let nodes = state.body_call_nodes.ok_or("projected field binding lacks canonical nodes")?;
+    let (field, slot) = match event.kind {
+        EmittableProjectedBinding::Literal { field, source, rhs } => {
+            let ScalarExpression::StructLiteral { fields, .. } = &binding.value else {
+                return Err("projected field binding no longer has its prepared literal".into());
+            };
+            if !matches!(receiver.ty, ScalarType::Struct(ref id) if id == &field.structure)
+                || !fields.iter().any(|member| nodes.expression_ordinal(&member.value) == Some(rhs)
+                    && nodes.lexical_expression_binding(&member.value) == Some(&source))
+            { return Err("projected literal lost its exact field input".into()); }
+            let pair = take_generated(state, &mut frame, &source)?;
+            let slot = ProjectedPairSlot::reserve(context, state, state.target_layout, &frame.plan.element)?;
+            slot.publish(context, state, pair)?;
+            (field, slot)
+        }
+        EmittableProjectedBinding::Move { field, source } => {
+            if !matches!(receiver.ty, ScalarType::Struct(ref id) if id == &field.structure)
+                || nodes.lexical_expression_binding(&binding.value) != Some(&source)
+            { return Err("projected whole move lost its exact source".into()); }
+            let slot = frame.fields.remove(&(source, field.clone()))
+                .ok_or("projected whole move lacks an exclusive field slot")?;
+            (field, slot)
+        }
+        EmittableProjectedBinding::Generated { .. } =>
+            return Err("generated projected owner reached ordinary field installation".into()),
+    };
+    if frame.fields.insert((event.owner, field), slot).is_some() {
+        return Err("duplicate projected field binding".into());
+    }
+    state.projected_owner = Some(frame);
+    Ok(())
+}
+
+fn release_pair<'ctx>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, '_>, pair: ProjectedArrayPair<'ctx>,
+) -> Result<(), String> {
+    declare_core_runtime(context, state.module);
+    ownership::consume_runtime_array_release(context, state, ownership::RuntimeArrayRelease {
+        pointer: pair.backing.into(), live: None,
+    })
+}
+
+pub(super) fn replace<'ctx>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, '_>, target: &crate::ScalarPlace,
+    rhs: &ScalarExpression, destination: PointerValue<'ctx>, ty: &ScalarType, value: &EmitValue<'ctx>,
+) -> Result<bool, String> {
+    if state.projected_owner.is_none() { return Ok(false); }
+    let Some(ordinal) = state.body_call_nodes.and_then(|nodes| nodes.place_ordinal(target)) else { return Ok(false); };
+    let Some(replacement) = state.projected_owner.as_ref().and_then(|frame| frame.plan.replacements.get(&ordinal)).cloned()
+        else { return Ok(false); };
+    let nodes = state.body_call_nodes.ok_or("projected replacement lacks canonical occurrences")?;
+    let crate::ScalarPlace::Field { base, field: ScalarFieldReference::Resolved(field), .. } = target
+        else { return Err("projected replacement no longer targets its checked field".into()); };
+    if field != &replacement.field
+        || !matches!(nodes.named_place_root(base), Some(crate::scalar::control::NamedPlaceRootIdentity::Lexical(owner)) if owner == &replacement.owner)
+        || nodes.lexical_expression_binding(rhs) != Some(&replacement.source)
+    {
+        return Err("projected replacement differs from its checked owner and value".into());
+    }
+    let mut frame = state.projected_owner.take().expect("selected projected replacement");
+    if !frame.replacements.insert(ordinal) { return Err("duplicate projected replacement".into()); }
+    let next = take_generated(state, &mut frame, &replacement.source)?;
+    if !matches!(value, EmitValue::Basic(BasicValueEnum::PointerValue(backing)) if *backing == next.backing)
+        || !matches!(ty, ScalarType::RuntimeArray { element, .. } if element.as_ref() == &frame.plan.element)
+    {
+        return Err("projected replacement value lost its generated backing".into());
+    }
+    let slot = frame.fields.get(&(replacement.owner, replacement.field))
+        .ok_or("projected replacement lacks its exclusive field slot")?;
+    let old = slot.current(context, state)?;
+    // Match ordinary replacement ordering: evaluate the full RHS and
+    // destination first, retire the previous owner, then install the new one.
+    release_pair(context, state, old)?;
+    store_value(context, state, destination, ty, EmitValue::Basic(next.backing.into()))?;
+    slot.publish(context, state, next)?;
+    state.projected_owner = Some(frame);
+    Ok(true)
+}
+
+pub(super) fn capture_index<'ctx>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, '_>, place: &crate::ScalarPlace,
+    element: &ScalarType,
+) -> Result<Option<ProjectedArrayPair<'ctx>>, String> {
+    let Some(frame) = state.projected_owner.as_mut() else { return Ok(None); };
+    let nodes = state.body_call_nodes.ok_or("projected index lacks canonical nodes")?;
+    let Some(ordinal) = nodes.place_ordinal(place) else { return Ok(None); };
+    let Some(access) = frame.plan.accesses.get(&ordinal) else { return Ok(None); };
+    let crate::ScalarPlace::Index { base, index, .. } = place else { return Err("projected index changed place shape".into()); };
+    let crate::ScalarPlace::Field { base: owner, field: ScalarFieldReference::Resolved(field), .. } = base.as_ref()
+        else { return Err("projected index lost its checked field".into()); };
+    if element != &frame.plan.element || nodes.expression_ordinal(index) != Some(access.selector)
+        || !matches!(nodes.named_place_root(owner), Some(crate::scalar::control::NamedPlaceRootIdentity::Lexical(owner)) if owner == &access.owner)
+        || !frame.accesses.insert(ordinal)
+    { return Err("projected index differs from its prepared owner or selector".into()); }
+    let key = (access.owner.clone(), field.clone());
+    let frame = state.projected_owner.take().expect("selected projected index");
+    let slot = frame.fields.get(&key)
+        .ok_or("projected index lacks its live field slot")?;
+    let pair = slot.current(context, state)?;
+    state.projected_owner = Some(frame);
+    Ok(Some(pair))
+}
+
+pub(super) fn release_root<'ctx>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, '_>, block: &ScalarBlock,
+) -> Result<(), String> {
+    if state.projected_owner.is_none()
+        || !state.body_call_nodes.is_some_and(|nodes| nodes.is_root_block(block))
+    { return Ok(()); }
+    let mut frame = state.projected_owner.take().expect("projected root cleanup");
+    let slot = frame.fields.remove(&frame.plan.release)
+        .ok_or("root cleanup lacks the selected projected owner")?;
+    let pair = slot.current(context, state)?;
+    release_pair(context, state, pair)?;
+    frame.released = true;
+    state.projected_owner = Some(frame);
+    Ok(())
+}

@@ -20496,6 +20496,14 @@ unit(bool,u64,u64,u64) inspect = fn(change, first, second, index) {{
                 let ScalarItem::Function(function) = &prepared.project().modules[0].items[item] else { unreachable!(); };
                 let nodes = checked.bind_original_project_body(0, item, function).expect("canonical body");
                 let handoff = checked.projected_checked_index_body(0, item, &nodes).expect("typed helper handoff");
+                let closed = checked.closed_projected_owner(0, item, &nodes);
+                assert_eq!(closed.is_some(), !barrier, "only the closed lifetime can select lowering");
+                if let Some(closed) = closed {
+                    assert_eq!(closed.bindings.len(), if staged { 4 } else { 3 });
+                    assert_eq!(closed.replacements.len(), 1);
+                    assert_eq!(closed.accesses.len(), 3);
+                }
+
                 let authored: Vec<_> = function.body.items.iter().filter_map(|statement| match statement {
                     ScalarBlockItem::LocalBinding(ScalarBinding { value: ScalarExpression::IndexedRead { place, .. }, .. }) => Some(place),
                     ScalarBlockItem::Assignment(assignment) => match assignment.targets.as_slice() {

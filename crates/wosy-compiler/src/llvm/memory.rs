@@ -390,6 +390,19 @@ pub(super) fn place_pointer<'ctx, 'module>(
             ) {
                 return Err("LLVM indexed place requires an array".to_owned());
             }
+            if let (true, ScalarType::RuntimeArray { element, .. }) = (state.projected_owner.is_some(), &base_type) {
+                if let Some(pair) = super::projected_owner::capture_index(context, state, place, element)? {
+                    // Capture the paired base before the selector, exactly
+                    // as on the lexical path. The standard helper remains.
+                    let index = emit_place_index(context, state, index, project)?;
+                    check_release_index(state, index, pair.extent())?;
+                    let index = array_address_index(context, state, index)?;
+                    let element = storage_type(context, element, state.layouts, state.target_layout)?;
+                    return unsafe {
+                        state.builder.build_in_bounds_gep(element, pair.backing(), &[index], "projected_array_element")
+                    }.map_err(builder_error);
+                }
+            }
             let formal_receipt = state.aggregate.as_ref().filter(|aggregate|
                 !aggregate.plan().private_runtime_reads.is_empty() || !aggregate.plan().private_runtime_writes.is_empty()
                     || !aggregate.plan().private_runtime_copy_borrows.is_empty())

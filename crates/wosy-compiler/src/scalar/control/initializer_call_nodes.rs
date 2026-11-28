@@ -1112,11 +1112,22 @@ impl<'a> CallableBodyCallNodes<'a> {
     }
 
     pub(crate) fn lexical_expression_declaration(&self, expression: &ScalarExpression) -> Option<ByteSpan> {
+        Some(self.lexical_expression_binding(expression)?.declaration_span)
+    }
+
+    pub(crate) fn lexical_expression_binding(
+        &self, expression: &ScalarExpression,
+    ) -> Option<&'a super::super::ReferenceBindingId> {
         let ordinal = *self.proof_nodes.expressions.get(&std::ptr::from_ref(expression))?;
         match self.proof_nodes.calls?.prepared_plain_name(ordinal)? {
-            super::super::reference::PlainNameIdentity::Lexical(binding) => Some(binding.declaration_span),
+            super::super::reference::PlainNameIdentity::Lexical(binding) => Some(binding),
             _ => None,
         }
+    }
+
+    pub(crate) fn is_root_block(&self, block: &ScalarBlock) -> bool {
+        self.proof_nodes.calls.is_some_and(|calls|
+            self.proof_nodes.blocks.get(&std::ptr::from_ref(block)) == Some(&calls.structure.root))
     }
 
     pub(crate) fn lexical_place_declaration(&self, place: &ScalarPlace) -> Option<ByteSpan> {

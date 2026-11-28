@@ -220,6 +220,7 @@ impl<'ctx> StorageBindings<'ctx> {
 }
 
 struct EmitState<'ctx, 'module> {
+    projected_owner: Option<Box<projected_owner::ProjectedOwnerEmitter<'ctx>>>,
     prepared_render: bool,
     require_release_checked_access: bool,
 
@@ -1863,9 +1864,18 @@ fn emit_project_llvm<'a>(
             }
             _ => generic_input.bind_body(ordinal, item, arm, &function.body)?,
         };
+        let aggregate = aggregates.body(ordinal, item, arm);
+        let projected = match (project_build, nodes.as_ref()) {
+            (Some(build), Some(nodes)) if original && arm.is_none() && build.projected_owner_lowering_enabled()
+                && projected_owner::uses_ordinary_cleanup(aggregate) =>
+                build.closed_projected_owner(ordinal, item, nodes)
+                    .filter(|plan| memory::ordinary_scalar_storage(&plan.element)),
+            _ => None,
+        };
         emit_project_function(
             prepared_render,
-            aggregates.body(ordinal, item, arm),
+            aggregate,
+            projected,
             &context,
             &builder,
             &functions,
@@ -2358,6 +2368,7 @@ mod local_callable;
 pub(crate) use local_callable::closed_scalar_target;
 mod portable_reborrow;
 mod memory;
+mod projected_owner;
 use memory::{
     aggregate_type, align_storage_alloca, allocation_layout, basic_type, build_aggregate, builder_error,
     emit_array_literal, emit_place_value, emit_place_value_in_project, emit_struct_literal,
@@ -2516,7 +2527,7 @@ fn store_binding_outputs<'ctx, 'module>(
             position,
         )?;
     }
-    Ok(())
+    projected_owner::finish_binding(context, state, binding)
 }
 
 fn store_widened_join<'ctx>(
@@ -2714,6 +2725,7 @@ fn store_runtime_allocation<'ctx, 'module>(
         }
     }
     initialize(state, slot)?;
+    projected_owner::record_construction(state, binding, element, &allocation)?;
     aggregate_transfer::record_allocation(state, binding, &receiver.name, slot)?;
     if !mutable {
         if tracked_extent {
@@ -3266,6 +3278,7 @@ fn emit_function<'ctx, 'module>(
         runtime_allocation_access(reference_cfg, body_call_nodes, aggregate_plan, require_release_checked_access,
             portable_lexical_runtime_body(target_layout, require_release_checked_access, function, reference_cfg), false);
     let mut state = EmitState {
+        projected_owner: None,
         prepared_render,
         require_release_checked_access,
         aggregate: aggregate_transfer::AggregateEmitter::new(
@@ -3487,6 +3500,7 @@ fn emit_main<'ctx, 'module>(
     let entry = context.append_basic_block(main, "entry");
     builder.position_at_end(entry);
     let mut state = EmitState {
+        projected_owner: None,
         prepared_render,
         require_release_checked_access,
         aggregate: None,
@@ -3598,6 +3612,7 @@ fn emit_main<'ctx, 'module>(
 fn emit_project_function<'ctx, 'module>(
     prepared_render: bool,
     aggregate_plan: Option<&'module crate::scalar::ClosedBody>,
+    projected: Option<crate::scalar::control::ClosedProjectedOwner>,
     context: &'ctx Context,
     builder: &'ctx Builder<'ctx>,
     functions: &'ctx BTreeMap<String, FunctionValue<'ctx>>,
@@ -3645,6 +3660,7 @@ fn emit_project_function<'ctx, 'module>(
             project_names.require_release_checked_access,
             portable_lexical_runtime_body(target_layout, project_names.require_release_checked_access, function, reference_cfg), false));
     let mut state = EmitState {
+        projected_owner: projected.map(|plan| Box::new(projected_owner::ProjectedOwnerEmitter::new(plan))),
         prepared_render,
         require_release_checked_access: project_names.require_release_checked_access,
         aggregate: aggregate_transfer::AggregateEmitter::new(
@@ -3782,7 +3798,7 @@ fn emit_project_function<'ctx, 'module>(
         ScalarType::Callable { outputs, .. } => outputs,
         _ => return Err("function has no callable signature".into()),
     };
-    if state.guarded_scalar.is_none() && !aggregate_transfer::requires_scoped_function_emission(aggregate_plan) && !value.get_type().get_return_type().is_some_and(|ty| ty.is_array_type()) && self_tail::eligible(context, &state, value, function, reference_cfg) {
+    if state.projected_owner.is_none() && state.guarded_scalar.is_none() && !aggregate_transfer::requires_scoped_function_emission(aggregate_plan) && !value.get_type().get_return_type().is_some_and(|ty| ty.is_array_type()) && self_tail::eligible(context, &state, value, function, reference_cfg) {
         return self_tail::emit(
             context,
             &mut state,
@@ -3801,7 +3817,7 @@ fn emit_project_function<'ctx, 'module>(
     };
     let result = match single_output {
         Some((expression, _))
-            if !aggregate_transfer::requires_scoped_function_emission(aggregate_plan) && !value.get_type().get_return_type().is_some_and(|ty| ty.is_array_type()) && canonical_tail_if(&function.body, BlockEmission::Return(outputs), false).is_none() =>
+            if state.projected_owner.is_none() && !aggregate_transfer::requires_scoped_function_emission(aggregate_plan) && !value.get_type().get_return_type().is_some_and(|ty| ty.is_array_type()) && canonical_tail_if(&function.body, BlockEmission::Return(outputs), false).is_none() =>
         {
             if outputs.outputs.len() == 1 {
                 emit_project_typed_expression(
@@ -3850,6 +3866,7 @@ fn emit_project_function<'ctx, 'module>(
             record_forwarded_return_owner(context, &mut state, expression, output)?;
         }
     }
+    if let Some(projected) = state.projected_owner.take() { projected.finish()?; }
     release_automatic_return_result_owners(context, &mut state, &BTreeMap::new())?;
     if array_descriptor_observer.is_some() {
         return aggregate_transfer::emit_array_descriptor_identity(context, builder, value);
@@ -3891,6 +3908,7 @@ fn emit_project_main<'ctx, 'module>(
     let empty_globals = GlobalNames(BTreeMap::new());
     let empty_unit_values = BTreeSet::new();
     let mut state = EmitState {
+        projected_owner: None,
         prepared_render,
         require_release_checked_access: names.require_release_checked_access,
         aggregate: None,
@@ -4412,6 +4430,7 @@ fn emit_project_block_at<'ctx, 'module>(
     }
     ownership::release_guarded_scalar(context, state, block.span)?;
     aggregate_transfer::release_scope(context, state, block)?;
+    projected_owner::release_root(context, state, block)?;
     release_scope_runtime_array_owners(context, state, &runtime_array_owners)?;
     if matches!(emission, BlockEmission::Return(_)) {
         aggregate_transfer::release_checked_backing(context, state)?;
@@ -5457,7 +5476,9 @@ fn emit_project_assignment<'ctx, 'module>(
             call_flag,
             joined_owner,
         )?;
-        if transition_runtime_array_assignment(context, state, target, &value, runtime_array)? {
+        if transition_runtime_array_assignment(context, state, target, &value, runtime_array)?
+            && !projected_owner::replace(context, state, &target.place, expression, destination, &ty, &value)?
+        {
             store_value(context, state, destination, &ty, value)?;
         }
         aggregate_transfer::enroll_scalar_descriptor(state, target, expression, position, &ty, call_flag)?;

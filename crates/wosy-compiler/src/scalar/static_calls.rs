@@ -568,6 +568,8 @@ impl<'a> ProjectedCheckedIndexBody<'a> {
 }
 
 pub struct ScalarBuildValidation<'a> {
+    #[cfg(test)]
+    projected_owner_lowering: bool,
     prepared: &'a PreparedScalarProject,
     results: reference::ProjectReferenceResults,
     private_runtime_reads: reference::aggregate::PrivateRuntimeReadPlans,
@@ -630,6 +632,43 @@ impl<'a> ScalarBuildValidation<'a> {
             .bind_body_with_proof(module, item, None, &function.body, proof)
     }
 
+    #[cfg(test)]
+    pub(crate) fn enable_projected_owner_lowering(&mut self) {
+        self.projected_owner_lowering = true;
+    }
+
+    pub(crate) fn projected_owner_lowering_enabled(&self) -> bool {
+        #[cfg(test)]
+        { self.projected_owner_lowering }
+        #[cfg(not(test))]
+        { false }
+    }
+
+    pub(crate) fn closed_projected_owner(
+        &self, module: usize, item: usize, nodes: &control::CallableBodyCallNodes<'_>,
+    ) -> Option<control::ClosedProjectedOwner> {
+        if !self.diagnostics.is_empty() || self.prepared.checked_access().is_none() {
+            return None;
+        }
+        let ScalarItem::Function(function) = self.prepared.project.modules.get(module)?.items.get(item)? else { return None; };
+        if function.body.unsafe_context || !function.generic_parameters.is_empty() || !function.overload_arms.is_empty()
+            || !nodes.belongs_to(self.prepared.calls.function_body(module, item, None)?, &function.body)
+        { return None; }
+        let ScalarType::Callable { outputs, .. } = &function.signature else { return None; };
+        if !matches!(outputs.outputs.as_slice(), [output] if output.ty == ScalarType::Unit) { return None; }
+        let facts = self.results.callable_point_facts(module, item, None)?;
+        let access = facts.projected_array_accesses.values().next()?;
+        let structure = self.prepared.project.modules.iter()
+            .find(|module| module.source == access.field.structure.source)?
+            .structs.iter().find(|structure| structure.id == access.field.structure)?;
+        let selected = structure.fields.get(access.field.index)?;
+        let ScalarType::RuntimeArray { element, .. } = &selected.ty else { return None; };
+        if selected.id != access.field || !reference::aggregate::ordinary_value(element)
+            || structure.fields.iter().any(|field| field.id != selected.id && !reference::aggregate::ordinary_value(&field.ty))
+        { return None; }
+        self.results.projected_array_extents(module, item, None)?.closed_owner(&selected.id, element)
+    }
+
     pub(super) fn projected_checked_index_body<'b>(
         &'b self, module: usize, item: usize, nodes: &'b control::CallableBodyCallNodes<'b>,
     ) -> Option<ProjectedCheckedIndexBody<'b>> {
@@ -677,6 +716,8 @@ pub fn analyze_scalar_build(prepared: &PreparedScalarProject) -> ScalarBuildVali
     let diagnostics = results.errors().iter().chain(&pending_errors)
         .map(ReferenceAnalysisError::diagnostic).collect();
     ScalarBuildValidation {
+        #[cfg(test)]
+        projected_owner_lowering: false,
         prepared,
         results,
         private_runtime_reads,
