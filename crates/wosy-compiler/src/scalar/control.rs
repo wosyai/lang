@@ -66,6 +66,7 @@ pub(crate) struct CallablePointFacts {
     pub(super) generated_array_extents: HashMap<super::CfgPointId, GeneratedArrayExtent>,
     pub(super) generated_array_bindings: HashMap<super::CfgPointId, super::CfgPointId>,
     pub(super) projected_array_inputs: HashMap<super::CfgPointId, Vec<ProjectedArrayInput>>,
+    pub(super) projected_array_accesses: HashMap<super::CfgPointId, ProjectedArrayAccess>,
     pub(super) definitions: HashMap<(BlockOrdinal, usize, usize), BindingDefinition>,
     // None is the explicit detached/unprepared transfer mode.
     pub(super) scope_exit_bindings: Option<HashMap<super::CfgPointId, ScopeExitBindings>>,
@@ -234,6 +235,16 @@ pub(crate) struct ScalarDescriptorInstall {
     pub(crate) call: OccurrenceOrdinal,
     pub(crate) output: usize,
     pub(crate) structure: super::ScalarStructId,
+}
+
+#[derive(Debug)]
+pub(super) struct ProjectedArrayAccess {
+    pub(super) owner: super::ReferenceBindingId,
+    pub(super) field: ScalarStructFieldId,
+    pub(super) place: OccurrenceOrdinal,
+    pub(super) index: OccurrenceOrdinal,
+    pub(super) evaluated_index: super::CfgPointId,
+    pub(super) store_rhs: Option<super::CfgPointId>,
 }
 
 #[derive(Debug)]

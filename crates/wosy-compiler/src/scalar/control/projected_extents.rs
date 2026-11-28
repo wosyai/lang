@@ -1,5 +1,6 @@
 //! Private source-preparation evidence. This does not authorize an access or release.
 use super::*;
+use std::{cell::RefCell, rc::Rc};
 use crate::scalar::{CfgPointId, CfgPointKind, ReferenceBindingId, ReferencePlaceId,
     ReferencePlaceProjection, ScalarExpression, ScalarReferenceCfg};
 
@@ -7,6 +8,30 @@ use crate::scalar::{CfgPointId, CfgPointKind, ReferenceBindingId, ReferencePlace
 pub(in crate::scalar) struct PreparedExtent {
     pub(in crate::scalar) construction: CfgPointId,
     pub(in crate::scalar) extent: GeneratedArrayExtent,
+}
+
+#[derive(Debug)]
+pub(in crate::scalar) struct ProjectedExtentEdges {
+    pub(in crate::scalar) frontier: CfgPointId,
+    pub(in crate::scalar) incoming: Rc<[(CfgPointId, PreparedExtent)]>,
+}
+
+#[derive(Debug)]
+pub(in crate::scalar) struct PreparedProjectedAccess<'a> {
+    pub(in crate::scalar) owner: &'a ReferenceBindingId,
+    pub(in crate::scalar) field: &'a ScalarStructFieldId,
+    pub(in crate::scalar) place: OccurrenceOrdinal,
+    pub(in crate::scalar) evaluated_index: CfgPointId,
+    pub(in crate::scalar) store_rhs: Option<CfgPointId>,
+    pub(in crate::scalar) extents: ProjectedExtentEdges,
+}
+
+#[derive(Debug)]
+pub(in crate::scalar) struct PreparedProjectedRelease<'a> {
+    pub(in crate::scalar) owner: &'a ReferenceBindingId,
+    pub(in crate::scalar) field: &'a ScalarStructFieldId,
+    pub(in crate::scalar) exit: CfgPointId,
+    pub(in crate::scalar) extents: ProjectedExtentEdges,
 }
 
 #[derive(Clone, Copy, PartialOrd, Ord, PartialEq, Eq)]
@@ -39,6 +64,12 @@ enum Step<'a> {
     Depends(Dependencies<'a>),
 }
 
+#[derive(Default)]
+struct ForwardedExtentCache {
+    frontiers: HashMap<CfgPointId, CfgPointId>,
+    edges: HashMap<CfgPointId, Option<Rc<[(CfgPointId, PreparedExtent)]>>>,
+}
+
 // Construct only at a requested private preparation query. The ordinary builder
 // neither computes a second CFG nor traverses every join.
 pub(in crate::scalar) struct ProjectedExtents<'a> {
@@ -47,6 +78,7 @@ pub(in crate::scalar) struct ProjectedExtents<'a> {
     predecessors: Vec<Vec<CfgPointId>>,
     initialized: HashMap<CfgPointId, Option<CfgPointId>>,
     installed: HashMap<CfgPointId, Option<CfgPointId>>,
+    forwarded: RefCell<BTreeMap<(ReferenceBindingId, ScalarStructFieldId), ForwardedExtentCache>>,
 }
 
 impl<'a> ProjectedExtents<'a> {
@@ -78,7 +110,7 @@ impl<'a> ProjectedExtents<'a> {
         for &FrozenInstall { rhs, install } in facts.installs.values() {
             installed.entry(install).and_modify(|rhs| *rhs = None).or_insert(Some(rhs));
         }
-        Some(Self { cfg, facts, predecessors, initialized, installed })
+        Some(Self { cfg, facts, predecessors, initialized, installed, forwarded: RefCell::default() })
     }
 
     pub(in crate::scalar) fn incoming(
@@ -95,6 +127,96 @@ impl<'a> ProjectedExtents<'a> {
             previous = Some(edge);
             Some((edge, self.resolve(Probe::After(edge, owner, fields), &mut memo)?))
         }).collect()
+    }
+
+    // The selected access obtains the existing evaluated index and the
+    // constructor's exact extent; it does not certify index < extent.
+    pub(in crate::scalar) fn access(&self, point: CfgPointId) -> Option<PreparedProjectedAccess<'_>> {
+        use CfgPointKind as K;
+        let authored = self.facts.projected_array_accesses.get(&point)?;
+        let event = self.cfg.points.get(point.0)?;
+        let target = match (&event.kind, authored.store_rhs) {
+            (K::ReadPlace { candidates, pointer_point: None, reads_origin: false, .. }, None) =>
+                match candidates.as_slice() { [place] => place, _ => return None },
+            (K::Assign { target, rhs_point, .. }, Some(rhs)) if *rhs_point == rhs
+                && self.facts.installs.get(&authored.place) == Some(&FrozenInstall { rhs, install: point })
+                && self.installed.get(&point).copied().flatten() == Some(rhs)
+                && self.install_corridor(rhs, authored.evaluated_index, &[]).is_some() => target,
+            _ => return None,
+        };
+        let [ReferencePlaceProjection::Field(super::super::ScalarFieldReference::Resolved(field)),
+            ReferencePlaceProjection::Index(_)] = target.projections.as_slice() else { return None; };
+        if &authored.owner != &target.binding || field != &authored.field
+            || self.facts.evaluations.get(&authored.index) != Some(&authored.evaluated_index)
+        { return None; }
+        self.install_corridor(authored.evaluated_index, point, &[])?;
+        let extents = self.forwarded_edges(point, &authored.owner, field)?;
+        Some(PreparedProjectedAccess { owner: &authored.owner, field, place: authored.place,
+            evaluated_index: authored.evaluated_index, store_rhs: authored.store_rhs, extents })
+    }
+
+    // Retirement is only a candidate for the compiler's existing scope-exit
+    // action, not authority to emit a second free or change cleanup ordering.
+    pub(in crate::scalar) fn scope_release<'site>(
+        &self, exit: CfgPointId, owner: &'site ReferenceBindingId, field: &'site ScalarStructFieldId,
+    ) -> Option<PreparedProjectedRelease<'site>> {
+        if !matches!(self.cfg.points.get(exit.0)?.kind, CfgPointKind::ScopeExit)
+            || !self.facts.scope_exit_bindings.as_ref()?.get(&exit)?.contains(owner)
+        { return None; }
+        Some(PreparedProjectedRelease { owner, field, exit, extents: self.forwarded_edges(exit, owner, field)? })
+    }
+
+    // Read/index preparation and plain scalar stores after an earlier join
+    // don't erase the relation between its incoming edge and the extent.
+    // Stop at the first event that could change the selected owner, at a
+    // split, or before an unknown edge: never infer a frontier by ID alone.
+    fn forwarded_edges(
+        &self, operation: CfgPointId, owner: &ReferenceBindingId, field: &ScalarStructFieldId,
+    ) -> Option<ProjectedExtentEdges> {
+        use CfgPointKind as K;
+        let mut cached = self.forwarded.borrow_mut();
+        let path = cached.entry((owner.clone(), field.clone())).or_default();
+        let mut traversed = Vec::new();
+        let mut frontier = operation;
+        loop {
+            if let Some(&known) = path.frontiers.get(&frontier) {
+                frontier = known;
+                break;
+            }
+            traversed.push(frontier);
+            let [prior] = self.predecessors.get(frontier.0)?.as_slice() else { break; };
+            let candidate = self.cfg.points.get(prior.0)?;
+            if *prior >= frontier || candidate.successors.as_slice() != [frontier] { break; }
+            let neutral = match &candidate.kind {
+                K::Read { .. } | K::Join
+                | K::Evaluate(ScalarExpression::Integer { .. } | ScalarExpression::Boolean { .. }) => true,
+                K::Bind { binding } => binding != owner,
+                K::ScopeExit => !self.facts.scope_exit_bindings.as_ref()?.get(prior)
+                    .is_some_and(|leaving| leaving.contains(owner)),
+                K::ReadPlace { pointer_point: None, reads_origin: false, .. } =>
+                    self.same_projected_access(*prior, owner, field, false),
+                K::Assign { .. } => self.same_projected_access(*prior, owner, field, true),
+                _ => false,
+            };
+            if !neutral { break; }
+            frontier = *prior;
+        }
+        path.frontiers.extend(traversed.into_iter().map(|point| (point, frontier)));
+        let incoming = path.edges.entry(frontier).or_insert_with(||
+            self.incoming(frontier, owner, std::slice::from_ref(field)).map(Rc::from)).clone()?;
+        Some(ProjectedExtentEdges { frontier, incoming })
+    }
+
+    fn same_projected_access(
+        &self, point: CfgPointId, owner: &ReferenceBindingId, field: &ScalarStructFieldId, write: bool,
+    ) -> bool {
+        self.facts.projected_array_accesses.get(&point).is_some_and(|site| {
+            &site.owner == owner && &site.field == field && match site.store_rhs {
+                None => !write,
+                Some(rhs) => write && self.facts.installs.get(&site.place) == Some(&FrozenInstall { rhs, install: point })
+                    && self.installed.get(&point).copied().flatten() == Some(rhs),
+            }
+        })
     }
 
     fn resolve<'b>(

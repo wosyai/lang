@@ -3983,6 +3983,31 @@ impl<'a> ReferenceFlowBuilder<'a> {
         *copy
     }
 
+    fn record_projected_array_access(
+        &mut self, point: CfgPointId, ordinal: OccurrenceOrdinal, place: &ScalarPlace,
+        store_rhs: Option<CfgPointId>,
+    ) {
+        if !self.capture_call_points || !self.capture_private_runtime_reads { return; }
+        let ScalarPlace::Index { base, .. } = place else { return; };
+        let ScalarPlace::Field { base: root, field: ScalarFieldReference::Resolved(field), .. } =
+            base.as_ref() else { return; };
+        let ScalarPlace::Name { span, .. } = root.as_ref() else { return; };
+        let field_ordinal = self.place_ordinal(OccurrenceParent::Place(ordinal), OccurrenceEdge::PlaceBase);
+        let root_ordinal = self.place_ordinal(OccurrenceParent::Place(field_ordinal), OccurrenceEdge::PlaceBase);
+        let index = self.expression_ordinal(OccurrenceParent::Place(ordinal), OccurrenceEdge::PlaceIndex);
+        let checked = &self.call_sites.structure.checked_types;
+        let Some(ScalarType::RuntimeArray { element, .. }) = checked.places.get(&field_ordinal) else { return; };
+        if checked.places.get(&ordinal) != Some(element.as_ref()) || !aggregate::ordinary_value(element)
+            || !matches!(checked.places.get(&root_ordinal), Some(ScalarType::Struct(id)) if id == &field.structure)
+            || checked.expressions.get(&index) != Some(&ScalarType::U64)
+        { return; }
+        let Ok(Some(PreparedPlaceRoot::Lexical(owner))) = self.prepared_place_root(root_ordinal, *span) else { return; };
+        let Some(&evaluated_index) = self.proof_points.evaluations.get(&index) else { return; };
+        self.proof_points.projected_array_accesses.insert(point, super::control::ProjectedArrayAccess {
+            owner: owner.clone(), field: field.clone(), place: ordinal, index, evaluated_index, store_rhs,
+        });
+    }
+
     fn checked_place_read(
         &mut self,
         place: &ScalarPlace,
@@ -4203,6 +4228,11 @@ impl<'a> ReferenceFlowBuilder<'a> {
             if matches!(place, ScalarPlace::Field { .. }) {
                 let canonical = self.proof_place(place, ordinal).into_owned();
                 self.record_runtime_array_field_site(point, ordinal, &canonical, None);
+            } else if pointer_point.is_none() && matches!(place, ScalarPlace::Index { base, .. }
+                if matches!(base.as_ref(), ScalarPlace::Field { .. }))
+            {
+                let canonical = self.proof_place(place, ordinal).into_owned();
+                self.record_projected_array_access(point, ordinal, &canonical, None);
             }
         }
         if checked_pointee && pointer_point.is_some() {
@@ -7094,6 +7124,12 @@ impl<'a> ReferenceFlowBuilder<'a> {
             {
                 let canonical = self.proof_place(&target.place, slot.destination).into_owned();
                 self.record_runtime_array_field_site(install, slot.destination, &canonical, None);
+            } else if capture.is_none() && assignment.targets.len() == 1 && assignment.values.len() == 1
+                && position == 0 && matches!(target.place, ScalarPlace::Index { ref base, .. }
+                    if matches!(base.as_ref(), ScalarPlace::Field { .. }))
+            {
+                let canonical = self.proof_place(&target.place, slot.destination).into_owned();
+                self.record_projected_array_access(install, slot.destination, &canonical, Some(rhs_point));
             }
             if let CfgPointKind::AssignThrough { pointer_point, .. } = self.cfg.points[install.0].kind {
                 let (index_place, field_store) = match &target.place {
@@ -20391,6 +20427,104 @@ unit(bool,u64,u64) inspect = fn(replace, first, second) {
                 index: field.structure.index,
             }, index: field.index };
             assert!(query.incoming(join.id, owner, &[foreign]).is_none());
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn prepared_projected_access_and_scope_release_share_exact_edge_extents() {
+    use CfgPointKind as K;
+    let source = SourceIdentity::new(
+        "project".into(), "workbench".into(), "src/projected-extent-handoff.w".into(), "r1".into(),
+    );
+    for target_layout in [super::ScalarTargetLayout::NATIVE64, super::ScalarTargetLayout::WASM32] {
+        for (staged, barrier) in [(false, false), (true, false), (true, true)] {
+            let stamp = if barrier { "opaque(first)" } else { "7" };
+            let owner = if staged {
+                format!("Envelope staged = {{ .storage = original; .stamp = {stamp}; }}; Envelope local = staged;")
+            } else {
+                format!("Envelope local = {{ .storage = original; .stamp = {stamp}; }};")
+            };
+            let text = format!("%%start
+struct Envelope {{ u64[] storage; u64 stamp; }}
+u64(u64) factory = fn(i) {{ i }};
+u64(u64) opaque = fn(n) {{ n }};
+unit(bool,u64,u64,u64) inspect = fn(change, first, second, index) {{
+    u64[] original = [factory; first];
+    {owner}
+    if (change) {{
+        u64[] replacement = [factory; second];
+        local.storage = replacement;
+    }} else {{}};
+    u64 sample = local.storage[index];
+    local.storage[index] = sample;
+    u64 final_value = local.storage[index];
+}};
+%%end");
+            let parsed = crate::parse_source(source.clone(), text, &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            let prepared = crate::prepare_scalar_project_with_access(
+                vec![(super::derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
+                vec![source.clone()], super::ScalarPreparationInputs { target_layout },
+                Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+            ).unwrap_or_else(|failure| panic!("{:?}", failure.diagnostics));
+            let item = prepared.project().modules[0].items.iter().position(|item|
+                matches!(item, ScalarItem::Function(function) if function.name == "inspect")
+            ).expect("typed inspect");
+            let checked = super::analyze_scalar_build(&prepared);
+            assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
+            let result = checked.into_reference_results();
+            let cfg = result.reference_cfg(0, item, None).expect("inspect CFG");
+            let facts = result.callable_point_facts(0, item, None).expect("inspect typed facts");
+            let query = result.projected_array_extents(0, item, None).expect("private projection query");
+            let mut sites: Vec<_> = facts.projected_array_accesses.iter().collect();
+            sites.sort_unstable_by_key(|(point, _)| **point);
+            let [(&read_before, site), (&store, _), (&read_after, _)] = sites.as_slice() else {
+                panic!("expected typed read, store, read preparation");
+            };
+            let owner = &site.owner;
+            let field = &site.field;
+            let exit = cfg.points.last().filter(|point| matches!(point.kind, K::ScopeExit))
+                .expect("root scope exit").id;
+            if barrier {
+                for access in [read_before, store, read_after] { assert!(query.access(access).is_none()); }
+                assert!(query.scope_release(exit, owner, field).is_none());
+                continue;
+            }
+            let first = query.access(read_before).expect("typed read handoff");
+            let second = query.access(store).expect("typed store handoff");
+            let third = query.access(read_after).expect("typed read after store handoff");
+            assert!(first.store_rhs.is_none() && second.store_rhs.is_some() && third.store_rhs.is_none());
+            assert!(first.evaluated_index < second.evaluated_index && second.evaluated_index < third.evaluated_index);
+            let retires = query.scope_release(exit, owner, field).expect("typed lexical retirement");
+            assert_eq!((retires.exit, retires.owner, retires.field), (exit, owner, field));
+            let authority = &first.extents;
+            assert!(matches!(cfg.points[authority.frontier.0].kind, K::Join));
+            let [(_, left), (_, right)] = authority.incoming.as_ref() else {
+                panic!("the incoming alternatives must stay paired");
+            };
+            assert_ne!(left.construction, right.construction);
+            assert_ne!(left.extent.evaluated_count, right.extent.evaluated_count);
+            for comparison in [&second.extents, &third.extents, &retires.extents] {
+                assert_eq!(comparison.frontier, authority.frontier);
+                assert!(std::rc::Rc::ptr_eq(&comparison.incoming, &authority.incoming),
+                    "handoffs from the same owner/frontier reuse one prepared edge receipt");
+            }
+            let foreign = ScalarStructFieldId { structure: super::ScalarStructId {
+                source: SourceIdentity::new("foreign".into(), "foreign".into(), "src/foreign.w".into(), "r1".into()),
+                index: field.structure.index,
+            }, index: field.index };
+            assert!(query.scope_release(exit, owner, &foreign).is_none());
+            assert!(query.scope_release(read_before, owner, field).is_none());
+            if staged {
+                let moved = cfg.points.iter().find_map(|point| match &point.kind {
+                    K::Move { place, ty: ScalarType::Struct(id), .. }
+                        if id == &field.structure && place.binding != *owner => Some(&place.binding),
+                    _ => None,
+                }).expect("staged whole owner move");
+                assert!(query.scope_release(exit, moved, field).is_none());
+            }
         }
     }
 }
