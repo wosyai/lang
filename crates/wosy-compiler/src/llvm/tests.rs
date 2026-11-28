@@ -20948,6 +20948,71 @@ define i64 @wosy_ordinary_fallible(i64 %count, i64 %start) {{
 }
 
 #[test]
+fn projected_owner_standard_fallible_return_uses_the_exact_array_descriptor() {
+    use inkwell::{memory_buffer::MemoryBuffer, values::{CallSiteValue, InstructionOpcode}};
+    let source = SourceIdentity::new(
+        "project".into(), "workbench".into(), "src/projected-standard-fallible.w".into(), "r1".into(),
+    );
+    let ordinary = include_str!("../../tests/fixtures/ordinary-fallible-returned-array.w");
+    let target = "u64[](u64) _make = fn(count) { u64[count] owned; owned };";
+    let authored = ordinary.replacen(target, "struct Envelope { u64[] values; }
+u64[](u64) _make = fn(count) {
+    u64[count] owned;
+    Envelope envelope = { .values = owned; };
+    u64[] detached = envelope.values;
+    detached
+};", 1);
+    assert_ne!(authored, ordinary);
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let parsed = parse_source(source.clone(), authored.clone(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = crate::prepare_scalar_project_with_access(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
+            vec![source.clone()], ScalarPreparationInputs { target_layout },
+            Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+        ).unwrap_or_else(|failure| panic!("{:?}", failure.diagnostics));
+        let checked = crate::scalar::analyze_scalar_build_projected(&prepared);
+        assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
+        let ir = emit_scalar_build_project_llvm(&checked).unwrap().to_text();
+        let context = Context::create();
+        let module = context.create_module_from_ir(
+            MemoryBuffer::create_from_memory_range_copy(ir.as_bytes(), "projected standard fallible"),
+        ).unwrap();
+        module.verify().unwrap();
+        let name = |n| project_function_name(&source, n);
+        let producer = module.get_function(&name("_make")).unwrap();
+        let caller = module.get_function(&name("observe")).unwrap();
+        let alloc = module.get_function(super::CORE_ALLOC_SYMBOL).unwrap();
+        let free = module.get_function(super::CORE_FREE_SYMBOL).unwrap();
+        let helper = prepared.checked_access().unwrap();
+        let bounds = module.get_function(&project_function_name(&helper.source, &helper.in_extent)).unwrap();
+        let calls = |f: inkwell::values::FunctionValue<'_>, callee| f.get_basic_blocks().into_iter().flat_map(|block|
+            std::iter::successors(block.get_first_instruction(), |instruction| instruction.get_next_instruction()))
+            .filter(|&instruction| CallSiteValue::try_from(instruction).ok()
+                .is_some_and(|call| call.get_called_fn_value() == Some(callee))).count();
+        assert_eq!(producer.get_type().get_return_type().unwrap().into_struct_type().count_fields(), 2);
+        assert_eq!((calls(producer, alloc), calls(producer, free), calls(caller, free), calls(caller, bounds)), (1, 0, 1, 2));
+        let absent = producer.get_basic_blocks().into_iter()
+            .find(|block| block.get_name().to_bytes() == b"allocation_absent").unwrap();
+        let ret = absent.get_first_instruction().unwrap();
+        assert_eq!(ret.get_opcode(), InstructionOpcode::Return);
+        assert_eq!(known_field_operand(ret, 0).unwrap().into_struct_value(),
+            producer.get_type().get_return_type().unwrap().into_struct_type().const_zero());
+        if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
+            let target = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+            let symbol = name("observe");
+            let adapter = format!(r#"
+define i64 @wosy_ordinary_fallible(i64 %count, i64 %start) {{
+    %value = call i64 @{symbol}(i64 %count, i64 %start)
+    ret i64 %value
+}}
+"#);
+            write_projected_owner_qualification(out, target, "projected-standard-fallible", &ir, &adapter);
+        }
+    }
+}
+
+#[test]
 fn projected_owner_returns_detached_backing_and_extent_to_exact_ordinary_receiver() {
     use inkwell::{memory_buffer::MemoryBuffer, values::{CallSiteValue, InstructionOpcode}};
     let source = SourceIdentity::new(

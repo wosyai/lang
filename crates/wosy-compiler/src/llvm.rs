@@ -2687,7 +2687,8 @@ fn store_runtime_allocation<'ctx, 'module>(
     let checked_initializer = construction == RuntimeArrayConstructionKind::Ordinary && !mutable
         && state.require_release_checked_access
         && state.initializer_nodes.is_some_and(|nodes| nodes.checked_local_array(binding));
-    let checked_extent = widened || generated || checked_initializer || state.aggregate.as_ref().is_some_and(|aggregate| aggregate.plan().guarded_array_descriptor_leaf)
+    let projected_standard = projected_owner::standard_construction(state, binding)?;
+    let checked_extent = projected_standard.is_some() || widened || generated || checked_initializer || state.aggregate.as_ref().is_some_and(|aggregate| aggregate.plan().guarded_array_descriptor_leaf)
         || (prepared && (state.require_release_checked_access || grouped_extent)
             && state.indexed_runtime_allocations.contains(&declaration));
     let tracked_extent = checked_extent || (prepared && state.observed_runtime_allocations.as_deref()
@@ -2708,11 +2709,11 @@ fn store_runtime_allocation<'ctx, 'module>(
         Some((_, _, Some(unwind))) => Some(unwind),
         Some((_, _, None)) => Some(ownership::emit_relay_absence(context, state)?),
     };
-    let portable = (prepared && checked_extent && !widened && !generated && !mutable && relay_unwind.is_none()
+    let portable = (projected_standard.is_none() && prepared && checked_extent && !widened && !generated && !mutable && relay_unwind.is_none()
         && state.portable_runtime_allocations.contains(&declaration)
         && state.aggregate.as_ref().is_none_or(|aggregate| portable_runtime_plan_allows_plain_storage(aggregate.plan()))).then(|| memory::PortableRuntimeAddressDomain::for_construction(state.target_layout, element)).flatten();
     let allocation = ownership::emit_runtime_array_allocation_with_absence(
-        context, state, element, length, checked_extent && portable.is_none(), relay_unwind, private_callable,
+        context, state, element, length, checked_extent && portable.is_none(), relay_unwind, private_callable, projected_standard == Some(true),
     )?;
     let slot = allocation.backing;
     if let Some((target, producer_element)) = state.aggregate.as_ref()

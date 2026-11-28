@@ -8390,7 +8390,7 @@ fn closed_aggregates<'a>(
     #[derive(Clone, Copy)]
     enum GuardedArrayRoute {
         Fresh(ClosedLiteralArray),
-        Projected,
+        Projected { recoverable: bool },
         Forward(OccurrenceOrdinal),
         Choice(OccurrenceOrdinal),
     }
@@ -8431,7 +8431,7 @@ fn closed_aggregates<'a>(
         if let Some(plan) = projected_returns.get(&target) {
             let returned = plan.returning.as_ref()?;
             let element = plan.elements.get(&returned.field)?;
-            return Some((GuardedArrayRoute::Projected, Vec::new(), &output.ty, Some(element)));
+            return Some((GuardedArrayRoute::Projected { recoverable: plan.recover_standard_origin }, Vec::new(), &output.ty, Some(element)));
         }
         let root = sites.structure.blocks.get(sites.structure.root.0)?;
         let [item] = root.items.as_slice() else { return None; };
@@ -8542,7 +8542,7 @@ fn closed_aggregates<'a>(
         ordinary.transport_uses.entry(target).or_insert_with(|| Some(Vec::new()));
         guarded_array_cohorts.insert(target, (route, ty, BTreeSet::from([incoming])));
         if dependencies.is_empty() {
-            if !matches!(route, GuardedArrayRoute::Fresh(_) | GuardedArrayRoute::Projected) { return Err(invalid()); }
+            if !matches!(route, GuardedArrayRoute::Fresh(_) | GuardedArrayRoute::Projected { .. }) { return Err(invalid()); }
             if let Some(element) = signed {
                 signed_descriptor_sources.insert(target, element);
             }
@@ -8564,7 +8564,7 @@ fn closed_aggregates<'a>(
         while let Some(target) = guarded.pop() {
             if !seen.insert(target) { continue; }
             if guarded_array_cohorts.get(&target).is_some_and(|(route, ..)|
-                matches!(route, GuardedArrayRoute::Projected))
+                matches!(route, GuardedArrayRoute::Projected { recoverable: false }))
             {
                 return Err("fallible receiver cannot use an ordinary projected result producer".into());
             }
@@ -9015,7 +9015,7 @@ fn closed_aggregates<'a>(
                     target.literal_array = Some(route);
                     target.guarded_array_descriptor_leaf = true;
                 }
-                GuardedArrayRoute::Projected => {
+                GuardedArrayRoute::Projected { .. } => {
                     target.projected_array_return = Some(projected_returns.get(&target_key)
                         .ok_or("missing projected descriptor producer proof")?.clone());
                 }

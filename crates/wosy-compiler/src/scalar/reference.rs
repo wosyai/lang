@@ -6553,6 +6553,27 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 }
             }
         }
+        if binding.is_allocation && self.capture_call_points && self.capture_private_runtime_reads
+            && position.block == calls.structure.root && position.item == 0
+            && !block.unsafe_context && self.generic_parameters.is_empty()
+            && matches!(&receiver.ty, ScalarType::RuntimeArray { element, .. } if aggregate::ordinary_value(element))
+            && binding.fallible_assignment.is_none()
+        {
+            let eligible = (|| {
+                let BindingInitialization::Allocation { lengths } = &binding_region.initialization else { return None; };
+                let [length] = lengths.as_slice() else { return None; };
+                if length.position != 0 || binding.receivers.len() != 1
+                    || !matches!(binding.receivers.first().and_then(|receiver| receiver.allocation_length.as_ref()),
+                        Some(ScalarExpression::Name { .. }))
+                    || !matches!(calls.boundary.parameters.as_slice(), [ParameterSlot { ordinal: 0, ty: ScalarType::U64, .. }])
+                    || self.literal_array_formal_binding(length.expression, &ScalarType::U64).is_none()
+                { return None; }
+                Some(super::control::StandardProjectedBirth {
+                    bind: self.cursor?, placeholder: initializer?, count: length.expression,
+                })
+            })();
+            self.proof_points.standard_projected_birth = eligible;
+        }
         if self.capture_call_points && self.capture_private_runtime_reads
             && matches!(&receiver.ty, ScalarType::RuntimeArray { .. })
         {

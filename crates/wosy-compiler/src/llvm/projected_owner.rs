@@ -110,7 +110,7 @@ impl<'ctx> ProjectedPairSlot<'ctx> {
     }
 }
 
-use crate::scalar::control::{ClosedProjectedOwner, EmittableProjectedBinding};
+use crate::scalar::control::{ClosedProjectedOwner, EmittableProjectedBinding, EmittableProjectedBindingEvent};
 use crate::scalar::{ReferenceBindingId, ScalarStructFieldId};
 
 #[derive(Clone)]
@@ -220,24 +220,51 @@ fn selected_binding(
     frame.plan.bindings.contains_key(&key).then_some(key)
 }
 
+pub(super) fn standard_construction(
+    state: &EmitState<'_, '_>, binding: &crate::ScalarBinding,
+) -> Result<Option<bool>, String> {
+    let Some(key) = selected_binding(state, binding) else { return Ok(None); };
+    let frame = state.projected_owner.as_ref().expect("selected projected owner");
+    let [event] = frame.plan.bindings[&key].as_slice() else { return Ok(None); };
+    if !matches!(event.kind, EmittableProjectedBinding::Standard { .. }) { return Ok(None); }
+    if !authentic_standard_construction(state, binding, event) {
+        return Err("ordinary projected allocation differs from its prepared count".into());
+    }
+    Ok(Some(frame.plan.recover_standard_origin))
+}
+
+fn authentic_standard_construction(
+    state: &EmitState<'_, '_>, binding: &crate::ScalarBinding, event: &EmittableProjectedBindingEvent,
+) -> bool {
+    let EmittableProjectedBinding::Standard { count } = event.kind else { return false; };
+    let [receiver] = binding.receivers.as_slice() else { return false; };
+    binding.is_allocation && binding.fallible_assignment.is_none() && receiver.name_span == event.owner.declaration_span
+        && receiver.allocation_length.as_ref().and_then(|value|
+            state.body_call_nodes.and_then(|nodes| nodes.expression_ordinal(value))) == Some(count)
+}
+
 pub(super) fn record_construction<'ctx>(
     state: &mut EmitState<'ctx, '_>, binding: &crate::ScalarBinding,
     element: &ScalarType, construction: &ownership::RuntimeArrayConstruction<'ctx>,
 ) -> Result<(), String> {
     let Some(key) = selected_binding(state, binding) else { return Ok(()); };
-    let frame = state.projected_owner.as_mut().expect("selected projected owner");
+    let frame = state.projected_owner.as_ref().expect("selected projected owner");
     let [event] = frame.plan.bindings[&key].as_slice() else {
         return Err("duplicate projected allocation binding".into());
     };
-    let EmittableProjectedBinding::Generated { construction: authored } = &event.kind else {
-        return Err("projected construction has a different prepared binding".into());
+    let event = event.clone();
+    let exact = match event.kind {
+        EmittableProjectedBinding::Generated { construction } =>
+            state.body_call_nodes.and_then(|nodes| nodes.expression_ordinal(&binding.value)) == Some(construction),
+        EmittableProjectedBinding::Standard { .. } => authentic_standard_construction(state, binding, &event),
+        _ => return Err("projected construction has a different prepared binding".into()),
     };
+    let frame = state.projected_owner.as_mut().expect("selected projected owner");
     let [receiver] = binding.receivers.as_slice() else {
         return Err("projected construction lacks its single ordinary receiver".into());
     };
-    if !frame.bindings.insert(key) || element != &event.element
+    if !exact || !frame.bindings.insert(key) || element != &event.element
         || receiver.name_span != event.owner.declaration_span
-        || state.body_call_nodes.and_then(|nodes| nodes.expression_ordinal(&binding.value)) != Some(*authored)
     {
         return Err("projected construction differs from its prepared occurrence".into());
     }
@@ -308,7 +335,8 @@ pub(super) fn finish_binding<'ctx>(
                     .ok_or("projected whole move lacks an exclusive field slot")?;
                 (field, slot)
             }
-            EmittableProjectedBinding::Generated { .. } | EmittableProjectedBinding::Detach { .. } =>
+            EmittableProjectedBinding::Generated { .. } | EmittableProjectedBinding::Standard { .. }
+            | EmittableProjectedBinding::Detach { .. } =>
                 return Err("specialized projected owner reached ordinary field installation".into()),
         };
         if frame.fields.insert((event.owner, field), slot).is_some() {
@@ -543,10 +571,11 @@ pub(super) fn release_root<'ctx>(
         let slot = frame.fields.remove(&release)
             .ok_or("root cleanup lacks a selected projected owner")?;
         let detached = frame.plan.detached_releases.get(&release.1).cloned();
-        let pair = match (frame.vacant.remove(&release), detached) {
-            (false, None) => slot.current(context, state)?,
-            (true, None) if frame.plan.vacant_releases.contains(&release.1) => continue,
-            (true, Some(detached)) => {
+        let empty = frame.plan.vacant_releases.contains(&release.1);
+        let pair = match (frame.vacant.remove(&release), detached, empty) {
+            (false, None, false) => slot.current(context, state)?,
+            (true, None, true) => continue,
+            (true, Some(detached), false) => {
                 let element = frame.plan.elements.get(&release.1)
                     .ok_or("detached retirement lacks its element type")?.clone();
                 take_generated(state, &mut frame, &detached, &element)?

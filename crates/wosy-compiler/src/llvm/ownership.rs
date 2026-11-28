@@ -1682,7 +1682,7 @@ pub(super) fn emit_runtime_array_allocation_with_domain<'ctx, 'module>(
     length: inkwell::values::IntValue<'ctx>,
     checked_extent: bool,
 ) -> Result<PointerValue<'ctx>, String> {
-    emit_runtime_array_allocation_with_absence(context, state, element, length, checked_extent, None, false)
+    emit_runtime_array_allocation_with_absence(context, state, element, length, checked_extent, None, false, false)
         .map(|allocation| allocation.backing)
 }
 
@@ -1700,6 +1700,7 @@ pub(super) fn emit_runtime_array_allocation_with_absence<'ctx, 'module>(
     checked_extent: bool,
     relay_unwind: Option<inkwell::basic_block::BasicBlock<'ctx>>,
     private_generated_callable: bool,
+    projected_absence: bool,
 ) -> Result<RuntimeArrayConstruction<'ctx>, String> {
     declare_core_runtime(context, state.module);
     let (element_size, alignment) = if private_generated_callable {
@@ -1715,7 +1716,7 @@ pub(super) fn emit_runtime_array_allocation_with_absence<'ctx, 'module>(
         .get_insert_block()
         .and_then(|block| block.get_parent())
         .ok_or_else(|| "runtime allocation has no containing function".to_owned())?;
-    let guarded_array = state.aggregate.as_ref().is_some_and(|aggregate| aggregate.plan().guarded_array_descriptor_leaf);
+    let guarded_array = projected_absence || state.aggregate.as_ref().is_some_and(|aggregate| aggregate.plan().guarded_array_descriptor_leaf);
     let recover = relay_unwind.is_none()
         && (guarded_array || state.aggregate.as_ref().is_some_and(|aggregate| aggregate.plan().fallible_allocation_leaf));
     let integer = context.i64_type();

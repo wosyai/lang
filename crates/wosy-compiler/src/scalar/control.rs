@@ -10,7 +10,7 @@ use wosy_syntax::{ByteSpan, SourceIdentity, SourceSpan};
 
 mod initializer_call_nodes;
 pub(super) mod projected_extents;
-pub(crate) use projected_extents::{ClosedProjectedOwner, EmittableProjectedBinding, EmittableProjectedBorrow};
+pub(crate) use projected_extents::{ClosedProjectedOwner, EmittableProjectedBinding, EmittableProjectedBindingEvent, EmittableProjectedBorrow};
 
 pub(crate) use super::reference::{
     DirectDestinationIdentity, NamedPlaceRootIdentity, PlainNameIdentity,
@@ -67,6 +67,7 @@ pub(crate) struct CallablePointFacts {
     pub(super) installs: HashMap<OccurrenceOrdinal, FrozenInstall>,
     pub(super) generated_array_extents: HashMap<super::CfgPointId, GeneratedArrayExtent>,
     pub(super) generated_array_bindings: HashMap<super::CfgPointId, super::CfgPointId>,
+    pub(super) standard_projected_birth: Option<StandardProjectedBirth>,
     pub(super) projected_array_inputs: HashMap<super::CfgPointId, Vec<ProjectedArrayInput>>,
     pub(super) detached_projected_arrays: HashMap<super::ReferenceBindingId, (super::ReferenceBindingId, ScalarStructFieldId)>,
     pub(super) projected_array_accesses: HashMap<super::CfgPointId, ProjectedArrayAccess>,
@@ -266,6 +267,16 @@ pub(super) struct GeneratedArrayExtent {
     pub(super) construction: OccurrenceOrdinal,
     pub(super) count: OccurrenceOrdinal,
     pub(super) evaluated_count: super::CfgPointId,
+}
+
+// The count is an authenticated source occurrence, evaluated by the ordinary
+// allocation emitter. Unlike a GeneratedArray, this CFG marks its allocation
+// with the declaration placeholder rather than an expression-count point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct StandardProjectedBirth {
+    pub(super) bind: super::CfgPointId,
+    pub(super) placeholder: super::CfgPointId,
+    pub(super) count: OccurrenceOrdinal,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

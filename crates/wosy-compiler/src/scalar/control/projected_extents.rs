@@ -15,6 +15,7 @@ pub(in crate::scalar) struct PreparedExtent {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::scalar) enum ProjectedOwnerTransition<'a> {
     Construction { owner: &'a ReferenceBindingId, pair: PreparedExtent },
+    Standard { owner: &'a ReferenceBindingId, birth: StandardProjectedBirth },
     FieldFromLiteral {
         owner: &'a ReferenceBindingId, field: &'a ScalarStructFieldId,
         rhs: OccurrenceOrdinal, source: &'a ReferenceBindingId, transfer: CfgPointId,
@@ -37,6 +38,7 @@ pub(in crate::scalar) enum ProjectedOwnerTransition<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum EmittableProjectedBinding {
     Generated { construction: usize },
+    Standard { count: usize },
     Literal { field: ScalarStructFieldId, source: ReferenceBindingId, rhs: usize },
     Move { field: ScalarStructFieldId, source: ReferenceBindingId },
     Detach { field: ScalarStructFieldId, source: ReferenceBindingId, rhs: usize },
@@ -95,6 +97,7 @@ pub(crate) struct ClosedProjectedOwner {
     pub(crate) elements: BTreeMap<ScalarStructFieldId, ScalarType>,
     pub(crate) releases: Vec<(ReferenceBindingId, ScalarStructFieldId)>,
     pub(crate) returning: Option<EmittableProjectedReturn>,
+    pub(crate) recover_standard_origin: bool,
     pub(crate) detached_releases: BTreeMap<ScalarStructFieldId, ReferenceBindingId>,
     pub(crate) vacant_releases: BTreeSet<ScalarStructFieldId>,
 }
@@ -551,6 +554,7 @@ impl<'a> ProjectedExtents<'a> {
                 || plain_types.insert(binding, element.as_ref()).is_some_and(|prior| prior != element.as_ref())
             { return None; }
         }
+        let mut recover_standard_origin = false;
         let mut planned_bind_events = 0;
         for (&(block, item, position), definition) in &self.facts.definitions {
             let bind = match *definition {
@@ -563,6 +567,11 @@ impl<'a> ProjectedExtents<'a> {
                     T::Construction { owner, pair } => {
                         if !births.insert(pair.construction) { return None; }
                         (*owner, *plain_types.get(owner)?, EmittableProjectedBinding::Generated { construction: pair.extent.construction.0 })
+                    }
+                    T::Standard { owner, birth } => {
+                        if !births.insert(birth.placeholder) { return None; }
+                        recover_standard_origin = returning.is_some();
+                        (*owner, *plain_types.get(owner)?, EmittableProjectedBinding::Standard { count: birth.count.0 })
                     }
                     T::FieldFromLiteral { owner, field, source, rhs, transfer } => {
                         if !transfers.insert(*transfer) { return None; }
@@ -611,7 +620,8 @@ impl<'a> ProjectedExtents<'a> {
         for events in bindings.values() {
             let planned: BTreeSet<_> = events.iter().filter_map(|event| match &event.kind {
                 EmittableProjectedBinding::Literal { field, .. } | EmittableProjectedBinding::Move { field, .. } => Some(field),
-                EmittableProjectedBinding::Generated { .. } | EmittableProjectedBinding::Detach { .. } => None,
+                EmittableProjectedBinding::Generated { .. } | EmittableProjectedBinding::Standard { .. }
+                    | EmittableProjectedBinding::Detach { .. } => None,
             }).collect();
             if planned.is_empty() {
                 if events.len() != 1 { return None; }
@@ -655,7 +665,7 @@ impl<'a> ProjectedExtents<'a> {
             }
         }
         Some(ClosedProjectedOwner { bindings, replacements, accesses, borrows,
-            elements: lanes.clone(), releases, returning, detached_releases, vacant_releases })
+            elements: lanes.clone(), releases, returning, recover_standard_origin, detached_releases, vacant_releases })
     }
 
     fn verify_closed_owner_flow<'b>(
@@ -684,7 +694,7 @@ impl<'a> ProjectedExtents<'a> {
         let mut vacant_releases = BTreeSet::new();
         for transition in transitions.values().flatten() {
             let (from, key, transfer, detached) = match transition {
-                T::Construction { .. } => continue,
+                T::Construction { .. } | T::Standard { .. } => continue,
                 T::FieldFromLiteral { source, transfer, .. }
                 | T::FieldReplacement { source, transfer, .. } => ((*source, None), None, *transfer, None),
                 T::WholeMove { source, field, transfer, .. } =>
@@ -720,7 +730,7 @@ impl<'a> ProjectedExtents<'a> {
             }
             for transition in transitions.get(&point.id).into_iter().flatten() {
                 match transition {
-                    T::Construction { owner, .. } =>
+                    T::Construction { owner, .. } | T::Standard { owner, .. } =>
                         if !live.owners.insert((owner, None)) { return None; },
                     T::FieldFromLiteral { owner, field, transfer, .. }
                     | T::WholeMove { owner, field, transfer, .. } => {
@@ -836,6 +846,20 @@ impl<'a> ProjectedExtents<'a> {
                     crossed_births.insert(pair.construction);
                     pending.push(Probe::Before(point, owner, fields));
                     continue;
+                }
+            }
+            if let Probe::After(point, owner, []) = probe {
+                if let Some(birth) = self.facts.standard_projected_birth.filter(|birth| birth.bind == point) {
+                    if matches!(&self.cfg.points.get(point.0)?.kind, CfgPointKind::Bind { binding } if binding == owner) {
+                        if self.cfg.allocations.len() != 1 || !self.cfg.allocations.contains(owner)
+                            || self.predecessors.get(point.0)?.as_slice() != [birth.placeholder]
+                            || self.cfg.points.get(birth.placeholder.0)?.successors.as_slice() != [point]
+                        { return None; }
+                        let event = ProjectedOwnerTransition::Standard { owner, birth };
+                        let at = transitions.entry(point).or_default();
+                        if !at.contains(&event) { at.push(event); }
+                        continue;
+                    }
                 }
             }
             match self.step(probe)? {
