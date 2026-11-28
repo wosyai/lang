@@ -121,6 +121,7 @@ struct NamedPair<'ctx> {
 
 pub(super) struct ProjectedOwnerEmitter<'ctx> {
     plan: ClosedProjectedOwner,
+    literal_members: BTreeMap<usize, (ScalarStructFieldId, ReferenceBindingId)>,
     generated: BTreeMap<ReferenceBindingId, NamedPair<'ctx>>,
     vacant: BTreeSet<(ReferenceBindingId, ScalarStructFieldId)>,
     fields: BTreeMap<(ReferenceBindingId, ScalarStructFieldId), ProjectedPairSlot<'ctx>>,
@@ -134,7 +135,11 @@ pub(super) struct ProjectedOwnerEmitter<'ctx> {
 
 impl<'ctx> ProjectedOwnerEmitter<'ctx> {
     pub(super) fn new(plan: ClosedProjectedOwner) -> Self {
-        Self { plan, generated: BTreeMap::new(), vacant: BTreeSet::new(), fields: BTreeMap::new(), bindings: BTreeSet::new(),
+        let literal_members = plan.bindings.values().flatten().filter_map(|event| {
+            let EmittableProjectedBinding::Literal { field, source, rhs } = &event.kind else { return None; };
+            Some((*rhs, (field.clone(), source.clone())))
+        }).collect();
+        Self { plan, literal_members, generated: BTreeMap::new(), vacant: BTreeSet::new(), fields: BTreeMap::new(), bindings: BTreeSet::new(),
             replacements: BTreeSet::new(), accesses: BTreeSet::new(), borrows: BTreeSet::new(), released: false, returned: false }
     }
 
@@ -355,38 +360,37 @@ fn release_pair<'ctx>(
     })
 }
 
-// A general assignment snapshots values through a temporary. The selected
-// single-value lexical replacement already evaluated its backing into a
-// stable SSA pointer. Retain it, so the installation can authenticate the
-// exact pointer minted with the extent rather than a temporary reload.
-pub(super) fn retain_direct_replacement_rhs<'ctx>(
-    state: &EmitState<'ctx, '_>, assignment: &ScalarAssignment, rhs: &ScalarExpression,
-    ty: &ScalarType, value: &EmitValue<'ctx>,
+pub(super) fn literal_member(
+    state: &EmitState<'_, '_>, field: &ScalarStructFieldId, expression: &ScalarExpression,
 ) -> Result<bool, String> {
-    let Some(frame) = state.projected_owner.as_ref() else { return Ok(false); };
-    let [target] = assignment.targets.as_slice() else { return Ok(false); };
+    let Some(frame) = &state.projected_owner else { return Ok(false); };
     let Some(nodes) = state.body_call_nodes else { return Ok(false); };
-    let Some(replacement) = nodes.place_ordinal(&target.place)
-        .and_then(|ordinal| frame.plan.replacements.get(&ordinal))
-    else { return Ok(false); };
-    let [authored] = assignment.values.as_slice() else {
-        return Err("selected projected replacement is not a single-value assignment".into());
-    };
-    let Some(source) = frame.generated.get(&replacement.source) else {
-        return Err("selected projected replacement has no staged construction".into());
-    };
-    if !std::ptr::eq(rhs, authored) || nodes.lexical_expression_binding(rhs) != Some(&replacement.source)
-        || !matches!(ty, ScalarType::RuntimeArray { element, .. } if frame.plan.elements.get(&replacement.field) == Some(element.as_ref()))
-        || !matches!(value, EmitValue::Basic(BasicValueEnum::PointerValue(backing)) if *backing == source.pair.backing)
-    {
-        return Err("selected projected replacement did not evaluate its canonical backing".into());
+    let Some((prepared_field, source)) = nodes.expression_ordinal(expression)
+        .and_then(|rhs| frame.literal_members.get(&rhs)) else { return Ok(false); };
+    if prepared_field != field || nodes.lexical_expression_binding(expression) != Some(source) {
+        return Err("projected literal member differs from its exact owning expression".into());
     }
     Ok(true)
 }
 
+pub(super) fn replacement_element<'a>(
+    state: &'a EmitState<'_, '_>, assignment: &ScalarAssignment,
+) -> Result<Option<&'a ScalarType>, String> {
+    let Some(frame) = &state.projected_owner else { return Ok(None); };
+    let Some(nodes) = state.body_call_nodes else { return Ok(None); };
+    let mut selected = assignment.targets.iter().filter_map(|target|
+        nodes.place_ordinal(&target.place).and_then(|ordinal| frame.plan.replacements.get(&ordinal)));
+    let Some(replacement) = selected.next() else { return Ok(None); };
+    if assignment.targets.len() != 1 || assignment.values.len() != 1 || selected.next().is_some() {
+        return Err("selected projected replacement must have one exact target and value".into());
+    }
+    frame.plan.elements.get(&replacement.field).map(Some)
+        .ok_or("projected replacement lacks exact element type".into())
+}
+
 pub(super) fn replace<'ctx>(
     context: &'ctx Context, state: &mut EmitState<'ctx, '_>, target: &crate::ScalarPlace,
-    rhs: &ScalarExpression, destination: PointerValue<'ctx>, ty: &ScalarType, value: &EmitValue<'ctx>,
+    rhs: &ScalarExpression, ty: &ScalarType, value: &EmitValue<'ctx>,
 ) -> Result<bool, String> {
     if state.projected_owner.is_none() { return Ok(false); }
     let Some(ordinal) = state.body_call_nodes.and_then(|nodes| nodes.place_ordinal(target)) else { return Ok(false); };
@@ -422,7 +426,6 @@ pub(super) fn replace<'ctx>(
         let old = slot.current(context, state)?;
         release_pair(context, state, old)?;
     }
-    store_value(context, state, destination, ty, EmitValue::Basic(next.backing.into()))?;
     slot.publish(context, state, next)?;
     state.projected_owner = Some(frame);
     Ok(true)
@@ -542,6 +545,7 @@ pub(super) fn release_root<'ctx>(
         let detached = frame.plan.detached_releases.get(&release.1).cloned();
         let pair = match (frame.vacant.remove(&release), detached) {
             (false, None) => slot.current(context, state)?,
+            (true, None) if frame.plan.vacant_releases.contains(&release.1) => continue,
             (true, Some(detached)) => {
                 let element = frame.plan.elements.get(&release.1)
                     .ok_or("detached retirement lacks its element type")?.clone();

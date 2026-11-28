@@ -1432,7 +1432,12 @@ pub(super) fn emit_struct_literal<'ctx, 'module>(
 
 pub(super) struct PreparedStructLiteral<'ctx, 'module> {
     structure: &'module ScalarStruct,
-    values: BTreeMap<&'module str, (&'module ScalarType, Option<EmitValue<'ctx>>)>,
+    values: BTreeMap<&'module str, (&'module crate::scalar::ScalarStructField, Option<PreparedStructMember<'ctx>>)>,
+}
+
+enum PreparedStructMember<'ctx> {
+    Value(EmitValue<'ctx>),
+    ProjectedOwner,
 }
 
 pub(super) fn prepare_struct_literal<'ctx, 'module>(
@@ -1454,13 +1459,16 @@ pub(super) fn prepare_struct_literal_with<'ctx, 'module>(
     let structure = structure(state.structs, id.clone())?;
     let mut values = BTreeMap::new();
     for field in &structure.fields {
-        values.entry(field.name.as_str()).or_insert((&field.ty, None));
+        values.entry(field.name.as_str()).or_insert((field, None));
     }
     for field in fields {
-        let (ty, value) = values
+        let (declared, value) = values
             .get_mut(field.name.as_str())
             .expect("validated struct field");
-        *value = Some(emit_field(state, &field.value, ty)?);
+        let selected = super::projected_owner::literal_member(state, &declared.id, &field.value)?;
+        let evaluated = emit_field(state, &field.value, &declared.ty)?;
+        *value = Some(if selected { PreparedStructMember::ProjectedOwner }
+            else { PreparedStructMember::Value(evaluated) });
     }
     Ok(PreparedStructLiteral { structure, values })
 }
@@ -1473,10 +1481,11 @@ pub(super) fn write_struct_literal<'ctx, 'module>(
 ) -> Result<(), String> {
     let PreparedStructLiteral { structure, mut values } = prepared;
     for field in &structure.fields {
-        let value = values
-            .get_mut(field.name.as_str())
-            .and_then(|(_, value)| value.take())
+        let member = values.get_mut(field.name.as_str()).and_then(|(_, value)| value.take())
             .ok_or_else(|| format!("missing LLVM struct literal field {}", field.name))?;
+        // A selected runtime field has a private pair slot, not bytes in the
+        // nominal aggregate. Other physical fields use their ordinary layout.
+        let PreparedStructMember::Value(value) = member else { continue; };
         let offset = state
             .layouts
             .field(&field.id)

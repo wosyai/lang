@@ -96,6 +96,7 @@ pub(crate) struct ClosedProjectedOwner {
     pub(crate) releases: Vec<(ReferenceBindingId, ScalarStructFieldId)>,
     pub(crate) returning: Option<EmittableProjectedReturn>,
     pub(crate) detached_releases: BTreeMap<ScalarStructFieldId, ReferenceBindingId>,
+    pub(crate) vacant_releases: BTreeSet<ScalarStructFieldId>,
 }
 
 #[cfg(test)]
@@ -499,8 +500,6 @@ impl<'a> ProjectedExtents<'a> {
         let mut bindings: HashMap<_, Vec<EmittableProjectedBindingEvent>> = HashMap::new();
         let mut replacements = HashMap::new();
         let mut releases = Vec::new();
-        let mut terminal_owners = BTreeSet::new();
-        let mut detached_releases = BTreeMap::new();
         let mut owners = BTreeSet::new();
         let mut transfers = BTreeSet::new();
         let mut installs = BTreeSet::new();
@@ -509,80 +508,92 @@ impl<'a> ProjectedExtents<'a> {
         let mut crossed_births = BTreeSet::new();
         let mut crossed_detaches = BTreeSet::new();
         let mut exact_detaches = BTreeSet::new();
-        for (field, element) in lanes {
-            let fields = std::slice::from_ref(field);
-            let indexed = self.facts.projected_array_accesses.iter().filter_map(|(&point, access)|
-                (&access.field == field).then_some((point, access)));
-            let mut roots = Vec::new();
-            let mut anchors = Vec::new();
-            for (point, access) in indexed {
-                let requested = if access.detached_from.is_some() { &[][..] } else { fields };
-                roots.push(Probe::Before(point, &access.owner, requested));
-                anchors.push(access.detached_from.as_ref().unwrap_or(&access.owner));
-            }
-            for loan in borrows.values().filter(|loan| &loan.field == field) {
-                roots.push(Probe::Before(loan.issuance, &loan.owner, fields));
-                anchors.push(&loan.owner);
-            }
-            let field_return = returning.as_ref().filter(|output| &output.field == field);
-            if let Some(result) = field_return {
-                anchors.push(&result.source);
-                roots.push(Probe::Before(result.read, &result.owner, &[]));
-                transfers.insert(result.moved);
-            }
-            let retired = self.retirement_owner(exit, field, anchors)?;
-            if let Some(result) = field_return {
-                if retired != &result.source { return None; }
+        let anchors = self.facts.projected_array_accesses.values()
+            .map(|access| access.detached_from.as_ref().unwrap_or(&access.owner))
+            .chain(borrows.values().map(|loan| &loan.owner))
+            .chain(returning.as_ref().map(|output| &output.source))
+            .collect::<BTreeSet<_>>();
+        let terminal = self.retirement_owner(exit, lanes.keys().next()?, anchors)?;
+        let mut roots = Vec::new();
+        for (&point, access) in &self.facts.projected_array_accesses {
+            let requested = if access.detached_from.is_some() { &[][..] }
+                else { std::slice::from_ref(&access.field) };
+            roots.push(Probe::Before(point, &access.owner, requested));
+        }
+        for loan in borrows.values() {
+            roots.push(Probe::Before(loan.issuance, &loan.owner, std::slice::from_ref(&loan.field)));
+        }
+        for field in lanes.keys() {
+            let path = std::slice::from_ref(field);
+            if let Some(output) = returning.as_ref().filter(|output| &output.field == field) {
+                if terminal != &output.source { return None; }
+                roots.push(Probe::Before(output.read, &output.owner, &[]));
+                transfers.insert(output.moved);
             } else {
-                roots.push(Probe::Before(exit, retired, fields));
+                roots.push(Probe::Before(exit, terminal, path));
+                releases.push((terminal.clone(), field.clone()));
             }
-            let transitions = self.closed_lineage(roots, &neutral, &mut crossed_births, &mut crossed_detaches)?;
-            let (retirements, detached_exit) = self.verify_closed_owner_flow(&transitions, exit, retired, field, &borrows, field_return)?;
-            if let Some(detached) = detached_exit {
-                detached_releases.insert(field.clone(), detached);
-            }
-            terminal_owners.insert(retired.clone());
-            if field_return.is_none() { releases.push((retired.clone(), field.clone())); }
-            let mut lane_binds = 0;
-            for (&(block, item, position), definition) in &self.facts.definitions {
-                let bind = match *definition {
-                    BindingDefinition::Allocation { bind } | BindingDefinition::Initialized { bind, .. } => bind,
-                };
-                let Some(transition) = transitions.get(&bind) else { continue; };
-                let (owner, kind) = match transition {
+        }
+        roots.sort_unstable();
+        let transitions = self.closed_lineage(roots, &neutral, &mut crossed_births, &mut crossed_detaches)?;
+        let (retirements, detached_releases, vacant_releases) =
+            self.verify_closed_owner_flow(&transitions, exit, &releases, &borrows, returning.as_ref())?;
+        let mut plain_types = HashMap::new();
+        for transition in transitions.values().flatten() {
+            let (binding, moved) = match transition {
+                T::FieldFromLiteral { source, transfer, .. }
+                | T::FieldReplacement { source, transfer, .. } => (*source, *transfer),
+                _ => continue,
+            };
+            let K::Move { owner, place, ty: ScalarType::RuntimeArray { element, .. }, .. } =
+                &self.cfg.points.get(moved.0)?.kind else { return None; };
+            if owner != binding || !place.projections.is_empty()
+                || plain_types.insert(binding, element.as_ref()).is_some_and(|prior| prior != element.as_ref())
+            { return None; }
+        }
+        let mut planned_bind_events = 0;
+        for (&(block, item, position), definition) in &self.facts.definitions {
+            let bind = match *definition {
+                BindingDefinition::Allocation { bind } | BindingDefinition::Initialized { bind, .. } => bind,
+            };
+            let Some(transitions) = transitions.get(&bind) else { continue; };
+            let events = bindings.entry((block.0, item, position)).or_default();
+            for transition in transitions {
+                let (owner, element, kind) = match transition {
                     T::Construction { owner, pair } => {
                         if !births.insert(pair.construction) { return None; }
-                        (*owner, EmittableProjectedBinding::Generated { construction: pair.extent.construction.0 })
+                        (*owner, *plain_types.get(owner)?, EmittableProjectedBinding::Generated { construction: pair.extent.construction.0 })
                     }
                     T::FieldFromLiteral { owner, field, source, rhs, transfer } => {
                         if !transfers.insert(*transfer) { return None; }
-                        (*owner, EmittableProjectedBinding::Literal { field: (*field).clone(), source: (*source).clone(), rhs: rhs.0 })
+                        (*owner, lanes.get(field)?, EmittableProjectedBinding::Literal {
+                            field: (*field).clone(), source: (*source).clone(), rhs: rhs.0,
+                        })
                     }
                     T::WholeMove { owner, field, source, transfer } => {
                         transfers.insert(*transfer);
-                        (*owner, EmittableProjectedBinding::Move { field: (*field).clone(), source: (*source).clone() })
+                        (*owner, lanes.get(field)?, EmittableProjectedBinding::Move { field: (*field).clone(), source: (*source).clone() })
                     }
-                    T::DetachField { owner, field: detached, source, transfer, rhs } => {
-                        // No implicit cross-field owner merge. Each lane may
-                        // take its own backing out and reinstall it, only.
-                        if detached != &field || !transfers.insert(*transfer) || !exact_detaches.insert(*transfer) { return None; }
-                        (*owner, EmittableProjectedBinding::Detach {
-                            field: (*detached).clone(), source: (*source).clone(), rhs: rhs.0,
+                    T::DetachField { owner, field, source, transfer, rhs } => {
+                        if !transfers.insert(*transfer) || !exact_detaches.insert(*transfer) { return None; }
+                        (*owner, lanes.get(field)?, EmittableProjectedBinding::Detach {
+                            field: (*field).clone(), source: (*source).clone(), rhs: rhs.0,
                         })
                     }
                     T::FieldReplacement { .. } => return None,
                 };
-                let events = bindings.entry((block.0, item, position)).or_default();
-                if events.first().is_some_and(|prior| prior.owner != *owner
+                if events.first().is_some_and(|prior: &EmittableProjectedBindingEvent| prior.owner != *owner
                     || std::mem::discriminant(&prior.kind) != std::mem::discriminant(&kind))
                 { return None; }
                 events.push(EmittableProjectedBindingEvent { owner: owner.clone(), kind, element: element.clone() });
-                installs.insert(bind);
                 owners.insert(owner);
-                lane_binds += 1;
+                planned_bind_events += 1;
             }
-            let mut lane_replacements = 0;
-            for (&point, transition) in &transitions {
+            if !installs.insert(bind) { return None; }
+        }
+        let mut planned_assign_events = 0;
+        for (&point, transitions) in &transitions {
+            for transition in transitions {
                 let T::FieldReplacement { owner, field, destination, source, transfer, .. } = transition else { continue; };
                 if !assign.insert(point) || !transfers.insert(*transfer)
                     || replacements.insert(destination.0, EmittableProjectedReplacement {
@@ -591,12 +602,11 @@ impl<'a> ProjectedExtents<'a> {
                     }).is_some()
                 { return None; }
                 owners.insert(*owner);
-                lane_replacements += 1;
+                planned_assign_events += 1;
             }
-            if lane_binds + lane_replacements != transitions.len() { return None; }
         }
-        if terminal_owners.len() != 1 || !crossed_births.is_subset(&births)
-            || !crossed_detaches.is_subset(&exact_detaches)
+        if planned_bind_events + planned_assign_events != transitions.values().map(Vec::len).sum::<usize>()
+            || !crossed_births.is_subset(&births) || !crossed_detaches.is_subset(&exact_detaches)
         { return None; }
         for events in bindings.values() {
             let planned: BTreeSet<_> = events.iter().filter_map(|event| match &event.kind {
@@ -645,123 +655,128 @@ impl<'a> ProjectedExtents<'a> {
             }
         }
         Some(ClosedProjectedOwner { bindings, replacements, accesses, borrows,
-            elements: lanes.clone(), releases, returning, detached_releases })
+            elements: lanes.clone(), releases, returning, detached_releases, vacant_releases })
     }
 
-    fn verify_closed_owner_flow(
-        &self, transitions: &BTreeMap<CfgPointId, ProjectedOwnerTransition<'_>>,
-        release: CfgPointId, released_owner: &ReferenceBindingId, field: &ScalarStructFieldId,
-        borrows: &HashMap<usize, EmittableProjectedBorrow>,
-        returning: Option<&EmittableProjectedReturn>,
-    ) -> Option<(BTreeMap<CfgPointId, bool>, Option<ReferenceBindingId>)> {
+    fn verify_closed_owner_flow<'b>(
+        &'b self, transitions: &BTreeMap<CfgPointId, Vec<ProjectedOwnerTransition<'b>>>,
+        release: CfgPointId, releases: &'b [(ReferenceBindingId, ScalarStructFieldId)],
+        borrows: &'b HashMap<usize, EmittableProjectedBorrow>,
+        returning: Option<&'b EmittableProjectedReturn>,
+    ) -> Option<(BTreeMap<CfgPointId, bool>, BTreeMap<ScalarStructFieldId, ReferenceBindingId>,
+        BTreeSet<ScalarStructFieldId>)> {
         use CfgPointKind as K;
-        use ProjectedOwnerTransition as Transition;
+        use ProjectedOwnerTransition as T;
+        type Owner<'a> = (&'a ReferenceBindingId, Option<&'a ScalarStructFieldId>);
         #[derive(Default, Clone, PartialEq, Eq)]
         struct Live<'a> {
-            owners: BTreeMap<&'a ReferenceBindingId, bool>,
-            pending: std::collections::BTreeSet<CfgPointId>,
-            loan_until: Option<CfgPointId>,
-            vacant: BTreeSet<&'a ReferenceBindingId>,
+            owners: BTreeSet<Owner<'a>>,
+            pending: BTreeSet<(CfgPointId, Option<&'a ScalarStructFieldId>)>,
+            loans: BTreeMap<Owner<'a>, CfgPointId>,
+            // A vacant lane remembers exactly which detached local owns the
+            // allocation, if it is still local. Its surviving slot isn't live.
+            vacant: BTreeMap<Owner<'a>, &'a ReferenceBindingId>,
             transferred_result: bool,
         }
-        let mut moves = BTreeMap::new();
+        let mut moves = BTreeMap::<_, Vec<(Owner<'b>, Option<&'b ScalarStructFieldId>, Option<&'b ReferenceBindingId>)>>::new();
         let mut retirements = BTreeMap::new();
-        let mut detached_exit = None;
-        for transition in transitions.values() {
-            let (source, transfer, projected, detach) = match transition {
-                Transition::Construction { .. } => continue,
-                Transition::FieldFromLiteral { source, transfer, .. }
-                | Transition::FieldReplacement { source, transfer, .. } => (*source, *transfer, false, false),
-                Transition::WholeMove { source, transfer, .. } => (*source, *transfer, true, false),
-                Transition::DetachField { source, transfer, .. } => (*source, *transfer, true, true),
+        let mut detached_releases = BTreeMap::new();
+        let mut vacant_releases = BTreeSet::new();
+        for transition in transitions.values().flatten() {
+            let (from, key, transfer, detached) = match transition {
+                T::Construction { .. } => continue,
+                T::FieldFromLiteral { source, transfer, .. }
+                | T::FieldReplacement { source, transfer, .. } => ((*source, None), None, *transfer, None),
+                T::WholeMove { source, field, transfer, .. } =>
+                    ((*source, Some(*field)), Some(*field), *transfer, None),
+                T::DetachField { owner, source, field, transfer, .. } =>
+                    ((*source, Some(*field)), Some(*field), *transfer, Some(*owner)),
             };
-            if moves.insert(transfer, (source, projected, detach)).is_some() { return None; }
+            let row = moves.entry(transfer).or_default();
+            if row.iter().any(|(prior, _, _)| *prior == from) { return None; }
+            row.push((from, key, detached));
         }
-        let loan_starts: HashMap<_, _> = borrows.values().filter(|borrow| &borrow.field == field).map(|borrow| (borrow.issuance, borrow)).collect();
-        let loan_ends: BTreeSet<_> = borrows.values().filter(|borrow| &borrow.field == field).map(|borrow| borrow.invocation).collect();
+        let loan_starts: HashMap<_, _> = borrows.values().map(|loan| (loan.issuance, loan)).collect();
+        let loan_ends: HashMap<_, _> = borrows.values().map(|loan| (loan.invocation, loan)).collect();
+        if loan_starts.len() != borrows.len() || loan_ends.len() != borrows.len() { return None; }
         let mut entries = vec![None; self.cfg.points.len()];
         *entries.first_mut()? = Some(Live::default());
         for point in &self.cfg.points {
             let mut live = entries.get_mut(point.id.0)?.take()?;
             if let Some(result) = returning.filter(|result| result.moved == point.id) {
-                if live.loan_until.is_some() || !live.pending.is_empty() || live.transferred_result
-                    || live.owners.remove(&result.owner) != Some(false) || !live.vacant.remove(&result.source)
+                if !live.loans.is_empty() || !live.pending.is_empty() || live.transferred_result
+                    || !live.owners.remove(&(&result.owner, None))
+                    || live.vacant.remove(&(&result.source, Some(&result.field)) ) != Some(&result.owner)
                 { return None; }
                 live.transferred_result = true;
             }
-            if let Some((source, projected, detach)) = moves.get(&point.id) {
-                if live.loan_until.is_some() { return None; }
-                if live.owners.remove(source) != Some(*projected) || !live.pending.insert(point.id)
-                    || (*detach && !live.vacant.insert(source))
-                {
-                    return None;
+            if let Some(moved) = moves.get(&point.id) {
+                for &(source, key, detached) in moved {
+                    if live.loans.contains_key(&source)
+                        || !live.owners.remove(&source) || !live.pending.insert((point.id, key))
+                        || detached.is_some_and(|owner| live.vacant.insert(source, owner).is_some())
+                    { return None; }
                 }
             }
-            if let Some(transition) = transitions.get(&point.id) {
-                if live.loan_until.is_some() { return None; }
+            for transition in transitions.get(&point.id).into_iter().flatten() {
                 match transition {
-                    Transition::Construction { owner, .. } => {
-                        if live.owners.insert(owner, false).is_some() { return None; }
-                    }
-                    Transition::FieldFromLiteral { owner, transfer, .. }
-                    | Transition::WholeMove { owner, transfer, .. } => {
-                        if !live.pending.remove(transfer) || live.owners.insert(owner, true).is_some() {
+                    T::Construction { owner, .. } =>
+                        if !live.owners.insert((owner, None)) { return None; },
+                    T::FieldFromLiteral { owner, field, transfer, .. }
+                    | T::WholeMove { owner, field, transfer, .. } => {
+                        let key = matches!(transition, T::WholeMove { .. }).then_some(*field);
+                        if !live.pending.remove(&(*transfer, key)) || !live.owners.insert((owner, Some(field))) {
                             return None;
                         }
                     }
-                    Transition::DetachField { owner, transfer, .. } => {
-                        if !live.pending.remove(transfer) || live.owners.insert(owner, false).is_some() {
+                    T::DetachField { owner, field, transfer, .. } =>
+                        if !live.pending.remove(&(*transfer, Some(field))) || !live.owners.insert((owner, None)) {
+                            return None;
+                        },
+                    T::FieldReplacement { owner, field, transfer, .. } => {
+                        let lane = (*owner, Some(*field));
+                        if live.loans.contains_key(&lane) || !live.pending.remove(&(*transfer, None)) { return None; }
+                        let retire = live.owners.contains(&lane);
+                        if !retire && (live.vacant.remove(&lane).is_none() || !live.owners.insert(lane)) {
                             return None;
                         }
-                    }
-                    Transition::FieldReplacement { owner, transfer, .. } => {
-                        if !live.pending.remove(transfer) { return None; }
-                        let retire = if live.owners.get(owner) == Some(&true) {
-                            true
-                        } else if live.vacant.remove(owner) && live.owners.insert(owner, true).is_none() {
-                            false
-                        } else { return None; };
                         retirements.insert(point.id, retire);
                     }
                 }
             }
-            if let Some(access) = self.facts.projected_array_accesses.get(&point.id).filter(|access| &access.field == field) {
-                if live.loan_until.is_some()
-                    || live.owners.get(&access.owner) != Some(&access.detached_from.is_none())
-                { return None; }
+            if let Some(access) = self.facts.projected_array_accesses.get(&point.id) {
+                let owner = (&access.owner, access.detached_from.is_none().then_some(&access.field));
+                if live.loans.contains_key(&owner) || !live.owners.contains(&owner) { return None; }
             }
             if let Some(borrow) = loan_starts.get(&point.id) {
-                if !live.pending.is_empty() || live.owners.get(&borrow.owner) != Some(&true)
-                    || live.loan_until.replace(borrow.invocation).is_some()
+                let owner = (&borrow.owner, Some(&borrow.field));
+                if !live.pending.is_empty() || !live.owners.contains(&owner)
+                    || live.loans.insert(owner, borrow.invocation).is_some()
                 { return None; }
             }
-            if loan_ends.contains(&point.id) && live.loan_until.take() != Some(point.id) { return None; }
-            if live.loan_until.is_some() && point.successors.len() != 1 { return None; }
+            if let Some(borrow) = loan_ends.get(&point.id) {
+                if live.loans.remove(&(&borrow.owner, Some(&borrow.field))) != Some(point.id) { return None; }
+            }
+            if !live.loans.is_empty() && point.successors.len() != 1 { return None; }
             if matches!(point.kind, K::ScopeExit) {
-                if !live.pending.is_empty() || live.loan_until.is_some() { return None; }
-                if point.id == release && returning.is_some() && !live.transferred_result { return None; }
-                if point.id == release && returning.is_none() {
-                    match live.owners.remove(released_owner) {
-                        Some(true) => {},
-                        None if live.vacant.remove(released_owner) => {
-                            // The aggregate shell is not the owner anymore.
-                            // Retire only the unique detached lexical owner
-                            // leaving this same exact scope.
-                            let mut rest = live.owners.iter();
-                            let (&detached, false) = rest.next()? else { return None; };
-                            if rest.next().is_some()
-                                || !self.facts.scope_exit_bindings.as_ref()?.get(&point.id)?.contains(detached)
-                                || !self.facts.detached_projected_arrays.get(detached).is_some_and(|(source, actual)|
-                                    source == released_owner && actual == field)
-                            { return None; }
-                            live.owners.remove(detached);
-                            detached_exit = Some(detached.clone());
+                if !live.pending.is_empty() || !live.loans.is_empty() { return None; }
+                if point.id == release {
+                    if returning.is_some() && !live.transferred_result { return None; }
+                    let leaving = self.facts.scope_exit_bindings.as_ref()?.get(&point.id)?;
+                    for (owner, field) in releases {
+                        let lane = (owner, Some(field));
+                        if live.owners.remove(&lane) { continue; }
+                        let detached = live.vacant.remove(&lane)?;
+                        if live.owners.remove(&(detached, None)) {
+                            if !leaving.contains(detached) { return None; }
+                            detached_releases.insert(field.clone(), detached.clone());
+                        } else {
+                            vacant_releases.insert(field.clone());
                         }
-                        _ => return None,
                     }
                 }
                 if self.facts.scope_exit_bindings.as_ref()?.get(&point.id)
-                    .is_some_and(|leaving| live.owners.keys().any(|owner| leaving.contains(owner)))
+                    .is_some_and(|leaving| live.owners.iter().any(|(owner, _)| leaving.contains(owner)))
                 { return None; }
             }
             if point.successors.is_empty() && (!live.owners.is_empty() || !live.pending.is_empty() || !live.vacant.is_empty()) {
@@ -771,11 +786,8 @@ impl<'a> ProjectedExtents<'a> {
             for (index, &successor) in point.successors.iter().enumerate() {
                 if successor <= point.id { return None; }
                 let entry = entries.get_mut(successor.0)?;
-                let flow = if index + 1 == point.successors.len() {
-                    transfer.take()?
-                } else {
-                    transfer.as_ref()?.clone()
-                };
+                let flow = if index + 1 == point.successors.len() { transfer.take()? }
+                    else { transfer.as_ref()?.clone() };
                 match entry {
                     Some(existing) if existing != &flow => return None,
                     Some(_) => {}
@@ -783,7 +795,7 @@ impl<'a> ProjectedExtents<'a> {
                 }
             }
         }
-        Some((retirements, detached_exit))
+        Some((retirements, detached_releases, vacant_releases))
     }
 
     // Keep joins as predecessor edges, not a merged count or a copied
@@ -792,9 +804,10 @@ impl<'a> ProjectedExtents<'a> {
     fn closed_lineage<'b>(
         &'b self, mut pending: Vec<Probe<'b>>, neutral_effects: &BTreeSet<CfgPointId>,
         crossed_births: &mut BTreeSet<CfgPointId>, crossed_detaches: &mut BTreeSet<CfgPointId>,
-    ) -> Option<BTreeMap<CfgPointId, ProjectedOwnerTransition<'b>>> {
+    ) -> Option<BTreeMap<CfgPointId, Vec<ProjectedOwnerTransition<'b>>>> {
         let mut seen = BTreeSet::new();
-        let mut transitions = BTreeMap::new();
+        let mut transitions = BTreeMap::<_, Vec<_>>::new();
+        let mut scheduled = BTreeMap::new();
         while let Some(probe) = pending.pop() {
             if !seen.insert(probe) { continue; }
             if let Probe::After(point, owner, fields) = probe {
@@ -837,8 +850,20 @@ impl<'a> ProjectedExtents<'a> {
             if let ProjectedOwnerTransition::FieldReplacement { rhs, .. } = transition {
                 pending.push(Probe::Before(rhs, owner, fields));
             }
-            if transitions.insert(point, transition.clone()).is_some_and(|old| old != transition) {
-                return None;
+            let identity = match &transition {
+                ProjectedOwnerTransition::WholeMove { field, .. }
+                | ProjectedOwnerTransition::FieldFromLiteral { field, .. } => (point, Some(*field)),
+                _ => (point, None),
+            };
+            match scheduled.entry(identity) {
+                std::collections::btree_map::Entry::Occupied(existing) => {
+                    if transitions.get(&point)?.get(*existing.get())? != &transition { return None; }
+                }
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let at = transitions.entry(point).or_default();
+                    entry.insert(at.len());
+                    at.push(transition);
+                }
             }
         }
         Some(transitions)

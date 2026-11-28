@@ -5373,6 +5373,18 @@ fn emit_project_assignment<'ctx, 'module>(
     if let Some(value) = local_callable::replace(context, state, assignment, Some(ProjectCallScope { module, modules }))? {
         return Ok(value);
     }
+    if let Some(element) = projected_owner::replacement_element(state, assignment)? {
+        let [target] = assignment.targets.as_slice() else { unreachable!() };
+        let [expression] = assignment.values.as_slice() else { unreachable!() };
+        let ty = assignment_target_type(state, target).filter(|ty| matches!(ty,
+            ScalarType::RuntimeArray { element: actual, .. } if actual.as_ref() == element))
+            .ok_or("projected replacement changed its declared array element")?;
+        let value = emit_project_typed_expression(context, state, expression, &ty, module, modules)?;
+        if !projected_owner::replace(context, state, &target.place, expression, &ty, &value)? {
+            return Err("prepared projected replacement was not installed".into());
+        }
+        return Ok(EmitValue::Unit);
+    }
     let names = state.project_names.expect("project emission names");
     let scope = names.for_module(module);
     let expected = assignment
@@ -5478,9 +5490,7 @@ fn emit_project_assignment<'ctx, 'module>(
             call_flag,
             joined_owner,
         )?;
-        if transition_runtime_array_assignment(context, state, target, &value, runtime_array)?
-            && !projected_owner::replace(context, state, &target.place, expression, destination, &ty, &value)?
-        {
+        if transition_runtime_array_assignment(context, state, target, &value, runtime_array)? {
             store_value(context, state, destination, &ty, value)?;
         }
         aggregate_transfer::enroll_scalar_descriptor(state, target, expression, position, &ty, call_flag)?;
@@ -6108,14 +6118,7 @@ fn materialize_assignment_values<'ctx, 'module, 'expected>(
                 position += 1;
                 continue;
             }
-            let value = if projected_owner::retain_direct_replacement_rhs(
-                state, assignment, expression, &ty, &value,
-            )? {
-                // This exact scalar lexical RHS was already evaluated into a
-                // stable pointer. Keep its SSA identity through the delayed
-                // destination evaluation and ownership transition.
-                value
-            } else if literal_array_replacement.is_some()
+            let value = if literal_array_replacement.is_some()
                 && matches!(&value, EmitValue::Basic(BasicValueEnum::StructValue(_)))
             {
                 // The sealed call result is an already evaluated paired SSA

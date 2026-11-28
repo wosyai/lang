@@ -5,7 +5,7 @@ static _Alignas(64) u64 pool[3][capacity];
 static const u64 untouched = 0xbad0cafeULL;
 static unsigned allocations, releases, live, peak, expected_allocations;
 static unsigned counts[3], origin, index, confirm;
-#if defined(COMPOSED) || defined(RECURSIVE) || defined(LOAN_ONLY) || defined(TWO_FIELDS) || defined(PROJECTED_RETURN)
+#if defined(COMPOSED) || defined(RECURSIVE) || defined(LOAN_ONLY) || defined(TWO_FIELDS) || defined(PROJECTED_RETURN) || defined(CROSS_FIELD)
 static u64 expected_cells[3][capacity];
 #endif
 
@@ -21,13 +21,13 @@ void *__wosy_core_alloc(u64 size, u64 alignment) {
     return pool[allocations++];
 }
 
-#if defined(TWO_FIELDS) || defined(PROJECTED_RETURN_SIBLING)
+#if defined(TWO_FIELDS) || defined(PROJECTED_RETURN_SIBLING) || defined(CROSS_FIELD)
 static unsigned release_order[3];
 #endif
 
 void __wosy_core_free(void *pointer) {
     ensure(live && releases < allocations);
-#if defined(TWO_FIELDS) || defined(PROJECTED_RETURN_SIBLING)
+#if defined(TWO_FIELDS) || defined(PROJECTED_RETURN_SIBLING) || defined(CROSS_FIELD)
     unsigned id = release_order[releases];
 #else
     unsigned id = releases;
@@ -35,7 +35,7 @@ void __wosy_core_free(void *pointer) {
     ensure(id < allocations && pointer == pool[id]);
     for (unsigned i = 0; i < capacity; ++i) {
         u64 expected = untouched;
-#if defined(COMPOSED) || defined(RECURSIVE) || defined(LOAN_ONLY) || defined(TWO_FIELDS) || defined(PROJECTED_RETURN)
+#if defined(COMPOSED) || defined(RECURSIVE) || defined(LOAN_ONLY) || defined(TWO_FIELDS) || defined(PROJECTED_RETURN) || defined(CROSS_FIELD)
         expected = expected_cells[id][i];
 #elif defined(ORDINARY)
         if (i == index) expected = 7;
@@ -92,6 +92,21 @@ static void returned(unsigned count, unsigned index) {
         expected_cells[0][i] = i < count ? i : untouched;
     expected_cells[0][index] = 97;
     ensure(wosy_projected_return(count, index) == 97);
+    end();
+}
+#elif defined(CROSS_FIELD)
+extern u64 wosy_cross_field(int change, u64 left, u64 right, u64 index);
+
+static void cross_field(int change, unsigned left, unsigned right, unsigned at) {
+    ensure(at < left);
+    begin(left, right, 2);
+    release_order[0] = 1;
+    release_order[1] = 0;
+    for (unsigned a = 0; a < 2; ++a)
+        for (unsigned i = 0; i < capacity; ++i)
+            expected_cells[a][i] = i < counts[a] ? i : untouched;
+    expected_cells[0][at] = 71;
+    ensure(wosy_cross_field(change, left, right, at) == 71);
     end();
 }
 #elif defined(TWO_FIELDS)
@@ -201,6 +216,9 @@ int check(void) {
     returned(3, 2);
     returned(12, 10);
     returned(7, 6);
+#elif defined(CROSS_FIELD)
+    cross_field(0, 4, 9, 3);
+    cross_field(1, 9, 4, 8);
 #elif defined(TWO_FIELDS)
     fields(0, 4, 9, 8, 3, 7);
     fields(0, 9, 4, 5, 8, 2);

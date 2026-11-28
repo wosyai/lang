@@ -20660,6 +20660,84 @@ unit(*!(u64[]),u64,u64) _walk = fn(view,index,value) { (*view)[index] = value; }
 }
 
 #[test]
+fn projected_owner_cross_field_transfer_releases_replaced_backing_and_skips_vacant_slot() {
+    use inkwell::{memory_buffer::MemoryBuffer, values::{CallSiteValue, InstructionOpcode}};
+    let source = SourceIdentity::new(
+        "project".into(), "workbench".into(), "src/projected-owner-cross-field.w".into(), "r1".into(),
+    );
+    let authored = "%%start
+struct Envelope { u64[] left; u64[] right; }
+u64(u64) factory = fn(i) { i };
+u64(bool,u64,u64,u64) inspect = fn(change,left_count,right_count,index) {
+    u64[] left = [factory; left_count];
+    u64[] right = [factory; right_count];
+    Envelope owner = { .left = left; .right = right; };
+    u64[] detached = owner.left;
+    if (change) { owner.right = detached; } else { owner.right = detached; };
+    owner.right[index] = 71;
+    owner.right[index]
+};
+%%end";
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let parsed = parse_source(source.clone(), authored.to_owned(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = crate::prepare_scalar_project_with_access(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
+            vec![source.clone()], ScalarPreparationInputs { target_layout },
+            Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+        ).unwrap_or_else(|failure| panic!("{:?}", failure.diagnostics));
+        let mut checked = analyze_scalar_build(&prepared);
+        let (item, function) = prepared.project().modules[0].items.iter().enumerate().find_map(|(item, node)| {
+            let crate::ScalarItem::Function(function) = node else { return None; };
+            (function.name == "inspect").then_some((item, function))
+        }).unwrap();
+        assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
+        let nodes = checked.bind_original_project_body(0, item, function).unwrap();
+        let owner = checked.closed_projected_owner(0, item, &nodes).expect("independent source and destination fields");
+        let [vacant, filled] = owner.releases.as_slice() else { panic!("two field slots"); };
+        assert_eq!(owner.vacant_releases.iter().collect::<Vec<_>>(), [&vacant.1]);
+        assert!(owner.detached_releases.is_empty());
+        assert_eq!(owner.replacements.len(), 2);
+        assert!(owner.replacements.values().all(|event| event.field == filled.1 && event.retire_previous));
+        checked.enable_projected_owner_lowering();
+        let ir = emit_scalar_build_project_llvm(&checked).unwrap().into_text();
+        let context = Context::create();
+        let module = context.create_module_from_ir(
+            MemoryBuffer::create_from_memory_range_copy(ir.as_bytes(), "cross-field checked owner"),
+        ).unwrap();
+        module.verify().unwrap();
+        let symbol = project_function_name(&source, "inspect");
+        let inspect = module.get_function(&symbol).unwrap();
+        let helper = prepared.checked_access().unwrap();
+        let bounds = module.get_function(&project_function_name(&helper.source, &helper.in_extent)).unwrap();
+        let alloc = module.get_function(super::CORE_ALLOC_SYMBOL).unwrap();
+        let free = module.get_function(super::CORE_FREE_SYMBOL).unwrap();
+        let instructions = inspect.get_basic_blocks().into_iter().flat_map(|block|
+            std::iter::successors(block.get_first_instruction(), |instruction| instruction.get_next_instruction()))
+            .collect::<Vec<_>>();
+        assert!(instructions.iter().copied().all(|operation| {
+            operation.get_opcode() != InstructionOpcode::Store
+                || !known_field_operand(operation, 0).is_some_and(|value| value.is_pointer_value())
+        }), "projected field backings must never be stored in non-materialized aggregate bytes");
+        let calls = |target| instructions.iter().copied().filter(|&instruction|
+            CallSiteValue::try_from(instruction).ok()
+                .is_some_and(|call| call.get_called_fn_value() == Some(target))).count();
+        assert_eq!((calls(alloc), calls(free), calls(bounds)), (2, 3, 2));
+        if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
+            let target = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+            let adapter = format!(r#"
+define i64 @wosy_cross_field(i32 %change, i64 %left, i64 %right, i64 %index) {{
+    %branch = icmp ne i32 %change, 0
+    %value = call i64 @{symbol}(i1 %branch, i64 %left, i64 %right, i64 %index)
+    ret i64 %value
+}}
+"#);
+            write_projected_owner_qualification(out, target, "cross-field", &ir, &adapter);
+        }
+    }
+}
+
+#[test]
 fn projected_owner_keeps_same_type_sibling_fields_independent_across_join_move_and_loans() {
     use inkwell::{memory_buffer::MemoryBuffer, values::{CallSiteValue, InstructionOpcode}};
     let source = SourceIdentity::new(
