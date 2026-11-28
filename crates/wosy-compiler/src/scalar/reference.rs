@@ -20252,6 +20252,9 @@ u64(u64,u64) inspect = fn(first, second) {
             ((BlockOrdinal(0), 0, 0), BindingDefinition::Initialized { bind: CfgPointId(4), value: CfgPointId(3) }),
             ((BlockOrdinal(0), 1, 0), BindingDefinition::Initialized { bind: CfgPointId(7), value: CfgPointId(5) }),
         ]);
+        let destination = OccurrenceOrdinal(42);
+        let exact_install = FrozenInstall { rhs: CfgPointId(9), install: CfgPointId(10) };
+        facts.installs.insert(destination, exact_install);
         let fields = std::slice::from_ref(&field);
         let query = ProjectedExtents::new(&synthetic, &facts).unwrap();
         let edges = query.incoming(CfgPointId(12), &local, fields).unwrap();
@@ -20260,6 +20263,14 @@ u64(u64,u64) inspect = fn(first, second) {
         assert!(query.incoming(CfgPointId(12), &staged, fields).is_none());
         assert!(query.incoming(CfgPointId(12), &local, &[foreign.clone()]).is_none());
 
+        facts.installs.insert(destination, FrozenInstall { rhs: CfgPointId(8), ..exact_install });
+        assert!(ProjectedExtents::new(&synthetic, &facts).unwrap()
+            .incoming(CfgPointId(12), &local, fields).is_none());
+        facts.installs.insert(destination, exact_install);
+        facts.installs.insert(OccurrenceOrdinal(43), exact_install);
+        assert!(ProjectedExtents::new(&synthetic, &facts).unwrap()
+            .incoming(CfgPointId(12), &local, fields).is_none());
+        facts.installs.remove(&OccurrenceOrdinal(43));
         synthetic.points[10].kind = assign(&foreign);
         synthetic.points[8].kind = marker();
         assert!(ProjectedExtents::new(&synthetic, &facts).unwrap().incoming(CfgPointId(12), &local, fields).is_none());
@@ -20284,53 +20295,71 @@ fn prepared_projected_extent_follows_a_local_struct_move_and_field_replacement()
         "project".into(), "workbench".into(), "src/projected-extent-fields.w".into(), "r1".into(),
     );
     for target_layout in [super::ScalarTargetLayout::NATIVE64, super::ScalarTargetLayout::WASM32] {
-        let parsed = crate::parse_source(source.clone(), r#"%%start
-struct Envelope { u64[] storage; }
+        for (stamp, expected) in [("7", true), ("stamp_value(first)", false)] {
+            let text = r#"%%start
+struct Envelope { u64[] storage; u64[] sibling; u64 stamp; }
 u64(u64) factory = fn(i) { i };
 u64(u64) choose_count = fn(n) { n };
+u64(u64) stamp_value = fn(n) { n };
 unit(bool,u64,u64) inspect = fn(replace, first, second) {
+    u64[] reserve = [factory; choose_count(first)];
     u64[] original = [factory; choose_count(first)];
-    Envelope staged = { .storage = original; };
+    Envelope staged = { .storage = original; .sibling = reserve; .stamp = STAMP; };
     Envelope local = staged;
     if (replace) {
         u64[] replacement = [factory; choose_count(second)];
         local.storage = replacement;
     } else {};
 };
-%%end"#.to_owned(), &[]);
-        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
-        let prepared = crate::prepare_scalar_project_with_access(
-            vec![(super::derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
-            vec![source.clone()], super::ScalarPreparationInputs { target_layout },
-            Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
-        ).unwrap_or_else(|failure| panic!("{:?}", failure.diagnostics));
-        let checked = super::analyze_scalar_build(&prepared);
-        assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
-        let declarations = &prepared.project().modules[0].items;
-        let item = declarations.iter().position(|item|
-            matches!(item, ScalarItem::Function(function) if function.name == "inspect"))
-            .expect("inspect callable");
-        let result = checked.into_reference_results();
-        let cfg = result.reference_cfg(0, item, None).expect("inspect CFG");
-        let (owner, field) = cfg.points.iter().find_map(|point| match &point.kind {
-            K::Assign { target, .. } => match target.projections.as_slice() {
-                [ReferencePlaceProjection::Field(ScalarFieldReference::Resolved(field))] =>
-                    Some((&target.binding, field)),
+%%end"#.replace("STAMP", stamp);
+            let parsed = crate::parse_source(source.clone(), text, &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            let prepared = crate::prepare_scalar_project_with_access(
+                vec![(super::derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
+                vec![source.clone()], super::ScalarPreparationInputs { target_layout },
+                Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+            ).unwrap_or_else(|failure| panic!("{:?}", failure.diagnostics));
+            let checked = super::analyze_scalar_build(&prepared);
+            assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
+            let declarations = &prepared.project().modules[0].items;
+            let item = declarations.iter().position(|item|
+                matches!(item, ScalarItem::Function(function) if function.name == "inspect"))
+                .expect("inspect callable");
+            let result = checked.into_reference_results();
+            let cfg = result.reference_cfg(0, item, None).expect("inspect CFG");
+            let (owner, field) = cfg.points.iter().find_map(|point| match &point.kind {
+                K::Assign { target, .. } => match target.projections.as_slice() {
+                    [ReferencePlaceProjection::Field(ScalarFieldReference::Resolved(field))] =>
+                        Some((&target.binding, field)),
+                    _ => None,
+                },
                 _ => None,
-            },
-            _ => None,
-        }).expect("exact nominal field replacement");
-        let joins = cfg.points.iter().filter(|point| matches!(point.kind, K::Join)).collect::<Vec<_>>();
-        let [join] = joins.as_slice() else { panic!("one authored branch join"); };
-        let query = result.projected_array_extents(0, item, None).expect("inspect extent query");
-        let edges = query.incoming(join.id, owner, std::slice::from_ref(field)).expect("edge-specific extents");
-        let [(_, left), (_, right)] = edges.as_slice() else { panic!("two incoming field owners"); };
-        assert_ne!(left.construction, right.construction);
-        assert_ne!(left.extent.evaluated_count, right.extent.evaluated_count);
-        let foreign = ScalarStructFieldId { structure: super::ScalarStructId {
-            source: SourceIdentity::new("other".into(), "other".into(), "src/other.w".into(), "r1".into()),
-            index: field.structure.index,
-        }, index: field.index };
-        assert!(query.incoming(join.id, owner, &[foreign]).is_none());
+            }).expect("exact nominal field replacement");
+            let joins = cfg.points.iter().filter(|point| matches!(point.kind, K::Join)).collect::<Vec<_>>();
+            let [join] = joins.as_slice() else { panic!("one authored branch join"); };
+            let proof = result.callable_point_facts(0, item, None).expect("input facts");
+            let (literal, selected) = proof.projected_array_inputs.iter().find_map(|(&literal, inputs)|
+                inputs.iter().find(|input| &input.field == field).map(|input| (literal, input)))
+                .expect("captured selected literal member");
+            let selected_move = selected.transfer.expect("the original array moves into the field");
+            let skipped_call = cfg.points[selected_move.0 + 1..literal.0].iter().any(|point|
+                matches!(point.kind, K::Call { .. }));
+            assert_eq!(skipped_call, !expected, "the barrier must be after the selected move and before literal installation");
+            let query = result.projected_array_extents(0, item, None).expect("inspect extent query");
+            let edges = query.incoming(join.id, owner, std::slice::from_ref(field));
+            if !expected {
+                assert!(edges.is_none(), "opaque call after the selected member move cannot be skipped");
+                continue;
+            }
+            let edges = edges.expect("edge-specific extents");
+            let [(_, left), (_, right)] = edges.as_slice() else { panic!("two incoming field owners"); };
+            assert_ne!(left.construction, right.construction);
+            assert_ne!(left.extent.evaluated_count, right.extent.evaluated_count);
+            let foreign = ScalarStructFieldId { structure: super::ScalarStructId {
+                source: SourceIdentity::new("other".into(), "other".into(), "src/other.w".into(), "r1".into()),
+                index: field.structure.index,
+            }, index: field.index };
+            assert!(query.incoming(join.id, owner, &[foreign]).is_none());
+        }
     }
 }
