@@ -1000,6 +1000,7 @@ fn build_erases_checked_directives_around_sealed_enum_match_and_generic_body() {
     let baseline = r#"
         enum copy Region { left(u8, u16); right(u16, u8); }
         (u16)(bool, u8) choose = fn(flag, input) {
+            if (true) {};
             u16 selected = match (if (flag) { Region.left(input, 256) } else { Region.right(513, input | 2) }) {
                 right(wide, narrow) { wide }
                 left(narrow, wide) { wide ^ 1 }
@@ -1018,7 +1019,8 @@ fn build_erases_checked_directives_around_sealed_enum_match_and_generic_body() {
     let authored = baseline
         .replace("u16 selected", &format!("core.require(flag, {output}); u16 selected"))
         .replace("u16 transformed", &format!("core.narrow(selected > 0, {output}); u16 transformed"))
-        .replace("fn(value) { value };", &format!("fn(value) {{ core.require(true, {output}); value }};"));
+        .replace("fn(value) { value };",
+            r#"fn(value) { core.require(true, {.stdout="";.stderr="";.code=3;.files=[{.path="state.json";.state={.generic_value=value;};}];}); value };"#);
     assert_ne!(baseline, authored);
     for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         assert_eq!(
@@ -1029,5 +1031,73 @@ fn build_erases_checked_directives_around_sealed_enum_match_and_generic_body() {
         assert_ne!(authored, malformed);
         let error = build_with_analysis_erasure(&malformed, target).expect_err("malformed condition must be typechecked");
         assert!(!error.contains("requires a prefix"), "{error}");
+        let missing = authored.replace(".generic_value=value;", ".generic_value=missing;");
+        assert!(build_with_analysis_erasure(&missing, target).is_err());
+        for nonempty in ["if (true) { core.system_panic(); };", "unsafe {}"] {
+            let effectful = authored.replace("if (true) {};", nonempty);
+            assert!(build_with_analysis_erasure(&effectful, target).is_err(), "{effectful}");
+        }
+    }
+}
+
+#[test]
+fn build_preparation_erases_directives_nested_in_authored_allocation_length() {
+    use wosy_compiler::{derive_scalar_build_declarations_from_cst, ScalarBlockItem, ScalarExpression, ScalarItem};
+    let source = SourceIdentity::new("local".into(), "app".into(), "main.w".into(), "allocation-guard".into());
+    let src = r#"%%start
+        u64 choose = 1;
+        unit() verify = fn {
+            u8[if (choose == 1) {
+                core.require(false, {.stdout="";.stderr="";.code=3;.files=[];});
+                3
+            } else { 4 }] bytes;
+            if (bytes[0] != 1) {};
+        };
+        verify();
+    %%end"#;
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let parsed = parse_source(source.clone(), src.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let declarations = derive_scalar_build_declarations_from_cst(parsed.result.canonical_cst());
+        let prepared = prepare_scalar_project(vec![(declarations, vec![])],vec![source.clone()],ScalarPreparationInputs {target_layout}).unwrap();
+        let function = prepared.project().modules[0].items.iter().find_map(|item| match item {
+            ScalarItem::Function(function) if function.name == "verify" => Some(function),
+            _ => None,
+        }).unwrap();
+        let ScalarBlockItem::LocalBinding(binding) = &function.body.items[0] else { panic!("ordinary allocation"); };
+        let Some(ScalarExpression::If { then_branch, .. }) = binding.receivers[0].allocation_length.as_ref()
+            else { panic!("authored runtime length is retained"); };
+        let ScalarBlockItem::Expression(ScalarExpression::Block(block)) = &then_branch.items[0]
+            else { panic!("no hypothetical directive retained under authoritative receiver length"); };
+        assert!(block.items.is_empty() && !block.unsafe_context);
+        assert_eq!(then_branch.final_output_values.len(), 1, "actual allocation count survives");
+    }
+}
+
+#[test]
+fn build_erases_dead_total_context_work_but_preserves_live_and_effectful_context() {
+    let blank = r#"
+        i32 count=0;
+        i32(i32) bump = fn(value) { count=count+value; count };
+        unit() inspect = fn {};
+        inspect();
+    "#;
+    let snippet = r#"
+        i32 core.context.credits=1;
+        core.context.credits=core.context.credits +@ 1;
+        core.require(core.context.credits==2, {.stdout="logical";.stderr="";.code=3;.files=[];});
+    "#;
+    let authored=blank.replace("fn {};", &format!("fn {{ {snippet} }};"));
+    let live=authored.replace("core.require(", "if (core.context.credits!=2) { core.system_panic(); }; core.require(");
+    let shared=authored.replace("core.context.credits=core.context.credits +@ 1;", "core.context.credits=bump(core.context.credits);");
+    assert_ne!(authored,live); assert_ne!(authored,shared);
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let baseline=build_with_analysis_erasure(blank,target).unwrap();
+        assert_eq!(build_with_analysis_erasure(&authored,target).unwrap(),baseline);
+        let live=build_with_analysis_erasure(&live,target).unwrap();
+        assert_ne!(live,baseline); assert!(live.contains("contextual"), "{live}");
+        let shared=build_with_analysis_erasure(&shared,target).unwrap();
+        assert_ne!(shared,baseline); assert!(shared.contains("contextual") && shared.contains("call i32"), "{shared}");
+        assert!(!shared.contains("logical"), "{shared}");
     }
 }

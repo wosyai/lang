@@ -3407,17 +3407,23 @@ fn typecheck_scalar_project_with_build_proofs(
     drop(modules);
     let occurrence_typing = if diagnostics.is_empty() {
         record_project_overload_selections(&mut project, &overloads);
-        project
+        let mut erase_contextual = !build_proofs.is_empty();
+        let occurrence_typing = project
             .modules
             .iter_mut()
             .zip(inferences)
             .map(|(module, inference)| {
                 let (callable_outputs, occurrences) = inference.finish();
                 module.resolved_assignment_outputs = callable_outputs;
+                erase_contextual |= !occurrences.runtime_erased_directives.is_empty();
                 analysis_directive::erase_runtime(&mut module.items, &occurrences.runtime_erased_directives);
                 occurrences
             })
-            .collect()
+            .collect();
+        if erase_contextual {
+            analysis_directive::erase_unused_contextual_state(&mut project.modules);
+        }
+        occurrence_typing
     } else {
         drop(inferences);
         Vec::new()

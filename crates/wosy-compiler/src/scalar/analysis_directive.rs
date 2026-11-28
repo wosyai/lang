@@ -165,7 +165,10 @@ fn error(span: ByteSpan, kind: CheckerDirectiveShapeErrorKind) -> CheckerDirecti
 }
 
 
-pub(super) fn is_directive_statement(item: &CstNode) -> bool {
+// Runtime enum match uses a lexical whitelist before scalar preparation.
+// A direct directive or an authored literal-condition empty Unit form needs
+// no primitive local input. The later typed gate authenticates either.
+pub(super) fn is_no_input_prefix_statement(item: &CstNode) -> bool {
     let mut children = item.children();
     let Some(mut node) = children.next() else { return false; };
     if item.kind() != SyntaxKind::BlockItem || children.next().is_some() {
@@ -177,6 +180,16 @@ pub(super) fn is_directive_statement(item: &CstNode) -> bool {
         if children.next().is_some() { return false; }
         node = inner;
     }
+    let empty_block = |node: &CstNode| node.kind() == SyntaxKind::Block && node.children().next().is_none();
+    if node.kind() == SyntaxKind::UnitIfExpr {
+        let mut pieces = node.children();
+        let (Some(condition), Some(body), None) = (pieces.next(), pieces.next(), pieces.next()) else { return false; };
+        if !empty_block(&body) { return false; }
+        // Reuse the canonical expression derivation: never classify an
+        // arbitrary text spelling or accept an effectful Boolean expression.
+        return matches!(derive_expression(&condition), ScalarExpression::Boolean { .. });
+    }
+    if empty_block(&node) { return true; }
     if node.kind() != SyntaxKind::Call { return false; }
     let Some(qualified) = node.children().find(|child| child.kind() == SyntaxKind::QualifiedCall) else { return false; };
     let mut names = qualified.children_with_tokens().filter_map(|child| child.into_token())
@@ -185,73 +198,238 @@ pub(super) fn is_directive_statement(item: &CstNode) -> bool {
         if CheckerOperation::from_member(Some(receiver.text()), name.text()).is_some())
 }
 
+/// All authoritative executable children of the prepared scalar AST.
+/// The parallel value/output rows are deliberately both traversed.
+mod runtime_tree {
+    use super::*;
+
+    pub(super) trait Walk {
+        fn enter_expr(&mut self, _: &mut ScalarExpression) -> bool { true }
+        fn enter_place(&mut self, _: &mut ScalarPlace) -> bool { true }
+        fn enter_binding(&mut self, _: &mut ScalarBinding) -> bool { true }
+        fn enter_assignment(&mut self, _: &mut ScalarAssignment) -> bool { true }
+        fn enter_item(&mut self, _: &mut ScalarBlockItem) {}
+        fn enter_root(&mut self, _: &mut ScalarItem) {}
+
+        fn place(&mut self, p: &mut ScalarPlace) {
+            if !self.enter_place(p) { return; }
+            match p {
+                ScalarPlace::Field { base, .. } => self.place(base),
+                ScalarPlace::Index { base, index, .. } => { self.place(base); self.expr(index); }
+                ScalarPlace::Dereference { pointer, .. } => self.expr(pointer),
+                ScalarPlace::Name { .. } | ScalarPlace::Contextual { .. } => {}
+            }
+        }
+
+        fn expr(&mut self, e: &mut ScalarExpression) {
+            if !self.enter_expr(e) { return; }
+            use ScalarExpression::*;
+            match e {
+                RawAddress { place, .. } | CheckedAddress { place, .. } |
+                Dereference { place, .. } | IndexedRead { place, .. } => self.place(place),
+                StructLiteral { fields, .. } => for field in fields { self.expr(&mut field.value); },
+                ArrayLiteral { elements, .. } | Call { arguments: elements, .. } =>
+                    for element in elements { self.expr(element); },
+                Binary { left, right, .. } => { self.expr(left); self.expr(right); }
+                Unary { operand, .. } | ValueField { receiver: operand, .. } => self.expr(operand),
+                If { condition, then_branch, else_branch, .. } => {
+                    self.expr(condition); self.block(then_branch); self.block(else_branch);
+                }
+                UnitIf { condition, then_branch, .. } => { self.expr(condition); self.block(then_branch); }
+                Block(block) => self.block(block),
+                // RuntimeMatch transports a sealed prepared occurrence, not
+                // expression AST. A type argument only carries type + span.
+                RuntimeMatch(_) | Name { .. } | Contextual { .. } | Member { .. } | Integer { .. } |
+                InvalidInteger { .. } | Float { .. } | InvalidFloat { .. } | Boolean { .. } |
+                Char { .. } | Utf8 { .. } => {}
+            }
+        }
+
+        fn binding(&mut self, binding: &mut ScalarBinding) {
+            if !self.enter_binding(binding) { return; }
+            for receiver in &mut binding.receivers {
+                if let Some(length) = &mut receiver.allocation_length { self.expr(length); }
+            }
+            self.expr(&mut binding.value);
+            for output in &mut binding.output_values { self.expr(&mut output.value); }
+        }
+
+        fn item(&mut self, item: &mut ScalarBlockItem) {
+            self.enter_item(item);
+            match item {
+                ScalarBlockItem::LocalBinding(binding) => self.binding(binding),
+                ScalarBlockItem::Expression(expression) => self.expr(expression),
+                ScalarBlockItem::Assignment(assignment) => {
+                    if !self.enter_assignment(assignment) { return; }
+                    for target in &mut assignment.targets { self.place(&mut target.place); }
+                    self.expr(&mut assignment.value);
+                    for value in &mut assignment.values { self.expr(value); }
+                }
+            }
+        }
+
+        fn block(&mut self, block: &mut ScalarBlock) {
+            for item in &mut block.items { self.item(item); }
+            for output in &mut block.final_output_values { self.expr(&mut output.value); }
+        }
+
+        fn function(&mut self, function: &mut ScalarFunction) {
+            self.block(&mut function.body);
+            for arm in &mut function.overload_arms { self.function(arm); }
+        }
+
+        fn root(&mut self, items: &mut [ScalarItem]) {
+            for root in items {
+                self.enter_root(root);
+                match root {
+                    ScalarItem::Binding(binding) => self.binding(binding),
+                    ScalarItem::Function(function) => self.function(function),
+                    ScalarItem::Executable(item) => self.item(item),
+                    ScalarItem::Namespace(_) | ScalarItem::Extern(_) => {}
+                }
+            }
+        }
+    }
+}
+
+use runtime_tree::Walk;
+
+fn empty_unit(span: ByteSpan) -> ScalarExpression {
+    ScalarExpression::Block(ScalarBlock {
+        items: Vec::new(), terminated_items: Vec::new(), final_output_values: Vec::new(),
+        span, unsafe_context: false,
+    })
+}
+
 pub(super) fn erase_runtime(items: &mut [ScalarItem], checked: &HashSet<*const ScalarExpression>) {
     if checked.is_empty() { return; }
-    fn place(p: &mut ScalarPlace, checked: &HashSet<*const ScalarExpression>) {
-        match p {
-            ScalarPlace::Field { base, .. } => place(base, checked),
-            ScalarPlace::Index { base, index, .. } => { place(base, checked); expr(index, checked); }
-            ScalarPlace::Dereference { pointer, .. } => expr(pointer, checked),
-            ScalarPlace::Name { .. } | ScalarPlace::Contextual { .. } => {}
+    struct Erase<'a>(&'a HashSet<*const ScalarExpression>);
+    impl Walk for Erase<'_> {
+        fn enter_expr(&mut self, expression: &mut ScalarExpression) -> bool {
+            if !self.0.contains(&std::ptr::from_ref(expression)) { return true; }
+            *expression = empty_unit(expression_span(expression));
+            false
         }
     }
-    fn expr(e: &mut ScalarExpression, checked: &HashSet<*const ScalarExpression>) {
-        if checked.contains(&std::ptr::from_ref(e)) {
-            *e = ScalarExpression::Block(ScalarBlock {
-                items: Vec::new(), terminated_items: Vec::new(), final_output_values: Vec::new(),
-                span: expression_span(e), unsafe_context: false,
-            });
-            return;
-        }
-        use ScalarExpression::*;
-        match e {
-            RawAddress { place: p, .. } | CheckedAddress { place: p, .. } |
-            Dereference { place: p, .. } | IndexedRead { place: p, .. } => place(p, checked),
-            StructLiteral { fields, .. } => for field in fields { expr(&mut field.value, checked); },
-            ArrayLiteral { elements, .. } | Call { arguments: elements, .. } =>
-                for element in elements { expr(element, checked); },
-            Binary { left, right, .. } => { expr(left, checked); expr(right, checked); }
-            Unary { operand, .. } | ValueField { receiver: operand, .. } => expr(operand, checked),
-            If { condition, then_branch, else_branch, .. } => {
-                expr(condition, checked); block(then_branch, checked); block(else_branch, checked);
-            }
-            UnitIf { condition, then_branch, .. } => { expr(condition, checked); block(then_branch, checked); }
-            Block(b) => block(b, checked),
-            // RuntimeMatch holds a sealed prepared occurrence, not executable expression nodes.
-            RuntimeMatch(_) | Name { .. } | Contextual { .. } | Member { .. } | Integer { .. } |
-            InvalidInteger { .. } | Float { .. } | InvalidFloat { .. } | Boolean { .. } |
-            Char { .. } | Utf8 { .. } => {}
-        }
-    }
-    fn binding(binding: &mut ScalarBinding, checked: &HashSet<*const ScalarExpression>) {
-        expr(&mut binding.value, checked);
-        for output in &mut binding.output_values { expr(&mut output.value, checked); }
-    }
-    fn item(item: &mut ScalarBlockItem, checked: &HashSet<*const ScalarExpression>) {
-        match item {
-            ScalarBlockItem::LocalBinding(b) => binding(b, checked),
-            ScalarBlockItem::Expression(e) => expr(e, checked),
-            ScalarBlockItem::Assignment(a) => {
-                for target in &mut a.targets { place(&mut target.place, checked); }
-                expr(&mut a.value, checked);
-                for value in &mut a.values { expr(value, checked); }
+    Erase(checked).root(items);
+}
+
+/// Keep authored typing/static-use separate from runtime liveness. After
+/// analysis operands disappear, a private contextual slot need not exist if
+/// every definition is total and there are no runtime reads or address uses.
+/// An unresolved contextual formal can name an enclosing lexical slot; until
+/// such an edge is authenticated no deletion is allowed in that project.
+pub(super) fn erase_unused_contextual_state(modules: &mut [ScalarModule]) {
+    fn total_context_value(expression: &ScalarExpression, slot: Option<&ReferenceBindingId>) -> bool {
+        let mut pending = vec![expression];
+        while let Some(expression) = pending.pop() {
+            match expression {
+                ScalarExpression::Integer { .. } | ScalarExpression::Boolean { .. } => {}
+                ScalarExpression::Contextual { binding, .. } if slot == Some(binding) => {}
+                ScalarExpression::Binary {
+                    operator: BinaryOperator::WrappingAdd | BinaryOperator::BitAnd |
+                        BinaryOperator::BitOr | BinaryOperator::BitXor,
+                    left, right, ..
+                } => pending.extend([left.as_ref(), right.as_ref()]),
+                ScalarExpression::Unary {
+                    operator: UnaryOperator::BitwiseNot | UnaryOperator::LogicalNot,
+                    operand, ..
+                } => pending.push(operand),
+                // Ordinary calls, checked arithmetic, allocation, addresses,
+                // unsafe bodies and runtime control are not total proof-only work.
+                _ => return false,
             }
         }
+        true
     }
-    fn block(b: &mut ScalarBlock, checked: &HashSet<*const ScalarExpression>) {
-        for member in &mut b.items { item(member, checked); }
-        for output in &mut b.final_output_values { expr(&mut output.value, checked); }
+    fn supported_atom(ty: &ScalarType) -> bool {
+        *ty == ScalarType::Bool || typecheck::is_integer_type(ty)
     }
-    fn function(f: &mut ScalarFunction, checked: &HashSet<*const ScalarExpression>) {
-        block(&mut f.body, checked);
-        for arm in &mut f.overload_arms { function(arm, checked); }
+    fn drop_binding(binding: &ScalarBinding) -> Option<&ReferenceBindingId> {
+        let [receiver] = binding.receivers.as_slice() else { return None; };
+        let id = receiver.contextual_storage.as_ref()?;
+        (id.kind == ReferenceBindingKind::Declared && !binding.is_allocation
+            && receiver.allocation_length.is_none()
+            && supported_atom(&receiver.ty)
+            && binding.output_values.len() == 1
+            && total_context_value(&binding.value, None)
+            && total_context_value(&binding.output_values[0].value, None)).then_some(id)
     }
-    for root in items {
-        match root {
-            ScalarItem::Binding(b) => binding(b, checked),
-            ScalarItem::Function(f) => function(f, checked),
-            ScalarItem::Executable(e) => item(e, checked),
-            ScalarItem::Namespace(_) | ScalarItem::Extern(_) => {}
+    fn drop_assignment(assignment: &ScalarAssignment) -> Option<&ReferenceBindingId> {
+        let [target] = assignment.targets.as_slice() else { return None; };
+        let [value] = assignment.values.as_slice() else { return None; };
+        let ScalarPlace::Contextual { binding, ty, .. } = &target.place else { return None; };
+        (binding.kind == ReferenceBindingKind::Declared && supported_atom(ty)
+            && total_context_value(&assignment.value, Some(binding))
+            && total_context_value(value, Some(binding))).then_some(binding)
+    }
+
+    #[derive(Default)]
+    struct Census {
+        candidates: HashSet<ReferenceBindingId>,
+        observed: HashSet<ReferenceBindingId>,
+        inherited: bool,
+    }
+    impl Census {
+        fn observe(&mut self, binding: &ReferenceBindingId) {
+            self.inherited |= binding.kind == ReferenceBindingKind::ContextualFormal;
+            self.observed.insert(binding.clone());
         }
     }
+    impl Walk for Census {
+        fn enter_expr(&mut self, expression: &mut ScalarExpression) -> bool {
+            if let ScalarExpression::Contextual { binding, .. } = expression { self.observe(binding); }
+            true
+        }
+        fn enter_place(&mut self, place: &mut ScalarPlace) -> bool {
+            if let ScalarPlace::Contextual { binding, .. } = place { self.observe(binding); }
+            true
+        }
+        fn enter_binding(&mut self, binding: &mut ScalarBinding) -> bool {
+            if let Some(id) = drop_binding(binding) {
+                self.candidates.insert(id.clone());
+                return false;
+            }
+            // A non-total contextual install keeps the slot even if no
+            // subsequent visible use requires its value.
+            for receiver in &binding.receivers {
+                if let Some(id) = &receiver.contextual_storage { self.observe(id); }
+            }
+            true
+        }
+        fn enter_assignment(&mut self, assignment: &mut ScalarAssignment) -> bool {
+            // This destination is not an observable read, and the admitted
+            // RHS can only mention that same private slot.
+            drop_assignment(assignment).is_none()
+        }
+    }
+
+    let mut census = Census::default();
+    for module in &mut *modules { census.root(&mut module.items); }
+    if census.inherited || census.candidates.is_empty() { return; }
+    census.candidates.retain(|id| !census.observed.contains(id));
+    if census.candidates.is_empty() { return; }
+
+    struct Remove(HashSet<ReferenceBindingId>);
+    impl Walk for Remove {
+        fn enter_root(&mut self, item: &mut ScalarItem) {
+            if let ScalarItem::Binding(binding) = item {
+                if drop_binding(binding).is_some_and(|id| self.0.contains(id)) {
+                    *item = ScalarItem::Executable(ScalarBlockItem::Expression(empty_unit(binding.span)));
+                }
+            }
+        }
+        fn enter_item(&mut self, item: &mut ScalarBlockItem) {
+            let span = match item {
+                ScalarBlockItem::LocalBinding(binding)
+                    if drop_binding(binding).is_some_and(|id| self.0.contains(id)) => binding.span,
+                ScalarBlockItem::Assignment(assignment)
+                    if drop_assignment(assignment).is_some_and(|id| self.0.contains(id)) => assignment.span,
+                _ => return,
+            };
+            *item = ScalarBlockItem::Expression(empty_unit(span));
+        }
+    }
+    let mut removal = Remove(census.candidates);
+    for module in modules { removal.root(&mut module.items); }
 }

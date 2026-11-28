@@ -208,7 +208,7 @@ pub(crate) fn prepare(source: &SourceIdentity, enums: &[ScalarEnum], body: &CstN
             let fail = || diagnostic(source, wosy_syntax::byte_span(&previous),
                 "runtime match initializer requires a prefix of ordinary primitive locals");
             analysis_budget::charge_call_work(work, 1).ok_or_else(|| error("runtime match prefix exceeds analysis limits"))?;
-            if super::analysis_directive::is_directive_statement(&previous) { continue; }
+            if super::analysis_directive::is_no_input_prefix_statement(&previous) { continue; }
             let previous = previous.children().find(|node| node.kind() == SyntaxKind::LocalBinding).ok_or_else(fail)?;
             let receivers = previous.children().find(|node| node.kind() == SyntaxKind::ReceiverList).ok_or_else(fail)?;
             let mut receivers = receivers.children();
@@ -547,10 +547,16 @@ impl Plan {
         let mut prefix = self.prefix.iter();
         let mut work = 0;
         preceding.iter().all(|item| {
-            if let ScalarBlockItem::Expression(expression @ ScalarExpression::Block(block)) = item {
-                return !block.unsafe_context && block.items.is_empty() && block.terminated_items.is_empty()
-                    && block.final_output_values.is_empty()
-                    && nodes.canonical_expression_type(expression) == Some(&ScalarType::Unit);
+            if let ScalarBlockItem::Expression(expression) = item {
+                let no_effects = |block: &ScalarBlock| !block.unsafe_context && block.items.is_empty()
+                    && block.terminated_items.is_empty() && block.final_output_values.is_empty();
+                let empty = match expression {
+                    ScalarExpression::Block(block) => no_effects(block),
+                    ScalarExpression::UnitIf { condition, then_branch, .. } =>
+                        matches!(condition.as_ref(), ScalarExpression::Boolean { .. }) && no_effects(then_branch),
+                    _ => false,
+                };
+                return empty && nodes.canonical_expression_type(expression) == Some(&ScalarType::Unit);
             }
             let Some(input) = prefix.next() else { return false; };
             let ScalarBlockItem::LocalBinding(binding) = item else { return false; };
