@@ -5379,14 +5379,18 @@ fn emit_project_assignment<'ctx, 'module>(
     if let Some(value) = local_callable::replace(context, state, assignment, Some(ProjectCallScope { module, modules }))? {
         return Ok(value);
     }
-    if let Some(element) = projected_owner::replacement_element(state, assignment)? {
+    if let Some((element, field_source)) = projected_owner::replacement_element(state, assignment)? {
         let [target] = assignment.targets.as_slice() else { unreachable!() };
         let [expression] = assignment.values.as_slice() else { unreachable!() };
         let ty = assignment_target_type(state, target).filter(|ty| matches!(ty,
             ScalarType::RuntimeArray { element: actual, .. } if actual.as_ref() == element))
             .ok_or("projected replacement changed its declared array element")?;
-        let value = emit_project_typed_expression(context, state, expression, &ty, module, modules)?;
-        if !projected_owner::replace(context, state, &target.place, expression, &ty, &value)? {
+        // The certified plain member is evaluated directly from its owner
+        // slot. Its erased nominal field does not have a physical address.
+        let value = if field_source { None } else {
+            Some(emit_project_typed_expression(context, state, expression, &ty, module, modules)?)
+        };
+        if !projected_owner::replace(context, state, &target.place, expression, &ty, value.as_ref())? {
             return Err("prepared projected replacement was not installed".into());
         }
         return Ok(EmitValue::Unit);

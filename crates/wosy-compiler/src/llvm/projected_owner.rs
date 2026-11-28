@@ -403,7 +403,7 @@ pub(super) fn literal_member(
 
 pub(super) fn replacement_element<'a>(
     state: &'a EmitState<'_, '_>, assignment: &ScalarAssignment,
-) -> Result<Option<&'a ScalarType>, String> {
+) -> Result<Option<(&'a ScalarType, bool)>, String> {
     let Some(frame) = &state.projected_owner else { return Ok(None); };
     let Some(nodes) = state.body_call_nodes else { return Ok(None); };
     let mut selected = assignment.targets.iter().filter_map(|target|
@@ -412,13 +412,14 @@ pub(super) fn replacement_element<'a>(
     if assignment.targets.len() != 1 || assignment.values.len() != 1 || selected.next().is_some() {
         return Err("selected projected replacement must have one exact target and value".into());
     }
-    frame.plan.elements.get(&replacement.field).map(Some)
+    frame.plan.elements.get(&replacement.field)
+        .map(|element| Some((element, replacement.source_field.is_some())))
         .ok_or("projected replacement lacks exact element type".into())
 }
 
 pub(super) fn replace<'ctx>(
     context: &'ctx Context, state: &mut EmitState<'ctx, '_>, target: &crate::ScalarPlace,
-    rhs: &ScalarExpression, ty: &ScalarType, value: &EmitValue<'ctx>,
+    rhs: &ScalarExpression, ty: &ScalarType, value: Option<&EmitValue<'ctx>>,
 ) -> Result<bool, String> {
     if state.projected_owner.is_none() { return Ok(false); }
     let Some(ordinal) = state.body_call_nodes.and_then(|nodes| nodes.place_ordinal(target)) else { return Ok(false); };
@@ -429,7 +430,9 @@ pub(super) fn replace<'ctx>(
         else { return Err("projected replacement no longer targets its checked field".into()); };
     if field != &replacement.field
         || !matches!(nodes.named_place_root(base), Some(crate::scalar::control::NamedPlaceRootIdentity::Lexical(owner)) if owner == &replacement.owner)
-        || nodes.lexical_expression_binding(rhs) != Some(&replacement.source)
+        || replacement.source_occurrence.is_some_and(|id| nodes.expression_ordinal(rhs) != Some(id))
+        || !matches!(ty, ScalarType::RuntimeArray { element, .. } if
+            state.projected_owner.as_ref().and_then(|frame| frame.plan.elements.get(field)) == Some(element.as_ref()))
     {
         return Err("projected replacement differs from its checked owner and value".into());
     }
@@ -437,12 +440,27 @@ pub(super) fn replace<'ctx>(
     if !frame.replacements.insert(ordinal) { return Err("duplicate projected replacement".into()); }
     let element = frame.plan.elements.get(&replacement.field)
         .ok_or("projected replacement lacks exact element type")?.clone();
-    let next = take_generated(state, &mut frame, &replacement.source, &element)?;
-    if !matches!(value, EmitValue::Basic(BasicValueEnum::PointerValue(backing)) if *backing == next.backing)
-        || !matches!(ty, ScalarType::RuntimeArray { element, .. } if frame.plan.elements.get(&replacement.field) == Some(element.as_ref()))
-    {
-        return Err("projected replacement value lost its generated backing".into());
-    }
+    let next = match replacement.source_field {
+        None => {
+            if nodes.lexical_expression_binding(rhs) != Some(&replacement.source) {
+                return Err("projected replacement lost its exact local binding".into());
+            }
+            let pair = take_generated(state, &mut frame, &replacement.source, &element)?;
+            if !matches!(value, Some(EmitValue::Basic(BasicValueEnum::PointerValue(backing))) if *backing == pair.backing) {
+                return Err("projected replacement value lost its generated backing".into());
+            }
+            pair
+        }
+        Some(field) => {
+            if value.is_some() || nodes.lexical_member(rhs) != Some((&replacement.source, &field))
+                || frame.plan.elements.get(&field) != Some(&element)
+            { return Err("projected replacement lost its exact RHS field".into()); }
+            let from = (replacement.source, field);
+            if !frame.vacant.insert(from.clone()) { return Err("projected RHS field has no live backing".into()); }
+            frame.fields.get(&from).ok_or("projected RHS field lacks its exclusive slot")?
+                .current(context, state)?
+        }
+    };
     let lane = (replacement.owner, replacement.field);
     if frame.vacant.remove(&lane) == replacement.retire_previous {
         return Err("projected replacement disagrees with the checked prior ownership".into());
@@ -570,8 +588,8 @@ pub(super) fn release_root<'ctx>(
     for release in releases {
         let slot = frame.fields.remove(&release)
             .ok_or("root cleanup lacks a selected projected owner")?;
-        let detached = frame.plan.detached_releases.get(&release.1).cloned();
-        let empty = frame.plan.vacant_releases.contains(&release.1);
+        let detached = frame.plan.detached_releases.get(&release).cloned();
+        let empty = frame.plan.vacant_releases.contains(&release);
         let pair = match (frame.vacant.remove(&release), detached, empty) {
             (false, None, false) => slot.current(context, state)?,
             (true, None, true) => continue,
