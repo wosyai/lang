@@ -9,6 +9,7 @@ use super::{
 use wosy_syntax::{ByteSpan, SourceIdentity, SourceSpan};
 
 mod initializer_call_nodes;
+pub(super) mod projected_extents;
 pub(crate) use super::reference::{
     DirectDestinationIdentity, NamedPlaceRootIdentity, PlainNameIdentity,
 };
@@ -62,6 +63,8 @@ pub(crate) struct CallablePointFacts {
     pub(super) local_borrow: Option<Box<super::reference::local_borrow::Sealed>>,
     pub(super) evaluations: HashMap<OccurrenceOrdinal, super::CfgPointId>,
     pub(super) installs: HashMap<OccurrenceOrdinal, FrozenInstall>,
+    pub(super) generated_array_extents: HashMap<super::CfgPointId, GeneratedArrayExtent>,
+    pub(super) projected_array_inputs: HashMap<super::CfgPointId, Vec<ProjectedArrayInput>>,
     pub(super) definitions: HashMap<(BlockOrdinal, usize, usize), BindingDefinition>,
     // None is the explicit detached/unprepared transfer mode.
     pub(super) scope_exit_bindings: Option<HashMap<super::CfgPointId, ScopeExitBindings>>,
@@ -230,6 +233,23 @@ pub(crate) struct ScalarDescriptorInstall {
     pub(crate) call: OccurrenceOrdinal,
     pub(crate) output: usize,
     pub(crate) structure: super::ScalarStructId,
+}
+
+#[derive(Debug)]
+pub(super) struct ProjectedArrayInput {
+    pub(super) field: ScalarStructFieldId,
+    pub(super) expression: OccurrenceOrdinal,
+    pub(super) value: super::CfgPointId,
+    pub(super) transfer: Option<super::CfgPointId>,
+}
+
+// An authored construction and the result of evaluating its count, in one
+// callable. The key is the construction point, not a lexical array binding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct GeneratedArrayExtent {
+    pub(super) construction: OccurrenceOrdinal,
+    pub(super) count: OccurrenceOrdinal,
+    pub(super) evaluated_count: super::CfgPointId,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

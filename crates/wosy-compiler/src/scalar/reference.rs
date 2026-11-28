@@ -2759,8 +2759,21 @@ impl<'a> ReferenceFlowBuilder<'a> {
             }
             ScalarExpression::GeneratedArray { factory, count, .. } => {
                 self.expression_child(factory, scope, parent, OccurrenceEdge::AggregateElement(0))?;
-                self.expression_child(count, scope, parent, OccurrenceEdge::AggregateElement(1))?;
-                self.point(CfgPointKind::Evaluate(expression.clone()), span, scope, BTreeSet::new());
+                let count_ordinal = self.expression_ordinal(parent, OccurrenceEdge::AggregateElement(1));
+                let before_count = self.cursor;
+                self.expression(count, scope, count_ordinal)?;
+                let evaluated_count = self.cursor.filter(|point| Some(*point) != before_count);
+                let construction = self.point(CfgPointKind::Evaluate(expression.clone()), span, scope, BTreeSet::new());
+                if self.capture_call_points
+                    && matches!(calls.structure.checked_types.expressions.get(&ordinal), Some(ScalarType::RuntimeArray { .. }))
+                    && calls.structure.checked_types.expressions.get(&count_ordinal) == Some(&ScalarType::U64)
+                {
+                    if let Some(evaluated_count) = evaluated_count {
+                        self.proof_points.generated_array_extents.insert(construction, super::control::GeneratedArrayExtent {
+                            construction: ordinal, count: count_ordinal, evaluated_count,
+                        });
+                    }
+                }
                 Ok(ReferenceValue::Other)
             }
             ScalarExpression::ArrayLiteral { elements, .. } => {
@@ -2828,6 +2841,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             ScalarExpression::StructLiteral { fields, .. } => {
                 let mut inputs = Vec::new();
                 let mut checked_inputs = Vec::new();
+                let mut projected_inputs = Vec::new();
                 let structure_id = match calls.structure.checked_types.expressions.get(&ordinal) {
                     Some(ScalarType::Struct(id)) => Some(id),
                     _ => None,
@@ -2920,7 +2934,16 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             }
                         }
                     }
+                    let member_value = self.cursor.filter(|point| Some(*point) != before);
                     self.move_value(&field.value, scope, ordinal)?;
+                    if self.capture_call_points && matches!(exact_type, Some(ScalarType::RuntimeArray { .. })) {
+                        if let (Some(member), Some(value)) = (member, member_value) {
+                            let transfer = self.cursor.filter(|&point| point != value);
+                            projected_inputs.push(super::control::ProjectedArrayInput {
+                                field: member.clone(), expression: ordinal, value, transfer,
+                            });
+                        }
+                    }
                 }
                 if let Some(proofs) = ordinary.filter(|proofs| !proofs.is_empty()) {
                     self.aggregate_result.ordinary_fallible_expressions.push((None, proofs));
@@ -2931,6 +2954,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     scope,
                     BTreeSet::new(),
                 );
+                if !projected_inputs.is_empty() {
+                    self.proof_points.projected_array_inputs.insert(literal, projected_inputs);
+                }
                 if !checked_inputs.is_empty() {
                     self.aggregate_facts.receipt_loan_sinks.insert(literal, checked_inputs);
                 }
@@ -20094,4 +20120,144 @@ fn build_function_reference_cfg(
     aggregate.read_formals = builder.aggregate_facts.raw_formals.into_keys().collect();
     aggregate.read_formal_fields = builder.aggregate_facts.read_fields;
     (builder.cfg, errors, builder.proof_points, aggregate, checked_contract_returns)
+}
+
+#[cfg(test)]
+#[test]
+fn projected_extent_preparation_keeps_construction_count_pairs_on_each_incoming_edge() {
+    use super::control::projected_extents::ProjectedExtents;
+    use super::control::{GeneratedArrayExtent, ProjectedArrayInput};
+    use CfgPointKind as K;
+    let source = SourceIdentity::new(
+        "project".into(), "workbench".into(), "src/projected-extent.w".into(), "r1".into(),
+    );
+    for target_layout in [super::ScalarTargetLayout::NATIVE64, super::ScalarTargetLayout::WASM32] {
+        let parsed = crate::parse_source(source.clone(), r#"%%start
+u64(u64) factory = fn(i) { i };
+u64(u64) choose_count = fn(n) { n };
+u64(u64,u64) inspect = fn(first, second) {
+    u64[] old = [factory; choose_count(first)];
+    u64[] new = [factory; choose_count(second)];
+    core.array_len(&old) + core.array_len(&new)
+};
+%%end"#.to_owned(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = crate::prepare_scalar_project_with_access(
+            vec![(super::derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
+            vec![source.clone()], super::ScalarPreparationInputs { target_layout },
+            Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+        ).unwrap_or_else(|failure| panic!("{:?}", failure.diagnostics));
+        let checked = super::analyze_scalar_build(&prepared);
+        assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
+        let result = checked.into_reference_results();
+        let cfg = result.reference_cfg(0, 2, None).expect("inspect CFG");
+        let proof = result.callable_point_facts(0, 2, None).expect("inspect typed occurrences");
+        let mut generated: Vec<_> = proof.generated_array_extents.iter().collect();
+        generated.sort_unstable_by_key(|(construction, _)| **construction);
+        let [(&old_point, &old), (&new_point, &new)] = generated.as_slice() else {
+            panic!("expected two exact evaluated constructions: {generated:?}");
+        };
+        assert_ne!(old.count, new.count);
+        assert_ne!(old.evaluated_count, new.evaluated_count);
+        for (slot, (construction, extent)) in [(old_point, old), (new_point, new)].into_iter().enumerate() {
+            assert!(matches!(cfg.points[construction.0].kind, K::Evaluate(ScalarExpression::GeneratedArray { .. })));
+            let K::Call { output: 0, argument_points, .. } = &cfg.points[extent.evaluated_count.0].kind else {
+                panic!("expected the evaluated choose_count call");
+            };
+            let [argument] = argument_points.as_slice() else { panic!("one exact argument"); };
+            assert!(matches!(&cfg.points[argument.0].kind, K::Read { binding }
+                if proof.formals.get(&slot) == Some(binding)));
+            assert_eq!(proof.evaluations.get(&extent.count), Some(&extent.evaluated_count));
+            assert_eq!(cfg.points[extent.evaluated_count.0].successors, [construction]);
+        }
+
+        // Isolate the CFG algorithm from backend and from broader aggregate
+        // type support. Use the preceding prepared occurrence identities.
+        let span = ByteSpan::new(0, 0);
+        let at = SourceSpan { source: source.clone(), range: span };
+        let binding = |n| ReferenceBindingId {
+            source: source.clone(), function_span: span, declaration_span: ByteSpan::new(n, n + 1),
+            block_span: span, kind: ReferenceBindingKind::Declared,
+        };
+        let staged = binding(1);
+        let local = binding(4);
+        let structure = super::ScalarStructId { source: source.clone(), index: 0 };
+        let field = ScalarStructFieldId { structure: structure.clone(), index: 0 };
+        let sibling = ScalarStructFieldId { structure: structure.clone(), index: 1 };
+        let foreign = ScalarStructFieldId { structure: super::ScalarStructId { source: source.clone(), index: 1 }, index: 0 };
+        let lexical = |name: &str| ScalarPlace::Name { name: name.into(), span };
+        let place = |binding: &ReferenceBindingId, field: Option<&ScalarStructFieldId>| super::ReferencePlaceId {
+            source: source.clone(), function_span: span, declaration_span: binding.declaration_span, block_span: span,
+            binding: binding.clone(), place: lexical("synthetic"),
+            projections: field.into_iter().cloned()
+                .map(|field| ReferencePlaceProjection::Field(ScalarFieldReference::Resolved(field))).collect(),
+        };
+        let point = |id, kind, successors: &[usize]| ReferenceFlowPoint {
+            id: CfgPointId(id), kind, source_span: at.clone(), scope: ReferenceScopeId(0),
+            possible_origins: None, successors: successors.iter().copied().map(CfgPointId).collect(),
+        };
+        let init = |binding: &ReferenceBindingId| K::Bind { binding: binding.clone() };
+        let assign = |field: &ScalarStructFieldId| K::Assign {
+            target: place(&local, Some(field)), rhs_point: CfgPointId(9), previous_origins: BTreeSet::new(),
+            previous_loans: Vec::new(),
+        };
+        let marker = || K::Evaluate(ScalarExpression::Boolean { value: true, span });
+        let mut synthetic = ScalarReferenceCfg {
+            points: vec![
+                point(0, K::Entry, &[1]),
+                point(1, cfg.points[old.evaluated_count.0].kind.clone(), &[2]),
+                point(2, cfg.points[old_point.0].kind.clone(), &[3]),
+                point(3, K::Evaluate(ScalarExpression::StructLiteral { fields: Vec::new(), span }), &[4]),
+                point(4, init(&staged), &[5]),
+                point(5, K::Read { binding: staged.clone() }, &[6]),
+                point(6, K::Move { owner: staged.clone(), place: place(&staged, None), ty: ScalarType::Struct(structure) }, &[7]),
+                point(7, init(&local), &[8, 11]),
+                point(8, cfg.points[new.evaluated_count.0].kind.clone(), &[9]),
+                point(9, cfg.points[new_point.0].kind.clone(), &[10]),
+                point(10, assign(&field), &[12]),
+                point(11, marker(), &[12]),
+                point(12, K::Join, &[13]),
+                point(13, marker(), &[]),
+            ],
+            initial_points: Vec::new(), allocations: BTreeSet::new(), facts: Vec::new(),
+            specialized_policies: Vec::new(), guarded_scalar_allocation: None,
+            observed_runtime_allocations: None, primary_call_points: HashMap::new(),
+            runtime_array_read_sites: HashMap::new(), runtime_array_child_sites: Vec::new(),
+            runtime_array_exclusive_sites: HashMap::new(), runtime_array_field_sites: HashMap::new(),
+        };
+        let mut facts = CallablePointFacts { scope_exit_bindings: Some(HashMap::new()), ..Default::default() };
+        let old = GeneratedArrayExtent { evaluated_count: CfgPointId(1), ..old };
+        let new = GeneratedArrayExtent { evaluated_count: CfgPointId(8), ..new };
+        facts.generated_array_extents.extend([(CfgPointId(2), old), (CfgPointId(9), new)]);
+        facts.evaluations.extend([(old.construction, CfgPointId(2)), (old.count, CfgPointId(1)),
+            (new.construction, CfgPointId(9)), (new.count, CfgPointId(8))]);
+        facts.projected_array_inputs.insert(CfgPointId(3), vec![ProjectedArrayInput {
+            field: field.clone(), expression: old.construction, value: CfgPointId(2), transfer: None,
+        }]);
+        facts.definitions.extend([
+            ((BlockOrdinal(0), 0, 0), BindingDefinition::Initialized { bind: CfgPointId(4), value: CfgPointId(3) }),
+            ((BlockOrdinal(0), 1, 0), BindingDefinition::Initialized { bind: CfgPointId(7), value: CfgPointId(5) }),
+        ]);
+        let fields = std::slice::from_ref(&field);
+        let query = ProjectedExtents::new(&synthetic, &facts).unwrap();
+        let edges = query.incoming(CfgPointId(12), &local, fields).unwrap();
+        assert_eq!(edges.iter().map(|(edge, pair)| (*edge, pair.extent)).collect::<Vec<_>>(), [(CfgPointId(10), new), (CfgPointId(11), old)]);
+        assert!(query.incoming(CfgPointId(13), &local, fields).is_none());
+        assert!(query.incoming(CfgPointId(12), &staged, fields).is_none());
+        assert!(query.incoming(CfgPointId(12), &local, &[foreign.clone()]).is_none());
+
+        synthetic.points[10].kind = assign(&foreign);
+        synthetic.points[8].kind = marker();
+        assert!(ProjectedExtents::new(&synthetic, &facts).unwrap().incoming(CfgPointId(12), &local, fields).is_none());
+        synthetic.points[10].kind = assign(&sibling);
+        let shared = ProjectedExtents::new(&synthetic, &facts).unwrap();
+        let edges = shared.incoming(CfgPointId(12), &local, fields).unwrap();
+        assert!(edges.iter().all(|(_, pair)| pair.extent == old));
+        assert!(shared.incoming(CfgPointId(13), &local, fields).is_some());
+        synthetic.points[11].kind = K::Invalidate {
+            address_point: CfgPointId(6), candidates: Vec::new(), operation: CoreOperationId::Invalidate,
+            address_span: at, inputs: super::InvalidationInputs::Invalidate,
+        };
+        assert!(ProjectedExtents::new(&synthetic, &facts).unwrap().incoming(CfgPointId(12), &local, fields).is_none());
+    }
 }
