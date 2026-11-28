@@ -20246,3 +20246,104 @@ unit(bool,u64,u64,u64,u64,u64) inspect = fn(choose, original_count, left_count, 
         }
     }
 }
+
+#[test]
+fn projected_owner_composes_accesses_and_retirement_across_consecutive_join_moves() {
+    use inkwell::{memory_buffer::MemoryBuffer, values::{CallSiteValue, InstructionOpcode}};
+    let source = SourceIdentity::new(
+        "project".into(), "workbench".into(), "src/projected-owner-composed.w".into(), "r1".into(),
+    );
+    let text = include_str!("../../tests/fixtures/projected-owner-composed.w");
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        for (control, witness) in [
+            ("composed", ""),
+            ("opaque effect", "opaque(first);"),
+            ("independent owner of the same nominal type", "
+    u64[] separate_array = [factory; first];
+    Envelope separate = { .storage = separate_array; .stamp = 7; };
+    u64 unrelated = separate.storage[index];
+    unrelated;"),
+        ] {
+            let text = text.replacen("// RETIREMENT_WITNESS", witness, 1);
+            let parsed = parse_source(source.clone(), text, &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            let prepared = crate::prepare_scalar_project_with_access(
+                vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
+                vec![source.clone()], ScalarPreparationInputs { target_layout },
+                Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+            ).unwrap_or_else(|failure| panic!("{:?}", failure.diagnostics));
+            let mut checked = analyze_scalar_build(&prepared);
+            assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
+            let (item, function) = prepared.project().modules[0].items.iter().enumerate().find_map(|(item, node)| {
+                if let crate::ScalarItem::Function(function) = node {
+                    if function.name == "inspect" { return Some((item, function)); }
+                }
+                None
+            }).expect("composed owning body");
+            let nodes = checked.bind_original_project_body(0, item, function).unwrap();
+            let closed = checked.closed_projected_owner(0, item, &nodes);
+            if !witness.is_empty() {
+                assert!(closed.is_none(), "{control} cannot be merged into the retirement plan");
+                continue;
+            }
+            let closed = closed.expect("sequential typed moves share one exact root retirement");
+            assert_eq!(closed.bindings.len(), 7);
+            assert_eq!(closed.replacements.len(), 2);
+            assert_eq!(closed.accesses.len(), 6);
+            let owners: std::collections::BTreeSet<_> =
+                closed.accesses.values().map(|access| &access.owner).collect();
+            assert_eq!(owners.len(), 4);
+            assert!(owners.contains(&closed.release.0));
+            assert_eq!(closed.bindings.values().filter(|binding| matches!(&binding.kind,
+                crate::scalar::control::EmittableProjectedBinding::Move { .. })).count(), 3);
+            checked.enable_projected_owner_lowering();
+            let ir = emit_scalar_build_project_llvm(&checked).unwrap().to_text();
+            let context = Context::create();
+            let module = context.create_module_from_ir(
+                MemoryBuffer::create_from_memory_range_copy(ir.as_bytes(), "projected consecutive join moves"),
+            ).unwrap();
+            module.verify().unwrap();
+            let symbol = project_function_name(&source, "inspect");
+            let inspect = module.get_function(&symbol).unwrap();
+            let helper = prepared.checked_access().unwrap();
+            let bounds = module.get_function(&project_function_name(&helper.source, &helper.in_extent)).unwrap();
+            let alloc = module.get_function(super::CORE_ALLOC_SYMBOL).unwrap();
+            let free = module.get_function(super::CORE_FREE_SYMBOL).unwrap();
+            let instructions = inspect.get_basic_blocks().into_iter().flat_map(|block|
+                std::iter::successors(block.get_first_instruction(), |instruction| instruction.get_next_instruction()))
+                .collect::<Vec<_>>();
+            let calls = |target| instructions.iter().copied().filter(|&instruction|
+                CallSiteValue::try_from(instruction).ok()
+                    .is_some_and(|call| call.get_called_fn_value() == Some(target))).collect::<Vec<_>>();
+            assert_eq!(calls(alloc).len(), 3);
+            let checks = calls(bounds);
+            let releases = calls(free);
+            assert_eq!(checks.len(), 6);
+            assert_eq!(releases.len(), 3);
+            let mut pair_slot = None;
+            for (call, operand) in checks.into_iter().map(|call| (call, 1))
+                .chain(releases.into_iter().map(|call| (call, 0)))
+            {
+                let part = known_field_operand(call, operand).unwrap().as_instruction_value().unwrap();
+                assert_eq!(part.get_opcode(), InstructionOpcode::ExtractValue);
+                let load = known_field_operand(part, 0).unwrap().as_instruction_value().unwrap();
+                assert_eq!(load.get_opcode(), InstructionOpcode::Load);
+                let slot = known_field_operand(load, 0).unwrap();
+                assert_eq!(*pair_slot.get_or_insert(slot), slot,
+                    "neither checked accesses nor cleanup can jump to an earlier owner slot");
+            }
+            if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
+                let target = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+                let adapter = format!(r#"
+define void @wosy_composed(i32 %one, i32 %two, i64 %first, i64 %second, i64 %third, i64 %origin, i64 %prior, i64 %index, i64 %confirm) {{
+    %choose_one = icmp ne i32 %one, 0
+    %choose_two = icmp ne i32 %two, 0
+    call void @{symbol}(i1 %choose_one, i1 %choose_two, i64 %first, i64 %second, i64 %third, i64 %origin, i64 %prior, i64 %index, i64 %confirm)
+    ret void
+}}
+"#);
+                write_projected_owner_qualification(out, target, "composed", &ir, &adapter);
+            }
+        }
+    }
+}

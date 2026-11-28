@@ -307,6 +307,49 @@ impl<'a> ProjectedExtents<'a> {
         })
     }
 
+    // Follow only exact whole-value binding moves of this nominal struct.
+    // Accesses before and after relocation must all identify the same root
+    // retirement, including a final move with no subsequent access.
+    fn retirement_owner(&self, exit: CfgPointId, field: &ScalarStructFieldId) -> Option<&'a ReferenceBindingId> {
+        use CfgPointKind as K;
+        let leaving = self.facts.scope_exit_bindings.as_ref()?.get(&exit)?;
+        let mut successors = BTreeMap::new();
+        for (&bind, &value) in &self.initialized {
+            let Some(value) = value else { continue; };
+            let Some(moved) = point_of_exact_move(self.cfg, value) else { continue; };
+            let K::Move { owner: source, place, ty: ScalarType::Struct(structure), .. } =
+                &self.cfg.points.get(moved.0)?.kind else { continue; };
+            if structure != &field.structure || !place.projections.is_empty() { continue; }
+            let K::Bind { binding: destination } = &self.cfg.points.get(bind.0)?.kind else { continue; };
+            // This index only nominates the exit binding. closed_lineage
+            // checks the actual frozen install corridor for each reached move.
+            successors.entry(source).and_modify(|entry| *entry = None)
+                .or_insert((source != destination && moved < bind).then_some(destination));
+        }
+
+        let mut terminal = None;
+        let mut memo = BTreeMap::new();
+        for access in self.facts.projected_array_accesses.values() {
+            if &access.field != field { return None; }
+            let mut owner = &access.owner;
+            let mut pending = BTreeSet::new();
+            while let Some(successor) = successors.get(owner) {
+                if let Some(&known) = memo.get(owner) {
+                    owner = known;
+                    break;
+                }
+                if !pending.insert(owner) { return None; }
+                owner = (*successor)?;
+            }
+            if !leaving.contains(owner) || terminal.is_some_and(|existing| existing != owner) {
+                return None;
+            }
+            terminal = Some(owner);
+            memo.extend(pending.into_iter().map(|source| (source, owner)));
+        }
+        terminal
+    }
+
     // Certify a complete ordinary lifecycle for a direct local field.
     // Every use of its owners must be represented by a value transfer or by
     // one of the checked index operations. This is deliberately separate
@@ -314,17 +357,13 @@ impl<'a> ProjectedExtents<'a> {
     pub(in crate::scalar) fn closed_owner(&self, field: &ScalarStructFieldId, element: &ScalarType) -> Option<ClosedProjectedOwner> {
         use CfgPointKind as K;
         use ProjectedOwnerTransition as Transition;
-        let (_, first) = self.facts.projected_array_accesses.iter().next()?;
-        if &first.field != field { return None; }
         let exit = self.cfg.points.last()?.id;
-        if !matches!(self.cfg.points.get(exit.0)?.kind, K::ScopeExit)
-            || !self.facts.scope_exit_bindings.as_ref()?.get(&exit)?.contains(&first.owner)
-        { return None; }
+        if !matches!(self.cfg.points.get(exit.0)?.kind, K::ScopeExit) { return None; }
+        let retired = self.retirement_owner(exit, field)?;
         let fields = std::slice::from_ref(field);
-        let mut roots = vec![Probe::Before(exit, &first.owner, fields)];
+        let mut roots = vec![Probe::Before(exit, retired, fields)];
         let mut accesses = HashMap::new();
-        for (&point, authored) in &self.facts.projected_array_accesses {
-            if authored.owner != first.owner || &authored.field != field { return None; }
+        for &point in self.facts.projected_array_accesses.keys() {
             let access = self.checked_access_shape(point)?;
             roots.push(Probe::Before(point, &access.owner, fields));
             if accesses.insert(access.place.0, EmittableProjectedAccess {
@@ -378,7 +417,7 @@ impl<'a> ProjectedExtents<'a> {
                 _ => {}
             }
         }
-        self.verify_closed_owner_flow(&transitions, exit, &first.owner)?;
+        self.verify_closed_owner_flow(&transitions, exit, retired)?;
         let mut binding_events = HashMap::new();
         for (&(block, item, position), definition) in &self.facts.definitions {
             let bind = match *definition {
@@ -409,7 +448,7 @@ impl<'a> ProjectedExtents<'a> {
             return None;
         }
         Some(ClosedProjectedOwner { bindings: binding_events, replacements, accesses, element: element.clone(),
-            release: (first.owner.clone(), field.clone()) })
+            release: (retired.clone(), field.clone()) })
     }
 
     fn verify_closed_owner_flow(

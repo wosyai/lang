@@ -1,10 +1,13 @@
 typedef unsigned long long u64;
 
 enum { capacity = 16 };
-static _Alignas(64) u64 pool[2][capacity];
+static _Alignas(64) u64 pool[3][capacity];
 static const u64 untouched = 0xbad0cafeULL;
 static unsigned allocations, releases, live, peak, expected_allocations;
-static unsigned counts[2], origin, index, confirm;
+static unsigned counts[3], origin, index, confirm;
+#ifdef COMPOSED
+static u64 expected_cells[3][capacity];
+#endif
 
 static void ensure(int ok) {
     if (!ok) __builtin_trap();
@@ -22,7 +25,9 @@ void __wosy_core_free(void *pointer) {
     ensure(live && releases < allocations && pointer == pool[releases]);
     for (unsigned i = 0; i < capacity; ++i) {
         u64 expected = untouched;
-#ifdef ORDINARY
+#if defined(COMPOSED)
+        expected = expected_cells[releases][i];
+#elif defined(ORDINARY)
         if (i == index) expected = 7;
 #else
         if (i < counts[releases]) {
@@ -45,16 +50,40 @@ static void begin(unsigned first, unsigned second, unsigned count) {
     counts[1] = second;
     expected_allocations = count;
     allocations = releases = live = peak = 0;
-    for (unsigned a = 0; a < 2; ++a)
+    for (unsigned a = 0; a < 3; ++a)
         for (unsigned i = 0; i < capacity; ++i) pool[a][i] = untouched;
 }
 
 static void end(void) {
     ensure(allocations == expected_allocations && releases == allocations && !live);
-    ensure(peak == expected_allocations);
+    ensure(peak == (expected_allocations > 1 ? 2 : 1));
 }
 
-#ifdef ORDINARY
+#ifdef COMPOSED
+extern void wosy_composed(int one, int two, u64 first, u64 second, u64 third,
+                         u64 origin, u64 prior, u64 index, u64 confirm);
+
+static void composed(int one, int two, unsigned first, unsigned second, unsigned third,
+                     unsigned from, unsigned prior, unsigned probe) {
+    unsigned middle = one ? 1 : 0;
+    unsigned final = middle + (unsigned)two;
+    begin(first, one ? second : third, final + 1);
+    counts[2] = third;
+    ensure(from < first && prior < counts[middle] && probe < counts[final] - 1);
+    origin = from;
+    index = counts[final] - 1;
+    confirm = probe;
+    ensure(origin != prior && origin != index && origin != confirm);
+    for (unsigned a = 0; a <= final; ++a)
+        for (unsigned i = 0; i < capacity; ++i)
+            expected_cells[a][i] = i < counts[a] ? i : untouched;
+    expected_cells[middle][prior] = origin;
+    expected_cells[final][index] = origin;
+    expected_cells[final][confirm] = origin;
+    wosy_composed(one, two, first, second, third, origin, prior, index, confirm);
+    end();
+}
+#elif defined(ORDINARY)
 extern u64 wosy_ordinary(u64 count, u64 index);
 #else
 extern void wosy_qualification(int take, u64 first, u64 second, u64 origin, u64 index, u64 confirm);
@@ -72,7 +101,12 @@ static void qualified(int take, unsigned first, unsigned second, unsigned source
 #endif
 
 int check(void) {
-#ifdef ORDINARY
+#ifdef COMPOSED
+    composed(0, 0, 6, 12, 8, 1, 3, 2);
+    composed(0, 1, 9, 7, 4, 2, 5, 1);
+    composed(1, 0, 5, 8, 12, 1, 2, 4);
+    composed(1, 1, 7, 4, 10, 2, 1, 5);
+#elif defined(ORDINARY)
     begin(3, 0, 1);
     index = 2;
     ensure(wosy_ordinary(3, index) == 7);

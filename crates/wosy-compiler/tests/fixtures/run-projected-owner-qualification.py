@@ -1,7 +1,7 @@
 """Run the benign projected-owner IR artifacts with the pinned Linux LLVM tools.
 
 First create an output directory and set WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR
-to it while running the two llvm::tests::projected_owner_ Rust checks. Then pass
+to it while running the llvm::tests::projected_owner_ Rust checks. Then pass
 that directory and the existing .wosy-toolchain directory to this script.
 """
 import os
@@ -24,8 +24,8 @@ def run(*args):
 
 with tempfile.TemporaryDirectory(prefix="projected-owner-", dir=ir_dir) as tmp:
     work = Path(tmp)
-    for row in ("direct", "moved", "ordinary"):
-        flags = ("-DORDINARY",) if row == "ordinary" else ()
+    for row in ("direct", "moved", "ordinary", "composed"):
+        flags = (f"-D{row.upper()}",) if row in ("ordinary", "composed") else ()
         native = work / "check-native"
         run(clang, "-O0", *flags, runtime, ir_dir / f"native64-{row}.ll", "-o", native)
         run(native)
