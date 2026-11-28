@@ -11788,7 +11788,7 @@ fn prepare_mixed_scalar_contextual(
     let [root, ..] = initialization_order.as_slice() else { return Err(ProjectCheck::MissingRoot); };
     let [(context_owner, _), ..] = headers.as_slice() else { return Err(ProjectCheck::Unsupported); };
     let startup_count = initialization_order.len();
-    if startup_count != if context_owner == &catalog.source || configured_root { 2 } else { 3 }
+    if !initialization_order.contains(&catalog.source) || !initialization_order.contains(context_owner)
         || (&catalog.source == root) != configured_root || context_owner == root
         || headers.iter().any(|(owner, _)| owner != context_owner)
     {
@@ -11910,7 +11910,7 @@ fn prepare_configured_ordered_check<const LOCAL_CATALOGS: bool>(
     let configured_root = proofs.iter().find(|(proof, _)| proof.configured_contextual_root).map(|(proof, _)| proof.declarations.source());
     let has_contextual_catalog = proofs.iter().any(|(proof, _)| !proof.contextual_proofs.is_empty());
     if let Some(source) = configured_root {
-        if !LOCAL_CATALOGS || !has_contextual_catalog || startup_count != 2
+        if !LOCAL_CATALOGS || !has_contextual_catalog
             || initialization_order.first() != Some(source)
         {
             return Err(ProjectCheck::Unsupported);
@@ -11918,9 +11918,9 @@ fn prepare_configured_ordered_check<const LOCAL_CATALOGS: bool>(
     }
     let configured_root = configured_root.is_some();
     if LOCAL_CATALOGS && has_contextual_catalog {
-        // All contextual theorems share one typed transport and one ordered
-        // execution. Unrelated and dormant proof modes are not omitted.
-        if !(1..=3).contains(&startup_count) || !dormant.is_empty() {
+        // Transport preparation authenticates every source, namespace edge,
+        // catalog owner and call. Module count is not scope authority.
+        if initialization_order.is_empty() || !dormant.is_empty() {
             return Err(ProjectCheck::Unsupported);
         }
         let mut sources = declarations;
@@ -11936,7 +11936,6 @@ fn prepare_configured_ordered_check<const LOCAL_CATALOGS: bool>(
         if !ordinary.is_empty() {
             return prepare_mixed_scalar_contextual(sources, ordinary, initialization_order, headers, inputs, configured_root);
         }
-        if startup_count > 2 { return Err(ProjectCheck::Unsupported); }
         let (owner, effects, startup_count) = prepare_contextual_check(sources, initialization_order, headers, inputs, false)?;
         return Ok(PreparedConfiguredCheck::Contextual { owner, effects, startup_count });
     }
@@ -12200,7 +12199,7 @@ impl PreparedScalarOrderedCheck {
     pub fn search_startup_with_guarded_context(
         self, cap: std::num::NonZeroUsize,
     ) -> Result<(MainFlowProofReceipt, Option<StartupAuthoredCompletion>), ScalarOrderedCheckerOutcome> {
-        let PreparedConfiguredCheck::Contextual { owner, effects, startup_count: 1 | 2 } = self.owner
+        let PreparedConfiguredCheck::Contextual { owner, effects, .. } = self.owner
             else { return Err(ScalarOrderedCheckerOutcome::Unsupported); };
         run_private_contextual_startup(&owner, effects, self.scope, Some(cap)).map_err(configured_ordered_error)
     }
@@ -12257,9 +12256,9 @@ impl PreparedScalarOrderedCheck {
                 if startup_count != 0 =>
                 run_private_named_after_startup(&owner, self.scope, Some(cap), None)
                     .map(|(report, completion)| (report, Some(completion))).map_err(configured_ordered_error),
-            PreparedConfiguredCheck::Contextual { owner, effects, startup_count: 1 | 2 } =>
+            PreparedConfiguredCheck::Contextual { owner, effects, .. } =>
                 run_private_contextual_startup(&owner, effects, self.scope, Some(cap)).map_err(configured_ordered_error),
-            PreparedConfiguredCheck::Mixed { owner, ordinary_source, headers, startup_count: 2 | 3, configured_root } =>
+            PreparedConfiguredCheck::Mixed { owner, ordinary_source, headers, configured_root, .. } =>
                 run_private_mixed_root_context(&owner, &ordinary_source, headers, self.scope, Some(cap), configured_root)
                     .map(|(report, completion)| (report, Some(completion))).map_err(configured_ordered_error),
             _ => Err(ScalarOrderedCheckerOutcome::Unsupported),
@@ -12274,8 +12273,8 @@ impl PreparedScalarOrderedCheck {
             PreparedConfiguredCheck::Named { owner, startup_count }
                 if *startup_count != 0 =>
                 owner.context.is_none() && owner.proofs.values().any(|catalog| !catalog.definitions.is_empty()),
-            PreparedConfiguredCheck::Contextual { startup_count: 1 | 2, .. }
-                | PreparedConfiguredCheck::Mixed { startup_count: 2 | 3, .. } => true,
+            PreparedConfiguredCheck::Contextual { .. }
+                | PreparedConfiguredCheck::Mixed { .. } => true,
             _ => false,
         }
     }
@@ -12291,9 +12290,9 @@ impl PreparedScalarOrderedCheck {
             PreparedConfiguredCheck::Named { owner, .. } =>
                 run_private_named_after_startup(&owner, self.scope, None, None)
                     .map(|(report, completion)| (report, Some(completion))),
-            PreparedConfiguredCheck::Contextual { owner, effects, startup_count: 1 | 2 } =>
+            PreparedConfiguredCheck::Contextual { owner, effects, .. } =>
                 run_private_contextual_startup(&owner, effects, self.scope, None),
-            PreparedConfiguredCheck::Mixed { owner, ordinary_source, headers, startup_count: 2 | 3, configured_root } =>
+            PreparedConfiguredCheck::Mixed { owner, ordinary_source, headers, configured_root, .. } =>
                 run_private_mixed_root_context(&owner, &ordinary_source, headers, self.scope, None, configured_root)
                     .map(|(report, completion)| (report, Some(completion))),
             _ => return Err(ScalarOrderedCheckerOutcome::Unsupported),
@@ -13550,7 +13549,6 @@ fn run_private_contextual_startup(
 ) -> Result<(MainFlowProofReceipt, Option<StartupAuthoredCompletion>), ProjectCheck> {
     let (project, calls) = prepared.parts();
     let startup_count = project.modules.len();
-    if !(1..=2).contains(&startup_count) { return Err(ProjectCheck::Unsupported); }
     let (root, ordinals) = package_startup_order(project, &project.modules)?;
     let root_ordinal = *ordinals.get(root).ok_or(ProjectCheck::MissingRoot)?;
     let module = project.modules.get(root_ordinal).ok_or(ProjectCheck::MissingRoot)?;
@@ -13757,8 +13755,7 @@ fn run_private_mixed_root_context(
     let startup_count = project.modules.len();
     let (root, ordinals) = package_startup_order(project, &project.modules)?;
     let root_ordinal = *ordinals.get(root).ok_or(ProjectCheck::Unsupported)?;
-    if !(2..=3).contains(&startup_count)
-        || configured_root != (root == ordinary_source)
+    if configured_root != (root == ordinary_source)
         || project.modules.iter().any(|module| module.source.project != root.project || module.source.package != root.package)
     { return Err(ProjectCheck::Unsupported); }
     let Some((context_source, _)) = headers.first() else { return Err(ProjectCheck::Unsupported); };
@@ -37849,12 +37846,17 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
                     if (core.context.credit == 11) { core.context.credit = 2; }");
         assert_ne!(wrong,code);
         for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+            for width in [0usize, 4] {
+            let extras=(0..width).map(|i|source(&format!("src/extra{i}.w"),"wide-mixed-extra")).collect::<Vec<_>>();
+            let imports=(0..width).map(|i|format!("extra{i} = namespace app \"src/extra{i}.w\";")).collect::<Vec<_>>().join("\n");
             let run = |text:&str, scope| {
-                let (_,root) = crate::parse_proof_source(app.clone(),root.clone(),&[]).ok().unwrap();
+                let (_,root) = crate::parse_proof_source(app.clone(),root.replacen("%%start",&format!("%%start\n{imports}"),1),&[]).ok().unwrap();
                 let (_,deck) = crate::parse_configured_proof_source(provider.clone(),text.to_owned(),&[]).ok().unwrap();
                 let edge = ScalarNamespaceBinding { binding: "accounting".into(), target: provider.clone(), span: ByteSpan::new(0,0) };
-                check_loaded_scalar_ordered_local_proof_contexts(Vec::new(),[(deck,Vec::new()),(root,vec![edge])],
-                    vec![app.clone(),provider.clone()],ScalarPreparationInputs { target_layout },scope,Vec::new())
+                let edges=std::iter::once(edge).chain(extras.iter().enumerate().map(|(i,x)|ScalarNamespaceBinding {binding: format!("extra{i}").into(), target:x.clone(),span:ByteSpan::new(0,0)})).collect();
+                let inputs=extras.iter().map(|x|(declarations(x,"%%start unit() idle=fn{}; %%end"),Vec::new())).collect();
+                check_loaded_scalar_ordered_local_proof_contexts(inputs,[(deck,Vec::new()),(root,edges)],
+                    [app.clone(),provider.clone()].into_iter().chain(extras.iter().cloned()).collect(),ScalarPreparationInputs { target_layout },scope,Vec::new())
             };
             for scope in [ScalarCheckerScope::MainFlowOnly,ScalarCheckerScope::CurrentPackage] {
                 let all = run(&code,scope).unwrap();
@@ -37870,6 +37872,7 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
                     assert_eq!(&wrong[failure.call.range.start as usize..failure.call.range.end as usize],"preserve5");
                     assert!(changed.additional_contextual_diagnostics.is_empty());
                 }
+            }
             }
         }
     }
@@ -38577,6 +38580,49 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
         }
         let missing = false_proof.replace("%%end", "unchanged(); %%end");
         assert!(matches!(run(&missing, ScalarCheckerScope::CurrentPackage), Err(ScalarOrderedCheckerOutcome::Unsupported)));
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    fn contextual_startup_scales_with_namespace_owners_not_module_count() {
+        use std::num::NonZeroUsize;
+        let main=source("src/main.w","context-many-namespaces");
+        for count in [1usize, 3, 12] {
+            let extras=(0..count).map(|i| source(&format!("src/n{i}.w"),"context-many-namespaces"))
+                .collect::<Vec<_>>();
+            let mut text=String::from("%%start\n");
+            let mut links=Vec::new();
+            for (i, owner) in extras.iter().enumerate() {
+                let line=format!("n{i} = namespace demo \"n{i}.w\";");
+                let start=text.len() as u32;
+                text.push_str(&line);
+                links.push(ScalarNamespaceBinding {binding:format!("n{i}").into(),target:owner.clone(),
+                    span:ByteSpan::new(start,text.len() as u32)});
+                text.push('\n');
+            }
+            text.push_str(r#"
+                unit() debit=fn{core.context.credit=core.context.credit-1;};
+                unit() entry=fn{u8 core.context.credit=3; debit();};
+                proof spend for debit() -> (null)
+                  ensures (core.context.credit == core.old(core.context.credit) - 1) {}
+                entry();
+            %%end"#);
+            for layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+                for scope in [ScalarCheckerScope::MainFlowOnly,ScalarCheckerScope::CurrentPackage] {
+                    for delta in [1,2] {
+                        let program=text.replace("credit-1;", &format!("credit-{delta};"));
+                        let (_,parsed)=crate::parse_configured_proof_source(main.clone(),program,&[]).ok().unwrap();
+                        let inputs=extras.iter().map(|owner| (declarations(owner,"%%start unit() idle=fn{}; %%end"),Vec::new())).collect();
+                        let order=std::iter::once(main.clone()).chain(extras.iter().cloned()).collect();
+                        let owner=prepare_loaded_scalar_ordered_local_proof_contexts(inputs,[(parsed,links.clone())],
+                            order,ScalarPreparationInputs {target_layout:layout},scope,Vec::new()).unwrap();
+                        let (report,_)=owner.run_private_authored_root(NonZeroUsize::MIN).unwrap();
+                        assert_eq!(report.contextual_diagnostic.is_some(),delta!=1);
+                        assert!(report.directives.is_empty());
+                    }
+                }
+            }
+        }
     }
 
     #[cfg(feature = "internal-checker")]
