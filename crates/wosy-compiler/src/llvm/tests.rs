@@ -20131,3 +20131,118 @@ fn write_projected_owner_qualification(
     )).unwrap().verify().unwrap();
     std::fs::write(std::path::PathBuf::from(out).join(format!("{target}-{row}.ll")), ir).unwrap();
 }
+
+#[test]
+fn projected_owner_retires_original_and_preserves_each_branch_count_across_whole_move() {
+    use inkwell::{memory_buffer::MemoryBuffer, values::{CallSiteValue, InstructionOpcode}};
+    let source = SourceIdentity::new(
+        "project".into(), "workbench".into(), "src/projected-replace-join-move.w".into(), "r1".into(),
+    );
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        for barrier in [false, true] {
+            let barrier_source = if barrier { "opaque(original_count);" } else { "" };
+            let text = format!("%%start
+struct Envelope {{ u64[] storage; u64 stamp; }}
+u64(u64) factory = fn(i) {{ i }};
+u64(u64) opaque = fn(n) {{ n }};
+unit(bool,u64,u64,u64,u64,u64) inspect = fn(choose, original_count, left_count, right_count, index, sentinel) {{
+    u64[] original = [factory; original_count];
+    Envelope staged = {{ .storage = original; .stamp = 7; }};
+    if (choose) {{
+        u64[] left = [factory; left_count];
+        staged.storage = left;
+    }} else {{
+        u64[] right = [factory; right_count];
+        staged.storage = right;
+    }};
+    {barrier_source}
+    Envelope final_owner = staged;
+    final_owner.storage[index] = sentinel;
+    u64 value = final_owner.storage[index];
+    value;
+}};
+%%end");
+            let parsed = parse_source(source.clone(), text, &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            let prepared = crate::prepare_scalar_project_with_access(
+                vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
+                vec![source.clone()], ScalarPreparationInputs { target_layout },
+                Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+            ).unwrap_or_else(|failure| panic!("{:?}", failure.diagnostics));
+            let mut checked = analyze_scalar_build(&prepared);
+            assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
+            let (item, function) = prepared.project().modules[0].items.iter().enumerate().find_map(|(item, node)| {
+                if let crate::ScalarItem::Function(function) = node {
+                    if function.name == "inspect" { return Some((item, function)); }
+                }
+                None
+            }).expect("typed qualification body");
+            let nodes = checked.bind_original_project_body(0, item, function).unwrap();
+            let closed = checked.closed_projected_owner(0, item, &nodes);
+            if barrier {
+                assert!(closed.is_none(), "an opaque suffix cannot authorize the joined owning move");
+                continue;
+            }
+            let closed = closed.expect("typed edge closure includes the displaced original with no prior reads");
+            assert_eq!(closed.bindings.len(), 5);
+            assert_eq!(closed.replacements.len(), 2);
+            assert_eq!(closed.accesses.len(), 2);
+            checked.enable_projected_owner_lowering();
+            let ir = emit_scalar_build_project_llvm(&checked).unwrap().to_text();
+            let context = Context::create();
+            let module = context.create_module_from_ir(
+                MemoryBuffer::create_from_memory_range_copy(ir.as_bytes(), "projected join before move"),
+            ).unwrap();
+            module.verify().unwrap();
+            let inspect = module.get_function(&project_function_name(&source, "inspect")).unwrap();
+            let helper = prepared.checked_access().unwrap();
+            let bounds = module.get_function(&project_function_name(&helper.source, &helper.in_extent)).unwrap();
+            let alloc = module.get_function(super::CORE_ALLOC_SYMBOL).unwrap();
+            let free = module.get_function(super::CORE_FREE_SYMBOL).unwrap();
+            let instructions = inspect.get_basic_blocks().into_iter().flat_map(|block|
+                std::iter::successors(block.get_first_instruction(), |instruction| instruction.get_next_instruction()))
+                .collect::<Vec<_>>();
+            let calls = |target| instructions.iter().copied().filter(|&instruction|
+                CallSiteValue::try_from(instruction).ok()
+                    .is_some_and(|call| call.get_called_fn_value() == Some(target))).collect::<Vec<_>>();
+            let allocations = calls(alloc);
+            assert_eq!(allocations.len(), 3);
+            let mut origins = std::collections::BTreeSet::new();
+            let mut slot = None;
+            for &store in &instructions {
+                if store.get_opcode() != InstructionOpcode::Store { continue; }
+                let Some(pair) = known_field_operand(store, 0).and_then(|value| value.as_instruction_value())
+                    .filter(|instruction| instruction.get_opcode() == InstructionOpcode::InsertValue)
+                else { continue; };
+                let head = known_field_operand(pair, 0).unwrap().as_instruction_value().unwrap();
+                let backing = known_field_operand(head, 1).unwrap().as_instruction_value().unwrap();
+                assert!(allocations.contains(&backing));
+                let count = known_field_operand(pair, 1).unwrap();
+                let size = known_field_operand(backing, 0).unwrap().as_instruction_value().unwrap();
+                assert!(size.get_operands().any(|operand|
+                    operand.and_then(|operand| operand.value()) == Some(count)));
+                let count_slot = known_field_operand(count.as_instruction_value().unwrap(), 0).unwrap();
+                let formal = known_field_stored_value(&instructions, count_slot).unwrap();
+                let origin = (1..=3).find(|&index| inspect.get_nth_param(index) == Some(formal)).unwrap();
+                assert!(origins.insert(origin));
+                let destination = known_field_operand(store, 1).unwrap();
+                assert_eq!(*slot.get_or_insert(destination), destination,
+                    "all predecessors and the later move use one pair slot");
+            }
+            assert_eq!(origins, [1, 2, 3].into_iter().collect());
+            let checks = calls(bounds);
+            assert_eq!(checks.len(), 2);
+            let release_calls = calls(free);
+            assert_eq!(release_calls.len(), 3, "one old-owner retirement per arm, then one final exit");
+            for (call, operand) in checks.into_iter().map(|call| (call, 1))
+                .chain(release_calls.into_iter().map(|call| (call, 0)))
+            {
+                let part = known_field_operand(call, operand).unwrap().as_instruction_value().unwrap();
+                assert_eq!(part.get_opcode(), InstructionOpcode::ExtractValue);
+                let pair = known_field_operand(part, 0).unwrap().as_instruction_value().unwrap();
+                assert_eq!(pair.get_opcode(), InstructionOpcode::Load);
+                assert_eq!(known_field_operand(pair, 0), slot);
+            }
+        }
+    }
+}

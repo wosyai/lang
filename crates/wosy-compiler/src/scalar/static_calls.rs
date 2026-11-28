@@ -545,12 +545,14 @@ fn finish_project_validation(
 
 // Exact source-to-helper handoff. It does not authorize emitting a checked
 // address until lowering also has the actual backing/extent pair.
+#[cfg(test)]
 pub(super) struct ProjectedCheckedIndexBody<'a> {
     nodes: &'a control::CallableBodyCallNodes<'a>,
     evidence: control::projected_extents::ProjectedExtents<'a>,
     helper: &'a CheckedAccessDeclarations,
 }
 
+#[cfg(test)]
 impl<'a> ProjectedCheckedIndexBody<'a> {
     pub(super) fn resolve(
         &self, place: &super::ScalarPlace,
@@ -562,7 +564,7 @@ impl<'a> ProjectedCheckedIndexBody<'a> {
         let ordinal = reference::OccurrenceOrdinal(self.nodes.place_ordinal(place)?);
         let selector = reference::OccurrenceOrdinal(self.nodes.expression_ordinal(index)?);
         let prepared = self.evidence.access_at_place(ordinal)?;
-        (prepared.owner == binding && prepared.field == field && prepared.index == selector)
+        (prepared.place == ordinal && prepared.owner == binding && prepared.field == field && prepared.index == selector)
             .then_some((self.helper, prepared))
     }
 }
@@ -669,6 +671,7 @@ impl<'a> ScalarBuildValidation<'a> {
         self.results.projected_array_extents(module, item, None)?.closed_owner(&selected.id, element)
     }
 
+    #[cfg(test)]
     pub(super) fn projected_checked_index_body<'b>(
         &'b self, module: usize, item: usize, nodes: &'b control::CallableBodyCallNodes<'b>,
     ) -> Option<ProjectedCheckedIndexBody<'b>> {

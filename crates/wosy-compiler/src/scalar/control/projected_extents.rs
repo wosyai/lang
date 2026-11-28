@@ -1,6 +1,8 @@
 //! Private source-preparation evidence. This does not authorize an access or release.
 use super::*;
-use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
+use std::collections::BTreeSet;
+#[cfg(test)]
+use std::{cell::RefCell, rc::Rc};
 use crate::scalar::{CfgPointId, CfgPointKind, ReferenceBindingId, ReferencePlaceId,
     ReferencePlaceProjection, ScalarExpression, ScalarReferenceCfg};
 
@@ -26,12 +28,6 @@ pub(in crate::scalar) enum ProjectedOwnerTransition<'a> {
         destination: OccurrenceOrdinal, rhs: CfgPointId,
         source: &'a ReferenceBindingId, transfer: CfgPointId,
     },
-}
-
-// A source-level event census for the paths whose exact extent was established.
-// Not, by itself, authorization to emit a transfer or register an owner.
-pub(in crate::scalar) struct ProjectedOwnerLineage<'a> {
-    pub(in crate::scalar) transitions: BTreeMap<CfgPointId, ProjectedOwnerTransition<'a>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,12 +65,14 @@ pub(crate) struct ClosedProjectedOwner {
     pub(crate) release: (ReferenceBindingId, ScalarStructFieldId),
 }
 
+#[cfg(test)]
 #[derive(Debug)]
 pub(in crate::scalar) struct ProjectedExtentEdges {
     pub(in crate::scalar) frontier: CfgPointId,
     pub(in crate::scalar) incoming: Rc<[(CfgPointId, PreparedExtent)]>,
 }
 
+#[cfg(test)]
 #[derive(Debug)]
 pub(in crate::scalar) struct PreparedProjectedAccess<'a> {
     pub(in crate::scalar) owner: &'a ReferenceBindingId,
@@ -86,6 +84,7 @@ pub(in crate::scalar) struct PreparedProjectedAccess<'a> {
     pub(in crate::scalar) extents: ProjectedExtentEdges,
 }
 
+#[cfg(test)]
 #[derive(Debug)]
 pub(in crate::scalar) struct PreparedProjectedRelease<'a> {
     pub(in crate::scalar) owner: &'a ReferenceBindingId,
@@ -124,6 +123,7 @@ enum Step<'a> {
     Depends(Dependencies<'a>),
 }
 
+#[cfg(test)]
 #[derive(Default)]
 struct ForwardedExtentCache {
     frontiers: HashMap<CfgPointId, CfgPointId>,
@@ -138,7 +138,9 @@ pub(in crate::scalar) struct ProjectedExtents<'a> {
     predecessors: Vec<Vec<CfgPointId>>,
     initialized: HashMap<CfgPointId, Option<CfgPointId>>,
     installed: HashMap<CfgPointId, Option<(OccurrenceOrdinal, CfgPointId)>>,
+    #[cfg(test)]
     authored_accesses: HashMap<OccurrenceOrdinal, Option<CfgPointId>>,
+    #[cfg(test)]
     forwarded: RefCell<BTreeMap<(ReferenceBindingId, ScalarStructFieldId), ForwardedExtentCache>>,
 }
 
@@ -171,14 +173,21 @@ impl<'a> ProjectedExtents<'a> {
         for (&ordinal, &FrozenInstall { rhs, install }) in &facts.installs {
             installed.entry(install).and_modify(|rhs| *rhs = None).or_insert(Some((ordinal, rhs)));
         }
+        #[cfg(test)]
         let mut authored_accesses = HashMap::new();
+        #[cfg(test)]
         for (&point, access) in &facts.projected_array_accesses {
             authored_accesses.entry(access.place).and_modify(|point| *point = None).or_insert(Some(point));
         }
-        Some(Self { cfg, facts, predecessors, initialized, installed, authored_accesses,
-            forwarded: RefCell::default() })
+        Some(Self { cfg, facts, predecessors, initialized, installed,
+            #[cfg(test)]
+            authored_accesses,
+            #[cfg(test)]
+            forwarded: RefCell::default(),
+        })
     }
 
+    #[cfg(test)]
     pub(in crate::scalar) fn incoming(
         &self, point: CfgPointId, owner: &ReferenceBindingId, fields: &[ScalarStructFieldId],
     ) -> Option<Vec<(CfgPointId, PreparedExtent)>> {
@@ -197,11 +206,20 @@ impl<'a> ProjectedExtents<'a> {
 
     // The selected access obtains the existing evaluated index and the
     // constructor's exact extent; it does not certify index < extent.
+    #[cfg(test)]
     pub(in crate::scalar) fn access_at_place(&self, place: OccurrenceOrdinal) -> Option<PreparedProjectedAccess<'a>> {
         self.access(self.authored_accesses.get(&place).copied().flatten()?)
     }
 
+    #[cfg(test)]
     pub(in crate::scalar) fn access(&self, point: CfgPointId) -> Option<PreparedProjectedAccess<'a>> {
+        let authored = self.checked_access_shape(point)?;
+        let extents = self.forwarded_edges(point, &authored.owner, &authored.field)?;
+        Some(PreparedProjectedAccess { owner: &authored.owner, field: &authored.field, place: authored.place,
+            index: authored.index, evaluated_index: authored.evaluated_index, store_rhs: authored.store_rhs, extents })
+    }
+
+    fn checked_access_shape(&self, point: CfgPointId) -> Option<&'a ProjectedArrayAccess> {
         use CfgPointKind as K;
         let authored = self.facts.projected_array_accesses.get(&point)?;
         let event = self.cfg.points.get(point.0)?;
@@ -220,13 +238,12 @@ impl<'a> ProjectedExtents<'a> {
             || self.facts.evaluations.get(&authored.index) != Some(&authored.evaluated_index)
         { return None; }
         self.install_corridor(authored.evaluated_index, point, &[])?;
-        let extents = self.forwarded_edges(point, &authored.owner, field)?;
-        Some(PreparedProjectedAccess { owner: &authored.owner, field, place: authored.place,
-            index: authored.index, evaluated_index: authored.evaluated_index, store_rhs: authored.store_rhs, extents })
+        Some(authored)
     }
 
     // Retirement is only a candidate for the compiler's existing scope-exit
     // action, not authority to emit a second free or change cleanup ordering.
+    #[cfg(test)]
     pub(in crate::scalar) fn scope_release<'site>(
         &self, exit: CfgPointId, owner: &'site ReferenceBindingId, field: &'site ScalarStructFieldId,
     ) -> Option<PreparedProjectedRelease<'site>> {
@@ -240,6 +257,7 @@ impl<'a> ProjectedExtents<'a> {
     // don't erase the relation between its incoming edge and the extent.
     // Stop at the first event that could change the selected owner, at a
     // split, or before an unknown edge: never infer a frontier by ID alone.
+    #[cfg(test)]
     fn forwarded_edges(
         &self, operation: CfgPointId, owner: &ReferenceBindingId, field: &ScalarStructFieldId,
     ) -> Option<ProjectedExtentEdges> {
@@ -299,24 +317,21 @@ impl<'a> ProjectedExtents<'a> {
         let (_, first) = self.facts.projected_array_accesses.iter().next()?;
         if &first.field != field { return None; }
         let exit = self.cfg.points.last()?.id;
-        let release = self.scope_release(exit, &first.owner, field)?;
-        let mut transitions = self.lineage(&first.owner, field, &release.extents)?.transitions;
-        let mut frontiers = BTreeSet::from([release.extents.frontier]);
+        if !matches!(self.cfg.points.get(exit.0)?.kind, K::ScopeExit)
+            || !self.facts.scope_exit_bindings.as_ref()?.get(&exit)?.contains(&first.owner)
+        { return None; }
+        let fields = std::slice::from_ref(field);
+        let mut roots = vec![Probe::Before(exit, &first.owner, fields)];
         let mut accesses = HashMap::new();
         for (&point, authored) in &self.facts.projected_array_accesses {
             if authored.owner != first.owner || &authored.field != field { return None; }
-            let proof = self.access(point)?;
-            if frontiers.insert(proof.extents.frontier) {
-                for (id, transition) in self.lineage(proof.owner, field, &proof.extents)?.transitions {
-                    if transitions.insert(id, transition.clone()).is_some_and(|old| old != transition) {
-                        return None;
-                    }
-                }
-            }
-            if accesses.insert(proof.place.0, EmittableProjectedAccess {
-                owner: proof.owner.clone(), selector: proof.index.0,
+            let access = self.checked_access_shape(point)?;
+            roots.push(Probe::Before(point, &access.owner, fields));
+            if accesses.insert(access.place.0, EmittableProjectedAccess {
+                owner: access.owner.clone(), selector: access.index.0,
             }).is_some() { return None; }
         }
+        let transitions = self.closed_lineage(roots)?;
 
         let mut owners = BTreeSet::new();
         let mut transfers = BTreeSet::new();
@@ -479,32 +494,64 @@ impl<'a> ProjectedExtents<'a> {
         Some(())
     }
 
-    pub(in crate::scalar) fn lineage<'b>(
-        &'b self, owner: &'b ReferenceBindingId, field: &'b ScalarStructFieldId,
-        edges: &ProjectedExtentEdges,
-    ) -> Option<ProjectedOwnerLineage<'b>> {
-        let mut memo = BTreeMap::new();
+    // Keep joins as predecessor edges, not a merged count or a copied
+    // set of all prior counts. Every explored path must reach a typed
+    // construction; exact transfer events are emitted only once per point.
+    fn closed_lineage<'b>(
+        &'b self, mut pending: Vec<Probe<'b>>,
+    ) -> Option<BTreeMap<CfgPointId, ProjectedOwnerTransition<'b>>> {
+        let mut seen = BTreeSet::new();
         let mut transitions = BTreeMap::new();
-        let fields = std::slice::from_ref(field);
-        for &(edge, extent) in edges.incoming.iter() {
-            if self.resolve(Probe::After(edge, owner, fields), &mut memo)? != extent {
-                return None;
+        let mut crossed_births = BTreeSet::new();
+        while let Some(probe) = pending.pop() {
+            if !seen.insert(probe) { continue; }
+            if let Probe::After(point, owner, fields) = probe {
+                if let [field] = fields {
+                    if self.same_projected_access(point, owner, field, true) {
+                        pending.push(Probe::Before(point, owner, fields));
+                        continue;
+                    }
+                }
+                if matches!(self.cfg.points.get(point.0)?.kind,
+                    CfgPointKind::Evaluate(ScalarExpression::GeneratedArray { .. }))
+                {
+                    // The displaced field remains live while another exact,
+                    // non-escaping owner is constructed. No other effects are
+                    // skipped, and each crossed birth must be in this plan.
+                    let Step::Extent(pair) = self.step(Probe::Value(point, &[]))? else { return None; };
+                    crossed_births.insert(pair.construction);
+                    pending.push(Probe::Before(point, owner, fields));
+                    continue;
+                }
             }
-        }
-        for (probe, extent) in memo {
+            match self.step(probe)? {
+                Step::Extent(_) => {},
+                Step::Depends(dependencies) => pending.extend(dependencies.iter()),
+            }
             let Probe::After(point, owner, fields) = probe else { continue; };
-            let Some(extent) = extent else { return None; };
-            let Some(transition) = self.projected_transition(point, owner, fields, extent)? else { continue; };
+            let Some(transition) = self.projected_transition(point, owner, fields)? else { continue; };
+            // A replacement owns both the new value and the obligation to
+            // retire the exact old field. No later read of the first backing
+            // is needed to discover its origin.
+            if let ProjectedOwnerTransition::FieldReplacement { rhs, .. } = transition {
+                pending.push(Probe::Before(rhs, owner, fields));
+            }
             if transitions.insert(point, transition.clone()).is_some_and(|old| old != transition) {
                 return None;
             }
         }
-        Some(ProjectedOwnerLineage { transitions })
+        for transition in transitions.values() {
+            if let ProjectedOwnerTransition::Construction { pair, .. } = transition {
+                crossed_births.remove(&pair.construction);
+            }
+        }
+        if !crossed_births.is_empty() { return None; }
+        Some(transitions)
     }
 
     fn projected_transition<'b>(
         &'b self, point: CfgPointId, owner: &'b ReferenceBindingId,
-        fields: &'b [ScalarStructFieldId], extent: PreparedExtent,
+        fields: &'b [ScalarStructFieldId],
     ) -> Option<Option<ProjectedOwnerTransition<'b>>> {
         use CfgPointKind as K;
         use ProjectedOwnerTransition as Transition;
@@ -517,9 +564,11 @@ impl<'a> ProjectedExtents<'a> {
             K::Bind { binding } if binding == owner => {
                 let value = self.initialized.get(&point).copied().flatten()?;
                 match fields {
-                    [] if self.facts.generated_array_bindings.get(&point) == Some(&extent.construction)
-                        && value == extent.construction =>
-                        Some(Some(Transition::Construction { owner: binding, pair: extent })),
+                    [] => {
+                        if self.facts.generated_array_bindings.get(&point) != Some(&value) { return None; }
+                        let Step::Extent(pair) = self.step(Probe::Value(value, fields))? else { return None; };
+                        Some(Some(Transition::Construction { owner: binding, pair }))
+                    },
                     [field] => {
                         if let Some(inputs) = self.facts.projected_array_inputs.get(&value) {
                             let input = inputs.iter().find(|input| &input.field == field)?;
@@ -549,6 +598,7 @@ impl<'a> ProjectedExtents<'a> {
         }
     }
 
+    #[cfg(test)]
     fn resolve<'b>(
         &'b self, probe: Probe<'b>, memo: &mut BTreeMap<Probe<'b>, Option<PreparedExtent>>,
     ) -> Option<PreparedExtent> {
@@ -644,6 +694,7 @@ impl<'a> ProjectedExtents<'a> {
                         || self.facts.evaluations.get(&input.expression) != Some(&input.value)
                         || point_of_exact_move(self.cfg, input.value) != input.transfer
                     { return None; }
+                    if input.value >= value { return None; }
                     self.install_corridor(input.value, value, inputs)?;
                     return one(Probe::Value(input.value, &fields[1..]));
                 }
