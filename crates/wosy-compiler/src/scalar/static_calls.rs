@@ -570,7 +570,6 @@ impl<'a> ProjectedCheckedIndexBody<'a> {
 }
 
 pub struct ScalarBuildValidation<'a> {
-    #[cfg(test)]
     projected_owner_lowering: bool,
     prepared: &'a PreparedScalarProject,
     results: reference::ProjectReferenceResults,
@@ -634,16 +633,12 @@ impl<'a> ScalarBuildValidation<'a> {
             .bind_body_with_proof(module, item, None, &function.body, proof)
     }
 
-    #[cfg(test)]
-    pub(crate) fn enable_projected_owner_lowering(&mut self) {
-        self.projected_owner_lowering = true;
+    pub(crate) fn projected_owner_lowering_enabled(&self) -> bool {
+        self.projected_owner_lowering
     }
 
-    pub(crate) fn projected_owner_lowering_enabled(&self) -> bool {
-        #[cfg(test)]
-        { self.projected_owner_lowering }
-        #[cfg(not(test))]
-        { false }
+    pub(crate) fn needs_projected_borrow_caller(&self, module: usize, item: usize) -> bool {
+        self.private_runtime_reads.projected.contains_key(&(module, item, None))
     }
 
     pub(crate) fn closed_projected_owner(
@@ -728,12 +723,12 @@ pub(super) fn projected_fields(
 }
 
 #[cfg(test)]
-pub(crate) fn analyze_scalar_build_projected(prepared: &PreparedScalarProject) -> ScalarBuildValidation<'_> {
-    analyze_scalar_build_mode(prepared, true)
+pub(crate) fn analyze_scalar_build_without_projected(prepared: &PreparedScalarProject) -> ScalarBuildValidation<'_> {
+    analyze_scalar_build_mode(prepared, false)
 }
 
 pub fn analyze_scalar_build(prepared: &PreparedScalarProject) -> ScalarBuildValidation<'_> {
-    analyze_scalar_build_mode(prepared, false)
+    analyze_scalar_build_mode(prepared, prepared.checked_access().is_some())
 }
 
 fn analyze_scalar_build_mode(
@@ -750,7 +745,6 @@ fn analyze_scalar_build_mode(
     let diagnostics = results.errors().iter().chain(&pending_errors)
         .map(ReferenceAnalysisError::diagnostic).collect();
     ScalarBuildValidation {
-        #[cfg(test)]
         projected_owner_lowering: projected_owners,
         prepared,
         results,

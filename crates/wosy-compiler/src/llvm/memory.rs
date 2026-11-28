@@ -1194,6 +1194,21 @@ fn byte_layout_field_pointer<'ctx>(
         .map_err(builder_error)
 }
 
+fn materialized_field_offset(
+    state: &EmitState<'_, '_>, field: &crate::scalar::ScalarStructField,
+) -> Result<u64, String> {
+    let layout = state.layouts.field(&field.id)
+        .ok_or_else(|| format!("LLVM struct field {} has no valid layout", field.id.index))?;
+    // An erased array field has no bytes in the ordinary aggregate. Closed
+    // owner/descriptor routes handle the backing instead of this raw address.
+    if matches!(field.ty, ScalarType::RuntimeArray { .. })
+        && layout.layout.as_ref().is_none_or(|stored| stored.size == 0)
+    {
+        return Err("erased runtime array field requires a prepared ownership route".into());
+    }
+    layout.offset.ok_or_else(|| format!("LLVM struct field {} has no valid offset", field.id.index))
+}
+
 pub(super) fn resolved_field_pointer<'ctx>(
     context: &'ctx Context,
     state: &EmitState<'ctx, '_>,
@@ -1206,11 +1221,7 @@ pub(super) fn resolved_field_pointer<'ctx>(
         .get(field.index)
         .filter(|candidate| candidate.id == *field)
         .ok_or_else(|| format!("unknown LLVM struct field {}", field.index))?;
-    let offset = state
-        .layouts
-        .field(field)
-        .and_then(|result| result.offset)
-        .ok_or_else(|| format!("LLVM struct field {} has no valid offset", field.index))?;
+    let offset = materialized_field_offset(state, resolved)?;
     byte_layout_field_pointer(context, state, base, offset, resolved.name.as_str())
 }
 
@@ -1486,11 +1497,7 @@ pub(super) fn write_struct_literal<'ctx, 'module>(
         // A selected runtime field has a private pair slot, not bytes in the
         // nominal aggregate. Other physical fields use their ordinary layout.
         let PreparedStructMember::Value(value) = member else { continue; };
-        let offset = state
-            .layouts
-            .field(&field.id)
-            .and_then(|result| result.offset)
-            .ok_or_else(|| format!("LLVM struct field {} has no valid offset", field.id.index))?;
+        let offset = materialized_field_offset(state, field)?;
         let pointer =
             byte_layout_field_pointer(context, state, destination, offset, field.name.as_str())?;
         store_value(context, state, pointer, &field.ty, value)?;

@@ -5568,4 +5568,4 @@ mod project_static_tests;
 mod standalone_static_tests;
 
 #[cfg(test)]
-pub(crate) use static_calls::analyze_scalar_build_projected;
+pub(crate) use static_calls::analyze_scalar_build_without_projected;

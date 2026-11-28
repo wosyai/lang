@@ -19964,9 +19964,9 @@ fn projected_owner_checked_lowering_keeps_one_pair_for_access_and_lexical_cleanu
                 vec![source.clone()], ScalarPreparationInputs { target_layout: layout },
                 Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
             ).unwrap_or_else(|failure| panic!("{:?}", failure.diagnostics));
-            let mut checked = analyze_scalar_build(&prepared);
+            let checked = analyze_scalar_build(&prepared);
             assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
-            checked.enable_projected_owner_lowering();
+
             let partition = emit_scalar_build_project_llvm(&checked).expect("closed projected checked lowering");
             let context = Context::create();
             let ir = partition.to_text();
@@ -20096,9 +20096,9 @@ fn projected_owner_checked_plain_result_load_precedes_exact_cleanup() {
             vec![source.clone()], ScalarPreparationInputs { target_layout },
             Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
         ).unwrap_or_else(|failure| panic!("{:?}", failure.diagnostics));
-        let mut checked = analyze_scalar_build(&prepared);
+        let checked = analyze_scalar_build(&prepared);
         assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
-        checked.enable_projected_owner_lowering();
+
         let ir = emit_scalar_build_project_llvm(&checked).unwrap().into_text();
         let context = Context::create();
         let module = context.create_module_from_ir(
@@ -20127,7 +20127,7 @@ fn projected_owner_checked_plain_result_load_precedes_exact_cleanup() {
 }
 
 #[test]
-fn projected_owner_opt_in_keeps_nonselected_checked_index_lowering_unchanged() {
+fn projected_owner_keeps_nonselected_checked_index_lowering_unchanged() {
     let source = SourceIdentity::new(
         "project".into(), "workbench".into(), "src/nonprojected-checked-lowering.w".into(), "r1".into(),
     );
@@ -20146,12 +20146,12 @@ u64(u64,u64) observe = fn(count,index) {
             vec![source.clone()], ScalarPreparationInputs { target_layout },
             Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
         ).unwrap_or_else(|failure| panic!("{:?}", failure.diagnostics));
-        let mut checked = analyze_scalar_build(&prepared);
+        let checked = analyze_scalar_build(&prepared);
         assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
-        let baseline = emit_scalar_build_project_llvm(&checked).unwrap().into_text();
-        checked.enable_projected_owner_lowering();
-        let with_opt_in = emit_scalar_build_project_llvm(&checked).unwrap().into_text();
-        assert_eq!(with_opt_in, baseline);
+        let legacy = crate::scalar::analyze_scalar_build_without_projected(&prepared);
+        let baseline = emit_scalar_build_project_llvm(&legacy).unwrap().into_text();
+        let actual = emit_scalar_build_project_llvm(&checked).unwrap().into_text();
+        assert_eq!(actual, baseline);
         if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
             let target = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
             let observe = project_function_name(&source, "observe");
@@ -20161,7 +20161,7 @@ define i64 @wosy_ordinary(i64 %count, i64 %index) {{
     ret i64 %value
 }}
 "#);
-            write_projected_owner_qualification(out, target, "ordinary", &with_opt_in, &adapter);
+            write_projected_owner_qualification(out, target, "ordinary", &actual, &adapter);
         }
     }
 }
@@ -20216,7 +20216,7 @@ unit(bool,u64,u64,u64,u64,u64) inspect = fn(choose, original_count, left_count, 
                 vec![source.clone()], ScalarPreparationInputs { target_layout },
                 Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
             ).unwrap_or_else(|failure| panic!("{:?}", failure.diagnostics));
-            let mut checked = analyze_scalar_build(&prepared);
+            let checked = analyze_scalar_build(&prepared);
             assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
             let (item, function) = prepared.project().modules[0].items.iter().enumerate().find_map(|(item, node)| {
                 if let crate::ScalarItem::Function(function) = node {
@@ -20228,13 +20228,16 @@ unit(bool,u64,u64,u64,u64,u64) inspect = fn(choose, original_count, left_count, 
             let closed = checked.closed_projected_owner(0, item, &nodes);
             if barrier {
                 assert!(closed.is_none(), "an opaque suffix cannot authorize the joined owning move");
+                let error = emit_scalar_build_project_llvm(&checked)
+                    .expect_err("an unsupported route must not emit a memory access");
+                assert_eq!(error, "erased runtime array field requires a prepared ownership route");
                 continue;
             }
             let closed = closed.expect("typed edge closure includes the displaced original with no prior reads");
             assert_eq!(closed.bindings.len(), 5);
             assert_eq!(closed.replacements.len(), 2);
             assert_eq!(closed.accesses.len(), 2);
-            checked.enable_projected_owner_lowering();
+
             let ir = emit_scalar_build_project_llvm(&checked).unwrap().to_text();
             let context = Context::create();
             let module = context.create_module_from_ir(
@@ -20319,7 +20322,7 @@ fn projected_owner_composes_accesses_and_retirement_across_consecutive_join_move
                 vec![source.clone()], ScalarPreparationInputs { target_layout },
                 Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
             ).unwrap_or_else(|failure| panic!("{:?}", failure.diagnostics));
-            let mut checked = analyze_scalar_build(&prepared);
+            let checked = analyze_scalar_build(&prepared);
             assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
             let (item, function) = prepared.project().modules[0].items.iter().enumerate().find_map(|(item, node)| {
                 if let crate::ScalarItem::Function(function) = node {
@@ -20343,7 +20346,7 @@ fn projected_owner_composes_accesses_and_retirement_across_consecutive_join_move
             assert!(owners.contains(&closed.releases[0].0));
             assert_eq!(closed.bindings.values().flatten().filter(|binding| matches!(&binding.kind,
                 crate::scalar::control::EmittableProjectedBinding::Move { .. })).count(), 3);
-            checked.enable_projected_owner_lowering();
+
             let ir = emit_scalar_build_project_llvm(&checked).unwrap().to_text();
             let context = Context::create();
             let module = context.create_module_from_ir(
@@ -20428,7 +20431,7 @@ unit(u64,u64,u64) inspect")
                 Err(failure) => panic!("{:?}", failure.diagnostics),
             };
             assert!(has_extent_refusal(analyze_scalar_build(&prepared).diagnostics()), "not enabled in ordinary builds");
-            let checked = crate::scalar::analyze_scalar_build_projected(&prepared);
+            let checked = analyze_scalar_build(&prepared);
             if !sealed {
                 assert!(has_extent_refusal(checked.diagnostics()), "unsealed worker cannot acquire the private ABI");
                 continue;
@@ -20528,10 +20531,10 @@ fn projected_owner_worker_only_observations_end_before_move_and_reanchor_retirem
                 vec![source.clone()], ScalarPreparationInputs { target_layout: layout },
                 Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
             ).unwrap_or_else(|failure| panic!("{control}: {:?}", failure.diagnostics));
-            let ordinarily = analyze_scalar_build(&prepared);
+            let ordinarily = crate::scalar::analyze_scalar_build_without_projected(&prepared);
             let extent_refusal = |diagnostic: &crate::Diagnostic| diagnostic.message
                 == "checked runtime array write requires the extent of the dereferenced backing";
-            let opt_in = crate::scalar::analyze_scalar_build_projected(&prepared);
+            let opt_in = analyze_scalar_build(&prepared);
             if control != "selected" {
                 if control == "overlap" {
                     assert!(opt_in.diagnostics().iter().flat_map(|diagnostic| &diagnostic.labels)
@@ -20652,7 +20655,7 @@ unit(*!(u64[]),u64,u64) _walk = fn(view,index,value) { (*view)[index] = value; }
         );
         let diagnostics = match result {
             Err(failure) => failure.diagnostics.clone(),
-            Ok(prepared) => crate::scalar::analyze_scalar_build_projected(&prepared).diagnostics().to_vec(),
+            Ok(prepared) => analyze_scalar_build(&prepared).diagnostics().to_vec(),
         };
         assert!(diagnostics.iter().any(|diagnostic| diagnostic.message == "unknown module member"
             || diagnostic.message == "unknown callable name"), "{diagnostics:?}");
@@ -20686,7 +20689,7 @@ u64(bool,u64,u64,u64) inspect = fn(change,left_count,right_count,index) {
             vec![source.clone()], ScalarPreparationInputs { target_layout },
             Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
         ).unwrap_or_else(|failure| panic!("{:?}", failure.diagnostics));
-        let mut checked = analyze_scalar_build(&prepared);
+        let checked = analyze_scalar_build(&prepared);
         let (item, function) = prepared.project().modules[0].items.iter().enumerate().find_map(|(item, node)| {
             let crate::ScalarItem::Function(function) = node else { return None; };
             (function.name == "inspect").then_some((item, function))
@@ -20699,7 +20702,7 @@ u64(bool,u64,u64,u64) inspect = fn(change,left_count,right_count,index) {
         assert!(owner.detached_releases.is_empty());
         assert_eq!(owner.replacements.len(), 2);
         assert!(owner.replacements.values().all(|event| event.field == filled.1 && event.retire_previous));
-        checked.enable_projected_owner_lowering();
+
         let ir = emit_scalar_build_project_llvm(&checked).unwrap().into_text();
         let context = Context::create();
         let module = context.create_module_from_ir(
@@ -20782,7 +20785,7 @@ fn projected_owner_keeps_same_type_sibling_fields_independent_across_join_move_a
                 vec![source.clone()], ScalarPreparationInputs { target_layout: layout },
                 Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
             ).unwrap_or_else(|failure| panic!("{:?}", failure.diagnostics));
-            let checked = crate::scalar::analyze_scalar_build_projected(&prepared);
+            let checked = analyze_scalar_build(&prepared);
             if row == "conflict" {
                 assert!(checked.diagnostics().iter().flat_map(|diagnostic| &diagnostic.labels)
                     .any(|label| label.message == "origin of conflicting place or loan"), "{:?}", checked.diagnostics());
@@ -20971,9 +20974,14 @@ u64[](u64) _make = fn(count) {
             vec![source.clone()], ScalarPreparationInputs { target_layout },
             Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
         ).unwrap_or_else(|failure| panic!("{:?}", failure.diagnostics));
-        let checked = crate::scalar::analyze_scalar_build_projected(&prepared);
+        let checked = analyze_scalar_build(&prepared);
         assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
-        let ir = emit_scalar_build_project_llvm(&checked).unwrap().to_text();
+        let ir = if target_layout == ScalarTargetLayout::WASM32 {
+            let exports = BTreeMap::from([("wosy_public_observe".to_owned(), "observe".to_owned())]);
+            crate::emit_scalar_build_wasm_root_exports_artifact_llvm(&checked, &source, &exports).unwrap().to_text()
+        } else {
+            crate::emit_scalar_build_project_artifact_llvm(&checked).unwrap().to_text()
+        };
         let context = Context::create();
         let module = context.create_module_from_ir(
             MemoryBuffer::create_from_memory_range_copy(ir.as_bytes(), "projected standard fallible"),
@@ -21000,7 +21008,12 @@ u64[](u64) _make = fn(count) {
             producer.get_type().get_return_type().unwrap().into_struct_type().const_zero());
         if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
             let target = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
-            let symbol = name("observe");
+            let symbol = if target_layout == ScalarTargetLayout::WASM32 {
+                let exported = module.get_function("wosy_public_observe").unwrap();
+                assert_eq!(exported.get_type(), caller.get_type());
+                assert_eq!(calls(exported, caller), 1);
+                "wosy_public_observe".to_owned()
+            } else { name("observe") };
             let adapter = format!(r#"
 define i64 @wosy_ordinary_fallible(i64 %count, i64 %start) {{
     %value = call i64 @{symbol}(i64 %count, i64 %start)
@@ -21045,9 +21058,9 @@ fn projected_owner_returns_detached_backing_and_extent_to_exact_ordinary_receive
                 vec![source.clone()], ScalarPreparationInputs { target_layout: layout },
                 Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
             ).unwrap_or_else(|failure| panic!("{:?}", failure.diagnostics));
-            let mut checked = analyze_scalar_build(&prepared);
+            let checked = analyze_scalar_build(&prepared);
             assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
-            checked.enable_projected_owner_lowering();
+
             let emitted = emit_scalar_build_project_llvm(&checked);
             if fallible {
                 let error = match emitted {

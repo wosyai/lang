@@ -1873,6 +1873,11 @@ fn emit_project_llvm<'a>(
                     .filter(|plan| plan.elements.values().all(memory::ordinary_scalar_storage)),
             _ => None,
         };
+        if projected.is_none() && (aggregate.is_some_and(|body| body.projected_array_return.is_some())
+            || (original && arm.is_none() && project_build.is_some_and(|build| build.needs_projected_borrow_caller(ordinal, item))))
+        {
+            return Err("prepared projected ownership cannot share an incompatible lowering route".into());
+        }
         emit_project_function(
             prepared_render,
             aggregate,
