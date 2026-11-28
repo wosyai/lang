@@ -184,6 +184,44 @@ impl GitDirectory {
         platform::mkdir(&self.file, name, 0o777)
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn create_private_file(&self, name: &Path) -> io::Result<File> {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::ffi::OsStrExt;
+        one_component(name)?;
+        let name = CString::new(name.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
+        // SAFETY: the held directory and C basename are live; an initial file
+        // must be created exclusively, never reopened or followed.
+        let fd = unsafe {
+            libc::openat(self.file.as_raw_fd(), name.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o666 as libc::mode_t)
+        };
+        if fd < 0 { Err(io::Error::last_os_error()) } else {
+            // SAFETY: openat created a fresh descriptor that we own.
+            Ok(unsafe { File::from_raw_fd(fd) })
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn unlink_private_file(&self, name: &Path) -> io::Result<()> {
+        use std::ffi::CString;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        one_component(name)?;
+        let name = CString::new(name.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
+        // SAFETY: unlinkat receives a held directory and a single basename.
+        // It cannot traverse a symlink or remove a directory with flags zero.
+        if unsafe { libc::unlinkat(self.file.as_raw_fd(), name.as_ptr(), 0) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
     pub(super) fn mkdir_private(&self, name: &Path) -> io::Result<()> {
         one_component(name)?;
         platform::mkdir(&self.file, name, 0o700)
@@ -200,6 +238,23 @@ impl GitDirectory {
             return windows_backend::checked_held_path(&self.file);
         }
         platform::descriptor_path(&self.file)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn enter_in(&self, command: &mut Command) {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::process::CommandExt;
+        let held = self.file.clone();
+        // SAFETY: the closure retains an open fd as long as the Command.
+        // fchdir is async-signal-safe. Neither host cwd nor path lookup is used.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fchdir(held.as_raw_fd()) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
     }
 
     pub(super) fn inherit_in(&self, command: &mut Command) -> io::Result<()> {
@@ -467,4 +522,42 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod descriptor_command_tests {
+    use super::*;
+
+    #[test]
+    fn child_cwd_tracks_the_held_directory_across_ordinary_move() {
+        let tmp = std::env::temp_dir().join(format!("wosy-command-cwd-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir(&tmp).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(tmp.clone());
+        let original = tmp.join("original");
+        let moved = tmp.join("moved");
+        std::fs::create_dir(&original).unwrap();
+        std::fs::write(original.join("name"), "held").unwrap();
+        let directory = GitDirectory::new(File::open(&original).unwrap()).unwrap();
+        let mut read = Command::new("/bin/cat");
+        directory.enter_in(&mut read);
+        std::fs::rename(&original, &moved).unwrap();
+        std::fs::create_dir(&original).unwrap();
+        std::fs::write(original.join("name"), "replacement").unwrap();
+        let output = read.arg("name").output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"held");
+
+        use std::io::Write;
+        let file_name = Path::new("created");
+        directory.create_private_file(file_name).unwrap().write_all(b"written to held").unwrap();
+        assert_eq!(directory.create_private_file(file_name).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(moved.join(file_name)).unwrap(), b"written to held");
+        assert!(!original.join(file_name).exists());
+    }
 }

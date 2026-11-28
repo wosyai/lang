@@ -295,11 +295,12 @@ fn publish_metadata(
     let live = &project.directory;
     let stage_dir = &stage.handle;
     let stage_text = |name: &Path, target: &Path, text: &str| -> Result<(), String> {
-        let path = stage.path.join(name);
-        fs::write(&path, text).map_err(|error| format!("cannot stage {}: {error}", target.display()))?;
+        use std::io::Write;
+        let mut file = stage.create_new(name).map_err(|error| format!("cannot stage {}: {error}", target.display()))?;
+        file.write_all(text.as_bytes()).map_err(|error| format!("cannot stage {}: {error}", target.display()))?;
         if let Some(old) = live.source(target)? {
             let permissions = old.metadata().map_err(|error| error.to_string())?.permissions();
-            fs::set_permissions(path, permissions).map_err(|error| format!("cannot preserve {} permissions: {error}", target.display()))?;
+            file.set_permissions(permissions).map_err(|error| format!("cannot preserve {} permissions: {error}", target.display()))?;
         }
         Ok(())
     };
