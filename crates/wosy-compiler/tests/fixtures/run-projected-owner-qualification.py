@@ -11,7 +11,7 @@ import sys
 import tempfile
 
 ir_dir, toolchain = (Path(arg).resolve(strict=True) for arg in sys.argv[1:3])
-runtime = Path(__file__).with_name("projected-owner-qualification.c").resolve(strict=True)
+fixtures = Path(__file__).resolve(strict=True).parent
 llvm = toolchain / "llvm/usr"
 clang = llvm / "bin/clang-18"
 link = llvm / "bin/wasm-ld-18"
@@ -24,9 +24,11 @@ def run(*args):
 
 with tempfile.TemporaryDirectory(prefix="projected-owner-", dir=ir_dir) as tmp:
     work = Path(tmp)
-    for row in ("direct", "moved", "ordinary", "composed", "recursive", "loan-only", "two-fields", "partial", "branch-partial"):
+    for row in ("direct", "moved", "ordinary", "composed", "recursive", "loan-only", "two-fields", "partial", "branch-partial", "ordinary-fallible"):
         mode = "two-fields" if row in ("partial", "branch-partial") else row
-        flags = ("-D" + mode.upper().replace("-", "_"),) if mode not in ("direct", "moved") else ()
+        runtime = fixtures / ("ordinary-fallible-returned-array.c" if row == "ordinary-fallible"
+                              else "projected-owner-qualification.c")
+        flags = ("-D" + mode.upper().replace("-", "_"),) if mode not in ("direct", "moved", "ordinary-fallible") else ()
         native = work / "check-native"
         run(clang, "-O0", *flags, runtime, ir_dir / f"native64-{row}.ll", "-o", native)
         run(native)

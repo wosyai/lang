@@ -20733,3 +20733,69 @@ define void @wosy_two_fields(i32 %change, i64 %left, i64 %right, i64 %new, i64 %
         }
     }
 }
+
+#[test]
+fn projected_owner_ordinary_fallible_result_computes_checked_index_and_retires_once() {
+    use inkwell::{memory_buffer::MemoryBuffer, values::{CallSiteValue, InstructionOpcode}};
+    let source = SourceIdentity::new(
+        "project".into(), "workbench".into(), "src/ordinary-fallible-returned-array.w".into(), "r1".into(),
+    );
+    let text = include_str!("../../tests/fixtures/ordinary-fallible-returned-array.w");
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let parsed = parse_source(source.clone(), text.to_owned(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = crate::prepare_scalar_project_with_access(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
+            vec![source.clone()], ScalarPreparationInputs { target_layout: layout },
+            Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+        ).unwrap_or_else(|failure| panic!("{:?}", failure.diagnostics));
+        // Exercise the ordinary checked build, not the projected opt-in path.
+        let checked = analyze_scalar_build(&prepared);
+        assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
+        let selection = prepared.checked_access().unwrap();
+        let ir = emit_scalar_build_project_llvm(&checked).unwrap().to_text();
+        let context = Context::create();
+        let module = context.create_module_from_ir(
+            MemoryBuffer::create_from_memory_range_copy(ir.as_bytes(), "ordinary fallible computed extent"),
+        ).unwrap();
+        module.verify().unwrap();
+        let symbol = project_function_name(&source, "observe");
+        let observe = module.get_function(&symbol).unwrap();
+        let helper = module.get_function(&project_function_name(&selection.source, &selection.in_extent)).unwrap();
+        let free = module.get_function(super::CORE_FREE_SYMBOL).unwrap();
+        let instructions = observe.get_basic_blocks().into_iter().flat_map(|block|
+            std::iter::successors(block.get_first_instruction(), |instruction| instruction.get_next_instruction()))
+            .collect::<Vec<_>>();
+        let calls = |target| -> Vec<_> { instructions.iter().copied().filter(|&instruction|
+            CallSiteValue::try_from(instruction).ok()
+                .is_some_and(|call| call.get_called_fn_value() == Some(target))).collect() };
+        let guards = calls(helper);
+        assert_eq!(guards.len(), 2, "one shipped guard per checked store and read");
+        assert_eq!(calls(free).len(), 1, "cleanup is a single presence-guarded action");
+        for guard in guards {
+            let address = std::iter::successors(guard.get_next_instruction(), |instruction| instruction.get_next_instruction())
+                .find(|instruction| instruction.get_opcode() == InstructionOpcode::GetElementPtr)
+                .expect("checked address comes after the guard");
+            let selector = known_field_operand(guard, 0).unwrap();
+            assert_eq!(selector.into_int_value().get_type().get_bit_width(), 64);
+            let used = known_field_operand(address, 1).unwrap();
+            if layout == ScalarTargetLayout::WASM32 {
+                let narrowed = used.as_instruction_value().unwrap();
+                assert_eq!(narrowed.get_opcode(), InstructionOpcode::Trunc);
+                assert_eq!(known_field_operand(narrowed, 0), Some(selector));
+            } else {
+                assert_eq!(used, selector);
+            }
+        }
+        if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
+            let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+            let adapter = format!(r#"
+define i64 @wosy_ordinary_fallible(i64 %count, i64 %start) {{
+    %value = call i64 @{symbol}(i64 %count, i64 %start)
+    ret i64 %value
+}}
+"#);
+            write_projected_owner_qualification(out, target, "ordinary-fallible", &ir, &adapter);
+        }
+    }
+}
