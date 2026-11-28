@@ -24,8 +24,8 @@ def run(*args):
 
 with tempfile.TemporaryDirectory(prefix="projected-owner-", dir=ir_dir) as tmp:
     work = Path(tmp)
-    for row in ("direct", "moved", "ordinary", "composed", "recursive"):
-        flags = (f"-D{row.upper()}",) if row in ("ordinary", "composed", "recursive") else ()
+    for row in ("direct", "moved", "ordinary", "composed", "recursive", "loan-only"):
+        flags = ("-D" + row.upper().replace("-", "_"),) if row not in ("direct", "moved") else ()
         native = work / "check-native"
         run(clang, "-O0", *flags, runtime, ir_dir / f"native64-{row}.ll", "-o", native)
         run(native)

@@ -20445,3 +20445,161 @@ define void @wosy_recursive(i64 %count, i64 %index, i64 %remaining) {{
         }
     }
 }
+
+#[test]
+fn projected_owner_worker_only_observations_end_before_move_and_reanchor_retirement() {
+    use inkwell::{memory_buffer::MemoryBuffer, values::{CallSiteValue, InstructionOpcode}};
+    let source = SourceIdentity::new(
+        "project".into(), "workbench".into(), "src/projected-owner-call-only.w".into(), "r1".into(),
+    );
+    let text = include_str!("../../tests/fixtures/projected-owner-call-only.w");
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        for (control, authored) in [
+            ("selected", text.to_owned()),
+            ("opaque", text.replace("struct Envelope", "u64(u64) opaque = fn(n) { n };
+struct Envelope")
+                .replace("// BETWEEN_LOANS", "opaque(count);")),
+            ("overlap", text.replace("// BEFORE_FIRST_LOAN", "*!(u64[]) overlap = &!original.storage;")
+                .replace("// BETWEEN_LOANS", "_walk(overlap,first,first_steps);")),
+            ("independent", text.replace("// BETWEEN_LOANS", "
+    u64[] another = [factory; count];
+    Envelope separate = { .storage = another; .stamp = 7; };
+    _walk(&!separate.storage,second,second_steps);")),
+        ] {
+            let parsed = parse_source(source.clone(), authored, &[]);
+            assert!(parsed.diagnostics.is_empty(), "{control}: {:?}", parsed.diagnostics);
+            let prepared = crate::prepare_scalar_project_with_access(
+                vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
+                vec![source.clone()], ScalarPreparationInputs { target_layout: layout },
+                Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+            ).unwrap_or_else(|failure| panic!("{control}: {:?}", failure.diagnostics));
+            let ordinarily = analyze_scalar_build(&prepared);
+            let extent_refusal = |diagnostic: &crate::Diagnostic| diagnostic.message
+                == "checked runtime array write requires the extent of the dereferenced backing";
+            let opt_in = crate::scalar::analyze_scalar_build_projected(&prepared);
+            if control != "selected" {
+                if control == "overlap" {
+                    assert!(opt_in.diagnostics().iter().flat_map(|diagnostic| &diagnostic.labels)
+                        .any(|label| label.message == "origin of conflicting place or loan"), "{:?}", opt_in.diagnostics());
+                } else {
+                    assert!(opt_in.diagnostics().iter().any(extent_refusal), "{control}: {:?}", opt_in.diagnostics());
+                }
+                continue;
+            }
+            assert!(ordinarily.diagnostics().iter().any(extent_refusal));
+            assert!(opt_in.diagnostics().is_empty(), "{:?}", opt_in.diagnostics());
+            let ir = emit_scalar_build_project_llvm(&opt_in).unwrap().to_text();
+            let symbol = |name| project_function_name(&source, name);
+            let context = Context::create();
+            let module = context.create_module_from_ir(
+                MemoryBuffer::create_from_memory_range_copy(ir.as_bytes(), "projected call-only ownership"),
+            ).unwrap();
+            module.verify().unwrap();
+            let worker = module.get_function(&symbol("_walk")).unwrap();
+            let free = module.get_function(super::CORE_FREE_SYMBOL).unwrap();
+            let alloc = module.get_function(super::CORE_ALLOC_SYMBOL).unwrap();
+            for (name, count) in [("single", 1), ("twice", 2)] {
+                let (item, function) = prepared.project().modules[0].items.iter().enumerate().find_map(|(item, node)| {
+                    if let ScalarItem::Function(function) = node {
+                        if function.name == name { return Some((item, function)); }
+                    }
+                    None
+                }).unwrap();
+                let nodes = opt_in.bind_original_project_body(0, item, function).unwrap();
+                let owner = opt_in.closed_projected_owner(0, item, &nodes).expect("loan-only retirement authority");
+                assert!(owner.accesses.is_empty());
+                assert_eq!(owner.borrows.len(), count);
+                let last = owner.borrows.values().max_by_key(|loan| loan.invocation).unwrap();
+                assert_eq!(last.owner, owner.release.0);
+                if count == 2 {
+                    assert_eq!(owner.borrows.values().map(|loan| &loan.owner)
+                        .collect::<std::collections::BTreeSet<_>>().len(), 2);
+                }
+                let caller = module.get_function(&symbol(name)).unwrap();
+                let instructions: Vec<_> = caller.get_basic_blocks().into_iter().flat_map(|block|
+                    std::iter::successors(block.get_first_instruction(), |inst| inst.get_next_instruction()))
+                    .collect();
+                let calls = |target| -> Vec<_> { instructions.iter().copied().filter(|&instruction|
+                    CallSiteValue::try_from(instruction).ok()
+                        .is_some_and(|call| call.get_called_fn_value() == Some(target))).collect() };
+                let [retirement] = calls(free).try_into().unwrap();
+                let backing = known_field_operand(retirement, 0).unwrap().as_instruction_value().unwrap();
+                let retired_pair = known_field_operand(backing, 0).unwrap().as_instruction_value().unwrap();
+                let slot = known_field_operand(retired_pair, 0).unwrap();
+                assert_eq!(calls(alloc).len(), 1);
+                let loans = calls(worker);
+                assert_eq!(loans.len(), count);
+                for call in loans {
+                    let argument = known_field_operand(call, 0).unwrap().as_instruction_value().unwrap();
+                    let extent = known_field_operand(argument, 1).unwrap().as_instruction_value().unwrap();
+                    let load = known_field_operand(extent, 0).unwrap().as_instruction_value().unwrap();
+                    assert_eq!(load.get_opcode(), InstructionOpcode::Load);
+                    assert_eq!(known_field_operand(load, 0), Some(slot));
+                    assert!(instructions.iter().position(|inst| *inst == call).unwrap()
+                        < instructions.iter().position(|inst| *inst == retirement).unwrap());
+                }
+            }
+            if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
+                let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+                let single = symbol("single");
+                let twice = symbol("twice");
+                let adapter = format!(r#"
+define void @wosy_one_loan(i64 %count, i64 %i, i64 %steps) {{
+    call void @{single}(i64 %count, i64 %i, i64 %steps)
+    ret void
+}}
+define void @wosy_two_loans(i64 %count, i64 %i, i64 %steps, i64 %j, i64 %more) {{
+    call void @{twice}(i64 %count, i64 %i, i64 %steps, i64 %j, i64 %more)
+    ret void
+}}
+"#);
+                write_projected_owner_qualification(out, target, "loan-only", &ir, &adapter);
+            }
+        }
+    }
+}
+
+#[test]
+fn projected_owner_worker_transport_does_not_export_module_private_callable() {
+    let caller = SourceIdentity::new(
+        "project".into(), "workbench".into(), "src/main.w".into(), "r1".into(),
+    );
+    let implementation = SourceIdentity::new(
+        "project".into(), "workbench".into(), "src/helper.w".into(), "r1".into(),
+    );
+    let main = "%%start
+helper = namespace package \"src/helper.w\";
+struct Envelope { u64[] storage; u64 stamp; }
+u64(u64) factory = fn(index) { index };
+unit(u64,u64,u64) inspect = fn(count,index,steps) {
+    u64[] backing = [factory; count];
+    Envelope original = { .storage = backing; .stamp = 7; };
+    helper._walk(&!original.storage,index,steps);
+};
+%%end";
+    let helper = "%%start
+unit(*!(u64[]),u64,u64) _walk = fn(view,index,value) { (*view)[index] = value; };
+%%end";
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let declarations = |source: &SourceIdentity, text: &str| {
+            let parsed = parse_source(source.clone(), text.to_owned(), &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            derive_scalar_declarations_from_cst(parsed.result.canonical_cst())
+        };
+        let root = declarations(&caller, main);
+        let bindings = root.namespaces().map(|namespace| ScalarNamespaceBinding {
+            binding: namespace.binding.clone(), target: implementation.clone(), span: namespace.binding_span,
+        }).collect();
+        let result = crate::prepare_scalar_project_with_access(
+            vec![(root, bindings), (declarations(&implementation, helper), Vec::new())],
+            vec![caller.clone(), implementation.clone()], ScalarPreparationInputs { target_layout },
+            Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+        );
+        let diagnostics = match result {
+            Err(failure) => failure.diagnostics.clone(),
+            Ok(prepared) => crate::scalar::analyze_scalar_build_projected(&prepared).diagnostics().to_vec(),
+        };
+        assert!(diagnostics.iter().any(|diagnostic| diagnostic.message == "unknown module member"
+            || diagnostic.message == "unknown callable name"), "{diagnostics:?}");
+    }
+}

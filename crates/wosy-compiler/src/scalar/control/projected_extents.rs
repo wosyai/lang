@@ -321,7 +321,10 @@ impl<'a> ProjectedExtents<'a> {
     // Follow only exact whole-value binding moves of this nominal struct.
     // Accesses before and after relocation must all identify the same root
     // retirement, including a final move with no subsequent access.
-    fn retirement_owner(&self, exit: CfgPointId, field: &ScalarStructFieldId) -> Option<&'a ReferenceBindingId> {
+    fn retirement_owner<'b>(
+        &'b self, exit: CfgPointId, field: &ScalarStructFieldId,
+        anchors: impl IntoIterator<Item = &'b ReferenceBindingId>,
+    ) -> Option<&'b ReferenceBindingId> {
         use CfgPointKind as K;
         let leaving = self.facts.scope_exit_bindings.as_ref()?.get(&exit)?;
         let mut successors = BTreeMap::new();
@@ -340,9 +343,7 @@ impl<'a> ProjectedExtents<'a> {
 
         let mut terminal = None;
         let mut memo = BTreeMap::new();
-        for access in self.facts.projected_array_accesses.values() {
-            if &access.field != field { return None; }
-            let mut owner = &access.owner;
+        for mut owner in anchors {
             let mut pending = BTreeSet::new();
             while let Some(successor) = successors.get(owner) {
                 if let Some(&known) = memo.get(owner) {
@@ -377,12 +378,14 @@ impl<'a> ProjectedExtents<'a> {
         use ProjectedOwnerTransition as Transition;
         let exit = self.cfg.points.last()?.id;
         if !matches!(self.cfg.points.get(exit.0)?.kind, K::ScopeExit) { return None; }
-        let retired = self.retirement_owner(exit, field)?;
         let fields = std::slice::from_ref(field);
-        let mut roots = vec![Probe::Before(exit, retired, fields)];
+        let mut roots = Vec::new();
+        let mut anchors = Vec::new();
         let mut accesses = HashMap::new();
         for &point in self.facts.projected_array_accesses.keys() {
             let access = self.checked_access_shape(point)?;
+            if &access.field != field { return None; }
+            anchors.push(&access.owner);
             roots.push(Probe::Before(point, &access.owner, fields));
             if accesses.insert(access.place.0, EmittableProjectedAccess {
                 owner: access.owner.clone(), selector: access.index.0,
@@ -400,8 +403,11 @@ impl<'a> ProjectedExtents<'a> {
                         if argument_points.first() == Some(&borrow.issuance))
                 || !neutral_effects.insert(borrow.issuance) || !neutral_effects.insert(borrow.invocation)
             { return None; }
+            anchors.push(&borrow.owner);
             roots.push(Probe::Before(borrow.issuance, &borrow.owner, fields));
         }
+        let retired = self.retirement_owner(exit, field, anchors)?;
+        roots.push(Probe::Before(exit, retired, fields));
         let transitions = self.closed_lineage(roots, &neutral_effects)?;
 
         let mut owners = BTreeSet::new();
@@ -480,8 +486,9 @@ impl<'a> ProjectedExtents<'a> {
         if binding_events.len() + replacements.len() != transitions.len() {
             return None;
         }
-        Some(ClosedProjectedOwner { bindings: binding_events, replacements, accesses, borrows, element: element.clone(),
-            release: (retired.clone(), field.clone()) })
+        let release = (retired.clone(), field.clone());
+        Some(ClosedProjectedOwner { bindings: binding_events, replacements, accesses, borrows,
+            element: element.clone(), release })
     }
 
     fn verify_closed_owner_flow(
@@ -495,6 +502,7 @@ impl<'a> ProjectedExtents<'a> {
         struct Live<'a> {
             owners: BTreeMap<&'a ReferenceBindingId, bool>,
             pending: std::collections::BTreeSet<CfgPointId>,
+            loan_until: Option<CfgPointId>,
         }
         let mut moves = BTreeMap::new();
         for transition in transitions.values() {
@@ -506,19 +514,20 @@ impl<'a> ProjectedExtents<'a> {
             };
             if moves.insert(transfer, (source, projected)).is_some() { return None; }
         }
-        let loan_owners: HashMap<_, _> = borrows.values().flat_map(|borrow| [
-            (borrow.issuance, &borrow.owner), (borrow.invocation, &borrow.owner),
-        ]).collect();
+        let loan_starts: HashMap<_, _> = borrows.values().map(|borrow| (borrow.issuance, borrow)).collect();
+        let loan_ends: BTreeSet<_> = borrows.values().map(|borrow| borrow.invocation).collect();
         let mut entries = vec![None; self.cfg.points.len()];
         *entries.first_mut()? = Some(Live::default());
         for point in &self.cfg.points {
             let mut live = entries.get_mut(point.id.0)?.take()?;
             if let Some((source, projected)) = moves.get(&point.id) {
+                if live.loan_until.is_some() { return None; }
                 if live.owners.remove(source) != Some(*projected) || !live.pending.insert(point.id) {
                     return None;
                 }
             }
             if let Some(transition) = transitions.get(&point.id) {
+                if live.loan_until.is_some() { return None; }
                 match transition {
                     Transition::Construction { owner, .. } => {
                         if live.owners.insert(owner, false).is_some() { return None; }
@@ -537,13 +546,17 @@ impl<'a> ProjectedExtents<'a> {
                 }
             }
             if let Some(access) = self.facts.projected_array_accesses.get(&point.id) {
-                if live.owners.get(&access.owner) != Some(&true) { return None; }
+                if live.loan_until.is_some() || live.owners.get(&access.owner) != Some(&true) { return None; }
             }
-            if let Some(owner) = loan_owners.get(&point.id) {
-                if live.owners.get(*owner) != Some(&true) { return None; }
+            if let Some(borrow) = loan_starts.get(&point.id) {
+                if !live.pending.is_empty() || live.owners.get(&borrow.owner) != Some(&true)
+                    || live.loan_until.replace(borrow.invocation).is_some()
+                { return None; }
             }
+            if loan_ends.contains(&point.id) && live.loan_until.take() != Some(point.id) { return None; }
+            if live.loan_until.is_some() && point.successors.len() != 1 { return None; }
             if matches!(point.kind, K::ScopeExit) {
-                if !live.pending.is_empty() { return None; }
+                if !live.pending.is_empty() || live.loan_until.is_some() { return None; }
                 if point.id == release && live.owners.remove(released_owner) != Some(true) {
                     return None;
                 }

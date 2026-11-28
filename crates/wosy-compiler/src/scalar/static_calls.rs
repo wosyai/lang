@@ -658,11 +658,11 @@ impl<'a> ScalarBuildValidation<'a> {
         { return None; }
         let ScalarType::Callable { outputs, .. } = &function.signature else { return None; };
         if !matches!(outputs.outputs.as_slice(), [output] if output.ty == ScalarType::Unit) { return None; }
-        let facts = self.results.callable_point_facts(module, item, None)?;
-        let access = facts.projected_array_accesses.values().next()?;
         if let Some(owner) = self.private_runtime_reads.projected.get(&(module, item, None)) {
             return Some(owner.clone());
         }
+        let facts = self.results.callable_point_facts(module, item, None)?;
+        let access = facts.projected_array_accesses.values().next()?;
         let (field, element) = projected_field_and_element(&self.prepared.project, &access.field)?;
         self.results.projected_array_extents(module, item, None)?.closed_owner(field, element)
     }

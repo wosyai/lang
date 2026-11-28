@@ -5,7 +5,7 @@ static _Alignas(64) u64 pool[3][capacity];
 static const u64 untouched = 0xbad0cafeULL;
 static unsigned allocations, releases, live, peak, expected_allocations;
 static unsigned counts[3], origin, index, confirm;
-#if defined(COMPOSED) || defined(RECURSIVE)
+#if defined(COMPOSED) || defined(RECURSIVE) || defined(LOAN_ONLY)
 static u64 expected_cells[3][capacity];
 #endif
 
@@ -25,7 +25,7 @@ void __wosy_core_free(void *pointer) {
     ensure(live && releases < allocations && pointer == pool[releases]);
     for (unsigned i = 0; i < capacity; ++i) {
         u64 expected = untouched;
-#if defined(COMPOSED) || defined(RECURSIVE)
+#if defined(COMPOSED) || defined(RECURSIVE) || defined(LOAN_ONLY)
         expected = expected_cells[releases][i];
 #elif defined(ORDINARY)
         if (i == index) expected = 7;
@@ -59,7 +59,31 @@ static void end(void) {
     ensure(peak == (expected_allocations > 1 ? 2 : 1));
 }
 
-#ifdef RECURSIVE
+#ifdef LOAN_ONLY
+extern void wosy_one_loan(u64 count, u64 index, u64 steps);
+extern void wosy_two_loans(u64 count, u64 first, u64 first_steps, u64 second, u64 second_steps);
+
+static void expect_loan(unsigned count, unsigned start, unsigned steps) {
+    ensure(start < count && steps <= count - start);
+    for (unsigned i = 0; i < steps; ++i)
+        expected_cells[0][start + i] = steps - i;
+}
+
+static void loan_only(unsigned count, unsigned first, unsigned first_steps,
+                      unsigned second, unsigned second_steps, int doubled) {
+    begin(count, 0, 1);
+    for (unsigned i = 0; i < capacity; ++i)
+        expected_cells[0][i] = i < count ? i : untouched;
+    expect_loan(count, first, first_steps);
+    if (doubled) {
+        expect_loan(count, second, second_steps);
+        wosy_two_loans(count, first, first_steps, second, second_steps);
+    } else {
+        wosy_one_loan(count, first, first_steps);
+    }
+    end();
+}
+#elif defined(RECURSIVE)
 extern void wosy_recursive(u64 count, u64 index, u64 remaining);
 
 static void recursive(unsigned count, unsigned start, unsigned steps) {
@@ -115,7 +139,14 @@ static void qualified(int take, unsigned first, unsigned second, unsigned source
 #endif
 
 int check(void) {
-#ifdef RECURSIVE
+#ifdef LOAN_ONLY
+    loan_only(5, 1, 0, 0, 0, 0);
+    loan_only(7, 6, 1, 0, 0, 0);
+    loan_only(9, 6, 3, 0, 0, 0);
+    loan_only(12, 1, 2, 9, 3, 1);
+    loan_only(8, 5, 3, 1, 0, 1);
+    loan_only(10, 2, 0, 6, 4, 1);
+#elif defined(RECURSIVE)
     recursive(5, 2, 0);
     recursive(7, 6, 1);
     recursive(9, 6, 3);
