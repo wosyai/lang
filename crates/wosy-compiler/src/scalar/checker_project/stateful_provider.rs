@@ -37,7 +37,9 @@ impl Place {
                 .then(|| Self { declaration:declaration.clone(), selectors, ty:ty.clone(),field:Some(field.clone()) });
         }
         let checked=observed_f32_array::typed_provider_place(body,site,ty)?;
-        if !matches!(ty,ScalarType::I32|ScalarType::F32|ScalarType::F64|ScalarType::U16|ScalarType::U8) || &checked.declaration.source!=owner { return None; }
+        if !(matches!(ty,ScalarType::F32|ScalarType::F64)
+            || is_integer_type(ty) && (checked.selectors.len()==1 || matches!(ty,ScalarType::I32|ScalarType::U16|ScalarType::U8)))
+            || &checked.declaration.source!=owner { return None; }
         Some(Self { declaration:checked.declaration.clone(),selectors:checked.selectors,ty:ty.clone(),field:None })
     }
 
@@ -78,6 +80,7 @@ enum Task {
     Not,
     Negate(ScalarType),
     NegateF32,
+    NegateF64,
     Requirement(OccurrenceOrdinal),
     Branch(OccurrenceOrdinal,BlockOrdinal,Option<BlockOrdinal>,Output),
     Short(OccurrenceOrdinal,bool,OccurrenceOrdinal),
@@ -111,6 +114,16 @@ fn ordinary_binary(op:&BinaryOperator,l:ExactValue,r:ExactValue) -> Option<Exact
                 return Some(Boolean(relation.accepts(f32::from_bits(l.0).partial_cmp(&f32::from_bits(r.0))?)));
             }
             Some(F32(l.binary(op,r)?))
+        }
+        (F64(l),F64(r)) => {
+            use super::ranked_float::Atom;
+            let (left,right) = (Atom::Double(l),Atom::Double(r));
+            if !left.finite() || !right.finite() { return None; }
+            if let Some(relation) = IntegerRelation::from_operator(op) {
+                return Some(Boolean(relation.accepts(left.compare(right)?)));
+            }
+            let Atom::Double(bits) = left.arithmetic(right,op)? else { return None; };
+            Some(F64(bits))
         }
         _ => None,
     }
@@ -499,15 +512,15 @@ pub(super) fn has_nested_observed_authored_call(project:&ScalarProject,calls:&Pr
     false
 }
 
-/// A locally entered provider with typed direct F32 storage effects and
-/// no opaque or authored exit. Exact completed namespace calls are part
+/// A locally entered provider with typed direct scalar storage effects
+/// and no opaque or authored exit. Exact completed namespace calls are part
 /// of the same known row. This only admits dispatch: writes, guards and
 /// terminating edges must still execute.
-pub(super) fn closed_local_f32_store_route(project:&ScalarProject,calls:&ProjectCallSiteResults,
+pub(super) fn closed_local_scalar_store_route(project:&ScalarProject,calls:&ProjectCallSiteResults,
     start:PreparedCallable, visits:&[InitializationVisit]) -> Option<()> {
     let (_,root,returned)=direct_symbol(project,calls,start)?;
     if returned!=ScalarType::Unit || root.boundary.parameters.iter()
-        .any(|p| !matches!(p.ty,ScalarType::I32|ScalarType::F32))
+        .any(|p| !is_integer_type(&p.ty) && p.ty != ScalarType::F32)
     { return None; }
     let owner=&project.modules.get(start.0)?.source;
     let mut seen=HashSet::new();
@@ -521,7 +534,7 @@ pub(super) fn closed_local_f32_store_route(project:&ScalarProject,calls:&Project
             || !body.structure.prepared_callable_value_uses.is_empty()
         { return None; }
         writes |= body.assignments.values().any(|group| group.destinations().any(|destination|
-            matches!(destination.replacement,AssignmentReplacement::Resolved(ScalarType::F32))
+            matches!(&destination.replacement,AssignmentReplacement::Resolved(ty) if observed_scalar_storage_type(ty))
                 && matches!(body.prepared_direct_destination(destination.destination),
                     Some(DirectDestinationIdentity::Module(declaration)) if &declaration.source==owner)));
         for call in &body.call_occurrences {
@@ -540,6 +553,10 @@ pub(super) fn closed_local_f32_store_route(project:&ScalarProject,calls:&Project
         }
     }
     writes.then_some(())
+}
+
+fn observed_scalar_storage_type(ty: &ScalarType) -> bool {
+    matches!(ty,ScalarType::Bool | ScalarType::F32 | ScalarType::F64) || is_integer_type(ty)
 }
 
 /// A reached prepared expression, not an executed foreign operation.
@@ -882,7 +899,7 @@ pub(super) fn run<'a>(
                             }
                             direct => {
                                 let p=if let Some(DirectDestinationIdentity::Module(declaration))=direct {
-                                    if &declaration.source!=owner || !matches!(ty,ScalarType::I32|ScalarType::Bool|ScalarType::F32) { return None; }
+                                    if &declaration.source!=owner || !observed_scalar_storage_type(ty) { return None; }
                                     Place { declaration:declaration.clone(),selectors:Vec::new(),ty:ty.clone(),field:None }
                                 } else { Place::indexed(body,destination.destination,ty,owner)? };
                                 tasks.extend([Task::WritePlace(p),Task::Eval(rhs.expression)]);
@@ -924,6 +941,9 @@ pub(super) fn run<'a>(
                 } else if let Some(bits)=st.projected_f32_literals.get(&at) {
                     if *ty!=ScalarType::F32 { return None; }
                     values.push(ResultValue::Scalar(ExactValue::F32(super::super::checker_flow::projected_f32::ExactF32::checked_bits(*bits)?)));
+                } else if let Some(bits)=st.observed_f64_literals.get(&at) {
+                    if *ty != ScalarType::F64 || !f64::from_bits(*bits).is_finite() { return None; }
+                    values.push(ResultValue::Scalar(ExactValue::F64(*bits)));
                 } else if let Some(value)=st.observed_bool_literals.get(&at) {
                     values.push(ResultValue::Scalar(ExactValue::Boolean(*value)));
                 } else if let Some((id,tag))=st.observed_enum_tags.get(&at) {
@@ -955,12 +975,16 @@ pub(super) fn run<'a>(
                     tasks.extend([Task::Short(cut.left,cut.evaluate_right_when,cut.right),Task::Eval(cut.left)]);
                 } else if let Some((l,op,r))=st.prepared_range_binary.get(&at).or_else(|| st.prepared_integer_bitwise.get(&at)).or_else(|| st.observed_enum_comparisons.get(&at)) {
                     tasks.extend([Task::Binary(op.clone()),Task::Eval(*r),Task::Eval(*l)]);
-                } else if let Some((l,op,r))=st.projected_f32_comparisons.get(&at).or_else(|| st.projected_f32_math.get(&at)) {
+                } else if let Some((l,op,r))=st.projected_f32_comparisons.get(&at)
+                    .or_else(|| st.projected_f32_math.get(&at)).or_else(|| st.observed_f64_binary.get(&at))
+                {
                     tasks.extend([Task::Binary(op.clone()),Task::Eval(*r),Task::Eval(*l)]);
                 } else if let Some(operand)=st.observed_bool_negations.get(&at) {
                     tasks.extend([Task::Not,Task::Eval(*operand)]);
                 } else if let Some(operand)=st.observed_f32_negations.get(&at) {
                     tasks.extend([Task::NegateF32,Task::Eval(*operand)]);
+                } else if let Some(operand)=st.observed_f64_negations.get(&at) {
+                    tasks.extend([Task::NegateF64,Task::Eval(*operand)]);
                 } else if let Some(operand)=st.observed_integer_negations.get(&at) {
                     tasks.extend([Task::Negate(ty.clone()),Task::Eval(*operand)]);
                 } else {
@@ -1015,8 +1039,12 @@ pub(super) fn run<'a>(
                 match value {
                     ExactValue::F32(value) if cell.indices.is_empty()=>storage.overwrite_f32_scalar(cell.declaration,value)?,
                     ExactValue::F32(value)=>storage.overwrite_f32_array_element(cell,value)?,
-                    ExactValue::Integer(ScalarType::I32,value) if cell.indices.is_empty()=>
-                        storage.overwrite_scalar(&cell.declaration,&ScalarType::I32,&value)?,
+                    ExactValue::F64(bits) if cell.indices.is_empty()=>
+                        storage.overwrite_float(cell.declaration,super::ranked_float::Atom::Double(bits))?,
+                    ExactValue::Integer(ty,value) if cell.indices.is_empty()=>
+                        storage.overwrite_scalar(&cell.declaration,&ty,&value)?,
+                    ExactValue::Integer(ty,value) if storage.has_observed_flat_array(&cell.declaration)=>
+                        storage.overwrite_flat_integer(&cell,&ty,&value)?,
                     ExactValue::Integer(ScalarType::I32,value)=>
                         storage.overwrite_i32_array_element(cell,i32::try_from(&value).ok()?)?,
                     ExactValue::Boolean(value) if cell.indices.is_empty()=>
@@ -1040,6 +1068,12 @@ pub(super) fn run<'a>(
             Task::NegateF32 => {
                 let ExactValue::F32(value)=scalar(values.pop()?)? else { return None; };
                 values.push(ResultValue::Scalar(ExactValue::F32(value.negate())));
+            }
+            Task::NegateF64 => {
+                let ExactValue::F64(bits) = scalar(values.pop()?)? else { return None; };
+                let value = -f64::from_bits(bits);
+                if !value.is_finite() { return None; }
+                values.push(ResultValue::Scalar(ExactValue::F64(value.to_bits())));
             }
             Task::Negate(expected) => {
                 let ExactValue::Integer(ty,value)=scalar(values.pop()?)? else { return None; };

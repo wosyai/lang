@@ -4,7 +4,7 @@ use super::*;
 use std::cmp::Ordering;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Atom {
+pub(in super::super) enum Atom {
     Single(u32),
     Double(u64),
 }
@@ -28,19 +28,33 @@ impl Atom {
         rounded.finite().then_some(rounded)
     }
 
-    fn finite(self) -> bool {
+    pub(in super::super) fn finite(self) -> bool {
         match self {
             Self::Single(bits) => f32::from_bits(bits).is_finite(),
             Self::Double(bits) => f64::from_bits(bits).is_finite(),
         }
     }
 
-    fn compare(self, other: Self) -> Option<Ordering> {
+    pub(super) fn compare(self, other: Self) -> Option<Ordering> {
         match (self, other) {
             (Self::Single(a), Self::Single(b)) => f32::from_bits(a).partial_cmp(&f32::from_bits(b)),
             (Self::Double(a), Self::Double(b)) => f64::from_bits(a).partial_cmp(&f64::from_bits(b)),
             _ => None,
         }
+    }
+
+    pub(super) fn arithmetic(self, rhs: Self, operator: &BinaryOperator) -> Option<Self> {
+        let (Self::Double(a),Self::Double(b)) = (self,rhs) else { return None; };
+        if !self.finite() || !rhs.finite() { return None; }
+        let (a,b) = (f64::from_bits(a),f64::from_bits(b));
+        let result = match operator {
+            BinaryOperator::Add => a + b,
+            BinaryOperator::Subtract => a - b,
+            BinaryOperator::Multiply => a * b,
+            BinaryOperator::Divide => a / b,
+            _ => return None,
+        };
+        result.is_finite().then(|| Self::Double(result.to_bits()))
     }
 
     pub(super) fn offset(self, rhs: Self, add: bool) -> Option<Self> {

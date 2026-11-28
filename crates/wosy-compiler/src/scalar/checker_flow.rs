@@ -1825,8 +1825,8 @@ pub(super) struct ProjectedStorage {
     scalars: Rc<HashMap<wosy_syntax::SourceSpan, (ScalarType, Rc<IntegerSet>)>>,
     fixed_arrays: Rc<HashMap<wosy_syntax::SourceSpan, (ScalarType, Rc<Vec<Rc<IntegerSet>>>)>>,
     changes: StorageDelta<(wosy_syntax::SourceSpan, Option<usize>), Rc<IntegerSet>>,
-    f32_initial: Rc<HashMap<wosy_syntax::SourceSpan, projected_f32::ExactF32>>,
-    f32_changes: StorageDelta<wosy_syntax::SourceSpan, projected_f32::ExactF32>,
+    float_initial: Rc<HashMap<wosy_syntax::SourceSpan,super::checker_project::ObservedFloatAtom>>,
+    float_changes: StorageDelta<wosy_syntax::SourceSpan,super::checker_project::ObservedFloatAtom>,
     enum_initial: Rc<HashMap<wosy_syntax::SourceSpan, (super::ScalarEnumId,u32)>>,
     aggregate_initial: Rc<HashSet<wosy_syntax::SourceSpan>>,
     field_updates: StorageDelta<FloatFieldCell, projected_f32::ExactF32>,
@@ -1856,14 +1856,17 @@ impl ProjectedStorage {
 
     pub(super) fn overwrite_scalar(&mut self, declaration: &wosy_syntax::SourceSpan, ty: &ScalarType, value: &BigInt) -> Option<()> {
         let (observed_type, _) = self.scalars.get(declaration)?;
-        if observed_type != ty { return None; }
+        if observed_type != ty || if *ty == ScalarType::Bool {
+            bool_result_lane(value).is_none()
+        } else { !super::typecheck::integer_literal_fits_type(value,ty) } { return None; }
         self.changes.insert((declaration.clone(), None), Rc::new(IntegerSet::singleton(value)));
         Some(())
     }
 
     fn overwrite_array_element(&mut self, declaration: &wosy_syntax::SourceSpan, ty: &ScalarType, index: usize, value: &BigInt) -> Option<()> {
         let (ScalarType::Array { element, .. }, cells) = self.fixed_arrays.get(declaration)? else { return None; };
-        if element.as_ref() != ty || index >= cells.len() { return None; }
+        if element.as_ref() != ty || index >= cells.len()
+            || !super::typecheck::integer_literal_fits_type(value,ty) { return None; }
         self.changes.insert((declaration.clone(), Some(index)), Rc::new(IntegerSet::singleton(value)));
         Some(())
     }
@@ -1904,14 +1907,27 @@ impl ProjectedStorage {
         Some(())
     }
 
-    pub(super) fn observed_flat_i32(&self,cell:&observed_f32_array::Cell) -> Option<i32> {
+    pub(super) fn has_observed_flat_array(&self,declaration:&wosy_syntax::SourceSpan) -> bool {
+        self.fixed_arrays.contains_key(declaration)
+    }
+
+    pub(super) fn observed_flat_integer(&self,cell:&observed_f32_array::Cell,ty:&ScalarType) -> Option<&BigInt> {
         let [index]=cell.indices.as_ref() else { return None; };
         let index=usize::try_from(*index).ok()?;
         let (ScalarType::Array {element,..},cells)=self.fixed_arrays.get(&cell.declaration)? else { return None; };
-        if **element!=ScalarType::I32 { return None; }
+        if element.as_ref()!=ty { return None; }
         let known=cells.get(index)?;
-        let current=self.changes.get(&(cell.declaration.clone(),Some(index))).unwrap_or(known);
-        i32::try_from(current.singleton_value()?).ok()
+        self.changes.get(&(cell.declaration.clone(),Some(index))).unwrap_or(known).singleton_value()
+    }
+
+    pub(super) fn overwrite_flat_integer(&mut self,cell:&observed_f32_array::Cell,ty:&ScalarType,value:&BigInt) -> Option<()> {
+        let [index]=cell.indices.as_ref() else { return None; };
+        self.overwrite_array_element(&cell.declaration,ty,usize::try_from(*index).ok()?,value)
+    }
+
+    #[cfg(test)]
+    pub(super) fn observed_flat_i32(&self,cell:&observed_f32_array::Cell) -> Option<i32> {
+        i32::try_from(self.observed_flat_integer(cell,&ScalarType::I32)?).ok()
     }
 
     pub(super) fn observed_i32_array_element(&self, cell: &observed_f32_array::Cell) -> Option<i32> {
@@ -1955,27 +1971,46 @@ impl ProjectedStorage {
         self.aggregate_initial.contains(declaration)
     }
 
+    pub(super) fn observe_float(&mut self, declaration: wosy_syntax::SourceSpan, value: super::checker_project::ObservedFloatAtom) {
+        if value.finite() { Rc::make_mut(&mut self.float_initial).insert(declaration,value); }
+    }
+
+    #[cfg(test)]
     pub(super) fn observe_f32(&mut self, declaration: wosy_syntax::SourceSpan, bits: u32) {
-        if let Some(value) = projected_f32::ExactF32::checked_bits(bits) {
-            Rc::make_mut(&mut self.f32_initial).insert(declaration, value);
-        }
+        self.observe_float(declaration,super::checker_project::ObservedFloatAtom::Single(bits));
+    }
+
+    pub(super) fn overwrite_float(&mut self, declaration: wosy_syntax::SourceSpan,
+        value: super::checker_project::ObservedFloatAtom) -> Option<()> {
+        let initial = self.float_initial.get(&declaration)?;
+        if !value.finite() || std::mem::discriminant(initial) != std::mem::discriminant(&value) { return None; }
+        self.float_changes.insert(declaration,value);
+        Some(())
     }
 
     pub(super) fn overwrite_f32_scalar(&mut self, declaration: wosy_syntax::SourceSpan,
         value: projected_f32::ExactF32) -> Option<()> {
-        if !self.f32_initial.contains_key(&declaration) { return None; }
-        self.f32_changes.insert(declaration,value);
+        self.overwrite_float(declaration,super::checker_project::ObservedFloatAtom::Single(value.0))
+    }
+
+    pub(super) fn settle_float(&mut self,
+        mut touched: impl FnMut(&wosy_syntax::SourceSpan, super::checker_project::ObservedFloatAtom) -> Option<()>,
+    ) -> Option<()> {
+        for (declaration,value) in std::mem::take(&mut self.float_changes).into_entries() {
+            touched(&declaration,value)?;
+            *Rc::make_mut(&mut self.float_initial).get_mut(&declaration)? = value;
+        }
         Some(())
     }
 
+    #[cfg(test)]
     pub(super) fn settle_f32(&mut self,
         mut touched: impl FnMut(&wosy_syntax::SourceSpan, projected_f32::ExactF32) -> Option<()>,
     ) -> Option<()> {
-        for (declaration, value) in std::mem::take(&mut self.f32_changes).into_entries() {
-            touched(&declaration,value)?;
-            *Rc::make_mut(&mut self.f32_initial).get_mut(&declaration)? = value;
-        }
-        Some(())
+        self.settle_float(|declaration,value| {
+            let super::checker_project::ObservedFloatAtom::Single(bits) = value else { return None; };
+            touched(declaration,projected_f32::ExactF32::checked_bits(bits)?)
+        })
     }
 
     pub(super) fn observe_enum(&mut self, declaration:wosy_syntax::SourceSpan, id:super::ScalarEnumId, tag:u32) {
@@ -1984,8 +2019,12 @@ impl ProjectedStorage {
 
     pub(super) fn observed_atom(&self, declaration: &wosy_syntax::SourceSpan) -> Option<super::checker_project::ObservedExactValue> {
         use super::checker_project::ObservedExactValue as Value;
-        if let Some(value) = self.f32_changes.get(declaration).or_else(|| self.f32_initial.get(declaration)) {
-            return Some(Value::F32(*value));
+        if let Some(value) = self.float_changes.get(declaration).or_else(|| self.float_initial.get(declaration)) {
+            use super::checker_project::ObservedFloatAtom::{Single,Double};
+            return Some(match *value {
+                Single(bits) => Value::F32(projected_f32::ExactF32::checked_bits(bits)?),
+                Double(bits) => Value::F64(bits),
+            });
         }
         if let Some((id,tag)) = self.enum_initial.get(declaration) { return Some(Value::Enum(id.clone(),*tag)); }
         let (ty, base) = self.scalars.get(declaration)?;

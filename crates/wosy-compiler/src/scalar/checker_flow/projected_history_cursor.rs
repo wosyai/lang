@@ -219,7 +219,11 @@ pub(in super::super) fn drive_finite_history<'p>(
                     let mut integer=entry.0.cells.iter();
                     let args=ids.iter().zip(&signature.parameters).map(|(id,ty)| {
                         match ty {
-                            ScalarType::I32=>Some(ObservedExactValue::Integer(ScalarType::I32,integer.next()?.singleton_value()?.clone())),
+                            ty if is_integer_type(ty) => {
+                                let value = integer.next()?.singleton_value()?;
+                                super::super::typecheck::integer_literal_fits_type(value,ty)
+                                    .then(|| ObservedExactValue::Integer(ty.clone(),value.clone()))
+                            }
                             ScalarType::F32=>Some(ObservedExactValue::F32(entry.0.read_observed_float(id)?)),
                             _=>None,
                         }

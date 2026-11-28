@@ -30,6 +30,8 @@ mod ordered_float_prefix;
 #[cfg(feature = "internal-checker")]
 mod stateful_provider;
 #[cfg(feature = "internal-checker")]
+pub(super) use ranked_float::Atom as ObservedFloatAtom;
+#[cfg(feature = "internal-checker")]
 pub(super) use ordered_float_prefix::ExactValue as ObservedExactValue;
 #[cfg(feature = "internal-checker")]
 mod rewrite;
@@ -2167,7 +2169,7 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                 match &value {
                     InitializerValue::Integer { ty, value } => projected_storage.observe_scalar(declaration, ty, value),
                     InitializerValue::Boolean(value) => projected_storage.observe_boolean(declaration, *value),
-                    InitializerValue::PassiveFloat { _atom: ranked_float::Atom::Single(bits) } => projected_storage.observe_f32(declaration, *bits),
+                    InitializerValue::PassiveFloat { _atom } => projected_storage.observe_float(declaration,*_atom),
                     InitializerValue::PassiveEnum { _enumeration:id,_tag:tag } => projected_storage.observe_enum(declaration,(*id).clone(),*tag),
                     InitializerValue::FixedArray { ty, cells } => projected_storage.observe_array(declaration, ty, cells.iter()),
                     InitializerValue::PassiveAggregate { ty, value, .. } => {
@@ -2230,14 +2232,15 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                 }).ok_or(ProjectCheck::Unsupported)?;
                 // Any failed settlement invalidates the whole initialization
                 // result; neither storage representation is reused on error.
-                projected_storage.settle_f32(|declaration, value| {
+                projected_storage.settle_float(|declaration, value| {
                     if &declaration.source != source {
                         let provider = *ordinals.get(&declaration.source)?;
                         return (visits.get(provider) == Some(&InitializationVisit::Completed)).then_some(());
                     }
-                    let InitializerValue::PassiveFloat { _atom: ranked_float::Atom::Single(bits) }
+                    let InitializerValue::PassiveFloat { _atom: slot }
                         = storage.get_mut(&declaration.range)? else { return None; };
-                    *bits=value.0;
+                    if std::mem::discriminant(slot) != std::mem::discriminant(&value) { return None; }
+                    *slot = value;
                     Some(())
                 }).ok_or(ProjectCheck::Unsupported)?;
                 continue;
@@ -2366,7 +2369,7 @@ fn try_observed_projected_storage_call(
     let mut observed_owners = HashMap::new();
     let mut provider_units = HashSet::new();
     let mut provider_scalars = HashSet::new();
-    let mut local_float_units = HashSet::new();
+    let mut local_scalar_units = HashSet::new();
     let mut productive_ranges = HashMap::new();
     let mut authored_units=HashSet::new();
     let mut staged_authored_units=HashSet::new();
@@ -2411,8 +2414,8 @@ fn try_observed_projected_storage_call(
                 }
                 if node!=target && node.0==target.0
                     && root_body.structure.checker_direct_targets.values().any(|child| *child==node)
-                    && stateful_provider::closed_local_f32_store_route(actual.project,actual.calls,node,visits).is_some() {
-                    local_float_units.insert(node);
+                    && stateful_provider::closed_local_scalar_store_route(actual.project,actual.calls,node,visits).is_some() {
+                    local_scalar_units.insert(node);
                     provider_units.insert(node);
                     writes_or_reads_storage=true;
                     visiting.remove(&node);
@@ -2523,8 +2526,9 @@ fn try_observed_projected_storage_call(
     };
     let read_array_atom = |storage: &super::checker_flow::ProjectedStorage,
         cell: &super::checker_flow::observed_f32_array::Cell, ty:&ScalarType| {
-        if *ty==ScalarType::I32 && cell.indices.len()==1 {
-            return storage.observed_flat_i32(cell).map(|value|(ObservedExactValue::Integer(ScalarType::I32,value.into()),1));
+        if is_integer_type(ty) && storage.has_observed_flat_array(&cell.declaration) {
+            return storage.observed_flat_integer(cell,ty)
+                .map(|value|(ObservedExactValue::Integer(ty.clone(),value.clone()),1));
         }
         if !storage.has_observed_aggregate(&cell.declaration) { return None; }
         let overlay = match ty {
@@ -2633,7 +2637,7 @@ fn try_observed_projected_storage_call(
         // Do not observe an ambient owner. The real namespace provider has
         // finished initialization and shares this exact storage row.
         if child.0==caller {
-            if !(productive_ranges.contains_key(&child)||provider_scalars.contains(&child)||local_float_units.contains(&child)||staged_authored_units.contains(&child))
+            if !(productive_ranges.contains_key(&child)||provider_scalars.contains(&child)||local_scalar_units.contains(&child)||staged_authored_units.contains(&child))
                 || visits.get(child.0)!=Some(&InitializationVisit::Started) { return None; }
         } else if !completed_namespace_owner(&actual.project.modules.get(caller)?.source,
             &actual.project.modules.get(child.0)?.source,child.0,Some(visits)) { return None; }
@@ -28192,6 +28196,90 @@ core.require(false, {leaf_output});
             assert_eq!((&leaf.source,leaf.code()),(tail,&55.into()));
             assert_eq!((&resumed.source,resumed.code()),(root,&1.into()));
             assert!(report.diagnostics.is_empty() && report.symbolic_diagnostic.is_none());
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    fn observed_scalar_write_route_preserves_float_return_and_settled_integer_state() {
+        use std::num::NonZeroUsize;
+        let app = source("src/main.w","observed-scalar-transaction");
+        let second = OUTPUT.replace(".code = 1",".code = 17");
+        let text = format!(r#"%%start
+            f64 phase = -0.0;
+            u16 count = 5;
+            bool latched = false;
+            f64() phase_read = fn {{ phase }};
+            unit() update = fn {{
+                count = count + 1;
+                phase = phase_read() + 0.125;
+                latched = phase == 0.125 || phase == 0.25;
+            }};
+            unit() step = fn {{ update(); }};
+            step();
+            core.require(latched, {OUTPUT});
+            core.require(count == 6, {OUTPUT});
+            step();
+            core.require(latched, {second});
+            core.require(count == 7, {OUTPUT});
+        %%end"#);
+        let wrong = text.replace("phase_read() + 0.125","phase_read() + 0.25");
+        for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+            for scope in [ScalarCheckerScope::MainFlowOnly,ScalarCheckerScope::CurrentPackage] {
+                let prepare = |text| prepare_loaded_scalar_ordered_local_proof_contexts(
+                    vec![(declarations(&app,text),Vec::new())],[],vec![app.clone()],
+                    ScalarPreparationInputs { target_layout },scope,Vec::new(),
+                ).unwrap();
+                let passed = prepare(&text).run().unwrap();
+                assert!(passed.active && passed.directives.is_empty());
+                assert!(prepare(&text).search_startup_authored_path(NonZeroUsize::MIN).unwrap().0.is_empty());
+                let all = prepare(&wrong).run().unwrap();
+                let (first,end,_,_) = prepare(&wrong).search_startup_authored_path(NonZeroUsize::MIN).unwrap();
+                assert_eq!(end,StartupAuthoredCompletion::LimitReached);
+                assert_eq!(first,all.directives);
+                let [failure] = first.as_slice() else { panic!("the second started transition refutes its original requirement"); };
+                assert_eq!(failure.code(),&17.into());
+                assert_eq!(&wrong[failure.condition.start as usize..failure.condition.end as usize],"latched");
+            }
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    fn observed_scalar_write_route_never_commits_through_a_nonfinite_operation() {
+        use super::super::checker_flow::ProjectedStorage;
+        let app = source("src/main.w","observed-scalar-transaction-stop");
+        let text = r#"%%start
+            u16 count = 5;
+            f64 phase = -0.0;
+            f64 largest = 1.0e308;
+            unit() update = fn {
+                count = count + 1;
+                phase = largest * largest;
+            };
+        %%end"#;
+        for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+            let prepared = prepare_checker_project(
+                vec![(declarations(&app,text),Vec::new())],vec![app.clone()],ScalarPreparationInputs { target_layout },
+            ).unwrap();
+            let (project,calls) = prepared.parts();
+            let (module,item,_) = select_checked_root(project,&app,"update").unwrap();
+            let declaration = |name| project.modules[module].items.iter().find_map(|item| match item {
+                ScalarItem::Binding(binding) if binding.name == name =>
+                    Some(wosy_syntax::SourceSpan::new(app.clone(),binding.name_span)),
+                _ => None,
+            }).unwrap();
+            let mut state = ProjectedStorage::default();
+            state.observe_scalar(declaration("count"),&ScalarType::U16,&5.into());
+            state.observe_float(declaration("phase"),ObservedFloatAtom::Double((-0.0_f64).to_bits()));
+            state.observe_float(declaration("largest"),ObservedFloatAtom::Double(1.0e308_f64.to_bits()));
+            let before = state.clone();
+            let outcome = stateful_provider::run(project,calls,(module,item),Vec::new(),&mut state,true,
+                &mut stateful_provider::Dispatch::default(),&HashMap::new(),&[InitializationVisit::Started],false,
+                &std::cell::Cell::new(false),|_,_,_|None,|_,_,_|None);
+            assert!(outcome.is_none());
+            assert_eq!(state,before);
+            assert_eq!(state.observed_atom(&declaration("phase")),Some(ObservedExactValue::F64((-0.0_f64).to_bits())));
         }
     }
 

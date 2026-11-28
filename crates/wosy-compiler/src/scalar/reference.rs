@@ -6524,6 +6524,12 @@ pub(super) struct OccurrenceStructure {
     pub(super) observed_f32_negations: HashMap<OccurrenceOrdinal, OccurrenceOrdinal>,
     pub(super) observed_bool_negations: HashMap<OccurrenceOrdinal, OccurrenceOrdinal>,
     #[cfg(feature = "internal-checker")]
+    pub(super) observed_f64_literals: HashMap<OccurrenceOrdinal,u64>,
+    #[cfg(feature = "internal-checker")]
+    pub(super) observed_f64_binary: HashMap<OccurrenceOrdinal,(OccurrenceOrdinal,BinaryOperator,OccurrenceOrdinal)>,
+    #[cfg(feature = "internal-checker")]
+    pub(super) observed_f64_negations: HashMap<OccurrenceOrdinal,OccurrenceOrdinal>,
+    #[cfg(feature = "internal-checker")]
     pub(super) projected_f32_literals: HashMap<OccurrenceOrdinal, u32>,
     #[cfg(feature = "internal-checker")]
     pub(super) projected_f32_comparisons: HashMap<OccurrenceOrdinal, (OccurrenceOrdinal, BinaryOperator, OccurrenceOrdinal)>,
@@ -6752,6 +6758,12 @@ impl OccurrenceStructure {
             #[cfg(feature = "internal-checker")]
             observed_f32_negations: HashMap::new(),
             observed_bool_negations: HashMap::new(),
+            #[cfg(feature = "internal-checker")]
+            observed_f64_literals: HashMap::new(),
+            #[cfg(feature = "internal-checker")]
+            observed_f64_binary: HashMap::new(),
+            #[cfg(feature = "internal-checker")]
+            observed_f64_negations: HashMap::new(),
             #[cfg(feature = "internal-checker")]
             projected_f32_literals: HashMap::new(),
             #[cfg(feature = "internal-checker")]
@@ -8733,6 +8745,14 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                 if exact.is_finite() { self.structure.projected_f32_literals.insert(ordinal, exact.to_bits()); }
             }
         }
+        #[cfg(feature = "internal-checker")]
+        if checker_enabled && matches!(self.mode,WalkMode::Callable(_))
+            && self.structure.checked_types.expressions.get(&ordinal) == Some(&ScalarType::F64)
+        {
+            if let ScalarExpression::Float { value,.. } = expression {
+                if value.is_finite() { self.structure.observed_f64_literals.insert(ordinal,value.to_bits()); }
+            }
+        }
         #[cfg(any(test, feature = "internal-checker"))]
         if checker_enabled
             && (matches!(
@@ -9617,6 +9637,12 @@ impl StructuralWalker<'_, '_> {
                                     | BinaryOperator::Multiply | BinaryOperator::Divide | BinaryOperator::Remainder)))
                         {
                             self.structure.prepared_range_binary.insert(ordinal, (left,operator.clone(),right));
+                        } else if lhs == &ScalarType::F64 && lhs == rhs
+                            && ((*output == ScalarType::Bool && super::symbolic_integer::IntegerRelation::from_operator(operator).is_some())
+                                || (output == lhs && matches!(operator,BinaryOperator::Add | BinaryOperator::Subtract
+                                    | BinaryOperator::Multiply | BinaryOperator::Divide)))
+                        {
+                            self.structure.observed_f64_binary.insert(ordinal,(left,operator.clone(),right));
                         } else if is_integer_type(lhs) && lhs==rhs && lhs==output
                             && matches!(operator,BinaryOperator::BitAnd|BinaryOperator::BitXor|BinaryOperator::BitOr|BinaryOperator::ShiftLeft|BinaryOperator::ShiftRight) {
                             self.structure.prepared_integer_bitwise.insert(ordinal,(left,operator.clone(),right));
@@ -9689,6 +9715,13 @@ impl StructuralWalker<'_, '_> {
                     && [ordinal, child].iter().all(|site| self.structure.checked_types.expressions.get(site) == Some(&ScalarType::F32))
                 {
                     self.structure.observed_f32_negations.insert(ordinal,child);
+                }
+                #[cfg(feature = "internal-checker")]
+                if self.occurrence_typing.checker_directives_enabled() && matches!(self.mode,WalkMode::Callable(_))
+                    && *operator == super::UnaryOperator::Negate
+                    && [ordinal,child].iter().all(|site| self.structure.checked_types.expressions.get(site) == Some(&ScalarType::F64))
+                {
+                    self.structure.observed_f64_negations.insert(ordinal,child);
                 }
                 let _ = (operator, child);
             }
