@@ -87,6 +87,25 @@ impl<'a> ProjectedExtents<'a> {
         }).collect()
     }
 
+    #[cfg(test)]
+    pub(in crate::scalar) fn refused_states(
+        &self, point: CfgPointId, owner: &ReferenceBindingId, fields: &[ScalarStructFieldId],
+    ) -> Vec<String> {
+        let mut memo = BTreeMap::new();
+        for &edge in &self.predecessors[point.0] {
+            self.resolve(Probe::After(edge, owner, fields), &mut memo);
+        }
+        memo.into_iter().filter(|(probe, result)| result.is_none() && self.step(*probe).is_none())
+            .map(|(probe, _)| {
+                let (stage, point) = match probe {
+                    Probe::Before(point, ..) => ("before", point),
+                    Probe::After(point, ..) => ("after", point),
+                    Probe::Value(point, ..) => ("value", point),
+                };
+                format!("{stage} at {point:?}: {:?}", self.cfg.points[point.0].kind)
+            }).collect()
+    }
+
     fn resolve<'b>(
         &'b self, probe: Probe<'b>, memo: &mut BTreeMap<Probe<'b>, Option<PreparedExtent>>,
     ) -> Option<PreparedExtent> {

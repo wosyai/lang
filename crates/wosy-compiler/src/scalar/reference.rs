@@ -20273,6 +20273,7 @@ u64(u64,u64) inspect = fn(first, second) {
         facts.installs.remove(&OccurrenceOrdinal(43));
         synthetic.points[10].kind = assign(&foreign);
         synthetic.points[8].kind = marker();
+        synthetic.points[9].kind = marker();
         assert!(ProjectedExtents::new(&synthetic, &facts).unwrap().incoming(CfgPointId(12), &local, fields).is_none());
         synthetic.points[10].kind = assign(&sibling);
         let shared = ProjectedExtents::new(&synthetic, &facts).unwrap();
@@ -20351,7 +20352,11 @@ unit(bool,u64,u64) inspect = fn(replace, first, second) {
                 assert!(edges.is_none(), "opaque call after the selected member move cannot be skipped");
                 continue;
             }
-            let edges = edges.expect("edge-specific extents");
+            let edges = edges.unwrap_or_else(|| {
+                let refused = query.refused_states(join.id, owner, std::slice::from_ref(field));
+                let route: Vec<_> = cfg.points.iter().map(|point| (point.id, &point.successors, &point.kind)).collect();
+                panic!("edge-specific extents: {refused:?}; own installs: {:?}; route: {route:?}", proof.installs);
+            });
             let [(_, left), (_, right)] = edges.as_slice() else { panic!("two incoming field owners"); };
             assert_ne!(left.construction, right.construction);
             assert_ne!(left.extent.evaluated_count, right.extent.evaluated_count);
