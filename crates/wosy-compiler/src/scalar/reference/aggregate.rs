@@ -1374,6 +1374,7 @@ pub(super) struct AggregateFlowResult {
     pub(super) guarded_array_returns: Vec<(OccurrenceOrdinal, Vec<(CfgPointId, OccurrenceOrdinal)>)>,
     pub(super) ordinary_array_receivers: Vec<OrdinaryArrayReceiver>,
     pub(super) ordinary_array_extent_demands: HashSet<OccurrenceOrdinal>,
+    pub(super) ordinary_array_index_demands: HashSet<OccurrenceOrdinal>,
     pub(super) ordinary_array_incompatible_uses: HashSet<OccurrenceOrdinal>,
     pub(super) guarded_array_producer_choice: Option<(OccurrenceOrdinal, Vec<(CfgPointId, OccurrenceOrdinal)>)>,
     pub(super) ordinary_fallible_expressions: Vec<(Option<OccurrenceOrdinal>, Vec<GuardedNumericExpression>)>,
@@ -7727,11 +7728,12 @@ fn closed_aggregates<'a>(
                 for (call, receiver, paths) in &facts.ordinary_array_receivers {
                     let demanded = matches!(receiver, OrdinaryArrayDestination::Replace { .. })
                         || facts.ordinary_array_extent_demands.contains(call);
+                    let projected_index = facts.ordinary_array_index_demands.contains(call);
                     if facts.ordinary_array_incompatible_uses.contains(call) {
                         if demanded { return Err("ordinary returned array extent requires one non-escaping lexical backing".into()); }
                         continue;
                     }
-                    ordinary_array_requests.push((key, cfg, *call, *receiver, paths.as_slice(), demanded));
+                    ordinary_array_requests.push((key, cfg, *call, *receiver, paths.as_slice(), demanded, projected_index));
                 }
                 ordinary_fallible_candidates.extend(facts.ordinary_fallible_call_candidates.iter()
                     .map(|ordinal| (key, ordinal.0)));
@@ -8487,21 +8489,27 @@ fn closed_aggregates<'a>(
     let mut ready = Vec::new();
     let mut groups = Vec::new();
     let mut groups_by_target = BTreeMap::<BodyKey, Vec<usize>>::new();
-    let guarded_targets = guarded_array_requests.iter().map(|(_, cfg, point, _)|
-        target_body(&declarations, cfg, *point).ok_or_else(invalid)).collect::<Result<Vec<_>, _>>()?;
+    let guarded_targets = if projected_returns.is_empty() {
+        Vec::new()
+    } else {
+        guarded_array_requests.iter().map(|(_, cfg, point, _)|
+            target_body(&declarations, cfg, *point).ok_or_else(invalid)).collect::<Result<Vec<_>, _>>()?
+    };
     let mut descriptor_children = BTreeMap::new();
     let mut pending = guarded_array_requests.into_iter().map(|(caller, cfg, point, occurrence)|
         Ok((target_body(&declarations, cfg, point).ok_or_else(invalid)?, (caller, occurrence.0), None)))
         .collect::<Result<Vec<_>, String>>()?;
     let mut ordinary_array_receivers = BTreeMap::new();
-    for (caller, cfg, root, receiver, paths, demanded) in ordinary_array_requests {
+    for (caller, cfg, root, receiver, paths, demanded, projected_index) in ordinary_array_requests {
         let Some(arms) = paths.iter().map(|&(point, call)|
             Some((target_body(&declarations, cfg, point)?, (caller, call.0))))
             .collect::<Option<Vec<_>>>() else {
             if demanded { return Err(invalid()); }
             continue;
         };
-        if demanded {
+        let projected_index = projected_index && !projected_returns.is_empty()
+            && arms.iter().all(|(target, _)| projected_returns.contains_key(target));
+        if demanded || projected_index {
             ordinary_array_receivers.insert((caller, root.0), (receiver, paths));
             pending.extend(arms.into_iter().map(|(target, site)| (target, site, None)));
         } else {

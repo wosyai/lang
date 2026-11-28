@@ -4012,8 +4012,11 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 let Ok(Some(PreparedPlaceRoot::Lexical(owner))) = self.prepared_place_root(root_ordinal, *span) else { return; };
                 (owner.clone(), field.clone(), None)
             }
-            ScalarPlace::Name { span, .. } if !self.proof_points.detached_projected_arrays.is_empty() => {
+            ScalarPlace::Name { span, .. } => {
                 let Ok(Some(PreparedPlaceRoot::Lexical(owner))) = self.prepared_place_root(base_ordinal, *span) else { return; };
+                if let Some(root) = self.proof_points.ordinary_array_receivers.get(owner) {
+                    self.aggregate_result.ordinary_array_index_demands.insert(*root);
+                }
                 let Some((source, field)) = self.proof_points.detached_projected_arrays.get(owner) else { return; };
                 (owner.clone(), field.clone(), Some(source.clone()))
             }
@@ -4247,7 +4250,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 self.record_runtime_array_field_site(point, ordinal, &canonical, None);
             } else if pointer_point.is_none() && matches!(place, ScalarPlace::Index { base, .. }
                 if matches!(base.as_ref(), ScalarPlace::Field { .. })
-                    || (!self.proof_points.detached_projected_arrays.is_empty()
+                    || ((!self.proof_points.detached_projected_arrays.is_empty()
+                        || !self.proof_points.ordinary_array_receivers.is_empty())
                         && matches!(base.as_ref(), ScalarPlace::Name { .. })))
             {
                 self.record_projected_array_access(point, ordinal, None);
@@ -7156,7 +7160,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
             } else if capture.is_none() && assignment.targets.len() == 1 && assignment.values.len() == 1
                 && position == 0 && matches!(target.place, ScalarPlace::Index { ref base, .. }
                     if matches!(base.as_ref(), ScalarPlace::Field { .. })
-                        || (!self.proof_points.detached_projected_arrays.is_empty()
+                        || ((!self.proof_points.detached_projected_arrays.is_empty()
+                            || !self.proof_points.ordinary_array_receivers.is_empty())
                             && matches!(base.as_ref(), ScalarPlace::Name { .. })))
             {
                 self.record_projected_array_access(install, slot.destination, Some(rhs_point));
