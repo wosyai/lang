@@ -296,6 +296,48 @@ impl StartUpSearch {
         }).collect()).collect()
     }
 
+    /// Return the requested dynamic call entries, including compressed
+    /// provider segments. Prune irrelevant shared segments before expanding
+    /// so a small assertion need not materialize the entire invocation tree.
+    #[cfg(test)]
+    pub(super) fn selected_calls_at(&self, sites: &[&SourceSpan]) -> Vec<Vec<SourceSpan>> {
+        use super::ordered_float_prefix::ObservedStep;
+        self.selected_in_order.iter().map(|path| {
+            let mut calls = Vec::new();
+            for step in path {
+                match step {
+                    PathStep::Call(site) if sites.contains(&site) => calls.push(site.clone()),
+                    PathStep::ObservedPrefix(trace) => {
+                        let mut relevant = Vec::with_capacity(trace.segments.len());
+                        let entry = |event: &ObservedStep| match event {
+                            ObservedStep::Call { site, nested } | ObservedStep::Entered { site, nested } =>
+                                Some((sites.contains(&site), *nested)),
+                            ObservedStep::Branch { .. } => None,
+                        };
+                        for segment in &trace.segments {
+                            let keep = segment.iter().filter_map(&entry)
+                                .any(|(matched, child)| matched || relevant[child]);
+                            relevant.push(keep);
+                        }
+                        let mut frames = vec![trace.root.iter()];
+                        while let Some(events) = frames.last_mut() {
+                            match events.next() {
+                                None => { frames.pop(); }
+                                Some(ObservedStep::Branch { .. }) => {}
+                                Some(ObservedStep::Call { site, nested } | ObservedStep::Entered { site, nested }) => {
+                                    if sites.contains(&site) { calls.push(site.clone()); }
+                                    if relevant[*nested] { frames.push(trace.segments[*nested].iter()); }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            calls
+        }).collect()
+    }
+
     #[cfg(test)]
     pub(super) fn contains_match_arm(&self, site: &SourceSpan) -> bool {
         self.selected.iter().any(|path| path.steps.contains(&PathStep::MatchArm(site.clone())))

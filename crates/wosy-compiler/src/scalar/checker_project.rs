@@ -26539,14 +26539,18 @@ unit(u8) parent = fn(a) {
             assert!(trace.contains_branch(ok.clone(),false));
             assert!(trace.contains_branch(guard.clone(),false));
             assert!(!trace.contains_branch(guard.clone(),true));
-            let paths=trace.call_paths();
+            let paths=trace.selected_calls_at(&[&empty,&failed,&ok,&skipped]);
             let [calls]=paths.as_slice() else { panic!("one root history"); };
-            assert_eq!(calls.iter().filter(|site| [&empty,&failed,&ok,&skipped].contains(site)).collect::<Vec<_>>(),
-                [&empty,&failed,&ok]);
-            for program in [&true_arm,&with_suffix] {
-                assert!(matches!(prepare(program).run(),Err(ScalarOrderedCheckerOutcome::Unsupported)));
+            assert_eq!(calls, &[empty.clone(),failed.clone(),ok.clone()]);
+            // A productive step writes vertex 3; a suffix writes 1 even if
+            // the conditional is skipped. The retained partition base is 37.
+            for (program, expected) in [(&true_arm,34),(&with_suffix,36)] {
+                let checked=prepare(program).run().expect("concrete route must finish");
+                let [directive]=checked.directives.as_slice() else { panic!("one final narrowing"); };
+                assert_eq!(directive.code(),&BigInt::from(expected));
+                let (capped,_,_,_)=prepare(program).search_startup_authored_path(NonZeroUsize::MIN).unwrap();
+                assert_eq!(capped,checked.directives);
             }
-            eprintln!("Orbital original index_range {target_layout:?}: empty and failed-provider return, live recursion remains unadmitted");
         }
     }
 

@@ -82,6 +82,7 @@ enum Task {
     Requirement(OccurrenceOrdinal),
     Branch(OccurrenceOrdinal,BlockOrdinal,Option<BlockOrdinal>,Output),
     Short(OccurrenceOrdinal,bool,OccurrenceOrdinal),
+    RecordEvaluatedRight(OccurrenceOrdinal),
     Call(OccurrenceOrdinal,usize),
     Finish(Option<SourceSpan>,ScalarType),
 }
@@ -1172,8 +1173,19 @@ pub(super) fn run<'a>(
                     charge_call_work(&mut work,1)?;
                     trace.last_mut()?.push(ObservedStep::Branch {site:span(at)?,accepted:left});
                 }
-                if left==conjunction { tasks.push(Task::Eval(right)); }
-                else { values.push(ResultValue::Scalar(ExactValue::Boolean(left))); }
+                if left==conjunction {
+                    if traces.is_some() && !evaluating_requirement {
+                        tasks.push(Task::RecordEvaluatedRight(right));
+                    }
+                    tasks.push(Task::Eval(right));
+                } else { values.push(ResultValue::Scalar(ExactValue::Boolean(left))); }
+            }
+            Task::RecordEvaluatedRight(site) => {
+                // A short-circuited RHS has no observed result. For an executed
+                // RHS retain its source site *after* its child call returns.
+                let ResultValue::Scalar(ExactValue::Boolean(accepted))=values.last()? else { return None; };
+                charge_call_work(&mut work,1)?;
+                traces.as_mut()?.last_mut()?.push(ObservedStep::Branch {site:span(site)?,accepted:*accepted});
             }
             Task::Call(site,n) => {
                 let args=values.split_off(values.len().checked_sub(n)?).into_iter().map(scalar).collect::<Option<Vec<_>>>()?;
