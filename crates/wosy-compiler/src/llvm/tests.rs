@@ -20835,8 +20835,19 @@ fn projected_owner_returns_detached_backing_and_extent_to_exact_ordinary_receive
         "u64[] held =? _extract(count);
     if (&held == null) { 0 } else { held[index] = 97; held[index] }");
     assert_ne!(guarded, text);
+    let sibling = text.replace("u64[] values;", "u64[] values; u64[] spare;")
+        .replace("    Envelope envelope = { .values = owned; };", "
+    u64 spare_count = count + 2;
+    u64[] reserve = [factory; spare_count];
+    Envelope envelope = { .values = owned; .spare = reserve; };
+    envelope.spare[0] = 17;");
+    assert_ne!(sibling, text);
     for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
-        for (fallible, authored) in [(false, text), (true, guarded.as_str())] {
+        for (row, fallible, keep_sibling, authored) in [
+            ("projected-return", false, false, text),
+            ("projected-return-sibling", false, true, sibling.as_str()),
+            ("fallible-refusal", true, false, guarded.as_str()),
+        ] {
             let parsed = parse_source(source.clone(), authored.to_owned(), &[]);
             assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
             let prepared = crate::prepare_scalar_project_with_access(
@@ -20878,8 +20889,9 @@ fn projected_owner_returns_detached_backing_and_extent_to_exact_ordinary_receive
                     .filter(|&instruction| CallSiteValue::try_from(instruction).ok()
                         .is_some_and(|call| call.get_called_fn_value() == Some(target))).collect()
             }
-            assert_eq!(calls(extract, alloc).len(), 1);
-            assert!(calls(extract, free).is_empty(), "callee transfers, not retires, its exact backing");
+            assert_eq!(calls(extract, alloc).len(), 1 + usize::from(keep_sibling));
+            assert_eq!(calls(extract, free).len(), usize::from(keep_sibling),
+                "callee transfers the result and retires only the unreturned sibling");
             assert!(calls(observe, alloc).is_empty(), "receiving the pair does not allocate again");
             assert_eq!(calls(observe, free).len(), 1);
             assert!(extract.get_type().get_return_type().unwrap().is_struct_type());
@@ -20899,7 +20911,7 @@ define i64 @wosy_projected_return(i64 %count, i64 %index) {{
     ret i64 %value
 }}
 "#);
-                write_projected_owner_qualification(out, target, "projected-return", &ir, &adapter);
+                write_projected_owner_qualification(out, target, row, &ir, &adapter);
             }
         }
     }

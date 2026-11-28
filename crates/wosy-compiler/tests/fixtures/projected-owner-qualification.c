@@ -21,13 +21,13 @@ void *__wosy_core_alloc(u64 size, u64 alignment) {
     return pool[allocations++];
 }
 
-#ifdef TWO_FIELDS
+#if defined(TWO_FIELDS) || defined(PROJECTED_RETURN_SIBLING)
 static unsigned release_order[3];
 #endif
 
 void __wosy_core_free(void *pointer) {
     ensure(live && releases < allocations);
-#ifdef TWO_FIELDS
+#if defined(TWO_FIELDS) || defined(PROJECTED_RETURN_SIBLING)
     unsigned id = release_order[releases];
 #else
     unsigned id = releases;
@@ -78,7 +78,16 @@ extern u64 wosy_projected_return(u64 length, u64 index);
 
 static void returned(unsigned count, unsigned index) {
     ensure(index < count);
+#ifdef PROJECTED_RETURN_SIBLING
+    begin(count, count + 2, 2);
+    release_order[0] = 1;
+    release_order[1] = 0;
+    for (unsigned i = 0; i < capacity; ++i)
+        expected_cells[1][i] = i < count + 2 ? i : untouched;
+    expected_cells[1][0] = 17;
+#else
     begin(count, 0, 1);
+#endif
     for (unsigned i = 0; i < capacity; ++i)
         expected_cells[0][i] = i < count ? i : untouched;
     expected_cells[0][index] = 97;
