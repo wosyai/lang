@@ -3698,6 +3698,37 @@ impl StructuredOwnerReturn {
     }
 }
 
+// Common call arities stay on the stack; wider typed signatures use
+// precisely sized storage rather than selecting a different proof.
+enum CallArgumentPoints {
+    Inline { points: [CfgPointId; 4], len: usize },
+    Heap(Vec<CfgPointId>),
+}
+
+impl CallArgumentPoints {
+    fn for_arity(arity: usize) -> Self {
+        if arity <= 4 { Self::Inline { points: [CfgPointId(0); 4], len: 0 } }
+        else { Self::Heap(Vec::with_capacity(arity)) }
+    }
+
+    fn push(&mut self, point: CfgPointId) {
+        match self {
+            Self::Inline { points, len } => {
+                points[*len] = point;
+                *len += 1;
+            }
+            Self::Heap(points) => points.push(point),
+        }
+    }
+
+    fn as_slice(&self) -> &[CfgPointId] {
+        match self {
+            Self::Inline { points, len } => &points[..*len],
+            Self::Heap(points) => points,
+        }
+    }
+}
+
 pub(super) struct MultiFormalForwardShape {
     call: CfgPointId,
     // Exact whole move -> (source formal slot, destination call slot).
@@ -3730,7 +3761,7 @@ pub(super) fn exact_multi_formal_forward(
     }
     let next = |id| linear_successor(points, id).and_then(|next| points.get(next.0));
     let mut point = points.get(argument_points.first()?.0)?;
-    let mut heads = Vec::with_capacity(signature.parameters.len());
+    let mut heads = CallArgumentPoints::for_arity(signature.parameters.len());
     let mut lanes = BTreeMap::new();
     let mut remaining = HashMap::with_capacity(facts.formals.len());
     for (&formal, binding) in &facts.formals {
@@ -3759,7 +3790,7 @@ pub(super) fn exact_multi_formal_forward(
         }
     }
     if point.id != call || !remaining.is_empty()
-        || !exact_direct_call(point, &heads)
+        || !exact_direct_call(point, heads.as_slice())
         || !matches!(&next(call)?.kind, CfgPointKind::ReturnOutput { output: 0, value_point, checked: false } if *value_point == call)
     {
         return None;
@@ -3825,7 +3856,7 @@ fn exact_ordered_call_arguments<'a>(
     if sites.declared_unsafe_calls.contains(&ordinal.0) {
         return None;
     }
-    let mut argument_points = Vec::with_capacity(parameters.len());
+    let mut argument_points = CallArgumentPoints::for_arity(parameters.len());
     let mut owned = None;
     let mut consumer = first;
     for (slot, parameter) in parameters.iter().enumerate() {
@@ -3847,7 +3878,7 @@ fn exact_ordered_call_arguments<'a>(
             consumer = next(consumer.id)?;
         }
     }
-    if !exact_direct_call(consumer, &argument_points) {
+    if !exact_direct_call(consumer, argument_points.as_slice()) {
         return None;
     }
     Some((consumer, owned))
@@ -4015,7 +4046,6 @@ impl Body<'_> {
         if !returns_owner && !ordinary_value(&output_ty.ty) { return None; }
         let structure = &self.sites.structure;
         let root = structure.root;
-        const MAX_PRE_TRANSFER_OBSERVATIONS: usize = 3;
         let items = &structure.blocks.get(root.0)?.items;
         let (items, output_items) = items.split_at(items.len().checked_sub(outputs.len())?);
         let result = &output_items[owner_lane];
@@ -4104,14 +4134,10 @@ impl Body<'_> {
         } else {
             before_consume
         };
-        // One bounded walk through authored root steps and the exact linear
-        // CFG corridor. An ordinary saved scalar has no ownership key and can
-        // survive a whole-descriptor handoff; each new loan must independently
-        // prove the holder and receipt actually current at its call.
-        if before_consume.len() > MAX_PRE_TRANSFER_OBSERVATIONS + facts.calls.len() { return None; }
-        const MAX_SAVED_OBSERVATIONS: usize = 2;
-        let mut saved_observations = [None; MAX_SAVED_OBSERVATIONS];
-        let mut saved_count = 0;
+        // The authored root steps and their exact linear CFG corridor define
+        // the search. A saved scalar can survive a whole-descriptor handoff;
+        // each new loan still proves the exact current holder and receipt.
+        let mut saved_observations = Vec::new();
         let mut observations = 0;
         let mut guarded_primary = None;
         const MAX_SIBLING_RECEIPTS: usize = 2;
@@ -4201,7 +4227,7 @@ impl Body<'_> {
                         || structure.checked_types.expressions.get(&call_expression) != Some(&scalar.ty)
                     { return None; }
                     let origin = if sibling_index.is_none() {
-                        if returns_owner || saved_count == 0 || position.checked_add(1)? != result.position {
+                        if returns_owner || saved_observations.is_empty() || position.checked_add(1)? != result.position {
                             return None;
                         }
                         current_producer.map(|producer| InputOrigin::Owner(OwnerSource::Call(producer)))
@@ -4360,12 +4386,11 @@ impl Body<'_> {
                 recommits.push(LocalChoiceRecommit { slot, point: call.id, ordinal: step_init.primary });
                 continue;
             }
-            if observations == MAX_PRE_TRANSFER_OBSERVATIONS { return None; }
             observations += 1;
             // An immediate noescape loan may leave a scalar, never an alias.
             let (observation, saved) = match &step.kind {
                 BlockItemKind::Evaluation { expression } => (*expression, None),
-                BlockItemKind::Binding(saved) if saved_count < MAX_SAVED_OBSERVATIONS => {
+                BlockItemKind::Binding(saved) => {
                     let [receiver] = saved.receivers() else { return None };
                     let BindingInitialization::Outputs(init) = &saved.initialization else { return None };
                     if &receiver.ty != scalar_ty || !init.secondary.is_empty()
@@ -4410,12 +4435,12 @@ impl Body<'_> {
                 let transfer = next(after_reader.id)?;
                 if transfer.scope != scope { return None; }
                 read = transfer;
-                saved_observations[saved_count] = Some(binding);
-                saved_count += 1;
+                saved_observations.push(binding);
             } else {
                 read = after_reader;
             }
         }
+        let saved_count = saved_observations.len();
         if siblings.iter().any(|(_, _, state)| *state == LocalSiblingState::Unused) { return None; }
         let leaves = self.local_choice_leaves(init.primary, &receiver.ty, None)?;
         if !Self::covers_local_choice_calls(facts, &leaves, &recommits, &sibling_calls, &sibling_choices) {
@@ -4438,7 +4463,7 @@ impl Body<'_> {
                     holder
                 } else {
                     if saved_count != 1 { return None; }
-                    saved_observations[0]?
+                    saved_observations[0]
                 };
                 if !matches!(self.sites.prepared_plain_name(out.expression), Some(PlainNameIdentity::Lexical(found)) if found == binding)
                     || !matches!(&cursor.kind, CfgPointKind::Read { binding: found } if found == binding)
@@ -4482,23 +4507,25 @@ impl Body<'_> {
                     if value_point == last.id)
                 && matches!(exit.kind, CfgPointKind::ScopeExit)).then_some(exit.id)
         };
-        // Only the bounded immutable scalars issued by certified observations
-        // and literal operands may enter this exact postfix continuation.
+        // Only the immutable outputs of certified observations and literal
+        // operands may enter this exact postfix continuation.
         let scalar_tail = |start: CfgPointId, expression: OccurrenceOrdinal, terminal: &dyn Fn(&ReferenceFlowPoint) -> bool| {
-            const MAX_SAVED_SCALAR_POINTS: usize = 16;
             let authored = self.sites.occurrences.get(expression.0)?.span;
             let mut cursor = points.get(start.0)?;
             let mut depth = 0usize;
-            let mut observed = 0u8;
-            for _ in 0..MAX_SAVED_SCALAR_POINTS {
+            let mut remaining = saved_observations.iter().copied().map(|binding| (binding, false))
+                .collect::<HashMap<_, _>>();
+            if remaining.len() != saved_count { return None; }
+            let mut unread = saved_count;
+            loop {
                 let span = cursor.source_span.range;
                 if cursor.scope != scope || span.start < authored.start || span.end > authored.end {
                     return None;
                 }
                 let arity = match &cursor.kind {
                     CfgPointKind::Read { binding } => {
-                        let slot = saved_observations.iter().position(|saved| *saved == Some(binding))?;
-                        observed |= 1 << slot;
+                        let seen = remaining.get_mut(binding)?;
+                        if !std::mem::replace(seen, true) { unread -= 1; }
                         0
                     }
                     CfgPointKind::Evaluate(ScalarExpression::Boolean { .. } | ScalarExpression::Char { .. }
@@ -4516,12 +4543,12 @@ impl Body<'_> {
                 };
                 depth = depth.checked_sub(arity)? + 1;
                 let successor = next(cursor.id)?;
+                if successor.id <= cursor.id { return None; }
                 if terminal(successor) {
-                    return (observed == (1 << saved_count) - 1 && depth == 1).then_some(cursor.id);
+                    return (unread == 0 && depth == 1).then_some(cursor.id);
                 }
                 cursor = successor;
             }
-            None
         };
         let saved_exit = if saved_count == 0 { None } else {
             let last = scalar_tail(read.id, output.expression, &|p|
@@ -11814,6 +11841,63 @@ mod tests {
         assert!(!could_call_fresh_recursive_array(Some(&row(ScalarType::U16, 3, ScalarType::U64, other_site)), &candidates));
         assert!(!could_call_fresh_recursive_array(Some(&row(ScalarType::U8, 2, ScalarType::U64, other_site)), &candidates));
         assert!(!could_call_fresh_recursive_array(Some(&row(ScalarType::U8, 3, ScalarType::Bool, other_site)), &candidates));
+    }
+
+    #[test]
+    fn prepared_saved_observations_follow_exact_lexical_scalars_without_budgets() {
+        for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            for (count, foreign) in [(1, false), (2, false), (3, false), (12, false), (12, true)] {
+                let declarations = (0..count).map(|i| format!("u64 saved{i} = read_amount(&selected);"))
+                    .collect::<Vec<_>>().join("\n");
+                let mut summands = (0..count).map(|i| format!("saved{i}")).collect::<Vec<_>>();
+                if foreign { summands.push("external".to_owned()); }
+                // Balanced arithmetic varies the number of exact postfix
+                // points without changing the depth of the source proof.
+                fn sum(parts: &[String]) -> String {
+                    if parts.len() == 1 { return parts[0].clone(); }
+                    let (lhs, rhs) = parts.split_at(parts.len() / 2);
+                    format!("({} + {})", sum(lhs), sum(rhs))
+                }
+                let extra_ty = if foreign { ", u64" } else { "" };
+                let extra_name = if foreign { ", external" } else { "" };
+                let text = format!("%%start
+struct Parcel {{ u64 stamp; }}
+Parcel(u64) make = fn(stamp) {{ Parcel parcel = {{ .stamp = stamp; }}; parcel }};
+u64(*Parcel) read_amount = fn(view) {{ (*view).stamp }};
+u64(bool{extra_ty}) inspect = fn(take{extra_name}) {{
+    Parcel selected = if (take) {{ make(2) }} else {{ make(5) }};
+    {declarations}
+    {}
+}};
+%%end",sum(&summands));
+                let source = SourceIdentity::new("project".into(), "workbench".into(), "src/saved_choice.w".into(), "r1".into());
+                let parsed = crate::parse_source(source.clone(), text, &[]);
+                assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+                let prepared = prepare_scalar_project(
+                    vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
+                    vec![source.clone()], ScalarPreparationInputs { target_layout },
+                ).unwrap_or_else(|failure| panic!("{:?}", failure.diagnostics));
+                let module = &prepared.project().modules[0];
+                let item = module.items.iter().enumerate().find_map(|(item, decl)| match decl {
+                    ScalarItem::Function(function) if function.name == "inspect" => Some(item),
+                    _ => None,
+                }).expect("exact named fixture");
+                let sites = prepared.function_calls(0, item);
+                let build = analyze_scalar_build(&prepared);
+                assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+                let results = build.into_reference_results();
+                let result = results.function_result(0, item, None).expect("inspected reference route");
+                assert_eq!(result.aggregate.local_choice_reader_calls.len(), count);
+                let body = Body { facts: Some(&result.aggregate), cfg: &result.cfg, sites, source: &source,
+                    is_monomorphic: true, supports_input_result: false };
+                let choice = body.local_receipt_choice(|_| None);
+                assert_eq!(choice.is_some(), !foreign, "count={count}, layout={target_layout:?}");
+                if let Some(choice) = choice {
+                    assert_eq!(choice.leaves.len(), 2);
+                    assert!(matches!(choice.use_site, LocalChoiceUse::Observe(_)));
+                }
+            }
+        }
     }
 
     #[test]
