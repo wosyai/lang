@@ -9504,7 +9504,7 @@ impl StructuralWalker<'_, '_> {
                         {
                             self.structure.prepared_range_binary.insert(ordinal, (left,operator.clone(),right));
                         } else if is_integer_type(lhs) && lhs==rhs && lhs==output
-                            && matches!(operator,BinaryOperator::BitAnd|BinaryOperator::BitXor|BinaryOperator::BitOr|BinaryOperator::ShiftRight) {
+                            && matches!(operator,BinaryOperator::BitAnd|BinaryOperator::BitXor|BinaryOperator::BitOr|BinaryOperator::ShiftLeft|BinaryOperator::ShiftRight) {
                             self.structure.prepared_integer_bitwise.insert(ordinal,(left,operator.clone(),right));
                         } else if lhs==rhs && matches!(lhs,ScalarType::Enum(_)) && *output==ScalarType::Bool
                             && matches!(operator,BinaryOperator::Equal|BinaryOperator::NotEqual) {

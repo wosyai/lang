@@ -42967,11 +42967,13 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
         let wright=sid("maps/wright.w");
         let paris=sid("maps/paris.w");
         for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
-            for case in ["hit","overcredit","miss","unknown z"] {
-                let gate=if case=="overcredit" {
-                    original.replacen("ring_score[race]+1","ring_score[race]+2",1)
-                } else { original.to_owned() };
-                assert_eq!(gate!=original,case=="overcredit");
+            for case in ["hit","overcredit","miss","unknown z","invalid shift"] {
+                let gate=match case {
+                    "overcredit"=>original.replacen("ring_score[race]+1","ring_score[race]+2",1),
+                    "invalid shift"=>original.replacen("1 << n","1 << (n+31)",1),
+                    _=>original.to_owned(),
+                };
+                assert_eq!(gate!=original,matches!(case,"overcredit"|"invalid shift"));
                 let text=format!("%%start\n{header}{shape}{storage}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{definitions}{gate}\n%%end",
                     line("i32 course ="),line("i32[3] stage_tick"),line("i32[3] next_gate"),line("i32[3] ring_score"),
                     line("i32 earned_gates"),line("i32 gate_flash ="),line("i32 gate_flash_until"),
@@ -43009,9 +43011,15 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
                 }
                 state.overwrite_observed_field(field("z",1),float(321.0)).unwrap();
                 for (name,values) in [("ring_score",[1,8,9]),("next_gate",[1,2,0]),("stage_tick",[600,30,0])] {
-                    state.observe_aggregate(decl(name));
-                    for (index,value) in values.into_iter().enumerate() {
-                        state.overwrite_i32_array_element(cell(name,index as u64),value).unwrap();
+                    let declaration=decl(name);
+                    // A flat i32 array needs the same typed baseline as the
+                    // initializer observer; an aggregate marker alone does
+                    // not license indexed reads or writes.
+                    let ty=ScalarType::Array {element:Box::new(ScalarType::I32),length:3,
+                        length_span:declaration.range,span:declaration.range};
+                    state.observe_array(declaration,&ty,values.map(BigInt::from).iter());
+                    for (index,expected) in values.into_iter().enumerate() {
+                        assert_eq!(state.observed_flat_i32(&cell(name,index as u64)),Some(expected), "{name}[{index}] baseline");
                     }
                 }
                 for (name,value) in [("course",1),("earned_gates",1),("gate_flash",0),("gate_flash_until",0)] {
@@ -43031,29 +43039,41 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
                     |storage,cell,ty|(*ty==ScalarType::I32).then(||storage.observed_flat_i32(cell)).flatten().map(|value|(int(value),1)),
                     |_,_,_|None);
                 let receipts=take_requirement_results();
+                let stop=dispatch.take_stop();
                 match case {
                     "hit"=>{
-                        assert!(outcome.is_some() && dispatch.take_stop().is_none());
+                        assert!(outcome.is_some() && stop.is_none(),
+                            "Flight known hit declined on {target_layout:?}: stop={stop:?}; decided requirements={receipts:?}");
                         assert!(matches!(receipts.as_slice(),[(_,true)]));
                         assert_eq!(state.observed_flat_i32(&cell("ring_score",0)),Some(2));
                         assert_eq!(state.observed_flat_i32(&cell("next_gate",0)),Some(2));
                         for (name,value) in [("earned_gates",3),("gate_flash",1),("gate_flash_until",643)] {
                             assert_eq!(state.observed_atom(&decl(name)),Some(int(value)), "{name}");
                         }
-                        assert_eq!(state.observed_flat_i32(&cell("ring_score",1)),Some(8));
+                        for (name,indices) in [("ring_score",1..3),("next_gate",1..3),("stage_tick",0..3)] {
+                            for index in indices {
+                                let cell=cell(name,index);
+                                assert_eq!(state.observed_flat_i32(&cell),before.observed_flat_i32(&cell), "{name}[{index}] unchanged");
+                            }
+                        }
                         assert_eq!(state.observed_field(&field("z",1)),Some(float(321.0)));
                     }
                     "overcredit"=>{
-                        assert!(outcome.is_none() && matches!(dispatch.take_stop(),Some(ProviderStop::RefutedRow {..})));
+                        assert!(outcome.is_none() && matches!(stop,Some(ProviderStop::RefutedRow {..})));
                         assert!(matches!(receipts.as_slice(),[(_,false)]));
                         assert_eq!(state,before,"refutation does not publish writes");
                     }
                     "miss"=>{
-                        assert!(outcome.is_some() && dispatch.take_stop().is_none() && receipts.is_empty());
+                        assert!(outcome.is_some() && stop.is_none() && receipts.is_empty());
                         assert_eq!(state,before);
                     }
+                    "invalid shift"=>{
+                        assert!(outcome.is_none() && stop.is_none());
+                        assert!(matches!(receipts.as_slice(),[(_,true)]), "must reach the real score requirement before the invalid shift");
+                        assert_eq!(state,before,"unsupported shift does not publish earlier score writes");
+                    }
                     _=>{
-                        assert!(outcome.is_none() && dispatch.take_stop().is_none() && receipts.is_empty());
+                        assert!(outcome.is_none() && stop.is_none() && receipts.is_empty());
                         assert_eq!(state,before);
                     }
                 }

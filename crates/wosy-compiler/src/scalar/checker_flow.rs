@@ -5611,15 +5611,46 @@ pub(super) fn apply_observed_integer_operator(ty:&ScalarType, op:&BinaryOperator
         BinaryOperator::BitAnd => left & right,
         BinaryOperator::BitXor => left ^ right,
         BinaryOperator::BitOr => left | right,
-        BinaryOperator::ShiftRight => {
+        BinaryOperator::ShiftLeft | BinaryOperator::ShiftRight => {
             let count=usize::try_from(&right).ok()?;
-            let width=usize::try_from((&max-&min).bits()).ok()?;
+            let mask=&max-&min;
+            let width=usize::try_from(mask.bits()).ok()?;
             if count>=width { return None; }
-            left >> count
+            if *op==BinaryOperator::ShiftRight {
+                left >> count
+            } else {
+                // The ordinary LLVM shl keeps the low width bits, even
+                // for signed input. Interpret that bit pattern as the
+                // authored integer type instead of checking for overflow.
+                let bits=(left << count) & &mask;
+                if bits>max { bits-(mask+1) } else { bits }
+            }
         }
         _ => AuthoredIntegerOperation::checked(op)?.apply(Cow::Owned(left),Cow::Owned(right),&min,&max)?,
     };
     (min<=result && result<=max).then_some(result)
+}
+
+#[cfg(all(test, feature = "internal-checker"))]
+#[test]
+fn observed_fixed_width_shifts_match_typed_bit_patterns() {
+    use BinaryOperator::{ShiftLeft, ShiftRight};
+    for (ty,op,left,count,result) in [
+        (ScalarType::I32,ShiftLeft,1,0,Some(1)),
+        (ScalarType::I32,ShiftLeft,1,31,Some(i64::from(i32::MIN))),
+        (ScalarType::I32,ShiftLeft,-1,1,Some(-2)),
+        (ScalarType::I32,ShiftLeft,i64::from(i32::MIN),1,Some(0)),
+        (ScalarType::U8,ShiftLeft,129,1,Some(2)),
+        (ScalarType::U8,ShiftRight,128,7,Some(1)),
+        (ScalarType::I32,ShiftRight,-2,1,Some(-1)),
+        (ScalarType::I32,ShiftLeft,1,-1,None),
+        (ScalarType::I32,ShiftLeft,1,32,None),
+        (ScalarType::I32,ShiftRight,1,32,None),
+        (ScalarType::U8,ShiftLeft,1,8,None),
+    ] {
+        assert_eq!(apply_observed_integer_operator(&ty,&op,left.into(),count.into()),
+            result.map(BigInt::from), "{ty:?} {left} {op:?} {count}");
+    }
 }
 
 #[cfg(feature = "internal-checker")]
