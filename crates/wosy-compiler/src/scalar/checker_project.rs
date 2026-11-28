@@ -1102,8 +1102,17 @@ fn check_package_symbolic_roots<const COLLECT: bool, const ENTRY_EVIDENCE: bool,
     let mut ordered_roots = if COLLECT {
         close_ordered_symbolic_roots(std::mem::take(&mut authored_roots), || {
             let mut ordinary_local_seeds = Vec::new();
-            let callers = ordered_symbolic_callers(project, calls, root,
+            #[allow(unused_mut)]
+            let mut callers = ordered_symbolic_callers(project, calls, root,
                 Proof::INTEGER_RETURN_PARTITIONS.then_some(&mut ordinary_local_seeds))?;
+            #[cfg(feature = "internal-checker")]
+            if let Some(graph) = prepared.callable_value_graph() {
+                for (&target,parents) in graph.callback_callers() {
+                    // A direct edge may also name this declaration at a
+                    // different site. Root selection itself deduplicates.
+                    callers.entry(target).or_default().extend(parents);
+                }
+            }
             // The same prepared reverse call graph supplies both root selection
             // and ordinary-local cursor eligibility, including transitive callers.
             ordinary_local_callers.extend(ordinary_local_seeds.iter().copied());
@@ -1154,11 +1163,8 @@ fn check_package_symbolic_roots<const COLLECT: bool, const ENTRY_EVIDENCE: bool,
                 }
                 continue;
             }
-            // An opaque artifact does not establish the initialization or
-            // storage available to its potential independent entries.
-            let symbolic_visits = (!prepared.opaque_artifact_for(&module.source)).then_some(visits.as_slice());
             had_obligations |= check_unused_module::<COLLECT, ENTRY_EVIDENCE, _>(
-                project, calls, module, ordinal, &reached, selected, &ordinary_local_callers, failures.as_deref_mut(), symbolic_visits, proof,
+                prepared, module, ordinal, &reached, selected, &ordinary_local_callers, failures.as_deref_mut(), Some(visits.as_slice()), proof,
             )?;
         }
     }
@@ -1166,7 +1172,7 @@ fn check_package_symbolic_roots<const COLLECT: bool, const ENTRY_EVIDENCE: bool,
         let ordinal = startup_count + index;
         if let Some(selected) = module_roots(ordinal, module)? {
             had_obligations |= check_unused_module::<COLLECT, ENTRY_EVIDENCE, _>(
-                project, calls, module, ordinal, &reached, selected, &ordinary_local_callers, failures.as_deref_mut(), None, proof,
+                prepared, module, ordinal, &reached, selected, &ordinary_local_callers, failures.as_deref_mut(), None, proof,
             )?;
         }
     }
@@ -1379,8 +1385,7 @@ impl SymbolicRootProof for () {
 }
 
 fn check_unused_module<const COLLECT: bool, const ENTRY_EVIDENCE: bool, Proof: SymbolicRootProof>(
-    project: &ScalarProject,
-    calls: &ProjectCallSiteResults,
+    prepared: &PreparedCheckerProject,
     module: &ScalarModule,
     ordinal: usize,
     reached: &HashSet<(usize, usize)>,
@@ -1392,6 +1397,7 @@ fn check_unused_module<const COLLECT: bool, const ENTRY_EVIDENCE: bool, Proof: S
 ) -> Result<bool, ProjectCheck> {
     #[cfg(not(feature = "internal-checker"))]
     let _ = ordinary_local_callers;
+    let (project,calls) = prepared.parts();
     let mut active = false;
     #[cfg(feature = "internal-checker")]
     let mut closed_units = HashSet::new();
@@ -1402,6 +1408,9 @@ fn check_unused_module<const COLLECT: bool, const ENTRY_EVIDENCE: bool, Proof: S
         if reached.contains(&(ordinal, item)) || !symbolic_roots.contains(&item) {
             continue;
         }
+        // An independently callable entry cannot borrow initialization
+        // state solely from an observed startup activation.
+        let completed_visits = completed_visits.filter(|_| !prepared.may_enter_independently((ordinal,item)));
         let body = calls.function_body(ordinal, item, None).ok_or(ProjectCheck::MissingRootOccurrences)?;
         if !function.generic_parameters.is_empty() || !function.overload_arms.is_empty() {
             return Err(ProjectCheck::Unsupported);
@@ -1445,19 +1454,22 @@ fn check_unused_module<const COLLECT: bool, const ENTRY_EVIDENCE: bool, Proof: S
         }
         #[cfg(feature = "internal-checker")]
         if COLLECT && !Proof::ENABLED && body.checker_returns_unit()
-            && has_projected_unit_history_edge(calls, (ordinal, item))
-            && completed_visits.is_some()
             && failures.as_ref().is_some_and(|effects| effects.contextual_proofs.entries.is_empty())
         {
-            let target = (ordinal, item);
-            let mut spent = 0;
-            if plan_finite_projected_history(project, calls, target, &mut closed_units, &mut spent).is_some() {
-                let observed = collect_complete_unit_history::<ENTRY_EVIDENCE>(
-                    project, calls, completed_visits.ok_or(ProjectCheck::Unsupported)?, target, spent,
-                    failures.as_deref_mut().ok_or(ProjectCheck::Unsupported)?,
-                )?;
-                active |= observed;
-                continue;
+            let target = (ordinal,item);
+            let callbacks = prepared.callable_value_graph();
+            if (callbacks.is_some() || completed_visits.is_some())
+                && has_projected_unit_history_edge(calls,target,callbacks,completed_visits.is_some())
+            {
+                let mut spent = 0;
+                if plan_finite_projected_history(project,calls,target,&mut closed_units,&mut spent,callbacks).is_some() {
+                    let observed = collect_complete_unit_history::<ENTRY_EVIDENCE>(
+                        project,calls,completed_visits.unwrap_or(&[]),target,spent,
+                        failures.as_deref_mut().ok_or(ProjectCheck::Unsupported)?,callbacks,
+                    )?;
+                    active |= observed;
+                    continue;
+                }
             }
         }
         if !matches!(body.boundary.results.as_slice(), [result]
@@ -1563,7 +1575,7 @@ fn check_unused_module<const COLLECT: bool, const ENTRY_EVIDENCE: bool, Proof: S
             if !Proof::ENABLED && body.structure.checker_has_bool_contextual_declaration {
                 cursor.allow_symbolic_contextual_bool();
             }
-            symbolic.run_call_cursor::<false>(body, &module.source, cursor, None, Some(collection), None)?;
+            symbolic.run_call_cursor::<false>(body, &module.source, cursor, None, Some(collection), None, &[])?;
             active |= symbolic.had_obligations;
             continue;
         }
@@ -2704,7 +2716,8 @@ fn try_observed_projected_storage_call(
     // route may have made tentative writes but publishes none of them.
     let mut current = Rc::new(storage.clone());
     let result = super::checker_flow::drive_finite_history(target, &work, &observed, Some((&mut current, &mut record_return)), &prefix, Some(&read_field), Some(&read_array), Some(&math_call), Some(&scalar_getter), Some(&provider_call), Some(&provider_units), Some(&frontiers),
-        body_of, |parent, _, site, _| admitted.get(&(parent, site)).copied(), |_, _, _| None);
+        body_of, |parent, _, site, _| admitted.get(&(parent, site)).copied()
+            .map(super::checker_flow::FiniteHistoryCall::Direct), |_, _, _| None);
     if selected_requirement.get() { return Err(ProjectCheck::StartupAuthoredLimitReached); }
     if let Some((stop,prior)) = provider_stop.into_inner() {
         return Err(ProjectCheck::ProviderStopped(Box::new(stop),prior));
@@ -3077,24 +3090,24 @@ fn run_initializer_call<'a, Observer: ActualIntegerObserver>(
     let signature = topology.checked_call_signatures.get(&occurrence).ok_or(ProjectCheck::MissingRootOccurrences)?;
     #[cfg(feature = "internal-checker")]
     if *expected == ScalarType::Unit && pair_receivers.is_none() && proof_site.is_none() {
-        if let Some((wrapper, callback, owner, body, value, forwarded_call)) =
+        if let Some((forwarder,value)) =
             actual.exact_startup_callable_forwarder(topology, occurrence, declaration, signature, &initialized_argument)
         {
-            let ordered = collection.map(|(_, ordered)| OrderedCallCollection {
-                startup_forwarded_call: Some(forwarded_call), ..ordered
-            });
+            let PreparedCallbackRoute { relays,forwarded,callback,.. } = forwarder;
             if collection.is_none_or(|(source, _)| source == &declaration.source)
-                && !actual.active.contains(&wrapper) && !actual.active.contains(&callback)
+                && !actual.active.contains(&callback)
+                && relays.iter().all(|relay| !actual.active.contains(relay))
             {
-                actual.note_reached(wrapper);
+                let owner = actual.project.modules.get(callback.0).ok_or(ProjectCheck::MissingRoot)?;
+                let body = actual.calls.function_body(callback.0,callback.1,None).ok_or(ProjectCheck::MissingRootOccurrences)?;
+                for &relay in &relays { actual.note_reached(relay); actual.active.insert(relay); }
                 actual.note_reached(callback);
-                actual.active.insert(wrapper);
                 actual.active.insert(callback);
                 let result = actual.run_exact_calls::<false>(
-                    body, &owner.source, &[value], expected, ordered, None,
+                    body, &owner.source, &[value], expected, collection.map(|(_,ordered)| ordered), None, &forwarded,
                 );
                 actual.active.remove(&callback);
-                actual.active.remove(&wrapper);
+                for relay in &relays { actual.active.remove(relay); }
                 return result;
             }
         }
@@ -3717,8 +3730,6 @@ struct OrderedCallCollection<'a, 'visits> {
     #[cfg(feature = "internal-checker")]
     startup_site_source: Option<&'a SourceIdentity>,
     #[cfg(feature = "internal-checker")]
-    startup_forwarded_call: Option<ByteSpan>,
-    #[cfg(feature = "internal-checker")]
     plain_unit_root: bool,
 }
 
@@ -3736,8 +3747,6 @@ impl<'a, 'visits> OrderedCallCollection<'a, 'visits> {
             startup_site: None,
             #[cfg(feature = "internal-checker")]
             startup_site_source: None,
-            #[cfg(feature = "internal-checker")]
-            startup_forwarded_call: None,
             #[cfg(feature = "internal-checker")]
             plain_unit_root: false,
         }
@@ -3982,27 +3991,25 @@ impl ActualIntegerObserver for () {
 }
 
 #[cfg(feature = "internal-checker")]
-struct PreparedStartupForwarder<'project> {
-    wrapper: PreparedCallable,
-    callback: PreparedCallable,
-    owner: &'project ScalarModule,
-    body: &'project FunctionCallSites,
+#[derive(Clone)]
+struct PreparedCallbackRoute {
     formal_site: OccurrenceOrdinal,
-    indirect: ByteSpan,
+    relays: Vec<PreparedCallable>,
+    forwarded: Rc<[ByteSpan]>,
+    callback: PreparedCallable,
 }
 
-// Authenticate this one use without treating every use of the same callable
-// as a resolved call. Startup owns the execution and may never reach this site.
+// Authenticate one use without treating another use of the same callable
+// as a resolved call. Startup owns execution and may never reach this site.
 #[cfg(feature = "internal-checker")]
-fn prepare_startup_callable_forwarder<'project>(
-    project: &'project ScalarProject, calls: &'project ProjectCallSiteResults,
+fn prepare_startup_callable_forwarder(
+    project: &ScalarProject, calls: &ProjectCallSiteResults,
     topology: &ModuleInitializationTopology, occurrence: OccurrenceOrdinal,
     module_source: &SourceIdentity,
-) -> Option<PreparedStartupForwarder<'project>> {
+) -> Option<PreparedCallbackRoute> {
     let ModuleInitializationCallTarget::Direct {
         declaration, concrete: ConcreteCallSelection::Declaration,
     } = topology.call_targets.get(&occurrence)? else { return None; };
-    use super::reference::{OccurrenceEdge, OccurrenceNode, OccurrenceParent, PlainNameIdentity};
     let wrapper = *topology.structure.checker_direct_targets.get(&occurrence)?;
     let owner = project.modules.get(wrapper.0)?;
     let ScalarItem::Function(function) = owner.items.get(wrapper.1)? else { return None; };
@@ -4010,53 +4017,79 @@ fn prepare_startup_callable_forwarder<'project>(
         || owner.source != *module_source
         || !function.generic_parameters.is_empty() || !function.overload_arms.is_empty()
     { return None; }
-    let body = calls.function_body(wrapper.0, wrapper.1, None)?;
     let signature = topology.checked_call_signatures.get(&occurrence)?;
+    prepare_callback_route(project,calls,wrapper,&topology.structure,occurrence,signature)
+}
+
+#[cfg(feature = "internal-checker")]
+fn prepare_body_callable_forwarder(
+    project: &ScalarProject, calls: &ProjectCallSiteResults, parent: PreparedCallable,
+    body: &FunctionCallSites, occurrence: OccurrenceOrdinal,
+) -> Option<PreparedCallbackRoute> {
+    let signature = body.checked_call_signatures.get(&occurrence)?;
+    if !matches!(signature.parameters.as_slice(), [ScalarType::Callable { .. }, _]) || body.contextual_formal().is_some()
+    { return None; }
+    let wrapper = authenticate_prepared_direct_edge(project,calls,parent.0,body,occurrence,signature)?;
+    // This receipt does not establish that a foreign owner is initialized,
+    // or that its captured context is the one currently active.
+    if wrapper.0 != parent.0 || wrapper == parent { return None; }
+    let route = prepare_callback_route(project,calls,wrapper,&body.structure,occurrence,signature)?;
+    (route.callback != parent && !route.relays.contains(&parent)).then_some(route)
+}
+
+#[cfg(feature = "internal-checker")]
+fn prepare_callback_route(
+    project: &ScalarProject, calls: &ProjectCallSiteResults, wrapper: PreparedCallable,
+    structure: &OccurrenceStructure, occurrence: OccurrenceOrdinal, signature: &CheckedCallSignature,
+) -> Option<PreparedCallbackRoute> {
+    use super::reference::{OccurrenceEdge, OccurrenceNode, OccurrenceParent, PreparedCallbackRelay};
     if signature.overload.is_some() || signature.overload_origin.is_some()
         || !matches!(signature.outputs.outputs.as_slice(), [out] if out.ty == ScalarType::Unit)
     { return None; }
-    let [callable_ty @ ScalarType::Callable { parameters, outputs }, input] = signature.parameters.as_slice() else { return None; };
-    if !matches!(parameters.as_slice(), [ty] if ty == input && is_integer_type(ty))
-        || !matches!(outputs.outputs.as_slice(), [out] if out.ty == ScalarType::Unit)
-        || !body.checker_returns_unit() || !body.arms.is_empty() || !body.assignments.is_empty()
-        || !body.allocation_length_calls.is_empty() || body.contextual_formal().is_some()
-        || body.boundary.parameters.len() != signature.parameters.len()
-        || !body.boundary.parameters.iter().zip(&signature.parameters)
-            .all(|(slot, ty)| super::scalar_type_equal(&slot.ty, ty))
-    { return None; }
-    let [formal, input_slot] = body.boundary.checker_parameter_bindings.as_deref()? else { return None; };
-    let [call_site] = body.call_occurrences.as_slice() else { return None; };
-    let [statement] = body.structure.blocks.get(body.structure.root.0)?.items.as_slice() else { return None; };
-    let BlockItemKind::Evaluation { expression: call } = statement.kind else { return None; };
-    if call != call_site.ordinal || !matches!(&body.resolved_call_site(call)?.target,
-        ResolvedCallTarget::LocalCallable(binding) if binding == formal)
-    { return None; }
-    let indirect = body.checked_call_signatures.get(&call)?;
-    if &indirect.parameters != parameters
-        || !matches!(indirect.outputs.outputs.as_slice(), [out] if out.ty == ScalarType::Unit)
-        || indirect.overload.is_some() || indirect.overload_origin.is_some() { return None; }
-    let expression = |structure: &OccurrenceStructure, call, slot| match structure.edges.get(&(
-        OccurrenceParent::Expression(call), OccurrenceEdge::CallArgument(slot),
-    ))? { OccurrenceNode::Expression(at) => Some(*at), _ => None };
-    let forwarded = expression(&body.structure, call, 0)?;
-    if !matches!(body.prepared_plain_name(forwarded), Some(PlainNameIdentity::Lexical(binding)) if binding == input_slot)
-        || body.structure.checked_types.expressions.get(&forwarded) != Some(input)
-    { return None; }
-    let selected = expression(&topology.structure, occurrence, 0)?;
-    if !topology.structure.checked_types.expressions.get(&selected)
+    let [callable_ty @ ScalarType::Callable { .. }, input] = signature.parameters.as_slice() else { return None; };
+    if !is_integer_type(input) { return None; }
+    let OccurrenceNode::Expression(selected) = *structure.edges.get(&(
+        OccurrenceParent::Expression(occurrence), OccurrenceEdge::CallArgument(0),
+    ))? else { return None; };
+    if !structure.checked_types.expressions.get(&selected)
         .is_some_and(|ty| super::scalar_type_equal(ty, callable_ty)) { return None; }
-    let target = topology.structure.prepared_callable_value_uses.get(&selected)?;
-    if target.source != owner.source { return None; }
-    let item = owner.items.iter().position(|item| matches!(item, ScalarItem::Function(f)
-        if f.name_span == target.range && super::scalar_type_equal(&f.signature, callable_ty)
-            && f.generic_parameters.is_empty() && f.overload_arms.is_empty()))?;
-    let callback = (wrapper.0, item);
-    let callback_body = calls.function_body(callback.0, callback.1, None)?;
-    if callback == wrapper || callback_body.contextual_formal().is_some() { return None; }
-    Some(PreparedStartupForwarder {
-        wrapper, callback, owner, body: callback_body, formal_site: selected,
-        indirect: body.occurrences.get(call.0)?.span,
-    })
+    let target = structure.prepared_callable_value_uses.get(&selected)?;
+    let callback = target.direct?;
+    let owner = project.modules.get(wrapper.0)?;
+    if callback.0 != wrapper.0 || target.declaration.source != owner.source
+        || !matches!(owner.items.get(callback.1)?, ScalarItem::Function(function)
+            if function.name_span == target.declaration.range && super::scalar_type_equal(&function.signature,callable_ty)
+            && function.generic_parameters.is_empty() && function.overload_arms.is_empty())
+    { return None; }
+    let callback_body = calls.function_body(callback.0,callback.1,None)?;
+    if callback_body.contextual_formal().is_some() || !callback_body.checker_returns_unit() || !matches!(callback_body.boundary.parameters.as_slice(), [slot] if &slot.ty == input) {
+        return None;
+    }
+    let mut current = wrapper;
+    let mut seen = HashSet::new();
+    let mut relays = Vec::new();
+    let mut forwarded = Vec::new();
+    loop {
+        if current == callback || current.0 != wrapper.0 || !seen.insert(current) { return None; }
+        let body = calls.function_body(current.0,current.1,None)?;
+        if body.contextual_formal().is_some() || body.boundary.parameters.len() != signature.parameters.len()
+            || !body.boundary.parameters.iter().zip(&signature.parameters)
+                .all(|(slot,ty)| super::scalar_type_equal(&slot.ty,ty))
+        { return None; }
+        relays.push(current);
+        match body.checker_callback_relay? {
+            PreparedCallbackRelay::Invoke(site) => {
+                forwarded.push(body.occurrences.get(site.0)?.span);
+                break;
+            }
+            PreparedCallbackRelay::Forward(site) => {
+                forwarded.push(body.occurrences.get(site.0)?.span);
+                let edge = body.checked_call_signatures.get(&site)?;
+                current = authenticate_prepared_direct_edge(project,calls,current.0,body,site,edge)?;
+            }
+        }
+    }
+    Some(PreparedCallbackRoute { formal_site:selected,relays,forwarded:forwarded.into(),callback })
 }
 
 impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> CheckedCalls<'project, Observer, ACTUAL_STARTUP> {
@@ -4602,12 +4635,12 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
         &self, topology: &'a ModuleInitializationTopology, occurrence: OccurrenceOrdinal,
         declaration: &wosy_syntax::SourceSpan, signature: &CheckedCallSignature,
         argument: &impl Fn(OccurrenceOrdinal, &ScalarType) -> Option<&'a BigInt>,
-    ) -> Option<(PreparedCallable, PreparedCallable, &'project ScalarModule, &'project FunctionCallSites, &'a BigInt, ByteSpan)> {
+    ) -> Option<(PreparedCallbackRoute, &'a BigInt)> {
         let typed = prepare_startup_callable_forwarder(self.project, self.calls, topology, occurrence, &declaration.source)?;
         let [_, input] = signature.parameters.as_slice() else { return None; };
         let (value_ty, value) = exact_typed_call_argument_at(&topology.structure, occurrence, 1, false, argument)?;
         (value_ty == input && integer_literal_fits_type(value, input))
-            .then_some((typed.wrapper, typed.callback, typed.owner, typed.body, value, typed.indirect))
+            .then_some((typed,value))
     }
 
     fn validated_prepared_body(
@@ -4639,7 +4672,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
     fn run_exact_calls<const NAMED: bool>(
         &mut self, body: &'project FunctionCallSites, source: &'project SourceIdentity,
         exact: &[&BigInt], expected: &ScalarType, collection: Option<OrderedCallCollection<'_, '_>>,
-        named_root: Option<NamedStackRoot>,
+        named_root: Option<NamedStackRoot>, forwarded: &[ByteSpan],
     ) -> Result<ActualCallResult, ProjectCheck> {
         #[cfg(feature = "internal-checker")]
         let traced_rank = self.traces_original_startup_rank(body, collection);
@@ -4680,7 +4713,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             cursor.restrict_returning_writes_to_direct_locals();
         }
         let entry = if traced_rank { exact.first().copied() } else { self.exact_self_entry(Some(exact)) }.cloned();
-        self.run_call_cursor::<NAMED>(body, source, cursor, entry, collection, named_root)
+        self.run_call_cursor::<NAMED>(body, source, cursor, entry, collection, named_root, forwarded)
     }
 
     #[cfg(feature = "internal-checker")]
@@ -4693,6 +4726,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
         &mut self, body: &'project FunctionCallSites, source: &'project SourceIdentity,
         #[allow(unused_mut)] mut cursor: ExactCallCursor<'project>, entry: Option<BigInt>, collection: Option<OrderedCallCollection<'_, '_>>,
         named_root: Option<NamedStackRoot>,
+        #[cfg_attr(not(feature = "internal-checker"), allow(unused_variables))] forwarded: &[ByteSpan],
     ) -> Result<ActualCallResult, ProjectCheck> {
         #[cfg(feature = "internal-checker")]
         if NAMED {
@@ -4705,10 +4739,9 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             let at = wosy_syntax::SourceSpan::new(site_source.clone(), at);
             let trace = ordered.failures.borrow().startup_search.clone().ok_or(ProjectCheck::Unsupported)?;
             trace.borrow_mut().append(failure_search::PathStep::Call(at.clone())).ok_or(ProjectCheck::Unsupported)?;
-            let forwarded = ordered.startup_forwarded_call
-                .map(|span| wosy_syntax::SourceSpan::new(source.clone(), span));
-            if let Some(inner) = &forwarded {
-                trace.borrow_mut().append(failure_search::PathStep::Call(inner.clone())).ok_or(ProjectCheck::Unsupported)?;
+            for &span in forwarded {
+                trace.borrow_mut().append(failure_search::PathStep::Call(
+                    wosy_syntax::SourceSpan::new(source.clone(),span))).ok_or(ProjectCheck::Unsupported)?;
             }
             #[cfg(test)]
             if trace.borrow().ranked_target.is_some_and(|target|
@@ -4727,7 +4760,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 cursor.allow_snapshot_history();
             }
             cursor.track_startup_path(source, Rc::clone(&trace), exact_bool).ok_or(ProjectCheck::Unsupported)?;
-            Some((at, trace, exact_bool, forwarded))
+            Some((at, trace, exact_bool))
         } else { None };
         let mut frames = vec![ExactCallActivation { body, source, cursor, entry, followed_self_edge: false,
             #[cfg(feature = "internal-checker")]
@@ -4751,7 +4784,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             }
         }
         #[cfg(feature = "internal-checker")]
-        if let Some((site, trace, exact_bool, forwarded)) = authored_site {
+        if let Some((site, trace, exact_bool)) = authored_site {
             if trace.borrow().invalid() { return Err(ProjectCheck::Unsupported); }
             if trace.borrow().remaining() == 0 && trace.borrow().cannot_continue() { return Err(ProjectCheck::StartupAuthoredLimitReached); }
             let completed = match &result {
@@ -4761,8 +4794,9 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             };
             if exact_bool && result.is_ok() && !completed { return Err(ProjectCheck::Unsupported); }
             if completed {
-                if let Some(inner) = forwarded {
-                    trace.borrow_mut().append(failure_search::PathStep::Return(inner)).ok_or(ProjectCheck::Unsupported)?;
+                for &span in forwarded.iter().rev() {
+                    trace.borrow_mut().append(failure_search::PathStep::Return(
+                        wosy_syntax::SourceSpan::new(source.clone(),span))).ok_or(ProjectCheck::Unsupported)?;
                 }
                 trace.borrow_mut().append(failure_search::PathStep::Return(site)).ok_or(ProjectCheck::Unsupported)?;
             }
@@ -6123,7 +6157,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             if startup_plain_scalar {
                 // The ordinary binding retains its original complete
                 // typed signature, never the unary proof-observer shape.
-                return self.run_exact_calls::<false>(body, &owner.source, exact, expected, collection, None);
+                return self.run_exact_calls::<false>(body, &owner.source, exact, expected, collection, None, &[]);
             }
             let ordered = collection.ok_or(ProjectCheck::Unsupported)?;
             let site = ordered.scalar_initializer.ok_or(ProjectCheck::Unsupported)?;
@@ -6141,9 +6175,9 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             }
             let result = if startup_cited {
                 let named_root = named_root.ok_or(ProjectCheck::Unsupported)?;
-                self.run_exact_calls::<true>(body, &owner.source, exact, expected, collection, Some(named_root))?
+                self.run_exact_calls::<true>(body, &owner.source, exact, expected, collection, Some(named_root), &[])?
             } else {
-                self.run_exact_calls::<false>(body, &owner.source, exact, expected, collection, None)?
+                self.run_exact_calls::<false>(body, &owner.source, exact, expected, collection, None, &[])?
             };
             let ActualCallResult::Integer(value) = result else { return Err(ProjectCheck::Unsupported); };
             let effects = ordered.failures.borrow();
@@ -6222,10 +6256,10 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
         } else if let Some(result) = exact_literal {
             result
         } else if named_root.is_some() {
-            self.run_exact_calls::<true>(body, &owner.source, exact, expected, collection, named_root)
+            self.run_exact_calls::<true>(body, &owner.source, exact, expected, collection, named_root, &[])
         } else if *expected == ScalarType::Unit {
             if !metered_legacy_unit && ACTUAL_STARTUP && !Observer::ENABLED && !Observer::CONTEXTUAL {
-                let result = self.run_exact_calls::<false>(body, &owner.source, exact, expected, collection, None);
+                let result = self.run_exact_calls::<false>(body, &owner.source, exact, expected, collection, None, &[]);
                 self.active_depth -= 1;
                 self.active.remove(&target);
                 #[cfg(feature = "internal-checker")]
@@ -6268,7 +6302,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             || self.exact_integer_narrow_shape(body, expected, collection.is_some())
             || self.exact_integer_local_write_shape(body, expected, collection.is_some())
         {
-            self.run_exact_calls::<false>(body, &owner.source, exact, expected, collection, None)
+            self.run_exact_calls::<false>(body, &owner.source, exact, expected, collection, None, &[])
         } else if is_integer_type(expected)
             && body.structure.checker_directives.is_empty()
             && body.call_occurrences.is_empty()
@@ -6483,25 +6517,26 @@ pub(super) use prepared::PreparedCheckerProject;
 mod prepared {
     use super::*;
 
-    /// The requested wrappers and the enclosing artifact's completeness
-    /// are independent facts. A selectable external builder is opaque:
-    /// neither its command name nor its requested wrappers bound the
-    /// executable callable/escape inventory.
+    /// Exact compiler-selected declarations are positive dispatch
+    /// evidence. A custom builder's complete executable inventory is
+    /// unknown, even when the compiler was asked for no wrappers.
     #[derive(Default)]
-    struct ArtifactEntries {
-        intended: HashSet<PreparedCallable>,
-        open_root: Option<SourceIdentity>,
+    enum ArtifactEntries {
+        #[default]
+        Unselected,
+        CustomBuilder {
+            root: SourceIdentity,
+            // The same ordered selection that emission consumes. Several
+            // wrapper labels may name one authored declaration.
+            wrappers: Vec<(String,PreparedCallable)>,
+        },
     }
 
     impl ArtifactEntries {
-        fn opaque_for(&self, source: &SourceIdentity) -> bool {
-            self.open_root.as_ref().is_some_and(|root|
-                source.project == root.project && source.package == root.package)
-        }
-
         fn may_enter_independently(&self, project: &ScalarProject, target: PreparedCallable) -> bool {
-            self.intended.contains(&target) || project.modules.get(target.0).is_some_and(|module|
-                self.opaque_for(&module.source)
+            let Self::CustomBuilder { root, .. } = self else { return false; };
+            project.modules.get(target.0).is_some_and(|module|
+                module.source.project == root.project && module.source.package == root.package
                 && matches!(module.items.get(target.1), Some(ScalarItem::Function(_))))
         }
     }
@@ -6510,13 +6545,22 @@ mod prepared {
         project: ScalarProject,
         calls: ProjectCallSiteResults,
         artifact_entries: ArtifactEntries,
+        #[cfg(feature = "internal-checker")]
+        authored_incoming: std::cell::OnceCell<Option<source_call_census::PreparedAuthoredIncoming>>,
     }
 
     impl PreparedCheckerProject {
         #[cfg(feature = "internal-checker")]
         pub(super) fn from_contextual_transport(prepared: super::super::PreparedScalarProject) -> Self {
             let (project, calls) = prepared.into_contextual_parts();
-            Self { project, calls, artifact_entries: ArtifactEntries::default() }
+            Self::new(project,calls)
+        }
+
+        fn new(project: ScalarProject, calls: ProjectCallSiteResults) -> Self {
+            Self { project,calls,artifact_entries: ArtifactEntries::default(),
+                #[cfg(feature = "internal-checker")]
+                authored_incoming: std::cell::OnceCell::new(),
+            }
         }
 
         pub(in crate::scalar) fn parts(&self) -> (&ScalarProject, &ProjectCallSiteResults) {
@@ -6524,47 +6568,57 @@ mod prepared {
         }
 
         pub(super) fn may_enter_independently(&self, target: PreparedCallable) -> bool {
-            self.artifact_entries.may_enter_independently(&self.project, target)
+            if self.artifact_entries.may_enter_independently(&self.project,target) { return true; }
+            #[cfg(feature = "internal-checker")]
+            if self.calls.has_callable_value_uses {
+                return self.callable_value_graph().is_none_or(|graph| graph.may_escape(target));
+            }
+            false
         }
 
-        pub(super) fn opaque_artifact_for(&self, source: &SourceIdentity) -> bool {
-            self.artifact_entries.opaque_for(source)
+        #[cfg(feature = "internal-checker")]
+        pub(super) fn callable_value_graph(&self) -> Option<&source_call_census::PreparedAuthoredIncoming> {
+            if self.calls.has_callable_value_uses { self.authored_incoming() } else { None }
+        }
+
+        #[cfg(feature = "internal-checker")]
+        pub(super) fn authored_incoming(&self) -> Option<&source_call_census::PreparedAuthoredIncoming> {
+            self.authored_incoming.get_or_init(|| {
+                let root = self.project.initialization_order.first()?;
+                source_call_census::PreparedAuthoredIncoming::build(&self.project,&self.calls,root)
+            }).as_ref()
         }
 
         #[cfg(all(test, feature = "internal-checker"))]
-        pub(super) fn independent_entries(&self) -> &HashSet<PreparedCallable> {
-            &self.artifact_entries.intended
+        pub(super) fn independent_entries(&self) -> HashSet<PreparedCallable> {
+            match &self.artifact_entries {
+                ArtifactEntries::Unselected => HashSet::new(),
+                ArtifactEntries::CustomBuilder { wrappers,.. } => wrappers.iter().map(|(_,target)| *target).collect(),
+            }
         }
 
         #[cfg(feature = "internal-checker")]
         pub(super) fn mark_opaque_artifact(
             &mut self, root: &SourceIdentity, requested: Option<&std::collections::BTreeMap<String, String>>,
         ) -> Result<(), ProjectCheck> {
-            // A stale or foreign content identity cannot change the proof
-            // boundary. The intended wrapper check remains a positive API;
-            // even an empty external export map is not a closure proof.
-            if !self.project.modules.iter().any(|module| &module.source == root)
-                || self.artifact_entries.open_root.as_ref().is_some_and(|prior| prior != root)
-            {
+            if self.project.initialization_order.first() != Some(root) {
                 return Err(ProjectCheck::MissingRoot);
             }
-            if let Some(requested) = requested.filter(|requested| !requested.is_empty()) {
-                self.add_wasm_entries(root, requested)?;
+            let wrappers = if let Some(requested) = requested.filter(|requested| !requested.is_empty()) {
+                crate::scalar::wasm_root_exports::resolve_wasm_root_exports(&self.project, root, requested)
+                    .map_err(|_| ProjectCheck::Unsupported)?
+                    .into_iter().map(|entry| (entry.label().to_owned(),entry.declaration())).collect()
+            } else {
+                Vec::new()
+            };
+            match &self.artifact_entries {
+                ArtifactEntries::CustomBuilder { root: prior, wrappers: selected } =>
+                    (prior == root && selected == &wrappers).then_some(()).ok_or(ProjectCheck::AmbiguousRoot),
+                ArtifactEntries::Unselected => {
+                    self.artifact_entries = ArtifactEntries::CustomBuilder { root:root.clone(), wrappers };
+                    Ok(())
+                }
             }
-            self.artifact_entries.open_root = Some(root.clone());
-            Ok(())
-        }
-
-        #[cfg(feature = "internal-checker")]
-        pub(super) fn add_wasm_entries(
-            &mut self, root: &SourceIdentity, requested: &std::collections::BTreeMap<String, String>,
-        ) -> Result<(), ProjectCheck> {
-            let ordinal = self.project.modules.iter().position(|module| &module.source == root)
-                .ok_or(ProjectCheck::MissingRoot)?;
-            let entries = crate::scalar::wasm_root_exports::resolve_wasm_root_exports(&self.project, root, requested)
-                .map_err(|_| ProjectCheck::Unsupported)?;
-            self.artifact_entries.intended.extend(entries.into_iter().map(|entry| (ordinal, entry.declaration_item())));
-            Ok(())
         }
 
         #[cfg(feature = "internal-checker")]
@@ -6703,7 +6757,7 @@ mod prepared {
                 queries,
             ))
             .map_err(|rejected| ProjectCheck::Invalid(rejected.into_inspection().diagnostics))?;
-        Ok(PreparedCheckerProject { project, calls, artifact_entries: ArtifactEntries::default() })
+        Ok(PreparedCheckerProject::new(project,calls))
     }
 }
 
@@ -8300,7 +8354,7 @@ fn run_named_partition_cursor<'a, const ORDINARY_LOCALS: bool>(
     }
     let sink = RefCell::new(effects);
     let collection = OrderedCallCollection::new(&sink, runtime.visits);
-    let value = evaluator.run_call_cursor::<false>(body, source, cursor, None, Some(collection), None)?;
+    let value = evaluator.run_call_cursor::<false>(body, source, cursor, None, Some(collection), None, &[])?;
     Ok((value, evaluator.had_obligations, evaluator.reached))
 }
 
@@ -12352,14 +12406,15 @@ fn plan_closed_authored_roots(
     let proven_joins = if allow_startup_scalars { prove_typed_local_roots(owner, &mut deferred)? } else { Vec::new() };
     let mut needed = deferred.into_iter().flat_map(|(module,items)| items.into_iter().map(move |item| (module,item))).collect::<HashSet<_>>();
     if !needed.is_empty() {
-        let callers = source_call_census::PreparedAuthoredIncoming::build(project,calls,root)
-            .ok_or(ProjectCheck::Unsupported)?;
+        let callers = owner.authored_incoming().ok_or(ProjectCheck::Unsupported)?;
         let mut pending = needed.iter().copied().collect::<Vec<_>>();
         let mut work = 0;
         while let Some(callee) = pending.pop() {
-            let edges=callers.parents(callee).ok_or(ProjectCheck::Unsupported)?;
-            super::checker_flow::charge_call_work(&mut work, edges.len()).ok_or(ProjectCheck::Unsupported)?;
-            pending.extend(edges.iter().copied().filter(|caller| needed.insert(*caller)));
+            let direct = callers.parents(callee).ok_or(ProjectCheck::Unsupported)?;
+            let relayed = callers.callback_callers().get(&callee).map_or(&[][..],Vec::as_slice);
+            super::checker_flow::charge_call_work(&mut work,direct.len().saturating_add(relayed.len()))
+                .ok_or(ProjectCheck::Unsupported)?;
+            pending.extend(direct.iter().chain(relayed).copied().filter(|caller| needed.insert(*caller)));
         }
     }
     let mut ordered = needed.into_iter().collect::<Vec<_>>();
@@ -12385,11 +12440,11 @@ fn plan_closed_authored_roots(
             mandatory_startup_scalars.push((item, function.name_span));
             continue;
         }
-        let symbolic_initialized = module < startup_count && !owner.opaque_artifact_for(&source.source);
+        let symbolic_initialized = module < startup_count && !owner.may_enter_independently((module,item));
         if allow_startup_scalars && (mixed_guard_plan(project, calls, (module, item), body, symbolic_initialized).is_some()
             || closed_dormant_float_plan(project, calls, (module, item), body, symbolic_initialized).is_some()) {
             super::checker_flow::charge_call_work(&mut history_work, body.occurrences.len()).ok_or(ProjectCheck::Unsupported)?;
-        } else if !body.checker_returns_unit() || plan_finite_projected_history(project, calls, (module, item), &mut planned_histories, &mut history_work).is_none() {
+        } else if !body.checker_returns_unit() || plan_finite_projected_history(project, calls, (module, item), &mut planned_histories, &mut history_work, owner.callable_value_graph()).is_none() {
             return Err(ProjectCheck::Unsupported);
         }
         callable_roots.push((module, item));
@@ -12991,6 +13046,7 @@ fn completed_history_namespace(project: &ScalarProject, caller: usize, provider:
 #[cfg(feature = "internal-checker")]
 fn projected_history_children(
     project: &ScalarProject, calls: &ProjectCallSiteResults, target: PreparedCallable, work: &mut usize,
+    callbacks: Option<&source_call_census::PreparedAuthoredIncoming>,
 ) -> Option<Vec<PreparedCallable>> {
     let body = calls.function_body(target.0, target.1, None)?;
     if !body.checker_returns_unit() {
@@ -13005,6 +13061,9 @@ fn projected_history_children(
         let signature = body.checked_call_signatures.get(&site)?;
         let [out] = signature.outputs.outputs.as_slice() else { return None; };
         if out.ty != ScalarType::Unit && !scalar_sites.contains(&site) { return None; }
+        if let Some(route) = callbacks.and_then(|graph| graph.callback_route(target,site)) {
+            return Some(route.callback);
+        }
         symbolic_history_call_target(project, calls, target.0, target.1, body, site, signature)
     }).collect()
 }
@@ -13013,6 +13072,7 @@ fn projected_history_children(
 fn plan_finite_projected_history(
     project: &ScalarProject, calls: &ProjectCallSiteResults, target: PreparedCallable,
     completed: &mut HashSet<PreparedCallable>, work: &mut usize,
+    callbacks: Option<&source_call_census::PreparedAuthoredIncoming>,
 ) -> Option<()> {
     enum Event { Enter(PreparedCallable), Finish(PreparedCallable) }
     let mut pending = vec![Event::Enter(target)];
@@ -13021,7 +13081,7 @@ fn plan_finite_projected_history(
         match event {
             Event::Enter(node) if !completed.contains(&node) => {
                 if !active.insert(node) { return None; } // Requires a recursion summary.
-                let children = projected_history_children(project, calls, node, work)?;
+                let children = projected_history_children(project, calls, node, work, callbacks)?;
                 pending.push(Event::Finish(node));
                 pending.extend(children.into_iter().map(Event::Enter));
             }
@@ -13049,6 +13109,7 @@ struct ClosedAuthoredHistories<'run> {
     work: &'run std::cell::Cell<usize>,
     observed: &'run std::cell::Cell<bool>,
     record: &'run AuthoredHistorySink<'run>,
+    callbacks: Option<&'run source_call_census::PreparedAuthoredIncoming>,
 }
 
 #[cfg(feature = "internal-checker")]
@@ -13056,38 +13117,48 @@ impl ClosedAuthoredHistories<'_> {
     fn visit_unit(&self, root: PreparedCallable) -> Option<super::checker_flow::CallableHistoryCompletion> {
         super::checker_flow::drive_finite_history(root, self.work, self.observed, None, &[], None, None, None, None, None, None, None, |target| self.calls.function_body(target.0, target.1, None),
             |parent, body, site, signature| {
+                use super::checker_flow::FiniteHistoryCall;
+                if let Some(route) = self.callbacks.and_then(|graph| graph.callback_route(parent,site)) {
+                    return Some(FiniteHistoryCall::Callback { target:route.callback, relays:Rc::clone(&route.forwarded) });
+                }
                 let child = symbolic_history_call_target(self.project, self.calls, parent.0, parent.1, body, site, signature)?;
                 if child.0 != parent.0 && !completed_history_namespace(self.project, parent.0, child.0, self.visits) { return None; }
-                Some(child)
+                Some(FiniteHistoryCall::Direct(child))
             }, |target, failure, steps| (self.record)(target, failure, &[], steps))
     }
 }
 
 #[cfg(feature = "internal-checker")]
-fn has_projected_unit_history_edge(calls: &ProjectCallSiteResults, target: PreparedCallable) -> bool {
+fn has_projected_unit_history_edge(
+    calls: &ProjectCallSiteResults, target: PreparedCallable,
+    callbacks: Option<&source_call_census::PreparedAuthoredIncoming>, allow_legacy: bool,
+) -> bool {
     use super::reference::{OccurrenceEdge, OccurrenceNode, OccurrenceParent, PlainNameIdentity};
     let mut pending = vec![target];
     let mut visited = HashSet::new();
     while let Some(target) = pending.pop() {
         if !visited.insert(target) { continue; }
         let Some(body) = calls.function_body(target.0, target.1, None) else { continue; };
-        if body.boundary.parameters.iter().any(|p| matches!(p.ty, ScalarType::F32 | ScalarType::F64)) { return true; }
+        if allow_legacy && body.boundary.parameters.iter().any(|p| matches!(p.ty, ScalarType::F32 | ScalarType::F64)) { return true; }
         for (&site, &child) in &body.structure.checker_direct_targets {
             let Some(signature) = body.checked_call_signatures.get(&site) else { continue; };
             if !matches!(signature.outputs.outputs.as_slice(), [result] if result.ty == ScalarType::Unit) {
                 continue;
             }
-            // Routing only: the legacy carrier represents at most a pair
-            // independently. The new engine authenticates the entire graph.
-            if signature.parameters.len() > 2 || signature.parameters.iter().any(|ty| matches!(ty, ScalarType::F32 | ScalarType::F64)) { return true; }
-            let mut slots = HashSet::new();
-            let parent = OccurrenceParent::Expression(site);
-            for slot in 0..signature.parameters.len() {
-                let Some(OccurrenceNode::Expression(argument)) =
-                    body.structure.edges.get(&(parent, OccurrenceEdge::CallArgument(slot)))
-                else { continue; };
-                if let Some(PlainNameIdentity::Lexical(binding)) = body.prepared_plain_name(*argument) {
-                    if !slots.insert(binding) { return true; }
+            if callbacks.is_some_and(|graph| graph.callback_route(target,site).is_some()) { return true; }
+            if allow_legacy {
+                // Routing only: the legacy carrier represents at most a pair
+                // independently. The new engine authenticates the entire graph.
+                if signature.parameters.len() > 2 || signature.parameters.iter().any(|ty| matches!(ty, ScalarType::F32 | ScalarType::F64)) { return true; }
+                let mut slots = HashSet::new();
+                let parent = OccurrenceParent::Expression(site);
+                for slot in 0..signature.parameters.len() {
+                    let Some(OccurrenceNode::Expression(argument)) =
+                        body.structure.edges.get(&(parent, OccurrenceEdge::CallArgument(slot)))
+                    else { continue; };
+                    if let Some(PlainNameIdentity::Lexical(binding)) = body.prepared_plain_name(*argument) {
+                        if !slots.insert(binding) { return true; }
+                    }
                 }
             }
             pending.push(child);
@@ -13100,6 +13171,7 @@ fn has_projected_unit_history_edge(calls: &ProjectCallSiteResults, target: Prepa
 fn collect_complete_unit_history<const ENTRY_EVIDENCE: bool>(
     project: &ScalarProject, calls: &ProjectCallSiteResults, visits: &[InitializationVisit],
     target: PreparedCallable, spent: usize, effects: &mut OrderedFailures,
+    callbacks: Option<&source_call_census::PreparedAuthoredIncoming>,
 ) -> Result<bool, ProjectCheck> {
     use super::checker_flow::CallableHistoryCompletion;
     let work = std::cell::Cell::new(spent);
@@ -13117,7 +13189,7 @@ fn collect_complete_unit_history<const ENTRY_EVIDENCE: bool>(
         effects.push_callable(body, &module.source, failure);
         Some(false)
     };
-    let graph = ClosedAuthoredHistories { project, calls, visits, work: &work, observed: &nested_active, record: &record };
+    let graph = ClosedAuthoredHistories { project, calls, visits, work: &work, observed: &nested_active, record: &record, callbacks };
     let CallableHistoryCompletion::Exhausted(active) =
         graph.visit_unit(target).ok_or(ProjectCheck::Unsupported)?
     else { return Err(ProjectCheck::Unsupported); };
@@ -13171,7 +13243,7 @@ fn run_startup_authored_path(
 fn run_startup_authored_path_with_binary(
     owner: &PreparedCheckerProject, cap: Option<std::num::NonZeroUsize>, named: &[(PreparedCallable, &[OccurrenceOrdinal])], qualified: bool, callable_roots: &[PreparedCallable], proof_free_scalars: Option<&[PreparedCallable]>, ranked: Option<(PreparedCallable, &[OccurrenceOrdinal])>, retain_single_bare: bool, wide_rank: Option<Rc<ranked::CappedTailRecipe>>, binary_bare: &[PreparedCallable], allow_dormant: bool,
 ) -> Result<(Vec<ScalarOrderedCheckerFailure>, StartupAuthoredCompletion, failure_search::StartUpSearch, bool), ProjectCheck> {
-    let (project, calls) = owner.parts();
+    let (project, _) = owner.parts();
     let count = if proof_free_scalars.is_some() || qualified { project.initialization_order.len() }
         else { 1 };
     if wide_rank.as_ref().is_some_and(|recipe| !named.is_empty() || (qualified && count != 2)
@@ -13281,17 +13353,17 @@ fn collect_unreached_authored_paths(
         // Symbolic activation never marks an independent startup or
         // dormant obligation root reached.
         let nested_active = std::cell::Cell::new(false);
-        let opaque = owner.opaque_artifact_for(&module.source);
-        let symbolic_visits = if opaque { &[][..] } else { initialization.visits.as_slice() };
+        let independent_entry = owner.may_enter_independently((ordinal,item));
+        let symbolic_visits = if independent_entry { &[][..] } else { initialization.visits.as_slice() };
         let graph = ClosedAuthoredHistories { project, calls, visits: symbolic_visits, work: &work,
-            observed: &nested_active, record: &record };
+            observed: &nested_active, record: &record, callbacks:owner.callable_value_graph() };
         let body = calls.function_body(ordinal, item, None).ok_or(ProjectCheck::Unsupported)?;
         let result = if let Some(plan) = mixed_guard_plan(project, calls, (ordinal, item), body,
-            !opaque && expected == InitializationVisit::Completed)
+            !independent_entry && expected == InitializationVisit::Completed)
         {
             super::checker_flow::search_mixed_float_guard_root(body, &plan, &work)
         } else if let Some(plan) = closed_dormant_float_plan(project, calls, (ordinal, item), body,
-            !opaque && expected == InitializationVisit::Completed) {
+            !independent_entry && expected == InitializationVisit::Completed) {
             search_closed_dormant_float(body, &plan, &work, |failure, steps| record((ordinal, item), failure, &[], steps))
         } else {
             graph.visit_unit((ordinal, item))
@@ -13482,7 +13554,7 @@ fn run_private_contextual_startup(
         let Some(targets) = dormant.remove(&ordinal) else { continue; };
         let prior = effects.records.len();
         check_unused_module::<true, false, _>(
-            project, calls, &project.modules[ordinal], ordinal, &symbolic_reached, targets,
+            prepared, &project.modules[ordinal], ordinal, &symbolic_reached, targets,
             &HashSet::new(), Some(&mut effects), None, &mut (),
         )?;
         if effects.records.len() != prior { return Err(ProjectCheck::Unsupported); }
@@ -24132,6 +24204,137 @@ i32(i32) transform=fn(x) { x };
     }
 
     #[cfg(feature = "internal-checker")]
+    fn relay_bindings() -> &'static str {
+        r#"
+        unit((unit(i32)),i32) deliver = fn(callback,input) {
+            unit(i32) ticket = callback;
+            unit(i32) bound = ticket;
+            i32 forwarded = input;
+            bound(forwarded);
+        };
+        unit((unit(i32)),i32) dispatch = fn(callback,input) {
+            unit(i32) selected = callback;
+            i32 amount = input;
+            deliver(selected,amount);
+        };
+        "#
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    fn selected_artifact_transitive_callback_aliases_preserve_startup_and_open_entries() {
+        use std::num::NonZeroUsize;
+        let app = source("src/main.w","selected-artifact-transitive-startup-callbacks");
+        let text = format!(r#"%%start
+            unit(i32) terrain = fn(value) {{ core.require(value < 40, {OUTPUT}); }};
+            {relays}
+            i32(i32) telemetry = fn(value) {{ value }};
+            dispatch(terrain,1);
+        %%end"#,relays=relay_bindings());
+        let bad = text.replace("dispatch(terrain,1)","dispatch(terrain,40)");
+        let request = std::collections::BTreeMap::from([("ui_telemetry".into(),"telemetry".into())]);
+        for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+            let prepare = |program: &str, scope| prepare_loaded_scalar_ordered_local_proof_contexts(
+                vec![(declarations(&app,program),Vec::new())],[],vec![app.clone()],
+                ScalarPreparationInputs { target_layout },scope,Vec::new(),
+            ).unwrap();
+            for scope in [ScalarCheckerScope::MainFlowOnly,ScalarCheckerScope::CurrentPackage] {
+                let (passed,_,_,active) = prepare(&text,scope).search_startup_authored_path(NonZeroUsize::MIN).unwrap();
+                assert!(active && passed.is_empty());
+                assert!(prepare(&text,scope).run().unwrap().directives.is_empty());
+                let (failed,completion,path,_) = prepare(&bad,scope).search_startup_authored_path(NonZeroUsize::MIN).unwrap();
+                let [failure] = failed.as_slice() else { panic!("one actual callback requirement"); };
+                assert_eq!(completion,StartupAuthoredCompletion::LimitReached);
+                assert_eq!(failure.source,app);
+                assert!(failure.witness.intervals_at(0,0).unwrap().eq([(&40.into(),&40.into())]));
+                let span = |token: &str| {
+                    let start = bad.find(token).unwrap() as u32;
+                    wosy_syntax::SourceSpan::new(app.clone(),ByteSpan::new(start,start + token.len() as u32))
+                };
+                assert_eq!(path.call_paths(),[vec![span("dispatch(terrain,40)"),span("deliver(selected,amount)"),span("bound(forwarded)")]]);
+                assert!(!path.contains_return(&span("bound(forwarded)")));
+            }
+            let opaque = || prepare(&text,ScalarCheckerScope::CurrentPackage)
+                .with_selected_opaque_artifact(&app,(target_layout == ScalarTargetLayout::WASM32).then_some(&request)).unwrap();
+            let normal = opaque().run().unwrap();
+            let (first,_,_,_) = opaque().search_startup_authored_path(NonZeroUsize::MIN).unwrap();
+            assert_eq!(first,normal.directives);
+            let [failure] = first.as_slice() else { panic!("opaque builder does not confine callback entry"); };
+            assert!(failure.witness.intervals_at(0,0).unwrap().eq([(&40.into(),&i32::MAX.into())]));
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    fn selected_artifact_callable_graph_projects_symbolic_entry_and_preserves_escapes() {
+        use std::num::NonZeroUsize;
+        let app = source("src/main.w","selected-artifact-symbolic-callbacks");
+        let late = OUTPUT.replace(".code = 1",".code = 8");
+        let text = format!(r#"%%start
+            unit(i32) seated = fn(value) {{ core.require(value >= 6, {OUTPUT}); }};
+            {relays}
+            unit(i32) tick = fn(value) {{
+                if (value >= 6) {{ dispatch(seated,value); }};
+                core.require(true, {late});
+            }};
+            dispatch(seated,6);
+        %%end"#,relays=relay_bindings());
+        let bad = text.replace("if (value >= 6)","if (value >= 5)");
+        let returning = text.replace("core.require(true,","core.require(value != 7,");
+        let escaped = text.replace("%%end",r#"
+            unit((unit(i32)),i32) external_route = fn(callback,value) {
+                if (value < 6) { callback(value); };
+            };
+            unit(i32) unclassified = fn(value) { external_route(seated,value); };
+        %%end"#);
+        let selected = std::collections::BTreeMap::from([("browser_tick".into(),"tick".into()),("ui_tick".into(),"tick".into())]);
+        let replacement = std::collections::BTreeMap::from([("unrelated_tick".into(),"tick".into())]);
+        for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+            let prepare = |program: &str| prepare_loaded_scalar_ordered_local_proof_contexts(
+                vec![(declarations(&app,program),Vec::new())],[],vec![app.clone()],
+                ScalarPreparationInputs { target_layout },ScalarCheckerScope::CurrentPackage,Vec::new(),
+            ).unwrap();
+            assert!(prepare(&text).run().unwrap().directives.is_empty());
+            assert!(prepare(&text).search_startup_authored_path(NonZeroUsize::MIN).unwrap().0.is_empty());
+            for (program,stage,expected) in [(&bad,"value >= 6",5),(&returning,"value != 7",7)] {
+                let report = prepare(program).run().unwrap();
+                let (first,completion,path,_) = prepare(program).search_startup_authored_path(NonZeroUsize::MIN).unwrap();
+                assert_eq!(completion,StartupAuthoredCompletion::LimitReached);
+                assert_eq!(first,report.directives);
+                let [failure] = first.as_slice() else { panic!("one selected requirement"); };
+                assert_eq!(failure.source,app);
+                assert_eq!(&program[failure.condition.start as usize..failure.condition.end as usize],stage);
+                assert!(failure.witness.intervals_at(0,0).unwrap().eq([(&expected.into(),&expected.into())]));
+                let span = |token: &str| {
+                    let start = program.find(token).unwrap() as u32;
+                    wosy_syntax::SourceSpan::new(app.clone(),ByteSpan::new(start,start + token.len() as u32))
+                };
+                let indirect = span("bound(forwarded)");
+                if expected == 5 {
+                    assert_eq!(path.call_paths(),[vec![span("dispatch(seated,value)"),span("deliver(selected,amount)"),indirect.clone()]]);
+                }
+                assert_eq!(path.contains_return(&indirect),expected == 7);
+            }
+            let (first,_,_,_) = prepare(&escaped).search_startup_authored_path(NonZeroUsize::MIN).unwrap();
+            let all = prepare(&escaped).run().unwrap();
+            assert_eq!(first,all.directives);
+            let [failure] = first.as_slice() else { panic!("unclassified source use keeps a separate entry"); };
+            assert!(failure.witness.intervals_at(0,0).unwrap().eq([(&i32::MIN.into(),&5.into())]));
+
+            if target_layout == ScalarTargetLayout::WASM32 {
+                let opaque = || prepare(&text).with_selected_wasm_entries(&app,&selected).unwrap();
+                assert!(opaque().with_selected_wasm_entries(&app,&replacement).is_err());
+                assert!(opaque().with_selected_wasm_entries(&app,&selected).is_ok());
+                let (first,_,_,_) = opaque().search_startup_authored_path(NonZeroUsize::MIN).unwrap();
+                let all = opaque().run().unwrap();
+                assert_eq!(first,all.directives);
+                let [failure] = first.as_slice() else { panic!("actual startup and two labels do not close a custom artifact"); };
+                assert!(failure.witness.intervals_at(0,0).unwrap().eq([(&i32::MIN.into(),&5.into())]));
+            }
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
     #[test]
     fn opaque_artifact_cannot_close_an_unlisted_startup_callback() {
         let app = source("src/main.w", "opaque-artifact-startup-callback");
@@ -26817,7 +27020,7 @@ unit(u8) parent = fn(a) {
         // before a provider transaction/host evaluation is attempted.
         let mut known=HashSet::new();
         let mut work=0;
-        assert!(plan_finite_projected_history(project,calls,entry("upload_actuators"),&mut known,&mut work).is_none());
+        assert!(plan_finite_projected_history(project,calls,entry("upload_actuators"),&mut known,&mut work,None).is_none());
         assert!(matches!(configured.into_startup_authored_owner(),Err(ScalarOrderedCheckerOutcome::Unsupported)));
     }
 

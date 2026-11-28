@@ -2485,6 +2485,8 @@ struct IntegerRoots<'a> {
     #[cfg(feature = "internal-checker")]
     ready_history_call: Option<OccurrenceOrdinal>,
     #[cfg(feature = "internal-checker")]
+    ready_callback_argument_offset: usize,
+    #[cfg(feature = "internal-checker")]
     ready_unit_arguments: std::collections::VecDeque<(usize, ComputedUnitOperands)>,
     reached_obligation: bool,
     proof_reflexive_branches: bool,
@@ -5689,13 +5691,15 @@ fn compute_observed_unit_operands(calls: &FunctionCallSites, expression: Occurre
 fn projected_unit_operands<'a>(
     calls: &'a FunctionCallSites, expression: OccurrenceOrdinal, signature: &'a CheckedCallSignature,
     roots: &IntegerRoots<'_>, path: &'a IntegerInputs, computed: &'a [(usize, BigInt)], work: &mut usize,
+    argument_offset: usize,
 ) -> Option<Vec<CallableHistoryOperand<'a>>> {
     let [row] = path.0.as_slice() else { return None; };
     if row.has_closed_radix() { return None; }
-    charge_call_work(work, signature.parameters.len())?;
-    let mut operands = Vec::with_capacity(signature.parameters.len());
+    let live = signature.parameters.get(argument_offset..)?;
+    charge_call_work(work, live.len())?;
+    let mut operands = Vec::with_capacity(live.len());
     let mut computed = computed.iter().peekable();
-    for (slot, parameter) in signature.parameters.iter().enumerate() {
+    for (slot, parameter) in signature.parameters.iter().enumerate().skip(argument_offset) {
         if matches!(parameter, ScalarType::F32 | ScalarType::F64) {
             // A read of a by-value formal returns normally, regardless of its IEEE bits.
             // Keep the *authored* slot until the operand's type and identity are checked.
@@ -9041,6 +9045,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                         if !COLLECT { return None; }
                         let span = calls.occurrences.get(expression.0)?.span;
                         let mut survivors = IntegerInputs::default();
+                        let offset = std::mem::take(&mut roots.ready_callback_argument_offset);
                         for (index, mut row) in std::mem::take(&mut path.0).into_iter().enumerate() {
                             let computed = if roots.ready_unit_arguments.front().is_some_and(|(row,_)| *row == index) {
                                 roots.ready_unit_arguments.pop_front()?.1
@@ -9053,7 +9058,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                             drop(tracker);
                             let input = IntegerInputs(vec![row]);
                             let mut spent = histories.borrow().work.get();
-                            let operands = projected_unit_operands(calls, expression, signature, roots, &input, &computed, &mut spent)?;
+                            let operands = projected_unit_operands(calls, expression, signature, roots, &input, &computed, &mut spent, offset)?;
                             histories.borrow().work.set(spent);
                             let projected = ProjectedUnitHistory { operands: &operands, row: input.0.first()? };
                             let domains_count = operands.len();
@@ -14187,7 +14192,7 @@ fn symbolic_projected_entry_survives_rebinding_and_expired_copies() {
 #[cfg(feature = "internal-checker")]
 mod projected_history_cursor;
 #[cfg(feature = "internal-checker")]
-pub(super) use projected_history_cursor::drive_finite_history;
+pub(super) use projected_history_cursor::{drive_finite_history, FiniteHistoryCall};
 
 #[cfg(all(test, feature = "internal-checker"))]
 thread_local! { pub(super) static PROJECTED_ITEM_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }

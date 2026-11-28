@@ -8,6 +8,8 @@ use wosy_syntax::SourceIdentity;
 pub(crate) struct PreparedWasmRootExport<'project, 'manifest> {
     label: &'manifest str,
     module: &'project ScalarModule,
+    #[cfg(any(test, feature = "internal-checker"))]
+    module_ordinal: usize,
     item: usize,
 }
 
@@ -21,8 +23,8 @@ impl<'project, 'manifest> PreparedWasmRootExport<'project, 'manifest> {
     }
 
     #[cfg(any(test, feature = "internal-checker"))]
-    pub(crate) fn declaration_item(&self) -> usize {
-        self.item
+    pub(crate) fn declaration(&self) -> (usize,usize) {
+        (self.module_ordinal,self.item)
     }
 
     pub(crate) fn function(&self) -> &'project ScalarFunction {
@@ -46,7 +48,10 @@ pub(crate) fn resolve_wasm_root_exports<'project, 'manifest>(
     root: &SourceIdentity,
     requested: &'manifest BTreeMap<String, String>,
 ) -> Result<Vec<PreparedWasmRootExport<'project, 'manifest>>, String> {
-    let module = project.modules.iter().find(|module| &module.source == root)
+    if project.initialization_order.first() != Some(root) {
+        return Err(format!("not the selected Wasm export root {}", root.path));
+    }
+    let (_module_ordinal,module) = project.modules.iter().enumerate().find(|(_,module)| &module.source == root)
         .ok_or_else(|| format!("missing selected Wasm export root {}", root.path))?;
     if module.target_layout != ScalarTargetLayout::WASM32 {
         return Err("Wasm root exports require a Wasm artifact".into());
@@ -97,7 +102,10 @@ pub(crate) fn resolve_wasm_root_exports<'project, 'manifest>(
         } {
             return Err(format!("Wasm root export {label:?} needs only direct scalar ABI values"));
         }
-        exports.push(PreparedWasmRootExport { label, module, item });
+        exports.push(PreparedWasmRootExport { label, module, item,
+            #[cfg(any(test, feature = "internal-checker"))]
+            module_ordinal: _module_ordinal,
+        });
     }
     Ok(exports)
 }
@@ -134,7 +142,7 @@ mod tests {
         let [first, second] = selected.as_slice() else { panic!("two labels for one source function"); };
         assert_eq!((first.label(), second.label()), ("ui_first", "ui_second"));
         assert_eq!(first.source(), &root);
-        assert_eq!(first.declaration_item(), second.declaration_item());
+        assert_eq!(first.declaration(), second.declaration());
         assert!(std::ptr::eq(first.function(), second.function()));
         assert_eq!(&contents[first.function().name_span.start as usize..first.function().name_span.end as usize], "update");
         assert!(resolve_prepared_wasm_root_exports(&wasm, &source("stale"), &entries).is_err());

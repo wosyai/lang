@@ -1,8 +1,7 @@
 //! Inventory of prepared source uses, not proof of actual activation or artifact roots.
 use super::*;
 use crate::scalar::control::ModuleInitializationDetail;
-use crate::scalar::reference::FunctionCallSites;
-use wosy_syntax::SourceSpan;
+use crate::scalar::reference::{FunctionCallSites, PreparedCallableValue};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum SourceOwner {
@@ -147,13 +146,14 @@ impl SourceCallCensus {
 
     fn record_escapes(
         &mut self, index: &HashMap<(&SourceIdentity, ByteSpan), PreparedCallable>, owner: &SourceOwner,
-        escapes: &HashMap<OccurrenceOrdinal, SourceSpan>,
+        escapes: &HashMap<OccurrenceOrdinal, PreparedCallableValue>,
         occurrences: &[crate::scalar::reference::OccurrenceMetadata],
     ) -> Option<()> {
         let mut rows = escapes.iter().collect::<Vec<_>>();
         rows.sort_unstable_by_key(|(site, _)| site.0);
         for (&site, escape) in rows {
-            if let Some(target) = index.get(&(&escape.source, escape.range)) {
+            let declaration = &escape.declaration;
+            if let Some(target) = index.get(&(&declaration.source, declaration.range)) {
                 let span = occurrences.get(site.0)?.span;
                 self.uses.get_mut(target)?.escapes.push(ValueUse { owner: owner.clone(), site, span });
             }
@@ -243,6 +243,11 @@ impl SourceCallCensus {
 pub(super) struct PreparedAuthoredIncoming {
     parents: HashMap<PreparedCallable, Vec<PreparedCallable>>,
     unresolved: HashSet<PreparedCallable>,
+    // A by-value use that was not consumed by an authenticated activation.
+    // Unlike an unresolved call site, it is an additional possible root.
+    escapes: HashSet<PreparedCallable>,
+    callback_routes: HashMap<(PreparedCallable,OccurrenceOrdinal),PreparedCallbackRoute>,
+    callback_parents: HashMap<PreparedCallable,Vec<PreparedCallable>>,
 }
 
 impl PreparedAuthoredIncoming {
@@ -257,7 +262,8 @@ impl PreparedAuthoredIncoming {
                 }
             }
         }
-        let mut out = Self { parents:HashMap::new(),unresolved:HashSet::new() };
+        let mut out = Self { parents:HashMap::new(),unresolved:HashSet::new(),escapes:HashSet::new(),
+            callback_routes:HashMap::new(),callback_parents:HashMap::new() };
         let find = |resolution: &ResolvedCallTarget| match resolution {
             ResolvedCallTarget::ModuleCallable { source,declaration_span,concrete } =>
                 index.get(&(source,*declaration_span)).copied().map(|target|(target,matches!(concrete,ConcreteCallSelection::Declaration))),
@@ -292,24 +298,32 @@ impl PreparedAuthoredIncoming {
             } else { HashSet::new() };
             for (site, value) in &initializers.structure.prepared_callable_value_uses {
                 if !resolved_startup_arguments.contains(site) {
-                    if let Some(target)=index.get(&(&value.source,value.range)) { out.unresolved.insert(*target); }
+                    if let Some(target)=index.get(&(&value.declaration.source,value.declaration.range)) { out.escapes.insert(*target); }
                 }
             }
             for (item,declaration) in owner.items.iter().enumerate() {
                 if !matches!(declaration,ScalarItem::Function(_)) { continue; }
                 let parent=(module,item);
-                let mut body_stack=vec![calls.function_body(module,item,None)?];
+                let base = calls.function_body(module,item,None)?;
+                let mut body_stack=vec![base];
                 while let Some(body)=body_stack.pop() {
                     body_stack.extend(&body.arms);
-                    for value in body.structure.prepared_callable_value_uses.values() {
-                        if let Some(target)=index.get(&(&value.source,value.range)) { out.unresolved.insert(*target); }
-                    }
+                    let mut relayed_arguments = HashSet::new();
                     let mut associated=vec![false;body.sites.len()];
                     for occurrence in &body.call_occurrences {
                         *associated.get_mut(occurrence.site)?=true;
                         let resolution=&body.sites.get(occurrence.site)?.target;
                         let Some((target,direct))=find(resolution) else { continue; };
                         let site=occurrence.ordinal;
+                        if same_package && std::ptr::eq(body,base) && body.arms.is_empty()
+                            && !body.structure.prepared_callable_value_uses.is_empty() {
+                            if let Some(route) = prepare_body_callable_forwarder(project,calls,parent,body,site) {
+                                relayed_arguments.insert(route.formal_site);
+                                let callers = out.callback_parents.entry(route.callback).or_default();
+                                if callers.last() != Some(&parent) { callers.push(parent); }
+                                out.callback_routes.insert((parent,site),route);
+                            }
+                        }
                         let typed=body.checked_call_signatures.get(&site).is_some_and(|signature|
                             authenticate_prepared_direct_edge(project,calls,module,body,site,signature)==Some(target));
                         if !same_package || !typed || !direct {
@@ -320,6 +334,11 @@ impl PreparedAuthoredIncoming {
                             // per function, even if several arms invoke it.
                             let before=out.parents.entry(target).or_default();
                             if before.last()!=Some(&parent) { before.push(parent); }
+                        }
+                    }
+                    for (site,value) in &body.structure.prepared_callable_value_uses {
+                        if !relayed_arguments.contains(site) {
+                            if let Some(target)=index.get(&(&value.declaration.source,value.declaration.range)) { out.escapes.insert(*target); }
                         }
                     }
                     for (known,site) in associated.into_iter().zip(&body.sites) {
@@ -334,6 +353,18 @@ impl PreparedAuthoredIncoming {
             }
         }
         Some(out)
+    }
+
+    pub(super) fn callback_route(&self,caller:PreparedCallable,site:OccurrenceOrdinal) -> Option<&PreparedCallbackRoute> {
+        self.callback_routes.get(&(caller,site))
+    }
+
+    pub(super) fn callback_callers(&self) -> &HashMap<PreparedCallable,Vec<PreparedCallable>> {
+        &self.callback_parents
+    }
+
+    pub(super) fn may_escape(&self,target:PreparedCallable)->bool {
+        self.escapes.contains(&target)
     }
 
     pub(super) fn parents(&self,target:PreparedCallable)->Option<&[PreparedCallable]> {

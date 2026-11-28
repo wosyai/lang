@@ -5820,6 +5820,8 @@ struct CallDeclarationIndex<'a> {
     nested_scalar_sources: HashSet<&'a SourceIdentity>,
     #[cfg(feature = "internal-checker")]
     nested_scalar_routes: std::cell::RefCell<NestedScalarRoutes>,
+    #[cfg(feature = "internal-checker")]
+    has_callable_value_uses: std::cell::Cell<bool>,
 }
 
 #[cfg(feature = "internal-checker")]
@@ -6045,6 +6047,16 @@ impl<'a> CallDeclarationIndex<'a> {
         Some((binding.span, binding.ty))
     }
 
+    #[cfg(feature = "internal-checker")]
+    fn prepare_callable_value(&self, declaration: SourceSpan, name: &str) -> PreparedCallableValue {
+        let direct = self.modules.get(&declaration.source).and_then(|owner|
+            owner.functions.get(name)).and_then(|&(span,kind,target)| {
+                (span == declaration.range && matches!(kind,CallFunctionKind::Ordinary)).then_some(target)
+            });
+        self.has_callable_value_uses.set(true);
+        PreparedCallableValue { declaration,direct }
+    }
+
     fn value_token(&self, source: &SourceIdentity, name: &str) -> Option<ByteSpan> {
         self.modules.get(source)?.value_tokens.get(name).copied()
     }
@@ -6175,6 +6187,15 @@ pub(super) enum OccurrenceNode {
     Expression(OccurrenceOrdinal),
     Place(OccurrenceOrdinal),
     Block(BlockOrdinal),
+}
+
+#[cfg(feature = "internal-checker")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PreparedCallableValue {
+    pub(super) declaration: SourceSpan,
+    // An ordinary declaration, rather than a callable binding or an
+    // unresolved generic/overload value. This is not an activation.
+    pub(super) direct: Option<(usize,usize)>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -6515,7 +6536,7 @@ pub(super) struct OccurrenceStructure {
     #[cfg(feature = "internal-checker")]
     pub(super) projected_struct_literals: HashMap<OccurrenceOrdinal, usize>,
     #[cfg(feature = "internal-checker")]
-    pub(super) prepared_callable_value_uses: HashMap<OccurrenceOrdinal, SourceSpan>,
+    pub(super) prepared_callable_value_uses: HashMap<OccurrenceOrdinal, PreparedCallableValue>,
     pub(super) module_storage_uses: HashMap<SourceSpan, Vec<(OccurrenceOrdinal, ModuleStorageRole)>>,
     pub(super) module_storage_installs: BTreeMap<usize, ModuleStorageInstall>,
     pub(super) initializer_static_utf8: HashSet<OccurrenceOrdinal>,
@@ -6873,9 +6894,21 @@ enum MemberFacts {
     Prepared(HashMap<OccurrenceOrdinal, PreparedMemberIdentity>),
 }
 
+/// One actual call at the end of a frame consisting only of immutable
+/// by-value copies of its two formals. This describes the caller's
+/// operands, not the identity of any function passed into it.
+#[cfg(feature = "internal-checker")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PreparedCallbackRelay {
+    Invoke(OccurrenceOrdinal),
+    Forward(OccurrenceOrdinal),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct FunctionCallSites {
     pub(super) boundary: CallableBoundary,
+    #[cfg(feature = "internal-checker")]
+    pub(super) checker_callback_relay: Option<PreparedCallbackRelay>,
     #[cfg(any(test, feature = "internal-checker"))]
     contextual_owner: (ByteSpan, ByteSpan),
     #[cfg(any(test, feature = "internal-checker"))]
@@ -6993,6 +7026,80 @@ impl FunctionCallSites {
         let PlainNameFacts::Prepared(names) = &self.plain_names else { return None; };
         let PlainNameIdentity::Lexical(index_binding) = names.get(&index)? else { return None; };
         Some(FixedIndexReadShape { read, place, base, index, base_binding, index_binding, result, extent: *length as usize })
+    }
+
+    #[cfg(feature = "internal-checker")]
+    fn prepare_callback_relay(&self, source: &SourceIdentity, function_span: ByteSpan) -> Option<PreparedCallbackRelay> {
+        let [callback, value] = self.boundary.parameters.as_slice() else { return None; };
+        let ScalarType::Callable { parameters, outputs } = &callback.ty else { return None; };
+        if !is_integer_type(&value.ty) || !matches!(parameters.as_slice(), [input] if input == &value.ty)
+            || !matches!(outputs.outputs.as_slice(), [output] if output.ty == ScalarType::Unit)
+            || !self.checker_returns_unit() || !self.checker_pure_calling_frame()
+            || !self.structure.module_storage_uses.is_empty() || !self.callable_escapes.is_empty()
+            || !self.conditionals.is_empty()
+        { return None; }
+        let [callback_id, value_id] = self.boundary.checker_parameter_bindings.as_deref()? else { return None; };
+        let [call] = self.call_occurrences.as_slice() else { return None; };
+        let root = self.structure.root;
+        let block = self.structure.blocks.get(root.0)?;
+        if block.unsafe_context { return None; }
+        let (last, prefix) = block.items.split_last()?;
+        let BlockItemKind::Evaluation { expression: site } = last.kind else { return None; };
+        if site != call.ordinal { return None; }
+        let origin = |binding: &ReferenceBindingId, aliases: &HashMap<ByteSpan, usize>| {
+            if binding == callback_id { Some(0) }
+            else if binding == value_id { Some(1) }
+            else if &binding.source == source && binding.function_span == function_span
+                && binding.block_span == block.span && binding.kind == super::ReferenceBindingKind::Declared
+            { aliases.get(&binding.declaration_span).copied() }
+            else { None }
+        };
+        let checked = &self.structure.checked_types.expressions;
+        let mut aliases = HashMap::new();
+        for item in prefix {
+            let BlockItemKind::Binding(binding) = &item.kind else { return None; };
+            let ([receiver], BindingInitialization::Outputs(outputs)) = (binding.receivers(), &binding.initialization)
+                else { return None; };
+            if receiver.position != 0 || receiver.contextual_storage.is_some() || !outputs.secondary.is_empty()
+                || self.structure.edges.get(&(OccurrenceParent::Block(root), OccurrenceEdge::BindingRoot { item: item.position, output: 0 }))
+                    != Some(&OccurrenceNode::Expression(outputs.primary))
+            { return None; }
+            let PlainNameIdentity::Lexical(binding) = self.prepared_plain_name(outputs.primary)? else { return None; };
+            let axis = origin(binding,&aliases)?;
+            let formal = &self.boundary.parameters.get(axis)?.ty;
+            if !super::scalar_type_equal(formal,&receiver.ty)
+                || !super::scalar_type_equal(checked.get(&outputs.primary)?,formal)
+                || aliases.insert(receiver.span,axis).is_some()
+            { return None; }
+        }
+        let argument = |position, axis, ty| {
+            let OccurrenceNode::Expression(at) = self.structure.edges.get(&(
+                OccurrenceParent::Expression(site),OccurrenceEdge::CallArgument(position),
+            ))? else { return None; };
+            let PlainNameIdentity::Lexical(binding) = self.prepared_plain_name(*at)? else { return None; };
+            (origin(binding,&aliases) == Some(axis) && super::scalar_type_equal(checked.get(at)?,ty)).then_some(())
+        };
+        let signature = self.checked_call_signatures.get(&site)?;
+        if signature.overload.is_some() || signature.overload_origin.is_some()
+            || !matches!(signature.outputs.outputs.as_slice(), [output] if output.ty == ScalarType::Unit)
+        { return None; }
+        match &self.sites.get(call.site)?.target {
+            ResolvedCallTarget::LocalCallable(binding) if origin(binding,&aliases) == Some(0)
+                && signature.parameters.as_slice() == parameters.as_slice() =>
+            {
+                argument(0,1,&value.ty)?;
+                Some(PreparedCallbackRelay::Invoke(site))
+            }
+            ResolvedCallTarget::ModuleCallable { concrete: ConcreteCallSelection::Declaration, .. }
+                if matches!(signature.parameters.as_slice(), [callable, operand]
+                    if super::scalar_type_equal(callable,&callback.ty) && operand == &value.ty) =>
+            {
+                argument(0,0,&callback.ty)?;
+                argument(1,1,&value.ty)?;
+                Some(PreparedCallbackRelay::Forward(site))
+            }
+            _ => None,
+        }
     }
 
     #[cfg(feature = "internal-checker")]
@@ -7162,6 +7269,8 @@ pub(super) struct ProjectCallSiteResults {
     nested_proof_targets: HashMap<(usize, usize), NestedProofUses>,
     #[cfg(feature = "internal-checker")]
     nested_scalar_routes: NestedScalarRoutes,
+    #[cfg(feature = "internal-checker")]
+    pub(super) has_callable_value_uses: bool,
 }
 
 #[cfg(test)]
@@ -7602,6 +7711,8 @@ fn resolve_project_call_sites_impl(
             }).collect(),
         #[cfg(feature = "internal-checker")]
         nested_scalar_routes: declarations.nested_scalar_routes.into_inner(),
+        #[cfg(feature = "internal-checker")]
+        has_callable_value_uses: declarations.has_callable_value_uses.into_inner(),
     }
 }
 
@@ -8690,7 +8801,8 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                 if let PlainNameIdentity::ModuleValue(target) = &identity {
                     #[cfg(feature = "internal-checker")]
                     if census_callable {
-                        self.structure.prepared_callable_value_uses.insert(ordinal, target.clone());
+                        self.structure.prepared_callable_value_uses.insert(ordinal,
+                            resolver.declarations.prepare_callable_value(target.clone(),name));
                     }
                     if typed_callable {
                         self.callable_escapes.insert(target.clone());
@@ -8728,7 +8840,8 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                 if let InitializationName::Storage(InitializationStorage::Module(span)) = identity {
                     #[cfg(feature = "internal-checker")]
                     if census_callable {
-                        self.structure.prepared_callable_value_uses.insert(ordinal, SourceSpan::new((*source).clone(), span));
+                        self.structure.prepared_callable_value_uses.insert(ordinal,
+                            declarations.prepare_callable_value(SourceSpan::new((*source).clone(), span),name));
                     }
                     if typed_callable {
                         self.callable_escapes.insert(SourceSpan::new((*source).clone(), span));
@@ -8765,7 +8878,8 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                     #[cfg(feature = "internal-checker")]
                     if census_callable {
                         if let Some(span) = resolver.declarations.value_token(target, name) {
-                            self.structure.prepared_callable_value_uses.insert(ordinal, SourceSpan::new(target.clone(), span));
+                            self.structure.prepared_callable_value_uses.insert(ordinal,
+                                resolver.declarations.prepare_callable_value(SourceSpan::new(target.clone(), span),name));
                         }
                     }
                     if typed_callable {
@@ -8864,7 +8978,8 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                 #[cfg(feature = "internal-checker")]
                 if census_callable {
                     if let InitializationMember::Module { declaration, .. } = &identity {
-                        self.structure.prepared_callable_value_uses.insert(ordinal, declaration.clone());
+                        self.structure.prepared_callable_value_uses.insert(ordinal,
+                            declarations.prepare_callable_value(declaration.clone(),name));
                     }
                 }
                 if typed_callable {
@@ -11292,8 +11407,11 @@ fn resolve_function_call_sites(
     let WalkMode::Callable(callable) = resolver.mode else {
         unreachable!("callable structural traversal")
     };
-    let calls = FunctionCallSites {
+    #[allow(unused_mut)]
+    let mut calls = FunctionCallSites {
         boundary,
+        #[cfg(feature = "internal-checker")]
+        checker_callback_relay: None,
         #[cfg(any(test, feature = "internal-checker"))]
         contextual_owner: (function.span, function.name_span),
         #[cfg(any(test, feature = "internal-checker"))]
@@ -11321,6 +11439,10 @@ fn resolve_function_call_sites(
         conditionals: resolver.conditionals,
         short_circuits: resolver.short_circuits,
     };
+    #[cfg(feature = "internal-checker")]
+    if calls.boundary.checker_parameter_bindings.is_some() {
+        calls.checker_callback_relay = calls.prepare_callback_relay(source,function.span);
+    }
     #[cfg(feature = "internal-checker")]
     if let Some(NestedScalarCaller { owner, callees, .. }) = callable.checker_scalar_route {
         if !callees.is_empty() && calls.checker_named_route_frame() {

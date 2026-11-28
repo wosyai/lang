@@ -4,8 +4,31 @@ use super::*;
 use std::{cell::{Cell, RefCell}, collections::VecDeque};
 
 type Target = (usize, usize);
+// The callback variant is an authenticated callable-value operand and a
+// finite, same-owner relay path. Only its remaining scalar argument is
+// placed on the existing projected history cursor.
+pub(in super::super) enum FiniteHistoryCall {
+    Direct(Target),
+    Callback { target: Target, relays: Rc<[wosy_syntax::ByteSpan]> },
+}
+
+impl FiniteHistoryCall {
+    fn target(&self) -> Target {
+        match self { Self::Direct(target) | Self::Callback { target,.. } => *target }
+    }
+
+    fn scalar_offset(&self) -> usize {
+        usize::from(matches!(self,Self::Callback { .. }))
+    }
+
+    fn relay_spans(&self) -> &[wosy_syntax::ByteSpan] {
+        match self { Self::Direct(_) => &[], Self::Callback { relays,.. } => relays }
+    }
+}
+
 struct Pending<'a> {
     effect: ExactCallEffect<'a>,
+    route: Option<FiniteHistoryCall>,
     row: usize,
     receipts: VecDeque<CallableHistoryCall>,
     computed: VecDeque<(usize, ComputedUnitOperands)>,
@@ -83,7 +106,7 @@ pub(in super::super) fn drive_finite_history<'p>(
     provider_units: Option<&HashSet<Target>>,
     guard_frontiers: Option<&HashMap<Target, OccurrenceOrdinal>>,
     body_of: impl Fn(Target) -> Option<&'p FunctionCallSites>,
-    resolve: impl Fn(Target, &FunctionCallSites, OccurrenceOrdinal, &CheckedCallSignature) -> Option<Target>,
+    resolve: impl Fn(Target, &FunctionCallSites, OccurrenceOrdinal, &CheckedCallSignature) -> Option<FiniteHistoryCall>,
     mut record: impl FnMut(Target, IntegerCheckFailure<'_>, Vec<CallableHistoryStep>) -> Option<bool>,
 ) -> Option<CallableHistoryCompletion> {
     let histories = RefCell::new(CallableHistories {
@@ -135,22 +158,35 @@ pub(in super::super) fn drive_finite_history<'p>(
             let signature = body.checked_call_signatures.get(&site)?;
             let (roots, cursor) = frame.machine.parts();
             if let Some(row) = cursor.path.0.get(pending.row) {
+                if pending.route.is_none() {
+                    pending.route = Some(resolve(target,body,site,signature)?);
+                }
+                let route = pending.route.as_ref()?;
+                let child = route.target();
+                let offset = route.scalar_offset();
                 let span = body.occurrences.get(site.0)?.span;
                 histories.borrow().charge(row.len().saturating_add(2))?;
                 let mut path = IntegerInputs(vec![row.clone()]);
                 let is_unit = matches!(pending.effect, ExactCallEffect::Unit(_));
+                if offset != 0 && (!is_unit || child.0 != target.0 || provider_units.is_some()) { return None; }
                 let (computed, floats) = if is_unit {
                     compute_observed_unit_operands(body,site,signature,roots,path.0.first_mut()?)?
                 } else { (Vec::new(),Vec::new()) };
                 let mut tracker = histories.borrow_mut();
                 let mark = tracker.boundary(span, false);
-                tracker.append(path.0.first_mut()?, mark);
+                let history_row = path.0.first_mut()?;
+                tracker.append(history_row, mark);
+                tracker.charge(route.relay_spans().len())?;
+                for &relay in route.relay_spans() {
+                    let mark = tracker.boundary(relay,false);
+                    tracker.append(history_row,mark);
+                }
                 let mut fuel = work.get();
                 let mut entry = match pending.effect {
                     ExactCallEffect::Unit(_) => {
-                        let operands = projected_unit_operands(body, site, signature, roots, &path, &computed, &mut fuel)?;
+                        let operands = projected_unit_operands(body, site, signature, roots, &path, &computed, &mut fuel, offset)?;
                         work.set(fuel);
-                        ProjectedUnitHistory { operands: &operands, row: path.0.first()? }.entry(&signature.parameters, work)?
+                        ProjectedUnitHistory { operands: &operands, row: path.0.first()? }.entry(signature.parameters.get(offset..)?, work)?
                     }
                     ExactCallEffect::Scalar { binding: Some(_), .. } => {
                         let arg = match signature.parameters.len() {
@@ -166,14 +202,13 @@ pub(in super::super) fn drive_finite_history<'p>(
                 entry.0.callable_history = caller_row.callable_history;
                 entry.0.storage = caller_row.storage.clone();
                 drop(tracker);
-                let child = resolve(target, body, site, signature)?;
                 let child_body = body_of(child)?;
                 if is_unit && caller_row.has_projected_storage() {
                     let ids = child_body.boundary.checker_parameter_bindings.as_deref()?;
-                    if ids.len() != signature.parameters.len() { return None; }
+                    if ids.len() != signature.parameters.len().checked_sub(offset)? { return None; }
                     for (slot,value) in floats {
                         if signature.parameters.get(slot)? != &ScalarType::F32 { return None; }
-                        entry.0.install_observed_float(ids.get(slot)?.clone(), value)?;
+                        entry.0.install_observed_float(ids.get(slot.checked_sub(offset)?)?.clone(), value)?;
                     }
                 }
                 if !computed.is_empty() { pending.computed.push_back((pending.row,computed)); }
@@ -212,7 +247,8 @@ pub(in super::super) fn drive_finite_history<'p>(
             // Visit that item once with the now-owned receipts, then continue normally.
             cursor.next = cursor.next.checked_sub(1)?;
             roots.ready_history_call = Some(site);
-            if !roots.ready_unit_arguments.is_empty() { return None; }
+            if !roots.ready_unit_arguments.is_empty() || roots.ready_callback_argument_offset != 0 { return None; }
+            roots.ready_callback_argument_offset = pending.route.as_ref().map_or(0,FiniteHistoryCall::scalar_offset);
             roots.ready_unit_arguments = std::mem::take(&mut pending.computed);
             ready_site = Some(site);
             ready = std::mem::take(&mut pending.receipts);
@@ -287,12 +323,33 @@ pub(in super::super) fn drive_finite_history<'p>(
             }
         };
         let (roots, _) = frame.machine.parts();
-        if !ready.is_empty() || roots.ready_history_call.is_some() || !roots.ready_unit_arguments.is_empty() { return None; }
+        if !ready.is_empty() || roots.ready_history_call.is_some() || !roots.ready_unit_arguments.is_empty()
+            || roots.ready_callback_argument_offset != 0 { return None; }
         match outcome {
-            Outcome::Park(effect) => frame.pending = Some(Pending { effect, row: 0, receipts: VecDeque::new(), computed: VecDeque::new() }),
-            Outcome::Return(receipt) => {
+            Outcome::Park(effect) => frame.pending = Some(Pending {
+                effect,route:None,row:0,receipts:VecDeque::new(),computed:VecDeque::new(),
+            }),
+            Outcome::Return(mut receipt) => {
                 stack.pop()?;
-                if let Some(parent) = stack.last_mut() { parent.pending.as_mut()?.receipts.push_back(receipt); }
+                if let Some(parent) = stack.last_mut() {
+                    let pending = parent.pending.as_mut()?;
+                    let relay_spans = pending.route.as_ref()?.relay_spans();
+                    if !relay_spans.is_empty() {
+                        let CallableHistoryCall::UnitPartitions(pieces) = &mut receipt else { return None; };
+                        let mut tracker = histories.borrow_mut();
+                        for piece in pieces {
+                            tracker.charge(relay_spans.len())?;
+                            let ReturnHistory::Shared(node) = piece.steps else { return None; };
+                            let mut tail = IntegerRow { callable_history:node,..IntegerRow::default() };
+                            for &relay in relay_spans.iter().rev() {
+                                let mark = tracker.boundary(relay,true);
+                                tracker.append(&mut tail,mark);
+                            }
+                            piece.steps = ReturnHistory::Shared(tail.callable_history);
+                        }
+                    }
+                    pending.receipts.push_back(receipt);
+                }
                 else {
                     if let Some((storage, record_return)) = actual_storage.take() {
                         let CallableHistoryCall::UnitPartitions(pieces) = receipt else { return None; };
