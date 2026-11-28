@@ -43,7 +43,37 @@ pub struct StagedArtifactGeneration {
 
 /// A materialized manifest and pointer candidate, not yet visible as current.
 #[doc(hidden)]
-pub struct PreparedArtifactGeneration(StagedArtifactGeneration);
+pub struct PreparedArtifactGeneration(StagedArtifactGeneration, StagedOutput);
+
+/// Holds the actual completed output inode, not an open-by-name promise.
+#[doc(hidden)]
+pub struct StagedOutput { file: File, identity: OutputIdentity }
+
+#[derive(Eq, PartialEq)]
+struct OutputIdentity {
+    device: u64, inode: u64, size: u64, mode: u32, uid: u32, links: u64,
+    modified: (i64, i64), changed: (i64, i64),
+}
+
+impl OutputIdentity {
+    fn from_metadata(meta: &Metadata) -> Self {
+        Self { device: meta.dev(), inode: meta.ino(), size: meta.size(), mode: meta.mode(),
+            uid: meta.uid(), links: meta.nlink(), modified: (meta.mtime(), meta.mtime_nsec()),
+            changed: (meta.ctime(), meta.ctime_nsec()) }
+    }
+}
+
+impl StagedOutput {
+    fn verify(&self, directory: &GitDirectory) -> io::Result<()> {
+        let current = directory.source(Path::new(OUTPUT)).map_err(io::Error::other)?
+            .ok_or_else(|| io::Error::other("completed artifact output disappeared"))?;
+        if self.identity != OutputIdentity::from_metadata(&self.file.metadata()?)
+            || self.identity != OutputIdentity::from_metadata(&current.metadata()?) {
+            return Err(io::Error::other("completed artifact output changed before publication"));
+        }
+        Ok(())
+    }
+}
 
 /// A reader's selected generation. Committed generations are retained by
 /// this storage protocol; this handle is not a GC lease or a tool authority.
@@ -243,19 +273,27 @@ impl StagedArtifactGeneration {
         Ok(())
     }
 
-    /// Prepare pointer bytes after the controlled driver relinquishes output.
-    /// Validate file ownership, not executable contents or driver authority.
-    pub fn prepare(mut self, manifest: &ArtifactManifest) -> io::Result<PreparedArtifactGeneration> {
+    pub fn capture_output(&self) -> io::Result<StagedOutput> {
+        let file = self.dir.source(Path::new(OUTPUT)).map_err(io::Error::other)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "artifact generation has no executable"))?;
+        let identity = OutputIdentity::from_metadata(&file.metadata()?);
+        if identity.uid != owner() || identity.links != 1 {
+            return Err(io::Error::other("expected an artifact owned only by this generation"));
+        }
+        Ok(StagedOutput { file, identity })
+    }
+
+    pub fn prepare(self, manifest: &ArtifactManifest) -> io::Result<PreparedArtifactGeneration> {
+        let output = self.capture_output()?;
+        self.prepare_with_output(manifest, output)
+    }
+
+    /// Carry the completed output descriptor through pointer preparation.
+    pub fn prepare_with_output(mut self, manifest: &ArtifactManifest, output: StagedOutput) -> io::Result<PreparedArtifactGeneration> {
         if manifest.executable != self.output_dir().join(OUTPUT) {
             return Err(io::Error::other("artifact executable path does not match its reservation"));
         }
-        let binary = self.dir.source(Path::new(OUTPUT)).map_err(io::Error::other)?
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "artifact generation has no executable"))?;
-        let meta = binary.metadata()?;
-        if meta.uid() != owner() || meta.nlink() != 1 {
-            return Err(io::Error::other("expected an artifact owned only by this generation"));
-        }
-
+        output.verify(&self.dir)?;
         if !self.recorded_cache_receipt {
             match fs::remove_file(self.descriptor.join(CACHE_RECEIPT)) {
                 Ok(()) => {}
@@ -277,7 +315,7 @@ impl StagedArtifactGeneration {
             .custom_flags(libc::O_NOFOLLOW).open(&pointer)?;
         self.pending_pointer = Some(pointer);
         pending.write_all(&bytes)?;
-        Ok(PreparedArtifactGeneration(self))
+        Ok(PreparedArtifactGeneration(self, output))
     }
 }
 
@@ -296,6 +334,7 @@ impl PreparedArtifactGeneration {
         }
         let generation_path = stage.output_dir().join(MANIFEST);
         let pointer = stage.pending_pointer.as_ref().expect("prepared generation pointer");
+        self.1.verify(&stage.dir)?;
         fs::rename(pointer, stage.parent_descriptor.join(MANIFEST))?;
         // No operations that can fail after visibility.
         stage.published = true;

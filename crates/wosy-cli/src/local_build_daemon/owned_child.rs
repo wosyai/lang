@@ -193,12 +193,27 @@ async fn boot(
     Ok((child, local))
 }
 
+/// Exact compiler comparison receipt, minted only after the authenticated
+/// owned child verifies the ordinary projection and reports eligibility.
+pub struct ComparedOrdinaryLlvm {
+    source: AcknowledgedSourceGeneration,
+    profile: String,
+    digest: String,
+}
+
+impl ComparedOrdinaryLlvm {
+    pub fn source(&self) -> &AcknowledgedSourceGeneration { &self.source }
+    pub(crate) fn into_parts(self) -> (AcknowledgedSourceGeneration, String, String) {
+        (self.source, self.profile, self.digest)
+    }
+}
+
 /// The parent has closed its store before activation. A recoverable source
 /// challenge discards that child and stream. Replaying the exact acknowledged
 /// graph uses the existing local store handoff, then opens another child.
 pub async fn compare_owned_child(
     source: &mut SqliteSourceState, custody: &SourceStoreCustody, target: &str, profile: &str, ordinary: &PendingBuilderInputs,
-) -> Result<Option<(AcknowledgedSourceGeneration, bool)>> {
+) -> Result<Option<(ComparedOrdinaryLlvm, bool)>> {
     let deadline = Instant::now().checked_add(LIFETIME).ok_or("linked ordinary compiler deadline overflow")?;
     timeout_at(deadline, async {
         let image = Rc::new(open_running_image()?);
@@ -243,7 +258,8 @@ pub async fn compare_owned_child(
         // The frame verified the exact image/root/profile/partition and the
         // client generation. The owned child's terminal outcome contributes
         // only the separate positive all-source no-comptime observation.
-        Ok(if status == Some(Outcome::Eligible) { answer.map(|scope| (scope, replayed)) } else { None })
+        Ok(if status == Some(Outcome::Eligible) { answer.map(|source| (ComparedOrdinaryLlvm { source, profile: profile.to_owned(),
+            digest: ordinary.manifest.identity.llvm_input_identity.clone() }, replayed)) } else { None })
     }).await?
 }
 

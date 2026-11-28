@@ -2,12 +2,12 @@
 use super::*;
 use std::{num::NonZeroUsize, os::unix::fs::{DirBuilderExt, PermissionsExt}, path::Path, sync::Arc, time::{Duration, Instant}};
 use wosy_cli::{
-    artifact_inputs::ExecutedOrdinaryGeneration,
+    artifact_inputs::{ExecutedOrdinaryGeneration, OrdinaryCompilerCut, VerifiedCompilerPartition},
     local_build_daemon::{compare_owned_child, establish_local_build_source, stage_local_build_source, SourceStoreCustody},
     source_recovery::ClientSourceLimits,
     source_state::{AcknowledgedSourceGeneration, SqliteSourceState},
 };
-use wosy_daemon::{BaseCstAdmissionLimits, SourceStore};
+use wosy_daemon::BaseCstAdmissionLimits;
 use wosy_project::{ArtifactConfig, ArtifactProfile, SelectedArtifactGeneration, StagedArtifactGeneration};
 
 pub(super) fn enabled() -> bool {
@@ -64,27 +64,14 @@ pub(super) fn build(
             None
         }
     };
-    publish_generation(root, target, profile, ordinary_paths, pending, &partition, comparison, false, None)
+    publish_generation(root, target, profile, ordinary_paths, pending, Some(&partition), comparison, false, None)
 }
 
 struct SelectedOrdinarySource {
     state: SqliteSourceState,
     acknowledged: AcknowledgedSourceGeneration,
-    compiler_partition: Option<blake3::Hash>,
-}
-
-fn compiler_partition_key(
-    store: &SourceStore, source: &AcknowledgedSourceGeneration, profile: &str,
-) -> Result<Option<blake3::Hash>, Box<dyn std::error::Error + Send + Sync>> {
-    let Some(view) = store.snapshot(source.selection().root)? else { return Ok(None); };
-    let Some(inputs) = view.ordinary_authored_llvm_inputs(profile)? else { return Ok(None); };
-    let image = wosy_protocol::compiler_image_digest(fs::File::open("/proc/self/exe")?)?;
-    // A positive receipt is seeded only by exact daemon/ordinary LLVM
-    // comparison plus proven no-comptime. It covers the compiler input
-    // projection, not the whole artifact configuration or any native tool.
-    let mut key = blake3::Hasher::new_derive_key("Wosy ordinary authored no-comptime compiler result v3");
-    key.update(&image.0).update(&inputs.0);
-    Ok(Some(key.finalize()))
+    cut: Option<OrdinaryCompilerCut>,
+    verified: Option<VerifiedCompilerPartition>,
 }
 
 pub(super) fn try_retained_partition(
@@ -97,15 +84,16 @@ pub(super) fn try_retained_partition(
         let manifest = previous.manifest();
         if manifest.comptime.is_some() { return Ok(None); }
         let configuration_changed = manifest.identity.configuration_identity != config_identity;
-        let Some(selected) = selected_source(root, target, profile, None, configuration_changed)? else { return Ok(None); };
-        let Some(key) = selected.compiler_partition else { return Ok(None); };
-        let Some(bytes) = previous.retained_compiler_partition(&key)? else { return Ok(None); };
+        let Some(mut selected) = selected_source(root, target, profile, None, configuration_changed)? else { return Ok(None); };
+        let Some(cut) = selected.cut.take() else { return Ok(None); };
+        let Some(certified) = cut.retained(&previous)? else { return Ok(None); };
+        selected.verified = Some(certified);
         let pending = pending_builder_inputs(config, config_identity.into(), target, profile, artifact,
             artifact_profile, manifest.source_observations.clone(), manifest.identity.llvm_input_identity.clone(), &paths.output)?;
-        Ok(Some((pending, bytes, selected)))
+        Ok(Some((pending, selected)))
     })();
-    let Ok(Some((pending, bytes, selected))) = candidate else { return Ok(false); };
-    publish_generation(root, target, profile, paths, pending, &bytes, Some(selected), true, None)
+    let Ok(Some((pending, selected))) = candidate else { return Ok(false); };
+    publish_generation(root, target, profile, paths, pending, None, Some(selected), true, None)
 }
 
 pub(super) fn try_selected_comptime(
@@ -202,14 +190,14 @@ pub(super) fn try_selected_comptime(
         return Ok(false);
     }
     let (source, pending, partition, _runtime, compiler_partition) = result.into_builder_inputs();
-    let selected = SelectedOrdinarySource { state, acknowledged: source, compiler_partition: None };
-    publish_generation(root, target, profile, paths, pending, &partition, Some(selected),
+    let selected = SelectedOrdinarySource { state, acknowledged: source, cut: None, verified: None };
+    publish_generation(root, target, profile, paths, pending, Some(&partition), Some(selected),
         false, Some(compiler_partition))
 }
 
 fn publish_generation(
     root: &Path, target: &str, profile: &str, ordinary_paths: &BuilderInputPaths,
-    mut pending: PendingBuilderInputs, partition: &[u8],
+    mut pending: PendingBuilderInputs, partition: Option<&[u8]>,
     mut comparison: Option<SelectedOrdinarySource>, warm: bool,
     comptime_partition: Option<wosy_cli::source_state::SelectedComptimePartitionReceipt>,
 ) -> Result<bool, String> {
@@ -230,13 +218,13 @@ fn publish_generation(
             eprintln!("incremental build reused compiler LLVM for {}", selected.acknowledged.selection().root.hex());
         }
     }
-    let compiler_key = if selected_comptime {
-        comptime_partition.as_ref().and_then(|partition| partition.key())
+    let verified = if selected_comptime {
+        comptime_partition.as_ref().map(|partition| partition.verified())
     } else {
-        comparison.as_ref().and_then(|selected| selected.compiler_partition)
+        comparison.as_ref().and_then(|selected| selected.verified.as_ref())
     };
     let source = comparison.as_ref().map(|selected| selected.acknowledged.clone());
-    let execution = ExecutedOrdinaryGeneration::execute(root, stage, pending, partition, source, compiler_key.as_ref())?;
+    let execution = ExecutedOrdinaryGeneration::execute(root, stage, pending, partition, profile, source, verified)?;
     let builder_elapsed = execution.builder_elapsed();
     match comparison {
         Some(SelectedOrdinarySource { mut state, .. }) => {
@@ -288,31 +276,33 @@ fn selected_source(
             // The selected immutable graph never grants permission to use
             // stale workspace files. Publication still matches the live
             // selected generation and current manifest/builder configuration.
-            let key = compiler_partition_key(&store, &source, profile).ok().flatten();
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(Some((source, key)))
+            let cut = OrdinaryCompilerCut::observe(&store, &source, profile).ok().flatten();
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(Some((source, cut)))
         }.await;
         // SurrealKV's owner moves to the private child serially. Nothing
         // in the parent keeps this store open across process activation.
         store.close().await?;
-        let Some((staged, mut key)) = result? else { return Ok(None); };
+        let Some((staged, mut cut)) = result? else { return Ok(None); };
         let Some(pending) = pending else {
-            return Ok(Some(SelectedOrdinarySource { state, acknowledged: staged, compiler_partition: key }));
+            return Ok(Some(SelectedOrdinarySource { state, acknowledged: staged, cut, verified: None }));
         };
         let source_elapsed = source_started.elapsed();
         let child_started = Instant::now();
-        let Some((source, replayed)) = compare_owned_child(&mut state, &custody, target, profile, pending).await? else { return Ok(None); };
+        let Some((compared, replayed)) = compare_owned_child(&mut state, &custody, target, profile, pending).await? else { return Ok(None); };
+        let source = compared.source().clone();
         if source.selection() != staged.selection() || source.generation() != staged.generation() { return Ok(None); }
-        if key.is_none() && replayed {
+        if cut.is_none() && replayed {
             // The exact graph did not exist when the source cut was staged.
             // Replay has closed; read its immutable root, never a newer cut.
             if let Ok(store) = custody.open_store() {
-                key = compiler_partition_key(&store, &source, profile).ok().flatten();
+                cut = OrdinaryCompilerCut::observe(&store, &source, profile).ok().flatten();
                 store.close().await?;
             }
         }
         eprintln!("incremental compiler LLVM compared over local Unix socket for {target}:{profile} in an owned compiler process{} (source store {} us; owned comparison {} us)",
             if replayed { " after source replay" } else { "" },
             source_elapsed.as_micros(), child_started.elapsed().as_micros());
-        Ok(Some(SelectedOrdinarySource { state, acknowledged: source, compiler_partition: key }))
+        Ok(Some(SelectedOrdinarySource { state, acknowledged: source, cut: None,
+            verified: Some(VerifiedCompilerPartition::from_comparison(compared, cut.as_ref())) }))
     })
 }

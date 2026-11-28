@@ -6,7 +6,7 @@ use wosy_project::{ArtifactConfig, ArtifactIdentity, ArtifactManifest, ArtifactP
 #[cfg(target_os = "linux")]
 mod ordinary_generation;
 #[cfg(target_os = "linux")]
-pub use ordinary_generation::ExecutedOrdinaryGeneration;
+pub use ordinary_generation::{ExecutedOrdinaryGeneration, OrdinaryCompilerCut, VerifiedCompilerPartition};
 
 /// Invoke the already-selected builder without publishing a generation.
 pub fn invoke_unpublished_builder(

@@ -136,6 +136,14 @@ impl AcknowledgedOrdinaryBuilderInputs {
     pub fn runtime(&self) -> &'static str { self.runtime }
     /// Comparison data for explicitly requested executable LLVM, not an artifact reuse key.
     pub fn executable_partition_digest(&self) -> Option<NodeId> { self.executable_partition_digest }
+    #[cfg(target_os = "linux")]
+    pub fn verified_executable_partition(&self) -> Option<crate::artifact_inputs::VerifiedCompilerPartition> {
+        let digest = self.executable_partition_digest?.hex();
+        if self.inputs.manifest.identity.llvm_input_identity != digest { return None; }
+        // This path carries the verified framed LLVM bytes, but not
+        // eligibility for ordinary no-comptime compiler receipt reuse.
+        Some(crate::artifact_inputs::VerifiedCompilerPartition::issued(self.source.clone(), &self.profile, digest, None))
+    }
 }
 
 /// Selected-source compiler result with its actual final comptime input
@@ -152,7 +160,7 @@ pub struct SelectedPairOrdinaryInputs {
 
 #[cfg(target_os = "linux")]
 pub struct SelectedComptimePartitionReceipt {
-    key: Option<blake3::Hash>,
+    verified: crate::artifact_inputs::VerifiedCompilerPartition,
     reused: bool,
     tool_elapsed: Duration,
     llvm_elapsed: Duration,
@@ -160,7 +168,7 @@ pub struct SelectedComptimePartitionReceipt {
 
 #[cfg(target_os = "linux")]
 impl SelectedComptimePartitionReceipt {
-    pub fn key(&self) -> Option<blake3::Hash> { self.key }
+    pub fn verified(&self) -> &crate::artifact_inputs::VerifiedCompilerPartition { &self.verified }
     pub fn reused(&self) -> bool { self.reused }
     pub fn tools_elapsed(&self) -> Duration { self.tool_elapsed }
     pub fn llvm_elapsed(&self) -> Duration { self.llvm_elapsed }
@@ -779,9 +787,10 @@ fn prepare_comptime_builder_inputs(
         (bytes, digest)
     };
     require_diagnostic_time(deadline)?;
+    let verified = crate::artifact_inputs::VerifiedCompilerPartition::issued(source.clone(), profile, digest.clone(), key);
     inputs.manifest.identity.llvm_input_identity = digest;
     Ok(Some(SelectedPairOrdinaryInputs { source, result_root, inputs, partition, runtime,
-        compiler_partition_receipt: SelectedComptimePartitionReceipt { key, reused, tool_elapsed, llvm_elapsed: llvm_started.elapsed() } }))
+        compiler_partition_receipt: SelectedComptimePartitionReceipt { verified, reused, tool_elapsed, llvm_elapsed: llvm_started.elapsed() } }))
 }
 
 #[cfg(target_os = "linux")]

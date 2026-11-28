@@ -131,21 +131,40 @@ main_artifact = "main"
                 manifest.executable = stage.output_dir().join("main");
                 PendingBuilderInputs { manifest, builder: inputs.builder.clone() }
             };
-            let run = |source, stage: wosy_project::StagedArtifactGeneration| {
+            let verified = plan.verified_executable_partition().unwrap();
+            let run = |source: Option<wosy_cli::source_state::AcknowledgedSourceGeneration>, stage: wosy_project::StagedArtifactGeneration| {
                 let inputs = pending(&stage);
-                ExecutedOrdinaryGeneration::execute(&root, stage, inputs, plan.partition().as_bytes(), source, None)
+                let authority = source.as_ref().map(|_| &verified);
+                ExecutedOrdinaryGeneration::execute(&root, stage, inputs, Some(plan.partition().as_bytes()), "dev", source, authority)
             };
             let selected_generation = plan.source().clone();
             let candidate = stage();
             let mismatched = pending(&candidate);
-            assert!(ExecutedOrdinaryGeneration::execute(&root, candidate, mismatched, b"wrong partition",
-                Some(selected_generation.clone()), None).err().unwrap().contains("LLVM identity"));
+            assert!(ExecutedOrdinaryGeneration::execute(&root, candidate, mismatched, Some(b"wrong partition"), "dev",
+                Some(selected_generation.clone()), Some(&verified)).err().unwrap().contains("LLVM identity"));
+            // A caller can make its mutable manifest and supplied LLVM
+            // agree with each other, but cannot reissue the compiler proof.
+            let modified = stage();
+            let mut unproven = pending(&modified);
+            unproven.manifest.identity.llvm_input_identity = blake3::hash(b"wrong partition").to_hex().to_string();
+            assert!(ExecutedOrdinaryGeneration::execute(&root, modified, unproven, Some(b"wrong partition"), "dev",
+                Some(selected_generation.clone()), Some(&verified)).err().unwrap().contains("verified compiler projection"));
             assert_eq!(fs::read(root.join("builder.invocations")).unwrap(), b"invoked\n");
             let first = run(Some(selected_generation.clone()), stage()).unwrap();
             let first = client.publish_ordinary_build_generation("dev", first, ttl, 1 << 20).unwrap().unwrap();
             let reader = wosy_project::SelectedArtifactGeneration::open(&generations).unwrap().unwrap();
             assert_eq!(reader.manifest_path(), first);
             let retained_binary = reader.manifest().executable.clone();
+
+            let replaced = stage();
+            let replaced_path = replaced.output_dir().join("main");
+            let completed = run(Some(selected_generation.clone()), replaced).unwrap();
+            let incoming = root.join("replacement");
+            fs::write(&incoming, b"fixture artifact").unwrap();
+            fs::rename(incoming, replaced_path).unwrap();
+            assert!(client.publish_ordinary_build_generation("dev", completed, ttl, 1 << 20)
+                .err().unwrap().to_string().contains("output changed"));
+            assert_eq!(wosy_project::SelectedArtifactGeneration::open(&generations).unwrap().unwrap().manifest_path(), first);
 
             fs::write(root.join("fail-generation"), "").unwrap();
             assert!(run(Some(selected_generation.clone()), stage()).err().unwrap().contains("72"));
@@ -173,14 +192,14 @@ main_artifact = "main"
             assert_eq!(wosy_project::SelectedArtifactGeneration::open(&generations).unwrap().unwrap().manifest_path(), first);
             fs::write(root.join("main.w"), "%%start\ni32 answer = 42;\n%%end\n").unwrap();
 
-            let selected_cannot_fallback = run(Some(again), stage()).unwrap();
+            let selected_cannot_fallback = run(Some(selected_generation.clone()), stage()).unwrap();
             assert!(selected_cannot_fallback.publish_without_selection(|_| panic!("not a fallback")).is_err());
             let fallback = run(None, stage()).unwrap();
             let published = fallback.publish_without_selection(|manifest|
                 ordinary_incremental::validate_current_generation(&root, "app", "dev", manifest)).unwrap();
             assert_ne!(published, first);
             assert_eq!(fs::read(retained_binary).unwrap(), b"fixture artifact");
-            assert_eq!(fs::read(root.join("builder.invocations")).unwrap(), b"invoked\n".repeat(7));
+            assert_eq!(fs::read(root.join("builder.invocations")).unwrap(), b"invoked\n".repeat(8));
         }
         drop(worker);
         Arc::try_unwrap(store).ok().unwrap().close().await.unwrap();

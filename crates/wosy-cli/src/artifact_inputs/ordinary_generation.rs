@@ -18,10 +18,10 @@ pub struct ExecutedOrdinaryGeneration {
 impl ExecutedOrdinaryGeneration {
     pub fn execute(
         project: &Path, mut stage: StagedArtifactGeneration, inputs: PendingBuilderInputs,
-        partition: &[u8], source: Option<AcknowledgedSourceGeneration>,
-        compiler_partition_key: Option<&blake3::Hash>,
+        partition: Option<&[u8]>, profile: &str, source: Option<AcknowledgedSourceGeneration>,
+        verified: Option<&VerifiedCompilerPartition>,
     ) -> Result<Self, String> {
-        if source.is_none() && (inputs.manifest.comptime.is_some() || compiler_partition_key.is_some()) {
+        if source.is_none() && (inputs.manifest.comptime.is_some() || verified.is_some()) {
             return Err("unselected ordinary build cannot publish a selected compiler receipt".into());
         }
         if source.as_ref().is_some_and(|source| Path::new(&source.selection().project) != project) {
@@ -31,9 +31,23 @@ impl ExecutedOrdinaryGeneration {
             return Err("ordinary builder output is outside its selected workspace".into());
         }
         let identity = &inputs.manifest.identity;
-        let digest = blake3::hash(partition);
-        if digest.to_hex().as_str() != identity.llvm_input_identity {
+        let supplied_digest;
+        let (partition, digest) = match (partition, verified) {
+            (Some(bytes), _) => {
+                supplied_digest = blake3::hash(bytes).to_hex();
+                (bytes, supplied_digest.as_str())
+            }
+            (None, Some(receipt)) => (receipt.retained.as_deref()
+                .ok_or("verified receipt does not own retained LLVM bytes")?, receipt.digest.as_str()),
+            (None, None) => return Err("ordinary builder requires materialized LLVM".into()),
+        };
+        if digest != identity.llvm_input_identity {
             return Err("ordinary builder partition differs from its selected LLVM identity".into());
+        }
+        if let Some(source) = source.as_ref() {
+            if !verified.is_some_and(|verified| verified.matches(source, profile, digest)) {
+                return Err("ordinary builder input differs from its verified compiler projection".into());
+            }
         }
         let paths = BuilderInputPaths::new(stage.output_dir());
         if inputs.manifest.executable != paths.output.join("main") {
@@ -44,13 +58,14 @@ impl ExecutedOrdinaryGeneration {
         let started = Instant::now();
         invoke_unpublished_builder(project, &paths, &inputs)?;
         let builder_elapsed = started.elapsed();
+        let output = stage.capture_output().map_err(|error| error.to_string())?;
         fs::remove_file(&paths.pending_manifest).map_err(|error| error.to_string())?;
-        if let Some(key) = compiler_partition_key {
+        if let Some(key) = verified.and_then(|verified| verified.key.as_ref()) {
             // Only retained compiler LLVM; never emit a tool or binary
             // cache receipt from an ordinary, unsealed tool environment.
             let _ = stage.record_compiler_partition(key, &identity.llvm_input_identity);
         }
-        let prepared = stage.prepare(&inputs.manifest).map_err(|error| error.to_string())?;
+        let prepared = stage.prepare_with_output(&inputs.manifest, output).map_err(|error| error.to_string())?;
         Ok(Self { source, inputs, prepared, manifest_path: paths.output.join("artifact-manifest.json"), builder_elapsed })
     }
 
@@ -72,5 +87,70 @@ impl ExecutedOrdinaryGeneration {
         -> Option<(AcknowledgedSourceGeneration, PendingBuilderInputs, PreparedArtifactGeneration)>
     {
         Some((self.source?, self.inputs, self.prepared))
+    }
+}
+
+/// Exact rooted no-comptime compiler projection. It is not evidence that
+/// a particular LLVM partition was produced until comparison or readback.
+pub struct OrdinaryCompilerCut {
+    source: AcknowledgedSourceGeneration,
+    profile: String,
+    key: blake3::Hash,
+}
+
+impl OrdinaryCompilerCut {
+    pub fn observe(
+        store: &wosy_daemon::SourceStore, source: &AcknowledgedSourceGeneration, profile: &str,
+    ) -> Result<Option<Self>, Box<dyn std::error::Error + Send + Sync>> {
+        let Some(view) = store.snapshot(source.selection().root)? else { return Ok(None); };
+        let Some(inputs) = view.ordinary_authored_llvm_inputs(profile)? else { return Ok(None); };
+        let image = wosy_protocol::compiler_image_digest(fs::File::open("/proc/self/exe")?)?;
+        let mut key = blake3::Hasher::new_derive_key("Wosy ordinary authored no-comptime compiler result v3");
+        key.update(&image.0).update(&inputs.0);
+        Ok(Some(Self { source: source.clone(), profile: profile.to_owned(), key: key.finalize() }))
+    }
+
+    pub fn retained(
+        self, prior: &wosy_project::SelectedArtifactGeneration,
+    ) -> std::io::Result<Option<VerifiedCompilerPartition>> {
+        let Some(bytes) = prior.retained_compiler_partition(&self.key)? else { return Ok(None); };
+        let digest = prior.manifest().identity.llvm_input_identity.clone();
+        let mut verified = VerifiedCompilerPartition::issued(self.source, &self.profile, digest, Some(self.key));
+        verified.retained = Some(bytes);
+        Ok(Some(verified))
+    }
+
+    fn for_comparison(&self, source: &AcknowledgedSourceGeneration, profile: &str) -> Option<blake3::Hash> {
+        (self.source.selection() == source.selection() && self.source.generation() == source.generation()
+            && self.profile == profile).then_some(self.key)
+    }
+}
+
+/// LLVM-only authority tied to the actual producer's exact source delivery.
+/// It is not an artifact cache key or a builder-toolchain attestation.
+pub struct VerifiedCompilerPartition {
+    source: AcknowledgedSourceGeneration,
+    profile: String,
+    digest: String,
+    key: Option<blake3::Hash>,
+    retained: Option<Vec<u8>>,
+}
+
+impl VerifiedCompilerPartition {
+    pub(crate) fn issued(source: AcknowledgedSourceGeneration, profile: &str, digest: String, key: Option<blake3::Hash>) -> Self {
+        Self { source, profile: profile.to_owned(), digest, key, retained: None }
+    }
+
+    pub fn from_comparison(
+        comparison: crate::local_build_daemon::ComparedOrdinaryLlvm, cut: Option<&OrdinaryCompilerCut>,
+    ) -> Self {
+        let (source, profile, digest) = comparison.into_parts();
+        let key = cut.and_then(|cut| cut.for_comparison(&source, &profile));
+        Self::issued(source, &profile, digest, key)
+    }
+
+    fn matches(&self, source: &AcknowledgedSourceGeneration, profile: &str, digest: &str) -> bool {
+        self.source.selection() == source.selection() && self.source.generation() == source.generation()
+            && self.profile == profile && self.digest == digest
     }
 }

@@ -27,7 +27,7 @@ pub(crate) use snapshot::ProjectSnapshot;
 pub use add::add_dependency;
 pub use anchored::GitDirectory;
 #[cfg(target_os = "linux")]
-pub use artifact_generation::{PreparedArtifactGeneration, SelectedArtifactGeneration, StagedArtifactGeneration};
+pub use artifact_generation::{PreparedArtifactGeneration, SelectedArtifactGeneration, StagedArtifactGeneration, StagedOutput};
 #[cfg(target_os = "linux")]
 pub use comptime_scratch::ComptimeScratch;
 #[cfg(target_os = "linux")]
