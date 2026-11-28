@@ -22,7 +22,7 @@ Saves edits to a Git dependency as project patches. Keeps the checkout and lock 
 
 Advances Git pins by fast-forward and reapplies patches. Conflicts or unsnapshotted edits block replacement. Removes clean checkouts no longer in the graph and keeps their patches.
 
-Resolving or installing Git dependencies requires Linux 5.6+, `/proc`, and Git. Local-only add needs Unix but not Git.
+Git dependency resolution needs Git. Linux also requires Linux 5.6+ and /proc. Windows supports ordinary local Git repositories directly under the project and anonymous HTTPS with TLS verification and no redirects. SSH, HTTP, URL credentials, and credential helpers are unsupported on Windows. Windows does not support Git snapshot or patch overlays yet. A path dependency does not require Git.
 
 ## `wosy parse [TARGET]`
 

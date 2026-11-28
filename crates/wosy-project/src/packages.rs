@@ -291,6 +291,22 @@ fn is_lower_hex(value: &str) -> bool {
     value.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+#[cfg(windows)]
+pub(super) fn normalize_package_path(path: &str) -> Result<String, String> {
+    let relative = crate::PackageRelativePath::new(PathBuf::from(path))?;
+    if relative.as_path().has_root() {
+        return Err("Git package path must be relative to the provider repository".into());
+    }
+    let portable = relative.as_path().components().filter_map(|part| match part {
+        std::path::Component::Normal(name) => Some(name.to_str().ok_or("Git package path is not UTF-8")),
+        _ => None,
+    }).collect::<Result<Vec<_>, _>>()?.join("/");
+    if portable.is_empty() { return Ok(".".into()); }
+    git_sync::validate_windows_blob_path(Path::new(&portable))?;
+    Ok(portable)
+}
+
+#[cfg(not(windows))]
 pub(super) fn normalize_package_path(path: &str) -> Result<String, String> {
     let relative = crate::PackageRelativePath::new(PathBuf::from(path))?;
     let normalized: PathBuf = relative.as_path().components()
@@ -391,5 +407,17 @@ mod tests {
         }
         let invalid = sorted.replace(HASH, "short");
         assert!(PackageLock::parse(invalid).unwrap_err().contains("invalid source_hash"));
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn git_package_paths_are_portable_literal_tree_selectors_on_windows() {
+    for spelling in ["packages/actual", r"packages\actual", "./packages/actual"] {
+        assert_eq!(normalize_package_path(spelling).unwrap(), "packages/actual");
+    }
+    for spelling in [r"\packages\actual", r"C:\packages\actual", "packages/../actual",
+        "packages/folder:stream", "packages/actual."] {
+        assert!(normalize_package_path(spelling).is_err(), "{spelling}");
     }
 }

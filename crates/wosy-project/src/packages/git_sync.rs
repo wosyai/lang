@@ -187,21 +187,32 @@ impl PristinePackage {
 }
 
 #[cfg(windows)]
-fn hold_private_origin(git: &GitProject, source: &GitSource) -> Result<Option<(GitDirectory, GitDirectory)>, String> {
-    if !git.directory.is_detached_windows() { return Ok(None); }
-    let path = source.origin.strip_prefix("./")
-        .ok_or("native Windows Git accepts only an owned project-relative repository")?;
-    let relative = Path::new(path);
-    let mut components = relative.components();
-    if !matches!(components.next(), Some(std::path::Component::Normal(component)) if component == relative.as_os_str())
-        || components.next().is_some() {
-        return Err("native Windows Git accepts only an owned project-relative repository".into());
+#[path = "windows_git_https.rs"]
+mod windows_git_https;
+
+struct AuthorizedSource<'a> {
+    origin: &'a str,
+    #[cfg(windows)]
+    transport: windows_git_https::Transport,
+}
+
+impl<'a> AuthorizedSource<'a> {
+    fn open(project: &GitProject, source: &'a GitSource) -> Result<Self, String> {
+        #[cfg(not(windows))]
+        let _ = project;
+        Ok(Self {
+            origin: &source.origin,
+            #[cfg(windows)]
+            transport: windows_git_https::Transport::open(&project.directory, &source.origin)?,
+        })
     }
-    validate_windows_blob_path(relative)?;
-    let origin = git.directory.directory(relative)?.ok_or("native Git repository is not an owned directory")?;
-    let metadata = origin.directory(Path::new(".git"))?
-        .ok_or("native Windows Git requires an ordinary local repository with a held .git directory")?;
-    Ok(Some((origin, metadata)))
+
+    fn command(&self, project: &GitDirectory, stage: &GitDirectory, repo: Option<&Path>) -> Result<Command, String> {
+        let command = git_command(project, stage, repo)?;
+        #[cfg(windows)]
+        let command = self.transport.configure(command, stage)?;
+        Ok(command)
+    }
 }
 
 impl Staging {
@@ -347,8 +358,7 @@ impl Staging {
         source: &GitSource,
         revision: &GitOid,
     ) -> Result<PristinePackage, String> {
-        #[cfg(windows)]
-        let _owned_origin = hold_private_origin(git, source)?;
+        let authority = AuthorizedSource::open(git, source)?;
         let (checkout, unused_repository, stage) = {
             let staging = self.workspace(git)?;
             let (checkout, repository) = staging.git_paths(slot)?;
@@ -358,7 +368,7 @@ impl Staging {
         let repository = if let Some(repository) = self.exact.get(&key) {
             repository.clone()
         } else {
-            fetch_exact(&git.directory, &stage, &unused_repository, source, revision)?;
+            fetch_exact(&git.directory, &stage, &unused_repository, &authority, revision)?;
             self.exact.insert(key, unused_repository.clone());
             unused_repository
         };
@@ -399,8 +409,7 @@ impl Staging {
         source: &GitSource,
         history: bool,
     ) -> Result<(PristinePackage, GitOid), String> {
-        #[cfg(windows)]
-        let _owned_origin = hold_private_origin(git, source)?;
+        let authority = AuthorizedSource::open(git, source)?;
         let (checkout, unused_repository, stage) = {
             let staging = self.workspace(git)?;
             let (checkout, repository) = staging.git_paths(slot)?;
@@ -409,12 +418,12 @@ impl Staging {
         let (repository, revision) = if let Some(existing) = self.tips.get(&source.origin) {
             existing.clone()
         } else {
-            let mut command = git_command(&git.directory, &stage, None)?;
+            let mut command = authority.command(&git.directory, &stage, None)?;
             command.args(["clone", "--quiet", "--bare", "--single-branch", "--no-tags", "--no-local", "--template="]);
             if !history {
                 command.arg("--depth=1");
             }
-            checked_output(command.arg("--").arg(&source.origin).arg(&unused_repository), "clone")?;
+            checked_output(command.arg("--").arg(authority.origin).arg(&unused_repository), "clone")?;
             let revision = read_oid(&git.directory, &stage, &unused_repository, "HEAD^{commit}")?;
             let resolved = (unused_repository, revision);
             self.exact.insert((source.origin.clone(), resolved.1.clone()), resolved.0.clone());
@@ -1298,20 +1307,20 @@ fn fetch_exact(
     project: &GitDirectory,
     stage: &GitDirectory,
     repository: &Path,
-    source: &GitSource,
+    source: &AuthorizedSource<'_>,
     revision: &GitOid,
 ) -> Result<(), String> {
     let object_format = if revision.as_str().len() == 64 { "--object-format=sha256" } else { "--object-format=sha1" };
     checked_output(
-        git_command(project, stage, None)?
+        source.command(project, stage, None)?
             .args(["init", "--quiet", "--bare", "--template=", object_format, "--"])
             .arg(repository),
         "init",
     )?;
     checked_output(
-        git_command(project, stage, Some(repository))?
+        source.command(project, stage, Some(repository))?
             .args(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--depth=1", "--"])
-            .arg(&source.origin)
+            .arg(source.origin)
             .arg(revision.as_str()),
         "fetch",
     )?;
@@ -1359,7 +1368,7 @@ pub(super) fn materialize_tree(
 }
 
 #[cfg(windows)]
-fn validate_windows_blob_path(path: &Path) -> Result<(), String> {
+pub(super) fn validate_windows_blob_path(path: &Path) -> Result<(), String> {
     for part in path.components() {
         let std::path::Component::Normal(name) = part else {
             return Err("invalid rooted Windows Git path".into());
