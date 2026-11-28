@@ -194,10 +194,15 @@ impl GitDirectory {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
         // SAFETY: the held directory and C basename are live; an initial file
         // must be created exclusively, never reopened or followed.
+        // Darwin mode_t is u16 and is promoted to C int for openat varargs.
+        #[cfg(target_os = "macos")]
+        let mode = 0o666 as libc::c_int;
+        #[cfg(target_os = "linux")]
+        let mode = 0o666 as libc::mode_t;
         let fd = unsafe {
             libc::openat(self.file.as_raw_fd(), name.as_ptr(),
                 libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0o666 as libc::mode_t)
+                mode)
         };
         if fd < 0 { Err(io::Error::last_os_error()) } else {
             // SAFETY: openat created a fresh descriptor that we own.
