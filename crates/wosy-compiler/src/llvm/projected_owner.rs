@@ -119,6 +119,7 @@ struct NamedPair<'ctx> {
 pub(super) struct ProjectedOwnerEmitter<'ctx> {
     plan: ClosedProjectedOwner,
     generated: BTreeMap<ReferenceBindingId, NamedPair<'ctx>>,
+    vacant: BTreeSet<(ReferenceBindingId, ScalarStructFieldId)>,
     fields: BTreeMap<(ReferenceBindingId, ScalarStructFieldId), ProjectedPairSlot<'ctx>>,
     bindings: BTreeSet<(usize, usize, usize)>,
     replacements: BTreeSet<usize>,
@@ -129,12 +130,12 @@ pub(super) struct ProjectedOwnerEmitter<'ctx> {
 
 impl<'ctx> ProjectedOwnerEmitter<'ctx> {
     pub(super) fn new(plan: ClosedProjectedOwner) -> Self {
-        Self { plan, generated: BTreeMap::new(), fields: BTreeMap::new(), bindings: BTreeSet::new(),
+        Self { plan, generated: BTreeMap::new(), vacant: BTreeSet::new(), fields: BTreeMap::new(), bindings: BTreeSet::new(),
             replacements: BTreeSet::new(), accesses: BTreeSet::new(), borrows: BTreeSet::new(), released: false }
     }
 
     pub(super) fn finish(self) -> Result<(), String> {
-        if !self.released || !self.generated.is_empty() || !self.fields.is_empty()
+        if !self.released || !self.generated.is_empty() || !self.fields.is_empty() || !self.vacant.is_empty()
             || self.bindings.len() != self.plan.bindings.len()
             || self.replacements.len() != self.plan.replacements.len()
             || self.accesses.len() != self.plan.accesses.len() || self.borrows.len() != self.plan.borrows.len()
@@ -255,8 +256,8 @@ pub(super) fn finish_binding<'ctx>(
                     .ok_or("projected whole move lacks an exclusive field slot")?;
                 (field, slot)
             }
-            EmittableProjectedBinding::Generated { .. } =>
-                return Err("generated projected owner reached ordinary field installation".into()),
+            EmittableProjectedBinding::Generated { .. } | EmittableProjectedBinding::Detach { .. } =>
+                return Err("specialized projected owner reached ordinary field installation".into()),
         };
         if frame.fields.insert((event.owner, field), slot).is_some() {
             return Err("duplicate projected field binding".into());
@@ -264,6 +265,45 @@ pub(super) fn finish_binding<'ctx>(
     }
     state.projected_owner = Some(frame);
     Ok(())
+}
+
+pub(super) fn detach_binding<'ctx>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, '_>, binding: &crate::ScalarBinding,
+) -> Result<bool, String> {
+    let Some(key) = selected_binding(state, binding) else { return Ok(false); };
+    let Some([event]) = state.projected_owner.as_ref().and_then(|frame| frame.plan.bindings.get(&key))
+        .map(Vec::as_slice) else { return Ok(false); };
+    let EmittableProjectedBinding::Detach { source, field, rhs } = &event.kind
+        else { return Ok(false); };
+    let [receiver] = binding.receivers.as_slice() else { return Err("projected partial move lost its receiver".into()); };
+    let nodes = state.body_call_nodes.ok_or("projected partial move lacks its occurrence")?;
+    let ScalarExpression::Member { receiver: base, name, .. } = &binding.value else {
+        return Err("projected partial move changed its field expression".into());
+    };
+    let nominal = state.structs.iter().find(|structure| structure.id == field.structure)
+        .and_then(|structure| structure.fields.get(field.index))
+        .filter(|member| member.id == *field && member.name == *name)
+        .ok_or("projected partial move changed its nominal field")?;
+    if receiver.name_span != event.owner.declaration_span
+        || nodes.expression_ordinal(&binding.value) != Some(*rhs)
+        || !matches!(&receiver.ty, ScalarType::RuntimeArray { element, .. } if element.as_ref() == &event.element)
+        || !matches!(state.storage.get(base), Some((_, ScalarType::Struct(id))) if id == &nominal.id.structure)
+    { return Err("projected partial move changed its source or receiver".into()); }
+    let event = event.clone();
+    let lane = (source.clone(), field.clone());
+    let mut frame = state.projected_owner.take().expect("closed projected partial move");
+    if !frame.bindings.insert(key) || !frame.vacant.insert(lane.clone()) {
+        return Err("duplicate projected partial move".into());
+    }
+    let slot = frame.fields.get(&lane).ok_or("projected partial move lost its live field")?;
+    let pair = slot.current(context, state)?;
+    state.storage.insert(receiver.name.clone(), (pair.backing, receiver.ty.clone()));
+    install_runtime_array_binding_owner(state, &receiver.name, true, true, None);
+    if frame.generated.insert(event.owner, NamedPair { name: receiver.name.clone(), pair }).is_some() {
+        return Err("duplicate projected detached backing".into());
+    }
+    state.projected_owner = Some(frame);
+    Ok(true)
 }
 
 fn release_pair<'ctx>(
@@ -331,12 +371,17 @@ pub(super) fn replace<'ctx>(
     {
         return Err("projected replacement value lost its generated backing".into());
     }
-    let slot = frame.fields.get(&(replacement.owner, replacement.field))
+    let lane = (replacement.owner, replacement.field);
+    if frame.vacant.remove(&lane) == replacement.retire_previous {
+        return Err("projected replacement disagrees with the checked prior ownership".into());
+    }
+    let slot = frame.fields.get(&lane)
         .ok_or("projected replacement lacks its exclusive field slot")?;
-    let old = slot.current(context, state)?;
-    // Match ordinary replacement ordering: evaluate the full RHS and
-    // destination first, retire the previous owner, then install the new one.
-    release_pair(context, state, old)?;
+    // Never read or release a tombstoned descriptor left by a typed field move.
+    if replacement.retire_previous {
+        let old = slot.current(context, state)?;
+        release_pair(context, state, old)?;
+    }
     store_value(context, state, destination, ty, EmitValue::Basic(next.backing.into()))?;
     slot.publish(context, state, next)?;
     state.projected_owner = Some(frame);
@@ -361,6 +406,7 @@ pub(super) fn capture_index<'ctx>(
     { return Err("projected index differs from its prepared owner or selector".into()); }
     let key = (access.owner.clone(), field.clone());
     let frame = state.projected_owner.take().expect("selected projected index");
+    if frame.vacant.contains(&key) { return Err("projected index observed a moved field".into()); }
     let slot = frame.fields.get(&key)
         .ok_or("projected index lacks its live field slot")?;
     let pair = slot.current(context, state)?;
@@ -385,7 +431,9 @@ pub(super) fn capture_borrow<'ctx>(
             if actual.as_ref() == element)
         || !frame.borrows.insert(call)
     { return Err("projected loan differs from the approved checked occurrence".into()); }
-    let slot = frame.fields.get(&(loan.owner.clone(), field.clone()))
+    let key = (loan.owner.clone(), field.clone());
+    if frame.vacant.contains(&key) { return Err("projected loan observed a moved field".into()); }
+    let slot = frame.fields.get(&key)
         .ok_or("projected loan lacks a live owner pair")?;
     let pair = slot.current(context, state)?;
     if !pair.matches(state.target_layout, element) { return Err("projected loan changed signed extent domain".into()); }

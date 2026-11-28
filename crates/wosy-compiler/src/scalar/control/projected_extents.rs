@@ -23,6 +23,10 @@ pub(in crate::scalar) enum ProjectedOwnerTransition<'a> {
         owner: &'a ReferenceBindingId, field: &'a ScalarStructFieldId,
         source: &'a ReferenceBindingId, transfer: CfgPointId,
     },
+    DetachField {
+        owner: &'a ReferenceBindingId, field: &'a ScalarStructFieldId,
+        source: &'a ReferenceBindingId, transfer: CfgPointId, rhs: OccurrenceOrdinal,
+    },
     FieldReplacement {
         owner: &'a ReferenceBindingId, field: &'a ScalarStructFieldId,
         destination: OccurrenceOrdinal, rhs: CfgPointId,
@@ -35,6 +39,7 @@ pub(crate) enum EmittableProjectedBinding {
     Generated { construction: usize },
     Literal { field: ScalarStructFieldId, source: ReferenceBindingId, rhs: usize },
     Move { field: ScalarStructFieldId, source: ReferenceBindingId },
+    Detach { field: ScalarStructFieldId, source: ReferenceBindingId, rhs: usize },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,6 +54,7 @@ pub(crate) struct EmittableProjectedReplacement {
     pub(crate) owner: ReferenceBindingId,
     pub(crate) field: ScalarStructFieldId,
     pub(crate) source: ReferenceBindingId,
+    pub(crate) retire_previous: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -150,6 +156,7 @@ pub(in crate::scalar) struct ProjectedExtents<'a> {
     facts: &'a CallablePointFacts,
     predecessors: Vec<Vec<CfgPointId>>,
     initialized: HashMap<CfgPointId, Option<CfgPointId>>,
+    expression_at: HashMap<CfgPointId, Option<OccurrenceOrdinal>>,
     installed: HashMap<CfgPointId, Option<(OccurrenceOrdinal, CfgPointId)>>,
     #[cfg(test)]
     authored_accesses: HashMap<OccurrenceOrdinal, Option<CfgPointId>>,
@@ -182,6 +189,12 @@ impl<'a> ProjectedExtents<'a> {
             };
             initialized.entry(bind).and_modify(|value| *value = None).or_insert(value);
         }
+        let mut expression_at = HashMap::new();
+        for (&ordinal, &point) in &facts.evaluations {
+            if matches!(cfg.points.get(point.0).map(|point| &point.kind), Some(CfgPointKind::ReadPlace { .. })) {
+                expression_at.entry(point).and_modify(|value| *value = None).or_insert(Some(ordinal));
+            }
+        }
         let mut installed = HashMap::new();
         for (&ordinal, &FrozenInstall { rhs, install }) in &facts.installs {
             installed.entry(install).and_modify(|rhs| *rhs = None).or_insert(Some((ordinal, rhs)));
@@ -192,7 +205,7 @@ impl<'a> ProjectedExtents<'a> {
         for (&point, access) in &facts.projected_array_accesses {
             authored_accesses.entry(access.place).and_modify(|point| *point = None).or_insert(Some(point));
         }
-        Some(Self { cfg, facts, predecessors, initialized, installed,
+        Some(Self { cfg, facts, predecessors, initialized, installed, expression_at,
             #[cfg(test)]
             authored_accesses,
             #[cfg(test)]
@@ -411,6 +424,8 @@ impl<'a> ProjectedExtents<'a> {
         let mut assign = BTreeSet::new();
         let mut births = BTreeSet::new();
         let mut crossed_births = BTreeSet::new();
+        let mut crossed_detaches = BTreeSet::new();
+        let mut exact_detaches = BTreeSet::new();
         for (field, element) in lanes {
             let fields = std::slice::from_ref(field);
             let observation_roots = self.facts.projected_array_accesses.iter().filter_map(|(&point, access)|
@@ -421,8 +436,8 @@ impl<'a> ProjectedExtents<'a> {
                 .map(|(point, owner)| (Probe::Before(point, owner, fields), owner)).unzip();
             let retired = self.retirement_owner(exit, field, anchors)?;
             roots.push(Probe::Before(exit, retired, fields));
-            let transitions = self.closed_lineage(roots, &neutral, &mut crossed_births)?;
-            self.verify_closed_owner_flow(&transitions, exit, retired, field, &borrows)?;
+            let transitions = self.closed_lineage(roots, &neutral, &mut crossed_births, &mut crossed_detaches)?;
+            let retirements = self.verify_closed_owner_flow(&transitions, exit, retired, field, &borrows)?;
             releases.push((retired.clone(), field.clone()));
             let mut lane_binds = 0;
             for (&(block, item, position), definition) in &self.facts.definitions {
@@ -443,6 +458,12 @@ impl<'a> ProjectedExtents<'a> {
                         transfers.insert(*transfer);
                         (*owner, EmittableProjectedBinding::Move { field: (*field).clone(), source: (*source).clone() })
                     }
+                    T::DetachField { owner, field, source, transfer, rhs } => {
+                        if !transfers.insert(*transfer) || !exact_detaches.insert(*transfer) { return None; }
+                        (*owner, EmittableProjectedBinding::Detach {
+                            field: (*field).clone(), source: (*source).clone(), rhs: rhs.0,
+                        })
+                    }
                     T::FieldReplacement { .. } => return None,
                 };
                 let events = bindings.entry((block.0, item, position)).or_default();
@@ -460,6 +481,7 @@ impl<'a> ProjectedExtents<'a> {
                 if !assign.insert(point) || !transfers.insert(*transfer)
                     || replacements.insert(destination.0, EmittableProjectedReplacement {
                         owner: (*owner).clone(), field: (*field).clone(), source: (*source).clone(),
+                        retire_previous: *retirements.get(&point)?,
                     }).is_some()
                 { return None; }
                 owners.insert(*owner);
@@ -468,11 +490,13 @@ impl<'a> ProjectedExtents<'a> {
             if lane_binds + lane_replacements != transitions.len() { return None; }
         }
         let terminal = &releases.first()?.0;
-        if releases.iter().any(|(owner, _)| owner != terminal) || !crossed_births.is_subset(&births) { return None; }
+        if releases.iter().any(|(owner, _)| owner != terminal) || !crossed_births.is_subset(&births)
+            || !crossed_detaches.is_subset(&exact_detaches)
+        { return None; }
         for events in bindings.values() {
             let planned: BTreeSet<_> = events.iter().filter_map(|event| match &event.kind {
                 EmittableProjectedBinding::Literal { field, .. } | EmittableProjectedBinding::Move { field, .. } => Some(field),
-                EmittableProjectedBinding::Generated { .. } => None,
+                EmittableProjectedBinding::Generated { .. } | EmittableProjectedBinding::Detach { .. } => None,
             }).collect();
             if planned.is_empty() {
                 if events.len() != 1 { return None; }
@@ -499,7 +523,9 @@ impl<'a> ProjectedExtents<'a> {
                         return None;
                     },
                 K::ReadPlace { candidates, .. } if candidates.iter().any(|place| owners.contains(&place.binding)) =>
-                    if !self.facts.projected_array_accesses.contains_key(&point.id) { return None; },
+                    if !self.facts.projected_array_accesses.contains_key(&point.id)
+                        && !point_of_exact_move(self.cfg, point.id).is_some_and(|moved| exact_detaches.contains(&moved))
+                    { return None; },
                 K::Call { .. } | K::Borrow { .. } if typed_effects.contains(&point.id) => {},
                 K::Call { .. } | K::AssignThrough { .. } | K::MoveThrough { .. }
                 | K::DeferredMoveThrough { .. } | K::DeferredArrayElement { .. }
@@ -518,7 +544,7 @@ impl<'a> ProjectedExtents<'a> {
         &self, transitions: &BTreeMap<CfgPointId, ProjectedOwnerTransition<'_>>,
         release: CfgPointId, released_owner: &ReferenceBindingId, field: &ScalarStructFieldId,
         borrows: &HashMap<usize, EmittableProjectedBorrow>,
-    ) -> Option<()> {
+    ) -> Option<BTreeMap<CfgPointId, bool>> {
         use CfgPointKind as K;
         use ProjectedOwnerTransition as Transition;
         #[derive(Default, Clone, PartialEq, Eq)]
@@ -526,16 +552,19 @@ impl<'a> ProjectedExtents<'a> {
             owners: BTreeMap<&'a ReferenceBindingId, bool>,
             pending: std::collections::BTreeSet<CfgPointId>,
             loan_until: Option<CfgPointId>,
+            vacant: BTreeSet<&'a ReferenceBindingId>,
         }
         let mut moves = BTreeMap::new();
+        let mut retirements = BTreeMap::new();
         for transition in transitions.values() {
-            let (source, transfer, projected) = match transition {
+            let (source, transfer, projected, detach) = match transition {
                 Transition::Construction { .. } => continue,
                 Transition::FieldFromLiteral { source, transfer, .. }
-                | Transition::FieldReplacement { source, transfer, .. } => (*source, *transfer, false),
-                Transition::WholeMove { source, transfer, .. } => (*source, *transfer, true),
+                | Transition::FieldReplacement { source, transfer, .. } => (*source, *transfer, false, false),
+                Transition::WholeMove { source, transfer, .. } => (*source, *transfer, true, false),
+                Transition::DetachField { source, transfer, .. } => (*source, *transfer, true, true),
             };
-            if moves.insert(transfer, (source, projected)).is_some() { return None; }
+            if moves.insert(transfer, (source, projected, detach)).is_some() { return None; }
         }
         let loan_starts: HashMap<_, _> = borrows.values().filter(|borrow| &borrow.field == field).map(|borrow| (borrow.issuance, borrow)).collect();
         let loan_ends: BTreeSet<_> = borrows.values().filter(|borrow| &borrow.field == field).map(|borrow| borrow.invocation).collect();
@@ -543,9 +572,11 @@ impl<'a> ProjectedExtents<'a> {
         *entries.first_mut()? = Some(Live::default());
         for point in &self.cfg.points {
             let mut live = entries.get_mut(point.id.0)?.take()?;
-            if let Some((source, projected)) = moves.get(&point.id) {
+            if let Some((source, projected, detach)) = moves.get(&point.id) {
                 if live.loan_until.is_some() { return None; }
-                if live.owners.remove(source) != Some(*projected) || !live.pending.insert(point.id) {
+                if live.owners.remove(source) != Some(*projected) || !live.pending.insert(point.id)
+                    || (*detach && !live.vacant.insert(source))
+                {
                     return None;
                 }
             }
@@ -561,10 +592,19 @@ impl<'a> ProjectedExtents<'a> {
                             return None;
                         }
                     }
-                    Transition::FieldReplacement { owner, transfer, .. } => {
-                        if !live.pending.remove(transfer) || live.owners.get(owner) != Some(&true) {
+                    Transition::DetachField { owner, transfer, .. } => {
+                        if !live.pending.remove(transfer) || live.owners.insert(owner, false).is_some() {
                             return None;
                         }
+                    }
+                    Transition::FieldReplacement { owner, transfer, .. } => {
+                        if !live.pending.remove(transfer) { return None; }
+                        let retire = if live.owners.get(owner) == Some(&true) {
+                            true
+                        } else if live.vacant.remove(owner) && live.owners.insert(owner, true).is_none() {
+                            false
+                        } else { return None; };
+                        retirements.insert(point.id, retire);
                     }
                 }
             }
@@ -587,7 +627,7 @@ impl<'a> ProjectedExtents<'a> {
                     .is_some_and(|leaving| live.owners.keys().any(|owner| leaving.contains(owner)))
                 { return None; }
             }
-            if point.successors.is_empty() && (!live.owners.is_empty() || !live.pending.is_empty()) {
+            if point.successors.is_empty() && (!live.owners.is_empty() || !live.pending.is_empty() || !live.vacant.is_empty()) {
                 return None;
             }
             let mut transfer = Some(live);
@@ -606,7 +646,7 @@ impl<'a> ProjectedExtents<'a> {
                 }
             }
         }
-        Some(())
+        Some(retirements)
     }
 
     // Keep joins as predecessor edges, not a merged count or a copied
@@ -614,7 +654,7 @@ impl<'a> ProjectedExtents<'a> {
     // construction; exact transfer events are emitted only once per point.
     fn closed_lineage<'b>(
         &'b self, mut pending: Vec<Probe<'b>>, neutral_effects: &BTreeSet<CfgPointId>,
-        crossed_births: &mut BTreeSet<CfgPointId>,
+        crossed_births: &mut BTreeSet<CfgPointId>, crossed_detaches: &mut BTreeSet<CfgPointId>,
     ) -> Option<BTreeMap<CfgPointId, ProjectedOwnerTransition<'b>>> {
         let mut seen = BTreeSet::new();
         let mut transitions = BTreeMap::new();
@@ -624,6 +664,17 @@ impl<'a> ProjectedExtents<'a> {
                 if neutral_effects.contains(&point) {
                     pending.push(Probe::Before(point, owner, fields));
                     continue;
+                }
+                if let [field] = fields {
+                    if matches!(&self.cfg.points.get(point.0)?.kind, CfgPointKind::Move { place, .. }
+                        if &place.binding == owner && matches!(place.projections.as_slice(),
+                            [ReferencePlaceProjection::Field(crate::scalar::ScalarFieldReference::Resolved(actual))]
+                                if actual == field))
+                    {
+                        crossed_detaches.insert(point);
+                        pending.push(Probe::Before(point, owner, fields));
+                        continue;
+                    }
                 }
                 if matches!(self.cfg.points.get(point.0)?.kind,
                     CfgPointKind::Evaluate(ScalarExpression::GeneratedArray { .. }))
@@ -672,9 +723,18 @@ impl<'a> ProjectedExtents<'a> {
                 let value = self.initialized.get(&point).copied().flatten()?;
                 match fields {
                     [] => {
-                        if self.facts.generated_array_bindings.get(&point) != Some(&value) { return None; }
-                        let Step::Extent(pair) = self.step(Probe::Value(value, fields))? else { return None; };
-                        Some(Some(Transition::Construction { owner: binding, pair }))
+                        if self.facts.generated_array_bindings.get(&point) == Some(&value) {
+                            let Step::Extent(pair) = self.step(Probe::Value(value, fields))? else { return None; };
+                            return Some(Some(Transition::Construction { owner: binding, pair }));
+                        }
+                        let K::ReadPlace { candidates, pointer_point: None, .. } = &self.cfg.points.get(value.0)?.kind
+                            else { return None; };
+                        let [place] = candidates.as_slice() else { return None; };
+                        let [ReferencePlaceProjection::Field(crate::scalar::ScalarFieldReference::Resolved(field))] =
+                            place.projections.as_slice() else { return None; };
+                        let rhs = self.expression_at.get(&value).copied().flatten()?;
+                        Some(Some(Transition::DetachField { owner: binding, field,
+                            source: &place.binding, transfer: point_of_exact_move(self.cfg, value)?, rhs }))
                     },
                     [field] => {
                         if let Some(inputs) = self.facts.projected_array_inputs.get(&value) {

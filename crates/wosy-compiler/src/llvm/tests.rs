@@ -20620,12 +20620,19 @@ fn projected_owner_keeps_same_type_sibling_fields_independent_across_join_move_a
     );
     let text = include_str!("../../tests/fixtures/projected-owner-two-field.w");
     for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
-        for (reject, authored) in [
-            (false, text.to_owned()),
-            (true, text.replace("    _step(&!original.right,right_index,right_value);", "
+        const RIGHT_LOAN: &str = "    _step(&!original.right,right_index,right_value);";
+        assert_eq!(text.matches(RIGHT_LOAN).count(), 1);
+        let partial = text.replacen(RIGHT_LOAN, "
+    u64[] detached = original.left;
+    _step(&!original.right,right_index,right_value);
+    original.left = detached;", 1);
+        for (row, authored) in [
+            ("two-fields", text.to_owned()),
+            ("partial", partial),
+            ("conflict", text.replacen(RIGHT_LOAN, "
     *!(u64[]) overlap = &!original.right;
     _step(&!original.right,right_index,right_value);
-    _step(overlap,right_index,right_value);")),
+    _step(overlap,right_index,right_value);", 1)),
         ] {
             let parsed = parse_source(source.clone(), authored, &[]);
             assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
@@ -20635,7 +20642,7 @@ fn projected_owner_keeps_same_type_sibling_fields_independent_across_join_move_a
                 Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
             ).unwrap_or_else(|failure| panic!("{:?}", failure.diagnostics));
             let checked = crate::scalar::analyze_scalar_build_projected(&prepared);
-            if reject {
+            if row == "conflict" {
                 assert!(checked.diagnostics().iter().flat_map(|diagnostic| &diagnostic.labels)
                     .any(|label| label.message == "origin of conflicting place or loan"), "{:?}", checked.diagnostics());
                 continue;
@@ -20653,7 +20660,10 @@ fn projected_owner_keeps_same_type_sibling_fields_independent_across_join_move_a
             assert_eq!(left.0, right.0);
             assert_ne!(left.1, right.1);
             assert_eq!(owner.elements[&left.1], owner.elements[&right.1]);
-            assert_eq!(owner.replacements.values().next().unwrap().field, left.1);
+            assert!(owner.replacements.values().all(|replacement| replacement.field == left.1));
+            assert_eq!(owner.replacements.values().filter(|replacement| replacement.retire_previous).count(), 1);
+            assert_eq!(owner.replacements.values().filter(|replacement| !replacement.retire_previous).count(),
+                usize::from(row == "partial"));
             assert_eq!(owner.borrows.values().map(|borrow| &borrow.field)
                 .collect::<std::collections::BTreeSet<_>>().len(), 2);
             let ir = emit_scalar_build_project_llvm(&checked).unwrap().to_text();
@@ -20714,7 +20724,7 @@ define void @wosy_two_fields(i32 %change, i64 %left, i64 %right, i64 %new, i64 %
     ret void
 }}
 "#);
-                write_projected_owner_qualification(out, target, "two-fields", &ir, &adapter);
+                write_projected_owner_qualification(out, target, row, &ir, &adapter);
             }
         }
     }

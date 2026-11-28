@@ -6238,6 +6238,9 @@ fn emit_project_block_item<'ctx, 'module>(
                     || store_generated_runtime_array(context, state, binding, ProjectCallScope { module, modules })? {
                 return Ok(EmitValue::Unit);
             }
+            if projected_owner::detach_binding(context, state, binding)? {
+                return Ok(EmitValue::Unit);
+            }
             if binding.is_allocation {
                 let receiver = binding
                     .receivers
