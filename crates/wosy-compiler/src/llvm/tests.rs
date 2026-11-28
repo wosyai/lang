@@ -20453,20 +20453,28 @@ fn projected_owner_worker_only_observations_end_before_move_and_reanchor_retirem
         "project".into(), "workbench".into(), "src/projected-owner-call-only.w".into(), "r1".into(),
     );
     let text = include_str!("../../tests/fixtures/projected-owner-call-only.w");
-    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
-        for (control, authored) in [
-            ("selected", text.to_owned()),
-            ("opaque", text.replace("struct Envelope", "u64(u64) opaque = fn(n) { n };
-struct Envelope")
-                .replace("# between_loans", "opaque(count);")),
-            ("overlap", text.replace("# before_first_loan", "*!(u64[]) overlap = &!original.storage;")
-                .replace("# between_loans", "_walk(overlap,first,first_steps);")),
-            ("independent", text.replace("# between_loans", "
+    const FIRST_LOAN: &str = "    _walk(&!original.storage,first,first_steps);";
+    const MOVE: &str = "    Envelope moved = original;";
+    let insert_before = |source: &str, statement: &str, prefix: &str| {
+        assert_eq!(source.matches(statement).count(), 1, "unique authored mutation anchor");
+        source.replacen(statement, &format!("{prefix}\n{statement}"), 1)
+    };
+    let opaque = insert_before(text, "struct Envelope", "u64(u64) opaque = fn(n) { n };");
+    let opaque = insert_before(&opaque, MOVE, "    opaque(count);");
+    let overlap = insert_before(text, FIRST_LOAN, "    *!(u64[]) overlap = &!original.storage;");
+    let overlap = insert_before(&overlap, MOVE, "    _walk(overlap,first,first_steps);");
+    let independent = insert_before(text, MOVE, "
     u64[] another = [factory; count];
     Envelope separate = { .storage = another; .stamp = 7; };
-    _walk(&!separate.storage,second,second_steps);")),
+    _walk(&!separate.storage,second,second_steps);");
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        for (control, authored) in [
+            ("selected", text),
+            ("opaque", opaque.as_str()),
+            ("overlap", overlap.as_str()),
+            ("independent", independent.as_str()),
         ] {
-            let parsed = parse_source(source.clone(), authored, &[]);
+            let parsed = parse_source(source.clone(), authored.to_owned(), &[]);
             assert!(parsed.diagnostics.is_empty(), "{control}: {:?}", parsed.diagnostics);
             let prepared = crate::prepare_scalar_project_with_access(
                 vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
