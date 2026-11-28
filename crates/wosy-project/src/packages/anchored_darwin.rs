@@ -75,7 +75,8 @@ pub(super) fn open_relative(dir: &File, path: &Path) -> io::Result<File> {
     // One kernel lookup for beneath/no-symlink confinement; the per-component
     // held walk independently refuses a mount crossing. Require both to see
     // exactly the same object. Never substitute a later path observation.
-    let exact = openat(dir, &full, OPEN_READ | libc::O_NOFOLLOW_ANY | O_RESOLVE_BENEATH)?;
+    // XNU rejects O_NOFOLLOW and O_NOFOLLOW_ANY together.
+    let exact = openat(dir, &full, (OPEN_READ & !libc::O_NOFOLLOW) | libc::O_NOFOLLOW_ANY | O_RESOLVE_BENEATH)?;
     same_mount(&mount, dev, &exact)?;
     if parts.clone().count() == 1 { return Ok(exact); }
     let mut held = dir.try_clone()?;
