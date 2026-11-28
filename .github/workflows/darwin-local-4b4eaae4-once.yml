@@ -35,7 +35,7 @@ jobs:
             rust_version="$(rustc -vV)"
             printf '%s\n' "$rust_version"
             grep -qx 'host: aarch64-apple-darwin' <<< "$rust_version"
-            cargo test --release --locked -p wosy-project --lib darwin_git_package_transactions -- --nocapture
+            RUSTC_WRAPPER="" RUSTFLAGS="" cargo test --release --locked -p wosy-project --lib darwin_git_package_transactions -- --nocapture
           ) 2>&1 | tee "$report"
           grep -Eq '^test .*::darwin_git_package_transactions \.\.\. ok$' "$report"
           grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$report"
