@@ -3,7 +3,7 @@ use super::patches::{GitOverlay, PatchStack, PatchStackId};
 use crate::{dependency_diagnostic, project_dependencies, scalar_string, DependencyDeclaration, DependencySource, GitSource};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
-#[cfg(any(test, not(any(target_os = "linux", target_os = "macos"))))]
+#[cfg(any(all(target_os = "linux", test), not(any(target_os = "linux", target_os = "macos"))))]
 use std::fs;
 use std::fs::File;
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]

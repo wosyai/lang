@@ -1,4 +1,4 @@
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", test)))]
 use super::GitDirectory;
 use super::{GitProject, LockedPackage, PackageLock, LOCKFILE};
 use super::graph::GitRequirement;
