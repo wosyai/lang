@@ -42599,4 +42599,516 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
         );
     }
 
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    #[ignore = "requires pinned Ferry navigation source"]
+    fn pinned_ferry_selected_route_tail_publishes_actual_phone_not_adjacent_node() {
+        use super::super::checker_flow::{IntegerFieldCell, ProjectedStorage, observed_f32_array::Cell, projected_f32::ExactF32};
+        use super::stateful_provider::{ProviderStop,take_requirement_results};
+        use wosy_syntax::SourceSpan;
+        let lab=std::path::PathBuf::from(std::env::var_os("WOSY_TEST_AUTHORED_GAME_PAIRS").unwrap());
+        let engine=std::fs::read_to_string(lab.join("authored/ferry/src/engine.w")).unwrap();
+        let piece=|begin:&str,end:&str| {
+            let start=engine.find(begin).unwrap();
+            &engine[start..start+engine[start..].find(end).unwrap()]
+        };
+        let raw_nodes=piece("f32[2][50] nav_nodes","i32 nav_edges");
+        let raw_links=piece("i32[3][68] nav_links","struct copy NavEdgeState");
+        fn rows<T:std::str::FromStr,const N:usize>(source:&str)->Vec<[T;N]> {
+            source.split('[').skip(1).filter_map(|part| {
+                part.split_once(']')?.0.split(',').map(|item|item.trim().parse().ok())
+                    .collect::<Option<Vec<_>>>()?.try_into().ok()
+            }).collect()
+        }
+        let nodes=rows::<f32,2>(raw_nodes);
+        let links=rows::<i32,3>(raw_links);
+        assert_eq!([links[41],links[42]],[[30,32,0],[32,31,0]]);
+        assert_eq!([nodes[31],nodes[32]],[[3.8,-1.6],[3.8,-4.6]]);
+        let globals=piece("i32 nav_node_count = 50;","i32(i32) nav_a");
+        let access=piece("i32(i32) nav_a","f32(i32,i32) nav_distance");
+        let ix=engine.lines().find(|line|line.starts_with("u64(i32) ix =")).unwrap();
+        let append=piece("unit(f32,f32) nav_add","bool(f32,f32,f32,f32,f32,f32,f32,bool,i32) nav_curve");
+        let trace=piece("bool(i32,bool) nav_trace","i32(f32,f32,i32) nav_find_goal");
+        let phone=piece("f32 phone_x = 3.80;","f32 phone_z = -1.60;").to_owned()+"f32 phone_z = -1.60;";
+        let authored=engine.lines().find(|line|line.contains("Ferry initial street route must end at the phone objective")).unwrap();
+        let output=&authored[authored.find("{.stdout").unwrap()..];
+        let a=SourceIdentity::new("pinned".into(),"ferry".into(),"src/main.w".into(),"actual-ferry-route-tail".into());
+        let int=|n:i32| ObservedExactValue::Integer(ScalarType::I32,n.into());
+        let bool_value=ObservedExactValue::Boolean;
+        for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+            for variant in ["phone","adjacent","no_progress"] {
+                let selected_trace=if variant=="adjacent" {
+                    trace.replacen("nav_add(nav_x(end),nav_z(end)); true",
+                        "nav_add(nav_x(end+1),nav_z(end+1)); true",1)
+                } else {trace.to_owned()};
+                let selected_append=if variant=="no_progress" {
+                    append.replacen("nav_count=nav_count+1","nav_count=nav_count",1)
+                } else {append.to_owned()};
+                assert_eq!(selected_trace!=trace,variant=="adjacent");
+                assert_eq!(selected_append!=append,variant=="no_progress");
+                // Reuse the real runner and table. This selected published
+                // walking suffix starts from initialized links, not proof
+                // that the whole planner chose those links. A driving
+                // branch would hit an unsupported operation, never a stub
+                // result. The endpoint claim has the same authored output
+                // and compares the actual last coordinates to the objective.
+                let code=format!(r#"%%start
+                  {globals}{access}{ix}{selected_append}{phone}
+                  bool(i32,i32,bool) nav_junction=fn(before,after,draw){{
+                    core.system_panic(); draw && before==after
+                  }};
+                  {selected_trace}
+                  unit() finish=fn{{
+                    bool traced=nav_trace(82,false);
+                    u64 last=ix(nav_count-1);
+                    f32 dx=nav_points[last][0]-phone_x; f32 dz=nav_points[last][1]-phone_z;
+                    core.require(traced && nav_count>=2 && nav_count<=96 && dx*dx+dz*dz<0.0004,
+                      {output}
+                  }};
+                %%end"#);
+                let configured=prepare_checker_project(vec![(declarations(&a,&code),Vec::new())],
+                    vec![a.clone()],ScalarPreparationInputs{target_layout}).unwrap();
+                let (project,calls)=configured.parts();
+                let root=&project.modules[0];
+                let target=|name:&str| (0,root.items.iter().position(|item|
+                    matches!(item,ScalarItem::Function(f) if f.name==name)).unwrap());
+                let decl=|name:&str| root.items.iter().find_map(|item|match item {
+                    ScalarItem::Binding(b) if b.name==name=>Some(SourceSpan::new(a.clone(),b.name_span)),
+                    _=>None,
+                }).unwrap();
+                let cell=|name:&str,i:&[u64]| Cell{declaration:decl(name),indices:i.into()};
+                let edge=root.structs.iter().find(|ty|ty.name=="NavEdgeState").unwrap();
+                let next=edge.fields.iter().position(|f|f.name=="next").unwrap();
+                let row=|first:Option<i32>| {
+                    let mut state=ProjectedStorage::default();
+                    for name in ["nav_nodes","nav_links","nav_edge","nav_points"] {
+                        state.observe_aggregate(decl(name));
+                    }
+                    for (edge_table,values) in [(41,links[41]),(42,links[42])] {
+                        for (component,value) in values.into_iter().enumerate() {
+                            state.overwrite_i32_array_element(cell("nav_links",&[edge_table,component as u64]),value).unwrap();
+                        }
+                    }
+                    for (node,coords) in [(31,nodes[31]),(32,nodes[32])] {
+                        for (component,value) in coords.into_iter().enumerate() {
+                            state.overwrite_f32_array_element(cell("nav_nodes",&[node,component as u64]),ExactF32(value.to_bits())).unwrap();
+                        }
+                    }
+                    for (link,value) in [(82,first),(84,Some(-1))] {
+                        if let Some(value)=value {
+                            state.overwrite_integer_field(IntegerFieldCell {
+                                cell:cell("nav_edge",&[link]),structure:edge.id.clone(),field:next,
+                            },ScalarType::I32,value).unwrap();
+                        }
+                    }
+                    for (component,value) in [2.1f32,-4.6].into_iter().enumerate() {
+                        state.overwrite_f32_array_element(cell("nav_points",&[0,component as u64]),ExactF32(value.to_bits())).unwrap();
+                    }
+                    for (name,value) in [("nav_limit",96),("nav_count",1)] {
+                        state.observe_scalar(decl(name),&ScalarType::I32,&value.into());
+                    }
+                    for (name,value) in [("phone_x",3.8f32),("phone_z",-1.6f32)] {
+                        state.observe_f32(decl(name),value.to_bits());
+                    }
+                    state
+                };
+                let run=|name,state:&mut ProjectedStorage,args| {
+                    let mut dispatch=stateful_provider::Dispatch::default();
+                    let result=stateful_provider::run(project,calls,target(name),args,state,true,&mut dispatch,&HashMap::new(),
+                        &[InitializationVisit::Started],false,&std::cell::Cell::new(false),|storage,cell,ty| {
+                            let value=match ty {
+                                ScalarType::I32=>int(storage.observed_i32_array_element(cell)?),
+                                ScalarType::F32=>ObservedExactValue::F32(storage.observed_f32_array_element(cell)?),
+                                _=>return None,
+                            };
+                            Some((value,1))
+                        },|storage,cell,ty|Some((int(storage.observed_integer_field(cell,ty)?),1)));
+                    (result,dispatch.take_stop())
+                };
+                if variant!="no_progress" {
+                    let mut state=row(Some(84));
+                    let (result,stop)=run("nav_trace",&mut state,vec![int(82),bool_value(false)]);
+                    assert!(stop.is_none());
+                    let Some((Some(result),_,_,_))=result else { panic!("actual walking route returns a result"); };
+                    assert_eq!(result,bool_value(true));
+                    assert_eq!(state.observed_atom(&decl("nav_count")),Some(int(3)));
+                    for (index,expected) in [nodes[32],if variant=="phone" {nodes[31]} else {nodes[32]}].into_iter().enumerate() {
+                        for (component,coordinate) in expected.into_iter().enumerate() {
+                            assert_eq!(state.observed_f32_array_element(&cell("nav_points",&[index as u64+1,component as u64])),
+                                Some(ExactF32(coordinate.to_bits())));
+                        }
+                    }
+                }
+                let start=code.find("core.require(traced").unwrap();
+                let end=start+code[start..].find(");").unwrap()+1;
+                let site=SourceSpan::new(a.clone(),ByteSpan::new(start as u32,end as u32));
+                take_requirement_results();
+                let mut state=row(Some(84));
+                let unchanged=state.clone();
+                let (result,stop)=run("finish",&mut state,Vec::new());
+                match variant {
+                    "phone"=>{
+                        let (_,trace,_,_)=result.expect("known carry through endpoint requirement");
+                        assert!(stop.is_none());
+                        assert_eq!(trace.unwrap().verified_requirements.unwrap().spans().collect::<Vec<_>>(),[site.clone()]);
+                        assert_eq!(take_requirement_results(),[(site,true)]);
+                    }
+                    "adjacent"=>{
+                        assert!(result.is_none());
+                        assert!(matches!(stop,Some(ProviderStop::RefutedRow{directive,..}) if directive==site));
+                        assert_eq!(take_requirement_results(),[(site,false)]);
+                        assert_eq!(state,unchanged);
+                    }
+                    _=>{
+                        assert!(result.is_none() && stop.is_none());
+                        assert!(take_requirement_results().is_empty());
+                        assert_eq!(state,unchanged);
+                    }
+                }
+                let mut unknown=row(None);
+                let unchanged=unknown.clone();
+                assert!(run("finish",&mut unknown,Vec::new()).0.is_none());
+                assert!(take_requirement_results().is_empty());
+                assert_eq!(unknown,unchanged);
+            }
+        }
+    }
+
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    #[ignore = "requires independently pinned Flight score source"]
+    fn pinned_flight_second_paris_gate_commits_score_and_never_credits_a_miss() {
+        use super::super::checker_flow::{FloatFieldCell, ProjectedStorage, observed_f32_array::Cell, projected_f32::ExactF32};
+        use super::stateful_provider::{ProviderStop, take_requirement_results};
+        use wosy_syntax::SourceSpan;
+        let root=std::path::PathBuf::from(std::env::var_os("WOSY_TEST_AUTHORED_GAME_PAIRS").unwrap()).join("authored/flight/src");
+        let engine=std::fs::read_to_string(root.join("engine.w")).unwrap();
+        let piece=|begin:&str,end:&str| {
+            let start=engine.find(begin).unwrap();
+            &engine[start..start+engine[start..].find(end).unwrap()]
+        };
+        let line=|begin:&str|engine.lines().find(|line|line.starts_with(begin)).unwrap();
+        let header=piece("layout = namespace","host = extern");
+        let shape=piece("struct copy AircraftPose {","struct copy WreckPart");
+        let storage=piece("AircraftPose initial_pose","RenderPose empty_presentation");
+        let definitions=piece("f32(i32) gate_x","unit(f32,f32,f32,f32,i32) service_marks");
+        let original=piece("unit(u64,u64,f32,f32,f32) score_gate","u16(i32) logged_control");
+        assert!(original.contains("Flight gate score must not exceed crossed-gate progress"));
+        let int=|value:i32|ObservedExactValue::Integer(ScalarType::I32,value.into());
+        let float=|value:f32|ExactF32::checked_bits(value.to_bits()).unwrap();
+        let sid=|path:&str|SourceIdentity::new("pinned".into(),"flight".into(),path.into(),"flight-score-control".into());
+        let app=sid("engine.w");
+        let layout=sid("maps/layout.w");
+        let wright=sid("maps/wright.w");
+        let paris=sid("maps/paris.w");
+        for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+            for case in ["hit","overcredit","miss","unknown z"] {
+                let gate=if case=="overcredit" {
+                    original.replacen("ring_score[race]+1","ring_score[race]+2",1)
+                } else { original.to_owned() };
+                assert_eq!(gate!=original,case=="overcredit");
+                let text=format!("%%start\n{header}{shape}{storage}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{definitions}{gate}\n%%end",
+                    line("i32 course ="),line("i32[3] stage_tick"),line("i32[3] next_gate"),line("i32[3] ring_score"),
+                    line("i32 earned_gates"),line("i32 gate_flash ="),line("i32 gate_flash_until"),
+                    line("f32(f32, f32, f32) blend"),line("f32() pickup_x"),line("f32() pickup_z"));
+                let namespace=|alias:&str,target:&SourceIdentity|ScalarNamespaceBinding {binding:alias.into(),target:target.clone(),span:ByteSpan::new(0,0)};
+                let component=|id:&SourceIdentity,deps:Vec<_>|{
+                    let bytes=std::fs::read_to_string(root.join(&id.path)).unwrap();
+                    (declarations(id,&bytes),deps)
+                };
+                let prepared=prepare_checker_project(vec![
+                    (declarations(&app,&text),vec![namespace("layout",&layout),namespace("wright",&wright),namespace("paris",&paris)]),
+                    component(&layout,vec![]),component(&wright,vec![namespace("layout",&layout)]),
+                    component(&paris,vec![namespace("layout",&layout)]),
+                ],vec![layout.clone(),wright.clone(),paris.clone(),app.clone()],ScalarPreparationInputs {target_layout}).unwrap();
+                let (project,calls)=prepared.parts();
+                let module_index=project.modules.iter().position(|module|module.source==app).unwrap();
+                let module=&project.modules[module_index];
+                let target=(module_index,module.items.iter().position(|item|
+                    matches!(item,ScalarItem::Function(f) if f.name=="score_gate")).unwrap());
+                let decl=|name:&str| module.items.iter().find_map(|item|match item {
+                    ScalarItem::Binding(b) if b.name==name=>Some(SourceSpan::new(app.clone(),b.name_span)),_=>None,
+                }).unwrap();
+                let cell=|name:&str,index:u64|Cell{declaration:decl(name),indices:Box::new([index])};
+                let pose=module.structs.iter().find(|structure|structure.name=="AircraftPose").unwrap();
+                let field=|name:&str,index:u64|FloatFieldCell{
+                    declaration:decl("poses"),index:Some(index),structure:pose.id.clone(),
+                    field:pose.fields.iter().position(|entry|entry.name==name).unwrap(),
+                };
+                let mut state=ProjectedStorage::default();
+                state.observe_aggregate(decl("poses"));
+                for (name,value) in [("x",if case=="miss" {50.0} else {5.0}),("y",15.5),("z",168.0)] {
+                    if case!="unknown z" || name!="z" {
+                        state.overwrite_observed_field(field(name,0),float(value)).unwrap();
+                    }
+                }
+                state.overwrite_observed_field(field("z",1),float(321.0)).unwrap();
+                for (name,values) in [("ring_score",[1,8,9]),("next_gate",[1,2,0]),("stage_tick",[600,30,0])] {
+                    state.observe_aggregate(decl(name));
+                    for (index,value) in values.into_iter().enumerate() {
+                        state.overwrite_i32_array_element(cell(name,index as u64),value).unwrap();
+                    }
+                }
+                for (name,value) in [("course",1),("earned_gates",1),("gate_flash",0),("gate_flash_until",0)] {
+                    state.observe_scalar(decl(name),&ScalarType::I32,&value.into());
+                }
+                let before=state.clone();
+                let failure=std::cell::Cell::new(false);
+                let mut dispatch=stateful_provider::Dispatch::default();
+                let mut visits=vec![InitializationVisit::Completed; project.modules.len()];
+                visits[module_index]=InitializationVisit::Started;
+                take_requirement_results();
+                let zero=ObservedExactValue::Integer(ScalarType::U64,0.into());
+                let outcome=stateful_provider::run(project,calls,target,vec![
+                    zero.clone(),zero,ObservedExactValue::F32(float(if case=="miss" {50.0} else {5.0})),
+                    ObservedExactValue::F32(float(15.5)),ObservedExactValue::F32(float(166.0)),
+                ],&mut state,true,&mut dispatch,&HashMap::new(),&visits,false,&failure,
+                    |storage,cell,ty|(*ty==ScalarType::I32).then(||storage.observed_flat_i32(cell)).flatten().map(|value|(int(value),1)),
+                    |_,_,_|None);
+                let receipts=take_requirement_results();
+                match case {
+                    "hit"=>{
+                        assert!(outcome.is_some() && dispatch.take_stop().is_none());
+                        assert!(matches!(receipts.as_slice(),[(_,true)]));
+                        assert_eq!(state.observed_flat_i32(&cell("ring_score",0)),Some(2));
+                        assert_eq!(state.observed_flat_i32(&cell("next_gate",0)),Some(2));
+                        for (name,value) in [("earned_gates",3),("gate_flash",1),("gate_flash_until",643)] {
+                            assert_eq!(state.observed_atom(&decl(name)),Some(int(value)), "{name}");
+                        }
+                        assert_eq!(state.observed_flat_i32(&cell("ring_score",1)),Some(8));
+                        assert_eq!(state.observed_field(&field("z",1)),Some(float(321.0)));
+                    }
+                    "overcredit"=>{
+                        assert!(outcome.is_none() && matches!(dispatch.take_stop(),Some(ProviderStop::RefutedRow {..})));
+                        assert!(matches!(receipts.as_slice(),[(_,false)]));
+                        assert_eq!(state,before,"refutation does not publish writes");
+                    }
+                    "miss"=>{
+                        assert!(outcome.is_some() && dispatch.take_stop().is_none() && receipts.is_empty());
+                        assert_eq!(state,before);
+                    }
+                    _=>{
+                        assert!(outcome.is_none() && dispatch.take_stop().is_none() && receipts.is_empty());
+                        assert_eq!(state,before);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    #[ignore = "requires independently pinned Orbital vault and rail geometry"]
+    fn pinned_orbital_completed_vault_coasts_to_the_real_next_rail() {
+        use super::super::checker_flow::{ProjectedStorage, projected_f32::ExactF32};
+        use super::stateful_provider::{ProviderStop, take_requirement_results};
+        use wosy_syntax::SourceSpan;
+        let root=std::path::PathBuf::from(std::env::var_os("WOSY_TEST_AUTHORED_GAME_PAIRS").unwrap()).join("authored/orbital/src");
+        let engine=std::fs::read_to_string(root.join("engine.w")).unwrap();
+        let station=std::fs::read_to_string(root.join("station.w")).unwrap();
+        let begin=engine.find("            if(phase==1.0){").unwrap();
+        let end=begin+engine[begin..].find("        }else{bail_vault();};").unwrap();
+        let original=&engine[begin..end];
+        assert!(original.contains("completed vault must coast toward the next rail"));
+        let module=source("src/main.w","orbital-vault-directed-state");
+        let companion=source("src/station.w","orbital-vault-directed-state");
+        let wrapper=engine.lines().find(|line|line.starts_with("f32(i32) rail_depth =")).unwrap();
+        let station_depth=station.lines().find(|line|line.starts_with("f32(i32) rail_depth")).unwrap();
+        assert!(station_depth.contains("-1.59")&&station_depth.contains("-3.43"),"{station_depth}");
+        let float=|value:f32|ExactF32::checked_bits(value.to_bits()).unwrap();
+        let int=|value:i32|ObservedExactValue::Integer(ScalarType::I32,value.into());
+        let boolean=ObservedExactValue::Boolean;
+        for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+            for (label,phase) in [("completed",1.0),("reversed",1.0),("still vaulting",0.9),("unknown position",1.0)] {
+                let tail=if label=="reversed" {
+                    original.replacen("{-0.85}else{0.85}","{0.85}else{-0.85}",1)
+                } else { original.to_owned() };
+                assert_eq!(tail!=original,label=="reversed");
+                // This is the actual post-clearance phase branch. The
+                // projected input is independently supplied at that phase;
+                // neither trajectory nor earlier collisions are assumed.
+                let text=format!(r#"%%start
+                    station = namespace demo "src/station.w";
+                    bool vault_active=true; bool vault_route=false;
+                    f32 vault_coast=0.0; i32 mode=2; i32 mark=1;
+                    f32 hold_yaw=0.0; f32 hold_pitch=0.0; f32 body_yaw=0.3; f32 body_pitch=-0.2;
+                    f32 pilot_z=-1.06; f32 pilot_y=9.0; f32 vx=0.0; f32 vy=0.0; f32 vz=0.0;
+                    {wrapper}
+                    unit(f32) complete=fn(phase){{{tail}}};
+                %%end"#);
+                let prepared=prepare_checker_project(vec![
+                    (declarations(&module,&text),vec![ScalarNamespaceBinding {binding:"station".into(),target:companion.clone(),span:ByteSpan::new(0,0)}]),
+                    (declarations(&companion,&format!("%%start\n{station_depth}\n%%end")),Vec::new()),
+                ],vec![companion.clone(),module.clone()],ScalarPreparationInputs {target_layout}).unwrap();
+                let (project,calls)=prepared.parts();
+                let owner=project.modules.iter().position(|item|item.source==module).unwrap();
+                let app=&project.modules[owner];
+                let target=(owner,app.items.iter().position(|item|
+                    matches!(item,ScalarItem::Function(f) if f.name=="complete")).unwrap());
+                let decl=|name:&str| app.items.iter().find_map(|item|match item {
+                    ScalarItem::Binding(b) if b.name==name=>Some(SourceSpan::new(module.clone(),b.name_span)),
+                    _=>None,
+                }).unwrap();
+                let mut state=ProjectedStorage::default();
+                for (name,ty,value) in [("vault_active",ScalarType::Bool,1),("vault_route",ScalarType::Bool,0),
+                    ("mode",ScalarType::I32,2),("mark",ScalarType::I32,1)] {
+                    state.observe_scalar(decl(name),&ty,&value.into());
+                }
+                for (name,value) in [("vault_coast",0.0),("hold_yaw",0.0),("hold_pitch",0.0),
+                    ("body_yaw",0.3),("body_pitch",-0.2),("pilot_z",-1.06),("pilot_y",9.0),("vx",0.0),("vy",0.0),("vz",0.0)] {
+                    if label!="unknown position" || name!="pilot_z" {
+                        state.observe_f32(decl(name),float(value).0);
+                    }
+                }
+                let before=state.clone();
+                let mut visits=vec![InitializationVisit::Completed;project.modules.len()];
+                visits[owner]=InitializationVisit::Started;
+                let mut dispatch=stateful_provider::Dispatch::default();
+                let reached=std::cell::Cell::new(false);
+                take_requirement_results();
+                let outcome=stateful_provider::run(project,calls,target,vec![ObservedExactValue::F32(float(phase))],
+                    &mut state,true,&mut dispatch,&HashMap::new(),&visits,false,&reached,|_,_,_|None,|_,_,_|None);
+                let receipts=take_requirement_results();
+                match label {
+                    "completed"=>{
+                        assert!(outcome.is_some()&&dispatch.take_stop().is_none());
+                        assert!(matches!(receipts.as_slice(),[(_,true)]));
+                        for (name,value) in [("vault_active",boolean(false)),("vault_route",boolean(true)),("mode",int(3)),
+                            ("vz",ObservedExactValue::F32(float(-0.85))),("vy",ObservedExactValue::F32(float(0.80))),
+                            ("pilot_y",ObservedExactValue::F32(float(9.0)))] {
+                            assert_eq!(state.observed_atom(&decl(name)),Some(value),"{name}");
+                        }
+                    }
+                    "reversed"=>{
+                        assert!(outcome.is_none()&&matches!(dispatch.take_stop(),Some(ProviderStop::RefutedRow {..})));
+                        assert!(matches!(receipts.as_slice(),[(_,false)]));
+                        assert_eq!(state,before);
+                    }
+                    "still vaulting"=>{
+                        assert!(outcome.is_some()&&dispatch.take_stop().is_none()&&receipts.is_empty());
+                        assert_eq!(state,before);
+                    }
+                    _=>{
+                        assert!(outcome.is_none()&&dispatch.take_stop().is_none()&&receipts.is_empty());
+                        assert_eq!(state,before);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    #[ignore = "requires independently pinned Pocket terrain/cache source"]
+    fn pinned_pocket_cache_evaluates_real_read_only_height_and_refuses_hypothetical_writes() {
+        use super::super::checker_flow::{ProjectedStorage, observed_f32_array::Cell};
+        use super::stateful_provider::{ProviderStop, take_requirement_results};
+        use wosy_syntax::SourceSpan;
+        let root=std::path::PathBuf::from(std::env::var_os("WOSY_TEST_AUTHORED_GAME_PAIRS").unwrap());
+        let engine=std::fs::read_to_string(root.join("authored/voxel/src/engine.w")).unwrap();
+        let extract=|start:&str,end:&str|{
+            let begin=engine.find(start).unwrap();
+            &engine[begin..begin+engine[begin..].find(end).unwrap()]
+        };
+        let line=|begin:&str|engine.lines().find(|line|line.starts_with(begin)).unwrap();
+        let height=extract("i32(i32, i32) grid_axis","i32(i32, i32, i32) archipelago_passage");
+        let tables=extract("i32[16] blank_column_cache","i32(i32, i32, u64, u64) sampled_height");
+        let original=extract("i32(i32, i32, u64, u64) sampled_height","i32(i32, i32, i32) choose_cave_depth");
+        assert!(original.contains("Pocket cached terrain height must match this seed and coordinate"));
+        // Both coordinates are inside the harbor, >24 from the ocean edge:
+        // the exact integer formula is ridge*(-1)/17 where ridge is 0..15.
+        // Every supported seed should give 0 here, even a fresh seed with a
+        // deliberately non-matching cache entries and nonzero old height.
+        let pair=[
+            ("height",false,true,true,17),
+            ("height",true,true,false,0),
+            ("height",true,false,false,1),
+            ("bad-write",false,true,true,0),
+            ("effectful read",false,true,true,0),
+            ("unknown seed",false,true,true,0),
+        ];
+        let app=source("src/main.w","pinned-pocket-cache-selected");
+        let int=|n:i32|ObservedExactValue::Integer(ScalarType::I32,n.into());
+        let index=|n:u64|ObservedExactValue::Integer(ScalarType::U64,n.into());
+        for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+            for (case,hit,valid,miss_expected,prior_height) in pair {
+                let source_with_control=match case {
+                    "bad-write"=>original.replacen("= archipelago_height(x, z);", "= archipelago_height(x, z) + 1;",1),
+                    "effectful read"=>original.replacen("==archipelago_height(x, z)", "==effectful_read(x, z)",1),
+                    _=>original.to_owned(),
+                };
+                assert_eq!(source_with_control!=original,matches!(case,"bad-write"|"effectful read"));
+                let code=format!(r#"%%start
+                    {}
+                    {} {}
+                    {} {}
+                    {height}{tables}
+                    i32 unrelated=7;
+                    i32(i32,i32) effectful_read=fn(x,z){{ unrelated=11; archipelago_height(x,z) }};
+                    {source_with_control}
+                %%end"#,line("i32 world_seed ="),line("i32() adventure_min"),line("i32() adventure_max"),
+                    line("i32(i32, i32) min_i"),line("i32(i32, i32) max_i"));
+                let prepared=prepare_checker_project(vec![(declarations(&app,&code),Vec::new())],
+                    vec![app.clone()],ScalarPreparationInputs{target_layout}).unwrap();
+                let (project,calls)=prepared.parts();
+                let module=&project.modules[0];
+                let target=(0,module.items.iter().position(|item|
+                    matches!(item,ScalarItem::Function(f) if f.name=="sampled_height")).unwrap());
+                let decl=|name:&str|module.items.iter().find_map(|item|match item {
+                    ScalarItem::Binding(binding) if binding.name==name=>Some(SourceSpan::new(app.clone(),binding.name_span)),
+                    _=>None,
+                }).unwrap();
+                let cell=|name:&str,col:u64|Cell{declaration:decl(name),indices:Box::new([2,col])};
+                let mut state=ProjectedStorage::default();
+                if case!="unknown seed" { state.observe_scalar(decl("world_seed"),&ScalarType::I32,&471.into()); }
+                state.observe_scalar(decl("unrelated"),&ScalarType::I32,&7.into());
+                for (name,current) in [("cache_x",0),("cache_z",0),("cache_seed",if hit {471}else{470}),
+                    ("cache_height",prior_height),("cache_passage",12)] {
+                    state.observe_aggregate(decl(name));
+                    state.overwrite_i32_array_element(cell(name,3),current).unwrap();
+                    state.overwrite_i32_array_element(cell(name,4),88).unwrap();
+                }
+                let before=state.clone();
+                let mut dispatch=stateful_provider::Dispatch::default();
+                take_requirement_results();
+                let outcome=stateful_provider::run(project,calls,target,vec![int(0),int(0),index(3),index(2)],
+                    &mut state,true,&mut dispatch,&HashMap::new(),&[InitializationVisit::Started],false,
+                    &std::cell::Cell::new(false),|storage,cell,ty| {
+                        if *ty!=ScalarType::I32 { return None; }
+                        Some((int(storage.observed_i32_array_element(cell)?),1))
+                    },|_,_,_|None);
+                let receipts=take_requirement_results();
+                match (case,valid) {
+                    ("height",true)=>{
+                        let Some((Some(answer), Some(history), _, _))=outcome else { panic!("actual cached height and its history return"); };
+                        assert_eq!(answer,int(0));
+                        let operand_text="==archipelago_height(x, z)";
+                        let predicate=code.find(operand_text).unwrap();
+                        let forbidden=ByteSpan::new((predicate+2) as u32,(predicate+operand_text.len()) as u32);
+                        assert!(!history.root.iter().any(|step| matches!(
+                            step,ordered_float_prefix::ObservedStep::Call {site,..} if site.range==forbidden
+                        )),"hypothetical terrain lookup is never an actual runtime call receipt");
+                        assert!(dispatch.take_stop().is_none()&&matches!(receipts.as_slice(),[(_,true)]));
+                        assert_eq!(state.observed_i32_array_element(&cell("cache_seed",3)),Some(471));
+                        assert_eq!(state.observed_i32_array_element(&cell("cache_height",3)),Some(0));
+                        assert_eq!(state.observed_i32_array_element(&cell("cache_passage",3)),Some(if miss_expected {-1}else{12}));
+                        if hit { assert_eq!(state,before); }
+                    }
+                    ("height",false)|("bad-write",_)=>{
+                        assert!(outcome.is_none()&&matches!(dispatch.take_stop(),Some(ProviderStop::RefutedRow {..})));
+                        assert!(matches!(receipts.as_slice(),[(_,false)]));
+                        assert_eq!(state,before,"failed proof cannot publish cache writes");
+                    }
+                    _=>{
+                        assert!(outcome.is_none()&&dispatch.take_stop().is_none()&&receipts.is_empty());
+                        assert_eq!(state,before,"unknown seed and hypothetical write cannot publish any state");
+                    }
+                }
+                assert_eq!(state.observed_i32_array_element(&cell("cache_seed",4)),Some(88));
+                assert_eq!(state.observed_atom(&decl("unrelated")),Some(int(7)));
+            }
+        }
+    }
+
 }

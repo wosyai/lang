@@ -21,7 +21,7 @@ impl Place {
         use super::super::reference::NamedPlaceRootIdentity;
         let st = &body.structure;
         if st.checked_types.places.get(&site)? != ty { return None; }
-        if let Some(field) = st.projected_place_fields.get(&site).filter(|_| matches!(ty,ScalarType::I32|ScalarType::U8)) {
+        if let Some(field) = st.projected_place_fields.get(&site).filter(|_| matches!(ty,ScalarType::I32|ScalarType::U8|ScalarType::F32)) {
             let OccurrenceNode::Place(base) = *st.edges.get(&(OccurrenceParent::Place(site),OccurrenceEdge::PlaceBase))? else { return None; };
             let base_ty = st.checked_types.places.get(&base)?;
             if *base_ty != ScalarType::Struct(field.structure.clone()) { return None; }
@@ -31,7 +31,10 @@ impl Place {
                 let checked=observed_f32_array::typed_provider_place(body,base,base_ty)?;
                 (checked.declaration,checked.selectors)
             };
-            return (&declaration.source==owner).then(|| Self { declaration:declaration.clone(), selectors, ty:ty.clone(),field:Some(field.clone()) });
+            // Observed float field keys distinguish a scalar from exactly one
+            // array axis. Never flatten other aggregate shapes into that key.
+            return (&declaration.source==owner && (*ty!=ScalarType::F32 || selectors.len()<=1))
+                .then(|| Self { declaration:declaration.clone(), selectors, ty:ty.clone(),field:Some(field.clone()) });
         }
         let checked=observed_f32_array::typed_provider_place(body,site,ty)?;
         if !matches!(ty,ScalarType::I32|ScalarType::F32|ScalarType::F64|ScalarType::U16|ScalarType::U8) || &checked.declaration.source!=owner { return None; }
@@ -56,6 +59,7 @@ struct Activation {
     target: PreparedCallable,
     slots: HashMap<ReferenceBindingId,ExactValue>,
     rank: Option<usize>,
+    counter_entry: Option<(i32,i32)>,
     value_base: usize,
     entered_at: Option<SourceSpan>,
 }
@@ -118,7 +122,9 @@ fn direct_symbol<'a>(project:&'a ScalarProject,calls:&'a ProjectCallSiteResults,
     let body=calls.function_body(target.0,target.1,None)?;
     if !function.generic_parameters.is_empty() || !body.arms.is_empty() || !body.callable_escapes.is_empty()
         || body.contextual_formal().is_some() || !body.allocation_length_calls.is_empty()
-        || (has_callable_obligations(body) && !supports_observed_requirements(body,|_,_|true))
+        || (has_callable_obligations(body) && !(supports_observed_requirements(body,|_,_|true)
+            || (matches!(body.boundary.results.as_slice(), [result] if result.ty==ScalarType::I32)
+                && has_supported_observed_requirements(body,|indexed,_|indexed))))
     { return None; }
     let [return_slot]=body.boundary.results.as_slice() else { return None; };
     Some((function,body,return_slot.ty.clone()))
@@ -160,25 +166,51 @@ fn requirement_condition(body:&FunctionCallSites,at:OccurrenceOrdinal) -> Option
         } else if let Some((left,_,right))=st.prepared_range_binary.get(&at) {
             if !matches!(ty,ScalarType::Bool|ScalarType::I32) { return None; }
             pending.extend([*right,*left]);
+        } else if let Some((left,_,right))=st.projected_f32_comparisons.get(&at).or_else(||st.projected_f32_math.get(&at)) {
+            if !matches!(ty,ScalarType::Bool|ScalarType::F32) { return None; }
+            pending.extend([*right,*left]);
+        } else if let Some(leaf)=st.observed_f32_negations.get(&at) {
+            if *ty!=ScalarType::F32 { return None; }
+            pending.push(*leaf);
         } else if let Some(leaf)=st.observed_bool_negations.get(&at) {
             if *ty!=ScalarType::Bool { return None; }
             pending.push(*leaf);
         } else if let Some(identity)=body.prepared_plain_name(at) {
-            if !matches!(ty,ScalarType::Bool|ScalarType::I32) { return None; }
+            if !matches!(ty,ScalarType::Bool|ScalarType::I32|ScalarType::F32) { return None; }
             module_state |= matches!(identity,PlainNameIdentity::ModuleValue(_));
+        } else if st.projected_f32_literals.contains_key(&at) {
+            if *ty!=ScalarType::F32 { return None; }
         } else if st.prepared_range_literals.contains_key(&at) || st.observed_bool_literals.contains_key(&at) {
             if !matches!(ty,ScalarType::Bool|ScalarType::I32) { return None; }
         } else if let Some(OccurrenceNode::Place(place))=st.edges.get(&(OccurrenceParent::Expression(at),OccurrenceEdge::ExpressionPlace)) {
             if *ty!=ScalarType::I32 { return None; }
             observed_f32_array::typed_place(body,*place,&ScalarType::I32)?;
             indexed=true;
+        } else if *ty==ScalarType::I32 && st.checker_direct_targets.contains_key(&at) {
+            // The expression can only enter an authenticated same-module
+            // scalar helper. The interpreter separately enforces a
+            // read-only lane throughout the executed nested predicate.
+            let signature=body.checked_call_signatures.get(&at)?;
+            if !matches!(signature.outputs.outputs.as_slice(),[output] if output.ty==ScalarType::I32)
+                || !signature.parameters.iter().all(|parameter|*parameter==ScalarType::I32)
+            { return None; }
+            for position in 0..signature.parameters.len() {
+                let OccurrenceNode::Expression(arg)=st.edges.get(&(
+                    OccurrenceParent::Expression(at),OccurrenceEdge::CallArgument(position)))?
+                    else { return None; };
+                pending.push(*arg);
+            }
         } else { return None; }
     }
     Some((*condition,indexed,module_state))
 }
 
 fn supports_observed_requirements(body:&FunctionCallSites,projection:impl Fn(bool,bool)->bool) -> bool {
-    body.checker_returns_unit() && body.arms.is_empty() && !body.structure.checker_directives.is_empty()
+    body.checker_returns_unit() && has_supported_observed_requirements(body,projection)
+}
+
+fn has_supported_observed_requirements(body:&FunctionCallSites,projection:impl Fn(bool,bool)->bool) -> bool {
+    body.arms.is_empty() && !body.structure.checker_directives.is_empty()
         && body.structure.checker_directives.keys().all(|&site|requirement_condition(body,site)
             .is_some_and(|(_,indexed,module_state)|projection(indexed,module_state)))
 }
@@ -295,6 +327,72 @@ pub(super) fn advancing_range_plan(body:&FunctionCallSites,target:PreparedCallab
         cursor=parent;
     }
     None
+}
+
+/// A directly recursive Bool provider may consume a currently observed
+/// module counter. Every prepared self-edge must lie in the negative arm of
+/// an actual upper-bound comparison. The concrete rank is checked at every
+/// executed edge, so a missing counter value or unobserved write cannot
+/// admit recursion. This is not a guessed syntactic effect certificate.
+struct ModuleCounterRank {
+    counter: SourceSpan,
+    limit: SourceSpan,
+    reserve: i32,
+}
+
+impl ModuleCounterRank {
+    fn plan(body:&FunctionCallSites,target:PreparedCallable,owner:&SourceIdentity) -> Option<Self> {
+        if body.boundary.results.len()!=1 || body.boundary.results.first()?.ty!=ScalarType::Bool { return None; }
+        let st=&body.structure;
+        let mut self_sites=st.checker_direct_targets.iter().filter_map(|(&site,&child)| (child==target).then_some(site)).peekable();
+        self_sites.peek()?;
+        let parents=super::range_envelopes::occurrence_parents(body)?;
+        let state=|at| match body.prepared_plain_name(at)? {
+            PlainNameIdentity::ModuleValue(declaration)
+                if &declaration.source==owner && st.checked_types.expressions.get(&at)==Some(&ScalarType::I32)=>Some(declaration),
+            _=>None,
+        };
+        let bound=|condition| {
+            let (left,BinaryOperator::Greater,right)=st.prepared_range_binary.get(&condition)? else { return None; };
+            let counter=state(*left)?;
+            let (limit,BinaryOperator::Subtract,reserve)=st.prepared_range_binary.get(right)? else { return None; };
+            let limit=state(*limit)?;
+            let reserve=i32::try_from(st.prepared_range_literals.get(reserve)?).ok()?;
+            if counter==limit || reserve<0 || st.checked_types.expressions.get(right)!=Some(&ScalarType::I32) { return None; }
+            Some(Self {counter:counter.clone(),limit:limit.clone(),reserve})
+        };
+        let mut overall:Option<Self>=None;
+        for site in self_sites {
+            let mut cursor=OccurrenceParent::Expression(site);
+            let mut here=None;
+            while cursor!=OccurrenceParent::Block(st.root) {
+                let &(parent,edge)=parents.get(&cursor)?;
+                if let (OccurrenceParent::Expression(at),OccurrenceEdge::ElseBranch)=(parent,edge) {
+                    if let Some(ConditionalRegion::Value {condition,..})=body.conditionals.get(&at) {
+                        if let Some(rank)=bound(*condition) { here=Some(rank); break; }
+                    }
+                }
+                cursor=parent;
+            }
+            let here=here?;
+            if let Some(previous)=&overall {
+                if previous.counter!=here.counter || previous.limit!=here.limit || previous.reserve!=here.reserve { return None; }
+            } else { overall=Some(here); }
+        }
+        overall
+    }
+
+    fn observed(&self,storage:&ProjectedStorage)->Option<(i32,i32)> {
+        let counter=rank_value(&storage.observed_atom(&self.counter)?)?;
+        let bound=rank_value(&storage.observed_atom(&self.limit)?)?.checked_sub(self.reserve)?;
+        Some((counter,bound))
+    }
+
+    fn decreases(&self,entry:Option<(i32,i32)>,storage:&ProjectedStorage)->Option<()> {
+        let (before,bound)=entry?;
+        let (after,new_bound)=self.observed(storage)?;
+        (before<=bound && bound==new_bound && after>before).then_some(())
+    }
 }
 
 impl RangeRank {
@@ -618,6 +716,7 @@ pub(super) struct Dispatch<'a> {
     pure_plans:HashMap<PreparedCallable,Option<(ordered_float_prefix::PrefixCertificate,ordered_float_prefix::FunctionEffects)>>,
     latest_pure:HashMap<PreparedCallable,(Vec<u32>,ExactValue,Option<Rc<ObservedTrace>>)>,
     range_ranks:HashMap<PreparedCallable,Option<RangeRank>>,
+    counter_ranks:HashMap<PreparedCallable,Option<ModuleCounterRank>>,
     requirement_conditions:HashMap<(PreparedCallable,OccurrenceOrdinal),Option<OccurrenceOrdinal>>,
 }
 
@@ -690,6 +789,7 @@ pub(super) fn run<'a>(
     let mut tasks=Vec::new();
     let mut work=0usize;
     let mut verified_prefix = Vec::new();
+    let mut evaluating_requirement = false;
     let mut traces=trace.then(|| vec![Vec::new()]);
     let mut segments=Vec::new();
     let get_symbol=|table:&mut HashMap<_,_>,target| -> Option<_> {
@@ -699,15 +799,17 @@ pub(super) fn run<'a>(
             Entry::Occupied(slot)=>Some(slot.get().clone()),
         }
     };
-    fn enter(body:&FunctionCallSites,target:PreparedCallable,args:Vec<ExactValue>,rank:Option<usize>,value_base:usize,entered_at:Option<SourceSpan>) -> Option<Activation> {
+    fn enter(body:&FunctionCallSites,target:PreparedCallable,args:Vec<ExactValue>,rank:Option<usize>,counter_entry:Option<(i32,i32)>,value_base:usize,entered_at:Option<SourceSpan>) -> Option<Activation> {
         let ids=body.boundary.checker_parameter_bindings.as_ref()?;
         if ids.len()!=args.len() || args.len()!=body.boundary.parameters.len()
             || !body.boundary.parameters.iter().map(|p| p.ty.clone()).eq(args.iter().map(ExactValue::ty))
         { return None; }
-        Some(Activation { target, slots:ids.iter().cloned().zip(args).collect(),rank,value_base,entered_at })
+        Some(Activation { target, slots:ids.iter().cloned().zip(args).collect(),rank,counter_entry,value_base,entered_at })
     }
     let (_,body,ret)=get_symbol(&mut dispatch.declarations,target)?;
-    stack.push(enter(body,target,args,None,0,None)?);
+    let counter_entry=dispatch.counter_ranks.entry(target).or_insert_with(||
+        ModuleCounterRank::plan(body,target,&project.modules[target.0].source)).as_ref().and_then(|rank|rank.observed(storage));
+    stack.push(enter(body,target,args,None,counter_entry,0,None)?);
     active.insert(target);
     let output=if ret==ScalarType::Unit { Output::Unit } else { Output::Scalar };
     tasks.extend([Task::Finish(None,ret),Task::Block(body.structure.root,0,output)]);
@@ -750,8 +852,10 @@ pub(super) fn run<'a>(
                     }
                     BlockItemKind::Evaluation { expression } => {
                         if st.checker_directives.contains_key(expression) {
+                            if evaluating_requirement { return None; }
                             let condition=(*dispatch.requirement_conditions.entry((frame.target,*expression))
                                 .or_insert_with(|| requirement_condition(body,*expression).map(|(condition,_,_)| condition)))?;
+                            evaluating_requirement=true;
                             tasks.extend([Task::DropUnit,Task::Requirement(*expression),Task::Eval(condition)]);
                         } else {
                             let ty=st.checked_types.expressions.get(expression)?;
@@ -806,6 +910,7 @@ pub(super) fn run<'a>(
                     OccurrenceParent::Expression(at), OccurrenceEdge::BlockBody,
                 )) {
                     if let Some(mut pending) = pending_external_call(body, owner, *block, frame, storage) {
+                        if evaluating_requirement { return None; }
                         pending.invocation.extend(stack.iter().filter_map(|activation| activation.entered_at.clone()));
                         pending.verified_prefix = VerifiedRequirePrefix::seal(project, verified_prefix)?;
                         dispatch.stop = Some(ProviderStop::External(pending));
@@ -875,13 +980,22 @@ pub(super) fn run<'a>(
                 let indices=args.into_iter().map(scalar).collect::<Option<_>>()?;
                 let cell=place.cell(indices)?;
                 let (value,cost)=if let Some(field)=place.field {
-                    let cell=super::super::checker_flow::IntegerFieldCell { cell, structure:field.structure,field:field.index };
-                    read_integer_field(storage,&cell,&place.ty)?
+                    if place.ty==ScalarType::F32 {
+                        let index=match cell.indices.as_ref() { []=>None,[index]=>Some(*index),_=>return None };
+                        let field=super::super::checker_flow::FloatFieldCell {
+                            declaration:cell.declaration, index, structure:field.structure,field:field.index,
+                        };
+                        (ExactValue::F32(storage.observed_field(&field)?),1)
+                    } else {
+                        let cell=super::super::checker_flow::IntegerFieldCell { cell, structure:field.structure,field:field.index };
+                        read_integer_field(storage,&cell,&place.ty)?
+                    }
                 } else { read_array(storage,&cell,&place.ty)? };
                 charge_call_work(&mut work,cost)?;
                 values.push(ResultValue::Scalar(value));
             }
             Task::WritePlace(place) => {
+                if evaluating_requirement { return None; }
                 let rhs=scalar(values.pop()?)?;
                 charge_call_work(&mut work,place.selectors.len())?;
                 tasks.push(Task::Write(place.clone(),rhs));
@@ -935,6 +1049,8 @@ pub(super) fn run<'a>(
                 values.push(ResultValue::Scalar(ExactValue::Integer(ty,value)));
             }
             Task::Requirement(site) => {
+                if !evaluating_requirement { return None; }
+                evaluating_requirement=false;
                 reached_requirement.set(true);
                 let ExactValue::Boolean(accepted)=scalar(values.pop()?)? else { return None; };
                 #[cfg(test)]
@@ -974,7 +1090,7 @@ pub(super) fn run<'a>(
             }
             Task::Branch(at,yes,no,output) => {
                 let ExactValue::Boolean(accepted)=scalar(values.pop()?)? else { return None; };
-                if let Some(trace)=&mut traces {
+                if let Some(trace)=traces.as_mut().filter(|_|!evaluating_requirement) {
                     charge_call_work(&mut work,1)?;
                     trace.last_mut()?.push(ObservedStep::Branch {site:span(at)?,accepted});
                 }
@@ -984,7 +1100,7 @@ pub(super) fn run<'a>(
             }
             Task::Short(at,conjunction,right) => {
                 let ExactValue::Boolean(left)=scalar(values.pop()?)? else { return None; };
-                if let Some(trace)=&mut traces {
+                if let Some(trace)=traces.as_mut().filter(|_|!evaluating_requirement) {
                     charge_call_work(&mut work,1)?;
                     trace.last_mut()?.push(ObservedStep::Branch {site:span(at)?,accepted:left});
                 }
@@ -1042,6 +1158,7 @@ pub(super) fn run<'a>(
                     continue;
                 }
                 let child=authenticate_prepared_direct_edge(project,calls,frame.target.0,body,site,signature)?;
+                if evaluating_requirement && child.0!=frame.target.0 { return None; }
                 if child.0!=frame.target.0 && !completed_namespace_owner(owner,&project.modules.get(child.0)?.source,child.0,Some(visits)) {
                     return None;
                 }
@@ -1059,12 +1176,12 @@ pub(super) fn run<'a>(
                     charge_call_work(&mut work,n)?;
                     let bits=args.iter().map(|value| match value { ExactValue::F32(v)=>Some(v.0),_=>None })
                         .collect::<Option<Vec<_>>>()?;
-                    let cached=dispatch.latest_pure.get(&child).filter(|(key,_,_)| key==&bits)
+                    let cached=dispatch.latest_pure.get(&child).filter(|(key,_,_)| !evaluating_requirement && key==&bits)
                         .map(|(_,value,trace)| (value.clone(),trace.clone()));
                     let (value,inner)=if let Some(cached)=cached { cached } else {
                         let locals=function.formals.iter().zip(args).map(|((id,_),value)| (id.clone(),value)).collect();
                         let (mut returned,inner)=ordered_float_prefix::evaluate_observed_prefix(plan,Some(function),locals,
-                            |_,_,_| None,trace,&mut work,|func,at| {
+                            |_,_,_| None,trace && !evaluating_requirement,&mut work,|func,at| {
                                 if func.0!=child.0 { return None; }
                                 let owner_body=calls.function_body(func.0,func.1,None)?;
                                 let source=&project.modules.get(func.0)?.source;
@@ -1073,7 +1190,9 @@ pub(super) fn run<'a>(
                         if returned.len()!=1 { return None; }
                         let value=returned.pop()?;
                         let inner=inner.map(Rc::new);
-                        dispatch.latest_pure.insert(child,(bits,value.clone(),inner.clone()));
+                        if !evaluating_requirement {
+                            dispatch.latest_pure.insert(child,(bits,value.clone(),inner.clone()));
+                        }
                         (value,inner)
                     };
                     if value.ty()!=out.ty { return None; }
@@ -1108,6 +1227,11 @@ pub(super) fn run<'a>(
                     if let Some(rank)=advancing {
                         rank.decreases(&frame.slots,bindings,&args)?;
                         None
+                    } else if let Some(rank)=dispatch.counter_ranks.entry(child)
+                        .or_insert_with(||ModuleCounterRank::plan(body,child,owner)).as_ref()
+                    {
+                        rank.decreases(frame.counter_entry,storage)?;
+                        None
                     } else {
                     if out.ty==ScalarType::Unit || !matches!(tasks.last(),Some(Task::Finish(..))) { return None; }
                     let use_rank=|slot| -> Option<usize> {
@@ -1129,7 +1253,10 @@ pub(super) fn run<'a>(
                 let entered=span(site)?;
                 tasks.extend([Task::Finish(Some(entered.clone()),result),Task::Block(callee.structure.root,0,output)]);
                 charge_call_work(&mut work,n)?;
-                stack.push(enter(callee,child,args,rank,values.len(),Some(entered))?);
+                let counter_entry=dispatch.counter_ranks.entry(child).or_insert_with(||
+                    ModuleCounterRank::plan(callee,child,&project.modules[child.0].source))
+                    .as_ref().and_then(|rank|rank.observed(storage));
+                stack.push(enter(callee,child,args,rank,counter_entry,values.len(),Some(entered))?);
             }
             Task::Finish(site,ty) => {
                 if values.len()!=frame.value_base.checked_add(1)? { return None; }
@@ -1142,6 +1269,9 @@ pub(super) fn run<'a>(
                 if stack.last().is_none_or(|parent| parent.target!=closed.target) { active.remove(&closed.target); }
                 if let (Some(site),Some(traces))=(site,&mut traces) {
                     let trace=traces.pop()?;
+                    // Requirement evaluation is hypothetical. Its typed
+                    // read-only calls cannot become actual call history.
+                    if evaluating_requirement { continue; }
                     charge_call_work(&mut work,trace.len().saturating_add(1))?;
                     let nested=segments.len();
                     segments.push(trace);

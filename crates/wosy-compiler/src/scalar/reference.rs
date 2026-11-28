@@ -12590,7 +12590,7 @@ fn is_candidate_observed_requirement_predicate(root:&ScalarExpression,
     let mut pending=vec![root];
     while let Some(node)=pending.pop() {
         match node {
-            ScalarExpression::Boolean {..}|ScalarExpression::Integer {..}=>{}
+            ScalarExpression::Boolean {..}|ScalarExpression::Integer {..}|ScalarExpression::Float {..}=>{}
             ScalarExpression::Name {name,..}=>uses_storage |= is_module_value(name),
             ScalarExpression::Binary {operator,left,right,..} if matches!(operator,
                 BinaryOperator::And|BinaryOperator::Or|BinaryOperator::Equal|BinaryOperator::NotEqual
@@ -12599,6 +12599,7 @@ fn is_candidate_observed_requirement_predicate(root:&ScalarExpression,
                 pending.extend([right.as_ref(),left.as_ref()]),
             ScalarExpression::Unary {operator,operand,..} if matches!(operator,super::UnaryOperator::LogicalNot|super::UnaryOperator::Negate)=>
                 pending.push(operand),
+            ScalarExpression::Call {receiver:None,arguments,..}=>pending.extend(arguments.iter()),
             ScalarExpression::IndexedRead {place,..}=>{
                 let mut cursor=place;
                 while let super::ScalarPlace::Index {base,index,..}=cursor {
