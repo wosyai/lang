@@ -517,7 +517,7 @@ impl PreparedScalarProject {
             return finish_project_validation(self.project, &self.calls);
         }
         let results = reference::analyze_project_references_with_call_points(&self.project.modules, &self.calls,
-            reference::ReferenceCapture { call_points: false, private_runtime_reads: true });
+            reference::ReferenceCapture { call_points: false, private_runtime_reads: true, ..Default::default() });
         let (_, pending_errors) = results.finalize_private_runtime_reads(&self.project, &self.calls, true, false);
         let mut errors = results.install(&mut self.project.modules);
         errors.extend(pending_errors);
@@ -642,26 +642,27 @@ impl<'a> ScalarBuildValidation<'a> {
     }
 
     pub(crate) fn closed_projected_owner(
-        &self, module: usize, item: usize, nodes: &control::CallableBodyCallNodes<'_>,
+        &self, module: usize, item: usize, arm: Option<usize>, nodes: &control::CallableBodyCallNodes<'_>,
     ) -> Option<control::ClosedProjectedOwner> {
         if !self.diagnostics.is_empty() || self.prepared.checked_access().is_none() {
             return None;
         }
         let ScalarItem::Function(function) = self.prepared.project.modules.get(module)?.items.get(item)? else { return None; };
+        let function = match arm { Some(i) => function.overload_arms.get(i)?, None => function };
         if function.body.unsafe_context || !function.generic_parameters.is_empty() || !function.overload_arms.is_empty()
-            || !nodes.belongs_to(self.prepared.calls.function_body(module, item, None)?, &function.body)
+            || !nodes.belongs_to(self.prepared.calls.function_body(module, item, arm)?, &function.body)
         { return None; }
         let ScalarType::Callable { outputs, .. } = &function.signature else { return None; };
         let [output] = outputs.outputs.as_slice() else { return None; };
         let unit = output.ty == ScalarType::Unit;
         if !unit && !reference::aggregate::ordinary_value(&output.ty) { return None; }
-        if let Some(owner) = self.private_runtime_reads.projected.get(&(module, item, None)) {
+        if let Some(owner) = self.private_runtime_reads.projected.get(&(module, item, arm)) {
             return Some(owner.clone());
         }
-        let facts = self.results.callable_point_facts(module, item, None)?;
+        let facts = self.results.callable_point_facts(module, item, arm)?;
         let access = facts.projected_array_accesses.values().next()?;
         let lanes = projected_fields(&self.prepared.project, &access.field)?;
-        let extents = self.results.projected_array_extents(module, item, None)?;
+        let extents = self.results.projected_array_extents(module, item, arm)?;
         if unit { extents.closed_owners(&lanes, HashMap::new()) }
         else { extents.closed_plain_scalar_owner(&lanes) }
     }
@@ -737,7 +738,7 @@ fn analyze_scalar_build_mode(
     let results = reference::analyze_project_references_with_call_points(
         &prepared.project.modules,
         &prepared.calls,
-        reference::ReferenceCapture { call_points: true, private_runtime_reads: prepared.checked_access.is_some() },
+        reference::ReferenceCapture { call_points: true, private_runtime_reads: prepared.checked_access.is_some(), projected_owners: prepared.checked_access.is_some() },
     );
     let (private_runtime_reads, pending_errors) = results.finalize_private_runtime_reads(
         &prepared.project, &prepared.calls, prepared.checked_access.is_some(), projected_owners,

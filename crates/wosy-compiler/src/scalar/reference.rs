@@ -408,6 +408,7 @@ const MAX_JOINED_REBORROW_ALIASES: usize = 8;
 pub(super) struct ReferenceFlowBuilder<'a> {
     capture_call_points: bool,
     capture_private_runtime_reads: bool,
+    capture_projected_owners: bool,
     capture_private_scalar_tail: bool,
     private_scalar_tail_active: bool,
     root_return_points: std::ops::Range<usize>,
@@ -554,6 +555,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
         Self {
             capture_call_points: false,
             capture_private_runtime_reads: false,
+            capture_projected_owners: false,
             // Store only exact CFG call ordinals during the traversal already
             // required for this body. The typed proof is built on demand.
             capture_private_scalar_tail: super::typecheck::is_module_private_name(&function.name)
@@ -3986,7 +3988,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
     fn record_projected_array_access(
         &mut self, point: CfgPointId, ordinal: OccurrenceOrdinal, store_rhs: Option<CfgPointId>,
     ) {
-        if !self.capture_call_points || !self.capture_private_runtime_reads { return; }
+        if !self.capture_call_points || !self.capture_projected_owners { return; }
         // Both CFG producers already own the canonical place. Borrow it
         // only after entering capture; no second projection tree is built.
         let place = match (&self.cfg.points[point.0].kind, store_rhs) {
@@ -6553,7 +6555,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 }
             }
         }
-        if binding.is_allocation && self.capture_call_points && self.capture_private_runtime_reads
+        if binding.is_allocation && self.capture_call_points && self.capture_projected_owners
             && position.block == calls.structure.root && position.item == 0
             && !block.unsafe_context && self.generic_parameters.is_empty()
             && matches!(&receiver.ty, ScalarType::RuntimeArray { element, .. } if aggregate::ordinary_value(element))
@@ -6574,7 +6576,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             })();
             self.proof_points.standard_projected_birth = eligible;
         }
-        if self.capture_call_points && self.capture_private_runtime_reads
+        if self.capture_call_points && self.capture_projected_owners
             && matches!(&receiver.ty, ScalarType::RuntimeArray { .. })
         {
             if let (Some((source, field)), Some(bind)) = (
@@ -17982,6 +17984,7 @@ impl MixedReceiptPlan<'_> {
 pub(super) struct ReferenceCapture {
     pub(super) call_points: bool,
     pub(super) private_runtime_reads: bool,
+    pub(super) projected_owners: bool,
 }
 
 struct MixedReceiptCohort {
@@ -18090,7 +18093,7 @@ fn derive_module_reference_origins(
     structs: &[ScalarStruct], enums: &[ScalarEnum], capture_call_points: bool,
 ) -> (Vec<(usize, FunctionReferenceResult)>, Vec<ReferenceAnalysisError>) {
     let mut targets = HashMap::new();
-    let capture = ReferenceCapture { call_points: capture_call_points, private_runtime_reads: false };
+    let capture = ReferenceCapture { call_points: capture_call_points, ..Default::default() };
     let (mut updates, mut errors, cohort) =
         derive_module_reference_cohort(source, items, call_sites, structs, enums, capture, &mut targets, |_| {});
     if errors.is_empty() {
@@ -19396,6 +19399,7 @@ impl FunctionReferenceResult {
         }
         let mut builder = ReferenceFlowBuilder::new(source, function, module_names, sites, structs, enums);
         builder.capture_call_points = capture.call_points;
+        builder.capture_projected_owners = capture.projected_owners && function.generic_parameters.is_empty();
         builder.capture_private_runtime_reads = capture.private_runtime_reads && function.overload_arms.is_empty();
         builder.mixed_owners = Some(owners);
         builder.aggregate_facts.multi_forwarder = owners.is_multi_forwarder(source, &function.name_span);
@@ -19629,6 +19633,7 @@ fn derive_function_reference_result(
     let mut builder =
         ReferenceFlowBuilder::new(source, function, module_names, call_sites, structs, enums);
     builder.capture_call_points = capture.call_points;
+    builder.capture_projected_owners = capture.projected_owners && function.generic_parameters.is_empty();
     builder.capture_private_runtime_reads = capture.private_runtime_reads;
     builder.shared_scalar_read_effects = effects;
     let (cfg, current_errors, proof_points, aggregate, checked_contract_returns) =
@@ -20548,7 +20553,7 @@ unit(bool,u64,u64,u64) inspect = fn(change, first, second, index) {{
                 let ScalarItem::Function(function) = &prepared.project().modules[0].items[item] else { unreachable!(); };
                 let nodes = checked.bind_original_project_body(0, item, function).expect("canonical body");
                 let handoff = checked.projected_checked_index_body(0, item, &nodes).expect("typed helper handoff");
-                let closed = checked.closed_projected_owner(0, item, &nodes);
+                let closed = checked.closed_projected_owner(0, item, None, &nodes);
                 assert_eq!(closed.is_some(), !barrier, "only the closed lifetime can select lowering");
                 if let Some(closed) = closed {
                     assert_eq!(closed.bindings.len(), if staged { 4 } else { 3 });
@@ -20590,8 +20595,8 @@ unit(bool,u64,u64,u64) inspect = fn(change, first, second, index) {{
                 // Run the identical typed body through the ordinary capture
                 // modes and assert that the projected handoff is not enrolled.
                 for capture in [
-                    ReferenceCapture { call_points: false, private_runtime_reads: true },
-                    ReferenceCapture { call_points: true, private_runtime_reads: false },
+                    ReferenceCapture { call_points: false, private_runtime_reads: true, ..Default::default() },
+                    ReferenceCapture { call_points: true, ..Default::default() },
                 ] {
                     let module = &prepared.project().modules[0];
                     let ScalarItem::Function(function) = &module.items[item] else { unreachable!(); };

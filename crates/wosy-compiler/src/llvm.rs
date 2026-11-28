@@ -1853,7 +1853,7 @@ fn emit_project_llvm<'a>(
                         name,
                         *item,
                         *arm,
-                        false,
+                        matches!(function, std::borrow::Cow::Borrowed(_)),
                     )
                 }),
         )
@@ -1866,10 +1866,10 @@ fn emit_project_llvm<'a>(
         };
         let aggregate = aggregates.body(ordinal, item, arm);
         let projected = match (project_build, nodes.as_ref()) {
-            (Some(build), Some(nodes)) if original && arm.is_none() && build.projected_owner_lowering_enabled()
+            (Some(build), Some(nodes)) if original && build.projected_owner_lowering_enabled()
                 && projected_owner::uses_ordinary_cleanup(aggregate) =>
                 aggregate.and_then(|body| body.projected_array_return.clone())
-                    .or_else(|| build.closed_projected_owner(ordinal, item, nodes))
+                    .or_else(|| build.closed_projected_owner(ordinal, item, arm, nodes))
                     .filter(|plan| plan.elements.values().all(memory::ordinary_scalar_storage)),
             _ => None,
         };

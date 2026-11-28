@@ -20066,14 +20066,7 @@ fn projected_owner_checked_lowering_keeps_one_pair_for_access_and_lexical_cleanu
                 let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
                 let row = if moved { "moved" } else { "direct" };
                 let inspect = project_function_name(&source, "inspect");
-                let adapter = format!(r#"
-define void @wosy_qualification(i32 %take, i64 %first, i64 %second, i64 %origin, i64 %index, i64 %confirm) {{
-    %choose = icmp ne i32 %take, 0
-    call void @{inspect}(i1 %choose, i64 %first, i64 %second, i64 %origin, i64 %index, i64 %confirm)
-    ret void
-}}
-"#);
-                write_projected_owner_qualification(out, target, row, &ir, &adapter);
+                write_projected_inspect_qualification(out, target, row, &ir, &inspect);
             }
         }
     }
@@ -20166,6 +20159,19 @@ define i64 @wosy_ordinary(i64 %count, i64 %index) {{
     }
 }
 
+fn write_projected_inspect_qualification(
+    out: std::ffi::OsString, target: &str, row: &str, ir: &str, inspect: &str,
+) {
+    let adapter = format!(r#"
+define void @wosy_qualification(i32 %take, i64 %first, i64 %second, i64 %origin, i64 %index, i64 %confirm) {{
+    %choose = icmp ne i32 %take, 0
+    call void @{inspect}(i1 %choose, i64 %first, i64 %second, i64 %origin, i64 %index, i64 %confirm)
+    ret void
+}}
+"#);
+    write_projected_owner_qualification(out, target, row, ir, &adapter);
+}
+
 fn write_projected_owner_qualification(
     out: std::ffi::OsString, target: &str, row: &str, ir: &str, adapter: &str,
 ) {
@@ -20225,7 +20231,7 @@ unit(bool,u64,u64,u64,u64,u64) inspect = fn(choose, original_count, left_count, 
                 None
             }).expect("typed qualification body");
             let nodes = checked.bind_original_project_body(0, item, function).unwrap();
-            let closed = checked.closed_projected_owner(0, item, &nodes);
+            let closed = checked.closed_projected_owner(0, item, None, &nodes);
             if barrier {
                 assert!(closed.is_none(), "an opaque suffix cannot authorize the joined owning move");
                 let error = emit_scalar_build_project_llvm(&checked)
@@ -20331,7 +20337,7 @@ fn projected_owner_composes_accesses_and_retirement_across_consecutive_join_move
                 None
             }).expect("composed owning body");
             let nodes = checked.bind_original_project_body(0, item, function).unwrap();
-            let closed = checked.closed_projected_owner(0, item, &nodes);
+            let closed = checked.closed_projected_owner(0, item, None, &nodes);
             if control == "opaque effect" {
                 assert!(closed.is_none(), "opaque effects cannot enter this retirement plan");
                 continue;
@@ -20591,7 +20597,7 @@ fn projected_owner_worker_only_observations_end_before_move_and_reanchor_retirem
                     None
                 }).unwrap();
                 let nodes = opt_in.bind_original_project_body(0, item, function).unwrap();
-                let owner = opt_in.closed_projected_owner(0, item, &nodes).expect("loan-only retirement authority");
+                let owner = opt_in.closed_projected_owner(0, item, None, &nodes).expect("loan-only retirement authority");
                 assert!(owner.accesses.is_empty());
                 assert_eq!(owner.borrows.len(), count);
                 let last = owner.borrows.values().max_by_key(|loan| loan.invocation).unwrap();
@@ -20730,7 +20736,7 @@ u64(bool,u64,u64,u64) inspect = fn(change,left_count,right_count,index) {
             }).unwrap();
             assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
             let nodes = checked.bind_original_project_body(0, item, function).unwrap();
-            let owner = checked.closed_projected_owner(0, item, &nodes).expect("independent source and destination fields");
+            let owner = checked.closed_projected_owner(0, item, None, &nodes).expect("independent source and destination fields");
             let [vacant, filled] = owner.releases.as_slice() else { panic!("two field slots"); };
             assert_eq!(owner.vacant_releases.iter().collect::<Vec<_>>(), [vacant]);
             assert!(owner.detached_releases.is_empty());
@@ -20811,7 +20817,7 @@ u64(bool,u64,u64,u64) inspect = fn(change,left_count,right_count,index) {
         }).unwrap();
         assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
         let nodes = checked.bind_original_project_body(0, item, function).unwrap();
-        let owner = checked.closed_projected_owner(0, item, &nodes).expect("two exact lexical roots");
+        let owner = checked.closed_projected_owner(0, item, None, &nodes).expect("two exact lexical roots");
         let [vacant, filled] = owner.releases.as_slice() else { panic!("two field slots"); };
         assert_ne!(vacant.0, filled.0);
         assert_eq!(vacant.1, filled.1);
@@ -20908,7 +20914,7 @@ fn projected_owner_keeps_same_type_sibling_fields_independent_across_join_move_a
                 None
             }).unwrap();
             let nodes = checked.bind_original_project_body(0, item, function).unwrap();
-            let owner = checked.closed_projected_owner(0, item, &nodes).expect("two independent owner lanes");
+            let owner = checked.closed_projected_owner(0, item, None, &nodes).expect("two independent owner lanes");
             let [left, right] = owner.releases.as_slice() else { panic!("two exact retirements"); };
             assert_eq!(left.0, right.0);
             assert_ne!(left.1, right.1);
@@ -21224,6 +21230,43 @@ define i64 @wosy_projected_return(i64 %count, i64 %index) {{
 }}
 "#);
                 write_projected_owner_qualification(out, target, row, &ir, &adapter);
+            }
+        }
+    }
+}
+
+#[test]
+fn projected_owner_authored_overload_preserves_the_arm_specific_descriptor() {
+    use inkwell::{memory_buffer::MemoryBuffer, values::AnyValue};
+    let source = SourceIdentity::new("project".into(), "workbench".into(), "arms.w".into(), "r1".into());
+    let authored = include_str!("../../tests/fixtures/projected-owner-qualification.w")
+        .replace("unit(bool,u64,u64,u64,u64,u64) inspect = fn", "inspect = overload { u64(u64) => fn(n) { n }; unit(bool,u64,u64,u64,u64,u64) => fn")
+        .replace("%%end", "};\n%%end");
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let parsed = parse_source(source.clone(), authored.clone(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = crate::prepare_scalar_project_with_access(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
+            vec![source.clone()], ScalarPreparationInputs { target_layout },
+            Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+        ).unwrap_or_else(|failure| panic!("{:?}", failure.diagnostics));
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        let ir = emit_scalar_build_project_llvm(&build).unwrap().into_text();
+        let context = Context::create();
+        let module = context.create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(ir.as_bytes(), "arms")).unwrap();
+        module.verify().unwrap();
+        let base = project_function_name(&source, "inspect");
+        for i in 0..2 {
+            let arm = super::encoded_llvm_name("wosy_overload", [base.as_str(), &i.to_string()]);
+            let name = super::generic_specialization_name(&arm, &[]);
+            let function = module.get_function(&name).expect("both authored arms have definitions");
+            assert_eq!(function.print_to_string().to_string().contains("projected_array_pair"), i == 1);
+            if i == 1 {
+                if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
+                    let target = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+                    write_projected_inspect_qualification(out, target, "overload", &ir, &name);
+                }
             }
         }
     }
