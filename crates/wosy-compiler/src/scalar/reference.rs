@@ -8489,7 +8489,7 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                 || (matches!(self.mode,WalkMode::Callable(_)) && marker.operation==super::checker_directive::CheckerOperation::Require
                     && output.state_files.is_empty() && !output.has_module_values
                     && matches!(output.code_value,super::checker_directive::CheckerCode::Literal(_))
-                    && is_candidate_observed_requirement_predicate(condition, |name| {
+                    && is_candidate_retained_requirement_predicate(condition, predicate.is_none(), |name| {
                         let WalkMode::Callable(callable) = &self.mode else { return false; };
                         matches!(callable.target_resolver.plain_name(name, names),
                             Some(PlainNameIdentity::ModuleValue(_)))
@@ -12581,16 +12581,17 @@ fn build_function_reference_cfg(
 
 
 #[cfg(feature = "internal-checker")]
-fn is_candidate_observed_requirement_predicate(root:&ScalarExpression,
-    is_module_value: impl Fn(&str)->bool) -> bool {
-    // Preserve typed occurrence evidence for named state as well as indexed
-    // storage. The consuming VM still authenticates the exact operand types,
-    // ownership, and current projected value; this is only a syntactic sieve.
+fn is_candidate_retained_requirement_predicate(root:&ScalarExpression,
+    mut scalar_tree: bool, is_module_value: impl Fn(&str)->bool) -> bool {
+    // Retain the call-free scalar tree for the range engine, or the
+    // existing storage-aware shapes for the consuming VM. This is only
+    // an occurrence-retention sieve; neither receives authority from it.
     let mut uses_storage=false;
     let mut pending=vec![root];
     while let Some(node)=pending.pop() {
         match node {
-            ScalarExpression::Boolean {..}|ScalarExpression::Integer {..}|ScalarExpression::Float {..}=>{}
+            ScalarExpression::Boolean {..}|ScalarExpression::Integer {..}=>{}
+            ScalarExpression::Float {..}=>scalar_tree=false,
             ScalarExpression::Name {name,..}=>uses_storage |= is_module_value(name),
             ScalarExpression::Binary {operator,left,right,..} if matches!(operator,
                 BinaryOperator::And|BinaryOperator::Or|BinaryOperator::Equal|BinaryOperator::NotEqual
@@ -12599,8 +12600,12 @@ fn is_candidate_observed_requirement_predicate(root:&ScalarExpression,
                 pending.extend([right.as_ref(),left.as_ref()]),
             ScalarExpression::Unary {operator,operand,..} if matches!(operator,super::UnaryOperator::LogicalNot|super::UnaryOperator::Negate)=>
                 pending.push(operand),
-            ScalarExpression::Call {receiver:None,arguments,..}=>pending.extend(arguments.iter()),
+            ScalarExpression::Call {receiver:None,arguments,..}=>{
+                scalar_tree=false;
+                pending.extend(arguments.iter());
+            }
             ScalarExpression::IndexedRead {place,..}=>{
+                scalar_tree=false;
                 let mut cursor=place;
                 while let super::ScalarPlace::Index {base,index,..}=cursor {
                     if !matches!(index.as_ref(),ScalarExpression::Integer {..}|ScalarExpression::Name {..}) { return false; }
@@ -12612,5 +12617,5 @@ fn is_candidate_observed_requirement_predicate(root:&ScalarExpression,
             _=>return false,
         }
     }
-    uses_storage
+    uses_storage || scalar_tree
 }

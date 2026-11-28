@@ -62,9 +62,12 @@ impl Envelope {
     }
 }
 
+// Integer slots always have a typed interval. A Boolean slot uses None
+// for either value and a singleton 0/1 when a branch fixes its value.
 pub(super) type Inputs = Vec<Option<Envelope>>;
 type Key = (PreparedCallable, Rc<Inputs>, bool);
 type Lanes = Option<Rc<Inputs>>;
+type SnapshotKey = (Key, OccurrenceOrdinal, Need);
 
 // Constructed only from a prepared call occurrence and its dominating guards.
 pub(super) struct IncomingRangeEdge {
@@ -74,7 +77,7 @@ pub(super) struct IncomingRangeEdge {
     pub(super) inputs: Option<Inputs>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
 enum Need { Int, Bool(bool) }
 
 #[derive(Clone)]
@@ -91,6 +94,7 @@ struct Frame<'a> {
     target: PreparedCallable,
     ids: &'a [ReferenceBindingId],
     arrival: bool,
+    stable_locals: bool,
 }
 
 impl<'a> Frame<'a> {
@@ -114,37 +118,140 @@ impl<'a> Frame<'a> {
     }
 }
 
+/// A typed by-value initializer from this exact lexical owner. Only
+/// bindings neither written nor addressed anywhere in the frame enter
+/// the index. An initializer still needs to be understood by the existing
+/// range evaluation; having an occurrence is not evidence of its value.
+type LocalKey = (ByteSpan, ByteSpan);
+
+struct FrameBindings {
+    stable_formals: bool,
+    altered: HashSet<LocalKey>,
+    locals: std::cell::OnceCell<Option<HashMap<LocalKey, OccurrenceOrdinal>>>,
+    aliases: HashMap<OccurrenceOrdinal, Option<usize>>,
+}
+
+fn lexical_key(binding: &ReferenceBindingId) -> LocalKey {
+    (binding.block_span, binding.declaration_span)
+}
+
+impl FrameBindings {
+    fn prepare(body: &FunctionCallSites, ids: &[ReferenceBindingId]) -> Option<Self> {
+        use crate::scalar::reference::{DirectDestinationIdentity, NamedPlaceRootIdentity};
+        if body.structure.blocks.iter().any(|block| block.unsafe_context) { return None; }
+        let mut altered = HashSet::new();
+        for at in (0..body.occurrences.len()).map(OccurrenceOrdinal) {
+            if let Some(DirectDestinationIdentity::Existing(binding)) = body.prepared_direct_destination(at) {
+                altered.insert(lexical_key(binding));
+            }
+            if let Some(NamedPlaceRootIdentity::Lexical(binding)) = body.prepared_named_place_root(at) {
+                altered.insert(lexical_key(binding));
+            }
+        }
+        let stable_formals = !ids.iter().any(|id| altered.contains(&lexical_key(id)));
+        Some(Self { stable_formals, altered, locals: std::cell::OnceCell::new(), aliases: HashMap::new() })
+    }
+
+    fn local(&self, body: &FunctionCallSites, key: LocalKey) -> Option<OccurrenceOrdinal> {
+        self.locals.get_or_init(|| self.index_locals(body)).as_ref()?.get(&key).copied()
+    }
+
+    fn index_locals(&self, body: &FunctionCallSites) -> Option<HashMap<LocalKey, OccurrenceOrdinal>> {
+        let structure = &body.structure;
+        let mut locals = HashMap::new();
+        for (ordinal, block) in structure.blocks.iter().enumerate() {
+            for item in &block.items {
+                let BlockItemKind::Binding(binding) = &item.kind else { continue; };
+                let ([receiver], BindingInitialization::Outputs(outputs)) =
+                    (binding.receivers(), &binding.initialization) else { continue; };
+                if receiver.position != 0 || receiver.contextual_storage.is_some()
+                    || !(is_integer_type(&receiver.ty) || receiver.ty == ScalarType::Bool)
+                    || !outputs.secondary.is_empty()
+                    || structure.checked_types.expressions.get(&outputs.primary) != Some(&receiver.ty)
+                { continue; }
+                let owner = OccurrenceParent::Block(BlockOrdinal(ordinal));
+                let edge = OccurrenceEdge::BindingRoot { item: item.position, output: 0 };
+                if structure.edges.get(&(owner,edge)) != Some(&OccurrenceNode::Expression(outputs.primary)) {
+                    return None;
+                }
+                let key = (block.span, receiver.span);
+                if !self.altered.contains(&key) && locals.insert(key, outputs.primary).is_some() { return None; }
+            }
+        }
+        Some(locals)
+    }
+}
+
 pub(super) struct PreparedEnvelopes<'a> {
     project: &'a ScalarProject,
     calls: &'a ProjectCallSiteResults,
     integer: HashMap<Key, Answer>,
     boolean: HashMap<(Key,bool), Answer>,
+    bindings: HashMap<PreparedCallable, Option<FrameBindings>>,
+    snapshots: HashMap<SnapshotKey, Answer>,
     #[cfg(test)]
     work: [usize;3],
 }
 
 impl<'a> PreparedEnvelopes<'a> {
     pub(super) fn new(project: &'a ScalarProject, calls: &'a ProjectCallSiteResults) -> Self {
-        Self { project, calls, integer: HashMap::new(), boolean: HashMap::new(),
+        Self { project, calls, integer: HashMap::new(), boolean: HashMap::new(), bindings: HashMap::new(),
+            snapshots: HashMap::new(),
             #[cfg(test)]
             work: [0;3],
         }
     }
 
-    fn frame_without_formal_mutation(&self,target: PreparedCallable) -> Option<Frame<'a>> {
-        use crate::scalar::reference::{DirectDestinationIdentity, NamedPlaceRootIdentity};
+    fn bindings(&mut self, frame: Frame<'a>) -> Option<&mut FrameBindings> {
+        if !frame.stable_locals { return None; }
+        self.bindings.entry(frame.target).or_insert_with(|| FrameBindings::prepare(frame.body,frame.ids)).as_mut()
+    }
+
+    fn snapshot(
+        &mut self, frame: Frame<'a>, binding: &ReferenceBindingId, read: OccurrenceOrdinal, ty: &ScalarType,
+    ) -> Option<OccurrenceOrdinal> {
+        if !frame.stable_locals || binding.kind != super::super::ReferenceBindingKind::Declared { return None; }
+        let owner = self.project.modules.get(frame.target.0)?;
+        let ScalarItem::Function(declaration) = owner.items.get(frame.target.1)? else { return None; };
+        if binding.source != owner.source || binding.function_span != declaration.span { return None; }
+        let snapshot = self.bindings(frame)?.local(frame.body,lexical_key(binding))?;
+        (snapshot.0 < read.0 && frame.body.structure.checked_types.expressions.get(&snapshot) == Some(ty)).then_some(snapshot)
+    }
+
+    fn snapshot_expression(&mut self, frame: Frame<'a>, read: OccurrenceOrdinal, ty: &ScalarType) -> Option<OccurrenceOrdinal> {
+        let PlainNameIdentity::Lexical(binding) = frame.body.prepared_plain_name(read)? else { return None; };
+        self.snapshot(frame,binding,read,ty)
+    }
+
+    /// Copy aliases refer to the same immutable input axis. Cache each
+    /// initializer, not each read, so long shared copy chains stay linear.
+    fn formal_or_alias(&mut self, frame: Frame<'a>, at: OccurrenceOrdinal) -> Option<usize> {
+        if let Some(formal) = frame.formal(at) { return Some(formal); }
+        if !frame.stable_locals { return None; }
+        let ty = frame.body.structure.checked_types.expressions.get(&at)?;
+        let mut pending = Vec::new();
+        let mut read = at;
+        let formal = loop {
+            if let Some(formal) = frame.formal(read) { break Some(formal); }
+            let Some(definition) = self.snapshot_expression(frame,read,ty) else { break None; };
+            if let Some(known) = self.bindings(frame)?.aliases.get(&definition) { break *known; }
+            pending.push(definition);
+            read = definition;
+        };
+        if !pending.is_empty() {
+            let aliases = &mut self.bindings(frame)?.aliases;
+            aliases.extend(pending.into_iter().map(|definition| (definition,formal)));
+        }
+        formal
+    }
+
+    fn frame_without_formal_mutation(&mut self,target: PreparedCallable) -> Option<Frame<'a>> {
         let body = self.calls.function_body(target.0,target.1,None)?;
         let ids = body.boundary.checker_parameter_bindings.as_deref()?;
         if ids.len() != body.boundary.parameters.len() || body.contextual_formal().is_some()
-            || !body.arms.is_empty() || body.structure.blocks.iter().any(|b| b.unsafe_context)
-        { return None; }
-        let formals = ids.iter().collect::<HashSet<_>>();
-        for at in (0..body.occurrences.len()).map(OccurrenceOrdinal) {
-            if matches!(body.prepared_direct_destination(at),Some(DirectDestinationIdentity::Existing(id)) if formals.contains(id))
-                || matches!(body.prepared_named_place_root(at),Some(NamedPlaceRootIdentity::Lexical(id)) if formals.contains(id))
-            { return None; }
-        }
-        Some(Frame { body,target,ids,arrival:false })
+            || !body.arms.is_empty() { return None; }
+        let frame = Frame { body,target,ids,arrival:false,stable_locals:true };
+        self.bindings(frame)?.stable_formals.then_some(frame)
     }
 
     fn frame(&self, target: PreparedCallable) -> Option<Frame<'a>> {
@@ -157,14 +264,15 @@ impl<'a> PreparedEnvelopes<'a> {
         { return None; }
         let ids = function.boundary.checker_parameter_bindings.as_deref()?;
         if ids.len() != function.boundary.parameters.len() { return None; }
-        Some(Frame { body: function, target, ids, arrival:false })
+        Some(Frame { body: function, target, ids, arrival:false,stable_locals:true })
     }
 
-    fn min_max(&self, frame: Frame<'a>, condition: OccurrenceOrdinal, yes: OccurrenceOrdinal, no: OccurrenceOrdinal,
+    fn min_max(&mut self, frame: Frame<'a>, condition: OccurrenceOrdinal, yes: OccurrenceOrdinal, no: OccurrenceOrdinal,
         input: &Inputs) -> Option<Envelope> {
         // Recognize the source relation, not a helper's spelling.
         let (left,op,right) = frame.body.structure.prepared_range_binary.get(&condition)?;
-        let (lhs,rhs,success,failure) = (frame.formal(*left)?,frame.formal(*right)?,frame.formal(yes)?,frame.formal(no)?);
+        let (lhs,rhs,success,failure) = (self.formal_or_alias(frame,*left)?,self.formal_or_alias(frame,*right)?,
+            self.formal_or_alias(frame,yes)?,self.formal_or_alias(frame,no)?);
         let picks_left_on_true = (success,failure) == (lhs,rhs);
         let picks_right_on_true = (success,failure) == (rhs,lhs);
         if !picks_left_on_true && !picks_right_on_true { return None; }
@@ -184,16 +292,36 @@ impl<'a> PreparedEnvelopes<'a> {
             .map(|row| row.map(Rc::unwrap_or_clone))
     }
 
+    fn snapshot_key(frame: Frame<'a>, source: OccurrenceOrdinal, need: Need, inputs: &Rc<Inputs>) -> SnapshotKey {
+        ((frame.target, Rc::clone(inputs), frame.arrival), source, need)
+    }
+
+    fn evaluate_snapshot(&mut self, frame: Frame<'a>, source: OccurrenceOrdinal, need: Need, inputs: Rc<Inputs>) -> Option<Answer> {
+        let key = Self::snapshot_key(frame,source,need,&inputs);
+        if let Some(answer) = self.snapshots.get(&key) { return Some(answer.clone()); }
+        let answer = self.evaluate(frame,source,need,inputs)?;
+        self.snapshots.insert(key,answer.clone());
+        Some(answer)
+    }
+
     fn evaluate(&mut self, root: Frame<'a>, at: OccurrenceOrdinal, need: Need, inputs: Rc<Inputs>) -> Option<Answer> {
+        #[derive(Clone, Copy)]
+        enum Argument {
+            Integer(OccurrenceOrdinal),
+            BooleanAxis(usize),
+            BooleanLiteral(bool),
+            UnknownBoolean,
+        }
         enum Step<'a> {
             Visit(Frame<'a>,OccurrenceOrdinal,Need,Rc<Inputs>),
             Restrict(Frame<'a>,OccurrenceOrdinal,Need),
             Join(Need,&'a ScalarType),
             Arithmetic(&'a BinaryOperator,&'a ScalarType),
             Compare(Frame<'a>,OccurrenceOrdinal,OccurrenceOrdinal,&'a BinaryOperator,bool,Rc<Inputs>),
-            Args(PreparedCallable,Vec<Option<OccurrenceOrdinal>>,Frame<'a>,Need,Rc<Inputs>,&'a ScalarType),
+            Args(PreparedCallable,Vec<Argument>,Frame<'a>,Need,Rc<Inputs>,&'a ScalarType),
             Record(Key,Need),
-            Forward(Vec<Option<OccurrenceOrdinal>>,Frame<'a>,Rc<Inputs>),
+            RecordSnapshot(SnapshotKey),
+            Forward(Vec<Argument>,Frame<'a>,Rc<Inputs>),
         }
         use Answer::{Bool, Int};
         use Step::*;
@@ -234,7 +362,25 @@ impl<'a> PreparedEnvelopes<'a> {
                                 values.push(Bool((want == *value).then_some(input)));
                                 continue;
                             }
-                            if frame.formal(e).is_some() { values.push(Bool(Some(input))); continue; }
+                            if let Some(axis) = frame.formal(e) {
+                                if frame.arrival && !frame.stable_locals {
+                                    values.push(Bool(Some(input)));
+                                    continue;
+                                }
+                                let bit = BigInt::from(u8::from(want));
+                                let bound = input.get(axis)?;
+                                let admits = bound.as_ref().is_none_or(|bound| bound.low <= bit && bit <= bound.high);
+                                if !admits {
+                                    values.push(Bool(None));
+                                } else if bound.as_ref().is_some_and(|bound| bound.low == bound.high) {
+                                    values.push(Bool(Some(input)));
+                                } else {
+                                    let mut input = input;
+                                    Rc::make_mut(&mut input)[axis] = Some(Envelope::exact(bit));
+                                    values.push(Bool(Some(input)));
+                                }
+                                continue;
+                            }
                             if let Some(inner) = st.observed_bool_negations.get(&e) {
                                 steps.push(Visit(frame,*inner,Need::Bool(!want),input));
                                 continue;
@@ -253,6 +399,16 @@ impl<'a> PreparedEnvelopes<'a> {
                                 continue;
                             }
                         }
+                    }
+                    if let Some(snapshot) = self.snapshot_expression(frame,e,ty) {
+                        let key = Self::snapshot_key(frame,snapshot,needed,&input);
+                        if let Some(known) = self.snapshots.get(&key) {
+                            #[cfg(test)] { self.work[1] += 1; }
+                            values.push(known.clone());
+                        } else {
+                            steps.extend([RecordSnapshot(key),Visit(frame,snapshot,needed,input)]);
+                        }
+                        continue;
                     }
                     if let Some((condition,yes,no)) = frame.conditional(e) {
                         if matches!(needed, Need::Int) {
@@ -285,14 +441,28 @@ impl<'a> PreparedEnvelopes<'a> {
                             OccurrenceParent::Expression(e),OccurrenceEdge::CallArgument(slot)
                         ))? else { return None; };
                         if st.checked_types.expressions.get(argument)? != ty { return None; }
-                        if is_integer_type(ty) { slots.push(Some(*argument)); }
-                        else if *ty == ScalarType::Bool && (frame.arrival || frame.formal(*argument).is_some()
-                            || st.observed_bool_literals.contains_key(argument)) {
-                            slots.push(None);
-                        } else { return None; }
+                        let slot = if is_integer_type(ty) { Argument::Integer(*argument) }
+                        else if *ty == ScalarType::Bool {
+                            if let Some(value) = st.observed_bool_literals.get(argument) {
+                                Argument::BooleanLiteral(*value)
+                            } else if frame.stable_locals || !frame.arrival {
+                                match self.formal_or_alias(frame,*argument) {
+                                    Some(axis) => Argument::BooleanAxis(axis),
+                                    None if frame.arrival => Argument::UnknownBoolean,
+                                    None => return None,
+                                }
+                            } else if frame.arrival {
+                                // No by-value claim about a mutable caller.
+                                Argument::UnknownBoolean
+                            } else { return None; }
+                        } else { return None; };
+                        slots.push(slot);
                     }
                     steps.push(Args(child,slots.clone(),frame,needed,Rc::clone(&input),ty));
-                    steps.extend(slots.into_iter().rev().flatten().map(|arg| Visit(frame,arg,Need::Int,Rc::clone(&input))));
+                    steps.extend(slots.into_iter().rev().filter_map(|slot| match slot {
+                        Argument::Integer(arg) => Some(Visit(frame,arg,Need::Int,Rc::clone(&input))),
+                        _ => None,
+                    }));
                 }
                 Restrict(frame,next,need) => {
                     match values.pop()?.lanes()? {
@@ -315,9 +485,15 @@ impl<'a> PreparedEnvelopes<'a> {
                 }
                 Compare(frame,left,right,op,want,mut input) => {
                     let (r,l) = (values.pop()?.bound()?,values.pop()?.bound()?);
+                    let relation = IntegerRelation::from_operator(op)?;
+                    let relation = if want { relation } else { relation.complement() };
+                    if !comparison_possible(&l,&r,relation) {
+                        values.push(Bool(None));
+                        continue;
+                    }
                     let mut viable = true;
                     for (site,other,reverse) in [(left,&r,false),(right,&l,true)] {
-                        if let Some(axis) = frame.formal(site) {
+                        if let Some(axis) = self.formal_or_alias(frame,site) {
                             let bound = Rc::make_mut(&mut input).get_mut(axis)?.as_mut()?;
                             intersect_comparison(bound,op,want,other,reverse)?;
                             viable &= bound.low <= bound.high;
@@ -326,8 +502,17 @@ impl<'a> PreparedEnvelopes<'a> {
                     values.push(Bool(viable.then_some(input)));
                 }
                 Args(target,slots,frame,needed,outer,ty) => {
-                    let args = slots.iter().rev().map(|slot| if slot.is_some() { Some(Some(values.pop()?.bound()?)) } else { Some(None) })
-                        .collect::<Option<Vec<_>>>()?.into_iter().rev().collect::<Vec<_>>();
+                    let mut args = Vec::with_capacity(slots.len());
+                    for slot in slots.iter().rev() {
+                        let bound = match *slot {
+                            Argument::Integer(_) => Some(values.pop()?.bound()?),
+                            Argument::BooleanAxis(axis) => outer.get(axis)?.clone(),
+                            Argument::BooleanLiteral(value) => Some(Envelope::exact(BigInt::from(u8::from(value)))),
+                            Argument::UnknownBoolean => None,
+                        };
+                        args.push(bound);
+                    }
+                    args.reverse();
                     let key = (target,Rc::new(args),frame.arrival);
                     if matches!(needed,Need::Bool(_)) { steps.push(Forward(slots,frame,outer)); }
                     let cached = match needed {
@@ -361,18 +546,30 @@ impl<'a> PreparedEnvelopes<'a> {
                         Need::Bool(want) => self.boolean.insert((key,want),value),
                     };
                 }
+                RecordSnapshot(key) => {
+                    self.snapshots.insert(key,values.last()?.clone());
+                }
                 Forward(slots,frame,mut outer) => {
                     let narrowed = values.pop()?.lanes()?;
                     let mut viable = narrowed.is_some();
                     if let Some(row) = narrowed {
                         if slots.len() != row.len() { return None; }
                         for (slot,bounds) in slots.into_iter().zip(row.iter()) {
-                            let (Some(arg),Some(bounds)) = (slot,bounds) else { continue; };
-                            if let Some(axis) = frame.formal(arg) {
-                                let current = Rc::make_mut(&mut outer).get_mut(axis)?.as_mut()?;
-                                current.low = std::cmp::max(current.low.clone(),bounds.low.clone());
-                                current.high = std::cmp::min(current.high.clone(),bounds.high.clone());
-                                viable &= current.low <= current.high;
+                            let Some(bounds) = bounds else { continue; };
+                            let axis = match slot {
+                                Argument::Integer(arg) => self.formal_or_alias(frame,arg),
+                                Argument::BooleanAxis(axis) => Some(axis),
+                                _ => None,
+                            };
+                            if let Some(axis) = axis {
+                                let current = Rc::make_mut(&mut outer).get_mut(axis)?;
+                                if let Some(current) = current {
+                                    current.low = std::cmp::max(current.low.clone(),bounds.low.clone());
+                                    current.high = std::cmp::min(current.high.clone(),bounds.high.clone());
+                                    viable &= current.low <= current.high;
+                                } else {
+                                    *current = Some(bounds.clone());
+                                }
                             }
                         }
                     }
@@ -507,52 +704,74 @@ impl<'a> PreparedEnvelopes<'a> {
     }
 
     fn requirements_in_envelope(&mut self, target: PreparedCallable, entry: Inputs) -> Option<Vec<ByteSpan>> {
-        let frame = self.frame_without_formal_mutation(target)?;
-        let b = frame.body;
+        let b = self.calls.function_body(target.0,target.1,None)?;
         let st = &b.structure;
         if st.checker_directives.is_empty() || b.conditionals.is_empty()
             || !contained(&initial_inputs(b)?,&entry)
         { return None; }
+        let frame = self.frame_without_formal_mutation(target)?;
         let parents = occurrence_parents(frame.body)?;
         let mut known = HashMap::from([(OccurrenceParent::Block(st.root),Some(Rc::new(entry)))]);
         let mut covered = Vec::new();
         for (&expression,directive) in &st.checker_directives {
             if directive.operation != CheckerOperation::Require { return None; }
             let inputs = self.refine_at_site(frame,expression,&parents,&mut known)??;
-            self.requirement_accepts(frame,expression,&inputs)?;
+            self.requirement_accepts(frame,expression,inputs)?;
             covered.push(b.occurrences.get(expression.0)?.span);
         }
         Some(covered)
     }
 
-    fn requirement_accepts(&self, frame: Frame<'a>, site: OccurrenceOrdinal, input: &Inputs) -> Option<()> {
+    fn requirement_accepts(&mut self, frame: Frame<'a>, site: OccurrenceOrdinal, input: Rc<Inputs>) -> Option<()> {
         use crate::scalar::reference::CheckerOrdinaryBoolean;
         let b = frame.body;
         let st = &b.structure;
         let directive = st.checker_directives.get(&site)?;
         if directive.operation != CheckerOperation::Require { return None; }
-        let accepts = |c: &super::super::checker_flow::IntegerPredicate| {
-            let axis = frame.ids.iter().position(|id| id == &c.binding)?;
-            let range = input.get(axis)?.as_ref()?;
-            if b.boundary.parameters.get(axis)?.ty != c.ty { return None; }
-            IntegerRelation::from_operator(&c.operator)?
-                .accepts_closed(&range.low,&range.high,&c.bound).then_some(())
-        };
         match directive.predicate.as_ref() {
-            Some(CheckerPredicate::Integer(c)) => accepts(c),
+            Some(CheckerPredicate::Boolean(value)) => value.then_some(()),
+            Some(CheckerPredicate::Integer(c)) => self.integer_requirement_accepts(frame,site,c,&input),
             None => {
-                let mut todo = vec![st.checker_ordinary_booleans.get(&site)?];
-                while let Some(p) = todo.pop() {
-                    match p {
-                        CheckerOrdinaryBoolean::Integer(c) => accepts(c)?,
-                        CheckerOrdinaryBoolean::And(pair) => todo.extend(pair.iter().rev()),
-                        _ => return None,
+                // Keep the prior interval fast path for simple integer
+                // conjunctions. Other shapes use the same typed evaluator
+                // used for guards, instead of reinterpreting the proof AST.
+                if let Some(predicate) = st.checker_ordinary_booleans.get(&site) {
+                    let mut todo = vec![predicate];
+                    loop {
+                        match todo.pop() {
+                            Some(CheckerOrdinaryBoolean::Integer(c)) => self.integer_requirement_accepts(frame,site,c,&input)?,
+                            Some(CheckerOrdinaryBoolean::And(pair)) => todo.extend(pair.iter().rev()),
+                            None => return Some(()),
+                            _ => break,
+                        }
                     }
                 }
-                Some(())
+                let OccurrenceNode::Expression(condition) = st.edges.get(&(
+                    OccurrenceParent::Expression(site), OccurrenceEdge::CallArgument(0),
+                ))? else { return None; };
+                if st.checked_types.expressions.get(condition) != Some(&ScalarType::Bool)
+                    || b.occurrences.get(condition.0)?.span != directive.condition
+                { return None; }
+                matches!(self.evaluate(frame,*condition,Need::Bool(false),input),
+                    Some(Answer::Bool(None))).then_some(())
             }
             _ => None,
         }
+    }
+
+    fn integer_requirement_accepts(
+        &mut self, frame: Frame<'a>, site: OccurrenceOrdinal, predicate: &super::super::checker_flow::IntegerPredicate,
+        input: &Rc<Inputs>,
+    ) -> Option<()> {
+        let relation = IntegerRelation::from_operator(&predicate.operator)?;
+        if let Some(axis) = frame.ids.iter().position(|id| id == &predicate.binding) {
+            let range = input.get(axis)?.as_ref()?;
+            if frame.body.boundary.parameters.get(axis)?.ty != predicate.ty { return None; }
+            return relation.accepts_closed(&range.low,&range.high,&predicate.bound).then_some(());
+        }
+        let snapshot = self.snapshot(frame,&predicate.binding,site,&predicate.ty)?;
+        let range = self.evaluate_snapshot(frame,snapshot,Need::Int,Rc::clone(input))?.bound()?;
+        relation.accepts_closed(&range.low,&range.high,&predicate.bound).then_some(())
     }
 
     /// An exact literal edge does not depend on caller storage, preceding
@@ -592,7 +811,7 @@ impl<'a> PreparedEnvelopes<'a> {
             return None;
         }
         let input = Rc::new(initial_inputs(body)?);
-        let frame = Frame { body,target:caller,ids,arrival:true };
+        let frame = Frame { body,target:caller,ids,arrival:true,stable_locals:false };
         let mut edges = Vec::new();
         for call in &body.call_occurrences {
             let site = call.ordinal;
@@ -641,7 +860,7 @@ impl<'a> PreparedEnvelopes<'a> {
 
     /// Prove only the first directive, before any possible effect. A later
     /// unsafe host call is not used as evidence or covered by this proof.
-    pub(super) fn incoming_entry_requirement(&self, edge: &IncomingRangeEdge) -> Option<ByteSpan> {
+    pub(super) fn incoming_entry_requirement(&mut self, edge: &IncomingRangeEdge) -> Option<ByteSpan> {
         let body = self.calls.function_body(edge.callee.0,edge.callee.1,None)?;
         let input = edge.inputs.as_ref()?;
         if !body.checker_returns_unit() || !body.arms.is_empty() || body.contextual_formal().is_some()
@@ -651,7 +870,8 @@ impl<'a> PreparedEnvelopes<'a> {
         let block = body.structure.blocks.get(body.structure.root.0)?;
         if block.unsafe_context { return None; }
         let BlockItemKind::Evaluation { expression } = block.items.first()?.kind else { return None; };
-        self.requirement_accepts(Frame { body,target:edge.callee,ids,arrival:false },expression,input)?;
+        self.requirement_accepts(Frame { body,target:edge.callee,ids,arrival:false,stable_locals:false },
+            expression,Rc::new(input.clone()))?;
         Some(body.occurrences.get(expression.0)?.span)
     }
 
@@ -729,8 +949,16 @@ fn contained(outer: &Inputs, inner: &Inputs) -> bool {
     outer.len() == inner.len() && outer.iter().zip(inner).all(|(limit,candidate)| match (limit,candidate) {
         (Some(a),Some(b)) => b.low <= b.high && a.low <= b.low && a.high >= b.high,
         (None,None) => true,
+        (None,Some(b)) => b.low <= b.high && b.low.sign() != num_bigint::Sign::Minus && b.high.bits() <= 1,
         _ => false,
     })
+}
+
+fn comparison_possible(left: &Envelope, right: &Envelope, relation: IntegerRelation) -> bool {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    (left.low < right.high && relation.accepts(Less))
+        || (left.low <= right.high && right.low <= left.high && relation.accepts(Equal))
+        || (left.high > right.low && relation.accepts(Greater))
 }
 
 fn initial_inputs(body: &FunctionCallSites) -> Option<Inputs> {

@@ -12231,16 +12231,7 @@ fn immutable_integer_join_requirements(body: &FunctionCallSites) -> Option<Vec<B
         || structure.checker_directives.values().any(|directive| directive.operation != CheckerOperation::Require)
     { return None; }
     let root = structure.blocks.get(structure.root.0)?;
-    let mut altered_or_addressed = HashSet::new();
-    for occurrence in 0..body.occurrences.len() {
-        let at = OccurrenceOrdinal(occurrence);
-        if let Some(DirectDestinationIdentity::Existing(binding)) = body.prepared_direct_destination(at) {
-            altered_or_addressed.insert(binding);
-        }
-        if let Some(NamedPlaceRootIdentity::Lexical(binding)) = body.prepared_named_place_root(at) {
-            altered_or_addressed.insert(binding);
-        }
-    }
+    let mut altered_or_addressed = None;
     let unsafe_start = structure.blocks.iter().filter(|block| block.unsafe_context).map(|block| block.span.start).min();
     let mut joins = HashMap::new();
     let mut covered = Vec::new();
@@ -12250,13 +12241,25 @@ fn immutable_integer_join_requirements(body: &FunctionCallSites) -> Option<Vec<B
                 let Some(local) = structure.checker_ordinary_scalar_locals.get(&(structure.root,item.position)) else { continue; };
                 if !matches!(local.kind, CheckerOrdinaryScalarLocalKind::Conditional)
                     || local.binding.kind != super::ReferenceBindingKind::Declared
-                    || altered_or_addressed.contains(&local.binding)
                 { continue; }
                 let ([receiver], BindingInitialization::Outputs(outputs)) =
                     (region.receivers(), &region.initialization) else { continue; };
                 if receiver.span != local.binding.declaration_span || receiver.contextual_storage.is_some()
                     || !is_integer_type(&receiver.ty) || !outputs.secondary.is_empty() || outputs.primary != local.source
                 { continue; }
+                let altered = altered_or_addressed.get_or_insert_with(|| {
+                    let mut altered = HashSet::new();
+                    for at in (0..body.occurrences.len()).map(OccurrenceOrdinal) {
+                        if let Some(DirectDestinationIdentity::Existing(binding)) = body.prepared_direct_destination(at) {
+                            altered.insert(binding);
+                        }
+                        if let Some(NamedPlaceRootIdentity::Lexical(binding)) = body.prepared_named_place_root(at) {
+                            altered.insert(binding);
+                        }
+                    }
+                    altered
+                });
+                if altered.contains(&local.binding) { continue; }
                 if let Some((first,last)) = integer_literal_join_bounds(body, local.source, &receiver.ty) {
                     joins.insert(&local.binding, (&receiver.ty,first,last));
                 }
@@ -23902,6 +23905,144 @@ i32(i32) transform=fn(x) { x };
                 let lo = BigInt::from(4);
                 let hi = BigInt::from(i32::MAX);
                 assert!(failure.witness.intervals_at(0, 0).unwrap().eq([(&lo, &hi)]));
+            }
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    fn opaque_artifact_closes_only_whole_domain_requirements_from_owned_branch_snapshots() {
+        let app = source("src/main.w", "opaque-artifact-owned-branch-snapshots");
+        // The Pocket-shaped window guard carries its source facts through a
+        // Bool copy and the published coordinates through integer copies.
+        let pocket = format!(r#"%%start
+            i32(i32) independent = fn(value) {{ value }};
+            unit(i32,i32,bool) publish = fn(x,z,adventure) {{
+                i32 x_copy = x;
+                bool gate = if (adventure) {{
+                    x_copy >= -32 && x_copy < 40 && z >= -32 && z < 40
+                }} else {{ x_copy >= 0 && x_copy < 4 && z >= 0 && z < 4 }};
+                bool selected = gate;
+                if (selected) {{
+                    i32 output_x = x_copy;
+                    i32 output_z = z;
+                    core.require(output_x >= -32 && output_x < 40 && output_z >= -32 && output_z < 40, {OUTPUT});
+                }};
+            }};
+        %%end"#);
+        // The Orbital-shaped branch needs the actual lock and both typed
+        // seat/stage values, not an assumption that stage=3 forces seat=6.
+        let orbital = format!(r#"%%start
+            i32(i32) independent = fn(value) {{ value }};
+            bool(bool,i32) seat_ready = fn(active,observed) {{ !active || observed == 6 }};
+            unit(bool,i32,i32) transfer = fn(locked,stage,seat) {{
+                bool pin = locked;
+                i32 observed_stage = stage;
+                i32 observed_seat = seat;
+                bool admitted = if (pin && observed_stage == 3) {{ seat_ready(pin,observed_seat) }} else {{ false }};
+                if (admitted) {{
+                    i32 reported = if (pin) {{ observed_seat }} else {{ 0 }};
+                    core.require(pin && reported == 6, {OUTPUT});
+                }};
+            }};
+        %%end"#);
+        let pocket_wider = pocket.replace("x_copy < 40", "x_copy <= 40");
+        let pocket_written = pocket.replace("i32 output_x = x_copy;", "i32 output_x = x_copy; output_x = 40;");
+        // More than the separate ordinary Bool metadata profile records;
+        // checking typed branch requirements does not inherit that cap.
+        let orbital_long = orbital.replace("pin && reported", &format!("{}reported", "pin && ".repeat(24)));
+        let orbital_wider = orbital.replace("observed == 6", "observed >= 6");
+        let orbital_wrong_branch = orbital.replace("} else { false }", "} else { true }");
+        let orbital_skipped = orbital.replace("if (admitted)", "if (!admitted)");
+        let alternative = std::collections::BTreeMap::from([("entry".into(), "independent".into())]);
+        for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+            for exports in [None, (target_layout == ScalarTargetLayout::WASM32).then_some(&alternative)] {
+                let prepare = |text: &str| prepare_loaded_scalar_ordered_local_proof_contexts(
+                    vec![(declarations(&app,text),Vec::new())],[],vec![app.clone()],
+                    ScalarPreparationInputs { target_layout },ScalarCheckerScope::CurrentPackage,Vec::new(),
+                ).unwrap().with_selected_opaque_artifact(&app,exports).unwrap();
+                for text in [&pocket, &orbital, &orbital_long] {
+                    let owner = prepare(text).into_startup_authored_owner().unwrap();
+                    let [authored] = owner.proven_joins.as_slice() else { panic!("one whole-domain authored requirement"); };
+                    assert_eq!(authored.source,app);
+                    assert_eq!(authored.range.start as usize,text.find("core.require").unwrap());
+                    let (failures, complete, active) = owner.run(std::num::NonZeroUsize::MIN).unwrap();
+                    assert!(active && failures.is_empty() && complete == StartupAuthoredCompletion::Exhausted);
+                    let all = prepare(text).run().unwrap();
+                    assert!(all.active && all.directives.is_empty());
+                }
+                for text in [&pocket_wider,&pocket_written,&orbital_wider,&orbital_wrong_branch,&orbital_skipped] {
+                    let guard = text.find("core.require").unwrap();
+                    let proof = prepare(text).into_startup_authored_owner();
+                    if let Ok(owner) = proof {
+                        assert!(owner.proven_joins.is_empty(), "a widened, mutated, or sibling lane is not closed");
+                        match owner.run(std::num::NonZeroUsize::MIN) {
+                            Ok((failures,_,_)) => assert_eq!(failures.first().map(|record| record.directive.start as usize),Some(guard)),
+                            Err(ScalarOrderedCheckerOutcome::Unsupported) => {}
+                            Err(error) => panic!("{error:?}"),
+                        }
+                    }
+                    match prepare(text).run() {
+                        Ok(report) => assert_eq!(report.directives.first().map(|record| record.directive.start as usize),Some(guard)),
+                        Err(ScalarOrderedCheckerOutcome::Unsupported) => {}
+                        Err(error) => panic!("{error:?}"),
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    fn opaque_artifact_branch_snapshots_keep_actual_boundary_and_unlisted_entry_counterexamples() {
+        let app = source("src/main.w","opaque-artifact-branch-snapshot-counterexample");
+        let program = format!(r#"%%start
+            unit(i32) dispatch = fn(x) {{
+                if (x <= 39) {{
+                    i32 published = x;
+                    core.require(published < 40, {OUTPUT});
+                }};
+            }};
+            dispatch(1);
+        %%end"#);
+        let widened = program.replace("x <= 39", "x <= 40");
+        let widened_direct = widened.replace("i32 published = x;", "").replace("published < 40", "x < 40");
+        let independent = widened_direct.replace("x <= 40", "x <= 39").replace("%%end", &format!(
+            "unit(i32) external_probe = fn(x) {{ core.require(x < 4, {OUTPUT}); }}; external_probe(1); %%end"));
+        for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+            let prepare = |text: &str, scope| prepare_loaded_scalar_ordered_local_proof_contexts(
+                vec![(declarations(&app,text),Vec::new())],[],vec![app.clone()],
+                ScalarPreparationInputs { target_layout },scope,Vec::new(),
+            ).unwrap().with_selected_opaque_artifact(&app,None).unwrap();
+            for (text, rejected_phrase, singleton, cap_must_observe) in [
+                (&widened,"core.require(published",Some(BigInt::from(40)),false),
+                (&widened_direct,"core.require(x < 40",Some(BigInt::from(40)),true),
+                (&independent,"core.require(x < 4",None,true),
+            ] {
+                assert!(prepare(text,ScalarCheckerScope::MainFlowOnly).run().unwrap().directives.is_empty());
+                let all = prepare(text,ScalarCheckerScope::CurrentPackage).run().unwrap();
+                let [failure] = all.directives.as_slice() else { panic!("one genuine independent counterexample"); };
+                match prepare(text,ScalarCheckerScope::CurrentPackage)
+                    .search_startup_authored_path(std::num::NonZeroUsize::MIN)
+                {
+                    Ok((first,completion,path,active)) => {
+                        assert!(active && completion == StartupAuthoredCompletion::LimitReached);
+                        assert_eq!(first,all.directives);
+                        if singleton.is_some() {
+                            let guard = "x <= 40";
+                            let start = text.find(guard).unwrap() as u32;
+                            let span = wosy_syntax::SourceSpan::new(app.clone(),ByteSpan::new(start,start + guard.len() as u32));
+                            assert!(path.contains_branch(span,true), "the selected failure reached the wider authored arm");
+                        }
+                    }
+                    Err(ProjectCheck::Unsupported) if !cap_must_observe => {}
+                    Err(error) => panic!("{error:?}"),
+                }
+                assert_eq!(failure.source,app);
+                assert_eq!(failure.directive.start as usize,text.find(rejected_phrase).unwrap());
+                let expected = singleton.as_ref().map_or_else(
+                    || (BigInt::from(4),BigInt::from(i32::MAX)), |value| (value.clone(),value.clone()));
+                assert!(failure.witness.intervals_at(0,0).unwrap().eq([(&expected.0,&expected.1)]));
             }
         }
     }
