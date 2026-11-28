@@ -79,6 +79,7 @@ impl ScalarAssignmentTyping {
 // update fields in place. Keys are compared only and never dereferenced or published.
 pub(super) struct PreparationOccurrenceTyping {
     pub(super) runtime_erased_directives: std::collections::HashSet<*const ScalarExpression>,
+    pub(super) runtime_contextual_locals: bool,
     module_assignments: HashMap<*const ScalarAssignment, Vec<ScalarType>>,
     calls: HashMap<*const ScalarExpression, CheckedCallSignature>,
     tail_conditional_outputs: HashMap<*const ScalarExpression, Vec<ScalarType>>,
@@ -137,7 +138,6 @@ impl PreparationOccurrenceTyping {
         self.checker_directives.remove(&std::ptr::from_ref(expression))
     }
 
-    #[cfg(any(test, feature = "internal-checker"))]
     pub(super) fn checked_expression_type(
         &self,
         expression: &ScalarExpression,
@@ -342,6 +342,10 @@ impl<'a> ScalarInferenceBuilder<'a> {
     #[cfg(feature = "internal-checker")]
     pub(super) fn shared_snapshot_type(&self, id: super::ScalarStructId) -> std::rc::Rc<super::ScalarStructId> {
         self.occurrences.snapshot_types.get(&id).cloned().unwrap_or_else(|| std::rc::Rc::new(id))
+    }
+
+    pub(super) fn record_runtime_contextual_local(&mut self) {
+        if !self.suppress_checked_occurrences { self.occurrences.runtime_contextual_locals = true; }
     }
 
     pub(super) fn record_runtime_erased_directive(&mut self, expression: &ScalarExpression) {

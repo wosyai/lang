@@ -22,6 +22,7 @@ pub(super) struct ContextualPlaces {
     pub(super) inherited: Vec<InheritedContextualOccurrence>,
     pub(super) conflicted_types: HashSet<String>,
     dormant_operands: HashMap<ByteSpan, (usize, ReferenceBindingId)>,
+    pub(super) dormant_formal_names: HashMap<ReferenceBindingId, String>,
     pub(super) has_pending_formals: bool,
 }
 
@@ -264,7 +265,13 @@ pub(super) fn prepare(
                 !remove
             });
             for (index, occurrence) in result.inherited.iter().enumerate() {
-                result.dormant_operands.insert(occurrence.span, (index, contextual_formal(&canonical.source, occurrence.function)));
+                let formal = contextual_formal(&canonical.source, occurrence.function);
+                result.dormant_operands.insert(occurrence.span, (index, formal.clone()));
+                // In this admitted path all occurrences denote the one
+                // source name established by local_integer or the pending
+                // project type gate. Retain it even if diagnostics later
+                // discard the original inherited-occurrence list.
+                result.dormant_formal_names.entry(formal).or_insert_with(||occurrence.name.clone());
             }
         }
     }

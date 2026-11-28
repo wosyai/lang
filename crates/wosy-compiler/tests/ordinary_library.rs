@@ -1031,8 +1031,14 @@ fn build_erases_checked_directives_around_sealed_enum_match_and_generic_body() {
         assert_ne!(authored, malformed);
         let error = build_with_analysis_erasure(&malformed, target).expect_err("malformed condition must be typechecked");
         assert!(!error.contains("requires a prefix"), "{error}");
-        let missing = authored.replace(".generic_value=value;", ".generic_value=missing;");
-        assert!(build_with_analysis_erasure(&missing, target).is_err());
+        let checked_integer = format!(r#"{authored} core.require(true, {{.stdout="";.stderr="";.code=echo<u8>(1);.files=[];}});"#);
+        assert_eq!(build_with_analysis_erasure(&checked_integer, target).unwrap(),
+            build_with_analysis_erasure(baseline, target).unwrap());
+        let checked_float = checked_integer.replace(".code=echo<u8>(1);", ".code=echo<f32>(1.0);");
+        assert_ne!(checked_integer,checked_float);
+        let typed_error = build_with_analysis_erasure(&checked_float, target)
+            .expect_err("concretely instantiated f32 cannot be the analysis exit code");
+        assert!(typed_error.contains("checker output code requires an integer value"), "{typed_error}");
         for nonempty in ["if (true) { core.system_panic(); };", "unsafe {}"] {
             let effectful = authored.replace("if (true) {};", nonempty);
             assert!(build_with_analysis_erasure(&effectful, target).is_err(), "{effectful}");
@@ -1085,7 +1091,9 @@ fn build_erases_dead_total_context_work_but_preserves_live_and_effectful_context
     let snippet = r#"
         i32 core.context.credits=1;
         core.context.credits=core.context.credits +@ 1;
-        core.require(core.context.credits==2, {.stdout="logical";.stderr="";.code=3;.files=[];});
+        bool core.context.predicate=true==false;
+        core.context.predicate=core.context.predicate!=true;
+        core.require(core.context.credits==2 && core.context.predicate, {.stdout="logical";.stderr="";.code=3;.files=[];});
     "#;
     let authored=blank.replace("fn {};", &format!("fn {{ {snippet} }};"));
     let live=authored.replace("core.require(", "if (core.context.credits!=2) { core.system_panic(); }; core.require(");

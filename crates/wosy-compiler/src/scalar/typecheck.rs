@@ -1183,6 +1183,7 @@ pub(super) fn block_item_type_in_module(
     match item {
         ScalarBlockItem::LocalBinding(binding) => {
             for receiver in &binding.receivers {
+                if receiver.contextual_storage.is_some() { inference.record_runtime_contextual_local(); }
                 validate_identifier_style(
                     &module.source,
                     &receiver.name,
@@ -3414,7 +3415,9 @@ fn check_runtime_analysis_directive(
         return ScalarType::Error;
     };
     let code_type = check(code, None, diagnostics, inference);
-    expect_module_integer(module, &code_type, expression_span(code), diagnostics);
+    if !is_error_type(&code_type) && !is_integer_type(&code_type) {
+        diagnostics.push(module_diagnostic(module, "B0003", "checker output code requires an integer value", expression_span(code)));
+    }
     fn text(
         node: &ScalarExpression, module: &ScalarModuleTyping<'_>, modules: &[ScalarModuleTyping<'_>],
         diagnostics: &mut Vec<super::Diagnostic>, inference: &mut ScalarInferenceBuilder<'_>,

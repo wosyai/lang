@@ -314,122 +314,220 @@ pub(super) fn erase_runtime(items: &mut [ScalarItem], checked: &HashSet<*const S
     Erase(checked).root(items);
 }
 
-/// Keep authored typing/static-use separate from runtime liveness. After
-/// analysis operands disappear, a private contextual slot need not exist if
-/// every definition is total and there are no runtime reads or address uses.
-/// An unresolved contextual formal can name an enclosing lexical slot; until
-/// such an edge is authenticated no deletion is allowed in that project.
-pub(super) fn erase_unused_contextual_state(modules: &mut [ScalarModule]) {
-    fn total_context_value(expression: &ScalarExpression, slot: Option<&ReferenceBindingId>) -> bool {
-        let mut pending = vec![expression];
-        while let Some(expression) = pending.pop() {
-            match expression {
-                ScalarExpression::Integer { .. } | ScalarExpression::Boolean { .. } => {}
-                ScalarExpression::Contextual { binding, .. } if slot == Some(binding) => {}
-                ScalarExpression::Binary {
-                    operator: BinaryOperator::WrappingAdd | BinaryOperator::BitAnd |
-                        BinaryOperator::BitOr | BinaryOperator::BitXor,
-                    left, right, ..
-                } => pending.extend([left.as_ref(), right.as_ref()]),
-                ScalarExpression::Unary {
-                    operator: UnaryOperator::BitwiseNot | UnaryOperator::LogicalNot,
-                    operand, ..
-                } => pending.push(operand),
-                // Ordinary calls, checked arithmetic, allocation, addresses,
-                // unsafe bodies and runtime control are not total proof-only work.
-                _ => return false,
-            }
-        }
-        true
-    }
-    fn supported_atom(ty: &ScalarType) -> bool {
+/// Runtime liveness never changes authored static-use checks. Only total
+/// values for private proven-unobserved lexical slots can disappear.
+pub(super) fn erase_unused_contextual_state(
+    modules: &mut [ScalarModule],
+    occurrence_types: &[inference::PreparationOccurrenceTyping],
+    formal_names: &HashMap<ReferenceBindingId, Option<String>>,
+) {
+    fn slot_atom(ty: &ScalarType) -> bool {
         *ty == ScalarType::Bool || typecheck::is_integer_type(ty)
     }
-    fn drop_binding(binding: &ScalarBinding) -> Option<&ReferenceBindingId> {
-        let [receiver] = binding.receivers.as_slice() else { return None; };
-        let id = receiver.contextual_storage.as_ref()?;
-        (id.kind == ReferenceBindingKind::Declared && !binding.is_allocation
-            && receiver.allocation_length.is_none()
-            && supported_atom(&receiver.ty)
-            && binding.output_values.len() == 1
-            && total_context_value(&binding.value, None)
-            && total_context_value(&binding.output_values[0].value, None)).then_some(id)
+    fn primitive_value(ty: &ScalarType) -> bool {
+        slot_atom(ty) || matches!(ty, ScalarType::Char | ScalarType::F32 | ScalarType::F64)
     }
-    fn drop_assignment(assignment: &ScalarAssignment) -> Option<&ReferenceBindingId> {
-        let [target] = assignment.targets.as_slice() else { return None; };
-        let [value] = assignment.values.as_slice() else { return None; };
-        let ScalarPlace::Contextual { binding, ty, .. } = &target.place else { return None; };
-        (binding.kind == ReferenceBindingKind::Declared && supported_atom(ty)
-            && total_context_value(&assignment.value, Some(binding))
-            && total_context_value(value, Some(binding))).then_some(binding)
-    }
-
-    #[derive(Default)]
-    struct Census {
-        candidates: HashSet<ReferenceBindingId>,
-        observed: HashSet<ReferenceBindingId>,
-        inherited: bool,
-    }
-    impl Census {
-        fn observe(&mut self, binding: &ReferenceBindingId) {
-            self.inherited |= binding.kind == ReferenceBindingKind::ContextualFormal;
-            self.observed.insert(binding.clone());
+    fn total_value(
+        expression: &ScalarExpression,
+        slot: Option<&ReferenceBindingId>,
+        types: &inference::PreparationOccurrenceTyping,
+    ) -> bool {
+        if !types.checked_expression_type(expression).is_some_and(primitive_value) { return false; }
+        match expression {
+            ScalarExpression::Integer { .. } | ScalarExpression::Boolean { .. } |
+            ScalarExpression::Char { .. } | ScalarExpression::Float { .. } => true,
+            ScalarExpression::Contextual { binding, .. } => slot == Some(binding),
+            ScalarExpression::Binary {
+                operator: BinaryOperator::WrappingAdd | BinaryOperator::BitAnd |
+                    BinaryOperator::BitOr | BinaryOperator::BitXor |
+                    BinaryOperator::And | BinaryOperator::Or |
+                    BinaryOperator::Equal | BinaryOperator::NotEqual |
+                    BinaryOperator::Less | BinaryOperator::LessEqual |
+                    BinaryOperator::Greater | BinaryOperator::GreaterEqual,
+                left, right, ..
+            } => total_value(left, slot, types) && total_value(right, slot, types),
+            ScalarExpression::Unary {
+                operator: UnaryOperator::BitwiseNot | UnaryOperator::LogicalNot,
+                operand, ..
+            } => total_value(operand, slot, types),
+            // Remaining checked arithmetic can trap. Calls, ownership
+            // effects, allocation, addresses and control remain in runtime.
+            _ => false,
         }
     }
-    impl Walk for Census {
+
+    struct Observers<'a> {
+        names: &'a HashMap<ReferenceBindingId, Option<String>>,
+        direct: HashSet<ReferenceBindingId>,
+        inherited_names: HashSet<&'a str>,
+        unresolved_types: Vec<ScalarType>,
+    }
+    impl<'a> Observers<'a> {
+        fn observe(&mut self, binding: &ReferenceBindingId, ty: &ScalarType) {
+            if binding.kind != ReferenceBindingKind::ContextualFormal {
+                self.direct.insert(binding.clone());
+            } else if let Some(Some(name)) = self.names.get(binding) {
+                self.inherited_names.insert(name);
+            } else if !self.unresolved_types.contains(ty) {
+                // Preserve only slots with a genuinely ambiguous compatible
+                // formal, never all unrelated types or known other names.
+                self.unresolved_types.push(ty.clone());
+            }
+        }
+        fn observes(&self, id: &ReferenceBindingId, name: &str, ty: &ScalarType) -> bool {
+            self.direct.contains(id) || self.inherited_names.contains(name)
+                || self.unresolved_types.iter().any(|other| other == ty || *other == ScalarType::Error)
+        }
+    }
+
+    // The addresses are consulted only as same-tree identity; no pointer
+    // gets dereferenced. Classification occurs once before mutation.
+    #[derive(Default)]
+    struct DropSites {
+        bindings: HashMap<*const ScalarBinding, (ReferenceBindingId, String, ScalarType)>,
+        assignments: HashMap<*const ScalarAssignment, ReferenceBindingId>,
+    }
+    struct Census<'a, 'b> {
+        observers: &'a mut Observers<'b>,
+        sites: &'a mut DropSites,
+        types: &'a inference::PreparationOccurrenceTyping,
+    }
+    impl Walk for Census<'_, '_> {
+        fn enter_root(&mut self, item: &mut ScalarItem) {
+            if let ScalarItem::Binding(binding) = item {
+                // The module member and artifact ABI can expose these
+                // declarations through other preparation stages.
+                for receiver in &binding.receivers {
+                    if let Some(id) = &receiver.contextual_storage {
+                        self.observers.observe(id, &receiver.ty);
+                    }
+                }
+            }
+        }
         fn enter_expr(&mut self, expression: &mut ScalarExpression) -> bool {
-            if let ScalarExpression::Contextual { binding, .. } = expression { self.observe(binding); }
+            if let ScalarExpression::Contextual { binding, ty, .. } = expression { self.observers.observe(binding, ty); }
             true
         }
         fn enter_place(&mut self, place: &mut ScalarPlace) -> bool {
-            if let ScalarPlace::Contextual { binding, .. } = place { self.observe(binding); }
+            if let ScalarPlace::Contextual { binding, ty, .. } = place { self.observers.observe(binding, ty); }
             true
         }
         fn enter_binding(&mut self, binding: &mut ScalarBinding) -> bool {
-            if let Some(id) = drop_binding(binding) {
-                self.candidates.insert(id.clone());
-                return false;
+            if let ([receiver], [output]) = (binding.receivers.as_slice(), binding.output_values.as_slice()) {
+                if let Some(id) = &receiver.contextual_storage {
+                    // output_source(0) evaluates binding.value; consistency
+                    // prevents an inspection mirror from hiding a new use.
+                    if id.kind == ReferenceBindingKind::Declared && !binding.is_allocation
+                        && receiver.allocation_length.is_none() && slot_atom(&receiver.ty)
+                        && output.value == binding.value && total_value(&binding.value, None, self.types)
+                    {
+                        self.sites.bindings.insert(std::ptr::from_ref(binding),
+                            (id.clone(), receiver.name.clone(), receiver.ty.clone()));
+                        return false;
+                    }
+                }
             }
-            // A non-total contextual install keeps the slot even if no
-            // subsequent visible use requires its value.
             for receiver in &binding.receivers {
-                if let Some(id) = &receiver.contextual_storage { self.observe(id); }
+                if let Some(id) = &receiver.contextual_storage { self.observers.observe(id, &receiver.ty); }
             }
             true
         }
         fn enter_assignment(&mut self, assignment: &mut ScalarAssignment) -> bool {
-            // This destination is not an observable read, and the admitted
-            // RHS can only mention that same private slot.
-            drop_assignment(assignment).is_none()
-        }
-    }
-
-    let mut census = Census::default();
-    for module in &mut *modules { census.root(&mut module.items); }
-    if census.inherited || census.candidates.is_empty() { return; }
-    census.candidates.retain(|id| !census.observed.contains(id));
-    if census.candidates.is_empty() { return; }
-
-    struct Remove(HashSet<ReferenceBindingId>);
-    impl Walk for Remove {
-        fn enter_root(&mut self, item: &mut ScalarItem) {
-            if let ScalarItem::Binding(binding) = item {
-                if drop_binding(binding).is_some_and(|id| self.0.contains(id)) {
-                    *item = ScalarItem::Executable(ScalarBlockItem::Expression(empty_unit(binding.span)));
+            if let ([target], [value]) = (assignment.targets.as_slice(), assignment.values.as_slice()) {
+                if let ScalarPlace::Contextual { binding, ty, .. } = &target.place {
+                    if binding.kind == ReferenceBindingKind::Declared && slot_atom(ty)
+                        && assignment.value == *value && total_value(value, Some(binding), self.types)
+                    {
+                        self.sites.assignments.insert(std::ptr::from_ref(assignment), binding.clone());
+                        return false;
+                    }
                 }
             }
+            true
         }
+    }
+    if modules.len() != occurrence_types.len() { return; }
+    let mut sites = DropSites::default();
+    let mut observers = Observers { names: formal_names, direct: HashSet::new(),
+        inherited_names: HashSet::new(), unresolved_types: Vec::new() };
+    for (module, types) in modules.iter_mut().zip(occurrence_types) {
+        Census { observers: &mut observers, sites: &mut sites, types }.root(&mut module.items);
+    }
+    let dead: HashSet<_> = sites.bindings.values().filter_map(|(id, name, ty)|
+        (!observers.observes(id, name, ty)).then_some(id.clone())).collect();
+    if dead.is_empty() { return; }
+
+    struct Remove<'a> { dead: &'a HashSet<ReferenceBindingId>, sites: DropSites }
+    impl Walk for Remove<'_> {
         fn enter_item(&mut self, item: &mut ScalarBlockItem) {
             let span = match item {
-                ScalarBlockItem::LocalBinding(binding)
-                    if drop_binding(binding).is_some_and(|id| self.0.contains(id)) => binding.span,
-                ScalarBlockItem::Assignment(assignment)
-                    if drop_assignment(assignment).is_some_and(|id| self.0.contains(id)) => assignment.span,
+                ScalarBlockItem::LocalBinding(binding) if self.sites.bindings.get(&std::ptr::from_ref(binding))
+                    .is_some_and(|(id, _, _)|self.dead.contains(id)) => binding.span,
+                ScalarBlockItem::Assignment(assignment) if self.sites.assignments.get(&std::ptr::from_ref(assignment))
+                    .is_some_and(|id|self.dead.contains(id)) => assignment.span,
                 _ => return,
             };
             *item = ScalarBlockItem::Expression(empty_unit(span));
         }
     }
-    let mut removal = Remove(census.candidates);
+    let mut removal = Remove { dead: &dead, sites };
     for module in modules { removal.root(&mut module.items); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_inherited_observer_keeps_matching_name_not_every_same_type_slot() {
+        let app = SourceIdentity::new("p".into(), "app".into(), "src/main.w".into(), "pinned".into());
+        let reader = SourceIdentity::new("p".into(), "app".into(), "src/reader.w".into(), "pinned".into());
+        let read = |source: &SourceIdentity, text: &str| {
+            let parse = crate::parse_source(source.clone(), text.into(), &[]);
+            assert!(parse.diagnostics.is_empty(), "{:?}", parse.diagnostics);
+            derive_scalar_declarations(parse.result.canonical_cst(), true, true, false, None, None,
+                #[cfg(feature = "internal-checker")] false)
+        };
+        let helper_source = "%%start\ni32() read = fn { core.context.live };\n%%end";
+        let caller_source = r#"%%start
+            observer = namespace app "src/reader.w";
+            unit() site = fn {
+                i32 core.context.live = 1;
+                i32 core.context.ghost = 0;
+                core.require(core.context.ghost == 0,
+                    {.stdout="";.stderr="";.code=19;.files=[];});
+                if (observer.read() != 1) { core.system_panic(); };
+            };
+            site();
+        %%end"#;
+        for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            let helper = read(&reader, helper_source);
+            let caller = read(&app, caller_source);
+            assert!(helper.contextual_places.has_pending_formals);
+            assert_eq!(caller.contextual_places.declarations.len(),2);
+            let (project, formals) = project_from_declarations_with_context_types(
+                vec![
+                    (helper, vec![]),
+                    (caller, vec![ScalarNamespaceBinding {
+                        binding: "observer".into(), target: reader.clone(), span: ByteSpan::new(0, 0),
+                    }]),
+                ], vec![reader.clone(), app.clone()], ScalarPreparationInputs { target_layout }, true,
+            ).unwrap();
+            assert_eq!(formals.names.len(), 1);
+            assert_eq!(formals.names.values().next().and_then(|name|name.as_deref()), Some("live"));
+            let (validation, _) = typecheck_scalar_project_with_formals(project, formals, false);
+            assert!(validation.diagnostics.is_empty(), "{:?}", validation.diagnostics);
+            let caller = validation.project.modules.iter().find(|m|m.source==app).unwrap();
+            let function = caller.items.iter().find_map(|item|match item {
+                ScalarItem::Function(f) if f.name=="site"=>Some(f),
+                _=>None,
+            }).unwrap();
+            let names = function.body.items.iter().filter_map(|item|match item {
+                ScalarBlockItem::LocalBinding(binding) if binding.contextual_storage().is_some() =>
+                    Some(binding.name.as_str()),
+                _=>None,
+            }).collect::<Vec<_>>();
+            assert_eq!(names,["live"]);
+        }
+    }
 }

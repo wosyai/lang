@@ -2893,14 +2893,14 @@ fn typecheck_scalar_project_in_mode(
     project: ScalarProject,
     #[cfg(any(test, feature = "internal-checker"))] checker_directives: bool,
 ) -> (ScalarProjectValidation, Vec<PreparationOccurrenceTyping>) {
-    typecheck_scalar_project_with_formals(project, HashMap::new(),
+    typecheck_scalar_project_with_formals(project, PreparedContextualFormals::default(),
         #[cfg(any(test, feature = "internal-checker"))]
         checker_directives,
     )
 }
 
 fn typecheck_scalar_project_with_formals(
-    project: ScalarProject, contextual_formals: HashMap<ReferenceBindingId, ScalarType>,
+    project: ScalarProject, contextual_formals: PreparedContextualFormals,
     #[cfg(any(test, feature = "internal-checker"))] checker_directives: bool,
 ) -> (ScalarProjectValidation, Vec<PreparationOccurrenceTyping>) {
     typecheck_scalar_project_with_build_proofs(project, contextual_formals, &HashMap::new(),
@@ -2908,7 +2908,7 @@ fn typecheck_scalar_project_with_formals(
 }
 
 fn typecheck_scalar_project_with_build_proofs(
-    project: ScalarProject, contextual_formals: HashMap<ReferenceBindingId, ScalarType>,
+    project: ScalarProject, contextual_formals: PreparedContextualFormals,
     build_proofs: &HashMap<SourceIdentity, Vec<CstNode>>,
     #[cfg(any(test, feature = "internal-checker"))] checker_directives: bool,
 ) -> (ScalarProjectValidation, Vec<PreparationOccurrenceTyping>) {
@@ -2919,7 +2919,7 @@ fn typecheck_scalar_project_with_build_proofs(
         module.layouts = ScalarTargetLayouts::new(module.target_layout);
     }
     let mut project_declarations = declarations::resolve_project_types(&mut project.modules);
-    project_declarations.set_contextual_formal_types(contextual_formals);
+    project_declarations.set_contextual_formal_types(contextual_formals.types);
     resolve_project_struct_layouts(&mut project, &mut diagnostics);
     let (struct_policies, enum_policies) = compute_copy_policies(
         &project
@@ -3419,9 +3419,11 @@ fn typecheck_scalar_project_with_build_proofs(
                 analysis_directive::erase_runtime(&mut module.items, &occurrences.runtime_erased_directives);
                 occurrences
             })
-            .collect();
-        if erase_contextual {
-            analysis_directive::erase_unused_contextual_state(&mut project.modules);
+            .collect::<Vec<_>>();
+        if erase_contextual && occurrence_typing.iter().any(|module| module.runtime_contextual_locals) {
+            analysis_directive::erase_unused_contextual_state(
+                &mut project.modules, &occurrence_typing, &contextual_formals.names,
+            );
         }
         occurrence_typing
     } else {
@@ -3461,7 +3463,7 @@ pub fn prepare_scalar_project(
         PreparedScalarProject::new(project)
     } else {
         PreparedScalarProject::from_canonical_typing(typecheck_scalar_project_with_build_proofs(
-            project, HashMap::new(), &build_proofs,
+            project, PreparedContextualFormals::default(), &build_proofs,
             #[cfg(any(test, feature = "internal-checker"))] false,
         ))
     }
@@ -3476,10 +3478,18 @@ fn project_from_declarations(
         .map(|(project, _)| project)
 }
 
+#[derive(Default)]
+struct PreparedContextualFormals {
+    types: HashMap<ReferenceBindingId, ScalarType>,
+    // A formal identity belongs to one callable. Conflicting spellings
+    // leave only the formal's checked type as observer authority.
+    names: HashMap<ReferenceBindingId, Option<String>>,
+}
+
 fn project_from_declarations_with_context_types(
     declarations: Vec<(ScalarSourceDeclarations, Vec<ScalarNamespaceBinding>)>,
     initialization_order: Vec<SourceIdentity>, inputs: ScalarPreparationInputs, allow_pending: bool,
-) -> Result<(ScalarProject, HashMap<ReferenceBindingId, ScalarType>), ScalarProjectPreparationRejection> {
+) -> Result<(ScalarProject, PreparedContextualFormals), ScalarProjectPreparationRejection> {
     let mut modules = Vec::with_capacity(declarations.len());
     let mut diagnostics = Vec::new();
     let mut pending_formals = Vec::new();
@@ -3490,6 +3500,7 @@ fn project_from_declarations_with_context_types(
         .then(HashMap::<String, HashMap<String, HashSet<String>>>::new);
     let mut contextual_types = HashMap::<String, (ScalarType, SourceSpan, bool)>::new();
     let mut inherited = Vec::new();
+    let mut formal_names = HashMap::<ReferenceBindingId, Option<String>>::new();
     for (declarations, namespace_bindings) in declarations {
         let ScalarSourceDeclarations {
             source,
@@ -3500,6 +3511,15 @@ fn project_from_declarations_with_context_types(
             contextual_places,
             ..
         } = declarations;
+        for (formal, name) in contextual_places.dormant_formal_names {
+            use std::collections::hash_map::Entry;
+            match formal_names.entry(formal) {
+                Entry::Vacant(entry) => { entry.insert(Some(name)); }
+                Entry::Occupied(mut entry) => {
+                    if entry.get().as_ref() != Some(&name) { entry.insert(None); }
+                }
+            }
+        }
         for index in contextual_places.first_declarations {
             let storage = &contextual_places.declarations[index];
             if let Some(providers) = &mut package_providers {
@@ -3566,7 +3586,7 @@ fn project_from_declarations_with_context_types(
             message: "project contextual type declared here; call binding is not resolved".to_owned(),
         });
     }
-    let mut resolved = HashMap::new();
+    let mut resolved = PreparedContextualFormals { names: formal_names, ..PreparedContextualFormals::default() };
     for (formal, span, name) in pending_formals {
         let ty = if allow_pending {
             contextual_types.get(&name).and_then(|(ty, _, conflict)| {
@@ -3578,7 +3598,7 @@ fn project_from_declarations_with_context_types(
             })
         } else { None };
         if let Some(ty) = ty {
-            resolved.insert(formal, ty.clone());
+            resolved.types.insert(formal, ty.clone());
         } else {
             diagnostics.push(contextual::reported_error(SourceSpan::new(formal.source, span),
                 "no unambiguous checked project type for inherited contextual binding"));
