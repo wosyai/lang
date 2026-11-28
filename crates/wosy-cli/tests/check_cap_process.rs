@@ -908,28 +908,37 @@ fn check_cap_process_initializes_exact_passive_part_and_nested_literals() {
     }
 }
 
+const OPAQUE_CHECK_BUILDER: &str = r#"
+[builders.never]
+command = ["wosy-check-must-not-invoke-this-builder"]
+args = []
+toolchain_identity = "opaque-check-fixture"
+"#;
+const DEV_EXPORTS: &str = "[targets.app.artifacts.main.profiles.dev.exports]\n";
+
 #[test]
 fn check_configured_opaque_builder_does_not_infer_no_escape_from_missing_exports() {
     let app = r#"%%start
         unit(i32) checked = fn(value) {
             core.require(value < 4, {.stdout="independent";.stderr="";.code=27;.files=[];});
         };
+        unit(i32) fallback = fn(value) { };
         unit((unit(i32)),i32) dispatch = fn(callback,input) { callback(input); };
         dispatch(checked,1);
     %%end"#;
-    for (layout, profile_additions) in [
-        ("native",""),
-        ("wasm-wasip1",""),
-        ("wasm-wasip1","[targets.app.artifacts.main.profiles.dev.exports]\n"),
-        ("wasm-wasip1","[targets.app.artifacts.main.profiles.dev.exports]\nbrowser_entry = \"checked\"\n"),
+    for (layout, selected_wrapper) in [
+        ("native", None),
+        ("wasm-wasip1", None),
+        ("wasm-wasip1", Some("checked")),
+        // Even a valid map that points elsewhere is not a complete roster.
+        ("wasm-wasip1", Some("fallback")),
     ] {
         let fixture = Fixture::new();
-        let manifest = format!(r#"
-[builders.never]
-command = ["wosy-check-must-not-invoke-this-builder"]
-args = []
-toolchain_identity = "opaque-check-fixture"
-{profile_additions}"#);
+        let mut manifest = OPAQUE_CHECK_BUILDER.to_owned();
+        if let Some(wrapper) = selected_wrapper {
+            manifest.push_str(DEV_EXPORTS);
+            manifest.push_str(&format!("browser_entry = {wrapper:?}\n"));
+        }
         fixture.package("",layout,"dev",&manifest,app);
         assert_terminal(&fixture.run(&["--main-flow-only"]),0,b"",b"");
         for quota in [vec!["--declared-package"],vec!["--declared-package","--all-errors"]] {
@@ -939,4 +948,28 @@ toolchain_identity = "opaque-check-fixture"
         fixture.package("",layout,"dev",&manifest,&universally_valid);
         assert_terminal(&fixture.run(&["--declared-package","--all-errors"]),0,b"",b"");
     }
+}
+
+#[test]
+fn check_configured_opaque_builder_does_not_treat_invalid_exports_as_omitted() {
+    let app = r#"%%start
+        core.require(false, {.stdout="must not publish";.stderr="";.code=27;.files=[];});
+    %%end"#;
+    let fixture = Fixture::new();
+    // Omission is legal, but the public profile grammar does not accept
+    // a present empty table. With malformed input no authored effect runs.
+    fixture.package("","wasm-wasip1","dev",
+        &format!("{OPAQUE_CHECK_BUILDER}{DEV_EXPORTS}"),app);
+    for scope in ["--main-flow-only","--declared-package"] {
+        assert_terminal(&fixture.run(&[scope]),2,b"",
+            b"wosy: check: invalid manifest: artifact profile exports must not be empty\n");
+        assert!(!fixture.output().exists());
+    }
+    // A non-empty map is syntactically legal, but cannot grant authority
+    // to a non-existent Wosy declaration for the selected artifact.
+    fixture.package("","wasm-wasip1","dev",
+        &format!("{OPAQUE_CHECK_BUILDER}{DEV_EXPORTS}browser_entry = \"not_a_root_function\"\n"),app);
+    assert_terminal(&fixture.run(&["--declared-package","--all-errors"]),2,b"",
+        b"wosy: check: unsupported analysis; no result published\n");
+    assert!(!fixture.output().exists());
 }
