@@ -20347,3 +20347,101 @@ define void @wosy_composed(i32 %one, i32 %two, i64 %first, i64 %second, i64 %thi
         }
     }
 }
+
+#[test]
+fn projected_owner_borrowed_recursive_worker_keeps_extent_and_caller_retirement() {
+    use inkwell::{memory_buffer::MemoryBuffer, values::{CallSiteValue, InstructionOpcode}};
+    let source = SourceIdentity::new(
+        "project".into(), "workbench".into(), "src/projected-owner-recursive.w".into(), "r1".into(),
+    );
+    let text = include_str!("../../tests/fixtures/projected-owner-recursive.w");
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        for (authored, sealed) in [
+            (text.to_owned(), true),
+            (text.replace("_walk", "walk"), false),
+            (text.replace("unit(u64,u64,u64) inspect", "u64(u64) opaque = fn(n) { n };
+unit(u64,u64,u64) inspect")
+                .replace("    _walk(&!local.storage", "    opaque(count);
+    _walk(&!local.storage"), false),
+        ] {
+            let parsed = parse_source(source.clone(), authored, &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            let has_extent_refusal = |diagnostics: &[crate::Diagnostic]| {
+                diagnostics.iter().any(|diagnostic|
+                    diagnostic.message == "checked runtime array write requires the extent of the dereferenced backing")
+            };
+            let prepared = crate::prepare_scalar_project_with_access(
+                vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
+                vec![source.clone()], ScalarPreparationInputs { target_layout: layout },
+                Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+            );
+            let prepared = match prepared {
+                Ok(prepared) => prepared,
+                Err(failure) if !sealed && has_extent_refusal(&failure.diagnostics) => continue,
+                Err(failure) => panic!("{:?}", failure.diagnostics),
+            };
+            assert!(has_extent_refusal(analyze_scalar_build(&prepared).diagnostics()), "not enabled in ordinary builds");
+            let checked = crate::scalar::analyze_scalar_build_projected(&prepared);
+            if !sealed {
+                assert!(has_extent_refusal(checked.diagnostics()), "unsealed worker cannot acquire the private ABI");
+                continue;
+            }
+            assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
+            let ir = emit_scalar_build_project_llvm(&checked).unwrap().to_text();
+            let symbol = |name| project_function_name(&source, name);
+            let context = Context::create();
+            let module = context.create_module_from_ir(
+                MemoryBuffer::create_from_memory_range_copy(ir.as_bytes(), "projected recursive loan"),
+            ).unwrap();
+            module.verify().unwrap();
+            let inspect = module.get_function(&symbol("inspect")).unwrap();
+            let worker = module.get_function(&symbol("_walk")).unwrap();
+            let leaf = module.get_function(&symbol("_write")).unwrap();
+            let alloc = module.get_function(super::CORE_ALLOC_SYMBOL).unwrap();
+            let free = module.get_function(super::CORE_FREE_SYMBOL).unwrap();
+            let stdlib = prepared.checked_access().unwrap();
+            let bounds = module.get_function(&project_function_name(&stdlib.source, &stdlib.in_extent)).unwrap();
+            fn calls<'ctx>(
+                body: inkwell::values::FunctionValue<'ctx>,
+                target: inkwell::values::FunctionValue<'ctx>,
+            ) -> Vec<inkwell::values::InstructionValue<'ctx>> {
+                body.get_basic_blocks().into_iter().flat_map(|block|
+                    std::iter::successors(block.get_first_instruction(), |instruction| instruction.get_next_instruction()))
+                    .filter(|&instruction| CallSiteValue::try_from(instruction).ok()
+                        .is_some_and(|call| call.get_called_fn_value() == Some(target))).collect()
+            }
+            let [entry] = calls(inspect, worker).try_into().expect("one projected loan");
+            let [recursive] = calls(worker, worker).try_into().expect("one exact recursive reborrow");
+            let [write] = calls(worker, leaf).try_into().expect("one exact leaf reborrow");
+            let formal = worker.get_nth_param(0).unwrap().into_struct_value();
+            assert_eq!(formal.get_type().get_field_types()[0].into_int_type().get_bit_width(),
+                if layout == ScalarTargetLayout::WASM32 { 32 } else { 64 });
+            for forwarded in [recursive, write] {
+                let pair = known_field_operand(forwarded, 0).unwrap().as_instruction_value().unwrap();
+                let count = known_field_operand(pair, 1).unwrap().as_instruction_value().unwrap();
+                assert_eq!(count.get_opcode(), InstructionOpcode::ExtractValue);
+                assert_eq!(known_field_operand(count, 0), Some(formal.into()));
+            }
+            let argument = known_field_operand(entry, 0).unwrap().as_instruction_value().unwrap();
+            let count = known_field_operand(argument, 1).unwrap().as_instruction_value().unwrap();
+            let capture = known_field_operand(count, 0).unwrap();
+            assert_eq!(capture.as_instruction_value().unwrap().get_opcode(), InstructionOpcode::Load);
+            assert_eq!(calls(leaf, bounds).len(), 1, "leaf uses the shipped checked access");
+            assert_eq!(calls(inspect, alloc).len(), 1);
+            assert_eq!(calls(inspect, free).len(), 1);
+            assert!(calls(worker, free).is_empty() && calls(leaf, free).is_empty());
+            assert!(calls(worker, alloc).is_empty() && calls(leaf, alloc).is_empty());
+            if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
+                let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+                let inspect = symbol("inspect");
+                let adapter = format!(r#"
+define void @wosy_recursive(i64 %count, i64 %index, i64 %remaining) {{
+    call void @{inspect}(i64 %count, i64 %index, i64 %remaining)
+    ret void
+}}
+"#);
+                write_projected_owner_qualification(out, target, "recursive", &ir, &adapter);
+            }
+        }
+    }
+}

@@ -518,7 +518,7 @@ impl PreparedScalarProject {
         }
         let results = reference::analyze_project_references_with_call_points(&self.project.modules, &self.calls,
             reference::ReferenceCapture { call_points: false, private_runtime_reads: true });
-        let (_, pending_errors) = results.finalize_private_runtime_reads(&self.project, &self.calls, true);
+        let (_, pending_errors) = results.finalize_private_runtime_reads(&self.project, &self.calls, true, false);
         let mut errors = results.install(&mut self.project.modules);
         errors.extend(pending_errors);
         ScalarProjectValidation {
@@ -660,15 +660,11 @@ impl<'a> ScalarBuildValidation<'a> {
         if !matches!(outputs.outputs.as_slice(), [output] if output.ty == ScalarType::Unit) { return None; }
         let facts = self.results.callable_point_facts(module, item, None)?;
         let access = facts.projected_array_accesses.values().next()?;
-        let structure = self.prepared.project.modules.iter()
-            .find(|module| module.source == access.field.structure.source)?
-            .structs.iter().find(|structure| structure.id == access.field.structure)?;
-        let selected = structure.fields.get(access.field.index)?;
-        let ScalarType::RuntimeArray { element, .. } = &selected.ty else { return None; };
-        if selected.id != access.field || !reference::aggregate::ordinary_value(element)
-            || structure.fields.iter().any(|field| field.id != selected.id && !reference::aggregate::ordinary_value(&field.ty))
-        { return None; }
-        self.results.projected_array_extents(module, item, None)?.closed_owner(&selected.id, element)
+        if let Some(owner) = self.private_runtime_reads.projected.get(&(module, item, None)) {
+            return Some(owner.clone());
+        }
+        let (field, element) = projected_field_and_element(&self.prepared.project, &access.field)?;
+        self.results.projected_array_extents(module, item, None)?.closed_owner(field, element)
     }
 
     #[cfg(test)]
@@ -707,20 +703,45 @@ impl<'a> ScalarBuildValidation<'a> {
     }
 }
 
+pub(super) fn projected_field_and_element<'a>(
+    project: &'a ScalarProject, id: &ScalarStructFieldId,
+) -> Option<(&'a ScalarStructFieldId, &'a ScalarType)> {
+    let structure = project.modules.iter()
+        .find(|module| module.source == id.structure.source)?
+        .structs.iter().find(|structure| structure.id == id.structure)?;
+    let selected = structure.fields.get(id.index)?;
+    let ScalarType::RuntimeArray { element, .. } = &selected.ty else { return None; };
+    if &selected.id != id || !reference::aggregate::ordinary_value(element)
+        || structure.fields.iter().any(|field| field.id != selected.id && !reference::aggregate::ordinary_value(&field.ty))
+    { return None; }
+    Some((&selected.id, element))
+}
+
+#[cfg(test)]
+pub(crate) fn analyze_scalar_build_projected(prepared: &PreparedScalarProject) -> ScalarBuildValidation<'_> {
+    analyze_scalar_build_mode(prepared, true)
+}
+
 pub fn analyze_scalar_build(prepared: &PreparedScalarProject) -> ScalarBuildValidation<'_> {
+    analyze_scalar_build_mode(prepared, false)
+}
+
+fn analyze_scalar_build_mode(
+    prepared: &PreparedScalarProject, projected_owners: bool,
+) -> ScalarBuildValidation<'_> {
     let results = reference::analyze_project_references_with_call_points(
         &prepared.project.modules,
         &prepared.calls,
         reference::ReferenceCapture { call_points: true, private_runtime_reads: prepared.checked_access.is_some() },
     );
     let (private_runtime_reads, pending_errors) = results.finalize_private_runtime_reads(
-        &prepared.project, &prepared.calls, prepared.checked_access.is_some(),
+        &prepared.project, &prepared.calls, prepared.checked_access.is_some(), projected_owners,
     );
     let diagnostics = results.errors().iter().chain(&pending_errors)
         .map(ReferenceAnalysisError::diagnostic).collect();
     ScalarBuildValidation {
         #[cfg(test)]
-        projected_owner_lowering: false,
+        projected_owner_lowering: projected_owners,
         prepared,
         results,
         private_runtime_reads,

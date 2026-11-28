@@ -123,20 +123,21 @@ pub(super) struct ProjectedOwnerEmitter<'ctx> {
     bindings: BTreeSet<(usize, usize, usize)>,
     replacements: BTreeSet<usize>,
     accesses: BTreeSet<usize>,
+    borrows: BTreeSet<usize>,
     released: bool,
 }
 
 impl<'ctx> ProjectedOwnerEmitter<'ctx> {
     pub(super) fn new(plan: ClosedProjectedOwner) -> Self {
         Self { plan, generated: BTreeMap::new(), fields: BTreeMap::new(), bindings: BTreeSet::new(),
-            replacements: BTreeSet::new(), accesses: BTreeSet::new(), released: false }
+            replacements: BTreeSet::new(), accesses: BTreeSet::new(), borrows: BTreeSet::new(), released: false }
     }
 
     pub(super) fn finish(self) -> Result<(), String> {
         if !self.released || !self.generated.is_empty() || !self.fields.is_empty()
             || self.bindings.len() != self.plan.bindings.len()
             || self.replacements.len() != self.plan.replacements.len()
-            || self.accesses.len() != self.plan.accesses.len()
+            || self.accesses.len() != self.plan.accesses.len() || self.borrows.len() != self.plan.borrows.len()
         {
             return Err("incomplete closed projected owner lowering".into());
         }
@@ -351,6 +352,30 @@ pub(super) fn capture_index<'ctx>(
     let pair = slot.current(context, state)?;
     state.projected_owner = Some(frame);
     Ok(Some(pair))
+}
+
+pub(super) fn capture_borrow<'ctx>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, '_>, call: usize,
+    place: &crate::ScalarPlace, element: &ScalarType, declaration: wosy_syntax::ByteSpan,
+) -> Result<ProjectedArrayPair<'ctx>, String> {
+    let nodes = state.body_call_nodes.ok_or("projected loan lacks its authored occurrence")?;
+    let crate::ScalarPlace::Field { base, field: ScalarFieldReference::Resolved(field), .. } = place
+        else { return Err("projected loan lost its exact field".into()); };
+    let mut frame = state.projected_owner.take().ok_or("projected loan lacks closed owner")?;
+    let loan = frame.plan.borrows.get(&call).ok_or("unplanned projected loan")?;
+    if loan.call != call || loan.field != *field || loan.owner.declaration_span != declaration
+        || nodes.place_ordinal(place) != Some(loan.place)
+        || !matches!(nodes.named_place_root(base), Some(crate::scalar::control::NamedPlaceRootIdentity::Lexical(owner)) if owner == &loan.owner)
+        || !matches!(nodes.checked_place_type(place), Some(ScalarType::RuntimeArray { element: actual, .. })
+            if actual.as_ref() == element)
+        || !frame.borrows.insert(call)
+    { return Err("projected loan differs from the approved checked occurrence".into()); }
+    let slot = frame.fields.get(&(loan.owner.clone(), field.clone()))
+        .ok_or("projected loan lacks a live owner pair")?;
+    let pair = slot.current(context, state)?;
+    if !pair.matches(state.target_layout, element) { return Err("projected loan changed signed extent domain".into()); }
+    state.projected_owner = Some(frame);
+    Ok(pair)
 }
 
 pub(super) fn release_root<'ctx>(

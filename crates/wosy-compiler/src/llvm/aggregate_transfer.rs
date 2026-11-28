@@ -443,7 +443,7 @@ pub(super) fn emit_private_runtime_access_call<'ctx>(
         names.private_runtime_portable_symbols.contains(symbol))) {
         return Err("portable private runtime array call lost its exact sink".into());
     }
-    let Some((ScalarExpression::CheckedAddress { mutability, place: place @ ScalarPlace::Name { .. }, .. },
+    let Some((ScalarExpression::CheckedAddress { mutability, place, .. },
         scalar_arguments)) = arguments.split_first()
         else { return Err("private runtime array call changed its exact arguments".into()); };
     let Some((ScalarType::CheckedReference { inner, mutability: prepared_mode }, scalar_parameters)) = parameters.split_first()
@@ -453,40 +453,49 @@ pub(super) fn emit_private_runtime_access_call<'ctx>(
     }
     let ScalarType::RuntimeArray { element, .. } = inner.as_ref()
         else { return Err("private runtime array call changed its scalar element type".into()); };
-    if nodes.lexical_place_declaration(place) != Some(declaration) {
-        return Err("private runtime array call changed its exact owner".into());
-    }
-    let copy_field = matches!(element.as_ref(), ScalarType::Struct(_));
-    if copy_field && (portable
-        || !matches!(nodes.checked_place_type(place), Some(ScalarType::RuntimeArray { element: actual, .. }) if actual == element))
-    { return Err("private runtime Copy field lost its signed original layout".into()); }
-    if let ScalarType::Struct(id) = element.as_ref() {
-        memory::private_runtime_copy_row(state, id)?;
-    }
-    let pointer = memory::place_pointer(context, state, place, project)?;
-    let direct = state.local_runtime_extents.get(&pointer).copied();
-    let length = match (direct, place) {
-        (Some((owner, LocalRuntimeExtent::PortableConstruction { length, domain }, true)), _)
-            if owner == declaration && portable && domain.matches_consumer(state.target_layout, element) => length,
-        (Some((owner, LocalRuntimeExtent::Construction { length, signed: Some(domain) }, true)), _)
-            if owner == declaration && !portable && domain.matches_consumer(state.target_layout, element) => length,
-        (None, ScalarPlace::Name { name, .. }) if site.phase_root && !portable => {
-            let Some((storage, ScalarType::RuntimeArray { element: actual, .. })) = state.storage.get(name)
-                else { return Err("private runtime phase call lacks its exact backing slot".into()); };
-            let Some((owner, LocalRuntimeExtent::SealedPhaseConstruction { length, signed, length_slot }, true)) =
-                state.local_runtime_extents.get(storage)
-                else { return Err("private runtime phase call lacks signed construction".into()); };
-            if owner != &declaration || actual != element
-                || !signed.matches_consumer(state.target_layout, element)
-                || state.runtime_array_allocations.get(name) != Some(&false)
-                || state.runtime_array_lengths.get(name) != Some(length_slot)
-                || !memory::loaded_from_slot(pointer, *storage)
-            {
-                return Err("private runtime phase call lost its original backing and extent".into());
-            }
-            *length
+    let (pointer, length) = if site.projected {
+        if portable || *mutability != crate::scalar::ScalarReferenceMutability::Mutable {
+            return Err("projected checked loan changed its private access mode".into());
         }
-        _ => return Err("private runtime array call lacks its original checked backing and extent".into()),
+        let pair = super::projected_owner::capture_borrow(context, state, occurrence, place, element, declaration)?;
+        (pair.backing(), pair.extent())
+    } else {
+        if !matches!(place, ScalarPlace::Name { .. }) || nodes.lexical_place_declaration(place) != Some(declaration) {
+            return Err("private runtime array call changed its exact owner".into());
+        }
+        let copy_field = matches!(element.as_ref(), ScalarType::Struct(_));
+        if copy_field && (portable
+            || !matches!(nodes.checked_place_type(place), Some(ScalarType::RuntimeArray { element: actual, .. }) if actual == element))
+        { return Err("private runtime Copy field lost its signed original layout".into()); }
+        if let ScalarType::Struct(id) = element.as_ref() {
+            memory::private_runtime_copy_row(state, id)?;
+        }
+        let pointer = memory::place_pointer(context, state, place, project)?;
+        let direct = state.local_runtime_extents.get(&pointer).copied();
+        let length = match (direct, place) {
+            (Some((owner, LocalRuntimeExtent::PortableConstruction { length, domain }, true)), _)
+                if owner == declaration && portable && domain.matches_consumer(state.target_layout, element) => length,
+            (Some((owner, LocalRuntimeExtent::Construction { length, signed: Some(domain) }, true)), _)
+                if owner == declaration && !portable && domain.matches_consumer(state.target_layout, element) => length,
+            (None, ScalarPlace::Name { name, .. }) if site.phase_root && !portable => {
+                let Some((storage, ScalarType::RuntimeArray { element: actual, .. })) = state.storage.get(name)
+                    else { return Err("private runtime phase call lacks its exact backing slot".into()); };
+                let Some((owner, LocalRuntimeExtent::SealedPhaseConstruction { length, signed, length_slot }, true)) =
+                    state.local_runtime_extents.get(storage)
+                    else { return Err("private runtime phase call lacks signed construction".into()); };
+                if owner != &declaration || actual != element
+                    || !signed.matches_consumer(state.target_layout, element)
+                    || state.runtime_array_allocations.get(name) != Some(&false)
+                    || state.runtime_array_lengths.get(name) != Some(length_slot)
+                    || !memory::loaded_from_slot(pointer, *storage)
+                {
+                    return Err("private runtime phase call lost its original backing and extent".into());
+                }
+                *length
+            }
+            _ => return Err("private runtime array call lacks its original checked backing and extent".into()),
+        };
+        (pointer, length)
     };
     let address = state.builder.build_ptr_to_int(pointer, memory::pointer_integer_type(context, state.target_layout),
         "private_runtime_address").map_err(builder_error)?;

@@ -5,7 +5,7 @@ static _Alignas(64) u64 pool[3][capacity];
 static const u64 untouched = 0xbad0cafeULL;
 static unsigned allocations, releases, live, peak, expected_allocations;
 static unsigned counts[3], origin, index, confirm;
-#ifdef COMPOSED
+#if defined(COMPOSED) || defined(RECURSIVE)
 static u64 expected_cells[3][capacity];
 #endif
 
@@ -25,7 +25,7 @@ void __wosy_core_free(void *pointer) {
     ensure(live && releases < allocations && pointer == pool[releases]);
     for (unsigned i = 0; i < capacity; ++i) {
         u64 expected = untouched;
-#if defined(COMPOSED)
+#if defined(COMPOSED) || defined(RECURSIVE)
         expected = expected_cells[releases][i];
 #elif defined(ORDINARY)
         if (i == index) expected = 7;
@@ -59,7 +59,21 @@ static void end(void) {
     ensure(peak == (expected_allocations > 1 ? 2 : 1));
 }
 
-#ifdef COMPOSED
+#ifdef RECURSIVE
+extern void wosy_recursive(u64 count, u64 index, u64 remaining);
+
+static void recursive(unsigned count, unsigned start, unsigned steps) {
+    ensure(start < count && steps <= count - start);
+    begin(count, 0, 1);
+    for (unsigned i = 0; i < capacity; ++i)
+        expected_cells[0][i] = i < count ? i : untouched;
+    for (unsigned i = 0; i < steps; ++i)
+        expected_cells[0][start + i] = steps - i;
+    expected_cells[0][0] = expected_cells[0][start];
+    wosy_recursive(count, start, steps);
+    end();
+}
+#elif defined(COMPOSED)
 extern void wosy_composed(int one, int two, u64 first, u64 second, u64 third,
                          u64 origin, u64 prior, u64 index, u64 confirm);
 
@@ -101,7 +115,11 @@ static void qualified(int take, unsigned first, unsigned second, unsigned source
 #endif
 
 int check(void) {
-#ifdef COMPOSED
+#ifdef RECURSIVE
+    recursive(5, 2, 0);
+    recursive(7, 6, 1);
+    recursive(9, 6, 3);
+#elif defined(COMPOSED)
     composed(0, 0, 6, 12, 8, 1, 3, 2);
     composed(0, 1, 9, 7, 4, 2, 5, 1);
     composed(1, 0, 5, 8, 12, 1, 2, 4);

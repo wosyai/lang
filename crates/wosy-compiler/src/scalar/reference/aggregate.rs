@@ -3622,6 +3622,7 @@ pub(crate) struct PrivateRuntimePairCall {
     pub(crate) owner: ByteSpan,
     pub(crate) target: BodyKey,
     pub(crate) inherited: bool,
+    pub(crate) projected: bool,
     pub(crate) phase_root: bool,
     pub(crate) portable_birth: Option<(CfgPointId, CfgPointId)>, // exact (call, first borrow)
 }
@@ -10327,6 +10328,7 @@ fn closed_aggregates<'a>(
 #[derive(Default)]
 pub(in crate::scalar) struct PrivateRuntimeReadPlans {
     bodies: BTreeMap<BodyKey, PrivateRuntimeReadPlan>,
+    pub(in crate::scalar) projected: BTreeMap<BodyKey, crate::scalar::control::ClosedProjectedOwner>,
 }
 
 #[derive(Default)]
@@ -11141,7 +11143,7 @@ fn exact_exclusive_runtime_relay(
             _ => return None,
         };
         exact.extend([call, first, read]);
-        calls.push((ordinal.0, PrivateRuntimePairCall { owner: formal, target, inherited: true, phase_root: false, portable_birth: None }));
+        calls.push((ordinal.0, PrivateRuntimePairCall { owner: formal, target, inherited: true, projected: false, phase_root: false, portable_birth: None }));
     }
     let mut scalar_groups = HashMap::new();
     let mut scalar_destinations = HashMap::new();
@@ -11203,6 +11205,7 @@ fn exact_exclusive_runtime_relay(
 impl ProjectReferenceResults {
     pub(in crate::scalar) fn finalize_private_runtime_reads(
         &self, project: &ScalarProject, calls: &ProjectCallSiteResults, checked_access: bool,
+        projected_owners: bool,
     ) -> (PrivateRuntimeReadPlans, Vec<ReferenceAnalysisError>) {
         let mut plans = PrivateRuntimeReadPlans::default();
         if self.pending_runtime_reads.is_empty() { return (plans, Vec::new()); }
@@ -11390,6 +11393,9 @@ impl ProjectReferenceResults {
         // reached. No separate birth map for unrelated ordinary allocators.
         let mut ordinary_births = HashMap::<BodyKey, HashSet<ReferenceBindingId>>::new();
         let mut local_sites = HashMap::new();
+        use crate::scalar::control::EmittableProjectedBorrow;
+        let mut projected_candidates: BTreeMap<BodyKey, HashMap<usize, (PrivateRuntimePairCall, EmittableProjectedBorrow)>> =
+            BTreeMap::new();
         for (&target, uses) in &census.transport_uses {
             let Some(uses) = uses.as_ref().filter(|uses| !uses.is_empty()) else { continue };
             let Some(ScalarType::Callable { parameters: target_parameters, outputs: target_outputs }) =
@@ -11429,7 +11435,7 @@ impl ProjectReferenceResults {
                 let call = cfg.primary_call_point(ordinal)?;
                 if target_body(&declarations, cfg, call) != Some(target) { return None; }
                 let call_site = cfg.points.get(call.0)?;
-                let CfgPointKind::Call { argument_points, .. } = &call_site.kind else { return None };
+                let CfgPointKind::Call { argument_points, expression, .. } = &call_site.kind else { return None };
                 if argument_points.len() != signature.parameters.len() { return None; }
                 let borrow = argument_points[0];
                 if mutable {
@@ -11463,6 +11469,42 @@ impl ProjectReferenceResults {
                     }
                 }
                 let CfgPointKind::Borrow { place, loan } = &cfg.points.get(borrow.0)?.kind else { return None };
+                if projected_owners && exclusive_relay && caller.2.is_none() && caller.0 == target.0
+                    && loan.mode == mode && loan.parent.is_none() && mode == ScalarReferenceMutability::Mutable
+                    && loan.origin_place == *place
+                {
+                    if let [ReferencePlaceProjection::Field(ScalarFieldReference::Resolved(field))] = place.projections.as_slice() {
+                        let OccurrenceNode::Expression(address) = *sites.structure.edges.get(&(
+                            OccurrenceParent::Expression(ordinal), OccurrenceEdge::CallArgument(0),
+                        ))? else { return None; };
+                        let OccurrenceNode::Place(authored) = *sites.structure.edges.get(&(
+                            OccurrenceParent::Expression(address), OccurrenceEdge::ExpressionPlace,
+                        ))? else { return None; };
+                        let ScalarExpression::Call { arguments, .. } = expression else { return None; };
+                        if !matches!(arguments.first(), Some(ScalarExpression::CheckedAddress {
+                            mutability: ScalarReferenceMutability::Mutable, place: actual, ..
+                        }) if actual == &place.place)
+                            || cfg.points.get(borrow.0)?.source_span.range != sites.occurrences.get(address.0)?.span
+                        { return None; }
+                        let callee = function(caller.0, caller.1)?;
+                        let ScalarType::Callable { outputs, .. } = &callee.signature else { return None; };
+                        if !normal(callee) || callee.body.unsafe_context
+                            || !matches!(outputs.outputs.as_slice(), [output] if output.ty == ScalarType::Unit)
+                            || !matches!(place.place, ScalarPlace::Field { ref base, .. }
+                                if matches!(base.as_ref(), ScalarPlace::Name { .. }))
+                            || !signature.parameters.first().is_some_and(|parameter|
+                                matches!(parameter, ScalarType::CheckedReference { inner, .. }
+                                    if sites.structure.checked_types.places.get(&authored).is_some_and(|actual|
+                                        scalar_type_identity(actual) == scalar_type_identity(inner.as_ref()))))
+                        { return None; }
+                        projected_candidates.entry(caller).or_default().insert(occurrence, (PrivateRuntimePairCall {
+                            owner: place.binding.declaration_span, target, inherited: false,
+                            projected: true, phase_root: false, portable_birth: None,
+                        }, EmittableProjectedBorrow { owner: place.binding.clone(), field: field.clone(),
+                            call: occurrence, place: authored.0, issuance: borrow, invocation: call }));
+                        return None;
+                    }
+                }
                 if loan.mode != mode || loan.parent.is_some()
                     || &loan.origin_place.binding != &place.binding || !place.projections.is_empty()
                     || !matches!(place.place, ScalarPlace::Name { .. })
@@ -11531,13 +11573,27 @@ impl ProjectReferenceResults {
                         }).collect()
                     }).contains(&place.binding)).then_some((call, borrow));
                 eligible_root.then_some(PrivateRuntimePairCall {
-                    owner: place.binding.declaration_span, target, inherited: false, phase_root, portable_birth,
+                    owner: place.binding.declaration_span, target, inherited: false, projected: false, phase_root, portable_birth,
                 })
             };
             for &(caller, occurrence) in uses {
                 if let Some(site) = classify(caller, occurrence, &mut immutable_owners) {
                     local_sites.insert((caller, occurrence), site);
                 }
+            }
+        }
+        let mut certified_projected = BTreeMap::new();
+        for (caller, candidates) in projected_candidates {
+            let Some((first, origin)) = candidates.values().next() else { continue; };
+            if candidates.values().any(|(site, _)| site.target != first.target) { continue; }
+            let Some((field, element)) = crate::scalar::static_calls::projected_field_and_element(project, &origin.field)
+                else { continue; };
+            let Some(query) = self.projected_array_extents(caller.0, caller.1, caller.2) else { continue; };
+            let borrows = candidates.iter().map(|(&call, (_, borrow))| (call, borrow.clone())).collect();
+            let Some(closed) = query.closed_owner_with_borrows(field, element, borrows) else { continue; };
+            certified_projected.insert(caller, (first.target, closed));
+            for (occurrence, (site, _)) in candidates {
+                local_sites.insert((caller, occurrence), site);
             }
         }
         let mut sealed: BTreeSet<_> = closed_descriptor_routes(&census, &routes,
@@ -11600,6 +11656,8 @@ impl ProjectReferenceResults {
                 sealed.extend(component);
             }
         }
+        plans.projected.extend(certified_projected.into_iter()
+            .filter_map(|(caller, (target, owner))| sealed.contains(&target).then_some((caller, owner))));
         for target in sealed {
             let plan = plans.bodies.entry(target).or_default();
             match routes[&target] {
@@ -11645,7 +11703,7 @@ impl ProjectReferenceResults {
                 if let Some(&site) = local_sites.get(&(caller, occurrence)) {
                     let caller = plans.bodies.entry(caller).or_default();
                     caller.calls.insert(occurrence, site);
-                    caller.owners.insert(site.owner);
+                    if !site.projected { caller.owners.insert(site.owner); }
                 }
             }
         }

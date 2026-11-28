@@ -5566,3 +5566,6 @@ mod project_static_tests;
 
 #[cfg(test)]
 mod standalone_static_tests;
+
+#[cfg(test)]
+pub(crate) use static_calls::analyze_scalar_build_projected;
