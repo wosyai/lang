@@ -8,7 +8,7 @@ pub(super) mod windows;
 use std::cell::OnceCell;
 use std::collections::BTreeSet;
 use std::fs::File;
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
 #[cfg(not(windows))]
@@ -248,6 +248,14 @@ mod platform {
 
     #[cfg(unix)]
     pub(super) fn lock_file(root: &Path, writer: bool) -> io::Result<Option<File>> {
+        #[cfg(target_os = "macos")]
+        let file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new().read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK)
+                .open(root)?
+        };
+        #[cfg(not(target_os = "macos"))]
         let file = File::open(root)?;
         if writer { file.lock()?; } else { file.lock_shared()?; }
         Ok(Some(file))
@@ -262,7 +270,7 @@ mod platform {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     mod operations {
         use super::*;
         use std::ffi::CString;
@@ -287,33 +295,33 @@ mod platform {
 
         pub(in crate::packages::snapshot) fn existing(_: &Path, dir: Option<&File>, component: &str) -> io::Result<File> {
             let flags = if component == LOCKFILE { libc::O_NOFOLLOW } else { 0 };
-            open(dir.expect("Linux directory lock"), component, libc::O_RDONLY | flags)
+            open(dir.expect("POSIX directory lock"), component, libc::O_RDONLY | flags)
         }
         pub(in crate::packages::snapshot) fn open_manifest_to_replace(_: &Path, dir: Option<&File>) -> io::Result<File> {
-            open(dir.expect("Linux directory lock"), MANIFEST, libc::O_RDONLY | libc::O_NOFOLLOW)
+            open(dir.expect("POSIX directory lock"), MANIFEST, libc::O_RDONLY | libc::O_NOFOLLOW)
         }
 
         pub(in crate::packages::snapshot) fn create(_: &Path, dir: Option<&File>, component: &str) -> io::Result<File> {
-            open(dir.expect("Linux directory lock"), component, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW)
+            open(dir.expect("POSIX directory lock"), component, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW)
         }
         pub(in crate::packages::snapshot) fn replace(_: &Path, dir: Option<&File>, from: &str, to: &str) -> io::Result<()> {
             let from = name(from)?;
             let to = name(to)?;
             // SAFETY: the fd and names are valid for the call.
-            let dir = dir.expect("Linux directory lock").as_raw_fd();
+            let dir = dir.expect("POSIX directory lock").as_raw_fd();
             let result = unsafe { libc::renameat(dir, from.as_ptr(), dir, to.as_ptr()) };
             if result == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
         }
         pub(in crate::packages::snapshot) fn remove(_: &Path, dir: Option<&File>, component: &str) -> io::Result<()> {
             let component = name(component)?;
             // SAFETY: the fd and name are valid for the call.
-            let dir = dir.expect("Linux directory lock").as_raw_fd();
+            let dir = dir.expect("POSIX directory lock").as_raw_fd();
             let result = unsafe { libc::unlinkat(dir, component.as_ptr(), 0) };
             if result == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
         }
     }
 
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     mod operations {
         use super::*;
         pub(in crate::packages::snapshot) fn existing(root: &Path, _: Option<&File>, name: &str) -> io::Result<File> {
@@ -339,4 +347,42 @@ mod platform {
 
     #[cfg(not(windows))]
     pub(super) use operations::{create, existing, open_manifest_to_replace, remove, replace};
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod darwin_tests {
+    use super::*;
+
+    #[test]
+    fn metadata_replacement_remains_at_the_held_directory() {
+        let outer = std::env::temp_dir().join(format!("wosy-darwin-metadata-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir(&outer).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(outer.clone());
+        let root = outer.join("project");
+        let moved = outer.join("moved");
+        std::fs::create_dir(&root).unwrap();
+        let original = "[package]\nname = \"original\"\n";
+        let replacement = "[package]\nname = \"replacement\"\n";
+        let revised = "[package]\nname = \"revised\"\n";
+        std::fs::write(root.join(MANIFEST), original).unwrap();
+        std::fs::write(root.join(LOCKFILE), "original-lock").unwrap();
+        let snapshot = ProjectSnapshot::writer(&root).unwrap();
+        std::fs::rename(&root, &moved).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join(MANIFEST), replacement).unwrap();
+        std::fs::write(root.join(LOCKFILE), "replacement-lock").unwrap();
+        assert_eq!(snapshot.manifest().unwrap(), original);
+        assert_eq!(snapshot.lock_bytes().unwrap(), Some(b"original-lock".as_slice()));
+        snapshot.require_unchanged(original).unwrap();
+        snapshot.replace_local_manifest(original, revised).unwrap();
+        assert_eq!(std::fs::read_to_string(moved.join(MANIFEST)).unwrap(), revised);
+        assert_eq!(std::fs::read_to_string(root.join(MANIFEST)).unwrap(), replacement);
+        assert_eq!(std::fs::read_to_string(root.join(LOCKFILE)).unwrap(), "replacement-lock");
+    }
 }
