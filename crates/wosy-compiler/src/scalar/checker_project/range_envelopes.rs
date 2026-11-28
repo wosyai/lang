@@ -31,7 +31,23 @@ impl Envelope {
         let bounds = match op {
             Add => Self { low: self.low + rhs.low, high: self.high + rhs.high },
             Subtract => Self { low: self.low - rhs.high, high: self.high - rhs.low },
-            Multiply if self.low == self.high && rhs.low == rhs.high => Self::exact(self.low * rhs.low),
+            Multiply => {
+                if self.low == self.high && rhs.low == rhs.high {
+                    Self::exact(self.low * rhs.low)
+                } else {
+                    // Integer multiplication is monotone in either operand
+                    // while the other operand is fixed. Extrema occur at a corner.
+                    let a = &self.low * &rhs.low;
+                    let b = &self.low * &rhs.high;
+                    let c = &self.high * &rhs.low;
+                    let d = &self.high * &rhs.high;
+                    let corners = [a, b, c, d];
+                    Self {
+                        low: corners.iter().min()?.clone(),
+                        high: corners.iter().max()?.clone(),
+                    }
+                }
+            }
             Divide | Remainder if rhs.low == rhs.high && rhs.low.bits() != 0 => {
                 // Signed division truncates toward zero. A negative divisor
                 // reverses the endpoints; never infer from MIN / -1.
@@ -55,7 +71,7 @@ impl Envelope {
                     Self { low, high }
                 }
             }
-            Multiply | Divide | Remainder => Self::whole(ty)?,
+            Divide | Remainder => Self::whole(ty)?,
             _ => return None,
         };
         bounds.fit(ty)
@@ -1030,5 +1046,29 @@ fn signed_fixed_divisor_envelopes_cover_every_returning_value() {
             Some(range(i32::MIN,i32::MAX)));
         assert_eq!(range(1,9).binary(&operation,range(0,0),&ScalarType::I32),
             Some(range(i32::MIN,i32::MAX)));
+    }
+}
+
+#[test]
+fn interval_products_enclose_exact_results_and_never_ignore_overflow() {
+    use super::super::BinaryOperator::Multiply;
+    let range = |low: i32, high: i32| Envelope { low: low.into(), high: high.into() };
+    for low in -4..=4 {
+        for high in low..=4 {
+            for lhs in -4..=4 {
+                for rhs in lhs..=4 {
+                    let product=range(low,high).binary(&Multiply,range(lhs,rhs),&ScalarType::I8);
+                    let concrete=(low..=high).flat_map(|a|(lhs..=rhs).map(move|b|a*b));
+                    assert_eq!(product,Some(range(concrete.clone().min().unwrap(),concrete.max().unwrap())));
+                }
+            }
+        }
+    }
+    for (ty,a,b,expected) in [
+        (ScalarType::U8,(2,3),(4,6),(8,18)),
+        (ScalarType::U8,(100,128),(1,2),(0,255)),
+        (ScalarType::I8,(-128,-120),(-1,0),(-128,127)),
+    ] {
+        assert_eq!(range(a.0,a.1).binary(&Multiply,range(b.0,b.1),&ty),Some(range(expected.0,expected.1)));
     }
 }

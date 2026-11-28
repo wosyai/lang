@@ -12356,6 +12356,56 @@ impl PreparedScalarOrderedCheck {
 }
 
 #[cfg(feature = "internal-checker")]
+fn closed_literal_boolean(body: &FunctionCallSites, expression: OccurrenceOrdinal) -> Option<bool> {
+    // Only inspect evaluated operands. A bypass does not need facts about
+    // the skipped operand; an unknown evaluated operand never grants a fact.
+    let mut path = Vec::new();
+    let mut at = expression;
+    loop {
+        let st = &body.structure;
+        if st.checked_types.expressions.get(&at)? != &ScalarType::Bool { return None; }
+        if let Some(operand) = st.observed_bool_negations.get(&at) {
+            path.push(None);
+            at = *operand;
+            continue;
+        }
+        if let Some(region) = body.short_circuits.get(&at) {
+            if region.join != at || region.evaluate_right_when == region.bypass { return None; }
+            path.push(Some((region.evaluate_right_when, region.right)));
+            at = region.left;
+            continue;
+        }
+        let mut value = *st.observed_bool_literals.get(&at)?;
+        loop {
+            match path.pop() {
+                None => return Some(value),
+                Some(None) => value = !value,
+                Some(Some((guard, right))) if value == guard => { at = right; break; }
+                Some(Some(_)) => {}
+            }
+        }
+    }
+}
+
+#[cfg(feature = "internal-checker")]
+fn literal_boolean_requirements(body: &FunctionCallSites) -> Option<Vec<ByteSpan>> {
+    use super::reference::{OccurrenceEdge, OccurrenceNode, OccurrenceParent};
+    let st = &body.structure;
+    if !body.arms.is_empty() || st.checker_directives.is_empty() { return None; }
+    let mut covered = Vec::new();
+    for (&call, directive) in &st.checker_directives {
+        if directive.operation != CheckerOperation::Require { return None; }
+        let OccurrenceNode::Expression(predicate) = *st.edges.get(&(
+            OccurrenceParent::Expression(call), OccurrenceEdge::CallArgument(0)
+        ))? else { return None; };
+        if body.occurrences.get(predicate.0)?.span != directive.condition
+            || !closed_literal_boolean(body, predicate)? { return None; }
+        covered.push(body.occurrences.get(call.0)?.span);
+    }
+    Some(covered)
+}
+
+#[cfg(feature = "internal-checker")]
 fn immutable_integer_join_requirements(body: &FunctionCallSites) -> Option<Vec<ByteSpan>> {
     // A literal join can prove an obligation for every reaching execution
     // without deciding which conditions return or what they do elsewhere.
@@ -12464,7 +12514,8 @@ fn prove_typed_local_roots(
         let mut kept = Vec::with_capacity(items.len());
         for item in std::mem::take(items) {
             let body = calls.function_body(module, item, None).ok_or(ProjectCheck::MissingRootOccurrences)?;
-            if let Some(sites) = immutable_integer_join_requirements(body)
+            if let Some(sites) = literal_boolean_requirements(body)
+                .or_else(|| immutable_integer_join_requirements(body))
                 .or_else(|| envelopes.close_guarded_formals((module,item))) {
                 proven.extend(sites.into_iter().map(|span| wosy_syntax::SourceSpan::new(source.clone(), span)));
             } else {
@@ -22245,6 +22296,77 @@ i32(i32) transform=fn(x) { x };
                     }
                     Err(ScalarOrderedCheckerOutcome::Unsupported) => {}
                     Err(other) => panic!("unexpected admission outcome: {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    fn bounded_products_prove_the_original_guarded_requirement_not_a_mutation() {
+        let app=source("src/main.w","typed-guard-product");
+        let template=format!(r#"%%start
+            unit(i32) inspection=fn(value) {{
+                if (value >= -8 && value <= 7) {{
+                    i32 scaled=value*3;
+                    core.require(scaled >= -24 && scaled <= BOUND,{OUTPUT});
+                }};
+            }};
+        %%end"#);
+        for layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+            for (upper,expected) in [("21",true),("20",false)] {
+                let program=template.replace("BOUND",upper);
+                let prepared=prepare_checker_project(
+                    vec![(declarations(&app,&program),Vec::new())],vec![app.clone()],
+                    ScalarPreparationInputs {target_layout:layout}).unwrap();
+                let (project,calls)=prepared.parts();
+                let item=project.modules[0].items.iter().position(|item|
+                    matches!(item,ScalarItem::Function(f) if f.name=="inspection")).unwrap();
+                let mut plan=range_envelopes::PreparedEnvelopes::new(project,calls);
+                let evidence=plan.close_guarded_formals((0,item));
+                assert_eq!(evidence.is_some(),expected);
+                if let Some(spans)=evidence {
+                    assert_eq!(spans.len(),1);
+                    assert_eq!(spans[0].start as usize,program.find("core.require").unwrap());
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    fn lazy_literal_obligations_cover_only_unconditionally_true_sites() {
+        let app = source("src/main.w","literal-lazy-obligations");
+        let template = format!(r#"%%start
+            unit(bool) step=fn(unknown) {{
+                if (unknown) {{}};
+                core.require(PREDICATE, {OUTPUT});
+            }};
+        %%end"#);
+        for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            for (predicate, expected) in [
+                ("true || unknown", true), ("!(false && unknown)", true),
+                ("true && (false || true)", true), ("true && unknown", false),
+                ("unknown || true", false), ("!(true || unknown)", false),
+            ] {
+                let program=template.replace("PREDICATE",predicate);
+                let prepared=prepare_loaded_scalar_ordered_local_proof_contexts(
+                    vec![(declarations(&app,&program), Vec::new())], [], vec![app.clone()],
+                    ScalarPreparationInputs { target_layout:layout }, ScalarCheckerScope::CurrentPackage, Vec::new()
+                ).unwrap();
+                let typed=match &prepared.owner {
+                    PreparedConfiguredCheck::Plain { owner, .. } => owner,
+                    _=>panic!("expected proof-free prepared owner"),
+                };
+                let (project,calls)=typed.parts();
+                let item=project.modules[0].items.iter().position(|item|
+                    matches!(item,ScalarItem::Function(f) if f.name=="step")).unwrap();
+                let body=calls.function_body(0,item,None).unwrap();
+                assert_eq!(literal_boolean_requirements(body).is_some(),expected,"{predicate}");
+                if expected {
+                    let resolved=prepared.into_startup_authored_owner().unwrap();
+                    assert_eq!(resolved.proven_joins.len(),1,"{predicate}");
+                    assert_eq!(resolved.proven_joins[0].range.start as usize,program.find("core.require").unwrap());
                 }
             }
         }
