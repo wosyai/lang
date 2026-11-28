@@ -409,6 +409,7 @@ pub(super) struct ReferenceFlowBuilder<'a> {
     capture_call_points: bool,
     capture_private_runtime_reads: bool,
     capture_projected_owners: bool,
+    trivial_root_prefix_len: Option<usize>,
     capture_private_scalar_tail: bool,
     private_scalar_tail_active: bool,
     root_return_points: std::ops::Range<usize>,
@@ -556,6 +557,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             capture_call_points: false,
             capture_private_runtime_reads: false,
             capture_projected_owners: false,
+            trivial_root_prefix_len: None,
             // Store only exact CFG call ordinals during the traversal already
             // required for this body. The typed proof is built on demand.
             capture_private_scalar_tail: super::typecheck::is_module_private_name(&function.name)
@@ -6556,7 +6558,6 @@ impl<'a> ReferenceFlowBuilder<'a> {
             }
         }
         if binding.is_allocation && self.capture_call_points && self.capture_projected_owners
-            && position.block == calls.structure.root && position.item == 0
             && !block.unsafe_context && self.generic_parameters.is_empty()
             && matches!(&receiver.ty, ScalarType::RuntimeArray { element, .. } if aggregate::ordinary_value(element))
             && binding.fallible_assignment.is_none()
@@ -6565,13 +6566,20 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 let BindingInitialization::Allocation { lengths } = &binding_region.initialization else { return None; };
                 let [length] = lengths.as_slice() else { return None; };
                 if length.position != 0 || binding.receivers.len() != 1
-                    || !matches!(binding.receivers.first().and_then(|receiver| receiver.allocation_length.as_ref()),
-                        Some(ScalarExpression::Name { .. }))
-                    || !matches!(calls.boundary.parameters.as_slice(), [ParameterSlot { ordinal: 0, ty: ScalarType::U64, .. }])
-                    || self.literal_array_formal_binding(length.expression, &ScalarType::U64).is_none()
+                    || binding.receivers.first().and_then(|receiver| receiver.allocation_length.as_ref()).is_none()
+                    || calls.structure.checked_types.expressions.get(&length.expression) != Some(&ScalarType::U64)
                 { return None; }
+                // An absent allocation can return directly only if there was no
+                // earlier owner to unwind. This is independent of the count value.
+                let no_prior_owned_locals = position.block == calls.structure.root
+                    && position.item < *self.trivial_root_prefix_len.get_or_insert_with(|| {
+                        if !calls.boundary.parameters.iter().all(|p| aggregate::ordinary_value(&p.ty)) { return 0; }
+                        block.items.iter().take_while(|item| matches!(item,
+                            ScalarBlockItem::LocalBinding(b) if !b.is_allocation && b.fallible_assignment.is_none()
+                                && !b.receivers.is_empty() && b.receivers.iter().all(|r| aggregate::ordinary_value(&r.ty)))).count() + 1
+                    });
                 Some(super::control::StandardProjectedBirth {
-                    bind: self.cursor?, placeholder: initializer?, count: length.expression,
+                    bind: self.cursor?, placeholder: initializer?, count: length.expression, no_prior_owned_locals,
                 })
             })();
             self.proof_points.standard_projected_birth = eligible;

@@ -21081,6 +21081,8 @@ u64[](u64) _make = fn(count) {
     detached
 };", 1);
     assert_ne!(authored, ordinary);
+    let local_count = authored.replace("u64[count] owned;", "u64 size = count; u64[size + 0] owned;");
+    for (row, authored) in [("projected-standard-fallible", &authored), ("projected-derived-fallible", &local_count)] {
     for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         let parsed = parse_source(source.clone(), authored.clone(), &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
@@ -21135,8 +21137,9 @@ define i64 @wosy_ordinary_fallible(i64 %count, i64 %start) {{
     ret i64 %value
 }}
 "#);
-            write_projected_owner_qualification(out, target, "projected-standard-fallible", &ir, &adapter);
+            write_projected_owner_qualification(out, target, row, &ir, &adapter);
         }
+    }
     }
 }
 

@@ -277,6 +277,7 @@ pub(super) struct StandardProjectedBirth {
     pub(super) bind: super::CfgPointId,
     pub(super) placeholder: super::CfgPointId,
     pub(super) count: OccurrenceOrdinal,
+    pub(super) no_prior_owned_locals: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

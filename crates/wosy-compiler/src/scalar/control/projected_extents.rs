@@ -586,6 +586,7 @@ impl<'a> ProjectedExtents<'a> {
                     }
                     T::Standard { owner, birth } => {
                         if !births.insert(birth.placeholder) { return None; }
+                        if returning.is_some() && !birth.no_prior_owned_locals { return None; }
                         recover_standard_origin = returning.is_some();
                         (*owner, *plain_types.get(owner)?, EmittableProjectedBinding::Standard { count: birth.count.0 })
                     }
