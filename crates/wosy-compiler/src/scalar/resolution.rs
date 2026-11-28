@@ -270,6 +270,15 @@ fn resolve_scoped_type(
     }
 }
 
+// Overload declarations have no executable wrapper body. Each arm owns its local scope.
+fn authored_bodies(function: &mut ScalarFunction) -> &mut [ScalarFunction] {
+    if function.overload_arms.is_empty() {
+        std::slice::from_mut(function)
+    } else {
+        &mut function.overload_arms
+    }
+}
+
 pub(super) fn resolve_program_places(
     program: &mut ScalarProgram,
     overloads: &ScalarTypingView<'_>,
@@ -335,21 +344,23 @@ pub(super) fn resolve_program_places(
                 }
             }
             ScalarItem::Function(function) => {
-                let mut scope = declarations.clone();
-                if let ScalarType::Callable { parameters, .. } = &function.signature {
-                    for (name, ty) in function.parameters.iter().zip(parameters) {
-                        scope.insert(name.clone(), ty.clone());
+                for function in authored_bodies(function) {
+                    let mut scope = declarations.clone();
+                    if let ScalarType::Callable { parameters, .. } = &function.signature {
+                        for (name, ty) in function.parameters.iter().zip(parameters) {
+                            scope.insert(name.clone(), ty.clone());
+                        }
                     }
+                    resolve_block_places(
+                        &mut function.body,
+                        &mut scope,
+                        &context,
+                        &names,
+                        false,
+                        overloads,
+                        owners,
+                    );
                 }
-                resolve_block_places(
-                    &mut function.body,
-                    &mut scope,
-                    &context,
-                    &names,
-                    false,
-                    overloads,
-                    owners,
-                );
             }
             ScalarItem::Executable(item) => {
                 resolve_item_places(
@@ -1152,24 +1163,26 @@ pub(super) fn resolve_module_places(
                 }
             }
             ScalarItem::Function(function) => {
-                let mut scope = bindings.clone();
-                if let ScalarType::Callable { parameters, .. } = &function.signature {
-                    for (name, ty) in function.parameters.iter().zip(parameters) {
-                        scope.insert(name.clone(), ty.clone());
+                for function in authored_bodies(function) {
+                    let mut scope = bindings.clone();
+                    if let ScalarType::Callable { parameters, .. } = &function.signature {
+                        for (name, ty) in function.parameters.iter().zip(parameters) {
+                            scope.insert(name.clone(), ty.clone());
+                        }
                     }
+                    resolve_block_module_places(
+                        &mut function.body,
+                        &mut scope,
+                        module,
+                        modules,
+                        &names,
+                        false,
+                        declarations,
+                        current_module,
+                        overloads,
+                        owners,
+                    );
                 }
-                resolve_block_module_places(
-                    &mut function.body,
-                    &mut scope,
-                    module,
-                    modules,
-                    &names,
-                    false,
-                    declarations,
-                    current_module,
-                    overloads,
-                    owners,
-                );
             }
             ScalarItem::Executable(item) => {
                 let mut scope = bindings.clone();

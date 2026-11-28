@@ -8228,6 +8228,36 @@ fn assert_ordinary_overload_body_diagnostic(text: &str, code: &str, message: &st
 }
 
 #[test]
+fn resolves_local_field_places_in_each_authored_overload_arm() {
+    let text = "%%start
+struct Position { u64 x; }
+struct Color { bool red; }
+read = overload {
+    u64(Position) => fn(value) { Position local = value; local.x };
+    bool(Color) => fn(value) { Color local = value; local.red };
+};
+%%end";
+    for (text, valid) in [(text.to_owned(), true), (text.replace("local.red", "local.x"), false)] {
+        let single = validate_text(&text);
+        let source = module_source("src/main.w");
+        let project = validate_scalar_project(ScalarProject::new(
+            vec![ScalarModule::from_program(module_from_text(source.clone(), &text), Vec::new())],
+            vec![source],
+        ));
+        for diagnostics in [single.diagnostics, project.diagnostics] {
+            if valid {
+                assert!(diagnostics.is_empty(), "{diagnostics:?}");
+            } else {
+                assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+                let d = &diagnostics[0];
+                assert!(matches!((d.code.as_ref(), d.message.as_ref()),
+                    ("B0001", "unknown field") | ("B0003", "value has no field")), "{d:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn resolves_struct_typed_overload_arm_in_single_file_and_project() {
     let text = "%%start\nstruct utf8 {\n\t*?u8 data;\n\tu64 length;\n}\nparse = overload {\n    *u64(utf8) => fn(text) {\n        *u64 result = null;\n        result\n    };\n};\nutf8 input = { .data = null; .length = 0; };\n*u64 parsed = parse(input);\n%%end";
     let single = validate_text(text);
