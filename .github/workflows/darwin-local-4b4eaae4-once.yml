@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 4b4eaae49be79822c040c597eaa5595269085d54
+          ref: 54371e4b48d3b8c15fddb09aa71772a0bf5a094d
           persist-credentials: false
       - name: Run exact private qualification
         shell: bash
@@ -20,8 +20,8 @@ jobs:
           report="$RUNNER_TEMP/wosy-darwin-4b4eaae4.log"
           (
             set -euo pipefail
-            candidate=4b4eaae49be79822c040c597eaa5595269085d54
-            tree=66a5af60e441d1e27da84d39850ba79d4f3a033c
+            candidate=54371e4b48d3b8c15fddb09aa71772a0bf5a094d
+            tree=eb97b9b63b6d4ec870f5c7a325c0b186e64a1ffc
             test "$(uname -s)" = Darwin
             test "$(uname -m)" = arm64
             test "$(git rev-parse HEAD)" = "$candidate"
