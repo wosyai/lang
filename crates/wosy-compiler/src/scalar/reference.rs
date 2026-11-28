@@ -20464,6 +20464,7 @@ unit(bool,u64,u64,u64) inspect = fn(change, first, second, index) {{
     u64 sample = local.storage[index];
     local.storage[index] = sample;
     u64 final_value = local.storage[index];
+    final_value;
 }};
 %%end");
             let parsed = crate::parse_source(source.clone(), text, &[]);
