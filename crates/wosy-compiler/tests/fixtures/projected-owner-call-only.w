@@ -18,9 +18,9 @@ unit(u64,u64,u64) single = fn(count,index,steps) {
 unit(u64,u64,u64,u64,u64) twice = fn(count,first,first_steps,second,second_steps) {
     u64[] backing = [factory; count];
     Envelope original = { .storage = backing; .stamp = 7; };
-    // BEFORE_FIRST_LOAN
+    # before_first_loan
     _walk(&!original.storage,first,first_steps);
-    // BETWEEN_LOANS
+    # between_loans
     Envelope moved = original;
     _walk(&!moved.storage,second,second_steps);
 };

@@ -20458,10 +20458,10 @@ fn projected_owner_worker_only_observations_end_before_move_and_reanchor_retirem
             ("selected", text.to_owned()),
             ("opaque", text.replace("struct Envelope", "u64(u64) opaque = fn(n) { n };
 struct Envelope")
-                .replace("// BETWEEN_LOANS", "opaque(count);")),
-            ("overlap", text.replace("// BEFORE_FIRST_LOAN", "*!(u64[]) overlap = &!original.storage;")
-                .replace("// BETWEEN_LOANS", "_walk(overlap,first,first_steps);")),
-            ("independent", text.replace("// BETWEEN_LOANS", "
+                .replace("# between_loans", "opaque(count);")),
+            ("overlap", text.replace("# before_first_loan", "*!(u64[]) overlap = &!original.storage;")
+                .replace("# between_loans", "_walk(overlap,first,first_steps);")),
+            ("independent", text.replace("# between_loans", "
     u64[] another = [factory; count];
     Envelope separate = { .storage = another; .stamp = 7; };
     _walk(&!separate.storage,second,second_steps);")),
