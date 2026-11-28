@@ -64,6 +64,7 @@ pub(crate) struct CallablePointFacts {
     pub(super) evaluations: HashMap<OccurrenceOrdinal, super::CfgPointId>,
     pub(super) installs: HashMap<OccurrenceOrdinal, FrozenInstall>,
     pub(super) generated_array_extents: HashMap<super::CfgPointId, GeneratedArrayExtent>,
+    pub(super) generated_array_bindings: HashMap<super::CfgPointId, super::CfgPointId>,
     pub(super) projected_array_inputs: HashMap<super::CfgPointId, Vec<ProjectedArrayInput>>,
     pub(super) definitions: HashMap<(BlockOrdinal, usize, usize), BindingDefinition>,
     // None is the explicit detached/unprepared transfer mode.

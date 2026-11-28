@@ -60,9 +60,19 @@ impl<'a> ProjectedExtents<'a> {
         }
         let mut initialized = HashMap::new();
         for definition in facts.definitions.values() {
-            if let BindingDefinition::Initialized { bind, value } = *definition {
-                initialized.entry(bind).and_modify(|value| *value = None).or_insert(Some(value));
-            }
+            let (bind, value) = match *definition {
+                BindingDefinition::Initialized { bind, value } if !facts.generated_array_bindings.contains_key(&bind) =>
+                    (bind, Some(value)),
+                BindingDefinition::Initialized { bind, .. } => (bind, None),
+                BindingDefinition::Allocation { bind } => {
+                    let value = facts.generated_array_bindings.get(&bind).copied().filter(|value|
+                        facts.generated_array_extents.contains_key(value)
+                            && matches!(cfg.points.get(bind.0).map(|point| &point.kind),
+                                Some(CfgPointKind::Bind { binding }) if cfg.allocations.contains(binding)));
+                    (bind, value)
+                }
+            };
+            initialized.entry(bind).and_modify(|value| *value = None).or_insert(value);
         }
         let mut installed = HashMap::new();
         for &FrozenInstall { rhs, install } in facts.installs.values() {
@@ -85,25 +95,6 @@ impl<'a> ProjectedExtents<'a> {
             previous = Some(edge);
             Some((edge, self.resolve(Probe::After(edge, owner, fields), &mut memo)?))
         }).collect()
-    }
-
-    #[cfg(test)]
-    pub(in crate::scalar) fn refused_states(
-        &self, point: CfgPointId, owner: &ReferenceBindingId, fields: &[ScalarStructFieldId],
-    ) -> Vec<String> {
-        let mut memo = BTreeMap::new();
-        for &edge in &self.predecessors[point.0] {
-            self.resolve(Probe::After(edge, owner, fields), &mut memo);
-        }
-        memo.into_iter().filter(|(probe, result)| result.is_none() && self.step(*probe).is_none())
-            .map(|(probe, _)| {
-                let (stage, point) = match probe {
-                    Probe::Before(point, ..) => ("before", point),
-                    Probe::After(point, ..) => ("after", point),
-                    Probe::Value(point, ..) => ("value", point),
-                };
-                format!("{stage} at {point:?}: {:?}", self.cfg.points[point.0].kind)
-            }).collect()
     }
 
     fn resolve<'b>(

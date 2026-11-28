@@ -6489,6 +6489,18 @@ impl<'a> ReferenceFlowBuilder<'a> {
         })();
         self.record_binding_definition(position, 0,
             binding.is_allocation || widened_factory.is_some() || runtime_generated, initializer);
+        // A generated runtime array remains an allocation definition for
+        // ownership/cleanup. Preserve its exact evaluated initializer only
+        // for the private preparation query, not for other allocation kinds.
+        if runtime_generated && self.capture_call_points {
+            if let (Some(bind), Some(value)) = (self.cursor, initializer) {
+                if self.proof_points.generated_array_extents.get(&value)
+                    .is_some_and(|extent| extent.construction == primary_ordinal)
+                {
+                    self.proof_points.generated_array_bindings.insert(bind, value);
+                }
+            }
+        }
         if let Some((output, count, placeholder)) = widened_factory {
             let bind = self.cursor.expect("widened array definition");
             self.aggregate_facts.literal_array_bind = Some(aggregate::LiteralArrayBind {
@@ -20263,6 +20275,15 @@ u64(u64,u64) inspect = fn(first, second) {
         assert!(query.incoming(CfgPointId(12), &staged, fields).is_none());
         assert!(query.incoming(CfgPointId(12), &local, &[foreign.clone()]).is_none());
 
+        let staged_definition = (BlockOrdinal(0), 0, 0);
+        let staged_initializer = BindingDefinition::Initialized { bind: CfgPointId(4), value: CfgPointId(3) };
+        // An ordinary allocation must not borrow a nearby construction
+        // when no exact generated binding witness was authored.
+        facts.definitions.insert(staged_definition, BindingDefinition::Allocation { bind: CfgPointId(4) });
+        assert!(ProjectedExtents::new(&synthetic, &facts).unwrap()
+            .incoming(CfgPointId(12), &local, fields).is_none());
+        facts.definitions.insert(staged_definition, staged_initializer);
+
         facts.installs.insert(destination, FrozenInstall { rhs: CfgPointId(8), ..exact_install });
         assert!(ProjectedExtents::new(&synthetic, &facts).unwrap()
             .incoming(CfgPointId(12), &local, fields).is_none());
@@ -20339,6 +20360,15 @@ unit(bool,u64,u64) inspect = fn(replace, first, second) {
             let joins = cfg.points.iter().filter(|point| matches!(point.kind, K::Join)).collect::<Vec<_>>();
             let [join] = joins.as_slice() else { panic!("one authored branch join"); };
             let proof = result.callable_point_facts(0, item, None).expect("input facts");
+            assert_eq!(proof.generated_array_bindings.len(), 3, "all three typed allocations retain their own initializer");
+            for (&bind, &value) in &proof.generated_array_bindings {
+                assert!(proof.definitions.values().any(|definition|
+                    *definition == BindingDefinition::Allocation { bind }));
+                let K::Bind { binding } = &cfg.points[bind.0].kind else { panic!("exact allocation bind"); };
+                assert!(cfg.allocations.contains(binding));
+                assert!(proof.generated_array_extents.contains_key(&value));
+                assert_eq!(cfg.points[value.0].successors, [bind]);
+            }
             let (literal, selected) = proof.projected_array_inputs.iter().find_map(|(&literal, inputs)|
                 inputs.iter().find(|input| &input.field == field).map(|input| (literal, input)))
                 .expect("captured selected literal member");
@@ -20352,11 +20382,7 @@ unit(bool,u64,u64) inspect = fn(replace, first, second) {
                 assert!(edges.is_none(), "opaque call after the selected member move cannot be skipped");
                 continue;
             }
-            let edges = edges.unwrap_or_else(|| {
-                let refused = query.refused_states(join.id, owner, std::slice::from_ref(field));
-                let route: Vec<_> = cfg.points.iter().map(|point| (point.id, &point.successors, &point.kind)).collect();
-                panic!("edge-specific extents: {refused:?}; own installs: {:?}; route: {route:?}", proof.installs);
-            });
+            let edges = edges.expect("edge-specific extents from exact allocation bindings");
             let [(_, left), (_, right)] = edges.as_slice() else { panic!("two incoming field owners"); };
             assert_ne!(left.construction, right.construction);
             assert_ne!(left.extent.evaluated_count, right.extent.evaluated_count);
