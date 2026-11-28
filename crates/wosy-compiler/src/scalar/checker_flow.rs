@@ -1800,16 +1800,47 @@ pub(super) fn take_observed_storage_delta_visits() -> usize { storage_delta::tak
 
 #[cfg(feature = "internal-checker")]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum NominalFieldIndices {
+    None,
+    One(u64),
+    Many(Box<[u64]>),
+}
+
+#[cfg(feature = "internal-checker")]
+impl NominalFieldIndices {
+    pub(super) fn as_slice(&self) -> &[u64] {
+        match self {
+            Self::None => &[],
+            Self::One(index) => std::slice::from_ref(index),
+            Self::Many(indices) => indices,
+        }
+    }
+}
+
+#[cfg(feature = "internal-checker")]
+impl From<Option<u64>> for NominalFieldIndices {
+    fn from(index: Option<u64>) -> Self { index.map_or(Self::None,Self::One) }
+}
+
+#[cfg(feature = "internal-checker")]
+impl From<Box<[u64]>> for NominalFieldIndices {
+    fn from(indices: Box<[u64]>) -> Self {
+        match indices.as_ref() { []=>Self::None, [index]=>Self::One(*index), _=>Self::Many(indices) }
+    }
+}
+
+#[cfg(feature = "internal-checker")]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct FloatFieldCell {
     pub(super) declaration: wosy_syntax::SourceSpan,
-    pub(super) index: Option<u64>,
+    pub(super) indices: NominalFieldIndices,
     pub(super) structure: super::ScalarStructId,
     pub(super) field: usize,
 }
 
 #[cfg(feature = "internal-checker")]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) struct IntegerFieldCell {
+pub(super) struct ObservedNominalCell {
     pub(super) cell: observed_f32_array::Cell,
     pub(super) structure: super::ScalarStructId,
     pub(super) field: usize,
@@ -1827,8 +1858,8 @@ pub(super) struct ProjectedStorage {
     float_changes: StorageDelta<wosy_syntax::SourceSpan,super::checker_project::ObservedFloatAtom>,
     enum_initial: Rc<HashMap<wosy_syntax::SourceSpan, (super::ScalarEnumId,u32)>>,
     aggregate_initial: Rc<HashSet<wosy_syntax::SourceSpan>>,
-    field_updates: StorageDelta<FloatFieldCell, projected_f32::ExactF32>,
-    integer_field_updates: StorageDelta<IntegerFieldCell, (ScalarType, i32)>,
+    field_updates: StorageDelta<FloatFieldCell, super::checker_project::ObservedFloatAtom>,
+    integer_field_updates: StorageDelta<ObservedNominalCell, (ScalarType, i32)>,
     f32_array_updates: StorageDelta<observed_f32_array::Cell, projected_f32::ExactF32>,
     i32_array_updates: StorageDelta<observed_f32_array::Cell, i32>,
     u16_array_updates: StorageDelta<observed_f32_array::Cell, u16>,
@@ -1837,12 +1868,12 @@ pub(super) struct ProjectedStorage {
 
 #[cfg(feature = "internal-checker")]
 impl ProjectedStorage {
-    pub(super) fn observed_integer_field(&self, cell: &IntegerFieldCell, ty: &ScalarType) -> Option<i32> {
+    pub(super) fn observed_integer_field(&self, cell: &ObservedNominalCell, ty: &ScalarType) -> Option<i32> {
         let (actual,value) = self.integer_field_updates.get(cell)?;
         (actual == ty).then_some(*value)
     }
 
-    pub(super) fn overwrite_integer_field(&mut self, cell: IntegerFieldCell, ty: ScalarType, value: i32) -> Option<()> {
+    pub(super) fn overwrite_integer_field(&mut self, cell: ObservedNominalCell, ty: ScalarType, value: i32) -> Option<()> {
         if !self.has_observed_aggregate(&cell.cell.declaration) ||
             !matches!(ty, ScalarType::I32) && !(ty == ScalarType::U8 && u8::try_from(value).is_ok())
         { return None; }
@@ -1951,14 +1982,24 @@ impl ProjectedStorage {
         Some(())
     }
 
-    pub(super) fn observed_field(&self, cell: &FloatFieldCell) -> Option<projected_f32::ExactF32> {
+    pub(super) fn observed_float_field(&self, cell: &FloatFieldCell) -> Option<super::checker_project::ObservedFloatAtom> {
         self.field_updates.get(cell).copied()
     }
 
-    pub(super) fn overwrite_observed_field(&mut self, cell: FloatFieldCell, value: projected_f32::ExactF32) -> Option<()> {
-        if !self.has_observed_aggregate(&cell.declaration) { return None; }
-        self.field_updates.insert(cell, value);
+    pub(super) fn observed_field(&self, cell: &FloatFieldCell) -> Option<projected_f32::ExactF32> {
+        let super::checker_project::ObservedFloatAtom::Single(bits) = self.observed_float_field(cell)? else { return None; };
+        projected_f32::ExactF32::checked_bits(bits)
+    }
+
+    pub(super) fn overwrite_float_field(&mut self, cell: FloatFieldCell,
+        value: super::checker_project::ObservedFloatAtom) -> Option<()> {
+        if !self.has_observed_aggregate(&cell.declaration) || !value.finite() { return None; }
+        self.field_updates.insert(cell,value);
         Some(())
+    }
+
+    pub(super) fn overwrite_observed_field(&mut self, cell: FloatFieldCell, value: projected_f32::ExactF32) -> Option<()> {
+        self.overwrite_float_field(cell,super::checker_project::ObservedFloatAtom::Single(value.0))
     }
 
     pub(super) fn observe_aggregate(&mut self, declaration: wosy_syntax::SourceSpan) {
@@ -9580,7 +9621,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                             let storage = Rc::make_mut(row.storage.as_mut()?);
                             for (field, value) in values {
                                 storage.overwrite_observed_field(FloatFieldCell { declaration: write.declaration.clone(),
-                                    index: None, structure: write.structure.clone(), field }, value)?;
+                                    indices: NominalFieldIndices::None, structure: write.structure.clone(), field }, value)?;
                             }
                         }
                         continue;
@@ -13306,7 +13347,7 @@ impl ObservedFloatPlace<'_> {
                 Some(cell)
             }
         };
-        Some(FloatFieldCell { declaration: self.declaration.clone(), index,
+        Some(FloatFieldCell { declaration: self.declaration.clone(), indices: index.into(),
             structure: self.field.structure.clone(), field: self.field.index })
     }
 }

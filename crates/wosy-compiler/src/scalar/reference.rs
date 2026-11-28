@@ -9956,7 +9956,7 @@ impl StructuralWalker<'_, '_> {
             }
             ScalarPlace::Field { base, field, .. } => {
                 #[cfg(feature = "internal-checker")]
-                if matches!(self.structure.checked_types.places.get(&ordinal), Some(ScalarType::F32|ScalarType::I32|ScalarType::U8)) {
+                if matches!(self.structure.checked_types.places.get(&ordinal), Some(ScalarType::F32|ScalarType::F64|ScalarType::I32|ScalarType::U8)) {
                     if let ScalarFieldReference::Resolved(field) = field {
                         self.structure.projected_place_fields.insert(ordinal, field.clone());
                     }

@@ -63,10 +63,8 @@ impl Atom {
                 let (a, b) = (f32::from_bits(a), f32::from_bits(b));
                 Self::Single(if add { a + b } else { a - b }.to_bits())
             }
-            (Self::Double(a), Self::Double(b)) => {
-                let (a, b) = (f64::from_bits(a), f64::from_bits(b));
-                Self::Double(if add { a + b } else { a - b }.to_bits())
-            }
+            (Self::Double(_), Self::Double(_)) =>
+                return self.arithmetic(rhs, if add { &BinaryOperator::Add } else { &BinaryOperator::Subtract }),
             _ => return None,
         };
         result.finite().then_some(result)

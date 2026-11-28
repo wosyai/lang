@@ -2429,7 +2429,7 @@ fn try_observed_projected_storage_call(
                 }
                 if node!=target && node.0==target.0
                     && root_body.structure.checker_direct_targets.values().any(|child| *child==node)
-                    && stateful_provider::closed_local_scalar_store_route(actual.project,actual.calls,node,visits).is_some() {
+                    && stateful_provider::closed_local_observed_store_route(actual.project,actual.calls,node,visits).is_some() {
                     local_scalar_units.insert(node);
                     provider_units.insert(node);
                     writes_or_reads_storage=true;
@@ -2530,7 +2530,8 @@ fn try_observed_projected_storage_call(
         if &cell.declaration.source != source || !storage.has_observed_aggregate(&cell.declaration) { return None; }
         if let Some(value) = storage.observed_field(cell) { return Some(value); }
         let field = super::ScalarStructFieldId { structure: cell.structure.clone(), index: cell.field };
-        let ObservedExactValue::F32(value) = observed_nominal_f32_field(initialized.get(&cell.declaration.range)?, cell.index, &field)? else { return None; };
+        let (ObservedExactValue::F32(value),_) = observed_passive_array_element(
+            initialized.get(&cell.declaration.range)?,cell.indices.as_slice(),&ScalarType::F32,Some(&field))? else { return None; };
         Some(value)
     };
     let observed_array_backing = |at: &wosy_syntax::SourceSpan| {
@@ -2557,8 +2558,8 @@ fn try_observed_projected_storage_call(
         if let Some(atom) = overlay { return Some((atom,1)); }
         observed_passive_array_element(observed_array_backing(&cell.declaration)?, &cell.indices,ty,None)
     };
-    let read_integer_field = |storage: &super::checker_flow::ProjectedStorage,
-        field: &super::checker_flow::IntegerFieldCell, ty: &ScalarType| {
+    let read_nominal_backing = |storage: &super::checker_flow::ProjectedStorage,
+        field: &super::checker_flow::ObservedNominalCell, ty: &ScalarType| {
         if !storage.has_observed_aggregate(&field.cell.declaration) { return None; }
         if let Some(value) = storage.observed_integer_field(field,ty) {
             return Some((ObservedExactValue::Integer(ty.clone(),value.into()),1));
@@ -2579,7 +2580,7 @@ fn try_observed_projected_storage_call(
             match (index, field) {
                 (None, None) => storage.observed_atom(declaration),
                 (index, Some(field)) if &declaration.source == source && storage.has_observed_aggregate(declaration) => {
-                    let cell = super::checker_flow::FloatFieldCell { declaration: declaration.clone(), index,
+                    let cell = super::checker_flow::FloatFieldCell { declaration: declaration.clone(), indices:index.into(),
                         structure: field.structure.clone(), field: field.index };
                     read_field(storage, &cell).map(ObservedExactValue::F32)
                 }
@@ -2664,7 +2665,7 @@ fn try_observed_projected_storage_call(
             entries.borrow().is_some().then(|| storage.clone()));
         let call_reached=std::cell::Cell::new(false);
         let outcome=stateful_provider::run(actual.project,actual.calls,child,args,storage,trace.is_some(),
-            &mut provider_dispatch.borrow_mut(),&productive_ranges,visits,allow_failure,&call_reached,&read_array_atom,&read_integer_field);
+            &mut provider_dispatch.borrow_mut(),&productive_ranges,visits,allow_failure,&call_reached,&read_array_atom,&read_nominal_backing);
         if call_reached.get() { reached_requirement.set(true); }
         let stop=provider_dispatch.borrow_mut().take_stop();
         #[cfg(test)]
@@ -3401,30 +3402,6 @@ enum PassiveLiteral<'a> {
     Nominal(&'a super::ScalarStructId, Box<[Self]>),
     // Share immutable semantic data, not Wosy locations or runtime storage.
     Copy(std::rc::Rc<Self>),
-}
-
-#[cfg(feature = "internal-checker")]
-fn observed_nominal_f32_field(value: &InitializerValue<'_>, index: Option<u64>,
-    field: &super::ScalarStructFieldId) -> Option<ObservedExactValue> {
-    let InitializerValue::PassiveAggregate { ty, value, .. } = value else { return None; };
-    fn original<'v,'a>(mut value: &'v PassiveLiteral<'a>) -> &'v PassiveLiteral<'a> {
-        while let PassiveLiteral::Copy(next) = value { value = next; }
-        value
-    }
-    let nominal = match (index, ty) {
-        (None, ScalarType::Struct(id)) if id == &field.structure => original(value),
-        (Some(index), ScalarType::Array { element, length, .. })
-            if element.as_ref() == &ScalarType::Struct(field.structure.clone()) && index < *length => {
-                let PassiveLiteral::Array(values) = original(value) else { return None; };
-                if u64::try_from(values.len()).ok()? != *length { return None; }
-                original(values.get(usize::try_from(index).ok()?)?)
-            }
-        _ => return None,
-    };
-    let PassiveLiteral::Nominal(actual, fields) = nominal else { return None; };
-    if *actual != &field.structure { return None; }
-    let PassiveLiteral::Float(ranked_float::Atom::Single(bits)) = original(fields.get(field.index)?) else { return None; };
-    Some(ObservedExactValue::F32(super::checker_flow::projected_f32::ExactF32::checked_bits(*bits)?))
 }
 
 #[cfg(feature = "internal-checker")]
@@ -21526,7 +21503,7 @@ i32(i32) transform=fn(x) { x };
     #[test]
     #[ignore = "requires independently pinned unmodified Pocket Island engine source"]
     fn pinned_pocket_nominal_edit_keeps_real_result_and_does_not_commit_unknown_suffix() {
-        use crate::scalar::checker_flow::{IntegerFieldCell,ProjectedStorage,observed_f32_array::Cell};
+        use crate::scalar::checker_flow::{ObservedNominalCell,ProjectedStorage,observed_f32_array::Cell};
         let path = std::env::var_os("WOSY_TEST_PINNED_POCKET_ENGINE").unwrap();
         let text = std::fs::read_to_string(path).unwrap();
         let source = source("src/engine.w","pinned-pocket-observed-edit");
@@ -21550,7 +21527,7 @@ i32(i32) transform=fn(x) { x };
             let nominal=module.structs.iter().find(|item|item.name=="TerrainEdit").unwrap();
             let terrain=declaration("terrain_edits");
             let hints=declaration("edit_hints");
-            let field=|name,at| IntegerFieldCell { cell:Cell {declaration:terrain.clone(),indices:coordinate(at)},
+            let field=|name,at| ObservedNominalCell { cell:Cell {declaration:terrain.clone(),indices:coordinate(at)},
                 structure:nominal.id.clone(),field:nominal.fields.iter().position(|f|f.name==name).unwrap() };
             let mut entry=ProjectedStorage::default();
             entry.observe_aggregate(terrain.clone());
@@ -21632,7 +21609,7 @@ i32(i32) transform=fn(x) { x };
     #[test]
     #[ignore = "requires independently pinned unmodified Pocket Island engine source"]
     fn pinned_pocket_seeded_material_cache_miss_then_hit_retains_exact_current_row() {
-        use crate::scalar::checker_flow::{IntegerFieldCell,ProjectedStorage,observed_f32_array::Cell};
+        use crate::scalar::checker_flow::{ObservedNominalCell,ProjectedStorage,observed_f32_array::Cell};
         use ordered_float_prefix::ObservedStep;
         let text=std::fs::read_to_string(std::env::var_os("WOSY_TEST_PINNED_POCKET_ENGINE").unwrap()).unwrap();
         let source=source("src/engine.w","pinned-pocket-current-cache");
@@ -21655,7 +21632,7 @@ i32(i32) transform=fn(x) { x };
             let edit=function("store_exterior_edit");
             let nominal=module.structs.iter().find(|item|item.name=="TerrainEdit").unwrap();
             let terrain=declaration("terrain_edits");
-            let field=|name| IntegerFieldCell { cell:Cell {declaration:terrain.clone(),indices:position.clone()},
+            let field=|name| ObservedNominalCell { cell:Cell {declaration:terrain.clone(),indices:position.clone()},
                 structure:nominal.id.clone(),field:nominal.fields.iter().find(|f|f.name==name).unwrap().id.index };
             let cache_cell=|name| Cell { declaration:declaration(name),indices:vec![0,14].into_boxed_slice() };
             let caches=["cache_x","cache_z","cache_seed","cache_height","cache_passage"];
@@ -21910,7 +21887,7 @@ i32(i32) transform=fn(x) { x };
     #[test]
     #[ignore = "requires independently pinned unmodified Pocket Island engine source"]
     fn pinned_pocket_active_exterior_edit_rebuilds_to_real_publication_without_host() {
-        use crate::scalar::checker_flow::{IntegerFieldCell,ProjectedStorage,observed_f32_array::Cell};
+        use crate::scalar::checker_flow::{ObservedNominalCell,ProjectedStorage,observed_f32_array::Cell};
         let text=std::fs::read_to_string(std::env::var_os("WOSY_TEST_PINNED_POCKET_ENGINE").unwrap()).unwrap();
         let source=source("src/engine.w","pinned-pocket-active-edit-publication");
         let integer=|value:i32| ObservedExactValue::Integer(ScalarType::I32,value.into());
@@ -21953,7 +21930,7 @@ i32(i32) transform=fn(x) { x };
             // every queried epoch is represented explicitly, not guessed by
             // address or inferred from absence of a write.
             for position in 0..2048u64 {
-                let key=IntegerFieldCell { cell:cell("terrain_edits",vec![position/256,position/16%16,position%16]),
+                let key=ObservedNominalCell { cell:cell("terrain_edits",vec![position/256,position/16%16,position%16]),
                     structure:nominal.id.clone(),field:field("epoch") };
                 current.overwrite_integer_field(key,ScalarType::I32,0).unwrap();
             }
@@ -28277,6 +28254,47 @@ core.require(false, {leaf_output});
                 let [failure] = first.as_slice() else { panic!("the second started transition refutes its original requirement"); };
                 assert_eq!(failure.code(),&17.into());
                 assert_eq!(&wrong[failure.condition.start as usize..failure.condition.end as usize],"latched");
+            }
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    fn observed_nominal_fields_share_actual_scalar_branch_transaction() {
+        let app=source("src/main.w","observed-nominal-floats");
+        let text=format!(r#"%%start
+            struct copy Material {{ f32 red; f64 phase; f64 unchanged; }}
+            Material layer = {{ .red=0.25; .phase=-0.0; .unchanged=0.75; }};
+            u16 status=1;
+            unit() apply = fn {{
+                layer.red=layer.red + 0.25;
+                layer.phase=layer.phase + 0.125;
+            }};
+            unit() selection = fn {{
+                apply();
+                if (layer.red == 0.5 && layer.phase == 0.125 && layer.unchanged == 0.75) {{
+                    status=17;
+                }} else {{ status=19; }};
+            }};
+            unit() entry = fn {{ selection(); }};
+            entry();
+            core.require(status == 17, {{ .stdout=""; .stderr=""; .code=status; .files=[]; }});
+        %%end"#);
+        let wrong=text.replace("layer.phase + 0.125","layer.phase + 0.25");
+        for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+            for scope in [ScalarCheckerScope::MainFlowOnly,ScalarCheckerScope::CurrentPackage] {
+                let run=|text:&str| prepare_loaded_scalar_ordered_local_proof_contexts(
+                    vec![(declarations(&app,text),Vec::new())],[],vec![app.clone()],
+                    ScalarPreparationInputs { target_layout },scope,Vec::new()).unwrap();
+                let yes=run(&text).run().unwrap();
+                assert!(yes.active && yes.directives.is_empty());
+                let no=run(&wrong).run().unwrap();
+                let [failure]=no.directives.as_slice() else { panic!("actual field writes select the other branch"); };
+                assert_eq!(failure.code(),&19.into());
+                assert_eq!(&wrong[failure.condition.start as usize..failure.condition.end as usize],"status == 17");
+                let (first,end,_,_)=run(&wrong).search_startup_authored_path(std::num::NonZeroUsize::MIN).unwrap();
+                assert_eq!(end,StartupAuthoredCompletion::LimitReached);
+                assert_eq!(first,no.directives);
             }
         }
     }
@@ -43604,7 +43622,7 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
     #[test]
     #[ignore = "requires pinned Ferry navigation source"]
     fn pinned_ferry_selected_route_tail_publishes_actual_phone_not_adjacent_node() {
-        use super::super::checker_flow::{IntegerFieldCell, ProjectedStorage, observed_f32_array::Cell, projected_f32::ExactF32};
+        use super::super::checker_flow::{ObservedNominalCell, ProjectedStorage, observed_f32_array::Cell, projected_f32::ExactF32};
         use super::stateful_provider::{ProviderStop,take_requirement_results};
         use wosy_syntax::SourceSpan;
         let lab=std::path::PathBuf::from(std::env::var_os("WOSY_TEST_AUTHORED_GAME_PAIRS").unwrap());
@@ -43697,7 +43715,7 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
                     }
                     for (link,value) in [(82,first),(84,Some(-1))] {
                         if let Some(value)=value {
-                            state.overwrite_integer_field(IntegerFieldCell {
+                            state.overwrite_integer_field(ObservedNominalCell {
                                 cell:cell("nav_edge",&[link]),structure:edge.id.clone(),field:next,
                             },ScalarType::I32,value).unwrap();
                         }
@@ -43836,7 +43854,7 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
                 let cell=|name:&str,index:u64|Cell{declaration:decl(name),indices:Box::new([index])};
                 let pose=module.structs.iter().find(|structure|structure.name=="AircraftPose").unwrap();
                 let field=|name:&str,index:u64|FloatFieldCell{
-                    declaration:decl("poses"),index:Some(index),structure:pose.id.clone(),
+                    declaration:decl("poses"),indices:Some(index).into(),structure:pose.id.clone(),
                     field:pose.fields.iter().position(|entry|entry.name==name).unwrap(),
                 };
                 let mut state=ProjectedStorage::default();

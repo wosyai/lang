@@ -21,7 +21,7 @@ impl Place {
         use super::super::reference::NamedPlaceRootIdentity;
         let st = &body.structure;
         if st.checked_types.places.get(&site)? != ty { return None; }
-        if let Some(field) = st.projected_place_fields.get(&site).filter(|_| matches!(ty,ScalarType::I32|ScalarType::U8|ScalarType::F32)) {
+        if let Some(field) = st.projected_place_fields.get(&site).filter(|_| matches!(ty,ScalarType::I32|ScalarType::U8|ScalarType::F32|ScalarType::F64)) {
             let OccurrenceNode::Place(base) = *st.edges.get(&(OccurrenceParent::Place(site),OccurrenceEdge::PlaceBase))? else { return None; };
             let base_ty = st.checked_types.places.get(&base)?;
             if *base_ty != ScalarType::Struct(field.structure.clone()) { return None; }
@@ -31,9 +31,7 @@ impl Place {
                 let checked=observed_f32_array::typed_provider_place(body,base,base_ty)?;
                 (checked.declaration,checked.selectors)
             };
-            // Observed float field keys distinguish a scalar from exactly one
-            // array axis. Never flatten other aggregate shapes into that key.
-            return (&declaration.source==owner && (*ty!=ScalarType::F32 || selectors.len()<=1))
+            return (&declaration.source==owner)
                 .then(|| Self { declaration:declaration.clone(), selectors, ty:ty.clone(),field:Some(field.clone()) });
         }
         let checked=observed_f32_array::typed_provider_place(body,site,ty)?;
@@ -512,11 +510,11 @@ pub(super) fn has_nested_observed_authored_call(project:&ScalarProject,calls:&Pr
     false
 }
 
-/// A locally entered provider with typed direct scalar storage effects
+/// A locally entered provider with typed direct scalar or nominal field effects
 /// and no opaque or authored exit. Exact completed namespace calls are part
 /// of the same known row. This only admits dispatch: writes, guards and
 /// terminating edges must still execute.
-pub(super) fn closed_local_scalar_store_route(project:&ScalarProject,calls:&ProjectCallSiteResults,
+pub(super) fn closed_local_observed_store_route(project:&ScalarProject,calls:&ProjectCallSiteResults,
     start:PreparedCallable, visits:&[InitializationVisit]) -> Option<()> {
     let (_,root,returned)=direct_symbol(project,calls,start)?;
     if returned!=ScalarType::Unit || root.boundary.parameters.iter()
@@ -533,10 +531,18 @@ pub(super) fn closed_local_scalar_store_route(project:&ScalarProject,calls:&Proj
             || body.structure.blocks.iter().any(|block| block.unsafe_context)
             || !body.structure.prepared_callable_value_uses.is_empty()
         { return None; }
-        writes |= body.assignments.values().any(|group| group.destinations().any(|destination|
-            matches!(&destination.replacement,AssignmentReplacement::Resolved(ty) if observed_scalar_storage_type(ty))
-                && matches!(body.prepared_direct_destination(destination.destination),
-                    Some(DirectDestinationIdentity::Module(declaration)) if &declaration.source==owner)));
+        if !writes {
+            let body_owner = &project.modules.get(target.0)?.source;
+            writes = body_owner==owner && body.assignments.values().any(|group| group.destinations().any(|destination| {
+                let AssignmentReplacement::Resolved(ty)=&destination.replacement else { return false; };
+                observed_scalar_storage_type(ty) && match body.prepared_direct_destination(destination.destination) {
+                    Some(DirectDestinationIdentity::Module(declaration)) => &declaration.source==owner,
+                    None if body.structure.projected_place_fields.contains_key(&destination.destination) =>
+                        Place::indexed(body,destination.destination,ty,owner).is_some_and(|place| place.field.is_some()),
+                    _=>false,
+                }
+            }));
+        }
         for call in &body.call_occurrences {
             let site=call.ordinal;
             match body.resolved_call_site(site)?.target {
@@ -792,7 +798,7 @@ pub(super) fn run<'a>(
     caller_storage:&mut ProjectedStorage, trace:bool,dispatch:&mut Dispatch<'a>,
     ranges:&HashMap<PreparedCallable,RangeRank>, visits:&[InitializationVisit], allow_single_failure:bool, reached_requirement:&std::cell::Cell<bool>,
     read_array:impl Fn(&ProjectedStorage,&observed_f32_array::Cell,&ScalarType)->Option<(ExactValue,usize)>,
-    read_integer_field:impl Fn(&ProjectedStorage,&super::super::checker_flow::IntegerFieldCell,&ScalarType)->Option<(ExactValue,usize)>,
+    read_nominal_backing:impl Fn(&ProjectedStorage,&super::super::checker_flow::ObservedNominalCell,&ScalarType)->Option<(ExactValue,usize)>,
 ) -> Option<(Option<ExactValue>,Option<ObservedTrace>,usize,Option<SelectedRequirement>)> {
     // Keep each activation transactional. No partial state escapes if a
     // later operation is unsupported or a selected requirement stops it.
@@ -957,6 +963,12 @@ pub(super) fn run<'a>(
                     };
                     if &value.ty()!=ty { return None; }
                     values.push(ResultValue::Scalar(value));
+                } else if let Some((declaration,field))=body.prepared_module_direct_member(at) {
+                    if &declaration.source!=owner || !matches!(ty,ScalarType::I32|ScalarType::U8|ScalarType::F32|ScalarType::F64) {
+                        return None;
+                    }
+                    tasks.push(Task::Read(Place { declaration:declaration.clone(),selectors:Vec::new(),
+                        ty:ty.clone(),field:Some(field.clone()) }));
                 } else if let Some(OccurrenceNode::Place(place))=st.edges.get(&(OccurrenceParent::Expression(at),OccurrenceEdge::ExpressionPlace)) {
                     let place=Place::indexed(body,*place,ty,owner)?;
                     charge_call_work(&mut work,place.selectors.len())?;
@@ -1004,17 +1016,29 @@ pub(super) fn run<'a>(
                 let indices=args.into_iter().map(scalar).collect::<Option<_>>()?;
                 let cell=place.cell(indices)?;
                 let (value,cost)=if let Some(field)=place.field {
-                    if place.ty==ScalarType::F32 {
-                        let index=match cell.indices.as_ref() { []=>None,[index]=>Some(*index),_=>return None };
-                        let field=super::super::checker_flow::FloatFieldCell {
-                            declaration:cell.declaration, index, structure:field.structure,field:field.index,
-                        };
-                        (ExactValue::F32(storage.observed_field(&field)?),1)
-                    } else {
-                        let cell=super::super::checker_flow::IntegerFieldCell { cell, structure:field.structure,field:field.index };
-                        read_integer_field(storage,&cell,&place.ty)?
+                    use super::super::checker_flow::{FloatFieldCell,ObservedNominalCell};
+                    let cell=ObservedNominalCell { cell,structure:field.structure,field:field.index };
+                    let overlay = match place.ty {
+                        ScalarType::F32 | ScalarType::F64 => {
+                            let small = match cell.cell.indices.as_ref() { []=>None,[index]=>Some(*index),_=>None };
+                            let indices = if cell.cell.indices.len()>1 { cell.cell.indices.clone().into() } else { small.into() };
+                            let key=FloatFieldCell { declaration:cell.cell.declaration.clone(),indices,
+                                structure:cell.structure.clone(),field:cell.field };
+                            storage.observed_float_field(&key).and_then(|atom| match atom {
+                                super::ranked_float::Atom::Single(bits) => Some(ExactValue::F32(
+                                    super::super::checker_flow::projected_f32::ExactF32::checked_bits(bits)?)),
+                                super::ranked_float::Atom::Double(bits) => Some(ExactValue::F64(bits)),
+                            })
+                        }
+                        ScalarType::I32 | ScalarType::U8 => None,
+                        _=>return None,
+                    };
+                    match overlay {
+                        Some(value) => (value,1),
+                        None => read_nominal_backing(storage,&cell,&place.ty)?,
                     }
                 } else { read_array(storage,&cell,&place.ty)? };
+                if value.ty()!=place.ty { return None; }
                 charge_call_work(&mut work,cost)?;
                 values.push(ResultValue::Scalar(value));
             }
@@ -1031,9 +1055,19 @@ pub(super) fn run<'a>(
                 let indices=args.into_iter().map(scalar).collect::<Option<_>>()?;
                 let cell=place.cell(indices)?;
                 if let Some(field) = place.field {
-                    let ExactValue::Integer(ty,value) = value else { return None; };
-                    let cell=super::super::checker_flow::IntegerFieldCell { cell,structure:field.structure,field:field.index };
-                    storage.overwrite_integer_field(cell,ty,i32::try_from(&value).ok()?)?;
+                    use super::super::checker_flow::{FloatFieldCell,ObservedNominalCell};
+                    let floating = match value {
+                        ExactValue::F32(value) => super::ranked_float::Atom::Single(value.0),
+                        ExactValue::F64(bits) => super::ranked_float::Atom::Double(bits),
+                        ExactValue::Integer(ty,value) => {
+                            let cell=ObservedNominalCell { cell,structure:field.structure,field:field.index };
+                            storage.overwrite_integer_field(cell,ty,i32::try_from(&value).ok()?)?;
+                            continue;
+                        }
+                        _=>return None,
+                    };
+                    storage.overwrite_float_field(FloatFieldCell { declaration:cell.declaration,indices:cell.indices.into(),
+                        structure:field.structure,field:field.index },floating)?;
                     continue;
                 }
                 match value {
