@@ -5,7 +5,7 @@ static _Alignas(64) u64 pool[3][capacity];
 static const u64 untouched = 0xbad0cafeULL;
 static unsigned allocations, releases, live, peak, expected_allocations;
 static unsigned counts[3], origin, index, confirm;
-#if defined(COMPOSED) || defined(RECURSIVE) || defined(LOAN_ONLY)
+#if defined(COMPOSED) || defined(RECURSIVE) || defined(LOAN_ONLY) || defined(TWO_FIELDS)
 static u64 expected_cells[3][capacity];
 #endif
 
@@ -21,12 +21,22 @@ void *__wosy_core_alloc(u64 size, u64 alignment) {
     return pool[allocations++];
 }
 
+#ifdef TWO_FIELDS
+static unsigned release_order[3];
+#endif
+
 void __wosy_core_free(void *pointer) {
-    ensure(live && releases < allocations && pointer == pool[releases]);
+    ensure(live && releases < allocations);
+#ifdef TWO_FIELDS
+    unsigned id = release_order[releases];
+#else
+    unsigned id = releases;
+#endif
+    ensure(id < allocations && pointer == pool[id]);
     for (unsigned i = 0; i < capacity; ++i) {
         u64 expected = untouched;
-#if defined(COMPOSED) || defined(RECURSIVE) || defined(LOAN_ONLY)
-        expected = expected_cells[releases][i];
+#if defined(COMPOSED) || defined(RECURSIVE) || defined(LOAN_ONLY) || defined(TWO_FIELDS)
+        expected = expected_cells[id][i];
 #elif defined(ORDINARY)
         if (i == index) expected = 7;
 #else
@@ -36,8 +46,8 @@ void __wosy_core_free(void *pointer) {
                 expected = origin;
         }
 #endif
-        ensure(pool[releases][i] == expected);
-        pool[releases][i] = untouched;
+        ensure(pool[id][i] == expected);
+        pool[id][i] = untouched;
     }
     ++releases;
     --live;
@@ -56,10 +66,34 @@ static void begin(unsigned first, unsigned second, unsigned count) {
 
 static void end(void) {
     ensure(allocations == expected_allocations && releases == allocations && !live);
+#ifdef TWO_FIELDS
+    ensure(peak == expected_allocations);
+#else
     ensure(peak == (expected_allocations > 1 ? 2 : 1));
+#endif
 }
 
-#ifdef LOAN_ONLY
+#ifdef TWO_FIELDS
+extern void wosy_two_fields(int change, u64 left, u64 right, u64 fresh, u64 i, u64 j, u64 sentinel);
+
+static void fields(int change, unsigned left, unsigned right, unsigned fresh, unsigned i, unsigned j) {
+    begin(left, right, change ? 3 : 2);
+    counts[2] = fresh;
+    unsigned current = change ? 2 : 0;
+    ensure(i < counts[current] && j < right && j != 0);
+    for (unsigned a = 0; a < expected_allocations; ++a)
+        for (unsigned n = 0; n < capacity; ++n)
+            expected_cells[a][n] = n < counts[a] ? n : untouched;
+    expected_cells[1][j] = 57;
+    expected_cells[1][0] = 57;
+    expected_cells[current][i] = 57;
+    release_order[0] = 0;
+    release_order[1] = change ? 2 : 1;
+    release_order[2] = 1;
+    wosy_two_fields(change, left, right, fresh, i, j, 57);
+    end();
+}
+#elif defined(LOAN_ONLY)
 extern void wosy_one_loan(u64 count, u64 index, u64 steps);
 extern void wosy_two_loans(u64 count, u64 first, u64 first_steps, u64 second, u64 second_steps);
 
@@ -139,7 +173,12 @@ static void qualified(int take, unsigned first, unsigned second, unsigned source
 #endif
 
 int check(void) {
-#ifdef LOAN_ONLY
+#ifdef TWO_FIELDS
+    fields(0, 4, 9, 8, 3, 7);
+    fields(0, 9, 4, 5, 8, 2);
+    fields(1, 4, 6, 10, 9, 5);
+    fields(1, 12, 8, 3, 2, 7);
+#elif defined(LOAN_ONLY)
     loan_only(5, 1, 0, 0, 0, 0);
     loan_only(7, 6, 1, 0, 0, 0);
     loan_only(9, 6, 3, 0, 0, 0);

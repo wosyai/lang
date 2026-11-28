@@ -1869,7 +1869,7 @@ fn emit_project_llvm<'a>(
             (Some(build), Some(nodes)) if original && arm.is_none() && build.projected_owner_lowering_enabled()
                 && projected_owner::uses_ordinary_cleanup(aggregate) =>
                 build.closed_projected_owner(ordinal, item, nodes)
-                    .filter(|plan| memory::ordinary_scalar_storage(&plan.element)),
+                    .filter(|plan| plan.elements.values().all(memory::ordinary_scalar_storage)),
             _ => None,
         };
         emit_project_function(

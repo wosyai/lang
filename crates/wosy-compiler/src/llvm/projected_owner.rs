@@ -173,14 +173,16 @@ pub(super) fn record_construction<'ctx>(
 ) -> Result<(), String> {
     let Some(key) = selected_binding(state, binding) else { return Ok(()); };
     let frame = state.projected_owner.as_mut().expect("selected projected owner");
-    let event = &frame.plan.bindings[&key];
+    let [event] = frame.plan.bindings[&key].as_slice() else {
+        return Err("duplicate projected allocation binding".into());
+    };
     let EmittableProjectedBinding::Generated { construction: authored } = &event.kind else {
         return Err("projected construction has a different prepared binding".into());
     };
     let [receiver] = binding.receivers.as_slice() else {
         return Err("projected construction lacks its single ordinary receiver".into());
     };
-    if !frame.bindings.insert(key) || element != &frame.plan.element
+    if !frame.bindings.insert(key) || element != &event.element
         || receiver.name_span != event.owner.declaration_span
         || state.body_call_nodes.and_then(|nodes| nodes.expression_ordinal(&binding.value)) != Some(*authored)
     {
@@ -195,14 +197,14 @@ pub(super) fn record_construction<'ctx>(
 
 fn take_generated<'ctx>(
     state: &mut EmitState<'ctx, '_>, frame: &mut ProjectedOwnerEmitter<'ctx>,
-    source: &ReferenceBindingId,
+    source: &ReferenceBindingId, element: &ScalarType,
 ) -> Result<ProjectedArrayPair<'ctx>, String> {
     let NamedPair { name, pair } = frame.generated.remove(source)
         .ok_or("missing exclusive projected allocation source")?;
-    let Some((backing, ScalarType::RuntimeArray { element, .. })) = state.storage.get(&name) else {
+    let Some((backing, ScalarType::RuntimeArray { element: actual, .. })) = state.storage.get(&name) else {
         return Err("projected move lost its ordinary lexical allocation".into());
     };
-    if *backing != pair.backing || element.as_ref() != &frame.plan.element
+    if *backing != pair.backing || actual.as_ref() != element
         || state.runtime_array_allocations.get(&name) != Some(&true)
         || state.runtime_array_owners.get(&name) != Some(&true)
     {
@@ -217,39 +219,48 @@ pub(super) fn finish_binding<'ctx>(
 ) -> Result<(), String> {
     let Some(key) = selected_binding(state, binding) else { return Ok(()); };
     let mut frame = state.projected_owner.take().expect("selected projected owner");
-    let event = frame.plan.bindings[&key].clone();
+    let events = frame.plan.bindings[&key].clone();
     let [receiver] = binding.receivers.as_slice() else { return Err("projected field binding lost its receiver".into()); };
-    if !frame.bindings.insert(key) || receiver.name_span != event.owner.declaration_span {
+    if !frame.bindings.insert(key) || events.iter().any(|event| receiver.name_span != event.owner.declaration_span) {
         return Err("projected field binding differs from its prepared occurrence".into());
     }
     let nodes = state.body_call_nodes.ok_or("projected field binding lacks canonical nodes")?;
-    let (field, slot) = match event.kind {
-        EmittableProjectedBinding::Literal { field, source, rhs } => {
-            let ScalarExpression::StructLiteral { fields, .. } = &binding.value else {
-                return Err("projected field binding no longer has its prepared literal".into());
-            };
-            if !matches!(receiver.ty, ScalarType::Struct(ref id) if id == &field.structure)
-                || !fields.iter().any(|member| nodes.expression_ordinal(&member.value) == Some(rhs)
-                    && nodes.lexical_expression_binding(&member.value) == Some(&source))
-            { return Err("projected literal lost its exact field input".into()); }
-            let pair = take_generated(state, &mut frame, &source)?;
-            let slot = ProjectedPairSlot::reserve(context, state, state.target_layout, &frame.plan.element)?;
-            slot.publish(context, state, pair)?;
-            (field, slot)
+    for event in events {
+        let (field, slot) = match event.kind {
+            EmittableProjectedBinding::Literal { field, source, rhs } => {
+                let ScalarExpression::StructLiteral { fields, .. } = &binding.value else {
+                    return Err("projected field binding no longer has its prepared literal".into());
+                };
+                let nominal = state.structs.iter().find(|structure| structure.id == field.structure)
+                    .and_then(|structure| structure.fields.get(field.index))
+                    .filter(|member| member.id == field)
+                    .ok_or("projected literal lost its declared field")?;
+                if !matches!(receiver.ty, ScalarType::Struct(ref id) if id == &field.structure)
+                    || !matches!(&nominal.ty, ScalarType::RuntimeArray { element, .. }
+                        if element.as_ref() == &event.element)
+                    || !fields.iter().any(|member| member.name == nominal.name
+                        && nodes.expression_ordinal(&member.value) == Some(rhs)
+                        && nodes.lexical_expression_binding(&member.value) == Some(&source))
+                { return Err("projected literal lost its exact field input".into()); }
+                let pair = take_generated(state, &mut frame, &source, &event.element)?;
+                let slot = ProjectedPairSlot::reserve(context, state, state.target_layout, &event.element)?;
+                slot.publish(context, state, pair)?;
+                (field, slot)
+            }
+            EmittableProjectedBinding::Move { field, source } => {
+                if !matches!(receiver.ty, ScalarType::Struct(ref id) if id == &field.structure)
+                    || nodes.lexical_expression_binding(&binding.value) != Some(&source)
+                { return Err("projected whole move lost its exact source".into()); }
+                let slot = frame.fields.remove(&(source, field.clone()))
+                    .ok_or("projected whole move lacks an exclusive field slot")?;
+                (field, slot)
+            }
+            EmittableProjectedBinding::Generated { .. } =>
+                return Err("generated projected owner reached ordinary field installation".into()),
+        };
+        if frame.fields.insert((event.owner, field), slot).is_some() {
+            return Err("duplicate projected field binding".into());
         }
-        EmittableProjectedBinding::Move { field, source } => {
-            if !matches!(receiver.ty, ScalarType::Struct(ref id) if id == &field.structure)
-                || nodes.lexical_expression_binding(&binding.value) != Some(&source)
-            { return Err("projected whole move lost its exact source".into()); }
-            let slot = frame.fields.remove(&(source, field.clone()))
-                .ok_or("projected whole move lacks an exclusive field slot")?;
-            (field, slot)
-        }
-        EmittableProjectedBinding::Generated { .. } =>
-            return Err("generated projected owner reached ordinary field installation".into()),
-    };
-    if frame.fields.insert((event.owner, field), slot).is_some() {
-        return Err("duplicate projected field binding".into());
     }
     state.projected_owner = Some(frame);
     Ok(())
@@ -285,7 +296,7 @@ pub(super) fn retain_direct_replacement_rhs<'ctx>(
         return Err("selected projected replacement has no staged construction".into());
     };
     if !std::ptr::eq(rhs, authored) || nodes.lexical_expression_binding(rhs) != Some(&replacement.source)
-        || !matches!(ty, ScalarType::RuntimeArray { element, .. } if element.as_ref() == &frame.plan.element)
+        || !matches!(ty, ScalarType::RuntimeArray { element, .. } if frame.plan.elements.get(&replacement.field) == Some(element.as_ref()))
         || !matches!(value, EmitValue::Basic(BasicValueEnum::PointerValue(backing)) if *backing == source.pair.backing)
     {
         return Err("selected projected replacement did not evaluate its canonical backing".into());
@@ -312,9 +323,11 @@ pub(super) fn replace<'ctx>(
     }
     let mut frame = state.projected_owner.take().expect("selected projected replacement");
     if !frame.replacements.insert(ordinal) { return Err("duplicate projected replacement".into()); }
-    let next = take_generated(state, &mut frame, &replacement.source)?;
+    let element = frame.plan.elements.get(&replacement.field)
+        .ok_or("projected replacement lacks exact element type")?.clone();
+    let next = take_generated(state, &mut frame, &replacement.source, &element)?;
     if !matches!(value, EmitValue::Basic(BasicValueEnum::PointerValue(backing)) if *backing == next.backing)
-        || !matches!(ty, ScalarType::RuntimeArray { element, .. } if element.as_ref() == &frame.plan.element)
+        || !matches!(ty, ScalarType::RuntimeArray { element, .. } if frame.plan.elements.get(&replacement.field) == Some(element.as_ref()))
     {
         return Err("projected replacement value lost its generated backing".into());
     }
@@ -341,7 +354,8 @@ pub(super) fn capture_index<'ctx>(
     let crate::ScalarPlace::Index { base, index, .. } = place else { return Err("projected index changed place shape".into()); };
     let crate::ScalarPlace::Field { base: owner, field: ScalarFieldReference::Resolved(field), .. } = base.as_ref()
         else { return Err("projected index lost its checked field".into()); };
-    if element != &frame.plan.element || nodes.expression_ordinal(index) != Some(access.selector)
+    if field != &access.field || frame.plan.elements.get(field) != Some(element)
+        || nodes.expression_ordinal(index) != Some(access.selector)
         || !matches!(nodes.named_place_root(owner), Some(crate::scalar::control::NamedPlaceRootIdentity::Lexical(owner)) if owner == &access.owner)
         || !frame.accesses.insert(ordinal)
     { return Err("projected index differs from its prepared owner or selector".into()); }
@@ -364,6 +378,7 @@ pub(super) fn capture_borrow<'ctx>(
     let mut frame = state.projected_owner.take().ok_or("projected loan lacks closed owner")?;
     let loan = frame.plan.borrows.get(&call).ok_or("unplanned projected loan")?;
     if loan.call != call || loan.field != *field || loan.owner.declaration_span != declaration
+        || frame.plan.elements.get(field) != Some(element)
         || nodes.place_ordinal(place) != Some(loan.place)
         || !matches!(nodes.named_place_root(base), Some(crate::scalar::control::NamedPlaceRootIdentity::Lexical(owner)) if owner == &loan.owner)
         || !matches!(nodes.checked_place_type(place), Some(ScalarType::RuntimeArray { element: actual, .. })
@@ -385,10 +400,12 @@ pub(super) fn release_root<'ctx>(
         || !state.body_call_nodes.is_some_and(|nodes| nodes.is_root_block(block))
     { return Ok(()); }
     let mut frame = state.projected_owner.take().expect("projected root cleanup");
-    let slot = frame.fields.remove(&frame.plan.release)
-        .ok_or("root cleanup lacks the selected projected owner")?;
-    let pair = slot.current(context, state)?;
-    release_pair(context, state, pair)?;
+    for release in &frame.plan.releases {
+        let slot = frame.fields.remove(release)
+            .ok_or("root cleanup lacks a selected projected owner")?;
+        let pair = slot.current(context, state)?;
+        release_pair(context, state, pair)?;
+    }
     frame.released = true;
     state.projected_owner = Some(frame);
     Ok(())

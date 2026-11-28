@@ -663,8 +663,8 @@ impl<'a> ScalarBuildValidation<'a> {
         }
         let facts = self.results.callable_point_facts(module, item, None)?;
         let access = facts.projected_array_accesses.values().next()?;
-        let (field, element) = projected_field_and_element(&self.prepared.project, &access.field)?;
-        self.results.projected_array_extents(module, item, None)?.closed_owner(field, element)
+        let lanes = projected_fields(&self.prepared.project, &access.field)?;
+        self.results.projected_array_extents(module, item, None)?.closed_owners(&lanes, HashMap::new())
     }
 
     #[cfg(test)]
@@ -703,18 +703,24 @@ impl<'a> ScalarBuildValidation<'a> {
     }
 }
 
-pub(super) fn projected_field_and_element<'a>(
-    project: &'a ScalarProject, id: &ScalarStructFieldId,
-) -> Option<(&'a ScalarStructFieldId, &'a ScalarType)> {
+pub(super) fn projected_fields(
+    project: &ScalarProject, id: &ScalarStructFieldId,
+) -> Option<BTreeMap<ScalarStructFieldId, ScalarType>> {
     let structure = project.modules.iter()
         .find(|module| module.source == id.structure.source)?
         .structs.iter().find(|structure| structure.id == id.structure)?;
-    let selected = structure.fields.get(id.index)?;
-    let ScalarType::RuntimeArray { element, .. } = &selected.ty else { return None; };
-    if &selected.id != id || !reference::aggregate::ordinary_value(element)
-        || structure.fields.iter().any(|field| field.id != selected.id && !reference::aggregate::ordinary_value(&field.ty))
-    { return None; }
-    Some((&selected.id, element))
+    if structure.fields.get(id.index)?.id != *id { return None; }
+    let mut lanes = BTreeMap::new();
+    for field in &structure.fields {
+        if let ScalarType::RuntimeArray { element, .. } = &field.ty {
+            if !reference::aggregate::ordinary_value(element)
+                || lanes.insert(field.id.clone(), element.as_ref().clone()).is_some()
+            { return None; }
+        } else if !reference::aggregate::ordinary_value(&field.ty) {
+            return None;
+        }
+    }
+    lanes.contains_key(id).then_some(lanes)
 }
 
 #[cfg(test)]

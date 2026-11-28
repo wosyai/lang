@@ -11586,11 +11586,11 @@ impl ProjectReferenceResults {
         for (caller, candidates) in projected_candidates {
             let Some((first, origin)) = candidates.values().next() else { continue; };
             if candidates.values().any(|(site, _)| site.target != first.target) { continue; }
-            let Some((field, element)) = crate::scalar::static_calls::projected_field_and_element(project, &origin.field)
+            let Some(lanes) = crate::scalar::static_calls::projected_fields(project, &origin.field)
                 else { continue; };
             let Some(query) = self.projected_array_extents(caller.0, caller.1, caller.2) else { continue; };
             let borrows = candidates.iter().map(|(&call, (_, borrow))| (call, borrow.clone())).collect();
-            let Some(closed) = query.closed_owner_with_borrows(field, element, borrows) else { continue; };
+            let Some(closed) = query.closed_owners(&lanes, borrows) else { continue; };
             certified_projected.insert(caller, (first.target, closed));
             for (occurrence, (site, _)) in candidates {
                 local_sites.insert((caller, occurrence), site);

@@ -20293,8 +20293,8 @@ fn projected_owner_composes_accesses_and_retirement_across_consecutive_join_move
             let owners: std::collections::BTreeSet<_> =
                 closed.accesses.values().map(|access| &access.owner).collect();
             assert_eq!(owners.len(), 4);
-            assert!(owners.contains(&closed.release.0));
-            assert_eq!(closed.bindings.values().filter(|binding| matches!(&binding.kind,
+            assert!(owners.contains(&closed.releases[0].0));
+            assert_eq!(closed.bindings.values().flatten().filter(|binding| matches!(&binding.kind,
                 crate::scalar::control::EmittableProjectedBinding::Move { .. })).count(), 3);
             checked.enable_projected_owner_lowering();
             let ir = emit_scalar_build_project_llvm(&checked).unwrap().to_text();
@@ -20518,7 +20518,7 @@ fn projected_owner_worker_only_observations_end_before_move_and_reanchor_retirem
                 assert!(owner.accesses.is_empty());
                 assert_eq!(owner.borrows.len(), count);
                 let last = owner.borrows.values().max_by_key(|loan| loan.invocation).unwrap();
-                assert_eq!(last.owner, owner.release.0);
+                assert_eq!(last.owner, owner.releases[0].0);
                 if count == 2 {
                     assert_eq!(owner.borrows.values().map(|loan| &loan.owner)
                         .collect::<std::collections::BTreeSet<_>>().len(), 2);
@@ -20609,5 +20609,113 @@ unit(*!(u64[]),u64,u64) _walk = fn(view,index,value) { (*view)[index] = value; }
         };
         assert!(diagnostics.iter().any(|diagnostic| diagnostic.message == "unknown module member"
             || diagnostic.message == "unknown callable name"), "{diagnostics:?}");
+    }
+}
+
+#[test]
+fn projected_owner_keeps_same_type_sibling_fields_independent_across_join_move_and_loans() {
+    use inkwell::{memory_buffer::MemoryBuffer, values::{CallSiteValue, InstructionOpcode}};
+    let source = SourceIdentity::new(
+        "project".into(), "workbench".into(), "src/projected-owner-two-field.w".into(), "r1".into(),
+    );
+    let text = include_str!("../../tests/fixtures/projected-owner-two-field.w");
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        for (reject, authored) in [
+            (false, text.to_owned()),
+            (true, text.replace("    _step(&!original.right,right_index,right_value);", "
+    *!(u64[]) overlap = &!original.right;
+    _step(&!original.right,right_index,right_value);
+    _step(overlap,right_index,right_value);")),
+        ] {
+            let parsed = parse_source(source.clone(), authored, &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            let prepared = crate::prepare_scalar_project_with_access(
+                vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
+                vec![source.clone()], ScalarPreparationInputs { target_layout: layout },
+                Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+            ).unwrap_or_else(|failure| panic!("{:?}", failure.diagnostics));
+            let checked = crate::scalar::analyze_scalar_build_projected(&prepared);
+            if reject {
+                assert!(checked.diagnostics().iter().flat_map(|diagnostic| &diagnostic.labels)
+                    .any(|label| label.message == "origin of conflicting place or loan"), "{:?}", checked.diagnostics());
+                continue;
+            }
+            assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
+            let (item, function) = prepared.project().modules[0].items.iter().enumerate().find_map(|(item, node)| {
+                if let ScalarItem::Function(function) = node {
+                    if function.name == "inspect" { return Some((item, function)); }
+                }
+                None
+            }).unwrap();
+            let nodes = checked.bind_original_project_body(0, item, function).unwrap();
+            let owner = checked.closed_projected_owner(0, item, &nodes).expect("two independent owner lanes");
+            let [left, right] = owner.releases.as_slice() else { panic!("two exact retirements"); };
+            assert_eq!(left.0, right.0);
+            assert_ne!(left.1, right.1);
+            assert_eq!(owner.elements[&left.1], owner.elements[&right.1]);
+            assert_eq!(owner.replacements.values().next().unwrap().field, left.1);
+            assert_eq!(owner.borrows.values().map(|borrow| &borrow.field)
+                .collect::<std::collections::BTreeSet<_>>().len(), 2);
+            let ir = emit_scalar_build_project_llvm(&checked).unwrap().to_text();
+            let context = Context::create();
+            let module = context.create_module_from_ir(
+                MemoryBuffer::create_from_memory_range_copy(ir.as_bytes(), "two projected owner lanes"),
+            ).unwrap();
+            module.verify().unwrap();
+            let symbol = project_function_name(&source, "inspect");
+            let inspect = module.get_function(&symbol).unwrap();
+            let worker = module.get_function(&project_function_name(&source, "_step")).unwrap();
+            let alloc = module.get_function(super::CORE_ALLOC_SYMBOL).unwrap();
+            let free = module.get_function(super::CORE_FREE_SYMBOL).unwrap();
+            let instructions = inspect.get_basic_blocks().into_iter().flat_map(|block|
+                std::iter::successors(block.get_first_instruction(), |instruction| instruction.get_next_instruction()))
+                .collect::<Vec<_>>();
+            let calls = |target| -> Vec<_> { instructions.iter().copied().filter(|&instruction|
+                CallSiteValue::try_from(instruction).ok()
+                    .is_some_and(|call| call.get_called_fn_value() == Some(target))).collect() };
+            assert_eq!(calls(alloc).len(), 3);
+            let worker_calls = calls(worker);
+            assert_eq!(worker_calls.len(), 2);
+            let loan_slot = |call| {
+                let pair = known_field_operand(call, 0).unwrap().as_instruction_value().unwrap();
+                let count = known_field_operand(pair, 1).unwrap().as_instruction_value().unwrap();
+                assert_eq!(count.get_opcode(), InstructionOpcode::ExtractValue);
+                let load = known_field_operand(count, 0).unwrap().as_instruction_value().unwrap();
+                assert_eq!(load.get_opcode(), InstructionOpcode::Load);
+                known_field_operand(load, 0).unwrap()
+            };
+            let first = loan_slot(worker_calls[0]);
+            let other = loan_slot(worker_calls[1]);
+            assert_ne!(first, other);
+            let helper = prepared.checked_access().unwrap();
+            let guard = module.get_function(&project_function_name(&helper.source, &helper.in_extent)).unwrap();
+            let checks = calls(guard);
+            assert_eq!(checks.len(), 3);
+            for (check, expected_slot) in checks.into_iter().zip([first, other, first]) {
+                let count = known_field_operand(check, 1).unwrap().as_instruction_value().unwrap();
+                assert_eq!(count.get_opcode(), InstructionOpcode::ExtractValue);
+                let load = known_field_operand(count, 0).unwrap().as_instruction_value().unwrap();
+                assert_eq!(load.get_opcode(), InstructionOpcode::Load);
+                assert_eq!(known_field_operand(load, 0), Some(expected_slot));
+            }
+            let release_calls = calls(free);
+            assert_eq!(release_calls.len(), 3);
+            assert!(release_calls.iter().all(|&call| {
+                let backing = known_field_operand(call, 0).unwrap().as_instruction_value().unwrap();
+                let pair = known_field_operand(backing, 0).unwrap().as_instruction_value().unwrap();
+                known_field_operand(pair, 0).is_some_and(|slot| slot == first || slot == other)
+            }));
+            if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
+                let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+                let adapter = format!(r#"
+define void @wosy_two_fields(i32 %change, i64 %left, i64 %right, i64 %new, i64 %i, i64 %j, i64 %sentinel) {{
+    %choose = icmp ne i32 %change, 0
+    call void @{symbol}(i1 %choose, i64 %left, i64 %right, i64 %new, i64 %i, i64 %j, i64 %sentinel)
+    ret void
+}}
+"#);
+                write_projected_owner_qualification(out, target, "two-fields", &ir, &adapter);
+            }
+        }
     }
 }
