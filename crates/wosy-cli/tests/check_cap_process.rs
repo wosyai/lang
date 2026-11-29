@@ -1098,6 +1098,32 @@ fn check_configured_opaque_builder_does_not_infer_no_escape_from_missing_exports
     }
 }
 
+#[test]
+fn check_declared_wasm_dispatch_keeps_exact_source_entries_without_a_builder() {
+    let app = r#"%%start
+        unit(i32) checked = fn(value) {
+            core.require(value < 4, {.stdout="independent";.stderr="";.code=27;.files=[];});
+        };
+        i32(i32) fallback = fn(value) { value };
+        unit((unit(i32)),i32) dispatch = fn(callback,input) { callback(input); };
+        dispatch(checked,1);
+    %%end"#;
+    let fixture = Fixture::new();
+    for (builder, wrapper, expected) in [
+        ("", "fallback", 0),
+        ("", "checked", 27),
+        (OPAQUE_CHECK_BUILDER, "fallback", 27),
+    ] {
+        let manifest = format!("{builder}{DEV_EXPORTS}browser_entry = {wrapper:?}\n");
+        fixture.package("", "wasm-wasip1", "dev", &manifest, app);
+        assert_terminal(&fixture.run(&["--main-flow-only"]), 0, b"", b"");
+        for flags in [vec!["--declared-package"], vec!["--declared-package","--all-errors"]] {
+            let stdout: &[u8] = if expected == 0 { b"" } else { b"independent" };
+            assert_terminal(&fixture.run(&flags), expected, stdout, b"");
+        }
+    }
+}
+
 
 #[test]
 fn check_reproves_an_immediate_private_guard_after_opaque_code() {

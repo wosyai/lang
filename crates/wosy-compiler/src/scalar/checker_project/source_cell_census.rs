@@ -436,7 +436,7 @@ pub(super) fn prove_closed_integer_cache(
 )->Option<Vec<ByteSpan>> {
     use source_call_census::{SourceCallCensus,SourceOwner,SourceUseKind};
     let (project,calls)=owner.parts();
-    if owner.has_opaque_artifact() || owner.may_enter_independently(target)
+    if owner.has_outside_dispatch() || owner.may_enter_independently(target)
         || !body.arms.is_empty() || body.contextual_formal().is_some()
     {return None;}
     let st=&body.structure;
@@ -1229,7 +1229,7 @@ pub(super) fn prove_closed_affine_cell_pair(
     envelopes:&mut super::range_envelopes::PreparedEnvelopes<'_>,
 )->Option<Vec<ByteSpan>> {
     let (project,calls)=owner.parts();
-    if owner.has_opaque_artifact() || !body.arms.is_empty() || body.contextual_formal().is_some(){return None;}
+    if owner.has_outside_dispatch() || !body.arms.is_empty() || body.contextual_formal().is_some(){return None;}
     let st=&body.structure;
     let mut directives=st.checker_directives.iter();
     let (&demand,declared)=directives.next()?;

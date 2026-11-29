@@ -265,7 +265,7 @@ pub(super) struct CompletedSourceValues<'a> {
 impl<'a> CompletedSourceValues<'a> {
     pub(super) fn authenticate(owner:&PreparedCheckerProject,init:&CheckedInitialization<'a>)->Option<Self> {
         let (project,calls)=owner.parts();
-        if owner.has_opaque_artifact()
+        if owner.has_outside_dispatch()
             || init.visits.iter().any(|visit|*visit!=InitializationVisit::Completed)
             || init.visits.len()!=project.modules.len()
         {return None;}

@@ -685,7 +685,7 @@ impl ProjectConfiguration {
         let layout = artifact.target_layout()?;
         let exports = artifact.exports.clone();
         let git_checkout = self.git_package(dependency)?.map(|(_, checkout)| checkout.clone());
-        let opaque_artifact=child_configuration.builders.contains_key(&artifact.builder)||exports.is_some();
+        let opaque_artifact=child_configuration.builders.contains_key(&artifact.builder);
         Ok(DirectDependencyCheckTarget { source_directory, git_checkout, project, configuration: child_configuration, layout, opaque_artifact, exports })
     }
 

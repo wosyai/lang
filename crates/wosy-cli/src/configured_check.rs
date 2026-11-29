@@ -276,7 +276,7 @@ fn prepare_target_from_manifest(
             ProjectContext::declared_package_source_root(manifest.as_table()).map_err(LoadError::PackageSourceRoot)?,
         ),
     };
-    let opaque_artifact=configuration.builders.contains_key(&artifact.builder)||artifact.exports.is_some();
+    let opaque_artifact=configuration.builders.contains_key(&artifact.builder);
     prepare_configured_proof_scope(&project, configuration, layout, scope, selection, None, opaque_artifact, artifact.exports.as_ref())
 }
 
@@ -469,9 +469,10 @@ fn prepare_configured_proof_scope(
         ScalarPreparationInputs { target_layout }, scope, dormant,
     ).and_then(|prepared| match selected_root.as_ref() {
         Some(selected_root) if opaque_artifact => prepared.with_selected_opaque_artifact(selected_root, exports),
-        // A source-only check may intentionally omit its build tool. No
-        // executable can enter through an opaque builder not in the selected
-        // configuration. Real builders remain opaque even with an empty map.
+        Some(selected_root) if exports.is_some() => prepared.with_declared_wasm_dispatch(
+            selected_root, exports.expect("selected declaration map")),
+        // A source-only check may intentionally omit its build tool. Its
+        // typed wrapper declarations are modeled above, not its absent tool.
         Some(_) => Ok(prepared),
         None => Err(ScalarOrderedCheckerOutcome::Unsupported),
     });

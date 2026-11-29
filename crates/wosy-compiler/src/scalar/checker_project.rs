@@ -1121,7 +1121,7 @@ fn check_package_symbolic_roots<const COLLECT: bool, const ENTRY_EVIDENCE: bool,
     let (project, calls) = prepared.parts();
     let dormant = &project.modules[startup_count..];
     #[cfg(feature = "internal-checker")]
-    let stable_source = (COLLECT && ENTRY_EVIDENCE && !prepared.has_opaque_artifact()
+    let stable_source = (COLLECT && ENTRY_EVIDENCE && !prepared.has_outside_dispatch()
         && authored_roots.iter().any(|(&module,items)|items.iter().any(|&item|
             calls.function_body(module,item,None).is_some_and(stateful_independent_shape))))
         .then(|| independent_guard::CompletedSourceValues::authenticate(prepared,&initialization)).flatten();
@@ -7144,8 +7144,10 @@ mod prepared {
     enum ArtifactEntries {
         #[default]
         Unselected,
-        CustomBuilder {
+        SelectedDispatch {
             root: SourceIdentity,
+            opaque_builder: bool,
+            declarations: HashSet<PreparedCallable>,
             // The same ordered selection that emission consumes. Several
             // wrapper labels may name one authored declaration.
             wrappers: Vec<(String,PreparedCallable)>,
@@ -7154,7 +7156,8 @@ mod prepared {
 
     impl ArtifactEntries {
         fn may_enter_independently(&self, project: &ScalarProject, target: PreparedCallable) -> bool {
-            let Self::CustomBuilder { root, .. } = self else { return false; };
+            let Self::SelectedDispatch { root, opaque_builder, declarations, .. } = self else { return false; };
+            if !opaque_builder { return declarations.contains(&target); }
             project.modules.get(target.0).is_some_and(|module|
                 module.source.project == root.project && module.source.package == root.package
                 && matches!(module.items.get(target.1), Some(ScalarItem::Function(_))))
@@ -7188,8 +7191,10 @@ mod prepared {
         }
 
         #[cfg(feature = "internal-checker")]
-        pub(super) fn has_opaque_artifact(&self)->bool {
-            matches!(self.artifact_entries,ArtifactEntries::CustomBuilder {..})
+        pub(super) fn has_outside_dispatch(&self)->bool {
+            // A declared dispatch can enter before initialization, even
+            // without a custom builder. It does not establish a stable epoch.
+            matches!(self.artifact_entries,ArtifactEntries::SelectedDispatch { .. })
         }
 
         pub(super) fn may_enter_independently(&self, target: PreparedCallable) -> bool {
@@ -7218,13 +7223,21 @@ mod prepared {
         pub(super) fn independent_entries(&self) -> HashSet<PreparedCallable> {
             match &self.artifact_entries {
                 ArtifactEntries::Unselected => HashSet::new(),
-                ArtifactEntries::CustomBuilder { wrappers,.. } => wrappers.iter().map(|(_,target)| *target).collect(),
+                ArtifactEntries::SelectedDispatch { declarations,.. } => declarations.clone(),
             }
         }
 
         #[cfg(feature = "internal-checker")]
         pub(super) fn mark_opaque_artifact(
             &mut self, root: &SourceIdentity, requested: Option<&std::collections::BTreeMap<String, String>>,
+        ) -> Result<(), ProjectCheck> {
+            self.mark_selected_dispatch(root, requested, true)
+        }
+
+        #[cfg(feature = "internal-checker")]
+        pub(super) fn mark_selected_dispatch(
+            &mut self, root: &SourceIdentity, requested: Option<&std::collections::BTreeMap<String, String>>,
+            opaque_builder: bool,
         ) -> Result<(), ProjectCheck> {
             if self.project.initialization_order.first() != Some(root) {
                 return Err(ProjectCheck::MissingRoot);
@@ -7237,10 +7250,14 @@ mod prepared {
                 Vec::new()
             };
             match &self.artifact_entries {
-                ArtifactEntries::CustomBuilder { root: prior, wrappers: selected } =>
-                    (prior == root && selected == &wrappers).then_some(()).ok_or(ProjectCheck::AmbiguousRoot),
+                ArtifactEntries::SelectedDispatch { root: prior, wrappers: selected, opaque_builder: prior_builder, .. } =>
+                    (prior == root && selected == &wrappers && *prior_builder == opaque_builder)
+                        .then_some(()).ok_or(ProjectCheck::AmbiguousRoot),
                 ArtifactEntries::Unselected => {
-                    self.artifact_entries = ArtifactEntries::CustomBuilder { root:root.clone(), wrappers };
+                    let declarations = wrappers.iter().map(|(_, target)| *target).collect();
+                    self.artifact_entries = ArtifactEntries::SelectedDispatch {
+                        root: root.clone(), opaque_builder, declarations, wrappers,
+                    };
                     Ok(())
                 }
             }
@@ -12697,14 +12714,30 @@ impl PreparedScalarOrderedCheck {
     /// builder. Requested wrappers do not certify the builder's output.
     #[doc(hidden)]
     pub fn with_selected_opaque_artifact(
+        self, root: &SourceIdentity, requested: Option<&std::collections::BTreeMap<String, String>>,
+    ) -> Result<Self, ScalarOrderedCheckerOutcome> {
+        self.with_selected_dispatch(root, requested, true)
+    }
+
+    /// Model declared compiler wrappers when the selected build command is
+    /// absent. This attaches no claim about an independently produced artifact.
+    #[doc(hidden)]
+    pub fn with_declared_wasm_dispatch(
+        self, root: &SourceIdentity, requested: &std::collections::BTreeMap<String, String>,
+    ) -> Result<Self, ScalarOrderedCheckerOutcome> {
+        self.with_selected_dispatch(root, Some(requested), false)
+    }
+
+    fn with_selected_dispatch(
         mut self, root: &SourceIdentity, requested: Option<&std::collections::BTreeMap<String, String>>,
+        opaque_builder: bool,
     ) -> Result<Self, ScalarOrderedCheckerOutcome> {
         if self.scope == ScalarCheckerScope::CurrentPackage {
             let owner = match &mut self.owner {
                 PreparedConfiguredCheck::Plain { owner, .. } | PreparedConfiguredCheck::Contextual { owner, .. } => owner,
                 PreparedConfiguredCheck::Mixed { owner, .. } | PreparedConfiguredCheck::Named { owner, .. } => &mut owner.prepared,
             };
-            owner.mark_opaque_artifact(root, requested).map_err(configured_ordered_error)?;
+            owner.mark_selected_dispatch(root, requested, opaque_builder).map_err(configured_ordered_error)?;
         }
         Ok(self)
     }
@@ -13396,7 +13429,7 @@ fn plan_closed_authored_roots(
             // plan. No value from initialized storage is substituted.
             || closed_dormant_float_plan(project, calls, (module, item), body, module < startup_count).is_some()) {
             super::checker_flow::charge_call_work(&mut history_work, body.occurrences.len()).ok_or(ProjectCheck::Unsupported)?;
-        } else if allow_startup_scalars && !owner.has_opaque_artifact() && module<startup_count
+        } else if allow_startup_scalars && !owner.has_outside_dispatch() && module<startup_count
             && stateful_independent_shape(body) {
             // A source-only candidate may have a sealed stable value after
             // actual initialization. This route proves nothing at planning.
@@ -13557,7 +13590,7 @@ fn certainly_reached_from_unused_source(
     use super::reference::{OccurrenceEdge, OccurrenceNode, OccurrenceParent, PlainNameIdentity};
 
     let (project, calls) = owner.parts();
-    if owner.has_opaque_artifact() || project.modules.iter().any(|module| {
+    if owner.has_outside_dispatch() || project.modules.iter().any(|module| {
         module.items.iter().any(|item| matches!(item, ScalarItem::Extern(_)))
     }) {
         return None;
@@ -14618,7 +14651,7 @@ fn collect_unreached_authored_paths(
             }
             continue;
         }
-        if expected==InitializationVisit::Completed && !owner.has_opaque_artifact() && stateful_independent_shape(body) {
+        if expected==InitializationVisit::Completed && !owner.has_outside_dispatch() && stateful_independent_shape(body) {
             let stable=stable_startup.get_or_insert_with(||independent_guard::CompletedSourceValues::authenticate(owner,initialization))
                 .as_ref().and_then(|snapshot|snapshot.for_module(ordinal));
             if let Some(stable)=stable {
