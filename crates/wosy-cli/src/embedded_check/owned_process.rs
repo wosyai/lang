@@ -12,11 +12,11 @@ use wosy_protocol::{encode_session_frame,write_encoded_session_frame,SessionFram
 
 pub const CHILD_ARG:&str="__wosy-paired-check-child";
 pub const RETAINED_CHILD_ARG:&str="__wosy-paired-check-retained-child";
-const MAX_LIFETIME:Duration=Duration::from_secs(120);
 
 #[derive(serde::Serialize,serde::Deserialize)]
 #[serde(tag="operation",rename_all="snake_case",deny_unknown_fields)]
 enum Control {
+    Initialize { remaining:Duration },
     Select { activation:MainFlowCheckActivation },
     Release { binding:MainFlowCheckBinding },
 }
@@ -66,6 +66,7 @@ where C:EmbeddedMainFlowChecker<Report=NativeCheckReport<E>>, F:Fn()->C {
     make_checker:F,
     limits:ClientSourceLimits,
     lifetime:Instant,
+    initialized:bool,
     selected:Option<(CapturedCheck,MainFlowCheckBinding)>,
     report:Option<NativeCheckReport<E>>,
     epoch:Option<wosy_daemon::MainFlowSemanticEpoch>,
@@ -78,7 +79,6 @@ where E:Send+Sync+serde::Serialize+serde::de::DeserializeOwned+'static,
     pub fn start(start:&Path,make_checker:F,limits:ClientSourceLimits,lifetime:Instant)->Result<Self>{
         let root=wosy_project::discover_root(start)?.canonicalize()?;
         let custody=SourceStoreCustody::try_acquire(&root)?.ok_or("Check store is already reserved")?;
-        let lifetime=lifetime.min(Instant::now()+MAX_LIFETIME);
         if Instant::now()>=lifetime{return Err("Check host expired before startup".into())}
         let image=open_running_image()?.metadata()?;
         let (local,peer)=StdStream::pair()?;
@@ -91,7 +91,7 @@ where E:Send+Sync+serde::Serialize+serde::de::DeserializeOwned+'static,
             return Err("Check child is not the selected executable".into())
         }
         Ok(Self{child:Some(child),stream,reader:SessionFrameReader::default(),custody,root,
-            make_checker,limits,lifetime,selected:None,report:None,epoch:None,poisoned:false})
+            make_checker,limits,lifetime,initialized:false,selected:None,report:None,epoch:None,poisoned:false})
     }
 
     pub async fn request(&mut self,command:NextCheck,deadline:Instant)->Result<()>{
@@ -106,6 +106,12 @@ where E:Send+Sync+serde::Serialize+serde::de::DeserializeOwned+'static,
 
     async fn request_inner(&mut self,command:NextCheck,deadline:Instant)->Result<()>{
         self.custody.verify_owned_path()?;
+        if !self.initialized{
+            let remaining=self.lifetime.saturating_duration_since(Instant::now());
+            if remaining.is_zero(){return Err("Check host expired before initialization".into());}
+            send(&mut self.stream,&Control::Initialize{remaining},deadline).await?;
+            self.initialized=true;
+        }
         if let NextCheck::Select(args)=command{
             if let Some((_,binding))=self.selected.take(){
                 send(&mut self.stream,&Control::Release{binding},deadline).await?;
@@ -243,7 +249,6 @@ where E:Send+Sync+serde::Serialize+serde::de::DeserializeOwned+'static,
     }
     let root=wosy_project::discover_root(start)?.canonicalize()?;
     let custody=SourceStoreCustody::try_acquire(&root)?.ok_or("Check store is already reserved")?;
-    let deadline=deadline.min(Instant::now()+MAX_LIFETIME);
     timeout_at(deadline,async{
         let (store,coordinator)=open(&custody,make_checker())?;
         let capture=capture_check_input(args.clone(),&root,&coordinator,limits,deadline,None).await;
@@ -304,20 +309,19 @@ where C:EmbeddedMainFlowChecker, C::Report:serde::Serialize{
     let mut socket=UnixStream::from_std(socket)?;
     let parent=parent_pid().ok_or("Check child has no direct parent")?;
     authenticate_parent(&socket,parent)?;
-    let deadline=Instant::now()+MAX_LIFETIME;
+    let mut reader=SessionFrameReader::default();
+    let (deadline,mut initial)=read_owner_deadline(&mut socket,&mut reader,retained).await?;
     timeout_at(deadline,async {
         let root=std::env::current_dir()?.canonicalize()?;
         let custody=SourceStoreCustody::inherited(root.clone(),File::from(std::io::stdout().as_fd().try_clone_to_owned()?))?;
         let mut owner=None;
-        let mut reader=SessionFrameReader::default();
         let mut last_binding=None;
         let session_result:Result<()>=async{
             loop{
                 let control=if retained{
                     reader.read::<_,Control>(&mut socket).await?
                 }else{
-                    reader.read::<_,MainFlowCheckActivation>(&mut socket).await?
-                        .map(|activation|Control::Select{activation})
+                    initial.take().map(|activation|Control::Select{activation})
                 };
                 let Some(control)=control else{
                     if retained && last_binding.is_some(){break}
@@ -326,6 +330,7 @@ where C:EmbeddedMainFlowChecker, C::Report:serde::Serialize{
                 if parent_pid()!=Some(parent){return Err("invalid Check child owner".into())}
                 custody.verify_owned_path()?;
                 let activation=match control{
+                    Control::Initialize{..}=>return Err("duplicate Check host initialization".into()),
                     Control::Select{activation}=>activation,
                     Control::Release{binding}=>{
                         if last_binding!=Some(binding){
@@ -339,8 +344,7 @@ where C:EmbeddedMainFlowChecker, C::Report:serde::Serialize{
                         continue
                     }
                 };
-                if activation.remaining>MAX_LIFETIME{return Err("invalid Check child deadline".into())}
-                let cutoff=deadline.min(Instant::now()+activation.remaining);
+                let cutoff=deadline.min(checked_owner_cutoff(activation.remaining)?);
                 let binding=activation.binding;
                 if last_binding.is_some_and(|previous|previous!=binding){
                     return Err("retained child activation changed generation without release".into())
@@ -364,4 +368,63 @@ where C:EmbeddedMainFlowChecker, C::Report:serde::Serialize{
         socket.shutdown().await?;
         session_result
     }).await?
+}
+
+/// Called only after the inherited stream authenticates the direct parent.
+/// A retained owner declares its lifetime once; a one-shot owner nominates
+/// it in the activation already needed to select the trusted source.
+async fn read_owner_deadline(
+    stream:&mut (impl tokio::io::AsyncRead+Unpin),reader:&mut SessionFrameReader,retained:bool,
+)->Result<(Instant,Option<MainFlowCheckActivation>)>{
+    if retained {
+        let Some(Control::Initialize{remaining})=reader.read::<_,Control>(stream).await? else {
+            return Err("missing explicit Check host initialization".into());
+        };
+        Ok((checked_owner_cutoff(remaining)?,None))
+    }else{
+        let activation=reader.read::<_,MainFlowCheckActivation>(stream).await?
+            .ok_or("missing Check activation")?;
+        Ok((checked_owner_cutoff(activation.remaining)?,Some(activation)))
+    }
+}
+
+fn checked_owner_cutoff(remaining:Duration)->Result<Instant>{
+    if remaining.is_zero(){return Err("Check owner deadline already expired".into());}
+    Instant::now().checked_add(remaining).ok_or_else(||"Check owner deadline overflow".into())
+}
+
+#[cfg(test)]
+mod owner_deadline_tests {
+    use super::*;
+    use wosy_protocol::NodeId;
+
+    #[test]
+    fn authenticated_owner_lifetime_is_not_capped_and_preserves_coalesced_frames(){
+        let runtime=tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        runtime.block_on(async{
+            let mut wire=Vec::new();
+            let remaining=Duration::from_secs(240);
+            let activation=MainFlowCheckActivation{
+                version:MAIN_FLOW_CHECK_WIRE_VERSION,
+                binding:MainFlowCheckBinding{root:NodeId([1;32]),input:NodeId([2;32]),checker_image:NodeId([3;32]),
+                    semantic_policy:NodeId([4;32]),result_schema:NodeId([5;32])},
+                target:"app".into(),profile:"dev".into(),remaining,
+            };
+            wire.extend_from_slice(&encode_session_frame(&Control::Initialize{remaining}).unwrap());
+            wire.extend_from_slice(&encode_session_frame(&Control::Select{activation}).unwrap());
+            let mut retained=wire.as_slice();
+            let mut reader=SessionFrameReader::default();
+            let sample=Instant::now();
+            let (until,initial)=read_owner_deadline(&mut retained,&mut reader,true).await.unwrap();
+            assert!(until>=sample+remaining && initial.is_none());
+            let Some(Control::Select{activation})=reader.read::<_,Control>(&mut retained).await.unwrap()
+                else{panic!("initialization discarded a coalesced selected command")};
+            let one_shot=encode_session_frame(&activation).unwrap();
+            let sample=Instant::now();
+            let (until,initial)=read_owner_deadline(&mut one_shot.as_ref(),&mut SessionFrameReader::default(),false).await.unwrap();
+            assert!(until>=sample+remaining && initial.unwrap().binding==activation.binding);
+            assert!(checked_owner_cutoff(Duration::ZERO).is_err());
+            assert!(checked_owner_cutoff(Duration::MAX).is_err());
+        });
+    }
 }
