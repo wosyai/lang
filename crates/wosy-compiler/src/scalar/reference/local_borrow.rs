@@ -940,16 +940,16 @@ impl NestedGraph {
     ) -> bool {
         let install = |point| holder.writes.binary_search_by_key(&point, |install| install.version)
             .ok().map(|index| holder.writes[index].loan);
-        let mut budget = 256usize;
-        // A value arriving here survives only if it has a relevant later read
-        // on a path on which it has not first been replaced.
+        // A value arriving here survives only if it has a relevant later
+        // read on a path on which it has not first been replaced. Sealing
+        // proves every CFG edge increases the point ordinal, so positions
+        // beyond the last read or before the first install cannot matter.
+        let Some(&last_read) = holder.reads.last().filter(|read| **read > access) else { return true; };
         let mut pending = points[access.0].successors.clone();
         let mut seen = HashSet::new();
         let mut live = false;
         while let Some(point) = pending.pop() {
-            if !seen.insert(point) { continue; }
-            let Some(remaining) = budget.checked_sub(1) else { return false };
-            budget = remaining;
+            if point > last_read || !seen.insert(point) { continue; }
             if holder.reads.binary_search(&point).is_ok() {
                 live = true;
                 break;
@@ -957,13 +957,12 @@ impl NestedGraph {
             if install(point).is_none() { pending.extend(&points[point.0].successors); }
         }
         if !live { return true; }
+        let Some(first_install) = holder.writes.first().map(|entry| entry.version) else { return true; };
         seen.clear();
         pending.clear();
         pending.extend_from_slice(&self.predecessors[access.0]);
         while let Some(point) = pending.pop() {
-            if !seen.insert(point) { continue; }
-            let Some(remaining) = budget.checked_sub(1) else { return false };
-            budget = remaining;
+            if point < first_install || !seen.insert(point) { continue; }
             if let Some(loan) = install(point) {
                 if conflicts(loan) { return false; }
             } else {
@@ -2179,51 +2178,57 @@ unit() examine = fn {
     #[test]
     fn authored_nested_branch_graph_keeps_bypass_and_exact_incumbent_labels() {
         for target in [ScalarTargetLayout::WASM32, ScalarTargetLayout::NATIVE64] {
-            for overwrite_bypass in [true, false] {
-                let fallback = if overwrite_bypass { "held = &other;" } else { "" };
-                let text = format!("%%start\nunit(bool, bool) examine = fn(a, b) {{
-                    u8 value = 7;
-                    u8 other = 9;
-                    *u8 held = &value;
-                    if (a) {{ if (b) {{ held = &other; }} else {{ held = &other; }}; }}
-                    else {{ {fallback} }};
-                    value = 8;
-                    held;
-                }};\n%%end");
-                let source = SourceIdentity::new("project".into(), "package".into(), "nested.w".into(), "r1".into());
-                let parsed = crate::parse_source(source, text.into(), &[]);
-                assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
-                let declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
-                let (typed, occurrences) = typecheck_scalar_program_with_occurrences(declarations, target);
-                assert!(typed.diagnostics.is_empty(), "{:?}", typed.diagnostics);
-                let program = typed.program;
-                let calls = resolve_program_call_sites_with_occurrences(&program, occurrences).unwrap();
-                let prepared = || {
-                    let (results, errors) = derive_module_reference_origins(
-                        &program.source, &program.items, &calls, &program.structs, &program.enums, false,
-                    );
-                    assert!(errors.is_empty(), "{errors:?}");
-                    results.into_iter().next().unwrap().1
-                };
-                let mut staged = prepared();
-                let mut incumbent = prepared();
-                incumbent.proof_points.local_borrow = None;
-                let sealed = staged.proof_points.local_borrow.as_ref().expect("authored nested graph");
-                let graph = sealed.nested.as_ref().expect("nested shape");
-                assert_eq!(graph.exceptions.len(), 4, "two explicit forks");
-                let points = &staged.cfg.initial_points;
-                let store = points.iter().find(|point| matches!(&point.kind, CfgPointKind::Assign {
-                    target, rhs_point, ..
-                } if matches!(&target.place, ScalarPlace::Name { name, .. } if name == "value")
-                    && matches!(points[rhs_point.0].kind, CfgPointKind::Evaluate(_))))
-                    .expect("ordinary root store after nested join");
-                let CfgPointKind::Assign { target, .. } = &store.kind else { unreachable!() };
-                let verdict = sealed.conflicts(&target.binding, store.id, 1, points, AccessMode::Exclusive, None);
-                assert_eq!(verdict, overwrite_bypass.then(Vec::new));
-                let actual = definitive(&mut staged);
-                assert_eq!(actual, definitive(&mut incumbent));
-                assert!(actual.iter().any(|diagnostic| matches!(diagnostic,
-                    ReferenceAnalysisError::ConflictingPlace { .. })) != overwrite_bypass);
+            for (leading, trailing) in [(0, 0), (300, 0), (0, 300), (300, 300)] {
+                let leading = "true;".repeat(leading);
+                let trailing = "true;".repeat(trailing);
+                for overwrite_bypass in [true, false] {
+                    let fallback = if overwrite_bypass { "held = &other;" } else { "" };
+                    let text = format!("%%start\nunit(bool, bool) examine = fn(a, b) {{
+                        u8 value = 7;
+                        u8 other = 9;
+                        *u8 held = &value;
+                        if (a) {{ if (b) {{ held = &other; }} else {{ held = &other; }}; }}
+                        else {{ {fallback} }};
+                        {leading}
+                        value = 8;
+                        {trailing}
+                        held;
+                    }};\n%%end");
+                    let source = SourceIdentity::new("project".into(), "package".into(), "nested.w".into(), "r1".into());
+                    let parsed = crate::parse_source(source, text.into(), &[]);
+                    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+                    let declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+                    let (typed, occurrences) = typecheck_scalar_program_with_occurrences(declarations, target);
+                    assert!(typed.diagnostics.is_empty(), "{:?}", typed.diagnostics);
+                    let program = typed.program;
+                    let calls = resolve_program_call_sites_with_occurrences(&program, occurrences).unwrap();
+                    let prepared = || {
+                        let (results, errors) = derive_module_reference_origins(
+                            &program.source, &program.items, &calls, &program.structs, &program.enums, false,
+                        );
+                        assert!(errors.is_empty(), "{errors:?}");
+                        results.into_iter().next().unwrap().1
+                    };
+                    let mut staged = prepared();
+                    let mut incumbent = prepared();
+                    incumbent.proof_points.local_borrow = None;
+                    let sealed = staged.proof_points.local_borrow.as_ref().expect("authored nested graph");
+                    let graph = sealed.nested.as_ref().expect("nested shape");
+                    assert_eq!(graph.exceptions.len(), 4, "two explicit forks");
+                    let points = &staged.cfg.initial_points;
+                    let store = points.iter().find(|point| matches!(&point.kind, CfgPointKind::Assign {
+                        target, rhs_point, ..
+                    } if matches!(&target.place, ScalarPlace::Name { name, .. } if name == "value")
+                        && matches!(points[rhs_point.0].kind, CfgPointKind::Evaluate(_))))
+                        .expect("ordinary root store after nested join");
+                    let CfgPointKind::Assign { target, .. } = &store.kind else { unreachable!() };
+                    let verdict = sealed.conflicts(&target.binding, store.id, 1, points, AccessMode::Exclusive, None);
+                    assert_eq!(verdict, overwrite_bypass.then(Vec::new));
+                    let actual = definitive(&mut staged);
+                    assert_eq!(actual, definitive(&mut incumbent));
+                    assert!(actual.iter().any(|diagnostic| matches!(diagnostic,
+                        ReferenceAnalysisError::ConflictingPlace { .. })) != overwrite_bypass);
+                }
             }
         }
     }

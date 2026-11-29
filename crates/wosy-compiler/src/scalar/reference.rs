@@ -9036,8 +9036,6 @@ struct LexicalConflictMemo {
 
 // The conservative relation forgets branches, installs and kills. It may
 // discard only disjoint known prefixes; exact reachability owns every kill.
-const MAX_STAGED_CARRIER_DEPTH: usize = 2;
-
 enum CarrierSelector<'a> {
     Field(&'a ScalarStructFieldId),
     Index(&'a BigInt),
@@ -9057,7 +9055,7 @@ impl<'a> CarrierSelector<'a> {
 struct CarrierUse {
     latest: Option<CfgPointId>,
     prefix: Option<CfgPointId>,
-    descendants: Option<Box<CarrierLevel>>,
+    descendants: Option<usize>,
 }
 
 #[derive(Default)]
@@ -9069,64 +9067,33 @@ struct CarrierLevel {
     last_index: Option<CfgPointId>,
 }
 
-impl CarrierLevel {
-    fn record(&mut self, path: &[ReferencePlaceProjection], at: CfgPointId, depth: usize) {
-        let Some((first, rest)) = path.split_first().filter(|_| depth != 0) else {
-            self.whole = Some(at);
-            return;
-        };
-        let selected = match CarrierSelector::from_projection(first) {
-            Some(CarrierSelector::Field(field)) => {
-                self.last_field = Some(at);
-                self.fields.entry(field.clone()).or_default()
-            }
-            Some(CarrierSelector::Index(index)) => {
-                self.last_index = Some(at);
-                self.indices.entry(index.clone()).or_default()
-            }
-            None => {
-                // Unknown selectors overlap all children within this prefix.
-                self.whole = Some(at);
-                return;
-            }
-        };
-        selected.latest = Some(at);
-        if depth > 1 {
-            if rest.is_empty() {
-                selected.prefix = Some(at);
-            } else {
-                selected.descendants.get_or_insert_with(Default::default).record(rest, at, depth - 1);
-            }
-        }
-    }
-
-    fn candidate(&self, from: CfgPointId, path: &[ReferencePlaceProjection]) -> bool {
-        let later = |latest: Option<CfgPointId>| latest.is_some_and(|point| point > from);
-        if later(self.whole) { return true; }
-        let Some((first, rest)) = path.split_first() else { return true; };
-        let (opposite, selected) = match CarrierSelector::from_projection(first) {
-            Some(CarrierSelector::Field(field)) => (self.last_index, self.fields.get(field)),
-            Some(CarrierSelector::Index(index)) => (self.last_field, self.indices.get(index)),
-            None => return true,
-        };
-        // reference_places_overlap compares comparable selectors only.
-        // Mixed classes remain candidates, even if a sound type makes them rare.
-        later(opposite) || selected.is_some_and(|entry| later(entry.latest) && (rest.is_empty()
-            || later(entry.prefix) || entry.descendants.as_ref().is_some_and(|next| next.candidate(from, rest))))
-    }
-}
-
 #[derive(Default)]
 struct ProjectedCarrierReads {
-    bindings: HashMap<ReferenceBindingId, CarrierLevel>,
+    bindings: HashMap<ReferenceBindingId, usize>,
+    // An indexed arena keeps even deeply authored prefixes iterative for
+    // construction, querying and destruction.
+    levels: Vec<CarrierLevel>,
     opaque: Option<CfgPointId>,
 }
 
 impl ProjectedCarrierReads {
+    fn level_for(&mut self, binding: &ReferenceBindingId) -> usize {
+        if let Some(&level) = self.bindings.get(binding) { return level; }
+        let id = self.levels.len();
+        self.levels.push(CarrierLevel::default());
+        self.bindings.insert(binding.clone(), id);
+        id
+    }
+
+    fn whole_read(&self, binding: &ReferenceBindingId) -> Option<CfgPointId> {
+        self.levels[*self.bindings.get(binding)?].whole
+    }
+
     fn record(&mut self, point: &ReferenceFlowPoint) {
         match &point.kind {
             CfgPointKind::Read { binding } => {
-                self.bindings.entry(binding.clone()).or_default().whole = Some(point.id);
+                let level = self.level_for(binding);
+                self.levels[level].whole = Some(point.id);
             }
             CfgPointKind::ReadPlace { candidates, pointer_point, reads_origin, .. } => {
                 if pointer_point.is_some() && candidates.is_empty()
@@ -9141,13 +9108,61 @@ impl ProjectedCarrierReads {
     }
 
     fn record_place(&mut self, place: &ReferencePlaceId, at: CfgPointId) {
-        self.bindings.entry(place.binding.clone()).or_default()
-            .record(&place.projections, at, MAX_STAGED_CARRIER_DEPTH);
+        let mut current = self.level_for(&place.binding);
+        let mut path = place.projections.as_slice();
+        while let Some((first, rest)) = path.split_first() {
+            let next = self.levels.len();
+            let level = &mut self.levels[current];
+            let selected = match CarrierSelector::from_projection(first) {
+                Some(CarrierSelector::Field(field)) => {
+                    level.last_field = Some(at);
+                    level.fields.entry(field.clone()).or_default()
+                }
+                Some(CarrierSelector::Index(index)) => {
+                    level.last_index = Some(at);
+                    level.indices.entry(index.clone()).or_default()
+                }
+                None => {
+                    // Unknown selectors overlap all children within this prefix.
+                    level.whole = Some(at);
+                    return;
+                }
+            };
+            selected.latest = Some(at);
+            if rest.is_empty() {
+                selected.prefix = Some(at);
+                return;
+            }
+            current = *selected.descendants.get_or_insert(next);
+            if current == next { self.levels.push(CarrierLevel::default()); }
+            path = rest;
+        }
+        self.levels[current].whole = Some(at);
     }
 
     fn candidate(&self, from: CfgPointId, place: &ReferencePlaceId) -> bool {
-        self.opaque.is_some_and(|point| point > from)
-            || self.bindings.get(&place.binding).is_some_and(|entry| entry.candidate(from, &place.projections))
+        let later = |latest: Option<CfgPointId>| latest.is_some_and(|point| point > from);
+        if later(self.opaque) { return true; }
+        let Some(&root) = self.bindings.get(&place.binding) else { return false; };
+        let mut level = &self.levels[root];
+        let mut path = place.projections.as_slice();
+        loop {
+            if later(level.whole) { return true; }
+            let Some((first, rest)) = path.split_first() else { return true; };
+            let (opposite, selected) = match CarrierSelector::from_projection(first) {
+                Some(CarrierSelector::Field(field)) => (level.last_index, level.fields.get(field)),
+                Some(CarrierSelector::Index(index)) => (level.last_field, level.indices.get(index)),
+                None => return true,
+            };
+            // Different selector classes remain candidates. Comparable
+            // siblings cannot overlap, even at a deep common prefix.
+            if later(opposite) { return true; }
+            let Some(selected) = selected.filter(|entry| later(entry.latest)) else { return false; };
+            if rest.is_empty() || later(selected.prefix) { return true; }
+            let Some(next) = selected.descendants else { return false; };
+            level = &self.levels[next];
+            path = rest;
+        }
     }
 }
 
@@ -9166,19 +9181,70 @@ pub(super) fn checked_shared_copy_edge(
         .then_some((source, destination))
 }
 
+#[derive(Default)]
+struct LexicalOwnerGraph<'a> {
+    origins: HashMap<&'a ReferenceBindingId, HashSet<&'a ReferenceBindingId>>,
+    predecessors: HashMap<&'a ReferenceBindingId, HashSet<&'a ReferenceBindingId>>,
+    queried: std::cell::RefCell<HashMap<&'a ReferenceBindingId, HashSet<&'a ReferenceBindingId>>>,
+}
+
+impl<'a> LexicalOwnerGraph<'a> {
+    fn contains(&self, holder: &ReferenceBindingId, owner: &ReferenceBindingId) -> bool {
+        self.with_roots(holder, |roots| roots.contains(owner)).unwrap_or(false)
+    }
+
+    fn with_roots<V>(&self, holder: &ReferenceBindingId, use_roots: impl FnOnce(&HashSet<&'a ReferenceBindingId>) -> V)
+        -> Option<V>
+    {
+        let Some(holder) = self.predecessors.get_key_value(holder).map(|(&holder, _)| holder)
+            .or_else(|| self.origins.get_key_value(holder).map(|(&holder, _)| holder))
+        else { return None; };
+        let mut known = self.queried.borrow_mut();
+        if let Some(roots) = known.get(holder) { return Some(use_roots(roots)); }
+
+        // Work backwards only for an actual queried carrier. This avoids
+        // eagerly expanding a fan of aliases crossed with every possible
+        // lexical root, and still visits each relevant carrier only once.
+        let mut roots = HashSet::new();
+        let mut seen = HashSet::new();
+        let mut pending = vec![holder];
+        while let Some(current) = pending.pop() {
+            if !seen.insert(current) { continue; }
+            if let Some(summarized) = known.get(current) {
+                roots.extend(summarized);
+            } else {
+                roots.extend(self.origins.get(current).into_iter().flatten());
+                pending.extend(self.predecessors.get(current).into_iter().flatten().copied());
+            }
+        }
+        let result = use_roots(&roots);
+        known.insert(holder, roots);
+        Some(result)
+    }
+}
+
 struct LexicalOwnerSubset<'a> {
     return_edges: &'a HashMap<CfgPointId, CheckedReturnArgumentEdge>,
     installs: &'a HashMap<CfgPointId, CheckedLexicalInstall<'a>>,
     copies: &'a [(&'a ReferenceBindingId, &'a ReferenceBindingId)],
-    owners: std::cell::OnceCell<HashMap<&'a ReferenceBindingId, HashSet<&'a ReferenceBindingId>>>,
+    graph: std::cell::OnceCell<LexicalOwnerGraph<'a>>,
 }
 
 impl<'a> LexicalOwnerSubset<'a> {
+    fn contains(&self, points: &'a [ReferenceFlowPoint], holder: &ReferenceBindingId, owner: &ReferenceBindingId) -> bool {
+        self.graph_for(points).contains(holder, owner)
+    }
+
+    #[cfg(test)]
     fn roots(&self, points: &'a [ReferenceFlowPoint], holder: &ReferenceBindingId)
-        -> Option<&HashSet<&'a ReferenceBindingId>>
+        -> Option<HashSet<&'a ReferenceBindingId>>
     {
-        self.owners.get_or_init(|| {
-            let mut rows = HashMap::<_, HashSet<_>>::new();
+        self.graph_for(points).with_roots(holder, Clone::clone)
+    }
+
+    fn graph_for(&self, points: &'a [ReferenceFlowPoint]) -> &LexicalOwnerGraph<'a> {
+        self.graph.get_or_init(|| {
+            let mut graph = LexicalOwnerGraph::default();
             for install in self.installs.values() {
                 let issued = if let Some(edge) = self.return_edges.get(&install.producer) {
                     if edge.mode != ScalarReferenceMutability::Shared { continue; }
@@ -9186,41 +9252,21 @@ impl<'a> LexicalOwnerSubset<'a> {
                 } else {
                     install.producer
                 };
-                let CfgPointKind::Borrow { loan, place } = &points[issued.0].kind else { continue };
+                let CfgPointKind::Borrow { loan, place } = &points[issued.0].kind else { continue; };
                 if loan.mode == ScalarReferenceMutability::Shared && loan.parent.is_none()
                     && place == &loan.origin_place && place.projections.is_empty()
                     && matches!(place.place, ScalarPlace::Name { .. })
                 {
                     // Union issuance across the entire body, ignoring kills,
                     // arm order and duplicate introductions of the same root.
-                    rows.entry(install.holder).or_default().insert(&place.binding);
+                    graph.origins.entry(install.holder).or_default().insert(&place.binding);
                 }
             }
-            if self.copies.is_empty() { return rows; }
-            let mut subscribers = HashMap::<_, HashSet<_>>::new();
             for &(source, destination) in self.copies {
-                subscribers.entry(source).or_default().insert(destination);
+                graph.predecessors.entry(destination).or_default().insert(source);
             }
-            let mut pending = std::collections::VecDeque::new();
-            for (&carrier, roots) in &rows {
-                pending.extend(roots.iter().map(|&root| (carrier, root)));
-            }
-            // Bound work even for dense fans or cycles. On exhaustion
-            // discard the optimization entirely rather than keep an order-dependent subset.
-            let mut budget = points.len().saturating_mul(2);
-            while let Some((source, root)) = pending.pop_front() {
-                if let Some(destinations) = subscribers.get(source) {
-                    if destinations.len() > budget { return HashMap::new(); }
-                    budget -= destinations.len();
-                    for &destination in destinations {
-                        if rows.entry(destination).or_default().insert(root) {
-                            pending.push_back((destination, root));
-                        }
-                    }
-                }
-            }
-            rows
-        }).get(holder)
+            graph
+        })
     }
 }
 
@@ -9254,7 +9300,7 @@ impl<'a> ConflictLiveness<'a> {
     }
 
     fn projected_after(&self, from: CfgPointId, place: &ReferencePlaceId) -> bool {
-        if self.strictly_forward && (1..=MAX_STAGED_CARRIER_DEPTH).contains(&place.projections.len())
+        if self.strictly_forward && !place.projections.is_empty()
             && place.projections.iter().all(|step| CarrierSelector::from_projection(step).is_some())
         {
             let projected = self.carrier_summary();
@@ -9269,9 +9315,8 @@ impl<'a> ConflictLiveness<'a> {
         // handled by the incumbent exact path. A known pair can only use the
         // existing coarse no-future-read filter before precise refinement.
         if self.owner_subset.as_ref()
-            .and_then(|subset| subset.roots(self.points, holder))
-            .is_some_and(|roots| roots.contains(owner))
-            && !self.carrier_summary().bindings.get(holder).and_then(|row| row.whole)
+            .is_some_and(|subset| subset.contains(self.points, holder, owner))
+            && !self.carrier_summary().whole_read(holder)
                 .is_some_and(|point| point > from)
         {
             return false;
@@ -9418,6 +9463,43 @@ fn projected_literal_carriers_run_precise_search_only_for_conservative_candidate
     assert!(stage(&a).candidate(CfgPointId(0), &first), "descendant read of a first-level carrier");
     assert!(stage(&dynamic_inner).candidate(CfgPointId(0), &a), "unknown inner selector");
     assert!(!stage(&dynamic_inner).candidate(CfgPointId(0), &second), "unknown inner selector cannot widen outer prefix");
+    let mut prefix = first.clone();
+    prefix.projections.resize(4096, first.projections[0].clone());
+    let deep_first = nested(&prefix, &first);
+    let deep_second = nested(&prefix, &second);
+    let deep_unknown = nested(&prefix, &unknown);
+    assert!(!stage(&deep_second).candidate(CfgPointId(0), &deep_first));
+    assert!(stage(&deep_first).candidate(CfgPointId(0), &deep_first));
+    assert!(stage(&prefix).candidate(CfgPointId(0), &deep_first));
+    assert!(stage(&deep_first).candidate(CfgPointId(0), &prefix));
+    assert!(stage(&deep_unknown).candidate(CfgPointId(0), &deep_first));
+    assert!(!stage(&deep_unknown).candidate(CfgPointId(0), &second));
+    assert!(!stage(&deep_first).candidate(CfgPointId(1), &deep_first));
+}
+
+#[cfg(test)]
+#[test]
+fn lexical_owner_copy_census_queries_dense_origins_without_discarding_known_paths() {
+    let source = SourceIdentity::new("project".into(), "package".into(), "owners.w".into(), "r1".into());
+    let span = ByteSpan::new(0, 4096);
+    let binding = |start| ReferenceBindingId {
+        source: source.clone(), function_span: span, block_span: span,
+        declaration_span: ByteSpan::new(start, start+1), kind: ReferenceBindingKind::Declared,
+    };
+    let roots: Vec<_> = (1..=128).map(binding).collect();
+    let carriers: Vec<_> = (129..=1152).map(binding).collect();
+    let unknown = binding(1153);
+    let mut graph = LexicalOwnerGraph::default();
+    graph.origins.insert(&carriers[0], roots.iter().collect());
+    for pair in carriers.windows(2) {
+        graph.predecessors.entry(&pair[1]).or_default().insert(&pair[0]);
+    }
+    let last = &carriers[carriers.len() - 1];
+    assert!(graph.contains(last, &roots[127]));
+    assert!(graph.contains(last, &roots[0]));
+    assert!(!graph.contains(last, &unknown));
+    assert!(!graph.contains(&unknown, &roots[0]));
+    assert_eq!(graph.queried.borrow().len(), 1, "unqueried intermediate carriers stay sparse");
 }
 
 #[cfg(test)]
@@ -12629,7 +12711,7 @@ fn transfer_reference_facts(
     if !checked_installs.is_empty() { liveness.checked_installs = Some(&checked_installs); }
     if strictly_forward && !checked_installs.is_empty() {
         liveness.owner_subset = Some(LexicalOwnerSubset {
-            return_edges: &return_edges, installs: &checked_installs, copies: &checked_shared_copies, owners: Default::default(),
+            return_edges: &return_edges, installs: &checked_installs, copies: &checked_shared_copies, graph: Default::default(),
         });
     }
     let mut forward_cursor = 0;

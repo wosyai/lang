@@ -473,12 +473,12 @@ fn staged_call_alias_uses_exact_return_and_install_then_refines_sibling_branch()
         let mut liveness = ConflictLiveness::new(points, proof.scope_exit_bindings.as_ref(), true, true);
         liveness.checked_installs = Some(&installs);
         liveness.owner_subset = Some(LexicalOwnerSubset {
-            return_edges: &return_edges, installs: &installs, copies: &[], owners: Default::default(),
+            return_edges: &return_edges, installs: &installs, copies: &[], graph: Default::default(),
         });
         let stage = liveness.owner_subset.as_ref().unwrap();
         let CfgPointKind::Borrow { place, .. } = &points[expected.0].kind else { panic!("typed root loan"); };
         let root = &place.binding;
-        assert_eq!(stage.roots(points, binding).unwrap(), &HashSet::from([root]));
+        assert_eq!(stage.roots(points, binding).unwrap(), HashSet::from([root]));
         let write = points.iter().find(|point| matches!(point.kind, CfgPointKind::Assign { .. })).unwrap();
         let read = points.iter().find(|point| matches!(&point.kind, CfgPointKind::Read { binding: actual } if actual == binding)).unwrap();
         assert!(read.id > write.id, "coarse typed alias candidate survives a sibling read");
@@ -489,7 +489,7 @@ fn staged_call_alias_uses_exact_return_and_install_then_refines_sibling_branch()
         let unknown_edges = checked_return_argument_edges(points, &unknown, &proof.resolved_checked_call_outputs);
         assert!(unknown_edges.is_empty());
         let unchecked_stage = LexicalOwnerSubset { return_edges: &unknown_edges,
-            installs: &installs, copies: &[], owners: Default::default() };
+            installs: &installs, copies: &[], graph: Default::default() };
         assert!(unchecked_stage.roots(points, binding).is_none());
         let checked = derive_scalar_program_with_layout(&parsed.result, target);
         assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
@@ -541,9 +541,9 @@ fn checked_lexical_install_retires_only_the_version_on_its_branch() {
         let mut staged = ConflictLiveness::new(points, proof.scope_exit_bindings.as_ref(), true, true);
         staged.checked_installs = Some(&installs);
         staged.owner_subset = Some(LexicalOwnerSubset { return_edges: &return_edges, installs: &installs, copies: &[],
-            owners: Default::default() });
+            graph: Default::default() });
         assert_eq!(staged.owner_subset.as_ref().unwrap().roots(points, first.holder).unwrap(),
-            &HashSet::from([old_owner, new_owner]));
+            HashSet::from([old_owner, new_owner]));
         let baseline = ConflictLiveness::new(points, proof.scope_exit_bindings.as_ref(), true, true);
         for point in points {
             for root in [old_owner, new_owner] {
@@ -601,14 +601,14 @@ fn lexical_owner_subset_propagates_typed_shared_copies_after_join() {
         staged.checked_installs = Some(&installs);
         let return_edges = HashMap::new();
         staged.owner_subset = Some(LexicalOwnerSubset { return_edges: &return_edges, installs: &installs,
-            copies: &copies, owners: Default::default() });
+            copies: &copies, graph: Default::default() });
         let stage = staged.owner_subset.as_ref().unwrap();
         let roots = stage.roots(points, held).unwrap();
         assert_eq!(roots.len(), 2);
         for descendant in [copy, leaf] {
-            assert_eq!(stage.roots(points, descendant), Some(roots));
+            assert_eq!(stage.roots(points, descendant).as_ref(), Some(&roots));
             for point in points {
-                for &root in roots {
+                for &root in &roots {
                     assert_eq!(staged.lexical_loan_after(point.id, descendant, root),
                         baseline.lexical_after(point.id, descendant));
                 }
