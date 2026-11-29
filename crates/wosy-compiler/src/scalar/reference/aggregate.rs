@@ -11851,7 +11851,8 @@ impl ProjectReferenceResults {
                         };
                         let ScalarType::Callable { outputs, .. } = &callee.signature else { return None; };
                         if !normal(callee) || callee.body.unsafe_context
-                            || !matches!(outputs.outputs.as_slice(), [output] if output.ty == ScalarType::Unit)
+                            || !matches!(outputs.outputs.as_slice(), [output]
+                                if output.ty == ScalarType::Unit || (indexed.is_some() && ordinary_value(&output.ty)))
                             || !matches!(place.place, ScalarPlace::Field { ref base, .. }
                                 if match base.as_ref() {
                                     ScalarPlace::Name { .. } => indexed.is_none(),
@@ -11984,7 +11985,19 @@ impl ProjectReferenceResults {
                 };
             let Some(query) = self.projected_array_extents(caller.0, caller.1, caller.2) else { continue; };
             let borrows = candidates.iter().map(|(&call, (_, borrow))| (call, borrow.clone())).collect();
-            let Some(closed) = query.closed_owners(&lanes, borrows) else { continue; };
+            let Some(source) = function(caller.0, caller.1) else { continue; };
+            let body = match caller.2 {
+                Some(arm) => &source.overload_arms[arm],
+                None => source,
+            };
+            let closed = match &body.signature {
+                ScalarType::Callable { outputs, .. } if matches!(outputs.outputs.as_slice(), [result]
+                    if result.ty == ScalarType::Unit) => query.closed_owners(&lanes, borrows),
+                ScalarType::Callable { outputs, .. } if matches!(outputs.outputs.as_slice(), [result]
+                    if ordinary_value(&result.ty)) => query.closed_plain_scalar_owner_with_borrows(&lanes, &BTreeSet::new(), borrows),
+                _ => None,
+            };
+            let Some(closed) = closed else { continue; };
             certified_projected.insert(caller, (targets, closed));
             for (occurrence, (site, _)) in candidates {
                 local_sites.insert((caller, occurrence), site);

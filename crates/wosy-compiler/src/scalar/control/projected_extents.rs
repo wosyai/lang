@@ -530,6 +530,13 @@ impl<'a> ProjectedExtents<'a> {
         &self, lanes: &BTreeMap<ScalarStructFieldId, ScalarType>,
         scalar_calls: &BTreeSet<CfgPointId>,
     ) -> Option<ClosedProjectedOwner> {
+        self.closed_plain_scalar_owner_with_borrows(lanes, scalar_calls, HashMap::new())
+    }
+
+    pub(in crate::scalar) fn closed_plain_scalar_owner_with_borrows(
+        &self, lanes: &BTreeMap<ScalarStructFieldId, ScalarType>,
+        scalar_calls: &BTreeSet<CfgPointId>, borrows: HashMap<usize, EmittableProjectedBorrow>,
+    ) -> Option<ClosedProjectedOwner> {
         use CfgPointKind as K;
         let [.., output, exit, end] = self.cfg.points.as_slice() else { return None; };
         if !matches!(output.kind, K::ReturnOutput { output: 0, checked: false, value_point }
@@ -539,7 +546,7 @@ impl<'a> ProjectedExtents<'a> {
             || !matches!(end.kind, K::Return)
             || !end.successors.is_empty()
         { return None; }
-        self.closed_owners_with_return(lanes, HashMap::new(), None, Some((output.id, exit.id)), scalar_calls)
+        self.closed_owners_with_return(lanes, borrows, None, Some((output.id, exit.id)), scalar_calls)
     }
 
     fn indexed_loans(

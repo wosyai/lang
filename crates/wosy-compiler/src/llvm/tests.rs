@@ -23145,14 +23145,38 @@ unit(u64,u64,u64,u64,u64) run = fn(count,extent,sibling_len,index,sentinel) {
 };
 run(3,5,7,4,97);
 %%end";
+    let scalar = text.replace("unit(u64,u64,u64,u64,u64) run", "u64(u64,u64,u64,u64,u64) run")
+        .replace("_write(&!rows[1].child, index, observed);",
+            "_write(&!rows[1].child, index, observed); _read(&rows[1].child, index)");
+    let qualified = scalar.replace("struct Row", "peer = namespace package \"indexed-peer.w\"; struct Row")
+        .replace("unit(*!(u64[]),u64,u64) _write = fn(view,index,value) { (*view)[index] = value; };", "")
+        .replace("_write(&!rows[0].child", "peer.write<u8>(&!rows[0].child")
+        .replace("_write(&!rows[1].child", "peer.write<bool>(&!rows[1].child");
+    let peer = SourceIdentity::new("project".into(), "package".into(), "indexed-peer.w".into(), "r1".into());
+    let peer_text = "%%start
+generic T;
+unit(*!(u64[]),u64,u64) write = fn(view,index,value) { (*view)[index] = value; };
+%%end";
     for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         let source = SourceIdentity::new("project".into(), "package".into(), "src/projected-child-sealed-calls.w".into(), "r1".into());
         let prepare = |text: &str| {
             let parsed = parse_source(source.clone(), text.to_owned(), &[]);
             assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            let main = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+            let ns: Vec<_> = main.namespaces().map(|binding| ScalarNamespaceBinding {
+                binding: binding.binding.clone(), target: peer.clone(), span: binding.binding_span,
+            }).collect();
+            let use_peer = !ns.is_empty();
+            let mut modules = vec![(main, ns)];
+            let mut sources = vec![source.clone()];
+            if use_peer {
+                let parsed = parse_source(peer.clone(), peer_text.to_owned(), &[]);
+                assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+                modules.push((derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![]));
+                sources.insert(0, peer.clone());
+            }
             crate::prepare_scalar_project_with_access(
-                vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
-                vec![source.clone()], ScalarPreparationInputs { target_layout: layout },
+                modules, sources, ScalarPreparationInputs { target_layout: layout },
                 Some(wosy_stdlib_source::CheckedAccessComponent::linked()))
         };
         let invalid = text.replace("_write(&!rows[0].child, index, sentinel);",
@@ -23164,23 +23188,35 @@ run(3,5,7,4,97);
             Err(failure) => failure.into_ordered_diagnostics(),
         };
         assert!(diagnostics.iter().any(|error| error.code == "B0003"), "{diagnostics:?}");
-        let prepared = prepare(text).unwrap_or_else(|failure| panic!("{:?}", failure.into_ordered_diagnostics()));
-        let build = analyze_scalar_build(&prepared);
-        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
-        let ir = emit_scalar_build_project_llvm(&build).unwrap().to_text();
-        let run = project_function_name(&source, "run");
-        let caller = self_tail_test_body(&ir, "void", &run);
-        assert_eq!(caller.matches("call void @__wosy_core_free").count(), 3, "{caller}");
-        assert_eq!(caller.matches("projected_array_extent").count(), 0, "{caller}");
-        if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
-            let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
-            let adapter = format!(r#"
-define void @wosy_indexed_child_calls(i64 %rows, i64 %a, i64 %b, i64 %i, i64 %sentinel) {{
-    call void @{run}(i64 %rows, i64 %a, i64 %b, i64 %i, i64 %sentinel)
-    ret void
+        let ordinary = [(text, "void", "projected-child-calls"), (scalar.as_str(), "i64", "projected-child-calls-return"),
+            (qualified.as_str(), "i64", "projected-child-calls-qualified")];
+        for (candidate, result, suffix) in ordinary {
+            let prepared = prepare(candidate).unwrap_or_else(|failure| panic!("{:?}", failure.into_ordered_diagnostics()));
+            let build = analyze_scalar_build(&prepared);
+            assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+            let ir = emit_scalar_build_project_llvm(&build).unwrap().to_text();
+            let run = project_function_name(&source, "run");
+            let caller = self_tail_test_body(&ir, result, &run);
+            assert_eq!(caller.matches("call void @__wosy_core_free").count(), 3, "{caller}");
+            assert_eq!(caller.matches("projected_array_extent").count(), 0, "{caller}");
+            if suffix == "projected-child-calls-qualified" {
+                for ty in [ScalarType::U8, ScalarType::Bool] {
+                    let worker = super::generic_specialization_name(&project_function_name(&peer, "write"), &[ty]);
+                    assert!(caller.contains(&format!("call void @{worker}")), "{caller}");
+                }
+            }
+            if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
+                let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+                let invocation = if result == "void" { "call" } else { "%value = call" };
+                let returned = if result == "void" { "ret void" } else { "ret i64 %value" };
+                let adapter = format!(r#"
+define {result} @wosy_indexed_child_calls(i64 %rows, i64 %a, i64 %b, i64 %i, i64 %sentinel) {{
+    {invocation} {result} @{run}(i64 %rows, i64 %a, i64 %b, i64 %i, i64 %sentinel)
+    {returned}
 }}
 "#);
-            write_projected_owner_qualification(out, target, "projected-child-calls", &ir, &adapter);
+                write_projected_owner_qualification(out, target, suffix, &ir, &adapter);
+            }
         }
     }
 }
