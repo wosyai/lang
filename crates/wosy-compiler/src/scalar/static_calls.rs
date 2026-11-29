@@ -821,7 +821,34 @@ impl<'a> ScalarBuildValidation<'a> {
         let project = &self.prepared.project;
         let ScalarItem::Function(template) = &project.modules[key.0].items[key.1] else { unreachable!() };
         let error = || format!("could not prove exact concrete indexed ownership in {}", template.name);
-        let (plans, errors) = results.finalize_private_runtime_reads(&prepared.project, &prepared.calls, true, true, &BTreeMap::new());
+        // Staged module/item ordinals are local to this exact checked instance.
+        // Rebind each qualified provider by original source and declaration,
+        // requiring equal physical aggregate layouts in both projects.
+        let mut producers: reference::aggregate::ConcreteTreeProductions = BTreeMap::new();
+        for (module, row) in prepared.project.modules.iter().enumerate() {
+            let Some(original_module) = project.modules.iter().position(|original| original.source == row.source)
+                else { continue; };
+            let original = &project.modules[original_module];
+            for (item, declaration) in row.items.iter().enumerate() {
+                let ScalarItem::Function(function) = declaration else { continue; };
+                if function.generic_parameters.is_empty() { continue; }
+                let Some(original_item) = original.items.iter().position(|entry|
+                    matches!(entry, ScalarItem::Function(declared) if declared.name_span == function.name_span
+                        && declared.name == function.name && declared.signature == function.signature))
+                else { continue; };
+                let provider = (original_module, original_item, None);
+                let Some(instances) = self.concrete_tree_producers.get(&provider) else { continue; };
+                for (index, (actual, body)) in instances.iter().enumerate() {
+                    if !self.private_runtime_reads.generic_tree_producers.contains(&(provider, index)) { continue; }
+                    let plan = body.plan.projected_tree.as_ref().ok_or_else(error)?;
+                    if !self.exact_tree_shape_layouts(&prepared, plan.result_tree_shape().ok_or_else(error)?) {
+                        return Err(error());
+                    }
+                    producers.entry((module, item, None)).or_default().push((actual.clone(), plan.clone()));
+                }
+            }
+        }
+        let (plans, errors) = results.finalize_private_runtime_reads(&prepared.project, &prepared.calls, true, true, &producers);
         if !results.errors().is_empty() || !errors.is_empty() || !plans.generic_tree_receivers.is_empty() {
             let first = results.errors().iter().chain(&errors).next().map(ReferenceAnalysisError::diagnostic);
             return Err(format!("{}: {}", error(), first.as_ref()

@@ -11878,6 +11878,46 @@ impl ProjectReferenceResults {
         }
     }
 
+    fn exact_tree_generic_arguments<'a>(
+        &self, site @ (module, item, arm): BodyKey, project: &ScalarProject,
+        reservations: &AggregateReservations, uses: &IndexedTreeCallableCensus,
+        declarations: &HashMap<(&SourceIdentity, ByteSpan), (usize, usize)>,
+        module_at: &impl Fn(usize) -> Option<ModuleInput<'a>>,
+    ) -> Option<Vec<Vec<ScalarType>>> {
+        let ScalarItem::Function(declaration) = project.modules.get(module)?.items.get(item)? else { return None; };
+        if arm.is_some() || declaration.generic_parameters.is_empty() || !declaration.overload_arms.is_empty()
+            || uses.declaration_escapes.contains(&(module, item)) || uses.exact_external_uses.contains(&site)
+        { return None; }
+        let mut selected = uses.instantiated_initializers.get(&site).cloned().unwrap_or_default();
+        let calls = uses.consumers.get(&site).into_iter().flatten();
+        for call in calls {
+            if reservations.bodies.get(&call.body) != Some(&true) { return None; }
+            let cfg = self.reference_cfg(call.body.0, call.body.1, call.body.2)?;
+            let actual = cfg.primary_call_point(call.occurrence)?;
+            let CfgPointKind::Call { output: 0, expression: ScalarExpression::Call { type_arguments, .. },
+                target: ResolvedCallTarget::ModuleCallable { concrete: ConcreteCallSelection::Declaration, .. }, .. } =
+                &cfg.points.get(actual.0)?.kind else { return None; };
+            if target_body(declarations, cfg, actual)? != site { return None; }
+            let consumer = module_at(call.body.0)?.calls.function_body(call.body.1, call.body.2)?;
+            let signature = consumer.checked_call_signatures.get(&call.occurrence)?;
+            let substitutions = declaration.generic_parameters.iter().zip(type_arguments)
+                .map(|(formal, actual)| (formal.name.clone(), actual.ty.clone())).collect();
+            let ScalarType::Callable { parameters, outputs } = crate::scalar::substitute_type(&declaration.signature, &substitutions)
+                else { return None; };
+            if !signature.parameters.iter().map(scalar_type_identity).eq(parameters.iter().map(scalar_type_identity))
+                || !signature.outputs.outputs.iter().map(|output| scalar_type_identity(&output.ty))
+                    .eq(outputs.outputs.iter().map(|output| scalar_type_identity(&output.ty)))
+            { return None; }
+            selected.push(type_arguments.iter().map(|arg| arg.ty.clone()).collect());
+        }
+        if selected.is_empty() || selected.iter().any(|args| args.len() != declaration.generic_parameters.len()) {
+            return None;
+        }
+        let mut variants = HashSet::new();
+        selected.retain(|args| variants.insert(args.iter().map(scalar_type_identity).collect::<Vec<_>>()));
+        Some(selected)
+    }
+
     fn is_indexed_tree_producer_edge(
         &self, project: &ScalarProject, input: &ModuleInput<'_>, body: BodyKey,
         caller: &super::FunctionReferenceResult, call: CfgPointId, occurrence: OccurrenceOrdinal,
@@ -11947,6 +11987,7 @@ impl ProjectReferenceResults {
         if candidates.is_empty() { return Some(BTreeMap::new()); }
         let uses = IndexedTreeCallableCensus::collect(&reservations, &module_at, &declarations,
             calls.modules.iter().filter_map(|module| Some(&module.as_ref().ok()?.initialization)))?;
+        let mut instantiated_callers = BTreeMap::new();
         Some(candidates.into_iter().filter_map(|(key @ (module, item, _), declaration)| {
             if uses.declaration_escapes.contains(&(module, item)) || uses.exact_external_uses.contains(&key)
                 || uses.instantiated_initializers.contains_key(&key)
@@ -11955,7 +11996,7 @@ impl ProjectReferenceResults {
             let mut variants = HashSet::new();
             let mut instances = Vec::new();
             for consumer in consumers {
-                if reservations.bodies.get(&consumer.body) != Some(&true) { return None; }
+
                 let caller = self.function_result(consumer.body.0, consumer.body.1, consumer.body.2)?;
                 let occurrence = consumer.occurrence;
                 let point = caller.cfg.primary_call_point(occurrence)?;
@@ -11976,9 +12017,28 @@ impl ProjectReferenceResults {
                     || !signature.outputs.outputs.iter().map(|row| scalar_type_identity(&row.ty))
                         .eq(outputs.outputs.iter().map(|row| scalar_type_identity(&row.ty)))
                 { return None; }
-                let actual: Vec<_> = type_arguments.iter().map(|argument| argument.ty.clone()).collect();
-                if variants.insert(actual.iter().map(scalar_type_identity).collect::<Vec<_>>()) {
-                    instances.push(actual);
+                if reservations.bodies.get(&consumer.body) == Some(&true) {
+                    let actual: Vec<_> = type_arguments.iter().map(|argument| argument.ty.clone()).collect();
+                    if variants.insert(actual.iter().map(scalar_type_identity).collect::<Vec<_>>()) {
+                        instances.push(actual);
+                    }
+                } else {
+                    // Only use this edge for the true closed ordinary-body instantiations
+                    // of the receiver. The original template supplies locations, never custody.
+                    let caller_instances = instantiated_callers.entry(consumer.body).or_insert_with(||
+                        self.exact_tree_generic_arguments(consumer.body, project, &reservations, &uses,
+                            &declarations, &module_at)).as_ref()?;
+                    let ScalarItem::Function(caller_decl) =
+                        project.modules.get(consumer.body.0)?.items.get(consumer.body.1)? else { return None; };
+                    for types in caller_instances {
+                        let substitutions = caller_decl.generic_parameters.iter().zip(types)
+                            .map(|(formal, actual)| (formal.name.clone(), actual.clone())).collect();
+                        let actual: Vec<_> = type_arguments.iter().map(|argument|
+                            crate::scalar::substitute_type(&argument.ty, &substitutions)).collect();
+                        if variants.insert(actual.iter().map(scalar_type_identity).collect::<Vec<_>>()) {
+                            instances.push(actual);
+                        }
+                    }
                 }
             }
             (!instances.is_empty()).then_some((key, instances))
@@ -12095,42 +12155,11 @@ impl ProjectReferenceResults {
         }
         let uses = IndexedTreeCallableCensus::collect(&reservations, &module_at, &declarations,
             calls.modules.iter().filter_map(|module| Some(&module.as_ref().ok()?.initialization)))?;
-        let generic_arguments = |site @ (module, item, arm): BodyKey| -> Option<Vec<Vec<ScalarType>>> {
-            let ScalarItem::Function(declaration) = project.modules.get(module)?.items.get(item)? else { return None; };
-            if arm.is_some() || declaration.generic_parameters.is_empty() || !declaration.overload_arms.is_empty()
-                || uses.declaration_escapes.contains(&(module, item)) || uses.exact_external_uses.contains(&site)
-            { return None; }
-            let mut selected = uses.instantiated_initializers.get(&site).cloned().unwrap_or_default();
-            let calls = uses.consumers.get(&site).into_iter().flatten();
-            for call in calls {
-                if reservations.bodies.get(&call.body) != Some(&true) { return None; }
-                let cfg = self.reference_cfg(call.body.0, call.body.1, call.body.2)?;
-                let actual = cfg.primary_call_point(call.occurrence)?;
-                let CfgPointKind::Call { output: 0, expression: ScalarExpression::Call { type_arguments, .. },
-                    target: ResolvedCallTarget::ModuleCallable { concrete: ConcreteCallSelection::Declaration, .. }, .. } =
-                    &cfg.points.get(actual.0)?.kind else { return None; };
-                if target_body(&declarations, cfg, actual)? != site { return None; }
-                let consumer = module_at(call.body.0)?.calls.function_body(call.body.1, call.body.2)?;
-                let signature = consumer.checked_call_signatures.get(&call.occurrence)?;
-                let substitutions = declaration.generic_parameters.iter().zip(type_arguments)
-                    .map(|(formal, actual)| (formal.name.clone(), actual.ty.clone())).collect();
-                let ScalarType::Callable { parameters, outputs } = crate::scalar::substitute_type(&declaration.signature, &substitutions)
-                    else { return None; };
-                if !signature.parameters.iter().map(scalar_type_identity).eq(parameters.iter().map(scalar_type_identity))
-                    || !signature.outputs.outputs.iter().map(|output| scalar_type_identity(&output.ty))
-                        .eq(outputs.outputs.iter().map(|output| scalar_type_identity(&output.ty)))
-                { return None; }
-                selected.push(type_arguments.iter().map(|arg| arg.ty.clone()).collect());
-            }
-            if selected.is_empty() || selected.iter().any(|args| args.len() != declaration.generic_parameters.len()) {
-                return None;
-            }
-            let mut variants = HashSet::new();
-            selected.retain(|args| variants.insert(args.iter().map(scalar_type_identity).collect::<Vec<_>>()));
-            Some(selected)
-        };
+        let generic_arguments = |site| self.exact_tree_generic_arguments(
+            site, project, &reservations, &uses, &declarations, &module_at);
         let mut generic_sites = BTreeMap::new();
-        let mut reverse = BTreeMap::<BodyKey, BTreeMap<usize, Producer>>::new();
+        let mut reverse = BTreeMap::<BodyKey, BTreeMap<usize, BTreeSet<Producer>>>::new();
+        let mut selected_receivers = BTreeMap::<(BodyKey, usize), BTreeSet<Producer>>::new();
         let mut edges = BTreeMap::<Producer, BTreeSet<BodyKey>>::new();
         let mut forward_edges = BTreeMap::<Producer, BTreeSet<Producer>>::new();
         let mut invalid = BTreeSet::new();
@@ -12141,13 +12170,38 @@ impl ProjectReferenceResults {
             }
             let Some(receivers) = uses.consumers.get(&producer.0) else { invalid.insert(producer); continue; };
             for site in receivers {
+                let exact_ordinary = reservations.bodies.get(&site.body) == Some(&true);
                 if producer.1.is_some() {
                     let cfg = self.reference_cfg(site.body.0, site.body.1, site.body.2)?;
                     let point = cfg.primary_call_point(site.occurrence)?;
-                    if exact_producer(cfg, point)? != producer { continue; }
+                    let selected = match selected_receivers.entry((site.body, site.occurrence.0)) {
+                        std::collections::btree_map::Entry::Occupied(row) => row.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(row) => {
+                            let selected = if exact_ordinary {
+                                BTreeSet::from([exact_producer(cfg, point)?])
+                            } else {
+                                let actual = generic_sites.entry(site.body).or_insert_with(|| generic_arguments(site.body));
+                                let Some(actual) = actual else { invalid.insert(producer); continue; };
+                                let ScalarItem::Function(template) = project.modules.get(site.body.0)?.items.get(site.body.1)?
+                                    else { return None; };
+                                let CfgPointKind::Call { expression: ScalarExpression::Call { type_arguments, .. }, .. }
+                                    = &cfg.points.get(point.0)?.kind else { return None; };
+                                let names = variants.get(&producer.0)?;
+                                actual.iter().map(|args| {
+                                    let substitutions = template.generic_parameters.iter().zip(args)
+                                        .map(|(formal, actual)| (formal.name.clone(), actual.clone())).collect();
+                                    let chosen = type_arguments.iter().map(|argument|
+                                        scalar_type_identity(&crate::scalar::substitute_type(&argument.ty, &substitutions)))
+                                        .collect::<Vec<_>>();
+                                    Some((producer.0, Some(*names.get(&chosen)?)))
+                                }).collect::<Option<BTreeSet<_>>>()?
+                            };
+                            row.insert(selected)
+                        }
+                    };
+                    if !selected.contains(&producer) { continue; }
                 }
-                let consumer_closed = site.closed
-                    || (producer.1.is_some() && reservations.bodies.get(&site.body) == Some(&true));
+                let consumer_closed = site.closed || (producer.1.is_some() && exact_ordinary);
                 let wrapper = (site.body, None);
                 if consumer_closed && forward_source.get(&wrapper).and_then(|sources| sources.get(&site.occurrence.0)) == Some(&producer) {
                     forward_edges.entry(producer).or_default().insert(wrapper);
@@ -12159,7 +12213,7 @@ impl ProjectReferenceResults {
                 if (!consumer_closed && !generic) || site.body == producer.0 || producers.contains_key(&wrapper) {
                     invalid.insert(producer);
                 }
-                if reverse.entry(site.body).or_default().insert(site.occurrence.0, producer).is_some() {
+                if !reverse.entry(site.body).or_default().entry(site.occurrence.0).or_default().insert(producer) {
                     return None;
                 }
                 edges.entry(producer).or_default().insert(site.body);
@@ -12199,13 +12253,13 @@ impl ProjectReferenceResults {
                 }
                 for &site in edges.get(&producer).into_iter().flatten() {
                     if !receivers.insert(site) { continue; }
-                    for &neighbor in reverse.get(&site)?.values() {
+                    for &neighbor in reverse.get(&site)?.values().flatten() {
                         if seen.insert(neighbor) { cohort.push(neighbor); next.push(neighbor); }
                     }
                     if let Some(&(target, _, _)) = handoff_uses.get(&site) {
                         if !formal_targets.insert(target) { continue; }
                         for &caller in targets_to_callers.get(&target)? {
-                            for &neighbor in reverse.get(&caller)?.values() {
+                            for &neighbor in reverse.get(&caller)?.values().flatten() {
                                 if seen.insert(neighbor) { cohort.push(neighbor); next.push(neighbor); }
                             }
                         }
@@ -12226,8 +12280,12 @@ impl ProjectReferenceResults {
                 if !sites.declared_unsafe_calls.is_empty() || !sites.structure.module_storage_uses.is_empty()
                     || !matches!(sites.boundary.root_outputs.as_slice(), [output] if ordinary_value(&output.ty))
                 { return None; }
-                let selected: BTreeMap<_, _> = reverse.get(&site)?.iter().map(|(&call, producer)|
-                    Some((call, producers.get(producer)?.result_tree_shape()?))).collect::<Option<_>>()?;
+                let selected: BTreeMap<_, _> = reverse.get(&site)?.iter().map(|(&call, options)| {
+                    let mut options = options.iter();
+                    let only = options.next()?;
+                    if options.next().is_some() { return None; }
+                    Some((call, producers.get(only)?.result_tree_shape()?))
+                }).collect::<Option<_>>()?;
                 let query = self.projected_array_extents(module, item, arm)?;
                 let handoff = handoff_uses.get(&site).map(|&(_, occurrence, point)| (occurrence, point));
                 Some((site, query.indexed_tree_receiver(&selected, &BTreeMap::new(), sites.structure.root.0, handoff)?))

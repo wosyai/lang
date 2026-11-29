@@ -4674,8 +4674,9 @@ fn indexed_tree_generic_producers_forward_only_selected_real_receipts() {
     verify_indexed_tree_generic_producers(true);
 }
 
-fn verify_indexed_tree_generic_producers(forward: bool) {
-    let fixture = r#"%%start
+// The producer's source is held constant across all exact callers.
+fn indexed_tree_generic_producer_source() -> &'static str {
+    r#"%%start
 struct Leaf { u64[] payload; }
 struct Branch { Leaf[] tips; }
 u64(u64) factory = fn(index) { index + 10 };
@@ -4706,7 +4707,11 @@ u64(u64,u64) observe_bool = fn(count,index) {
     (*first)[index] + (*second)[0]
 };
 %%end
-"#;
+"#
+}
+
+fn verify_indexed_tree_generic_producers(forward: bool) {
+    let fixture = indexed_tree_generic_producer_source();
     let fixture = if forward {
         fixture.replace("u64(u64,u64) observe =", r#"Branch[](u64,bool) _relay = fn(count,choose) {
     if (choose) { _build<u8>(count,7) } else {
@@ -4790,6 +4795,80 @@ u64(u64,u64) observe ="#)
 
         // The other typed instance remains unchanged; it supplies no receipt for this child.
         let wrong = fixture.replacen("incoming[0].tips[1].payload", "incoming[0].tips[2].payload", 1);
+        let invalid = prepare(&wrong);
+        let build = analyze_scalar_build(&invalid);
+        assert!(build.diagnostics().iter().any(|diagnostic| diagnostic.code == "B0003"), "{:?}", build.diagnostics());
+        assert!(emit_scalar_build_project_llvm(&build).is_err());
+    }
+}
+
+#[test]
+fn indexed_tree_generic_producer_and_receiver_match_through_typed_instance_calls() {
+    let fixture = indexed_tree_generic_producer_source();
+    let begin = fixture.find("u64(u64,u64) observe").unwrap();
+    let fixture = format!("{}{}", &fixture[..begin], r#"generic T;
+u64(u64,u64,T) _read = fn(count,index,tag) {
+    Branch[] incoming = _build<T>(count,tag);
+    *(u64[]) first = &incoming[0].tips[0].payload;
+    *(u64[]) second = &incoming[0].tips[1].payload;
+    (*first)[index] + (*second)[0]
+};
+u64(u64,u64) observe = fn(count,index) { _read<u8>(count,index,7) };
+u64(u64,u64) observe_bool = fn(count,index) { _read<bool>(count,index,true) };
+%%end
+"#);
+    let src = source("projected_indexed_tree_generic_composition", "src/main.w");
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepare = |fixture| prepare_scalar_project_with_access(
+            vec![(declarations(&src, fixture), Vec::new())], vec![src.clone()],
+            ScalarPreparationInputs { target_layout },
+            Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+        ).unwrap_or_else(|failure| panic!("{:?}", failure.diagnostics));
+        let actual = prepare(&fixture);
+        let build = analyze_scalar_build(&actual);
+        assert!(build.diagnostics().is_empty(), "{target_layout:?}: {:?}", build.diagnostics());
+        let llvm = emit_scalar_build_project_llvm(&build)
+            .unwrap_or_else(|error| panic!("{target_layout:?}: {error}")).to_text();
+        let context = Context::create();
+        let memory = MemoryBuffer::create_from_memory_range_copy(llvm.as_bytes(), "tree producer and receiver instances");
+        let module = context.create_module_from_ir(memory).unwrap();
+        module.verify().unwrap();
+        use inkwell::values::AnyValue;
+        let mut pairs = Vec::new();
+        fn callees<'ctx>(f: inkwell::values::FunctionValue<'ctx>) -> Vec<inkwell::values::FunctionValue<'ctx>> {
+            f.get_basic_blocks().into_iter()
+                .flat_map(|block| block.get_instructions())
+                .filter(|instruction| instruction.get_opcode() == InstructionOpcode::Call)
+                .filter_map(|instruction| CallSiteValue::try_from(instruction).ok()?.get_called_fn_value())
+                .collect()
+        }
+        for (name, width) in [("observe", 8), ("observe_bool", 1)] {
+            let entry = module.get_function(&function_with_suffix(&module, name)).unwrap();
+            let receivers = callees(entry);
+            let [receiver] = receivers.as_slice() else { panic!("expected one typed receiver") };
+            assert_eq!(receiver.count_params(), 3);
+            assert_eq!(receiver.get_nth_param(2).unwrap().into_int_value().get_type().get_bit_width(), width);
+            let ir = receiver.print_to_string().to_string();
+            assert_eq!(ir.matches("call void @__wosy_core_free(").count(), 4, "{ir}");
+            let producers: Vec<_> = callees(*receiver).into_iter()
+                .filter(|f| f.print_to_string().to_string().contains("tree_backing")).collect();
+            let [producer] = producers.as_slice() else { panic!("expected one typed producer") };
+            assert_eq!(producer.get_linkage(), inkwell::module::Linkage::Internal);
+            assert_eq!(producer.count_params(), 3);
+            assert!(producer.get_nth_param(2).unwrap().is_pointer_value());
+            assert_eq!(producer.get_nth_param(1).unwrap().into_int_value().get_type().get_bit_width(), width);
+            let ir = producer.print_to_string().to_string();
+            assert_eq!(ir.matches("call ptr @__wosy_core_alloc(").count(), 4, "{ir}");
+            assert!(!ir.contains("@__wosy_core_free("), "{ir}");
+            pairs.push((receiver.get_name().to_str().unwrap().to_owned(), producer.get_name().to_str().unwrap().to_owned()));
+        }
+        assert_ne!(pairs[0].0, pairs[1].0);
+        assert_ne!(pairs[0].1, pairs[1].1);
+        if let Some(path) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
+            let layout = if target_layout == ScalarTargetLayout::NATIVE64 { "native64" } else { "wasm32" };
+            std::fs::write(std::path::Path::new(&path).join(format!("indexed-tree-generic-producers-compose-{layout}.ll")), llvm).unwrap();
+        }
+        let wrong = fixture.replace("incoming[0].tips[1].payload", "incoming[0].tips[2].payload");
         let invalid = prepare(&wrong);
         let build = analyze_scalar_build(&invalid);
         assert!(build.diagnostics().iter().any(|diagnostic| diagnostic.code == "B0003"), "{:?}", build.diagnostics());
