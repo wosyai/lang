@@ -1,0 +1,68 @@
+diff --git a/crates/wosy-project/src/packages/init_windows.rs b/crates/wosy-project/src/packages/init_windows.rs
+index c08d7a45217568f4b30673b782d940a26e51385e..cc2055c5a603201c932e554200e47f091543c84e 100644
+--- a/crates/wosy-project/src/packages/init_windows.rs
++++ b/crates/wosy-project/src/packages/init_windows.rs
+@@ -411,6 +411,63 @@ mod tests {
+         empty_acl_round_trip(FILE_NON_DIRECTORY_FILE, "empty file");
+     }
+ 
++    #[test]
++    fn init_empty_subtree_final_inheritance_windows() {
++        let scratch = Scratch::new();
++        let held = open_root_with_access(scratch.path(), ACCESS | READ_CONTROL).unwrap();
++        let stage = InitStage::create(&held, "stage").unwrap();
++        let directory = |parent: &File, name| child(parent, name,
++            GENERIC_READ | DELETE | FILE_ADD_FILE, 0, FILE_CREATE, FILE_DIRECTORY_FILE).unwrap();
++        let fresh_file = |parent: &File| child(parent, "probe.w", GENERIC_READ | DELETE,
++            0, FILE_CREATE, FILE_NON_DIRECTORY_FILE).unwrap();
++        let reopen = |parent: &File| child(parent, "probe.w", GENERIC_READ | DELETE,
++            0, FILE_OPEN, FILE_NON_DIRECTORY_FILE).unwrap();
++        let root_acl = InitSecurity::read(&held).unwrap();
++        let private_stage_acl = InitSecurity::read(stage.file()).unwrap();
++
++        // Independent fresh root policy for both the directory and its child,
++        // and independent private policy for the same topology.
++        let root_control = directory(&held, "root_control");
++        let root_control_child = fresh_file(&root_control);
++        let private_control = directory(stage.file(), "private_control");
++        let private_control_child = fresh_file(&private_control);
++        let intended_dir = InitSecurity::read(&root_control).unwrap();
++        let intended_file = InitSecurity::read(&root_control_child).unwrap();
++        let private_dir = InitSecurity::read(&private_control).unwrap();
++        let private_file = InitSecurity::read(&private_control_child).unwrap();
++
++        let moving = directory(&held, "moving");
++        let before_id = identity(&moving).unwrap();
++        intended_dir.require_same(&InitSecurity::read(&moving).unwrap()).unwrap();
++        rename_owned_no_replace(&moving, stage.file(), "nested").unwrap();
++        assert_eq!(identity(&moving).unwrap(), before_id);
++        let in_stage_dir = private_dir.require_same(&InitSecurity::read(&moving).unwrap());
++        let empty_leaf = fresh_file(&moving);
++        let leaf_id = identity(&empty_leaf).unwrap();
++        let in_stage_file = private_file.require_same(&InitSecurity::read(&empty_leaf).unwrap());
++        println!("subtree inbound directory={in_stage_dir:?}; child={in_stage_file:?}");
++        // Windows may reject a parent rename while a descendant handle lives.
++        drop(empty_leaf);
++        rename_owned_no_replace(&moving, &held, "published").unwrap();
++        assert_eq!(identity(&moving).unwrap(), before_id);
++        let returned_leaf = reopen(&moving);
++        assert_eq!(identity(&returned_leaf).unwrap(), leaf_id);
++        let final_dir = intended_dir.require_same(&InitSecurity::read(&moving).unwrap());
++        let final_file = intended_file.require_same(&InitSecurity::read(&returned_leaf).unwrap());
++        println!("subtree outbound directory={final_dir:?}; child={final_file:?}");
++        root_acl.require_same(&InitSecurity::read(&held).unwrap()).unwrap();
++        private_stage_acl.require_same(&InitSecurity::read(stage.file()).unwrap()).unwrap();
++        for entry in [returned_leaf, private_control_child, root_control_child,
++            moving, private_control, root_control]
++        {
++            remove_owned(&entry).unwrap();
++            drop(entry);
++        }
++        stage.remove_empty(&held, "stage").unwrap();
++        assert!(in_stage_dir.is_ok() && in_stage_file.is_ok() && final_dir.is_ok() && final_file.is_ok(),
++            "empty subtree cannot establish both private and final inheritance");
++    }
++
+     // Compare old/new target handles on the native OS. A newer kernel may
+     // accept legacy; it must never overwrite, and the new case must pass.
+     #[test]

@@ -1,4 +1,4 @@
-name: Windows empty init ACL round trips (one-off)
+name: Windows nested empty init ACL round trip (one-off)
 on:
   push:
     branches: [test/windows-reviewed-https-preflight-once]
@@ -31,6 +31,7 @@ jobs:
             'private-source.patch' = '2f026dcf13b1d86c87d086511af6dc2e35b1249547505f07deb69deb78322cb4'
             'init-stage.patch' = 'e2b7163a815e5133ab967e86440647fb4db9144564f7cc0cac6e35e8607401c4'
             'init-security.patch' = '3af1b31deca0de21b4097b59454cfe781a1dfdf513e998ea3f0b5c77464ec13f'
+            'init-empty-subtree.patch' = 'd9b300a6612593f99a09b754b9695e2796df497bc271ee8942e43a448e8a5681'
             'init-empty-roundtrip.patch' = '08ab5a24cebe3571ad1496f4ffd238374724a8d903bd962c9529f7e56520d058'
             'private-qualification.ps1' = '71e6cab1db30d214333198839537aea2e39a3628536dd102f235ae2cafcac406'
           }
@@ -71,6 +72,12 @@ jobs:
           $tree = & $git -C $source write-tree
           if ($LASTEXITCODE -or $tree -cne '7b9d29943ad1796e6df7828c6d0bf801cf7685dd') { throw "Unexpected empty-entry canary source tree: $tree" }
           Write-Host "PASS exact source tree $tree"
+          $subtreePatch = Join-Path $sealed 'init-empty-subtree.patch'
+          & $git -C $source apply --index $subtreePatch
+          if ($LASTEXITCODE) { throw 'Nested empty-entry delta failed to apply' }
+          $tree = & $git -C $source write-tree
+          if ($LASTEXITCODE -or $tree -cne 'f95a0b66a73685cbf9ea206d814e5f3730b6c29a') { throw "Unexpected nested source tree: $tree" }
+          Write-Host "PASS exact nested source tree $tree"
           # The fresh qualification runner has no sccache. Override only this process.
           $env:RUSTC_WRAPPER = ''
           if (!(Test-Path Env:RUSTC_WRAPPER) -or $env:RUSTC_WRAPPER -cne '') { throw 'Expected an empty process-local Cargo wrapper override' }
@@ -92,10 +99,16 @@ jobs:
           Push-Location -LiteralPath $source
           try {
             $env:GIT_ALLOW_PROTOCOL = 'file'
-            Write-Host "BEGIN empty-file and empty-directory ACL round trips; OS $([Environment]::OSVersion)"
-            & $cargo test --offline --locked -p wosy-project --lib --jobs 2 inheritance_round_trip_windows -- --nocapture --test-threads=1
+            $filter = 'packages::init::windows::tests::init_empty_subtree_final_inheritance_windows'
+            $log = Join-Path $env:RUNNER_TEMP ('wosy-nested-test-' + $env:GITHUB_RUN_ID + '.log')
+            Write-Host "BEGIN nested ACL round trip; OS $([Environment]::OSVersion)"
+            & $cargo test --offline --locked -p wosy-project --lib --jobs 2 $filter -- --exact --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $log
             $result = $LASTEXITCODE
-            if ($result -ne 0) { throw "The empty-entry ACL round-trip canary returned $result; inspect each observation above" }
+            if ($result -ne 0) { throw "The nested test returned $result; inspect both ACL phases above" }
+            $output = Get-Content -LiteralPath $log -Raw
+            foreach ($evidence in @('test result: ok. 1 passed; 0 failed; 0 ignored;', 'subtree inbound directory=Ok(()); child=Ok(())', 'subtree outbound directory=Ok(()); child=Ok(())')) {
+              if (!$output.Contains($evidence)) { throw "Missing required evidence: $evidence" }
+            }
           } finally {
             Pop-Location
             [Environment]::SetEnvironmentVariable('GIT_ALLOW_PROTOCOL',$before,'Process')
