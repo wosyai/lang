@@ -4064,7 +4064,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             let row = self.typed_indexed_owner_row(index, selector)?;
             let types = &self.call_sites.structure.checked_types;
             let ScalarType::RuntimeArray { element, .. } = types.places.get(&issuance)? else { return None; };
-            if !aggregate::ordinary_value(element)
+            if !aggregate::ordinary_inline_row(element, &|id| self.structs.iter().find(|row| row.id == *id))
                 || !matches!(types.places.get(&prefix), Some(ScalarType::Struct(id)) if id == &field.structure)
             { return None; }
             Some(super::control::IndexedOwnerBorrow {
@@ -4089,6 +4089,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             else { return false; };
         if !matches!(self.call_sites.prepared_plain_name(handle), Some(PlainNameIdentity::Lexical(actual)) if actual == binding)
             || self.call_sites.structure.checked_types.expressions.get(&selector) != Some(&ScalarType::U64)
+            || !self.call_sites.structure.checked_types.places.get(&access).is_some_and(aggregate::ordinary_value)
         { return false; }
         // Candidate only: the terminated-flow solver later proves actual
         // reaching loan, custody, liveness and all uses of this handle.
@@ -4122,7 +4123,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             let index = self.typed_indexed_owner_row(index, selector)?;
             let types = &self.call_sites.structure.checked_types;
             let ScalarType::RuntimeArray { element, .. } = types.places.get(&destination)? else { return None; };
-            if !aggregate::ordinary_value(element)
+            if !aggregate::ordinary_inline_row(element, &|id| self.structs.iter().find(|row| row.id == *id))
                 || !matches!(types.places.get(&prefix), Some(ScalarType::Struct(id)) if id == &child_field.structure)
                 || !matches!(types.places.get(&root), Some(ScalarType::RuntimeArray { element, .. })
                     if matches!(element.as_ref(), ScalarType::Struct(id) if id == &child_field.structure))
@@ -18472,6 +18473,8 @@ fn derive_module_reference_cohort(
                     && result.cfg.runtime_array_read_sites.keys().any(|&point| result.cfg.pending_runtime_array_formal(point).is_some()))
                 || !result.proof_points.private_runtime_formal_stores.is_empty()
                 || !result.proof_points.private_runtime_formal_copy_borrows.is_empty()
+                || !result.proof_points.deferred_indexed_owner_releases.is_empty()
+                || result.arms.iter().any(|arm| !arm.proof_points.deferred_indexed_owner_releases.is_empty())
             ) {
                 pending_runtime_read(index);
             }
@@ -20323,12 +20326,24 @@ fn build_function_reference_cfg(
             } else { return None; };
             Some(plan.indexed_accesses.into_values().map(|read| read.point).collect::<HashSet<_>>())
         })();
-        if sealed_indexed.is_none() {
+        if sealed_indexed.is_none() && !builder.proof_points.indexed_owner_releases.is_empty() {
+            // A closed borrower may still be missing its cross-body callee
+            // certificate during local flow. Keep the exact release pending
+            // for finalization, which must match it to a whole caller plan.
+            let has_candidate = builder.capture_private_runtime_reads && builder.cfg.points.iter().any(|point|
+                matches!(&point.kind, CfgPointKind::Call {
+                    target: ResolvedCallTarget::ModuleCallable { .. }, argument_points, ..
+                } if argument_points.first().is_some_and(|first|
+                    builder.proof_points.indexed_owner_borrows.contains_key(first))));
             for release in builder.proof_points.indexed_owner_releases.values() {
-                errors.push(ReferenceAnalysisError::MissingContext {
-                    source_span: builder.cfg.points[release.release.0].source_span.clone(),
-                    reason: ReferenceAnalysisErrorReason::UnprovedIndexedChildRelease,
-                });
+                if has_candidate {
+                    builder.proof_points.deferred_indexed_owner_releases.push(release.release);
+                } else {
+                    errors.push(ReferenceAnalysisError::MissingContext {
+                        source_span: builder.cfg.points[release.release.0].source_span.clone(),
+                        reason: ReferenceAnalysisErrorReason::UnprovedIndexedChildRelease,
+                    });
+                }
             }
         }
         let mut rejected_runtime_reads: Vec<_> = builder.cfg.runtime_array_read_sites.keys().copied()

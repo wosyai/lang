@@ -11514,6 +11514,28 @@ impl ProjectReferenceResults {
             ..Default::default() })
     }
 
+    fn validate_deferred_indexed_releases(&self, plans: &PrivateRuntimeReadPlans, errors: &mut Vec<ReferenceAnalysisError>) {
+        // A deferred release is never accepted from a typed candidate
+        // alone. Only the exact completed caller protocol owns its point.
+        for &(module, item) in &self.pending_runtime_reads {
+            let Some(declaration) = self.function_result(module, item, None) else { continue; };
+            for (arm, body) in std::iter::once((None, declaration)).chain(
+                declaration.arms.iter().enumerate().map(|(arm, result)| (Some(arm), result)))
+            {
+                if body.proof_points.deferred_indexed_owner_releases.is_empty() { continue; }
+                let closed = plans.projected.get(&(module, item, arm));
+                for &point in &body.proof_points.deferred_indexed_owner_releases {
+                    if !closed.is_some_and(|closed| closed.indexed_release_points.contains(&point)) {
+                        errors.push(ReferenceAnalysisError::MissingContext {
+                            source_span: body.cfg.points[point.0].source_span.clone(),
+                            reason: ReferenceAnalysisErrorReason::UnprovedIndexedChildRelease,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     pub(in crate::scalar) fn finalize_private_runtime_reads(
         &self, project: &ScalarProject, calls: &ProjectCallSiteResults, checked_access: bool,
         projected_owners: bool,
@@ -11537,7 +11559,11 @@ impl ProjectReferenceResults {
             let borrows = &result.proof_points.private_runtime_formal_copy_borrows;
             (!borrows.is_empty()).then_some(((module, item, None), (result, borrows)))
         }).collect();
-        if pending.is_empty() && pending_writes.is_empty() && pending_borrows.is_empty() { return (plans, Vec::new()); }
+        if pending.is_empty() && pending_writes.is_empty() && pending_borrows.is_empty() {
+            let mut errors = Vec::new();
+            self.validate_deferred_indexed_releases(&plans, &mut errors);
+            return (plans, errors);
+        }
         let module_at = |module: usize| {
             let row = project.modules.get(module)?;
             let sites = calls.modules.get(module)?.as_ref().ok()?;
@@ -11779,8 +11805,8 @@ impl ProjectReferenceResults {
                 let CfgPointKind::Call { argument_points, expression, .. } = &call_site.kind else { return None };
                 if argument_points.len() != signature.parameters.len() { return None; }
                 let borrow = argument_points[0];
-                let indexed_call = projected_owners && !child_return && !exclusive_relay
-                    && matches!(routes[&target], PrivateRuntimeAccessRoute::Read(_) | PrivateRuntimeAccessRoute::Write(_));
+                let indexed_call = projected_owners && !exclusive_relay
+                    && (child_return || matches!(routes[&target], PrivateRuntimeAccessRoute::Read(_) | PrivateRuntimeAccessRoute::Write(_)));
                 let indexed = indexed_call.then(|| self.callable_point_facts(caller.0, caller.1, caller.2)
                     .and_then(|facts| facts.indexed_owner_borrows.get(&borrow))).flatten();
                 if mutable || child_return || indexed.is_some() {
@@ -12183,6 +12209,7 @@ impl ProjectReferenceResults {
                 }
             }
         }
+        self.validate_deferred_indexed_releases(&plans, &mut errors);
         (plans, errors)
     }
 }

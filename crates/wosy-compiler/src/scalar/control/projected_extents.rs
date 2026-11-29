@@ -561,7 +561,8 @@ impl<'a> ProjectedExtents<'a> {
             borrow.indexed.as_ref().map(|indexed| (borrow.issuance, (borrow, indexed)))).collect();
         for (&issue, receipt) in &self.facts.indexed_owner_borrows {
             if let Some(&(borrow, indexed)) = direct.get(&issue) {
-                if consumed.contains(&issue) || !borrow.result_reads.is_empty() || borrow.retirement != borrow.invocation
+                if consumed.contains(&issue)
+                    || borrow.result_reads.last().copied().unwrap_or(borrow.invocation) != borrow.retirement
                     || indexed.owner != receipt.owner || indexed.field != receipt.field
                     || indexed.element != receipt.element || indexed.row != receipt.row || indexed.mode != receipt.mode
                     || indexed.address != receipt.address.0 || indexed.place != receipt.issuance.0 || indexed.selector != receipt.selector.0
@@ -580,6 +581,23 @@ impl<'a> ProjectedExtents<'a> {
                     cursor = *next;
                 }
                 if cursor != borrow.invocation || !region.insert(cursor) { return None; }
+                // A returned Copy-row child is still borrowed from this
+                // exact allocation at each sealed scalar read, not merely
+                // until the invocation that constructs the reference.
+                let mut work = Vec::new();
+                for &read in &borrow.result_reads {
+                    if read <= borrow.invocation || !matches!(self.cfg.points.get(read.0)?.kind, K::ReadPlace { .. })
+                        || loans.uses.insert(read, issue).is_some()
+                    { return None; }
+                    work.push(read);
+                }
+                while let Some(point) = work.pop() {
+                    if point < borrow.invocation { return None; }
+                    if !region.insert(point) { continue; }
+                    let incoming = self.predecessors.get(point.0)?;
+                    if incoming.is_empty() || incoming.iter().any(|edge| *edge >= point) { return None; }
+                    work.extend(incoming);
+                }
                 continue;
             }
             if consumed.contains(&issue) { continue; }

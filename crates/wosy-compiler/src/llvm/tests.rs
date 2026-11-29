@@ -23220,3 +23220,105 @@ define {result} @wosy_indexed_child_calls(i64 %rows, i64 %a, i64 %b, i64 %i, i64
         }
     }
 }
+
+#[test]
+fn projected_owner_indexed_copy_child_retains_returned_field_loan_until_use() {
+    for (payload, stride, offset, result) in [("u32", 8, 4, "i32"), ("u64", 16, 8, "i64")] {
+        let text = format!("%%start
+struct copy Cell {{ u8 tag; {payload} value; }}
+struct Row {{ u64 marker; Cell[] child; }}
+unit(*!(Cell[]),u64,{payload}) _store = fn(view,index,value) {{ (*view)[index].value = value; }};
+generic T;
+*{payload}(*(Cell[]),u64) child = fn(view,index) {{
+    *{payload} local = &(*view)[index].value;
+    local
+}};
+{payload}(u64,u64,u64,{payload}) run = fn(count,extent,index,sentinel) {{
+    Row[count] rows;
+    Cell[extent] backing;
+    rows[0].child = backing;
+    _store(&!rows[0].child,index,sentinel);
+    *{payload} selected = child<bool>(&rows[0].child,index);
+    {payload} observed = *selected;
+    unsafe {{ core.free(&rows[0].child); }};
+    observed
+}};
+run(4,7,6,97);
+%%end");
+        for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            let source = SourceIdentity::new("project".into(), "package".into(), "src/projected-indexed-copy-return.w".into(), "r1".into());
+            let prepare = |text: &str| {
+                let parsed = parse_source(source.clone(), text.to_owned(), &[]);
+                assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+                crate::prepare_scalar_project_with_access(
+                    vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+                    vec![source.clone()], ScalarPreparationInputs { target_layout: layout },
+                    Some(wosy_stdlib_source::CheckedAccessComponent::linked()))
+            };
+            let selected_before_retire = format!("    {payload} observed = *selected;
+    unsafe {{ core.free(&rows[0].child); }};");
+            let selected_after_retire = format!("    unsafe {{ core.free(&rows[0].child); }};
+    {payload} observed = *selected;");
+            let too_early = text.replace(&selected_before_retire, &selected_after_retire);
+            let escapes = text.replace(&format!("{payload}(u64,u64,u64,{payload}) run"),
+                &format!("*{payload}(u64,u64,u64,{payload}) run"))
+                .replace(&format!("{selected_before_retire}
+    observed"), "    selected");
+            for invalid in [too_early, escapes] {
+                let errors = match prepare(&invalid) {
+                    Ok(prepared) => analyze_scalar_build(&prepared).diagnostics().to_vec(),
+                    Err(failure) => failure.into_ordered_diagnostics(),
+                };
+                assert!(errors.iter().any(|error| error.code == "B0003"), "{errors:?}");
+            }
+            let opaque = format!("%%start
+struct copy Cell {{ u8 tag; {payload} value; }}
+struct Row {{ u64 marker; Cell[] child; }}
+unit(*(Cell[])) opaque = fn(view) {{ view; }};
+unit(u64,u64) run = fn(count,extent) {{
+    Row[count] rows;
+    Cell[extent] backing;
+    rows[0].child = backing;
+    opaque(&rows[0].child);
+    unsafe {{ core.free(&rows[0].child); }};
+}};
+run(4,7);
+%%end");
+            let diagnostics = match prepare(&opaque) {
+                Ok(prepared) => analyze_scalar_build(&prepared).diagnostics().to_vec(),
+                Err(failure) => failure.into_ordered_diagnostics(),
+            };
+            assert!(diagnostics.iter().any(|error| error.message.contains("indexed child release must identify one live backing")),
+                "{diagnostics:?}");
+            let prepared = prepare(&text).unwrap_or_else(|failure| panic!("{:?}", failure.into_ordered_diagnostics()));
+            let build = analyze_scalar_build(&prepared);
+            assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+            let ir = emit_scalar_build_project_llvm(&build).unwrap().to_text();
+            let run = project_function_name(&source, "run");
+            let caller = self_tail_test_body(&ir, result, &run);
+            assert_eq!(caller.matches("call void @__wosy_core_free").count(), 2, "{caller}");
+            let worker = super::generic_specialization_name(&project_function_name(&source, "child"), &[ScalarType::Bool]);
+            let word = if layout == ScalarTargetLayout::WASM32 { "i32" } else { "i64" };
+            assert!(caller.contains(&format!("call {word} @{worker}")), "{caller}");
+            let child = self_tail_test_body(&ir, &format!("internal {word}"), &worker);
+            assert!(child.contains(&format!("getelementptr inbounds [{stride} x i8]"))
+                && child.contains(&format!(", i8 {offset}")), "{child}");
+            if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
+                let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+                let arg = if result == "i32" { "%cut = trunc i64 %sentinel to i32" } else { "" };
+                let sent = if result == "i32" { "%cut" } else { "%sentinel" };
+                let extended = if result == "i32" { "%wide = zext i32 %value to i64" } else { "" };
+                let returned = if result == "i32" { "%wide" } else { "%value" };
+                let adapter = format!(r#"
+define i64 @wosy_indexed_copy_return(i64 %rows, i64 %count, i64 %index, i64 %sentinel) {{
+    {arg}
+    %value = call {result} @{run}(i64 %rows, i64 %count, i64 %index, {result} {sent})
+    {extended}
+    ret i64 {returned}
+}}
+"#);
+                write_projected_owner_qualification(out, target, &format!("indexed-copy-return-{payload}"), &ir, &adapter);
+            }
+        }
+    }
+}
