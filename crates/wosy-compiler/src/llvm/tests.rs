@@ -23844,10 +23844,25 @@ run(3,5,7,4);
             Err(failure) => failure.into_ordered_diagnostics(),
         };
         assert!(diagnostics.iter().any(|error| error.code == "B0003"), "{diagnostics:?}");
+        let mixed_carrier = carrier.replace("u64[count + 2] payload;
+        right[0].payload = payload;", "")
+            .replace("    Bottom[] selected = upper.lower; *(u64[]) observed = &selected[0].payload;
+    (*observed)[index]",
+                "    index");
+        let missing_from_plain = mixed_carrier.replace("    index
+};",
+            "    Bottom[] observed = upper.lower; *(u64[]) gone = &observed[0].payload; (*gone)[index]
+};");
+        let diagnostics = match prepare(&missing_from_plain) {
+            Ok(prepared) => analyze_scalar_build(&prepared).diagnostics().to_vec(),
+            Err(failure) => failure.into_ordered_diagnostics(),
+        };
+        assert!(diagnostics.iter().any(|error| error.code == "B0003"), "{diagnostics:?}");
         for (program, suffix, allocations, frees, stores, flags) in [(text, "indexed-selected-tree", 5, 3, 4, 0),
             (guarded_cleanup.as_str(), "indexed-selected-tree-different-rows", 5, 4, 6, 2),
             (deep_optional.as_str(), "indexed-selected-tree-deep-optional", 7, 6, 10, 4),
-            (carrier.as_str(), "indexed-selected-tree-carrier", 5, 4, 5, 0)] {
+            (carrier.as_str(), "indexed-selected-tree-carrier", 5, 4, 5, 0),
+            (mixed_carrier.as_str(), "indexed-selected-tree-carrier-mixed", 4, 4, 5, 1)] {
             let prepared = prepare(program).unwrap_or_else(|failure| panic!("{:?}", failure.into_ordered_diagnostics()));
             let build = analyze_scalar_build(&prepared);
             assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());

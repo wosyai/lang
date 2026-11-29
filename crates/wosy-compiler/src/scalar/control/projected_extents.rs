@@ -1788,12 +1788,30 @@ impl<'a> ProjectedExtents<'a> {
                             if !matches!(self.cfg.points.get(successor.0)?.kind, K::Join | K::ConditionalOutput { .. }) {
                                 return None;
                             }
-                            if !existing.carried.keys().eq(flow.carried.keys()) { return None; }
+                            let carrier_lanes: BTreeSet<_> = existing.carried.keys()
+                                .chain(flow.carried.keys()).copied().collect();
                             let mut direct_pairs = BTreeSet::new();
-                            for (&lane, &left) in &existing.carried {
-                                let &right = flow.carried.get(&lane)?;
-                                if !existing.owners.contains(&lane) || !flow.owners.contains(&lane)
-                                    || !direct_pairs.insert((left, right)) { return None; }
+                            for lane in carrier_lanes {
+                                if !existing.owners.contains(&lane) || !flow.owners.contains(&lane) {
+                                    return None;
+                                }
+                                // Both sides own this exact field's backing.
+                                // If one physical backing has no indexed
+                                // descendants, its side of the subsequent
+                                // row merge contributes absence, not a pair.
+                                let (left, right) = match (existing.carried.get(&lane).copied(), flow.carried.get(&lane).copied()) {
+                                    (Some(left), Some(right)) => (left, right),
+                                    (Some(left), None) => {
+                                        flow.carried.insert(lane, left);
+                                        (left, left)
+                                    }
+                                    (None, Some(right)) => {
+                                        existing.carried.insert(lane, right);
+                                        (right, right)
+                                    }
+                                    (None, None) => return None,
+                                };
+                                if !direct_pairs.insert((left, right)) { return None; }
                             }
                             let roots = |branch: &Live<'b>| {
                                 let carried: BTreeSet<_> = branch.carried.values().copied().collect();
