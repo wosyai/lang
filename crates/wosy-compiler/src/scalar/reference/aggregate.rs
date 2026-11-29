@@ -3552,6 +3552,7 @@ pub(crate) struct ClosedBody {
     pub(crate) projected_checked_receivers: BTreeMap<usize, CheckedProjectedReceiver>,
     pub(crate) inline_checked_receivers: BTreeSet<usize>,
     pub(crate) inline_checked_discards: BTreeMap<usize, bool>,
+    pub(crate) inline_checked_immediate_reads: BTreeMap<usize, (usize, bool)>,
     pub(crate) inline_checked_exits: BTreeMap<usize, Vec<usize>>,
     pub(crate) guarded_array_descriptor_leaf: bool,
     pub(crate) guarded_array_descriptor_forward: Option<usize>,
@@ -3730,8 +3731,12 @@ impl ClosedAggregates {
                     if plan.inline_checked_discards.insert(ordinal, optional).is_some() {
                         return Err("duplicate inline checked receipt at discarded occurrence".into());
                     }
+                } else if let Some((place, inferred)) = checked_projected_immediate_read(&caller, occurrence, point, index.as_ref()) {
+                    if inferred != optional || plan.inline_checked_immediate_reads.insert(ordinal, (place, optional)).is_some() {
+                        return Err("inline checked result changed its immediate read receipt".into());
+                    }
                 } else {
-                    return Err("inline checked result lacks a sealed exact receiver or nonescaping discard".into());
+                    return Err("inline checked result lacks a sealed exact receiver or immediate use".into());
                 }
             }
         }
@@ -6608,6 +6613,7 @@ struct CheckedReceiverUseIndex {
     origin_uses: HashMap<ReferenceOriginId, Vec<CfgPointId>>,
     exact_exits: HashMap<(usize, ByteSpan), bool>,
     discarded: HashSet<OccurrenceOrdinal>,
+    immediate_places: HashMap<OccurrenceOrdinal, Option<OccurrenceOrdinal>>,
 }
 
 fn exact_checked_receiver_item(item: &crate::scalar::control::BlockItem) -> Option<(OccurrenceOrdinal, ByteSpan, usize)> {
@@ -6644,7 +6650,7 @@ impl CheckedReceiverUseIndex {
             }
         }
         let mut origin_uses = HashMap::new();
-        for occurrence in selected {
+        for &occurrence in &selected {
             let point = caller.cfg.primary_call_point(occurrence)?;
             for &origin in caller.cfg.points.get(point.0)?.possible_origins.as_ref()? {
                 origin_uses.entry(origin).or_insert_with(Vec::new);
@@ -6662,7 +6668,13 @@ impl CheckedReceiverUseIndex {
                 }
             }
         }
-        Some(Self { receiver_positions, origin_uses, exact_exits, discarded })
+        let mut immediate_places = HashMap::new();
+        for (operand, place) in checked_read_operands(caller) {
+            if selected.contains(&operand) {
+                immediate_places.entry(operand).and_modify(|found| *found = None).or_insert(Some(place));
+            }
+        }
+        Some(Self { receiver_positions, origin_uses, exact_exits, discarded, immediate_places })
     }
 }
 
@@ -6672,12 +6684,12 @@ fn exact_checked_projected_receiver_uses<'a>(
 ) -> Option<(((usize, usize), bool), BTreeSet<CfgPointId>)> {
     // Only the selected inline protocol carries exact nested scope receipts.
     let allow_nested = aliases.is_some();
-    // Raw escapes are not represented by the checked-origin census.
-    if uses.is_none() && !wholly_checked_receiver_body(caller) { return None; }
     let at = caller.cfg.points.get(call.0)?;
     let [bind] = at.successors.as_slice() else { return None; };
     let bound = caller.cfg.points.get(bind.0)?;
     let CfgPointKind::Bind { binding } = &bound.kind else { return None; };
+    // Raw escapes are not represented by the checked-origin census.
+    if uses.is_none() && !wholly_checked_receiver_body(caller) { return None; }
     let root = caller.sites.structure.root.0;
     let (block, item) = if let Some(uses) = uses {
         let (block, span, item) = uses.receiver_positions.get(&occurrence)?.as_ref()?;
@@ -6771,6 +6783,61 @@ fn checked_projected_result_discard(
         { return None; }
     }
     Some(optional)
+}
+
+fn checked_read_operands<'a>(caller: &'a Body<'_>) -> impl Iterator<Item = (OccurrenceOrdinal, OccurrenceOrdinal)> + 'a {
+    caller.sites.structure.edges.iter().filter_map(|(&(parent, edge), &child)| match (parent, edge, child) {
+        (OccurrenceParent::Place(place), OccurrenceEdge::DereferencePointer, OccurrenceNode::Expression(operand))
+            if caller.sites.structure.checked_types.places.get(&place).is_some_and(ordinary_value) =>
+            Some((operand, place)),
+        _ => None,
+    })
+}
+
+fn checked_projected_immediate_read(
+    caller: &Body<'_>, occurrence: OccurrenceOrdinal, call: CfgPointId, uses: Option<&CheckedReceiverUseIndex>,
+) -> Option<(usize, bool)> {
+    if uses.is_none() && !wholly_checked_receiver_body(caller) { return None; }
+    let (origins, optional) = checked_projected_call_origins(caller, call)?;
+    let at = caller.cfg.points.get(call.0)?;
+    let [read] = at.successors.as_slice() else { return None; };
+    let read = caller.cfg.points.get(read.0)?;
+    let CfgPointKind::ReadPlace { place: ScalarPlace::Dereference { pointer, .. }, pointer_point: Some(found),
+        reads_origin: false, .. } = &read.kind else { return None; };
+    let CfgPointKind::Call { expression, output: 0, .. } = &at.kind else { return None; };
+    if *found != call || pointer.as_ref() != expression || read.scope != at.scope { return None; }
+    let place = if let Some(uses) = uses {
+        uses.immediate_places.get(&occurrence).copied().flatten()?
+    } else {
+        let mut prepared = checked_read_operands(caller).filter_map(|(operand, place)| (operand == occurrence).then_some(place));
+        let place = prepared.next()?;
+        if prepared.next().is_some() { return None; }
+        place
+    };
+    let legitimate = |point: &ReferenceFlowPoint| {
+        if point.id == call || point.id == read.id { return true; }
+        if !point.possible_origins.as_ref().is_some_and(|actual| actual.is_subset(origins)) { return false; }
+        match point.kind {
+            CfgPointKind::ReturnOutput { output, value_point, checked: false } =>
+                value_point == read.id && read.successors.as_slice() == [point.id]
+                    && caller.sites.boundary.root_outputs.get(output).is_some_and(|slot| ordinary_value(&slot.ty)),
+            CfgPointKind::Return => {
+                let [.., output, exit, terminal] = caller.cfg.points.as_slice() else { return false; };
+                terminal.id == point.id && terminal.successors.is_empty()
+                    && matches!(output.kind, CfgPointKind::ReturnOutput { value_point, checked: false, .. } if value_point == read.id)
+                    && matches!(exit.kind, CfgPointKind::ScopeExit) && output.successors.as_slice() == [exit.id]
+                    && exit.successors.as_slice() == [point.id] && read.successors.as_slice() == [output.id]
+            }
+            _ => false,
+        }
+    };
+    let safe = if let Some(uses) = uses {
+        origins.iter().all(|origin| uses.origin_uses.get(origin).is_some_and(|points|
+            points.iter().all(|id| caller.cfg.points.get(id.0).is_some_and(&legitimate))))
+    } else {
+        caller.cfg.points.iter().filter(|point| point.possible_origins.as_ref().is_some_and(|set| !set.is_disjoint(origins))).all(legitimate)
+    };
+    safe.then_some((place.0, optional))
 }
 
 type CheckedReceiverAliasRows<'a> = HashMap<(ByteSpan, ByteSpan), Option<&'a ReferenceBindingId>>;

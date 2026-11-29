@@ -4664,6 +4664,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
             }
         }
         let checked_pointee = matches!(pointer_type, Some(ScalarType::CheckedReference { .. }));
+        let exact_inline_pointee = canonical_root.as_ref().is_some_and(|root| matches!(root.place, ScalarPlace::Dereference { .. })
+            && self.call_sites.local_checked_result_families.contains_key(&self.expression_ordinal(
+                OccurrenceParent::Place(root.ordinal), OccurrenceEdge::DereferencePointer).0));
         let reads_checked_aggregate = matches!(pointer_type,
             Some(ScalarType::CheckedReference { inner, .. })
                 if matches!(inner.as_ref(), ScalarType::Struct(_) | ScalarType::Array { .. }));
@@ -4671,7 +4674,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             && !reads_checked_aggregate
             && matches!(root, ScalarPlace::Dereference { pointer, .. } if
                 !matches!(pointer.as_ref(), ScalarExpression::Name { .. })
-                    && !(checked_pointee && matches!(pointer.as_ref(), ScalarExpression::CheckedAddress { .. })))
+                    && !(checked_pointee && (exact_inline_pointee || matches!(pointer.as_ref(), ScalarExpression::CheckedAddress { .. }))))
         {
             self.read_place_expressions(place, scope, source)?;
             self.point(
@@ -4853,10 +4856,12 @@ impl<'a> ReferenceFlowBuilder<'a> {
             OccurrenceParent::Place(root.ordinal),
             OccurrenceEdge::DereferencePointer,
         );
-        if let ScalarExpression::CheckedAddress { span, .. } = pointer {
+        if matches!(pointer, ScalarExpression::CheckedAddress { .. })
+            || self.call_sites.local_checked_result_families.contains_key(&ordinal.0)
+        {
             return self.call_sites.structure.checked_types.expressions.get(&ordinal)
                 .filter(|ty| matches!(ty, ScalarType::CheckedReference { .. }))
-                .map(Some).ok_or_else(|| self.missing_context(*span,
+                .map(Some).ok_or_else(|| self.missing_context(expression_span(pointer),
                     ReferenceAnalysisErrorReason::MissingCheckedExpressionResult { ordinal: ordinal.0 }));
         }
         let ScalarExpression::Name { name, span } = pointer else {

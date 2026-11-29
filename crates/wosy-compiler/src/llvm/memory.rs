@@ -1356,7 +1356,9 @@ pub(super) fn emit_place_value_in_project<'ctx, 'module>(
         crate::ScalarPlace::Index { .. } => assignment_place_type(state, place)
             .ok_or_else(|| "unknown LLVM indexed place type".to_owned())?,
     };
-    load_place_value(context, state, pointer, &ty)
+    let value = load_place_value(context, state, pointer, &ty)?;
+    super::aggregate_transfer::retire_inline_checked_immediate(context, state, place)?;
+    Ok(value)
 }
 
 pub(super) fn load_place_value<'ctx>(

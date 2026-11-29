@@ -5996,6 +5996,9 @@ fn pointer_target_type<'ctx, 'module>(
     expression: &ScalarExpression,
     project: Option<ProjectCallScope<'_>>,
 ) -> Option<ScalarType> {
+    if let Some(ScalarType::CheckedReference { inner, .. }) = aggregate_transfer::inline_checked_immediate_type(state, expression) {
+        return Some(inner.as_ref().clone());
+    }
     match expression {
         ScalarExpression::Name { name, .. } => state
             .storage
@@ -6081,6 +6084,7 @@ fn dereference_requires_null_guard<'ctx, 'module>(
     expression: &ScalarExpression,
     project: Option<ProjectCallScope<'_>>,
 ) -> bool {
+    if aggregate_transfer::inline_checked_immediate_type(state, expression).is_some() { return true; }
     match expression {
         ScalarExpression::Name { name, .. } => state
             .storage
