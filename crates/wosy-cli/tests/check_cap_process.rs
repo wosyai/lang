@@ -3673,3 +3673,58 @@ fn correlated_machine_arithmetic_is_not_limited_to_sixty_four_values() {
         }
     }
 }
+
+#[test]
+fn whole_package_unit_launches_preserve_the_adversarial_second_caller() {
+    let make = |depth, first, second: Option<u8>, conditional| {
+        let mut text = String::from("%%start\nunit(u8) leaf=fn(x){ core.require(x==1,{.stdout=\"\";.stderr=\"wrong real launch\";.code=82;.files=[];}); };\n");
+        let mut child = "leaf".to_owned();
+        for i in 0..depth {
+            let next = format!("step_{i}");
+            text.push_str(&format!("unit(u8) {next}=fn(x){{{child}(x);}};\n"));
+            child = next;
+        }
+        if conditional {
+            text.push_str(&format!("unit() launch=fn{{if(false){{{child}({first});}};}};\n"));
+        } else {
+            text.push_str(&format!("unit() launch=fn{{{child}({first});}};\n"));
+        }
+        if let Some(second) = second {
+            text.push_str(&format!("unit() other=fn{{{child}({second});}};\n"));
+        }
+        text.push_str("%%end");
+        text
+    };
+    for target in ["native", "wasm-wasip1"] {
+        let fixture = Fixture::new();
+        for flags in [&["--declared-package"][..], &["--declared-package", "--all-errors"][..]] {
+            for depth in [2, 65, 90] {
+                for second in [None, Some(1)] {
+                    fixture.package("", target, "dev", "", &make(depth, 1, second, false));
+                    assert_terminal(&fixture.run(flags), 0, b"", b"");
+                }
+                fixture.package("", target, "dev", "", &make(depth, 1, Some(2), false));
+                assert_terminal(&fixture.run(flags), 82, b"", b"wrong real launch");
+            }
+            fixture.package("", target, "dev", "", &make(2, 1, None, true));
+            assert!(!fixture.run(flags).status.success(), "conditional-only use must not certify unused leaf");
+            fixture.package("", target, "dev", OPAQUE_CHECK_BUILDER, &make(2, 1, None, false));
+            assert!(!fixture.run(flags).status.success(), "opaque extra entrances remain unproved");
+            let direct = make(2, 1, None, false);
+            let escaped = direct.strip_suffix("%%end").unwrap().to_owned()
+                + "unit((unit(u8)),u8) dispatch=fn(cb,value){cb(value);}; unit() escape=fn{dispatch(step_1,2);}; %%end";
+            fixture.package("", target, "dev", "", &escaped);
+            assert!(!fixture.run(flags).status.success(), "the incorrect callback origin must not disappear");
+        }
+        let independent = Fixture::new();
+        independent.package("", target, "dev", "", r#"%%start
+            unit(u8) alpha=fn(x){core.require(x==1,{.stdout="before";.stderr="[before]";.code=0;.files=[];});};
+            unit(u8) beta=fn(x){core.require(x==1,{.stdout="after";.stderr="[after]";.code=83;.files=[];});};
+            unit() zz_first=fn{alpha(2);};
+            unit() aa_second=fn{beta(2);};
+            %%end"#);
+        assert_terminal(&independent.run(&["--declared-package"]), 0, b"before", b"[before]");
+        assert_terminal(&independent.run(&["--declared-package", "--all-errors"]),
+            83, b"beforeafter", b"[before][after]");
+    }
+}

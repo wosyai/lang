@@ -1192,6 +1192,22 @@ fn check_package_symbolic_roots<const COLLECT: bool, const ENTRY_EVIDENCE: bool,
             }
         }
     }
+    #[allow(unused_mut)]
+    let mut certified_launches = HashSet::new();
+    #[cfg(feature = "internal-checker")]
+    if COLLECT && ENTRY_EVIDENCE && !Proof::ENABLED && !ordered_roots.is_empty()
+        && failures.as_ref().is_some_and(|effects| effects.contextual_proofs.entries.is_empty())
+    {
+        let candidates = ordered_roots.iter().flat_map(|(&module, items)|
+            items.iter().map(move |&item| (module, item))).collect::<Vec<_>>();
+        if let Some(coverage) = certainly_reached_from_unused_source(prepared, &candidates) {
+            ordered_roots.retain(|&module, items| {
+                items.retain(|&item| !coverage.covered.contains(&(module, item)));
+                !items.is_empty()
+            });
+            certified_launches = coverage.anchors;
+        }
+    }
     let mut module_roots = |ordinal: usize, module: &ScalarModule| {
         if COLLECT {
             Ok(ordered_roots.remove(&ordinal))
@@ -1217,7 +1233,7 @@ fn check_package_symbolic_roots<const COLLECT: bool, const ENTRY_EVIDENCE: bool,
                 continue;
             }
             had_obligations |= check_unused_module::<COLLECT, ENTRY_EVIDENCE, _>(
-                prepared, module, ordinal, &reached, selected, &ordinary_local_callers, failures.as_deref_mut(), Some(visits.as_slice()), proof,
+                prepared, module, ordinal, &reached, selected, &ordinary_local_callers, &certified_launches, failures.as_deref_mut(), Some(visits.as_slice()), proof,
                 #[cfg(feature = "internal-checker")]
                 stable_source.as_ref().and_then(|snapshot|snapshot.for_module(ordinal)),
             )?;
@@ -1227,7 +1243,7 @@ fn check_package_symbolic_roots<const COLLECT: bool, const ENTRY_EVIDENCE: bool,
         let ordinal = startup_count + index;
         if let Some(selected) = module_roots(ordinal, module)? {
             had_obligations |= check_unused_module::<COLLECT, ENTRY_EVIDENCE, _>(
-                prepared, module, ordinal, &reached, selected, &ordinary_local_callers, failures.as_deref_mut(), None, proof,
+                prepared, module, ordinal, &reached, selected, &ordinary_local_callers, &certified_launches, failures.as_deref_mut(), None, proof,
                 #[cfg(feature = "internal-checker")]
                 None,
             )?;
@@ -1448,13 +1464,14 @@ fn check_unused_module<const COLLECT: bool, const ENTRY_EVIDENCE: bool, Proof: S
     reached: &HashSet<(usize, usize)>,
     symbolic_roots: HashSet<usize>,
     ordinary_local_callers: &HashSet<PreparedCallable>,
+    certified_launches: &HashSet<PreparedCallable>,
     mut failures: Option<&mut OrderedFailures>,
     completed_visits: Option<&[InitializationVisit]>,
     proof: &mut Proof,
     #[cfg(feature = "internal-checker")] stable_source: Option<&independent_guard::CompletedSourceRow<'_>>,
 ) -> Result<bool, ProjectCheck> {
     #[cfg(not(feature = "internal-checker"))]
-    let _ = ordinary_local_callers;
+    let _ = (ordinary_local_callers, certified_launches);
     let (project,calls) = prepared.parts();
     let mut active = false;
     #[cfg(feature = "internal-checker")]
@@ -1476,6 +1493,20 @@ fn check_unused_module<const COLLECT: bool, const ENTRY_EVIDENCE: bool, Proof: S
         let body = calls.function_body(ordinal, item, None).ok_or(ProjectCheck::MissingRootOccurrences)?;
         if !function.generic_parameters.is_empty() || !function.overload_arms.is_empty() {
             return Err(ProjectCheck::Unsupported);
+        }
+        #[cfg(feature = "internal-checker")]
+        if certified_launches.contains(&(ordinal, item)) {
+            // Do not route a certified launch through another proof path:
+            // these original declaration-ordered calls replace covered roots.
+            let target = (ordinal, item);
+            let mut spent = 0;
+            plan_finite_projected_history(project, calls, target, &mut closed_units, &mut spent, None)
+                .ok_or(ProjectCheck::Unsupported)?;
+            active |= collect_complete_unit_history::<ENTRY_EVIDENCE>(
+                project, calls, completed_visits.unwrap_or(&[]), target, spent,
+                failures.as_deref_mut().ok_or(ProjectCheck::Unsupported)?, None,
+            )?;
+            continue;
         }
         #[cfg(feature = "internal-checker")]
         if !Proof::ENABLED {
@@ -13134,6 +13165,11 @@ fn plan_closed_authored_roots(
         order[ordinals[source]] = position;
     }
     ordered.sort_unstable_by_key(|&(module, item)| (order[module], item));
+    if allow_startup_scalars && !ordered.is_empty() {
+        if let Some(covered) = certainly_reached_from_unused_source(owner, &ordered) {
+            ordered.retain(|target| !covered.covered.contains(target));
+        }
+    }
     // A startup-only scalar may use its concrete invocation only after a
     // package-wide typed census excludes independent entries and escapes.
     let root_module = *ordinals.get(root).ok_or(ProjectCheck::Unsupported)?;
@@ -13184,6 +13220,113 @@ fn plan_closed_authored_roots(
     }
 
     Ok((callable_roots, mandatory_startup_scalars, proven_joins))
+}
+
+#[cfg(feature = "internal-checker")]
+struct SourceLaunchCoverage {
+    covered: HashSet<PreparedCallable>,
+    anchors: HashSet<PreparedCallable>,
+}
+
+#[cfg(feature = "internal-checker")]
+fn certainly_reached_from_unused_source(
+    owner: &PreparedCheckerProject,
+    ordered: &[PreparedCallable],
+) -> Option<SourceLaunchCoverage> {
+    use source_call_census::{SourceCallCensus, SourceOwner, SourceUseKind};
+    use super::reference::{OccurrenceEdge, OccurrenceNode, OccurrenceParent, PlainNameIdentity};
+
+    let (project, calls) = owner.parts();
+    if owner.has_opaque_artifact() || project.modules.iter().any(|module| {
+        module.items.iter().any(|item| matches!(item, ScalarItem::Extern(_)))
+    }) {
+        return None;
+    }
+    let candidates = ordered.iter().copied().collect::<HashSet<_>>();
+    let census = SourceCallCensus::build(project, calls, candidates.iter().copied())?;
+    if census.foreign_or_indirect != 0 {
+        return None;
+    }
+    let mut origins = HashMap::<(PreparedCallable, OccurrenceOrdinal, PreparedCallable), usize>::new();
+    let mut remaining = HashMap::new();
+    let mut pending = Vec::new();
+    for &target in ordered {
+        let used = census.uses.get(&target)?;
+        if owner.may_enter_independently(target) || !used.escapes.is_empty() {
+            continue;
+        }
+        if used.sites.is_empty() {
+            pending.push(target);
+            continue;
+        }
+        remaining.insert(target, used.sites.len());
+        // Untyped, conditional and otherwise unauthenticated origins keep
+        // their place in the count and can never discharge it.
+        for use_site in &used.sites {
+            if use_site.kind != SourceUseKind::Direct { continue; }
+            let (SourceOwner::Function { declaration, arms }, Some(site)) =
+                (&use_site.owner, use_site.site)
+            else { continue; };
+            if !arms.is_empty() || !candidates.contains(declaration) { continue; }
+            let count = origins.entry((*declaration, site, target)).or_default();
+            *count = count.checked_add(1)?;
+        }
+    }
+    let mut completed = HashSet::new();
+    let mut seen = HashSet::new();
+    let mut covered = HashSet::new();
+    let mut consumed = Vec::new();
+    let mut work = 0;
+    while let Some(caller) = pending.pop() {
+        if !seen.insert(caller) { continue; }
+        let visit = || -> Option<PreparedCallable> {
+            let body = calls.function_body(caller.0, caller.1, None)?;
+            if !closed_callable_history_body(body) { return None; }
+            let region = body.structure.blocks.get(body.structure.root.0)?;
+            let BlockItemKind::Evaluation { expression: site } = region.items.first()?.kind
+                else { return None; };
+            let signature = body.checked_call_signatures.get(&site)?;
+            let [result] = signature.outputs.outputs.as_slice() else { return None; };
+            if result.ty != ScalarType::Unit { return None; }
+            let child = authenticate_prepared_direct_edge(project, calls, caller.0, body, site, signature)?;
+            if child.0 != caller.0 || origins.get(&(caller, site, child)) != Some(&1) {
+                return None;
+            }
+            for (slot, ty) in signature.parameters.iter().enumerate() {
+                if !is_integer_type(ty) { return None; }
+                let OccurrenceNode::Expression(arg) = *body.structure.edges.get(&(
+                    OccurrenceParent::Expression(site), OccurrenceEdge::CallArgument(slot),
+                ))? else { return None; };
+                if body.structure.checked_types.expressions.get(&arg) != Some(ty) { return None; }
+                if let Some(literal) = body.structure.prepared_range_literals.get(&arg) {
+                    if !integer_literal_fits_type(literal, ty) { return None; }
+                } else if !matches!(body.prepared_plain_name(arg), Some(PlainNameIdentity::Lexical(id))
+                    if body.boundary.checker_parameter_bindings.as_ref().is_some_and(|formals| formals.contains(id)))
+                {
+                    return None;
+                }
+            }
+            Some(child)
+        };
+        let Some(child) = visit() else { continue; };
+        if !completed.contains(&caller)
+            && plan_finite_projected_history(project, calls, caller, &mut completed, &mut work, None).is_none()
+        {
+            continue;
+        }
+        if !completed.contains(&child) { continue; }
+        let count = remaining.get_mut(&child)?;
+        *count = count.checked_sub(1)?;
+        consumed.push((caller, child));
+        if *count == 0 {
+            covered.insert(child);
+            pending.push(child);
+        }
+    }
+    let anchors = consumed.into_iter().filter_map(|(caller, child)| {
+        (covered.contains(&child) && !covered.contains(&caller)).then_some(caller)
+    }).collect();
+    Some(SourceLaunchCoverage { covered, anchors })
 }
 
 #[cfg(feature = "internal-checker")]
@@ -14421,7 +14564,7 @@ fn run_private_contextual_startup(
         let prior = effects.records.len();
         check_unused_module::<true, false, _>(
             prepared, &project.modules[ordinal], ordinal, &symbolic_reached, targets,
-            &HashSet::new(), Some(&mut effects), None, &mut (),
+            &HashSet::new(), &HashSet::new(), Some(&mut effects), None, &mut (),
             None,
         )?;
         if effects.records.len() != prior { return Err(ProjectCheck::Unsupported); }
@@ -22973,6 +23116,60 @@ i32(i32) transform=fn(x) { x };
                     matches!(item,ScalarItem::Function(f) if f.name=="test")).unwrap());
                 let mut envelopes=range_envelopes::PreparedEnvelopes::new(project,calls);
                 assert_eq!(envelopes.close_guarded_formals(target).is_some(),expected,"{layout:?}: {text}");
+            }
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    fn source_launch_certificate_requires_every_incoming_origin() {
+        let id = source("src/main.w", "all-leading-source-origins");
+        for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            for depth in [2, 65, 90] {
+                for (first, other, want) in [
+                    ("TARGET(1);", "", depth + 1), ("TARGET(1);", "TARGET(1);", depth + 1),
+                    ("TARGET(1);", "TARGET(2);", depth + 1),
+                    ("TARGET(1);", "if(false){TARGET(2);};", 0),
+                    ("if(false){TARGET(1);};", "", 0),
+                    ("u8 parameter=1;TARGET(parameter);", "", 0),
+                ] {
+                    let mut text = format!("%%start\nunit(u8) leaf=fn(x){{core.require(x==1,{OUTPUT});}};\n");
+                    let mut child = "leaf".to_owned();
+                    for level in 0..depth {
+                        let next = format!("step_{level}");
+                        text.push_str(&format!("unit(u8) {next}=fn(x){{{child}(x);}};\n"));
+                        child = next;
+                    }
+                    text.push_str(&format!("unit() launch=fn{{{}}};\n", first.replace("TARGET", &child)));
+                    if !other.is_empty() {
+                        text.push_str(&format!("unit() other=fn{{{}}};\n", other.replace("TARGET", &child)));
+                    }
+                    text.push_str("%%end");
+                    let mut prepared = prepare_checker_project(
+                        vec![(declarations(&id, &text), Vec::new())], vec![id.clone()],
+                        ScalarPreparationInputs { target_layout: layout },
+                    ).unwrap();
+                    let candidates = prepared.parts().0.modules[0].items.iter().enumerate().filter_map(
+                        |(i, item)| matches!(item, ScalarItem::Function(_)).then_some((0, i)),
+                    ).collect::<Vec<_>>();
+                    let got = certainly_reached_from_unused_source(&prepared, &candidates).unwrap().covered;
+                    assert_eq!(got.len(), want, "{layout:?} depth={depth} first={first} other={other}");
+                    assert!(!got.contains(candidates.last().unwrap()), "independent activation must remain");
+                    prepared.mark_opaque_artifact(&id, None).unwrap();
+                    assert!(certainly_reached_from_unused_source(&prepared, &candidates).is_none());
+                    if other.is_empty() && first == "TARGET(1);" {
+                        let escape = format!("unit((unit(u8)),u8) dispatch=fn(cb,value){{cb(value);}};\nunit() escape=fn{{dispatch({child},2);}};\n");
+                        let text = text.strip_suffix("%%end").unwrap().to_owned() + &escape + "%%end";
+                        let prepared = prepare_checker_project(
+                            vec![(declarations(&id, &text), Vec::new())], vec![id.clone()],
+                            ScalarPreparationInputs { target_layout: layout },
+                        ).unwrap();
+                        let candidates = prepared.parts().0.modules[0].items.iter().enumerate().filter_map(
+                            |(i, item)| matches!(item, ScalarItem::Function(_)).then_some((0, i)),
+                        ).collect::<Vec<_>>();
+                        assert!(certainly_reached_from_unused_source(&prepared, &candidates).is_none());
+                    }
+                }
             }
         }
     }
