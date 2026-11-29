@@ -1,7 +1,7 @@
 //! Run-local authored path budget. No values form part of structural identity.
 use std::{rc::Rc, collections::{HashMap, HashSet}, num::NonZeroUsize};
 use wosy_syntax::{SourceIdentity, SourceSpan};
-use num_bigint::BigInt;
+use num_bigint::{BigInt, BigUint};
 use super::{OccurrenceOrdinal, PreparedCallable, ScalarType};
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -59,20 +59,20 @@ pub(super) struct PointeeRoute {
 pub(super) struct ContextualStartupRoster {
     pub(super) root_site: OccurrenceOrdinal,
     pub(super) entry: PreparedCallable,
-    pub(super) pending: HashMap<(PreparedCallable, OccurrenceOrdinal), (PreparedCallable, usize)>,
+    pub(super) pending: HashMap<(PreparedCallable, OccurrenceOrdinal), (PreparedCallable, BigUint)>,
 }
 
 impl ContextualStartupRoster {
     pub(super) fn expects(&self, parent: PreparedCallable, site: OccurrenceOrdinal, target: PreparedCallable) -> bool {
-        self.pending.get(&(parent, site)).is_some_and(|&(expected, count)| expected == target && count != 0)
+        self.pending.get(&(parent, site)).is_some_and(|(expected, count)| *expected == target && count.bits() != 0)
     }
 
     pub(super) fn observe(&mut self, parent: PreparedCallable, site: OccurrenceOrdinal, target: PreparedCallable) -> Option<()> {
         let key = (parent, site);
         let (expected, count) = self.pending.get_mut(&key)?;
-        if *expected != target { return None; }
-        *count = count.checked_sub(1)?;
-        if *count == 0 { self.pending.remove(&key); }
+        if *expected != target || count.bits() == 0 { return None; }
+        *count -= 1u8;
+        if count.bits() == 0 { self.pending.remove(&key); }
         Some(())
     }
 }

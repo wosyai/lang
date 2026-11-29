@@ -13879,12 +13879,30 @@ fn prepare_private_contextual_roster(
     project: &ScalarProject, calls: &ProjectCallSiteResults, entry: PreparedCallable,
     root_site: OccurrenceOrdinal, proofs: &ContextualProofCohort,
 ) -> Result<(failure_search::ContextualStartupRoster, HashSet<PreparedCallable>), ProjectCheck> {
+    use num_bigint::BigUint;
     use super::checker_flow::charge_call_work;
-    let mut pending = HashMap::<_, (PreparedCallable, usize)>::new();
+    enum Visit { Enter(PreparedCallable), Leave(PreparedCallable) }
+    let mut graph: HashMap<PreparedCallable, Vec<(OccurrenceOrdinal, PreparedCallable)>> = HashMap::new();
+    let mut active = HashSet::new();
+    let mut postorder = Vec::new();
     let mut seen_proofs = HashSet::new();
     let mut work = 0usize;
-    let mut frames = vec![(entry, vec![entry])];
-    while let Some((parent, chain)) = frames.pop() {
+    let mut frames = vec![Visit::Enter(entry)];
+    while let Some(frame) = frames.pop() {
+        let parent = match frame {
+            Visit::Leave(parent) => {
+                active.remove(&parent);
+                postorder.push(parent);
+                continue;
+            }
+            Visit::Enter(parent) => parent,
+        };
+        // On-stack is a cycle; sharing a previously closed provider is
+        // not. Validate each source body once regardless of path count.
+        if active.contains(&parent) { return Err(ProjectCheck::Unsupported); }
+        if graph.contains_key(&parent) { continue; }
+        active.insert(parent);
+        frames.push(Visit::Leave(parent));
         let body = calls.function_body(parent.0, parent.1, None).ok_or(ProjectCheck::Unsupported)?;
         let root = body.structure.blocks.get(body.structure.root.0).ok_or(ProjectCheck::Unsupported)?;
         charge_call_work(&mut work, body.occurrences.len().checked_add(root.items.len())
@@ -13897,6 +13915,7 @@ fn prepare_private_contextual_roster(
                 || !body.call_occurrences.is_empty() || !body.structure.checker_directives.is_empty()
             { return Err(ProjectCheck::Unsupported); }
             seen_proofs.insert(parent);
+            graph.insert(parent, Vec::new());
             continue;
         }
         if !body.boundary.parameters.is_empty() || !body.conditionals.is_empty() || body.call_occurrences.is_empty()
@@ -13908,6 +13927,7 @@ fn prepare_private_contextual_roster(
             })
         { return Err(ProjectCheck::Unsupported); }
         let mut sites = HashSet::new();
+        let mut edges = Vec::with_capacity(body.call_occurrences.len());
         for item in &root.items {
             if let BlockItemKind::Evaluation { expression } = item.kind {
                 let Some(&child) = body.structure.checker_direct_targets.get(&expression) else { continue; };
@@ -13929,26 +13949,32 @@ fn prepare_private_contextual_roster(
                             if function.name_span == *declaration_span)
                     { return Err(ProjectCheck::Unsupported); }
                 }
-                if !sites.insert(expression) || chain.contains(&child)
-                    || chain.len() >= MAX_ACTUAL_CALL_DEPTH
+                if !sites.insert(expression)
                     || !matches!(signature.outputs.outputs.as_slice(), [out] if out.ty == ScalarType::Unit)
                     || body.contextual_argument(expression).is_none()
                 { return Err(ProjectCheck::Unsupported); }
-                charge_call_work(&mut work, chain.len().saturating_add(1))
-                    .ok_or(ProjectCheck::Unsupported)?;
-                let mut child_chain = chain.clone();
-                child_chain.push(child);
-                frames.push((child, child_chain));
-                let value = pending.entry((parent, expression)).or_insert((child, 0));
-                if value.0 != child { return Err(ProjectCheck::Unsupported); }
-                value.1 = value.1.checked_add(1).ok_or(ProjectCheck::Unsupported)?;
+                charge_call_work(&mut work, 1).ok_or(ProjectCheck::Unsupported)?;
+                edges.push((expression, child));
             }
         }
         if sites.len() != body.call_occurrences.len() || sites.len() != body.structure.checker_direct_targets.len() {
             return Err(ProjectCheck::Unsupported);
         }
+        frames.extend(edges.iter().map(|&(_, child)| Visit::Enter(child)));
+        graph.insert(parent, edges);
     }
     if seen_proofs.is_empty() { return Err(ProjectCheck::Unsupported); }
+    // Each original edge executes once per actual activation of its
+    // source. Accumulate on the DAG instead of cloning every call path.
+    let mut activations = HashMap::from([(entry, BigUint::from(1u8))]);
+    let mut pending = HashMap::new();
+    for parent in postorder.into_iter().rev() {
+        let count = activations.remove(&parent).ok_or(ProjectCheck::Unsupported)?;
+        for (site, child) in graph.remove(&parent).ok_or(ProjectCheck::Unsupported)? {
+            *activations.entry(child).or_default() += &count;
+            pending.insert((parent, site), (child, count.clone()));
+        }
+    }
     Ok((failure_search::ContextualStartupRoster { root_site, entry, pending }, seen_proofs))
 }
 
@@ -39366,6 +39392,50 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
 
     #[cfg(feature = "internal-checker")]
     #[test]
+    fn contextual_roster_accumulates_shared_source_calls_without_expanding_paths() {
+        use num_bigint::BigUint;
+        let app = source("src/main.w", "context-shared-large-dag");
+        for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            let levels = 70;
+            let mut text = "%%start unit() debit=fn{core.context.credit=core.context.credit-1;}; unit() f0=fn{debit();}; ".to_owned();
+            for level in 1..=levels {
+                let predecessor = level - 1;
+                text.push_str(&format!("unit() f{level}=fn{{f{predecessor}();f{predecessor}();}}; "));
+            }
+            text.push_str(&format!("unit() entry=fn{{u8 core.context.credit=3;f{levels}();}}; "));
+            text.push_str("proof spend for debit() -> (null) ensures (core.context.credit == core.old(core.context.credit) - 1) {} entry(); %%end");
+            let prepare = |text: &str| {
+                let (_, parsed) = crate::parse_configured_proof_source(app.clone(), text.to_owned(), &[]).ok().unwrap();
+                prepare_loaded_scalar_ordered_local_proof_contexts(Vec::new(),
+                    [(parsed, Vec::new())], vec![app.clone()], ScalarPreparationInputs { target_layout: layout },
+                    ScalarCheckerScope::MainFlowOnly, Vec::new()).unwrap()
+            };
+            let result = |configured: PreparedScalarOrderedCheck| {
+                let PreparedConfiguredCheck::Contextual { owner, effects, .. } = configured.owner else { panic!("contextual proof cohort"); };
+                let (project, calls) = owner.parts();
+                let region = calls.initialization_region(0).unwrap();
+                let ModuleInitializationDetail::Occurrences(topology) = &region.detail else { panic!("typed startup"); };
+                let (&root_site, _) = topology.call_targets.iter().next().unwrap();
+                let entry = topology.structure.checker_direct_targets[&root_site];
+                prepare_private_contextual_roster(project, calls, entry, root_site, &effects.contextual_proofs)
+            };
+            let (mut roster, proofs) = result(prepare(&text)).unwrap();
+            assert_eq!(proofs.len(), 1);
+            assert_eq!(roster.pending.len(), levels * 2 + 2);
+            let (edge, (leaf, count)) = roster.pending.iter().find(|(_, (child, _))| proofs.contains(child)).unwrap();
+            assert_eq!(*count, BigUint::from(1u8) << levels);
+            assert!(roster.expects(edge.0, edge.1, *leaf));
+            let (&edge, &(target, _)) = roster.pending.iter().find(|(edge, _)| edge.0 == roster.entry).unwrap();
+            assert!(roster.observe(edge.0, edge.1, roster.entry).is_none());
+            assert!(roster.observe(edge.0, edge.1, target).is_some());
+            assert!(roster.observe(edge.0, edge.1, target).is_none());
+            let cycle = text.replace("unit() f0=fn{debit();};", "unit() f0=fn{debit();f0();};");
+            assert!(matches!(result(prepare(&cycle)), Err(ProjectCheck::Unsupported)));
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
     fn contextual_startup_scales_with_namespace_owners_not_module_count() {
         use std::num::NonZeroUsize;
         let main=source("src/main.w","context-many-namespaces");
@@ -39463,7 +39533,7 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
                 let after_cap = program.replace("consume(1);", &format!("{prefix} consume(1);"));
                 let top_level_cap = program.replace("entry();", &format!("{prefix} entry();"));
                 let opaque = program.replace("entry();", &format!(
-                    "core.require(false, {zero}); core.require(false || true, {later}); entry();"));
+                    "bool(bool) identity=fn(value){{value}}; core.require(false, {zero}); core.require(false || identity(true), {later}); entry();"));
                 assert!(matches!(prepare(&opaque).search_startup_with_guarded_context(NonZeroUsize::MIN),
                     Err(ScalarOrderedCheckerOutcome::Unsupported)));
                 for crossed in [after_cap, top_level_cap] {
