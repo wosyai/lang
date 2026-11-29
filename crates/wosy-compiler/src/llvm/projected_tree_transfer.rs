@@ -28,22 +28,30 @@ pub(super) fn emit_return<'ctx>(
     let Some(family) = super::projected_owner::inline_tree_output_abi(state) else {
         return write_tree_records(context, state, storage, conditional, pairs);
     };
-    if family.slots.first() != Some(&Some(0)) || (conditional && !family.conditional) {
-        return Err("inline indexed tree family changed its root or liveness ABI".into());
+    write_mapped_tree_records(context, state, storage, conditional, family, &pairs)
+}
+
+fn write_mapped_tree_records<'ctx>(
+    context: &'ctx Context, state: &EmitState<'ctx, '_>, storage: PointerValue<'ctx>,
+    conditional: bool, projection: &crate::scalar::control::projected_tree::IndexedTreeAbiProjection,
+    pairs: &[super::projected_owner::IndexedTreeRecord<'ctx>],
+) -> Result<(), String> {
+    if projection.slots.first() != Some(&Some(0)) || (conditional && !projection.conditional) {
+        return Err("mapped indexed tree family changed its root or liveness ABI".into());
     }
     let mut seen = std::collections::BTreeSet::new();
-    let records = family.slots.iter().map(|actual| {
+    let records = projection.slots.iter().map(|actual| {
         let Some(actual) = *actual else {
-            if !family.conditional { return Err("inline indexed tree omitted an unconditional child".into()); }
+            if !projection.conditional { return Err("mapped indexed tree omitted an unconditional child".into()); }
             return Ok((context.ptr_type(AddressSpace::default()).const_null(),
                 context.i64_type().const_zero(), context.bool_type().const_zero()));
         };
-        if !seen.insert(actual) { return Err("inline indexed tree duplicated a physical receipt".into()); }
-        let row = pairs.get(actual).ok_or("inline indexed tree synthesized a physical receipt")?;
+        if !seen.insert(actual) { return Err("mapped indexed tree duplicated a physical receipt".into()); }
+        let row = pairs.get(actual).ok_or("mapped indexed tree synthesized a physical receipt")?;
         Ok((row.pair.backing(), row.pair.extent(), row.live))
     }).collect::<Result<Vec<_>, String>>()?;
-    if seen.len() != pairs.len() { return Err("inline indexed tree discarded a physical receipt".into()); }
-    write_tree_raw_records(context, state, storage, family.conditional, records)
+    if seen.len() != pairs.len() { return Err("mapped indexed tree discarded a physical receipt".into()); }
+    write_tree_raw_records(context, state, storage, projection.conditional, records)
 }
 
 fn write_tree_records<'ctx>(
@@ -211,7 +219,8 @@ pub(super) fn repack_retired_children<'ctx>(
     flags: &BTreeMap<usize, PointerValue<'ctx>>,
 ) -> Result<PointerValue<'ctx>, String> {
     let output = lane.forwarded_shape();
-    if !output.has_conditional_children() || flags.len() != lane.retired.len() {
+    let conditional = lane.cohort_projection.as_ref().map_or_else(|| output.has_conditional_children(), |plan| plan.conditional);
+    if (!conditional && lane.cohort_projection.is_none()) || flags.len() != lane.retired.len() {
         return Err("no exact child retirement state for the indexed handoff".into());
     }
     let mut records = read_tree_records(context, state, original, &lane.input.shape, None)?;
@@ -228,9 +237,14 @@ pub(super) fn repack_retired_children<'ctx>(
             }
         }
     }
-    let width = u32::try_from(records.len()).map_err(|_| "indexed tree handoff cannot be represented on the stack")?;
-    let storage = entry_alloca(state, record_type(context, true).array_type(width).into(), "tree_handoff_liveness")?;
-    write_tree_records(context, state, storage, true, records)?;
+    let width = lane.cohort_projection.as_ref().map_or(records.len(), |plan| plan.slots.len());
+    let width = u32::try_from(width).map_err(|_| "indexed tree handoff cannot be represented on the stack")?;
+    let storage = entry_alloca(state, record_type(context, conditional).array_type(width).into(), "tree_handoff_liveness")?;
+    if let Some(projection) = &lane.cohort_projection {
+        write_mapped_tree_records(context, state, storage, output.has_conditional_children(), projection, &records)?;
+    } else {
+        write_tree_records(context, state, storage, conditional, records)?;
+    }
     Ok(storage)
 }
 

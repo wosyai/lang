@@ -1513,7 +1513,7 @@ pub(super) fn take_tree_handoff<'ctx>(
             return Err("indexed tree handoff used a different root argument".into());
         }
         let original = frame.handoff_sidecars.remove(&lane.receipt).ok_or("indexed tree handoff lost its original sidecar")?;
-        let needs_repack = !lane.retired.is_empty() || (!lane.cohort_conditions.is_empty()
+        let needs_repack = lane.cohort_projection.is_some() || !lane.retired.is_empty() || (!lane.cohort_conditions.is_empty()
             && lane.forwarded_shape().nodes.iter().zip(&lane.input.shape.nodes)
                 .any(|(out, old)| out.presence != old.presence));
         let sidecar = if needs_repack {

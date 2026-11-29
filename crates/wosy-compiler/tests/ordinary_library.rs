@@ -4668,6 +4668,10 @@ fn indexed_tree_handoff_forwards_original_receipts_through_private_owning_formal
             emit_scalar_build_project_llvm(&build).unwrap().to_text()
         };
         let llvm = build(&fixture);
+        let nonterminal = fixture.replace("Branch[] moved = owner; _hop7(moved,index)",
+            "Branch[] moved = owner; u64 value = _hop7(moved,index); value + 2");
+        let nonterminal_llvm = build(&nonterminal);
+
         let duplicate = fixture.replace("_hop14(moved,index)", "_double(moved,index,moved)")
             .replace("%%end", r#"u64(Branch[],u64,Branch[]) _double = fn(left,index,right) {
     *(u64[]) first = &left[0].tips[0].payload;
@@ -4732,8 +4736,91 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %index) {{
 "#);
             std::fs::write(std::path::Path::new(&path).join(format!("projected-formal-chain-{layout}.ll")),
                 format!("{llvm}{adapter}")).unwrap();
+            let llvm = nonterminal_llvm.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
+            std::fs::write(std::path::Path::new(&path).join(format!("projected-formal-chain-nonterminal-{layout}.ll")),
+                format!("{llvm}{adapter}")).unwrap();
             let llvm = retired_llvm.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
             std::fs::write(std::path::Path::new(&path).join(format!("projected-formal-chain-retired-{layout}.ll")),
+                format!("{llvm}{adapter}")).unwrap();
+        }
+    }
+}
+
+#[test]
+fn indexed_tree_handoff_shared_formal_admits_sparse_actual_protocols() {
+    let original = include_str!("fixtures/projected-owner-returned-indexed-tree.w");
+    let (declarations_and_first, _) = original.split_once("u64(u64,u64) observe").unwrap();
+    let (_, producer) = declarations_and_first.split_once("Branch[](u64) _build").unwrap();
+    let other = producer.replace("leaves[1].payload", "leaves[2].payload")
+        .replace("count + 3", "count + 4").replace("[factory;", "[alternate_factory;");
+    let footer = r#"u64(Branch[],u64) _read = fn(tree,index) {
+    *(u64[]) first = &tree[0].tips[0].payload;
+    (*first)[index]
+};
+u64(u64,u64) observe_a = fn(count,index) {
+    Branch[] owner = _build(count);
+    _read(owner,index)
+};
+u64(u64,u64) observe_b = fn(count,index) {
+    Branch[] owner = _alternate(count);
+    _read(owner,index)
+};
+%%end"#;
+    let fixture = format!("{declarations_and_first}u64(u64) alternate_factory = fn(index) {{ index + 29 }};\nBranch[](u64) _alternate{other}{footer}");
+    let src = source("projected_indexed_tree_sparse_formal", "src/main.w");
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_scalar_project_with_access(
+            vec![(declarations(&src, &fixture), Vec::new())], vec![src.clone()],
+            ScalarPreparationInputs { target_layout }, Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+        ).unwrap_or_else(|failure| panic!("{target_layout:?}: {:?}", failure.diagnostics));
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{target_layout:?}: {:?}", build.diagnostics());
+        let llvm = emit_scalar_build_project_llvm(&build).unwrap().to_text();
+        let context = Context::create();
+        let mem = MemoryBuffer::create_from_memory_range_copy(llvm.as_bytes(), "sparse owned formal");
+        let module = context.create_module_from_ir(mem).unwrap();
+        module.verify().unwrap();
+        use inkwell::values::AnyValue;
+        let read = module.get_function(&function_with_suffix(&module, "_read")).unwrap();
+        let body = read.print_to_string().to_string();
+        assert_eq!(read.count_params(), 3);
+        assert_eq!(body.matches("call void @__wosy_core_free(").count(), 5, "{body}");
+        assert!(body.contains("tree_received_live"), "{body}");
+        let observer_a = function_with_suffix(&module, "observe_a");
+        let observer_b = function_with_suffix(&module, "observe_b");
+        for name in [&observer_a, &observer_b] {
+            let output = module.get_function(name).unwrap().print_to_string().to_string();
+            assert!(output.contains("tree_handoff_liveness"), "{output}");
+            assert!(!output.contains("call void @__wosy_core_free("), "{output}");
+        }
+
+        let unsupported = fixture.replace("&tree[0].tips[0].payload", "&tree[0].tips[1].payload");
+        let result = match prepare_scalar_project_with_access(
+            vec![(declarations(&src, &unsupported), Vec::new())], vec![src.clone()],
+            ScalarPreparationInputs { target_layout }, Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+        ) {
+            Ok(prepared) => analyze_scalar_build(&prepared).diagnostics().to_vec(),
+            Err(failure) => failure.diagnostics.clone(),
+        };
+        assert!(!result.is_empty(), "{target_layout:?} let the common callee read a child absent in a real input");
+
+        if let Some(path) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
+            let layout = if target_layout == ScalarTargetLayout::NATIVE64 { "native64" } else { "wasm32" };
+            let llvm = llvm.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
+            let adapter = format!(r#"
+define i64 @wosy_checked_projected_observe(i64 %count, i64 %index, i64 %which) {{
+entry:
+    %select = icmp ne i64 %which, 0
+    br i1 %select, label %alternate, label %primary
+primary:
+    %first = call i64 @{observer_a}(i64 %count, i64 %index)
+    ret i64 %first
+alternate:
+    %second = call i64 @{observer_b}(i64 %count, i64 %index)
+    ret i64 %second
+}}
+"#);
+            std::fs::write(std::path::Path::new(&path).join(format!("projected-formal-sparse-{layout}.ll")),
                 format!("{llvm}{adapter}")).unwrap();
         }
     }

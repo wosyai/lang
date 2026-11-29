@@ -381,69 +381,6 @@ fn inline_tree_receipt_shape(
     shape
 }
 
-fn unify_inline_tree_alternatives<'a>(
-    shapes: impl IntoIterator<Item = (PreparedInlineOwner, &'a control::projected_tree::IndexedTreeShape)>,
-) -> Option<(
-    control::projected_tree::IndexedTreeShape,
-    BTreeMap<PreparedInlineOwner, control::projected_tree::IndexedTreeAbiProjection>,
-)> {
-    use control::projected_tree::{IndexedTreeAbiProjection, IndexedTreeShape};
-    use control::IndexedChildPresence;
-    let mut common = None::<IndexedTreeShape>;
-    let mut lookup = BTreeMap::new();
-    let mut members = Vec::new();
-    let mut mappings = BTreeMap::new();
-    for (owner, arm) in shapes {
-        let result = common.get_or_insert_with(|| IndexedTreeShape {
-            root_element: arm.root_element.clone(), nodes: Vec::new(), formal_rows: BTreeMap::new(),
-        });
-        if result.root_element != arm.root_element { return None; }
-        for (identity, &formal) in &arm.formal_rows {
-            if result.formal_rows.insert(identity.clone(), formal).is_some_and(|old| old != formal) {
-                return None;
-            }
-        }
-        let mut actual_to_shared = Vec::with_capacity(arm.nodes.len());
-        let mut occupied = BTreeSet::new();
-        for node in &arm.nodes {
-            let parent = if let Some(index) = node.parent { Some(*actual_to_shared.get(index)?) } else { None };
-            let index = match lookup.entry((parent, node.row.clone(), node.field.clone())) {
-                std::collections::btree_map::Entry::Occupied(entry) => {
-                    let index: usize = *entry.get();
-                    let existing = result.nodes.get_mut(index)?;
-                    if existing.element != node.element { return None; }
-                    if existing.presence != node.presence { existing.presence = IndexedChildPresence::Conditional; }
-                    index
-                }
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    let index = result.nodes.len();
-                    let mut indexed = node.clone();
-                    indexed.parent = parent;
-                    result.nodes.push(indexed);
-                    members.push(0usize);
-                    *entry.insert(index)
-                }
-            };
-            if !occupied.insert(index) { return None; }
-            members[index] += 1;
-            actual_to_shared.push(index);
-        }
-        if mappings.insert(owner, actual_to_shared).is_some() { return None; }
-    }
-    let mut common = common?;
-    for (node, count) in common.nodes.iter_mut().zip(members) {
-        if count != mappings.len() { node.presence = IndexedChildPresence::Conditional; }
-    }
-    let conditional = common.has_conditional_children();
-    let mappings = mappings.into_iter().map(|(owner, actual)| {
-        let mut slots = vec![None; common.nodes.len().checked_add(1)?];
-        slots[0] = Some(0);
-        for (source, target) in actual.into_iter().enumerate() { slots[target + 1] = Some(source + 1); }
-        Some((owner, IndexedTreeAbiProjection { conditional, slots }))
-    }).collect::<Option<_>>()?;
-    Some((common, mappings))
-}
-
 pub(super) fn collect_prepared_inline_tree_calls(
     outer: &PreparedScalarProject,
     arms: &mut BTreeMap<PreparedInlineOwner, PreparedAnonymousCallable>,
@@ -481,7 +418,7 @@ pub(super) fn collect_prepared_inline_tree_calls(
             let common = if members.iter().all(|(_, shape)| shape == first) {
                 first.clone()
             } else {
-                let (merged, projection) = unify_inline_tree_alternatives(members.iter().map(|(id, shape)| (*id, shape)))
+                let (merged, projection) = control::projected_tree::unify_receipt_alternatives(members.iter().map(|(id, shape)| (*id, shape)))
                     .ok_or_else(incompatible)?;
                 for (member, mapping) in projection {
                     arms.get_mut(&member).and_then(|arm| arm.projected.as_mut())

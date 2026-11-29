@@ -920,6 +920,50 @@ impl<'a> ProjectedExtents<'a> {
         Some(shapes)
     }
 
+    pub(in crate::scalar) fn nominates_indexed_tree_handoff(cfg: &ScalarReferenceCfg, facts: &CallablePointFacts, point: CfgPointId) -> bool {
+        use CfgPointKind as K;
+        let Some(K::Call { argument_points, output: 0, .. }) = cfg.points.get(point.0).map(|entry| &entry.kind)
+            else { return false; };
+        argument_points.iter().any(|argument| {
+            let Some(K::Read { binding }) = cfg.points.get(argument.0).map(|entry| &entry.kind)
+                else { return false; };
+            point_of_exact_move(cfg, *argument).is_some()
+                && (facts.indexed_tree_call_receivers.contains_key(binding)
+                    || facts.indexed_tree_formals.contains_key(binding)
+                    || facts.indexed_owner_moves.get(binding).is_some_and(|receipt|
+                        facts.indexed_tree_call_receivers.contains_key(&receipt.root)
+                            || facts.indexed_tree_formals.contains_key(&receipt.root)))
+        })
+    }
+
+    // If ordinary evaluation continues after the ownership transfer, the
+    // call declaration alone does not guarantee the move occurs. Prove that
+    // no actual function exit is reachable when the chosen event is removed.
+    fn indexed_tree_handoff_is_mandatory(&self, handoff: CfgPointId) -> Option<()> {
+        let entry = self.cfg.points.first()?.id;
+        let mut pending = vec![entry];
+        let mut seen = BTreeSet::new();
+        let mut removed_edge = false;
+        while let Some(cursor) = pending.pop() {
+            if cursor == handoff { removed_edge = true; continue; }
+            if !seen.insert(cursor) { continue; }
+            let point = self.cfg.points.get(cursor.0)?;
+            if point.successors.is_empty() { return None; }
+            pending.extend(point.successors.iter().copied());
+        }
+        if !removed_edge { return None; }
+        // An owning handoff cannot execute at the same occurrence again
+        // while the original input is live under only one receipt.
+        seen.clear();
+        pending.extend(self.cfg.points.get(handoff.0)?.successors.iter().copied());
+        while let Some(cursor) = pending.pop() {
+            if cursor == handoff { return None; }
+            if !seen.insert(cursor) { continue; }
+            pending.extend(self.cfg.points.get(cursor.0)?.successors.iter().copied());
+        }
+        Some(())
+    }
+
     pub(in crate::scalar) fn indexed_tree_receiver(
         &self, selected: &BTreeMap<usize, &super::projected_tree::IndexedTreeShape>,
         formals: &BTreeMap<usize, super::projected_tree::IndexedTreeShape>,
@@ -1063,10 +1107,12 @@ impl<'a> ProjectedExtents<'a> {
             { return None; }
             let K::Call { output: 0, argument_points, .. } = &self.cfg.points.get(point.0)?.kind
                 else { return None; };
-            let [returned] = self.cfg.points.get(point.0)?.successors.as_slice() else { return None; };
-            if !matches!(self.cfg.points.get(returned.0)?.kind,
+            let [next] = self.cfg.points.get(point.0)?.successors.as_slice() else { return None; };
+            if !matches!(self.cfg.points.get(next.0)?.kind,
                 K::ReturnOutput { output: 0, value_point, checked: false } if value_point == point)
-            { return None; }
+            {
+                self.indexed_tree_handoff_is_mandatory(point)?;
+            }
             let mut lanes = BTreeMap::new();
             let mut inputs_moved = BTreeSet::new();
             for (formal, &argument) in argument_points.iter().enumerate() {
@@ -1085,6 +1131,7 @@ impl<'a> ProjectedExtents<'a> {
                 lanes.insert(formal, IndexedTreeHandoffLane {
                     receipt: key, owner: owner.clone(), input: input.clone(), retired: BTreeSet::new(),
                     cohort_conditions: BTreeSet::new(),
+                    cohort_projection: None,
                 });
             }
             if lanes.is_empty() || inputs_moved.len() != inputs.len() { return None; }

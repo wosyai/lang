@@ -12256,17 +12256,22 @@ impl ProjectReferenceResults {
             if !monomorphic || generic_sites.get(&site).is_some_and(Option::is_some) { continue; }
             let input = module_at(module)?;
             let sites = input.calls.function_body(item, arm)?;
-            let mut outputs = sites.structure.blocks.get(sites.structure.root.0)?.final_outputs();
-            let Some(output) = outputs.next().filter(|output| output.output == 0) else { continue; };
-            if outputs.next().is_some() { continue; }
-            let cfg = self.reference_cfg(module, item, arm)?;
-            let Some(point) = cfg.primary_call_point(output.expression) else { continue; };
-            let Some(target) = target_body(&declarations, cfg, point) else { continue; };
-            if reservations.bodies.get(&target) != Some(&true) || !self.function_result(target.0, target.1, target.2)
-                .is_some_and(|target| !target.proof_points.indexed_tree_formals.is_empty())
-            { continue; }
-            handoff_uses.insert(site, (target, output.expression, point));
-            targets_to_callers.entry(target).or_default().insert(site);
+            let Some(cfg) = self.reference_cfg(module, item, arm) else { continue; };
+            let Some(facts) = self.callable_point_facts(module, item, arm) else { continue; };
+            let mut candidates = sites.call_occurrences.iter().filter_map(|call| {
+                let point = cfg.primary_call_point(call.ordinal)?;
+                let target = target_body(&declarations, cfg, point)?;
+                if reservations.bodies.get(&target) != Some(&true)
+                    || !self.function_result(target.0, target.1, target.2)
+                        .is_some_and(|target| !target.proof_points.indexed_tree_formals.is_empty())
+                    || !crate::scalar::control::projected_extents::ProjectedExtents::nominates_indexed_tree_handoff(cfg, facts, point)
+                { return None; }
+                Some((target, call.ordinal, point))
+            });
+            let Some(candidate) = candidates.next() else { continue; };
+            if candidates.next().is_some() { continue; }
+            handoff_uses.insert(site, candidate);
+            targets_to_callers.entry(candidate.0).or_default().insert(site);
         }
         let mut seen = BTreeSet::new();
         let inline_producers = inline_calls.iter().flat_map(|(&body, calls)| calls.calls.keys().map(move |&ordinal|
@@ -12362,21 +12367,34 @@ impl ProjectReferenceResults {
                 while let Some(target @ (module, item, arm)) = ready.pop() {
                     let target_query = self.projected_array_extents(module, item, arm)?;
                     let callers = uses.consumers.get(&target)?;
-                    let mut common: Option<BTreeMap<_, crate::scalar::control::projected_tree::IndexedTreeShape>> = None;
+                    use crate::scalar::control::projected_tree::{IndexedTreeAbiProjection, IndexedTreeShape, unify_receipt_alternatives};
+                    let mut lanes = BTreeMap::<usize, BTreeMap<BodyKey, IndexedTreeShape>>::new();
+                    let mut expected_formals: Option<BTreeSet<usize>> = None;
                     for caller in callers {
                         let from = finalized.get(&caller.body).or_else(|| body_plans.get(&caller.body))?;
                         let handoff = from.tree_handoff.as_ref()?;
                         if handoff.call != caller.occurrence.0 { return None; }
                         let source = self.projected_array_extents(caller.body.0, caller.body.1, caller.body.2)?;
                         let selected = source.indexed_handoff_shapes(handoff, &target_query)?;
-                        if let Some(existing) = &mut common {
-                            if existing.len() != selected.len() { return None; }
-                            for (formal, incoming) in selected {
-                                existing.get_mut(&formal)?.join_handoff_presence(&incoming)?;
-                            }
-                        } else { common = Some(selected); }
+                        let slots = selected.keys().copied().collect::<BTreeSet<_>>();
+                        if expected_formals.as_ref().is_some_and(|expected| expected != &slots) { return None; }
+                        expected_formals = Some(slots);
+                        for (formal, incoming) in selected {
+                            if lanes.entry(formal).or_default().insert(caller.body, incoming).is_some() { return None; }
+                        }
                     }
-                    let common = common?;
+                    let mut common = BTreeMap::new();
+                    let mut projections = BTreeMap::<usize, BTreeMap<BodyKey, IndexedTreeAbiProjection>>::new();
+                    for (formal, members) in lanes {
+                        let mut shapes = members.values();
+                        let mut unified = shapes.next()?.clone();
+                        if !shapes.all(|shape| unified.join_handoff_presence(shape).is_some()) {
+                            let (shape, mapping) = unify_receipt_alternatives(members.iter().map(|(body, shape)| (*body, shape)))?;
+                            unified = shape;
+                            projections.insert(formal, mapping);
+                        }
+                        common.insert(formal, unified);
+                    }
                     let plan = build_receiver(target, &common)?;
                     for caller in callers {
                         let from = if formal_targets.contains(&caller.body) {
@@ -12384,8 +12402,12 @@ impl ProjectReferenceResults {
                         } else { body_plans.get_mut(&caller.body)? };
                         let handoff = from.tree_handoff.as_mut()?;
                         for (&formal, lane) in &mut handoff.lanes {
-                            lane.cohort_conditions = common.get(&formal)?.nodes.iter().enumerate().filter_map(|(index, node)|
-                                (node.presence == crate::scalar::control::IndexedChildPresence::Conditional).then_some(index)).collect();
+                            if let Some(projection) = projections.get(&formal) {
+                                lane.cohort_projection = Some(projection.get(&caller.body)?.clone());
+                            } else {
+                                lane.cohort_conditions = common.get(&formal)?.nodes.iter().enumerate().filter_map(|(index, node)|
+                                    (node.presence == crate::scalar::control::IndexedChildPresence::Conditional).then_some(index)).collect();
+                            }
                         }
                     }
                     if finalized.insert(target, plan).is_some() { return None; }
