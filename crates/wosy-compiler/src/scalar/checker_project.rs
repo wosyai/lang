@@ -26799,6 +26799,54 @@ i32(i32) transform=fn(x) { x };
         }
     }
 
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    fn declared_dispatch_authenticates_identity_not_equal_signature_or_opaque_neighbors() {
+        use std::num::NonZeroUsize;
+        let app = source("src/main.w", "declared-dispatch-same-signature-neighbors");
+        let text=r#"%%start
+            unit(i32) first = fn(value) {
+                core.require(value < 4, { .stdout=""; .stderr="first"; .code=71; .files=[]; });
+            };
+            unit(i32) second = fn(value) {
+                core.require(value < 4, { .stdout=""; .stderr="second"; .code=72; .files=[]; });
+            };
+            unit((unit(i32)),i32) dispatch = fn(callback,input) { callback(input); };
+            dispatch(first,1);
+            dispatch(second,2);
+        %%end"#;
+        for (entry, opaque, codes) in [
+            ("first", false, &[71][..]), ("second", false, &[72][..]), ("first",true,&[71,72][..]),
+        ] {
+            let exports=std::collections::BTreeMap::from([("browser_entry".into(),entry.into())]);
+            let prepare=|| {
+                let p=prepare_loaded_scalar_ordered_local_proof_contexts(
+                    vec![(declarations(&app,text),Vec::new())],[],vec![app.clone()],
+                    ScalarPreparationInputs {target_layout:ScalarTargetLayout::WASM32},
+                    ScalarCheckerScope::CurrentPackage,Vec::new(),
+                ).unwrap();
+                if opaque {p.with_selected_wasm_entries(&app,&exports).unwrap()}
+                else {p.with_declared_wasm_dispatch(&app,&exports).unwrap()}
+            };
+            let all=prepare().run().unwrap();
+            assert_eq!(all.directives.iter().map(|record|i32::try_from(record.code()).unwrap()).collect::<Vec<_>>(),codes);
+            let (first,_)=prepare().run_private_authored_root(NonZeroUsize::MIN).unwrap();
+            assert_eq!(first.directives.as_slice(),&all.directives[..1]);
+            for record in all.directives {
+                let range=record.condition;
+                assert_eq!(&text[range.start as usize..range.end as usize],"value < 4");
+                assert!(record.witness.intervals_at(0,0).unwrap().eq([(&4.into(),&i32::MAX.into())]));
+            }
+        }
+        let prepared=prepare_loaded_scalar_ordered_local_proof_contexts(
+            vec![(declarations(&app,text),Vec::new())],[],vec![app.clone()],
+            ScalarPreparationInputs {target_layout:ScalarTargetLayout::WASM32},
+            ScalarCheckerScope::CurrentPackage,Vec::new(),
+        ).unwrap();
+        assert!(prepared.run().unwrap().directives.is_empty(),"both genuine local calls preserve their own distinct supplied values");
+    }
+
     #[cfg(feature = "internal-checker")]
     #[test]
     fn selected_wasm_wrapper_retains_independent_entry_after_actual_startup() {
@@ -29916,7 +29964,24 @@ unit(u8) parent = fn(a) {
     #[ignore = "requires the original Orbital source graph and Wasm manifest"]
     fn pinned_orbital_authenticates_declared_rotation_wrappers_not_package_closure() {
         let dir=std::path::PathBuf::from(std::env::var_os("WOSY_TEST_PINNED_ORBITAL_SOURCES").unwrap());
-        let manifest=std::fs::read_to_string(dir.parent().unwrap().join("wosy.toml")).unwrap();
+        let package=dir.parent().unwrap();
+        let manifest=std::fs::read_to_string(package.join("wosy.toml")).unwrap();
+        // These are pinned input comparisons, not checker authority. A
+        // wrapper declaration and an observed JS implementation cannot
+        // characterize arbitrary output of this selected external command.
+        assert!(manifest.contains("[builders.web]"));
+        assert!(manifest.contains(r#"command = ["python3", "./build-wasm.py"]"#));
+        assert!(manifest.contains(r#"builder = "web""#));
+        let builder=std::fs::read_to_string(package.join("build-wasm.py")).unwrap();
+        assert!(builder.contains(r#""--export-memory""#));
+        let host=std::fs::read_to_string(package.join("host.mjs")).unwrap();
+        assert!(host.contains("indexed:uploadIndexed"));
+        let indexed=host.split("function uploadIndexed(").nth(1).unwrap()
+            .split("function uploadHands(").next().unwrap();
+        assert!(indexed.contains("engine.memory.buffer"));
+        for call in ["scenery_motion(11+id)","scenery_motion(2*id)","scenery_motion(2*id+1)"] {
+            assert!(indexed.contains(call),"pinned synchronous callback {call}");
+        }
         let exports=manifest.split("[targets.app.artifacts.main.profiles.dev.exports]").nth(1).unwrap()
             .lines().take_while(|line|!line.trim_start().starts_with('['))
             .filter_map(|line|line.split_once('='))
@@ -29932,6 +29997,7 @@ unit(u8) parent = fn(a) {
                 format!("original-source-{file}"));
             (file,id,text)
         }).collect::<Vec<_>>();
+        let prepare=|| {
         let mut modules=Vec::with_capacity(all.len());
         for (_,source,text) in &all {
             let mut links=Vec::new();
@@ -29949,12 +30015,29 @@ unit(u8) parent = fn(a) {
         }
         let startup=all.iter().map(|(_,source,_)|source.clone()).collect::<Vec<_>>();
         let source=startup[0].clone();
-        let configured=prepare_loaded_scalar_ordered_local_proof_contexts(modules,[],startup,
+        prepare_loaded_scalar_ordered_local_proof_contexts(modules,[],startup,
             ScalarPreparationInputs {target_layout:ScalarTargetLayout::WASM32},
-            ScalarCheckerScope::CurrentPackage,Vec::new()).unwrap().with_selected_wasm_entries(&source,&exports).unwrap();
+            ScalarCheckerScope::CurrentPackage,Vec::new()).unwrap().with_selected_wasm_entries(&source,&exports).unwrap()
+        };
+        let configured=prepare();
+        let source=all[0].1.clone();
         let PreparedConfiguredCheck::Plain { owner, .. }=&configured.owner else { panic!("pinned ordinary root"); };
         let (project,calls)=owner.parts();
         let module=project.modules.iter().position(|entry|entry.source==source).unwrap();
+        let pack=project.modules.iter().find(|module|module.source.path=="src/indexed-pack.w").unwrap();
+        let group=pack.items.iter().find_map(|item|match item {
+            ScalarItem::Extern(group) if matches!(&group.actual_module,
+                super::super::ScalarExternModule::Valid(namespace) if namespace=="orbital")=>Some(group),
+            _=>None,
+        }).unwrap();
+        let indexed=group.functions.iter().find(|member|member.name=="indexed").unwrap();
+        assert_eq!(group.kind,"wasm");
+        assert!(indexed.unsafe_marker);
+        let ScalarType::Callable { parameters, outputs }=&indexed.signature else {panic!("literal bridge ABI");};
+        assert_eq!(parameters.len(),7);
+        assert!(matches!((&parameters[0],&parameters[2]),
+            (ScalarType::RawPointer(a),ScalarType::RawPointer(b)) if **a==ScalarType::U8 && **b==ScalarType::U8));
+        assert!(matches!(outputs.outputs.as_slice(),[out] if out.ty==ScalarType::Unit));
         let entry=|name:&str| (module,project.modules[module].items.iter().position(|item|
             matches!(item,ScalarItem::Function(f) if f.name==name)).unwrap());
         assert!(owner.independent_entries().contains(&entry("tick")));
@@ -30025,6 +30108,8 @@ unit(u8) parent = fn(a) {
         let mut work=0;
         assert!(plan_finite_projected_history(project,calls,entry("upload_actuators"),&mut known,&mut work,None).is_none());
         assert!(matches!(configured.into_startup_authored_owner(),Err(ScalarOrderedCheckerOutcome::Unsupported)));
+        assert!(matches!(prepare().run(),Err(ScalarOrderedCheckerOutcome::Unsupported)),
+            "proved pre-host reads do not authenticate this host's return, reentry, or raw memory");
     }
 
     #[cfg(feature = "internal-checker")]
