@@ -31,6 +31,7 @@ jobs:
             'private-source.patch' = '2f026dcf13b1d86c87d086511af6dc2e35b1249547505f07deb69deb78322cb4'
             'init-stage.patch' = 'e2b7163a815e5133ab967e86440647fb4db9144564f7cc0cac6e35e8607401c4'
             'init-security.patch' = '3af1b31deca0de21b4097b59454cfe781a1dfdf513e998ea3f0b5c77464ec13f'
+            'init-private-policy-final.patch' = '138507c220b5b32166a7e1fa98529b9a25bd9ab7ec79d296d25753cac5a85e28'
             'init-empty-subtree.patch' = 'd9b300a6612593f99a09b754b9695e2796df497bc271ee8942e43a448e8a5681'
             'init-empty-roundtrip.patch' = '08ab5a24cebe3571ad1496f4ffd238374724a8d903bd962c9529f7e56520d058'
             'private-qualification.ps1' = '71e6cab1db30d214333198839537aea2e39a3628536dd102f235ae2cafcac406'
@@ -78,6 +79,11 @@ jobs:
           $tree = & $git -C $source write-tree
           if ($LASTEXITCODE -or $tree -cne 'f95a0b66a73685cbf9ea206d814e5f3730b6c29a') { throw "Unexpected nested source tree: $tree" }
           Write-Host "PASS exact nested source tree $tree"
+          & $git -C $source apply --index (Join-Path $sealed 'init-private-policy-final.patch')
+          if ($LASTEXITCODE) { throw 'Exact private/final contract delta failed to apply' }
+          $tree = & $git -C $source write-tree
+          if ($LASTEXITCODE -or $tree -cne '85c4080a720b3648c05b849f136c705a58a05344') { throw "Unexpected private-contract source tree: $tree" }
+          Write-Host "PASS exact private-contract source tree $tree"
           # The fresh qualification runner has no sccache. Override only this process.
           $env:RUSTC_WRAPPER = ''
           if (!(Test-Path Env:RUSTC_WRAPPER) -or $env:RUSTC_WRAPPER -cne '') { throw 'Expected an empty process-local Cargo wrapper override' }
@@ -99,14 +105,14 @@ jobs:
           Push-Location -LiteralPath $source
           try {
             $env:GIT_ALLOW_PROTOCOL = 'file'
-            $filter = 'packages::init::windows::tests::init_empty_subtree_final_inheritance_windows'
+            $filter = 'packages::init::windows::tests::init_empty_subtree_private_principals_and_final_inheritance_windows'
             $log = Join-Path $env:RUNNER_TEMP ('wosy-nested-test-' + $env:GITHUB_RUN_ID + '.log')
             Write-Host "BEGIN nested ACL round trip; OS $([Environment]::OSVersion)"
             & $cargo test --offline --locked -p wosy-project --lib --jobs 2 $filter -- --exact --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $log
             $result = $LASTEXITCODE
             if ($result -ne 0) { throw "The nested test returned $result; inspect both ACL phases above" }
             $output = Get-Content -LiteralPath $log -Raw
-            foreach ($evidence in @('test result: ok. 1 passed; 0 failed; 0 ignored;', 'subtree inbound directory=Ok(()); child=Ok(())', 'subtree outbound directory=Ok(()); child=Ok(())')) {
+            foreach ($evidence in @('test result: ok. 1 passed; 0 failed; 0 ignored;', 'subtree private contract stage=Ok(()); directory=Ok(()); child=Ok(())', 'subtree outbound directory=Ok(()); child=Ok(())')) {
               if (!$output.Contains($evidence)) { throw "Missing required evidence: $evidence" }
             }
           } finally {

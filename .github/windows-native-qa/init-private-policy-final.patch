@@ -1,0 +1,75 @@
+diff --git a/crates/wosy-project/src/packages/init_windows.rs b/crates/wosy-project/src/packages/init_windows.rs
+index cc2055c5a603201c932e554200e47f091543c84e..9eb0c9621108c1d7f071a93b0fdb952f94e76c38 100644
+--- a/crates/wosy-project/src/packages/init_windows.rs
++++ b/crates/wosy-project/src/packages/init_windows.rs
+@@ -411,8 +411,33 @@ mod tests {
+         empty_acl_round_trip(FILE_NON_DIRECTORY_FILE, "empty file");
+     }
+ 
++    // Test-only contract for the observed stage, independently of how Windows
++    // represented a freshly-created control. No descriptor is changed.
++    fn private_allow_principals(policy: &InitSecurity, expected_owner: &[u8], protected: bool)
++        -> io::Result<()> {
++        const OWNER_RIGHTS: &[u8] = &[1, 1, 0, 0, 0, 0, 0, 3, 4, 0, 0, 0];
++        const SYSTEM: &[u8] = &[1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
++        if expected_owner.is_empty() || policy.owner.as_slice() != expected_owner
++            || (protected && policy.control & 0x1000 == 0) {
++            return Err(io::Error::other("private ACL has wrong owner or lacks required DACL protection"));
++        }
++        let (_, aces) = policy.dacl.as_ref().ok_or_else(|| io::Error::other("private ACL has no concrete DACL"))?;
++        if aces.is_empty() { return Err(io::Error::other("private ACL has no verified owner/system entries")); }
++        for (index, ace) in aces.iter().enumerate() {
++            // Struct: ACE header + access mask + exact SID. Do not admit
++            // object/callback/conditional ACE kinds or other principals.
++            let sid = ace.get(8..).filter(|sid| sid.len() >= 8 && sid[0] == 1 &&
++                sid[1] <= 15 && sid.len() == 8 + 4 * sid[1] as usize);
++            if ace[0] != 0 || !sid.is_some_and(|sid|
++                sid == expected_owner || sid == OWNER_RIGHTS || sid == SYSTEM) {
++                return Err(io::Error::other(format!("private ACL has unsupported ACE {index} kind {}", ace[0])));
++            }
++        }
++        Ok(())
++    }
++
+     #[test]
+-    fn init_empty_subtree_final_inheritance_windows() {
++    fn init_empty_subtree_private_principals_and_final_inheritance_windows() {
+         let scratch = Scratch::new();
+         let held = open_root_with_access(scratch.path(), ACCESS | READ_CONTROL).unwrap();
+         let stage = InitStage::create(&held, "stage").unwrap();
+@@ -441,11 +466,23 @@ mod tests {
+         intended_dir.require_same(&InitSecurity::read(&moving).unwrap()).unwrap();
+         rename_owned_no_replace(&moving, stage.file(), "nested").unwrap();
+         assert_eq!(identity(&moving).unwrap(), before_id);
+-        let in_stage_dir = private_dir.require_same(&InitSecurity::read(&moving).unwrap());
++        let observed_private_dir = InitSecurity::read(&moving).unwrap();
+         let empty_leaf = fresh_file(&moving);
+         let leaf_id = identity(&empty_leaf).unwrap();
+-        let in_stage_file = private_file.require_same(&InitSecurity::read(&empty_leaf).unwrap());
+-        println!("subtree inbound directory={in_stage_dir:?}; child={in_stage_file:?}");
++        let observed_private_file = InitSecurity::read(&empty_leaf).unwrap();
++        let stage_policy = private_allow_principals(&private_stage_acl, &intended_dir.owner, true);
++        let in_stage_dir = private_allow_principals(&observed_private_dir, &intended_dir.owner, false);
++        let in_stage_file = private_allow_principals(&observed_private_file, &intended_file.owner, false);
++        println!("subtree private contract stage={stage_policy:?}; directory={in_stage_dir:?}; child={in_stage_file:?}");
++        // Pure negative control: alter a separately read in-memory value only.
++        // An otherwise ordinary ACCESS_ALLOWED_ACE for Everyone must refuse.
++        let mut broad = InitSecurity::read(&empty_leaf).unwrap();
++        if let Some((_, aces)) = broad.dacl.as_mut() {
++            aces.push(vec![0, 0, 20, 0, 1, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]);
++            assert!(private_allow_principals(&broad, &intended_file.owner, false).is_err());
++        }
++        println!("subtree private descriptor vs direct control directory={:?}; child={:?}",
++            private_dir.require_same(&observed_private_dir), private_file.require_same(&observed_private_file));
+         // Windows may reject a parent rename while a descendant handle lives.
+         drop(empty_leaf);
+         rename_owned_no_replace(&moving, &held, "published").unwrap();
+@@ -464,7 +501,7 @@ mod tests {
+             drop(entry);
+         }
+         stage.remove_empty(&held, "stage").unwrap();
+-        assert!(in_stage_dir.is_ok() && in_stage_file.is_ok() && final_dir.is_ok() && final_file.is_ok(),
++        assert!(stage_policy.is_ok() && in_stage_dir.is_ok() && in_stage_file.is_ok() && final_dir.is_ok() && final_file.is_ok(),
+             "empty subtree cannot establish both private and final inheritance");
+     }
+ 
