@@ -715,15 +715,18 @@ impl<'a> PreparedEnvelopes<'a> {
     /// existing search; proving one call site never certifies other callers.
     pub(super) fn close_guarded_formals(&mut self, target: PreparedCallable) -> Option<Vec<ByteSpan>> {
         let body = self.calls.function_body(target.0,target.1,None)?;
-        if !body.checker_returns_unit() { return None; }
-        self.requirements_in_envelope(target,initial_inputs(body)?)
+        // This certificate covers only the predicate at its source point.
+        // It neither summarizes the return nor supplies a value to callers.
+        self.requirements_in_envelope(target,initial_requirement_inputs(body)?)
     }
 
     fn requirements_in_envelope(&mut self, target: PreparedCallable, entry: Inputs) -> Option<Vec<ByteSpan>> {
         let b = self.calls.function_body(target.0,target.1,None)?;
         let st = &b.structure;
         if st.checker_directives.is_empty() || b.conditionals.is_empty()
-            || !contained(&initial_inputs(b)?,&entry)
+            || !contained(&initial_requirement_inputs(b)?,&entry)
+            || b.boundary.parameters.iter().zip(&entry).any(|(p,x)|
+                matches!(p.ty,ScalarType::F32 | ScalarType::F64) && x.is_some())
         { return None; }
         let frame = self.frame_without_formal_mutation(target)?;
         let parents = occurrence_parents(frame.body)?;
@@ -975,6 +978,16 @@ fn comparison_possible(left: &Envelope, right: &Envelope, relation: IntegerRelat
     (left.low < right.high && relation.accepts(Less))
         || (left.low <= right.high && right.low <= left.high && relation.accepts(Equal))
         || (left.high > right.low && relation.accepts(Greater))
+}
+
+// Integer predicates may not need every formal to be an integer. A float
+// slot here is deliberately opaque: the typed evaluator cannot refine or
+// read it as either Bool or Int. Other entry/induction lanes stay unchanged.
+fn initial_requirement_inputs(body: &FunctionCallSites) -> Option<Inputs> {
+    body.boundary.parameters.iter().map(|p| match &p.ty {
+        ScalarType::Bool | ScalarType::F32 | ScalarType::F64 => Some(None),
+        ty => Envelope::whole(ty).map(Some),
+    }).collect()
 }
 
 fn initial_inputs(body: &FunctionCallSites) -> Option<Inputs> {

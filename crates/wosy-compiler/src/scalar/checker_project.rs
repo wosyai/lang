@@ -12390,21 +12390,24 @@ fn closed_literal_boolean(body: &FunctionCallSites, expression: OccurrenceOrdina
 }
 
 #[cfg(feature = "internal-checker")]
-fn literal_boolean_requirements(body: &FunctionCallSites) -> Option<Vec<ByteSpan>> {
+fn literal_requirement(body: &FunctionCallSites, call: OccurrenceOrdinal) -> Option<ByteSpan> {
     use super::reference::{OccurrenceEdge, OccurrenceNode, OccurrenceParent};
     let st = &body.structure;
-    if !body.arms.is_empty() || st.checker_directives.is_empty() { return None; }
-    let mut covered = Vec::new();
-    for (&call, directive) in &st.checker_directives {
-        if directive.operation != CheckerOperation::Require { return None; }
-        let OccurrenceNode::Expression(predicate) = *st.edges.get(&(
-            OccurrenceParent::Expression(call), OccurrenceEdge::CallArgument(0)
-        ))? else { return None; };
-        if body.occurrences.get(predicate.0)?.span != directive.condition
-            || !closed_literal_boolean(body, predicate)? { return None; }
-        covered.push(body.occurrences.get(call.0)?.span);
-    }
-    Some(covered)
+    let directive = st.checker_directives.get(&call)?;
+    if directive.operation != CheckerOperation::Require { return None; }
+    let OccurrenceNode::Expression(predicate) = *st.edges.get(&(
+        OccurrenceParent::Expression(call), OccurrenceEdge::CallArgument(0)
+    ))? else { return None; };
+    if body.occurrences.get(predicate.0)?.span != directive.condition
+        || !closed_literal_boolean(body, predicate)? { return None; }
+    Some(body.occurrences.get(call.0)?.span)
+}
+
+#[cfg(feature = "internal-checker")]
+fn literal_boolean_requirements(body: &FunctionCallSites) -> Option<Vec<ByteSpan>> {
+    let directives=&body.structure.checker_directives;
+    if !body.arms.is_empty() || directives.is_empty() { return None; }
+    directives.keys().map(|call| literal_requirement(body,*call)).collect()
 }
 
 #[cfg(feature = "internal-checker")]
@@ -12456,6 +12459,10 @@ fn immutable_integer_join_requirements(body: &FunctionCallSites) -> Option<Vec<B
             BlockItemKind::Evaluation { expression } if structure.checker_directives.contains_key(expression) => {
                 let span = body.occurrences.get(expression.0)?.span;
                 if unsafe_start.is_some_and(|unsafe_start| unsafe_start < span.start) { return None; }
+                if literal_requirement(body, *expression).is_some() {
+                    covered.push(span);
+                    continue;
+                }
                 let predicate = structure.checker_ordinary_booleans.get(expression)?;
                 let mut pending = vec![predicate];
                 while let Some(predicate) = pending.pop() {
@@ -22307,6 +22314,41 @@ i32(i32) transform=fn(x) { x };
 
     #[cfg(feature = "internal-checker")]
     #[test]
+    fn guarded_requirement_is_independent_of_a_later_return_type() {
+        let app=source("src/main.w","typed-value-return-guard");
+        let template=format!(r#"%%start
+            TYPE(i32,f32) inspect=fn(value,sample) {{
+                if (sample > 0.0) {{}};
+                if (value >= -8 && value <= 7) {{
+                    i32 scaled=value*3;
+                    core.require(scaled >= -24 && scaled <= BOUND,{OUTPUT});
+                }};
+                RESULT
+            }};
+        %%end"#);
+        for layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+            for (ty,result) in [("f32","0.25"),("i32","value+1")] {
+                for (bound,expected) in [("21",true),("20",false),("21 && sample >= 0.0",false)] {
+                    let code=template.replace("TYPE",ty).replace("RESULT",result).replace("BOUND",bound);
+                    let prepared=prepare_checker_project(
+                        vec![(declarations(&app,&code),Vec::new())],vec![app.clone()],
+                        ScalarPreparationInputs{target_layout:layout}).unwrap();
+                    let(project,calls)=prepared.parts();
+                    let index=project.modules[0].items.iter().position(|item|
+                        matches!(item,ScalarItem::Function(f) if f.name=="inspect")).unwrap();
+                    let evidence=range_envelopes::PreparedEnvelopes::new(project,calls).close_guarded_formals((0,index));
+                    assert_eq!(evidence.is_some(),expected);
+                    if let Some(sites)=evidence {
+                        assert_eq!(sites.len(),1);
+                        assert_eq!(sites[0].start as usize,code.find("core.require").unwrap());
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
     fn bounded_products_prove_the_original_guarded_requirement_not_a_mutation() {
         let app=source("src/main.w","typed-guard-product");
         let template=format!(r#"%%start
@@ -22404,6 +22446,12 @@ i32(i32) transform=fn(x) { x };
             let (failures, outcome, active) = owner.run(std::num::NonZeroUsize::MIN).unwrap();
             assert!(active && outcome == StartupAuthoredCompletion::Exhausted);
             assert_eq!(failures, all.directives);
+            let mixed = program.replace("ring_code >= 0 && ring_code <= 1",
+                "true || (ring_code >= 0 && ring_code <= 1)");
+            let owner = prepare(&mixed).into_startup_authored_owner().unwrap();
+            assert_eq!(owner.proven_joins.len(),2);
+            assert!(owner.callable_roots.is_empty());
+            assert!(owner.run(std::num::NonZeroUsize::MIN).unwrap().0.is_empty());
             let negatives = [
                 program.replace("n > 10) { 2 }", "n > 10) { 3 }"),
                 program.replace("core.require(view_code", "view_code = 3; core.require(view_code"),
