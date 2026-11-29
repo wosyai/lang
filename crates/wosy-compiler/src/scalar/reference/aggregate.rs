@@ -3068,114 +3068,129 @@ pub(crate) enum FixedViewBacking {
 
 type FixedViewUnsignedRange = (u64, u64);
 
-fn fixed_view_scalar_value(
-    sites: &FunctionCallSites, expression: &ScalarExpression, ordinal: OccurrenceOrdinal,
+fn fixed_view_scalar_value<'expression>(
+    sites: &FunctionCallSites, expression: &'expression ScalarExpression, ordinal: OccurrenceOrdinal,
     available: &HashMap<ByteSpan, FixedViewUnsignedRange>, source: &SourceIdentity, function_span: ByteSpan,
 ) -> Option<FixedViewUnsignedRange> {
-    fn verify(
-        sites: &FunctionCallSites, expression: &ScalarExpression, ordinal: OccurrenceOrdinal,
-        available: &HashMap<ByteSpan, FixedViewUnsignedRange>, source: &SourceIdentity, function_span: ByteSpan,
-        budget: u8,
-    ) -> Option<FixedViewUnsignedRange> {
-        let output = sites.structure.checked_types.expressions.get(&ordinal)?;
-        let maximum = match output {
-            ScalarType::Bool => 1,
-            ScalarType::U8 => u8::MAX.into(),
-            ScalarType::U16 => u16::MAX.into(),
-            ScalarType::U32 => u32::MAX.into(),
-            ScalarType::U64 => u64::MAX,
-            _ => return None,
-        };
-        if budget == 0 { return None; }
-        let child = |edge| match sites.structure.edges.get(&(OccurrenceParent::Expression(ordinal), edge)) {
-            Some(OccurrenceNode::Expression(value)) => Some(*value),
-            _ => None,
-        };
-        let check = |value: &ScalarExpression, ordinal| verify(sites, value, ordinal, available, source, function_span, budget - 1);
-        let branch = |syntax: &ScalarBlock, edge| {
-            let [ScalarBlockItem::Expression(value)] = syntax.items.as_slice() else { return None; };
-            let Some(OccurrenceNode::Block(block)) =
-                sites.structure.edges.get(&(OccurrenceParent::Expression(ordinal), edge)) else { return None; };
-            let Some(OccurrenceNode::Expression(output)) = sites.structure.edges.get(&(
-                OccurrenceParent::Block(*block), OccurrenceEdge::FinalOutput { item: 0, output: 0 },
-            )) else { return None; };
-            if syntax.unsafe_context { return None; }
-            check(value, *output)
-        };
-        let (minimum, high) = match expression {
-            ScalarExpression::Integer { value, .. } if output != &ScalarType::Bool => {
-                let exact = u64::try_from(value).ok()?;
-                (exact, exact)
-            }
-            ScalarExpression::Boolean { value, .. } if output == &ScalarType::Bool => {
-                let exact = u64::from(*value);
-                (exact, exact)
-            }
-            ScalarExpression::Name { .. } => match sites.prepared_plain_name(ordinal) {
-                Some(PlainNameIdentity::Lexical(id)) if &id.source == source && id.function_span == function_span =>
-                    *available.get(&id.declaration_span)?,
-                _ => return None,
-            },
-            ScalarExpression::Binary { operator, left, right, .. } => {
-                let left_id = child(OccurrenceEdge::BinaryLeft)?;
-                let right_id = child(OccurrenceEdge::BinaryRight)?;
-                let (low, high) = check(left, left_id)?;
-                let (operand_low, operand_high) = check(right, right_id)?;
-                let unsigned = |id| matches!(sites.structure.checked_types.expressions.get(&id),
-                    Some(ScalarType::U8 | ScalarType::U16 | ScalarType::U32 | ScalarType::U64));
-                // LLVM selects integer signedness from the leftmost operand
-                // for nested arithmetic; require an enrolled unsigned local
-                // on that precise path, rather than assuming the output type
-                // alone controls div/rem or comparison lowering.
-                let unsigned_arithmetic_left = || {
-                    let mut node = left.as_ref();
-                    let mut path = left_id;
-                    loop {
-                        match node {
-                            ScalarExpression::Name { .. } => return unsigned(path),
-                            ScalarExpression::Binary { left, .. } => {
-                                let Some(OccurrenceNode::Expression(next)) = sites.structure.edges.get(&(
-                                    OccurrenceParent::Expression(path), OccurrenceEdge::BinaryLeft,
-                                )) else { return false; };
-                                node = left;
-                                path = *next;
-                            }
-                            _ => return false,
-                        }
-                    }
-                };
-                match operator {
-                    BinaryOperator::GreaterEqual if output == &ScalarType::Bool
-                        && matches!(left.as_ref(), ScalarExpression::Name { .. }) && unsigned(left_id)
-                        && matches!(right.as_ref(), ScalarExpression::Name { .. }) && unsigned(right_id) =>
-                        (0, 1),
-                    BinaryOperator::Add if output != &ScalarType::Bool => (
-                        low.checked_add(operand_low)?, high.checked_add(operand_high)?,
-                    ),
-                    BinaryOperator::Divide if output != &ScalarType::Bool && unsigned_arithmetic_left()
-                        && operand_low == operand_high && operand_low != 0 =>
-                        (low / operand_low, high / operand_low),
-                    BinaryOperator::Remainder if output != &ScalarType::Bool && unsigned_arithmetic_left()
-                        && operand_low == operand_high && operand_low != 0 =>
-                        (0, high.min(operand_low - 1)),
-                    _ => return None,
-                }
-            }
-            ScalarExpression::If { condition, then_branch, else_branch, .. } => {
-                let guard = child(OccurrenceEdge::Condition)?;
-                if sites.structure.checked_types.expressions.get(&guard) != Some(&ScalarType::Bool) {
-                    return None;
-                }
-                check(condition, guard)?;
-                let (left_low, left_high) = branch(then_branch, OccurrenceEdge::ThenBranch)?;
-                let (right_low, right_high) = branch(else_branch, OccurrenceEdge::ElseBranch)?;
-                (left_low.min(right_low), left_high.max(right_high))
-            }
-            _ => return None,
-        };
-        (high <= maximum).then_some((minimum, high))
+    enum Task<'a> {
+        Visit(&'a ScalarExpression, OccurrenceOrdinal),
+        Binary {
+            operator: &'a BinaryOperator,
+            direct_unsigned_names: bool,
+            boolean: bool,
+            maximum: u64,
+        },
+        Join(u64),
     }
-    verify(sites, expression, ordinal, available, source, function_span, 12)
+    struct Range {
+        low: u64,
+        high: u64,
+        // The emitter chooses signedness for division/remainder using
+        // the leftmost authored operand. Retain that fact during folding
+        // rather than revisiting the whole left spine for every operation.
+        unsigned_left_origin: bool,
+    }
+    let checked = &sites.structure.checked_types.expressions;
+    let mut pending = vec![Task::Visit(expression, ordinal)];
+    let mut values = Vec::<Range>::new();
+    while let Some(task) = pending.pop() {
+        let (range, maximum) = match task {
+            Task::Visit(expression, ordinal) => {
+                let output = checked.get(&ordinal)?;
+                let maximum = match output {
+                    ScalarType::Bool => 1,
+                    ScalarType::U8 => u8::MAX.into(),
+                    ScalarType::U16 => u16::MAX.into(),
+                    ScalarType::U32 => u32::MAX.into(),
+                    ScalarType::U64 => u64::MAX,
+                    _ => return None,
+                };
+                let boolean = *output == ScalarType::Bool;
+                let child = |edge| match sites.structure.edges.get(&(OccurrenceParent::Expression(ordinal), edge)) {
+                    Some(OccurrenceNode::Expression(value)) => Some(*value),
+                    _ => None,
+                };
+                let branch = |syntax: &'expression ScalarBlock, edge| {
+                    let [ScalarBlockItem::Expression(value)] = syntax.items.as_slice() else { return None; };
+                    if syntax.unsafe_context { return None; }
+                    let Some(OccurrenceNode::Block(block)) =
+                        sites.structure.edges.get(&(OccurrenceParent::Expression(ordinal), edge)) else { return None; };
+                    let Some(OccurrenceNode::Expression(output)) = sites.structure.edges.get(&(
+                        OccurrenceParent::Block(*block), OccurrenceEdge::FinalOutput { item: 0, output: 0 },
+                    )) else { return None; };
+                    Some((value, *output))
+                };
+                let unsigned = |id| matches!(checked.get(&id),
+                    Some(ScalarType::U8 | ScalarType::U16 | ScalarType::U32 | ScalarType::U64));
+                let (low, high, unsigned_left_origin) = match expression {
+                    ScalarExpression::Integer { value, .. } if !boolean => {
+                        let exact = u64::try_from(value).ok()?;
+                        (exact, exact, false)
+                    }
+                    ScalarExpression::Boolean { value, .. } if boolean => {
+                        let exact = u64::from(*value);
+                        (exact, exact, false)
+                    }
+                    ScalarExpression::Name { .. } => {
+                        let Some(PlainNameIdentity::Lexical(id)) = sites.prepared_plain_name(ordinal) else { return None; };
+                        if &id.source != source || id.function_span != function_span { return None; }
+                        let &(low, high) = available.get(&id.declaration_span)?;
+                        (low, high, unsigned(ordinal))
+                    }
+                    ScalarExpression::Binary { operator, left, right, .. } => {
+                        let left_id = child(OccurrenceEdge::BinaryLeft)?;
+                        let right_id = child(OccurrenceEdge::BinaryRight)?;
+                        let direct_unsigned_names = matches!(left.as_ref(), ScalarExpression::Name { .. }) && unsigned(left_id)
+                            && matches!(right.as_ref(), ScalarExpression::Name { .. }) && unsigned(right_id);
+                        pending.push(Task::Binary { operator, direct_unsigned_names, boolean, maximum });
+                        pending.push(Task::Visit(right, right_id));
+                        pending.push(Task::Visit(left, left_id));
+                        continue;
+                    }
+                    ScalarExpression::If { condition, then_branch, else_branch, .. } => {
+                        let guard = child(OccurrenceEdge::Condition)?;
+                        if checked.get(&guard) != Some(&ScalarType::Bool) { return None; }
+                        let (left, left_id) = branch(then_branch, OccurrenceEdge::ThenBranch)?;
+                        let (right, right_id) = branch(else_branch, OccurrenceEdge::ElseBranch)?;
+                        pending.push(Task::Join(maximum));
+                        pending.push(Task::Visit(right, right_id));
+                        pending.push(Task::Visit(left, left_id));
+                        pending.push(Task::Visit(condition, guard));
+                        continue;
+                    }
+                    _ => return None,
+                };
+                (Range { low, high, unsigned_left_origin }, maximum)
+            }
+            Task::Binary { operator, direct_unsigned_names, boolean, maximum } => {
+                let operand = values.pop()?;
+                let left = values.pop()?;
+                let exactly_nonzero = operand.low == operand.high && operand.low != 0;
+                let (low, high) = match operator {
+                    BinaryOperator::GreaterEqual if boolean && direct_unsigned_names => (0, 1),
+                    BinaryOperator::Add if !boolean => (
+                        left.low.checked_add(operand.low)?, left.high.checked_add(operand.high)?,
+                    ),
+                    BinaryOperator::Divide if !boolean && left.unsigned_left_origin && exactly_nonzero =>
+                        (left.low / operand.low, left.high / operand.low),
+                    BinaryOperator::Remainder if !boolean && left.unsigned_left_origin && exactly_nonzero =>
+                        (0, left.high.min(operand.low - 1)),
+                    _ => return None,
+                };
+                (Range { low, high, unsigned_left_origin: left.unsigned_left_origin }, maximum)
+            }
+            Task::Join(maximum) => {
+                let right = values.pop()?;
+                let left = values.pop()?;
+                values.pop()?; // Both possible results and the typed guard are proven.
+                (Range { low: left.low.min(right.low), high: left.high.max(right.high), unsigned_left_origin: false }, maximum)
+            }
+        };
+        if range.high > maximum { return None; }
+        values.push(range);
+    }
+    let [range] = values.as_slice() else { return None; };
+    Some((range.low, range.high))
 }
 
 fn exact_fixed_view_arguments(body: &Body<'_>, function: &ScalarFunction, call: OccurrenceOrdinal, types: &[ScalarType], formal_offset: usize) -> bool {
@@ -3283,9 +3298,9 @@ fn seal_fixed_view_backing<'a>(
                 = producer.body.items.as_slice() else { return None; };
             let [local] = binding.receivers.as_slice() else { return None; };
             let ScalarType::Array { element, length, .. } = &local.ty else { return None; };
-            if **element != ScalarType::U8 || *length == 0 || *length > 256 || binding.is_allocation
+            if **element != ScalarType::U8 || *length == 0 || binding.is_allocation
                 || !matches!(&binding.value, ScalarExpression::ArrayLiteral { elements, .. }
-                    if elements.len() as u64 == *length && elements.iter().all(|value| matches!(value, ScalarExpression::Integer { .. })))
+                    if usize::try_from(*length).ok() == Some(elements.len()) && elements.iter().all(|value| matches!(value, ScalarExpression::Integer { .. })))
             { return None; }
             let sites = origin.sites;
             let mut available = sites.boundary.parameters.iter().map(|formal| {

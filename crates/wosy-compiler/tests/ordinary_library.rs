@@ -4719,6 +4719,69 @@ u64(u64,u64) observe"#).replace("incoming = _build(count);", "incoming = _route(
     verify_entire_indexed_tree_result(&source_text, "-branch-forward");
 }
 
+#[test]
+fn fixed_view_scalar_domain_uses_exact_ranges_not_expression_depth_or_backing_capacity_budgets() {
+    let bytes = std::iter::once("65").chain(std::iter::repeat_n("66", 256)).collect::<Vec<_>>().join(", ");
+    let deep = " + 0".repeat(30);
+    let text = format!(r#"%%start
+struct View {{
+    *?u8 bytes;
+    u64 length;
+}}
+View() _produce = fn {{
+    u8[257] payload = [{bytes}];
+    u64 seed = 2;
+    u64 span = seed + 1{deep};
+    {{ .bytes = unsafe {{ &?payload[0] }}; .length = span; }}
+}};
+_choose = overload {{ View() => fn {{ _produce() }}; }};
+u8() observe = fn {{
+    View record = _choose();
+    unsafe {{ core.load<u8>(record.bytes) }}
+}};
+u8 observed = observe();
+%%end"#);
+    let src = source("fixed_view_full_domain", "src/main.w");
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let checked = |text: &str| prepare_scalar_project_with_access(
+            vec![(declarations(&src, text), Vec::new())], vec![src.clone()],
+            ScalarPreparationInputs { target_layout },
+            Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+        ).unwrap_or_else(|failure| panic!("{target_layout:?}: {:?}", failure.diagnostics));
+        let prepared = checked(&text);
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        let ir = emit_scalar_build_project_llvm(&build).expect("an exact finite domain can be proven at any authored depth").to_text();
+        let context = Context::create();
+        let module = context.create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(ir.as_bytes(), "fixed view domain")).unwrap();
+        module.verify().unwrap();
+        use inkwell::values::AnyValue;
+        let producer = module.get_function(&function_with_suffix(&module, "_produce")).unwrap().print_to_string().to_string();
+        let caller_name = function_with_suffix(&module, "observe");
+        let caller = module.get_function(&caller_name).unwrap().print_to_string().to_string();
+        assert!(producer.contains("getelementptr inbounds [257 x i8], ptr %1") && producer.contains("store i8 65"), "{producer}");
+        assert!(caller.contains("fixed_view.backing") && !caller.contains("llvm.memmove") && !caller.contains("llvm.memcpy"), "{caller}");
+        if let Some(dir) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
+            let layout = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+            let ir = ir.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
+            let adapter = format!(r#"
+define i32 @wosy_fixed_view_observe() {{
+    %value = call i8 @{caller_name}()
+    %result = zext i8 %value to i32
+    ret i32 %result
+}}
+"#);
+            std::fs::write(std::path::PathBuf::from(dir).join(format!("{layout}-fixed-view-domain.ll")),
+                format!("{ir}{adapter}")).unwrap();
+        }
+        let overflow = text.replace("u64 seed = 2;", "u64 seed = 18446744073709551615;");
+        let prepared = checked(&overflow);
+        let build = analyze_scalar_build(&prepared);
+        assert!(emit_scalar_build_project_llvm(&build).expect_err("arithmetic overflow has no exact domain")
+            .contains("returned fixed view has no sealed scalar and index domain"));
+    }
+}
+
 fn verify_entire_indexed_tree_result(source_text: &str, qualifier: &str) {
     let src = source("projected_indexed_tree_return", "src/main.w");
     for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
