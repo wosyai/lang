@@ -168,7 +168,7 @@ fn extraction_preserves_complete_ordered_unresolved_declarations_and_borrowed_na
         panic!("literal")
     };
     assert_eq!(fields.len(), 1);
-    assert_eq!(fields[0].name, "value");
+    assert_eq!(fields[0].name.as_ref(), "value");
     let ScalarItem::Function(generic) = &declarations.items[3] else {
         panic!("generic")
     };
