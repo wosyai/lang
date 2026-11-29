@@ -425,8 +425,10 @@ pub(super) fn place_pointer<'ctx, 'module>(
                 if let ScalarType::Struct(id) = element.as_ref() {
                     if portable_formal || (aggregate.plan().private_runtime_copy_fields.is_empty()
                         && aggregate.plan().private_runtime_copy_writes.is_empty()
-                        && aggregate.plan().private_runtime_copy_borrows.is_empty()) {
-                        return Err("private runtime Copy index lacks its signed field plan".into());
+                        && aggregate.plan().private_runtime_copy_borrows.is_empty()
+                        && !nodes.place_ordinal(place).is_some_and(|ordinal|
+                            aggregate.plan().private_runtime_whole_copy_writes.contains(&ordinal))) {
+                        return Err("private runtime Copy index lacks its signed store or field plan".into());
                     }
                     private_runtime_copy_row(state, id)?;
                 } else if signed_runtime_scalar_element(element).is_none() {

@@ -703,6 +703,7 @@ impl<'a> ScalarBuildValidation<'a> {
         let ScalarType::Callable { parameters, outputs } = &function.signature else { return Err(error()); };
         if !reference::aggregate::private_runtime_write_signature(parameters, &outputs.outputs)
             && !reference::aggregate::private_runtime_copy_write_signature(parameters, &outputs.outputs)
+            && !reference::aggregate::private_runtime_whole_copy_signature(parameters, &outputs.outputs)
             && !reference::aggregate::private_runtime_copy_return_signature(parameters, &outputs.outputs) {
             return Err(error());
         }

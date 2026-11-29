@@ -5724,7 +5724,10 @@ fn writable_place_type_in_module(
         inference,
     );
     if matches!(ty, ScalarType::Struct(_) | ScalarType::Array { .. })
-        && !(is_direct_fixed_array_element(place, scope)
+        && !((is_direct_fixed_array_element(place, scope)
+            || (matches!(ty, ScalarType::Struct(_))
+                && matches!(place, ScalarPlace::Index { base, .. } if
+                    inference.allows_private_runtime_write_candidate(base.as_ref()))))
             && copy_policy_with(
                 &ty,
                 &BTreeSet::new(),

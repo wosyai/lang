@@ -100,6 +100,7 @@ pub(crate) struct CallablePointFacts {
     pub(super) private_runtime_relay_projections: HashMap<super::CfgPointId, super::CfgPointId>,
     pub(super) checked_named_scalar_stores: Vec<super::CfgPointId>,
     pub(super) private_runtime_formal_stores: HashMap<super::CfgPointId, OccurrenceOrdinal>,
+    pub(super) private_runtime_formal_whole_copy_stores: HashSet<super::CfgPointId>,
     pub(super) private_runtime_formal_copy_stores: HashMap<super::CfgPointId, (OccurrenceOrdinal, ScalarStructFieldId)>,
     pub(super) private_runtime_formal_copy_borrows: Vec<PrivateCopyFieldBorrow>,
     pub(super) checked_pointee_reads: Vec<super::CfgPointId>,

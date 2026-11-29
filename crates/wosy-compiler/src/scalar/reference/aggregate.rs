@@ -3555,6 +3555,7 @@ pub(crate) struct ClosedBody {
     pub(crate) private_runtime_exclusive_relay: bool,
     pub(crate) private_runtime_reads: HashSet<usize>,
     pub(crate) private_runtime_copy_fields: HashMap<usize, (usize, ScalarStructFieldId)>,
+    pub(crate) private_runtime_whole_copy_writes: HashSet<usize>,
     pub(crate) private_runtime_copy_writes: HashMap<usize, (usize, ScalarStructFieldId)>,
     pub(crate) private_runtime_copy_child_store: bool,
     pub(crate) private_runtime_copy_borrows: HashMap<usize, (usize, ScalarStructFieldId)>,
@@ -10707,6 +10708,14 @@ pub(crate) fn private_runtime_write_signature(parameters: &[ScalarType], outputs
         && (outputs.is_empty() || matches!(outputs, [output] if output.ty == ScalarType::Unit))
 }
 
+pub(crate) fn private_runtime_whole_copy_signature(parameters: &[ScalarType], outputs: &[ScalarOutput]) -> bool {
+    matches!(parameters, [ScalarType::CheckedReference {
+        mutability: ScalarReferenceMutability::Mutable, inner,
+    }, ScalarType::U64, ScalarType::Struct(value)] if matches!(inner.as_ref(),
+        ScalarType::RuntimeArray { element, .. } if matches!(element.as_ref(), ScalarType::Struct(actual) if actual == value)))
+        && (outputs.is_empty() || matches!(outputs, [output] if output.ty == ScalarType::Unit))
+}
+
 pub(crate) fn private_runtime_copy_write_signature(parameters: &[ScalarType], outputs: &[ScalarOutput]) -> bool {
     matches!(parameters, [ScalarType::CheckedReference {
         mutability: ScalarReferenceMutability::Mutable, inner,
@@ -11459,6 +11468,8 @@ impl ProjectReferenceResults {
             _ => false,
         }) { return None; }
         Some(ClosedBody { private_runtime_access_formal: Some(formal),
+            private_runtime_whole_copy_writes: result.proof_points.private_runtime_formal_whole_copy_stores.iter()
+                .map(|site| stores[site].0).collect(),
             private_runtime_writes: stores.values().map(|occurrence| occurrence.0).collect(),
             private_runtime_copy_writes: copy_stores.iter().map(|(point, (leaf, field))|
                 (leaf.0, (stores[point].0, field.clone()))).collect(),
@@ -11691,7 +11702,8 @@ impl ProjectReferenceResults {
                 let mutable = child_store || exclusive_relay || matches!(routes[&target], PrivateRuntimeAccessRoute::Write(_));
                 let child_return = matches!(routes[&target], PrivateRuntimeAccessRoute::Borrow(_))
                     && private_runtime_copy_return_signature(&signature.parameters, &signature.outputs.outputs);
-                let copy_fields = private_runtime_copy_read_signature(&signature.parameters, &signature.outputs.outputs)
+                let whole_copy = generic_access && private_runtime_whole_copy_signature(&signature.parameters, &signature.outputs.outputs);
+                let copy_fields = whole_copy || private_runtime_copy_read_signature(&signature.parameters, &signature.outputs.outputs)
                     || private_runtime_copy_write_signature(&signature.parameters, &signature.outputs.outputs)
                     || child_store || child_return;
                 // The callee's exact field receipt already authenticated Copy.
@@ -11707,7 +11719,7 @@ impl ProjectReferenceResults {
                     exclusive_runtime_relay_signature(&signature.parameters, &signature.outputs.outputs)
                 } else if mutable {
                     private_runtime_write_signature(&signature.parameters, &signature.outputs.outputs)
-                        || private_runtime_copy_write_signature(&signature.parameters, &signature.outputs.outputs)
+                        || whole_copy || private_runtime_copy_write_signature(&signature.parameters, &signature.outputs.outputs)
                 } else {
                     private_runtime_read_signature(&signature.parameters, &signature.outputs.outputs)
                         || private_runtime_copy_read_signature(&signature.parameters, &signature.outputs.outputs)
@@ -11735,7 +11747,9 @@ impl ProjectReferenceResults {
                         let parameter = signature.parameters.get(slot)?;
                         let plain = exact_call_argument_head(sites, ordinal, slot, parameter, point, call_site.scope)?;
                         let next = argument_points.get(slot + 1).copied().unwrap_or(call);
-                        if !exact_pure_call_companion(&point.kind, plain) { return None; }
+                        if !exact_pure_call_companion(&point.kind, plain)
+                            || (whole_copy && slot == 2 && !matches!(plain, Some(PlainNameIdentity::Lexical(_))))
+                        { return None; }
                         if point.successors.as_slice() != [next] {
                             // A scalar enum actual can consume its own exact
                             // lexical binding between the read and next actual.
