@@ -118,6 +118,7 @@ pub(crate) struct CheckedIndexedAlternatives {
     arms: BTreeMap<CfgPointId, EmittableIndexedCheckedResult>,
     pub(crate) places: BTreeMap<usize, CfgPointId>,
     pub(crate) addresses: BTreeSet<usize>,
+    pub(crate) enclosing_choices: BTreeSet<usize>,
     pub(crate) nulls: BTreeSet<usize>,
 }
 
@@ -851,7 +852,7 @@ impl<'a> ProjectedExtents<'a> {
     ) -> Option<(BTreeSet<usize>, CfgPointId)> {
         use CfgPointKind as K;
         let mut by_occurrence = BTreeSet::new();
-        let output = self.authenticated_checked_return_leaves(ordinal, |value, origins| {
+        let output = self.authenticated_checked_return_leaves(ordinal, |_| {}, |value, origins| {
             let point = value.id;
             if !matches!(value.kind, K::Call { output: 0, .. }) || !by_occurrence.insert(*allowed.get(&point)?) {
                 return None;
@@ -875,7 +876,7 @@ impl<'a> ProjectedExtents<'a> {
     // exactly one leaf actually executed on every normal return. Neither a
     // type-compatible but unrelated loan nor an unvisited arm is evidence.
     fn authenticated_checked_return_leaves(
-        &self, ordinal: OccurrenceOrdinal,
+        &self, ordinal: OccurrenceOrdinal, mut choice: impl FnMut(CfgPointId),
         mut terminal: impl FnMut(&ReferenceFlowPoint, &mut BTreeSet<crate::scalar::ReferenceOriginId>) -> Option<()>,
     ) -> Option<CfgPointId> {
         use CfgPointKind as K;
@@ -894,13 +895,16 @@ impl<'a> ProjectedExtents<'a> {
             if !seen.insert(point) { continue; }
             let value = self.cfg.points.get(point.0)?;
             match value.kind {
-                K::ConditionalOutput { then_point, else_point } if then_point < point && else_point < point =>
-                    work.extend([then_point, else_point]),
+                K::ConditionalOutput { then_point, else_point } if then_point < point && else_point < point => {
+                    choice(point);
+                    work.extend([then_point, else_point]);
+                }
                 K::Join => {
                     let entries = &self.facts.checked_join_values;
                     let index = entries.binary_search_by_key(&point, |&(join, _)| join).ok()?;
                     let [Some(then_point), Some(else_point)] = entries[index].1 else { return None; };
                     if then_point >= point || else_point >= point || then_point == else_point { return None; }
+                    choice(point);
                     work.extend([then_point, else_point]);
                 }
                 K::ReturnOutput { output: 0, value_point, checked: true } if value_point < point => {
@@ -1796,7 +1800,8 @@ impl<'a> ProjectedExtents<'a> {
         let mut places = BTreeMap::new();
         let mut addresses = BTreeSet::new();
         let mut nulls = BTreeSet::new();
-        let output = self.authenticated_checked_return_leaves(ordinal, |point, origins| {
+        let mut choices = BTreeSet::new();
+        let output = self.authenticated_checked_return_leaves(ordinal, |at| { choices.insert(at); }, |point, origins| {
             if let Some(null) = self.facts.indexed_result_nulls.get(&point.id) {
                 let possible = point.possible_origins.as_ref()?;
                 let &origin = possible.first()?;
@@ -1821,8 +1826,13 @@ impl<'a> ProjectedExtents<'a> {
             origins.insert(origin);
             Some(())
         })?;
-        (!arms.is_empty() && (arms.len() > 1 || !nulls.is_empty()))
-            .then_some(CheckedIndexedAlternatives { ordinal: ordinal.0, output, arms, places, addresses, nulls })
+        if arms.is_empty() || (arms.len() == 1 && nulls.is_empty()) { return None; }
+        // A nested choice is a view of a selected child as well. Owning
+        // arrays built in its containing block still retire at that exact
+        // lexical end; they do not escape with the checked address.
+        let enclosing_choices = self.facts.evaluations.iter().filter_map(|(occurrence, point)|
+            choices.contains(point).then_some(occurrence.0)).collect();
+        Some(CheckedIndexedAlternatives { ordinal: ordinal.0, output, arms, places, addresses, enclosing_choices, nulls })
     }
 
     pub(in crate::scalar) fn closed_indexed_checked_alternatives(

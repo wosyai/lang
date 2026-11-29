@@ -4529,6 +4529,18 @@ fn checked_projected_reference_that_allocates_only_in_the_nonnull_arm() {
 }
 
 #[test]
+fn checked_projected_reference_nested_choice_ends_at_its_actual_enclosing_owner_scope() {
+    let base = include_str!("fixtures/projected-owner-returned-indexed-reference.w");
+    let input = base
+        .replace("u64(u64) factory", "u64(u64) alternate_factory = fn(index) { index + 100 };\nu64(u64) factory")
+        .replace("sibling = [factory;", "sibling = [alternate_factory;")
+        .replace("_make = fn(count,index) {\n", "_make = fn(count,index) {\n    if (index == count) { null } else {\n")
+        .replace("&root[0].tips[0].payload[index]\n",
+            "if (index == 0) { &root[0].tips[0].payload[index] } else { &root[0].tips[1].payload[index] }\n    }\n");
+    verify_indexed_checked_result_artifact(&input, false, "arm-local-null-nested-");
+}
+
+#[test]
 fn checked_projected_reference_cleans_distinct_lexical_owner_trees_in_both_arms() {
     let base = include_str!("fixtures/projected-owner-returned-indexed-reference.w");
     let (head, body) = base.split_once("_make = fn(count,index) {\n").unwrap();
@@ -6655,7 +6667,7 @@ fn verify_indexed_checked_result_artifact(source_text: &str, branch: bool, artif
         };
         assert_eq!(producer.matches("call ptr @__wosy_core_alloc(").count(), if artifact == "arm-local-choices-" { 8 } else if branch { 5 } else { 4 }, "{producer}");
         assert_eq!(producer.matches("call void @__wosy_core_free(").count(),
-            if artifact == "arm-local-choices-" { 6 } else if artifact.starts_with("direct-join-") || artifact.starts_with("checked-generic-null-") { 4 } else { 3 }, "{producer}");
+            if artifact == "arm-local-choices-" { 6 } else if artifact.starts_with("direct-join-") || artifact.starts_with("checked-generic-null-") || artifact == "arm-local-null-nested-" { 4 } else { 3 }, "{producer}");
         assert_eq!(caller.matches("call void @__wosy_core_free(ptr %checked_backing_base)").count(), 1, "{caller}");
         if artifact == "checked-generic-null-forward-" {
             for relay in ["_first8", "_first_bool", "_forward8", "_forward_bool"] {
