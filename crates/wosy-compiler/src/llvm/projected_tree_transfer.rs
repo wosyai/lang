@@ -67,9 +67,12 @@ fn write_mapped_tree_records<'ctx>(
         if !seen.insert(actual) { return Err("mapped indexed tree duplicated a physical receipt".into()); }
         let row = pairs.get(actual).ok_or("mapped indexed tree synthesized a physical receipt")?;
         Ok((row.pair.backing(), row.pair.extent(), row.live))
-    }).collect::<Result<Vec<_>, String>>()?;
+    });
+    // Build rejects malformed mappings without publishing IR. Stream
+    // records instead of staging a second host-side descriptor.
+    write_tree_raw_records(context, state, storage, projection.conditional, records)?;
     if seen.len() != pairs.len() { return Err("mapped indexed tree discarded a physical receipt".into()); }
-    write_tree_raw_records(context, state, storage, projection.conditional, records)
+    Ok(())
 }
 
 fn write_tree_records<'ctx>(
@@ -77,15 +80,17 @@ fn write_tree_records<'ctx>(
     conditional: bool, pairs: Vec<super::projected_owner::IndexedTreeRecord<'ctx>>,
 ) -> Result<(), String> {
     write_tree_raw_records(context, state, storage, conditional,
-        pairs.into_iter().map(|row| (row.pair.backing(), row.pair.extent(), row.live)))
+        pairs.into_iter().map(|row| Ok((row.pair.backing(), row.pair.extent(), row.live))))
 }
 
 fn write_tree_raw_records<'ctx>(
     context: &'ctx Context, state: &EmitState<'ctx, '_>, storage: PointerValue<'ctx>,
-    conditional: bool, pairs: impl IntoIterator<Item = (PointerValue<'ctx>, IntValue<'ctx>, IntValue<'ctx>)>,
+    conditional: bool,
+    pairs: impl IntoIterator<Item = Result<(PointerValue<'ctx>, IntValue<'ctx>, IntValue<'ctx>), String>>,
 ) -> Result<(), String> {
     let element = record_type(context, conditional);
-    for (index, (backing, extent, live)) in pairs.into_iter().enumerate() {
+    for (index, pair) in pairs.into_iter().enumerate() {
+        let (backing, extent, live) = pair?;
         let record = state.builder.build_insert_value(element.get_undef(), backing, 0, "tree_backing")
             .map_err(builder_error)?.into_struct_value();
         let record = state.builder.build_insert_value(record, extent, 1, "tree_extent")
@@ -327,7 +332,6 @@ pub(super) fn exact_forwarded_roots<'ctx>(
 #[cfg(test)]
 mod layout_tests {
     use super::*;
-    use inkwell::types::AnyType;
 
     #[test]
     fn indexed_tree_sidecars_use_the_actual_target_domain_not_u32_count() {
