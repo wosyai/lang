@@ -29,7 +29,7 @@ jobs:
           $records = @{
             'qualify.ps1' = '1896f477b42e4502a86b78fcaad457ce3e84d4567eb3ef9ed8f264589cfe1ad7'
             'installed-source.patch' = '33e807ba8956cd1d7352cbe3b3530da486f11d60a2aff95dee504580ceffd253'
-            'wosy-win-init-native-validation.ps1' = '2a25d0634ebe912e3a4d1cc2e6db3a6efcb6fdee3bb8e0274dba3967e107c5a9'
+            'wosy-win-init-native-validation.ps1' = 'e2046146710e6faca5f05506e595ba4e05ed1314414ce4770d4aac2bddedf79c'
           }
           foreach ($item in $records.GetEnumerator()) {
             if ((Get-FileHash -LiteralPath (Join-Path $sealed $item.Key)).Hash -ne $item.Value) {
