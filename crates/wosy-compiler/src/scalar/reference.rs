@@ -6807,6 +6807,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         concrete, .. }, ..
                 } if matches!(concrete, ConcreteCallSelection::Declaration)
                     || matches!(concrete, ConcreteCallSelection::Overload(selection) if selection.substitutions.is_empty()))
+                    || matches!(&self.cfg.points[point.0].kind, CfgPointKind::Call {
+                        output: 0, target: ResolvedCallTarget::LocalCallable(_), ..
+                    })
             }) {
                 self.proof_points.indexed_tree_call_receivers.insert(id.clone(),
                     (point, primary_ordinal, receiver.ty.clone()));
@@ -15796,6 +15799,8 @@ pub(super) struct FunctionCallSites {
 }
 
 impl FunctionCallSites {
+    pub(super) fn has_declared_unsafe_calls(&self) -> bool { !self.declared_unsafe_calls.is_empty() }
+
     pub(super) fn prepared_module_value_dependencies(&self) -> impl Iterator<Item = &SourceSpan> {
         let resolved = match &self.plain_names {
             PlainNameFacts::Prepared(values) => Some(values),

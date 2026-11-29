@@ -36,6 +36,10 @@ impl PreparedAnonymousCallable {
 
     pub(crate) fn projected(&self) -> Option<control::ClosedProjectedOwner> { self.projected.clone() }
 
+    pub(crate) fn indexed_tree_shape(&self) -> Option<&control::projected_tree::IndexedTreeShape> {
+        self.projected.as_ref()?.result_tree_shape()
+    }
+
     pub(crate) fn cfg(&self) -> &ScalarReferenceCfg {
         self.results.reference_cfg(0, 0, None).expect("isolated callable CFG")
     }
@@ -56,13 +60,31 @@ pub(super) fn closed_scalar_signature(ty: &ScalarType) -> bool {
     matches!(outputs.outputs.as_slice(), [ScalarOutput { ty, .. }] if scalar(ty)) && parameters.iter().all(scalar)
 }
 
+pub(crate) fn inline_tree_signature(ty: &ScalarType) -> bool {
+    let ScalarType::Callable { parameters, outputs } = ty else { return false; };
+    parameters.iter().all(scalar)
+        && matches!(outputs.outputs.as_slice(), [output] if matches!(&output.ty,
+            ScalarType::RuntimeArray { element, .. } if matches!(element.as_ref(), ScalarType::Struct(_) | ScalarType::Named { .. })))
+}
+
+pub(crate) fn same_inline_tree_signature(left: &ScalarType, right: &ScalarType) -> bool {
+    inline_tree_signature(left) && inline_tree_signature(right)
+        && scalar_type_identity(left) == scalar_type_identity(right)
+}
+
+pub(super) fn inline_fixed_signature(ty: &ScalarType) -> bool {
+    closed_scalar_signature(ty) || inline_tree_signature(ty)
+}
+
 pub(super) fn candidate_fixed_elements(binding: &ScalarBinding) -> Option<&[ScalarExpression]> {
     if binding.receivers.len() != 1 || binding.fallible_assignment.is_some() || binding.is_allocation { return None; }
     let ScalarType::Array { element, length, .. } = &binding.declared_type else { return None; };
     let ScalarExpression::ArrayLiteral { elements, .. } = &binding.value else { return None; };
-    if !closed_scalar_signature(element) || *length != elements.len() as u64
+    if !inline_fixed_signature(element) || *length != elements.len() as u64
         || !elements.iter().any(|item| matches!(item, ScalarExpression::AnonymousCallable { .. }))
-        || !elements.iter().all(|item| matches!(item, ScalarExpression::AnonymousCallable { .. } | ScalarExpression::Name { .. }))
+    { return None; }
+    if !elements.iter().all(|item| matches!(item, ScalarExpression::AnonymousCallable { .. })
+        || (closed_scalar_signature(element) && matches!(item, ScalarExpression::Name { .. })))
     { return None; }
     Some(elements)
 }
@@ -263,6 +285,27 @@ pub(super) fn collect_prepared_generated_callables(
     Ok(arms)
 }
 
+fn indexed_tree_factories(module: &ScalarModule, body: &ScalarBlock) -> IsolatedDependencies {
+    let wanted: HashSet<_> = body.items.iter().filter_map(|item| {
+        let ScalarBlockItem::LocalBinding(binding) = item else { return None; };
+        if !matches!(binding.declared_type, ScalarType::RuntimeArray { .. }) { return None; }
+        let ScalarExpression::GeneratedArray { factory, .. } = &binding.value else { return None; };
+        let ScalarExpression::Name { name, .. } = factory.as_ref() else { return None; };
+        Some(name.as_str())
+    }).collect();
+    let mut result = IsolatedDependencies::default();
+    for item in &module.items {
+        let ScalarItem::Function(function) = item else { continue; };
+        if wanted.contains(function.name.as_str()) && function.generic_parameters.is_empty()
+            && function.overload_arms.is_empty() && !function.body.unsafe_context && closed_scalar_signature(&function.signature)
+        {
+            result.factories.insert(SourceSpan::new(module.source.clone(), function.name_span));
+            result.same_source.push(item.clone());
+        }
+    }
+    result
+}
+
 pub(super) fn collect_prepared_inline_arms(
     outer: &PreparedScalarProject,
 ) -> Result<BTreeMap<PreparedInlineOwner, PreparedAnonymousCallable>, Vec<Diagnostic>> {
@@ -293,12 +336,14 @@ pub(super) fn collect_prepared_inline_arms(
                     let ScalarExpression::AnonymousCallable { body, .. } = value else { unreachable!() };
                     // Standard projected allocation is prepared from an actual
                     // root declaration. Other scalar arms need no layout context.
-                    let has_owner = body.items.iter().any(|item| matches!(item,
+                    let owning_tree = inline_tree_signature(element);
+                    let has_owner = owning_tree || body.items.iter().any(|item| matches!(item,
                         ScalarBlockItem::LocalBinding(binding) if binding.is_allocation
                             && matches!(binding.declared_type, ScalarType::RuntimeArray { .. })));
                     let arm = check_isolated_arm_with_declarations(source, value.clone(), element.as_ref().clone(),
                         target, None, if has_owner { &actual.structs } else { &[] },
-                        if has_owner { outer.checked_access() } else { None })?;
+                        if has_owner { outer.checked_access() } else { None },
+                        if owning_tree { indexed_tree_factories(actual, body) } else { Default::default() })?;
                     if arms.insert(key, arm).is_some() {
                         return Err(vec![arm_diagnostic(source, expression_span(value), "duplicate prepared inline callable element")]);
                     }
@@ -307,6 +352,49 @@ pub(super) fn collect_prepared_inline_arms(
         }
     }
     Ok(arms)
+}
+
+pub(super) type InlineTreeCalls = BTreeMap<reference::aggregate::BodyKey, InlineTreeBody>;
+
+pub(super) struct InlineTreeBody {
+    pub(super) calls: BTreeMap<usize, control::projected_tree::IndexedTreeShape>,
+    pub(super) table_operations: BTreeSet<usize>,
+}
+
+pub(super) fn collect_prepared_inline_tree_calls(
+    outer: &PreparedScalarProject,
+    arms: &BTreeMap<PreparedInlineOwner, PreparedAnonymousCallable>,
+) -> Result<InlineTreeCalls, Vec<Diagnostic>> {
+    let mut tables = BTreeMap::<(usize, usize), HashMap<ByteSpan, (&control::projected_tree::IndexedTreeShape, usize)>>::new();
+    for (owner, arm) in arms {
+        let Some(shape) = arm.indexed_tree_shape() else { continue; };
+        let row = &outer.project().modules[owner.module];
+        let missing = || vec![arm_diagnostic(&row.source, arm.function().span, "missing exact indexed tree table binding")];
+        let Some(ScalarItem::Function(function)) = row.items.get(owner.item) else { return Err(missing()); };
+        let Some(ScalarBlockItem::LocalBinding(binding)) = function.body.items.get(owner.binding) else { return Err(missing()); };
+        let shapes = tables.entry((owner.module, owner.item)).or_default();
+        let existing = shapes.entry(binding.name_span).or_insert((shape, 0));
+        let ScalarType::Array { length, .. } = &binding.declared_type else { return Err(missing()); };
+        if u64::try_from(owner.rank).ok().is_none_or(|rank| rank >= *length)
+            || shape != existing.0 || owner.rank != existing.1
+        {
+            return Err(vec![arm_diagnostic(&row.source, binding.span, "inline indexed tree alternatives do not have one exact receipt ABI")]);
+        }
+        existing.1 += 1;
+    }
+    let mut selected = BTreeMap::new();
+    for ((module, item), tables) in tables {
+        let row = &outer.project().modules[module];
+        let ScalarItem::Function(function) = &row.items[item] else { unreachable!("proved indexed tree table owner") };
+        let open = || vec![arm_diagnostic(&row.source, function.span, "inline owning callable table has an unclosed use")];
+        let nodes = outer.bind_callable_body_call_nodes(module, item, None, &function.body).map_err(|_| open())?;
+        let keys = tables.keys().copied().collect();
+        let (calls, table_operations) = nodes.inline_tree_selected_calls(&function.body, &keys).ok_or_else(open)?;
+        let shaped = calls.into_iter().map(|(call, table)| Ok((call, tables.get(&table).ok_or_else(open)?.0.clone())))
+            .collect::<Result<_, Vec<Diagnostic>>>()?;
+        selected.insert((module, item, None), InlineTreeBody { calls: shaped, table_operations });
+    }
+    Ok(selected)
 }
 
 fn diagnostic(source: &SourceIdentity, at: &CstNode, message: &str) -> Diagnostic {
@@ -341,7 +429,8 @@ fn declaration_context(array: &CstNode) -> Option<(CstNode, CstNode, ScalarType,
     let ScalarType::Array { element, length, .. } = ty else { return None; };
     let ScalarType::Callable { parameters, outputs } = element.as_ref() else { return None; };
     let [output] = outputs.outputs.as_slice() else { return None; };
-    (scalar(&output.ty) && parameters.iter().all(scalar)).then_some((owner, binding, *element, length))
+    (parameters.iter().all(scalar) && (scalar(&output.ty) || inline_tree_signature(element.as_ref())))
+        .then_some((owner, binding, *element, length))
 }
 
 fn prepare_anonymous_pool(
@@ -454,13 +543,14 @@ fn check_isolated_arm_with_capture(
     source: &SourceIdentity, expression: ScalarExpression, signature: ScalarType,
     target: ScalarTargetLayout, capture: Option<&(String, ByteSpan)>,
 ) -> Result<PreparedAnonymousCallable, Vec<Diagnostic>> {
-    check_isolated_arm_with_declarations(source, expression, signature, target, capture, &[], None)
+    check_isolated_arm_with_declarations(source, expression, signature, target, capture, &[], None, Default::default())
 }
 
 fn check_isolated_arm_with_declarations(
     source: &SourceIdentity, expression: ScalarExpression, mut signature: ScalarType,
     target: ScalarTargetLayout, capture: Option<&(String, ByteSpan)>,
     structs: &[ScalarStruct], access: Option<&static_calls::CheckedAccessDeclarations>,
+    dependencies: IsolatedDependencies,
 ) -> Result<PreparedAnonymousCallable, Vec<Diagnostic>> {
     let ScalarType::Callable { parameters: inputs, outputs } = &mut signature else { unreachable!("sealed scalar signature") };
     let ScalarExpression::AnonymousCallable { parameters: mut authored, body, span } = expression
@@ -492,7 +582,7 @@ fn check_isolated_arm_with_declarations(
             raw_indexed_array_roots: Default::default(),
         },
     };
-    check_isolated_definition(source, arm, target, structs, access, false, Default::default(), &|_, _| None)
+    check_isolated_definition(source, arm, target, structs, access, false, dependencies, &|_, _| None)
 }
 
 // The LLVM reservation supplies an exact resolved declaration and selected
@@ -530,6 +620,7 @@ struct IsolatedDependencies {
     other: Vec<ScalarModule>,
     calls: HashSet<SourceSpan>,
     generic_declarations: HashSet<SourceSpan>,
+    factories: HashSet<SourceSpan>,
 }
 
 // Use only real, immutable callable declarations selected by the actual
@@ -612,36 +703,51 @@ fn check_isolated_definition(
         .map_err(|error| error.diagnostics.clone())?;
     let checked = analyze_scalar_build(&prepared);
     if !checked.diagnostics().is_empty() { return Err(checked.diagnostics().to_vec()); }
+    for (item, function) in prepared.project().modules[0].items.iter().enumerate().filter_map(|(item, entry)|
+        if let ScalarItem::Function(function) = entry { Some((item, function)) } else { None })
+    {
+        if dependencies.factories.contains(&SourceSpan::new(source.clone(), function.name_span))
+            && !checked.reference_cfg(0, item, None).is_some_and(|cfg| crate::llvm::closed_scalar_target(function, cfg))
+        {
+            return Err(vec![arm_diagnostic(source, span, "inline owning callable requires a pure exact named array factory")]);
+        }
+    }
     let cfg = checked.reference_cfg(0, 0, None).expect("ordinary callable CFG");
     let ScalarItem::Function(arm) = &prepared.project().modules[0].items[0] else { unreachable!() };
     let nodes = prepared.bind_callable_body_call_nodes(0, 0, None, &arm.body)
         .map_err(|_| vec![arm_diagnostic(source, span, "missing typed anonymous body")])?;
     let mut required_specializations = BTreeSet::new();
+    let tree = inline_tree_signature(&arm.signature);
     let projected = match (access, prepared.checked_access()) {
         (Some(outer), Some(inner)) if outer.source == inner.source && outer.non_null == inner.non_null
             && outer.in_extent == inner.in_extent => {
-                let calls = cfg.points.iter().filter_map(|point| {
-                    let CfgPointKind::Call { output: 0,
-                        expression: ScalarExpression::Call { type_arguments, .. },
-                        target: ResolvedCallTarget::ModuleCallable {
-                            source, declaration_span, concrete: ConcreteCallSelection::Declaration,
-                        }, .. } = &point.kind else { return None; };
-                    let site = SourceSpan::new(source.clone(), *declaration_span);
-                    if dependencies.calls.contains(&site) && type_arguments.is_empty() { return Some(point.id); }
-                    if dependencies.generic_declarations.contains(&site) {
-                        let symbol = resolve_specialization(&site, type_arguments)?;
-                        required_specializations.insert(symbol);
-                        return Some(point.id);
-                    }
-                    None
-                }).collect();
-                checked.closed_projected_owner_with_calls(0, 0, None, &nodes, &calls)
+                if tree {
+                    checked.closed_inline_tree_result()
+                } else {
+                    let calls = cfg.points.iter().filter_map(|point| {
+                        let CfgPointKind::Call { output: 0,
+                            expression: ScalarExpression::Call { type_arguments, .. },
+                            target: ResolvedCallTarget::ModuleCallable {
+                                source, declaration_span, concrete: ConcreteCallSelection::Declaration,
+                            }, .. } = &point.kind else { return None; };
+                        let site = SourceSpan::new(source.clone(), *declaration_span);
+                        if dependencies.calls.contains(&site) && type_arguments.is_empty() { return Some(point.id); }
+                        if dependencies.generic_declarations.contains(&site) {
+                            let symbol = resolve_specialization(&site, type_arguments)?;
+                            required_specializations.insert(symbol);
+                            return Some(point.id);
+                        }
+                        None
+                    }).collect();
+                    checked.closed_projected_owner_with_calls(0, 0, None, &nodes, &calls)
+                }
             },
         _ => None,
     };
-    if projected.is_none() && (require_projection
+    if projected.is_none() && (tree || require_projection
         || (!crate::llvm::closed_scalar_target(arm, cfg) && !closed_anonymous_scalar_locals(arm, cfg))) {
-        return Err(vec![arm_diagnostic(source, span, "inline callable pool admits only closed scalar computation")]);
+        return Err(vec![arm_diagnostic(source, span, if tree { "inline callable did not prove its exact indexed tree result" }
+            else { "inline callable pool admits only closed scalar computation" })]);
     }
     let results = checked.into_reference_results();
     Ok(PreparedAnonymousCallable { prepared, results, projected, required_specializations })

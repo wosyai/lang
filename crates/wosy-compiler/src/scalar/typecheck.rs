@@ -4756,7 +4756,7 @@ fn check_expression_type_in_module_expected(
     }
     if let ScalarExpression::AnonymousCallable { .. } = expression {
         if inference.is_nominated_inline_element(expression) {
-            if let Some(signature) = expected.filter(|ty| super::anonymous_callable::closed_scalar_signature(ty)) {
+            if let Some(signature) = expected.filter(|ty| super::anonymous_callable::inline_fixed_signature(ty)) {
                 return signature.clone();
             }
         }

@@ -923,6 +923,7 @@ impl<'a> ProjectedExtents<'a> {
         &self, selected: &BTreeMap<usize, &super::projected_tree::IndexedTreeShape>,
         formals: &BTreeMap<usize, super::projected_tree::IndexedTreeShape>,
         root_block: usize, handoff: Option<(OccurrenceOrdinal, CfgPointId)>,
+        table_operations: &BTreeSet<usize>,
     ) -> Option<ClosedProjectedOwner> {
         use CfgPointKind as K;
         use super::projected_tree::{IndexedTreeHandoff, IndexedTreeHandoffLane, IndexedTreeInput, IndexedTreeInputKey, IndexedTreeInputOrigin};
@@ -1358,10 +1359,13 @@ impl<'a> ProjectedExtents<'a> {
             self.facts.indexed_owner_accesses.get(&access.point)
                 .filter(|site| site.write).map(|_| access.point)
         }).collect();
+        let table_points: BTreeSet<_> = table_operations.iter().filter_map(|&ordinal|
+            self.facts.evaluations.get(&OccurrenceOrdinal(ordinal)).copied()).collect();
         if self.cfg.points.iter().any(|point| match &point.kind {
             K::Call { .. } => !call_points.contains(&point.id),
             K::Borrow { .. } => !loans.issuances.contains_key(&point.id) && !release_addresses.contains(&point.id),
-            K::ReadPlace { candidates, .. } => !candidates.is_empty() && !read_points.contains(&point.id),
+            K::ReadPlace { candidates, .. } => !candidates.is_empty() && !read_points.contains(&point.id)
+                && !table_points.contains(&point.id),
             K::AssignThrough { .. } => !writes.contains(&point.id),
             K::Move { .. } => !moved.contains(&point.id),
             K::Release { .. } => !release_points.contains(&point.id) && !indexed_release_points.contains(&point.id),
@@ -1370,8 +1374,9 @@ impl<'a> ProjectedExtents<'a> {
             | K::Invalidate { .. } | K::ReborrowThrough { .. } => true,
             K::Read { binding } => by_owner.contains_key(binding) && !transfer_reads.contains(&point.id),
             K::ReturnOutput { checked, .. } => *checked,
+            K::Evaluate(ScalarExpression::AnonymousCallable { .. }) => !table_points.contains(&point.id),
             K::Evaluate(ScalarExpression::RawAddress { .. } | ScalarExpression::GeneratedArray { .. }
-                | ScalarExpression::IndexedInvoke { .. } | ScalarExpression::AnonymousCallable { .. }) => true,
+                | ScalarExpression::IndexedInvoke { .. }) => true,
             _ => false,
         }) { return None; }
         let leaving = self.facts.scope_exit_bindings.as_ref()?;

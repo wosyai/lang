@@ -117,6 +117,7 @@ pub struct PreparedScalarProject {
     root_array_uses: reference::ClosedRootArrayUses,
     generated_callables: BTreeMap<super::anonymous_callable::PreparedInlineOwner, super::anonymous_callable::PreparedGeneratedCallable>,
     inline_arms: BTreeMap<super::anonymous_callable::PreparedInlineOwner, super::anonymous_callable::PreparedAnonymousCallable>,
+    inline_tree_calls: super::anonymous_callable::InlineTreeCalls,
 }
 
 pub(crate) struct CheckedAccessDeclarations {
@@ -336,7 +337,7 @@ impl PreparedScalarProject {
                 kind: ProjectPreparationRejectionKind::StaticLookup(calls),
             });
         }
-        let mut prepared = Self { project, calls, checked_access, require_release_checked_access, inline_arms: BTreeMap::new(), generated_callables: BTreeMap::new(), root_array_uses: Default::default() };
+        let mut prepared = Self { project, calls, checked_access, require_release_checked_access, inline_arms: BTreeMap::new(), inline_tree_calls: BTreeMap::new(), generated_callables: BTreeMap::new(), root_array_uses: Default::default() };
         if inline_count != 0 {
             if isolated_anonymous_arm.is_some() {
                 return Err(ScalarProjectPreparationRejection::extraction_or_typing(ScalarProjectValidation {
@@ -357,6 +358,12 @@ impl PreparedScalarProject {
                         project: prepared.project, diagnostics,
                     }));
                 }
+            };
+            prepared.inline_tree_calls = match super::anonymous_callable::collect_prepared_inline_tree_calls(&prepared, &arms) {
+                Ok(calls) => calls,
+                Err(diagnostics) => return Err(ScalarProjectPreparationRejection::extraction_or_typing(ScalarProjectValidation {
+                    project: prepared.project, diagnostics,
+                })),
             };
             prepared.inline_arms = arms;
         }
@@ -521,7 +528,7 @@ impl PreparedScalarProject {
         }
         let results = reference::analyze_project_references_with_call_points(&self.project.modules, &self.calls,
             reference::ReferenceCapture { call_points: false, private_runtime_reads: true, ..Default::default() });
-        let (_, pending_errors) = results.finalize_private_runtime_reads(&self.project, &self.calls, true, false, &BTreeMap::new());
+        let (_, pending_errors) = results.finalize_private_runtime_reads(&self.project, &self.calls, true, false, &BTreeMap::new(), &BTreeMap::new());
         let mut errors = results.install(&mut self.project.modules);
         errors.extend(pending_errors);
         ScalarProjectValidation {
@@ -690,6 +697,23 @@ impl<'a> ScalarBuildValidation<'a> {
             .ok_or_else(|| "missing checked concrete runtime writer".into())
     }
 
+    pub(super) fn closed_inline_tree_result(&self) -> Option<control::ClosedProjectedOwner> {
+        let ScalarItem::Function(function) = self.prepared.project.modules.first()?.items.first()? else { return None; };
+        if !function.name.is_empty() || function.body.unsafe_context || !self.diagnostics.is_empty() {
+            return None;
+        }
+        let ScalarType::Callable { outputs, .. } = &function.signature else { return None; };
+        let [output] = outputs.outputs.as_slice() else { return None; };
+        let ScalarType::RuntimeArray { element, .. } = &output.ty else { return None; };
+        let sites = self.prepared.calls.function_body(0, 0, None)?;
+        if sites.has_declared_unsafe_calls() { return None; }
+        let mut returned = sites.structure.blocks.get(sites.structure.root.0)?.final_outputs();
+        let exact = returned.next().filter(|output| output.output == 0)?;
+        if returned.next().is_some() { return None; }
+        self.results.projected_array_extents(0, 0, None)?
+            .closed_indexed_tree_return(&BTreeMap::new(), exact.expression, element)
+    }
+
     pub(crate) fn concrete_indexed_tree_receiver(
         &self, key: crate::scalar::reference::aggregate::BodyKey,
         substitutions: &BTreeMap<String, ScalarType>,
@@ -848,7 +872,7 @@ impl<'a> ScalarBuildValidation<'a> {
                 }
             }
         }
-        let (plans, errors) = results.finalize_private_runtime_reads(&prepared.project, &prepared.calls, true, true, &producers);
+        let (plans, errors) = results.finalize_private_runtime_reads(&prepared.project, &prepared.calls, true, true, &producers, &prepared.inline_tree_calls);
         if !results.errors().is_empty() || !errors.is_empty() || !plans.generic_tree_receivers.is_empty() {
             let first = results.errors().iter().chain(&errors).next().map(ReferenceAnalysisError::diagnostic);
             return Err(format!("{}: {}", error(), first.as_ref()
@@ -1174,8 +1198,29 @@ fn analyze_scalar_build_mode(
         instances.iter().map(|(args, body)| (args.clone(), body.plan.projected_tree.as_ref()
             .expect("concrete producer tree").clone())).collect())).collect();
     let (plans, pending_errors) = validation.results.finalize_private_runtime_reads(
-        &prepared.project, &prepared.calls, prepared.checked_access.is_some(), projected_owners, &shapes,
+        &prepared.project, &prepared.calls, prepared.checked_access.is_some(), projected_owners, &shapes, &prepared.inline_tree_calls,
     );
+    for (&body, uses) in &prepared.inline_tree_calls {
+        if let Some(occurrence) = uses.calls.keys().find(|occurrence| !plans.projected.get(&body)
+            .is_some_and(|plan| plan.received_trees.contains_key(occurrence)))
+        {
+            let module = &prepared.project.modules[body.0];
+            let sites = prepared.calls.function_body(body.0, body.1, body.2);
+            let range = sites.and_then(|sites| sites.call_occurrences.iter().find(|call| call.ordinal.0 == *occurrence))
+                .and_then(|call| sites?.sites.get(call.site)).map(|site| site.source_span.range)
+                .unwrap_or_else(|| match &module.items[body.1] {
+                    ScalarItem::Function(function) => function.name_span,
+                    _ => unreachable!("prepared inline callable body"),
+                });
+            let message = "inline owning callable lacks a sealed exact result receiver".to_owned();
+            validation.diagnostics.push(Diagnostic {
+                code: "B0003".into(), severity: crate::DiagnosticSeverity::Error, message: message.clone(),
+                labels: vec![crate::DiagnosticLabel { kind: crate::DiagnosticLabelKind::Primary,
+                    span: SourceSpan::new(module.source.clone(), range), message }],
+                notes: Vec::new(),
+            });
+        }
+    }
     validation.private_runtime_reads = plans;
     validation.diagnostics.extend(pending_errors.iter().map(ReferenceAnalysisError::diagnostic));
     if validation.diagnostics.is_empty() {

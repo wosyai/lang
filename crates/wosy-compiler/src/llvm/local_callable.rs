@@ -4,6 +4,7 @@ use crate::ScalarBinding;
 pub(super) struct LocalCallableSlot<'ctx> {
     storage: PointerValue<'ctx>,
     generated: Option<bool>,
+    tree: bool,
     pub(super) parameters: Vec<ScalarType>,
     pub(super) outputs: crate::ScalarOutputSequence,
 }
@@ -70,6 +71,16 @@ fn same_scalar_signature(left: &ScalarType, right: &ScalarType) -> bool {
                 && left_outputs.outputs[0].ty == right_outputs.outputs[0].ty)
 }
 
+fn tree_signature(ty: &ScalarType) -> Option<(&[ScalarType], &crate::ScalarOutputSequence)> {
+    if !crate::scalar::anonymous_callable::inline_tree_signature(ty) { return None; }
+    let ScalarType::Callable { parameters, outputs } = ty else { return None; };
+    Some((parameters, outputs))
+}
+
+fn same_fixed_signature(left: &ScalarType, right: &ScalarType) -> bool {
+    same_scalar_signature(left, right) || crate::scalar::anonymous_callable::same_inline_tree_signature(left, right)
+}
+
 fn array_binding<'a>(
     state: &EmitState<'_, '_>, binding: &'a ScalarBinding,
 ) -> Result<(&'a crate::scalar::ScalarOutputReceiver, &'a ScalarType, u32), String> {
@@ -79,9 +90,9 @@ fn array_binding<'a>(
     let [receiver] = binding.receivers.as_slice() else { return Err("fixed callable array requires one receiver".into()); };
     if !state.prepared_render || !state.require_release_checked_access || binding.is_allocation
         || binding.fallible_assignment.is_some() || !array_element(&receiver.ty)
-            .is_some_and(|(ty, actual)| actual == length && same_scalar_signature(ty, element))
+            .is_some_and(|(ty, actual)| actual == length && same_fixed_signature(ty, element))
         || state.body_call_nodes.and_then(|nodes| nodes.binding_position(binding)).is_none()
-        || scalar_only_signature(element).is_none()
+        || (scalar_only_signature(element).is_none() && tree_signature(element).is_none())
     {
         return Err("fixed callable array requires a prepared lexical scalar-only declaration".into());
     }
@@ -126,7 +137,7 @@ fn selected_pointer<'ctx, 'module>(
     let selected = selected_array(state, place).ok_or("fixed callable element lacks its lexical array")?;
     if !matches!(base.as_ref(), crate::ScalarPlace::Name { .. })
         || nodes.place_ordinal(place).is_none()
-        || !nodes.checked_place_type(place).is_some_and(|ty| same_scalar_signature(ty, &selected.element))
+        || !nodes.checked_place_type(place).is_some_and(|ty| same_fixed_signature(ty, &selected.element))
     {
         return Err("callable array changed its checked place or element".into());
     }
@@ -135,7 +146,7 @@ fn selected_pointer<'ctx, 'module>(
     match geometry {
         CallableArrayGeometry::Fixed { ty, length } => {
             if !base_ty.and_then(array_element).is_some_and(|(element, actual)|
-                same_scalar_signature(element, &selected.element) && actual == length)
+                same_fixed_signature(element, &selected.element) && actual == length)
             { return Err("fixed callable array changed its extent or element".into()); }
             let selected = memory::emit_place_index(context, state, index, project)?;
             memory::check_fixed_index(context, state, selected, length, None)?;
@@ -282,13 +293,22 @@ pub(super) fn binding_value<'ctx, 'module>(
         if elements.len() != length as usize {
             return Err("fixed callable array literal count differs from its extent".into());
         }
-        let (parameters, outputs) = scalar_only_signature(element).ok_or("invalid fixed callable array signature")?;
+        let tree = tree_signature(element);
+        let (parameters, outputs) = scalar_only_signature(element).or(tree).ok_or("invalid fixed callable array signature")?;
         let resolved = elements.iter().map(|expression| {
             if matches!(expression, ScalarExpression::AnonymousCallable { .. }) {
                 let symbol = state.inline_array_arm_symbol(expression)
                     .ok_or("unprepared inline callable array element")?;
-                target_pointer(state, symbol, parameters, outputs)
+                if tree.is_some() {
+                    let table = state.signatures.get(symbol).ok_or("missing owning inline callable type")?;
+                    let function = state.functions.get(symbol).ok_or("missing owning inline callable definition")?;
+                    if !same_fixed_signature(table, element)
+                        || function.get_type() != super::projected_tree_transfer::inline_tree_abi(context, state.target_layout, parameters)?
+                    { return Err("inline owning callable changed its hidden result ABI".into()); }
+                    Ok(function.as_global_value().as_pointer_value())
+                } else { target_pointer(state, symbol, parameters, outputs) }
             } else {
+                if tree.is_some() { return Err("unsealed owning target in fixed inline callable table".into()); }
                 target(state, expression, parameters, outputs, false)
             }
         }).collect::<Result<Vec<_>, _>>()?;
@@ -300,13 +320,14 @@ pub(super) fn binding_value<'ctx, 'module>(
     {
         return Ok(None);
     }
-    let (parameters, outputs) = signature(&binding.declared_type)
+    let tree = tree_signature(&binding.declared_type);
+    let (parameters, outputs) = signature(&binding.declared_type).or(tree)
         .ok_or_else(|| "unsupported local callable slot signature".to_owned())?;
     if let ScalarExpression::IndexedRead { place, .. } = &binding.value {
         let nodes = state.body_call_nodes.expect("prepared local callable receiver");
         if binding.fallible_assignment.is_some() || binding.receivers.len() != 1
             || nodes.binding_position(binding).is_none()
-            || !nodes.checked_place_type(place).is_some_and(|ty| same_scalar_signature(ty, &binding.declared_type))
+            || !nodes.checked_place_type(place).is_some_and(|ty| same_fixed_signature(ty, &binding.declared_type))
         {
             return Err("indexed callable requires one exact typed lexical receiver".into());
         }
@@ -318,6 +339,7 @@ pub(super) fn binding_value<'ctx, 'module>(
             .map_err(builder_error)?;
         return Ok(Some(EmitValue::Basic(value)));
     }
+    if tree.is_some() { return Err("owning inline target requires its exact fixed table".into()); }
     Ok(Some(EmitValue::Basic(target(state, &binding.value, parameters, outputs, true)?.into())))
 }
 
@@ -356,7 +378,8 @@ pub(super) fn store_binding<'ctx>(
     let [receiver] = binding.receivers.as_slice() else {
         return Err("local callable slot requires one declared receiver".into());
     };
-    let (parameters, outputs) = signature(&receiver.ty)
+    let tree = tree_signature(&receiver.ty);
+    let (parameters, outputs) = signature(&receiver.ty).or(tree)
         .ok_or_else(|| "unsupported local callable slot signature".to_owned())?;
     let generated = match &binding.value {
         ScalarExpression::IndexedRead { place, .. } => selected_array(state, place).and_then(|array| array.generated),
@@ -370,7 +393,7 @@ pub(super) fn store_binding<'ctx>(
     state.builder.build_store(storage, *required).map_err(builder_error)?;
     let key = (receiver.name_span.start, receiver.name_span.end);
     if state.local_callable_slots.insert(key, LocalCallableSlot {
-        storage, generated, parameters: parameters.to_vec(), outputs: outputs.clone(),
+        storage, generated, tree: tree.is_some(), parameters: parameters.to_vec(), outputs: outputs.clone(),
     }).is_some() {
         return Err("duplicate local callable slot".into());
     }
@@ -424,9 +447,23 @@ pub(super) fn replace<'ctx, 'module>(
     if assignment.targets.len() != 1 || !matches!(assignment.targets[0].place, crate::ScalarPlace::Name { .. }) {
         return Err("local callable replacement requires one lexical destination".into());
     }
+    if slot.tree { return Err("indexed tree callable snapshot cannot be rebound".into()); }
     let pointer = target(state, expression, &slot.parameters, &slot.outputs, true)?;
     state.builder.build_store(slot.storage, pointer).map_err(builder_error)?;
     Ok(Some(EmitValue::Unit))
+}
+
+pub(super) fn tree_target<'ctx>(
+    context: &'ctx Context, state: &EmitState<'ctx, '_>, expression: &ScalarExpression,
+) -> Result<Option<(PointerValue<'ctx>, Vec<ScalarType>, crate::ScalarOutputSequence)>, String> {
+    let nodes = state.body_call_nodes.ok_or("indexed tree callable lacks typed call nodes")?;
+    let ResolvedCallTarget::LocalCallable(binding) = nodes.target(expression)? else { return Ok(None); };
+    let key = (binding.declaration_span.start, binding.declaration_span.end);
+    let slot = state.local_callable_slots.get(&key).filter(|slot| slot.tree && slot.generated.is_none())
+        .ok_or("indexed tree call lacks its exact fixed table snapshot")?;
+    let pointer = state.builder.build_load(context.ptr_type(AddressSpace::default()), slot.storage, "inline_tree_callee")
+        .map_err(builder_error)?.into_pointer_value();
+    Ok(Some((pointer, slot.parameters.clone(), slot.outputs.clone())))
 }
 
 pub(super) fn invoke<'ctx, 'module>(
@@ -434,6 +471,7 @@ pub(super) fn invoke<'ctx, 'module>(
     arguments: &[ScalarExpression], project: Option<ProjectCallScope<'_>>,
 ) -> Result<EmitValue<'ctx>, String> {
     let slot = state.local_callable_slots.get(&key).ok_or_else(|| "missing local callable slot".to_owned())?;
+    if slot.tree { return Err("indexed tree callable cannot use the ordinary scalar ABI".into()); }
     let (storage, parameters, outputs, generated) =
         (slot.storage, slot.parameters.clone(), slot.outputs.clone(), slot.generated);
     invoke_from_storage(context, state, storage, generated, &parameters, &outputs, arguments, project)

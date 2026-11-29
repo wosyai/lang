@@ -1111,6 +1111,62 @@ impl<'a> CallableBodyCallNodes<'a> {
                     if owners.contains(&binding.declaration_span)))
     }
 
+    // Fixed private function-pointer tables may carry a hidden result
+    // receipt only while the table and its lexical snapshots do not escape.
+    pub(crate) fn inline_tree_selected_calls(
+        &self, body: &ScalarBlock, tables: &std::collections::HashSet<ByteSpan>,
+    ) -> Option<(std::collections::BTreeMap<usize, ByteSpan>, std::collections::BTreeSet<usize>)> {
+        let calls = self.proof_nodes.calls?;
+        let mut snapshots = std::collections::HashMap::new();
+        let mut selections = std::collections::HashSet::new();
+        let mut table_operations = std::collections::BTreeSet::new();
+        for item in &body.items {
+            let ScalarBlockItem::LocalBinding(binding) = item else { continue; };
+            let [receiver] = binding.receivers.as_slice() else { continue; };
+            if tables.contains(&receiver.name_span) {
+                let ScalarExpression::ArrayLiteral { elements, .. } = &binding.value else { return None; };
+                table_operations.insert(self.expression_ordinal(&binding.value)?);
+                for arm in elements {
+                    if !matches!(arm, ScalarExpression::AnonymousCallable { .. }) { return None; }
+                    table_operations.insert(self.expression_ordinal(arm)?);
+                }
+            }
+            if binding.is_allocation || binding.fallible_assignment.is_some()
+                || !super::super::anonymous_callable::inline_tree_signature(&receiver.ty)
+            { continue; }
+            let ScalarExpression::IndexedRead { place, .. } = &binding.value else { continue; };
+            let ScalarPlace::Index { base, .. } = place else { continue; };
+            let Some(NamedPlaceRootIdentity::Lexical(table)) = self.named_place_root(base) else { continue; };
+            if !tables.contains(&table.declaration_span) { continue; }
+            if !matches!(base.as_ref(), ScalarPlace::Name { .. })
+                || self.binding_position(binding).is_none()
+                || !self.checked_expression_type(&binding.value).is_some_and(|value|
+                    super::super::anonymous_callable::same_inline_tree_signature(value, &receiver.ty))
+                || snapshots.insert(receiver.name_span, table.declaration_span).is_some()
+                || !selections.insert(std::ptr::from_ref(base.as_ref()))
+            { return None; }
+            selections.insert(std::ptr::from_ref(place));
+            table_operations.insert(self.expression_ordinal(&binding.value)?);
+        }
+        let protected = |span: &ByteSpan| tables.contains(span) || snapshots.contains_key(span);
+        if self.proof_nodes.expressions.values().any(|&ordinal|
+            matches!(calls.prepared_plain_name(ordinal), Some(super::super::reference::PlainNameIdentity::Lexical(binding))
+                if protected(&binding.declaration_span)))
+            || self.named_place_roots.iter().any(|(place, root)| matches!(root,
+                NamedPlaceRootIdentity::Lexical(binding) if protected(&binding.declaration_span) && !selections.contains(place)))
+            || self.proof_nodes.places.values().any(|&ordinal|
+                matches!(calls.prepared_direct_destination(ordinal), Some(DirectDestinationIdentity::Existing(binding))
+                    if protected(&binding.declaration_span)))
+        { return None; }
+        let mut selected = std::collections::BTreeMap::new();
+        for (expression, target) in &self.targets {
+            let ResolvedCallTarget::LocalCallable(binding) = target else { continue; };
+            let Some(&table) = snapshots.get(&binding.declaration_span) else { continue; };
+            if selected.insert(self.proof_nodes.expressions.get(expression)?.0, table).is_some() { return None; }
+        }
+        (!selected.is_empty()).then_some((selected, table_operations))
+    }
+
     pub(crate) fn proven_u64_index(&self, expression: &ScalarExpression) -> Option<u64> {
         let ordinal = self.proof_nodes.expressions.get(&std::ptr::from_ref(expression))?;
         self.proof_nodes.calls?.structure.proven_index_values.get(ordinal).copied()
