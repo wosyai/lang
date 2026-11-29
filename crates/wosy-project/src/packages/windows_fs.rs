@@ -130,7 +130,10 @@ pub(in crate::packages) fn child_with_security(
 
 #[cfg(test)]
 pub(in crate::packages) fn rename_manifest(file: &File, root: &File) -> io::Result<()> {
-    use super::snapshot::MANIFEST;
+    rename_owned_no_replace(file, root, super::snapshot::MANIFEST)
+}
+
+pub(in crate::packages) fn rename_owned_no_replace(file: &File, root: &File, name: &str) -> io::Result<()> {
     use std::mem::offset_of;
     use windows_sys::Wdk::Storage::FileSystem::{
         FILE_RENAME_INFORMATION, FileRenameInformation, NtSetInformationFile,
@@ -144,7 +147,12 @@ pub(in crate::packages) fn rename_manifest(file: &File, root: &File) -> io::Resu
     }
     const _: () = assert!(offset_of!(Rename, name) == offset_of!(FILE_RENAME_INFORMATION, FileName));
     let mut info = Rename { flags: 0, root: root.as_raw_handle(), len: 0, name: [0; 16] };
-    for (i, unit) in MANIFEST.encode_utf16().enumerate() {
+    if name.is_empty() || name.encode_utf16().count() > info.name.len()
+        || name.contains(['/', '\\', ':', '\0']) || matches!(name, "." | "..")
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid rename leaf"));
+    }
+    for (i, unit) in name.encode_utf16().enumerate() {
         info.name[i] = unit;
         info.len += size_of::<u16>() as u32;
     }

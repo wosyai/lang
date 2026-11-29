@@ -1,11 +1,18 @@
 use std::path::Path;
 
+#[cfg(windows)]
+#[path = "init_windows.rs"]
+mod windows;
+
+#[cfg(windows)]
+use super::valid_package_name;
+
 #[cfg(target_os = "linux")]
 use super::{
     git_sync::{Stage, Staging},
     valid_package_name, GitDirectory, ProjectSnapshot,
 };
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", windows, test))]
 use super::{snapshot::MANIFEST, PackageLock, LOCKFILE};
 #[cfg(target_os = "linux")]
 use std::{
@@ -22,14 +29,18 @@ pub fn init_project(root: &Path) -> Result<(), String> {
     {
         init_linux(root)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        windows::init_windows(root)
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = root;
         Err("wosy init currently requires Linux".to_owned())
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 const ROOT_ENTRIES: &[&str] = &[
     "src",
     "scripts",
@@ -71,19 +82,21 @@ fn init_linux(root: &Path) -> Result<(), String> {
     publish_scaffold(stage, &project.directory, |_| {})
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", windows, test))]
 #[derive(Clone, Copy)]
 enum ScaffoldHost {
+    #[cfg(any(target_os = "linux", test))]
     Posix,
-    #[cfg(test)]
+    #[cfg(any(windows, test))]
     Windows,
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", windows, test))]
 fn scaffold_files(name: &str, host: ScaffoldHost) -> Vec<(&'static str, String)> {
     let (command, suffix) = match host {
+        #[cfg(any(target_os = "linux", test))]
         ScaffoldHost::Posix => (r#""sh""#, ""),
-        #[cfg(test)]
+        #[cfg(any(windows, test))]
         ScaffoldHost::Windows => (
             r#""powershell.exe", "-NoProfile", "-NonInteractive", "-File""#,
             ".ps1",
@@ -102,13 +115,14 @@ fn scaffold_files(name: &str, host: ScaffoldHost) -> Vec<(&'static str, String)>
         ("scripts/start.ll", include_str!("init_templates/start.ll").into()),
     ];
     let scripts: &[(&str, &str)] = match host {
+        #[cfg(any(target_os = "linux", test))]
         ScaffoldHost::Posix => &[
             ("scripts/build-native", include_str!("init_templates/build-native")),
             ("scripts/run-native", include_str!("init_templates/run-native")),
             ("scripts/build-wasm", include_str!("init_templates/build-wasm")),
             ("scripts/run-wasmtime", include_str!("init_templates/run-wasmtime")),
         ],
-        #[cfg(test)]
+        #[cfg(any(windows, test))]
         ScaffoldHost::Windows => &[
             ("scripts/build-native.ps1", include_str!("init_templates/build-native.ps1")),
             ("scripts/run-native.ps1", include_str!("init_templates/run-native.ps1")),
