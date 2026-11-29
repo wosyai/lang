@@ -23301,7 +23301,14 @@ i32(i32) transform=fn(x) { x };
                 .run_private_authored_root(NonZeroUsize::MIN).unwrap();
             assert!(receipt.directives.is_empty());
             let computed = valid.replace("2.0", "1.0 + 1.0");
-            assert!(matches!(prepare(&computed, scope).run_private_authored_root(NonZeroUsize::MIN),
+            let (computed, _) = prepare(&computed, scope).run_private_authored_root(NonZeroUsize::MIN).unwrap();
+            assert!(computed.active && computed.directives.is_empty());
+            let wrong_computed = invalid.replace("2.0", "1.0 + 1.0");
+            // The true guard implication is independent of the return
+            // expression. A false claim cannot use that shortcut.
+            assert!(matches!(prepare(&wrong_computed, scope).run_private_authored_root(NonZeroUsize::MIN),
+                Err(ScalarOrderedCheckerOutcome::Unsupported)));
+            assert!(matches!(prepare(&wrong_computed, scope).run(),
                 Err(ScalarOrderedCheckerOutcome::Unsupported)));
         }
     }
@@ -23568,8 +23575,19 @@ i32(i32) transform=fn(x) { x };
                 assert!(failure.witness.intervals_at(0, axis).unwrap().eq([(&value, &value)]),
                     "unexpected coordinate witness at axis {axis}: {failure:?}");
             }
+            let computed = program("point>=0 && point<=2", "1.0+2.0", "harbor_z");
+            let (ok, _) = prepare(&computed, scope).run_private_authored_root(NonZeroUsize::MIN).unwrap();
+            assert!(ok.active && ok.directives.is_empty());
+            let computed_wrong = program("point<=1 || column!=0", "1.0+2.0", "harbor_z");
+            let (computed_wrong, _) = prepare(&computed_wrong, scope).run_private_authored_root(NonZeroUsize::MIN).unwrap();
+            let [computed_failure] = computed_wrong.directives.as_slice() else { panic!("one coordinate failure after changing startup"); };
+            assert_eq!(computed_failure.code(), failure.code());
+            assert_eq!(computed_failure.witness.axes().len(), failure.witness.axes().len());
+            for axis in 0..failure.witness.axes().len() {
+                assert!(computed_failure.witness.intervals_at(0, axis).unwrap()
+                    .eq(failure.witness.intervals_at(0, axis).unwrap()));
+            }
             for unsupported in [
-                program("point>=0 && point<=2", "1.0+2.0", "harbor_z"),
                 program("point>=0 && point<=2", "-0.0", "harbor_z+1.0"),
                 program("point>=0 && point<=2", "-0.0", &format!("core.require(true, {OUTPUT}); harbor_z")),
             ] {
@@ -23738,7 +23756,16 @@ i32(i32) transform=fn(x) { x };
             let (cap, _) = prepare(&valid).run_private_authored_root(NonZeroUsize::MIN).unwrap();
             let full = prepare(&valid).run().unwrap();
             assert!(cap.active && full.active && cap.directives.is_empty() && full.directives.is_empty());
-            let overflow = guard(i32::MIN);
+            // An unrelated true requirement cannot tell whether the
+            // arithmetic guard was evaluated. Demand a reachable site
+            // after that guard, with the same mutation to a valid edge.
+            let demand_guard = |limit| guard(limit)
+                .replace(&format!("core.require(true, {OUTPUT});"), "")
+                .replace("{ 1.0 }", &format!("{{ core.require(row==0, {OUTPUT}); 1.0 }}"));
+            let (proved_reach, _) = prepare(&demand_guard(i32::MIN + 1))
+                .run_private_authored_root(NonZeroUsize::MIN).unwrap();
+            assert_eq!(proved_reach.directives.len(), 1);
+            let overflow = demand_guard(i32::MIN);
             assert!(matches!(prepare(&overflow).run_private_authored_root(NonZeroUsize::MIN),
                 Err(ScalarOrderedCheckerOutcome::Unsupported)));
             assert!(matches!(prepare(&overflow).run(), Err(ScalarOrderedCheckerOutcome::Unsupported)));
@@ -23799,7 +23826,14 @@ i32(i32) transform=fn(x) { x };
             assert!(verified.active && verified.directives.is_empty());
             let complete = prepare(&fits).run().unwrap();
             assert!(complete.active && complete.directives.is_empty());
-            let overflow = signed_edge(i32::MIN);
+            // `row<0` already follows from the left short-circuit operand;
+            // a false value-dependent claim forces the right guard to be
+            // resolved before a symbolic counterexample can be published.
+            let demanding = |count| signed_edge(count).replace("core.require(row<0", "core.require(row==0");
+            let (fits_witness, _) = prepare(&demanding(i32::MIN + 1))
+                .run_private_authored_root(NonZeroUsize::MIN).unwrap();
+            assert_eq!(fits_witness.directives.len(), 1);
+            let overflow = demanding(i32::MIN);
             assert!(matches!(prepare(&overflow).run_private_authored_root(NonZeroUsize::MIN),
                 Err(ScalarOrderedCheckerOutcome::Unsupported)));
             assert!(matches!(prepare(&overflow).run(), Err(ScalarOrderedCheckerOutcome::Unsupported)));
@@ -23841,17 +23875,34 @@ i32(i32) transform=fn(x) { x };
                 let value = BigInt::from(value);
                 assert!(failure.witness.intervals_at(0, axis).unwrap().eq([(&value, &value)]));
             }
-            // The ordinary source-only observation has an initialized
-            // module. An opaque artifact's additional entry is not entitled
-            // to those visits (including ownership/backing of this table).
-            assert!(matches!(prepare(&wrong).with_selected_opaque_artifact(&owner, None).unwrap().run(),
+            // The discarded fixed-table result only needs valid typed
+            // extents, not its startup contents. The already reached index
+            // requirement has the same concrete witness for an opaque entry.
+            let opaque = |source: &str| prepare(source).with_selected_opaque_artifact(&owner, None).unwrap();
+            assert_eq!(opaque(&wrong).run().unwrap().directives, negative.directives);
+            assert_eq!(opaque(&wrong).run_private_authored_root(NonZeroUsize::MIN).unwrap().0.directives,
+                negative.directives);
+            // But an actual demand for a cell's value cannot borrow its
+            // initialized contents from that source-only activation.
+            let consumes = text("points[ix(row)][ix(column)] >= -1.0");
+            assert!(matches!(opaque(&consumes).run(), Err(ScalarOrderedCheckerOutcome::Unsupported)));
+            assert!(matches!(opaque(&consumes).run_private_authored_root(NonZeroUsize::MIN),
                 Err(ScalarOrderedCheckerOutcome::Unsupported)));
-            assert!(matches!(prepare(&wrong).with_selected_opaque_artifact(&owner, None).unwrap()
-                .run_private_authored_root(NonZeroUsize::MIN), Err(ScalarOrderedCheckerOutcome::Unsupported)));
-            for refused in [good.replace("row<3 && ", ""), good.replace("row>=0 && ", "")] {
-                assert!(matches!(prepare(&refused).run_private_authored_root(NonZeroUsize::MIN),
-                    Err(ScalarOrderedCheckerOutcome::Unsupported)));
-                assert!(matches!(prepare(&refused).run(), Err(ScalarOrderedCheckerOutcome::Unsupported)));
+            for removed in ["row<3 && ", "row>=0 && "] {
+                // The existing column implication does not demand row
+                // safety, so it cannot serve as the out-of-range control.
+                let unaffected = good.replace(removed, "");
+                let (known, _) = prepare(&unaffected).run_private_authored_root(NonZeroUsize::MIN).unwrap();
+                assert!(known.active && known.directives.is_empty());
+
+                // The first genuine failure precedes the array read: a
+                // capped report can stop there, but exhaustive Check must
+                // still account for the unsafe extent in other states.
+                let demand = wrong.replace(removed, "");
+                let (reached, end) = prepare(&demand).run_private_authored_root(NonZeroUsize::MIN).unwrap();
+                assert_eq!(end, Some(StartupAuthoredCompletion::LimitReached));
+                assert_eq!(reached.directives.len(), 1);
+                assert!(matches!(prepare(&demand).run(), Err(ScalarOrderedCheckerOutcome::Unsupported)));
             }
         }
     }
