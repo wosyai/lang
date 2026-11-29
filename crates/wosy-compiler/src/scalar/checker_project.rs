@@ -13247,30 +13247,45 @@ struct SourceLaunchCoverage {
 #[cfg(feature = "internal-checker")]
 struct LeadingSourceCall<'a> {
     site: OccurrenceOrdinal,
-    literal_locals: HashMap<&'a ReferenceBindingId, (&'a ScalarType, &'a BigInt)>,
+    exact_locals: HashMap<&'a ReferenceBindingId, (&'a ScalarType, PrefixInteger<'a>)>,
+}
+
+#[cfg(feature = "internal-checker")]
+#[derive(Clone)]
+enum PrefixInteger<'a> {
+    Literal(&'a BigInt),
+    Computed(Rc<BigInt>),
+}
+
+#[cfg(feature = "internal-checker")]
+impl PrefixInteger<'_> {
+    fn value(&self)->&BigInt {
+        match self { Self::Literal(value)=>value, Self::Computed(value)=>value }
+    }
 }
 
 #[cfg(feature = "internal-checker")]
 fn leading_source_call(body:&FunctionCallSites)->Option<LeadingSourceCall<'_>> {
-    use super::reference::{OccurrenceEdge,OccurrenceNode,OccurrenceParent,PlainNameIdentity};
+    use super::reference::{CheckerOrdinaryIntegerOperand, CheckerOrdinaryScalarLocalKind,
+        OccurrenceEdge,OccurrenceNode,OccurrenceParent,PlainNameIdentity};
     let st=&body.structure;
     let mut pending=vec![(st.root,0,0)];
     let mut visited=HashSet::from([st.root]);
-    let mut literal_locals=HashMap::new();
+    let mut exact_locals:HashMap<&ReferenceBindingId,(&ScalarType,PrefixInteger<'_>)>=HashMap::new();
     let mut introduced=Vec::new();
     while let Some(&(block,next,restore))=pending.last() {
         let region=st.blocks.get(block.0)?;
         if region.unsafe_context {return None;}
         let Some(item)=region.items.get(next) else {
             pending.pop();
-            while introduced.len()>restore {literal_locals.remove(introduced.pop()?);}
+            while introduced.len()>restore {exact_locals.remove(introduced.pop()?);}
             continue;
         };
         pending.last_mut()?.1=next.checked_add(1)?;
         match &item.kind {
             BlockItemKind::Evaluation{expression}=>{
                 let Some(choice)=body.conditionals.get(expression) else {
-                    return Some(LeadingSourceCall{site:*expression,literal_locals});
+                    return Some(LeadingSourceCall{site:*expression,exact_locals});
                 };
                 let (condition,then_branch,otherwise)=match choice {
                     ConditionalRegion::Unit{condition,then_block,fallthrough,..} if fallthrough==expression =>
@@ -13297,8 +13312,8 @@ fn leading_source_call(body:&FunctionCallSites)->Option<LeadingSourceCall<'_>> {
                             return integer_literal_fits_type(value,ty).then_some((ty,value));
                         }
                         let PlainNameIdentity::Lexical(binding)=body.prepared_plain_name(at)? else {return None;};
-                        let &(declared,value)=literal_locals.get(binding)?;
-                        (ty==declared).then_some((ty,value))
+                        let (declared,value)=exact_locals.get(binding)?;
+                        (ty==*declared).then_some((ty,value.value()))
                     };
                     let (left_type,left)=operand(*left)?;
                     let (right_type,right)=operand(*right)?;
@@ -13314,12 +13329,45 @@ fn leading_source_call(body:&FunctionCallSites)->Option<LeadingSourceCall<'_>> {
             BlockItemKind::Binding(binding)=>{
                 let ([receiver],BindingInitialization::Outputs(outputs))=
                     (binding.receivers(),&binding.initialization) else {return None;};
-                let (identity,ty,value)=super::checker_flow::integer_local(body,binding,block,item.position)?;
+                let ty=&receiver.ty;
                 if receiver.contextual_storage.is_some() || !outputs.secondary.is_empty()
-                    || identity.kind!=super::ReferenceBindingKind::Declared
-                    || identity.declaration_span!=receiver.span || &receiver.ty!=ty
-                    || st.checked_types.expressions.get(&outputs.primary)!=Some(ty)
-                    || !integer_literal_fits_type(value,ty) || literal_locals.insert(identity,(ty,value)).is_some()
+                    || !is_integer_type(ty) || st.checked_types.expressions.get(&outputs.primary)!=Some(ty)
+                {return None;}
+                let (identity,value)=if let Some((identity,checked,value))=
+                    super::checker_flow::integer_local(body,binding,block,item.position) {
+                    if checked!=ty {return None;}
+                    (identity,PrefixInteger::Literal(value))
+                } else {
+                    let local=st.checker_ordinary_scalar_locals.get(&(block,item.position))?;
+                    if local.source!=outputs.primary {return None;}
+                    let exact_name=|at:OccurrenceOrdinal| {
+                        if st.checked_types.expressions.get(&at)!=Some(ty) {return None;}
+                        let PlainNameIdentity::Lexical(binding)=body.prepared_plain_name(at)? else {return None;};
+                        let (declared,value)=exact_locals.get(binding)?;
+                        (ty==*declared).then_some(value)
+                    };
+                    let value=match &local.kind {
+                        CheckerOrdinaryScalarLocalKind::Copy => exact_name(local.source)?.clone(),
+                        CheckerOrdinaryScalarLocalKind::Arithmetic{operator,operands:[left,right]} => {
+                            // Reuse typed arithmetic semantics. An overflow,
+                            // exceptional division or unresolved operand must
+                            // not disappear from the real prefix.
+                            let input=|operand:&CheckerOrdinaryIntegerOperand| match operand {
+                                CheckerOrdinaryIntegerOperand::Literal(value) =>
+                                    integer_literal_fits_type(value,ty).then(||value.clone()),
+                                CheckerOrdinaryIntegerOperand::Lexical(at) => Some(exact_name(*at)?.value().clone()),
+                            };
+                            PrefixInteger::Computed(Rc::new(super::checker_flow::apply_observed_integer_operator(
+                                ty,operator,input(left)?,input(right)?,
+                            )?))
+                        }
+                        _=>return None,
+                    };
+                    (&local.binding,value)
+                };
+                if identity.kind!=super::ReferenceBindingKind::Declared
+                    || identity.declaration_span!=receiver.span || !integer_literal_fits_type(value.value(),ty)
+                    || exact_locals.insert(identity,(ty,value)).is_some()
                 {return None;}
                 introduced.push(identity);
             }
@@ -13386,7 +13434,7 @@ fn certainly_reached_from_unused_source(
                 if let Some(literal) = body.structure.prepared_range_literals.get(&arg) {
                     if !integer_literal_fits_type(literal, ty) { return None; }
                 } else if !matches!(body.prepared_plain_name(arg), Some(PlainNameIdentity::Lexical(id))
-                    if prefix.literal_locals.contains_key(id) || body.boundary.checker_parameter_bindings.as_ref().is_some_and(|formals| formals.contains(id)))
+                    if prefix.exact_locals.contains_key(id) || body.boundary.checker_parameter_bindings.as_ref().is_some_and(|formals| formals.contains(id)))
                 {
                     return None;
                 }
@@ -23227,6 +23275,10 @@ i32(i32) transform=fn(x) { x };
                     ("u8 parameter=1;u8 check=3;if(parameter==1 && check>2){TARGET(parameter);};", "", depth + 1),
                     ("u8 parameter=1;u8 check=3;if(parameter==1 && check>3){TARGET(parameter);};", "", 0),
                     ("u8 parameter=1;u8 check=3;if(parameter>0 && check>parameter){TARGET(parameter);};", "", depth + 1),
+                    ("u8 original=1;u8 parameter=original;if(parameter==1){TARGET(parameter);};", "", depth + 1),
+                    ("u8 original=3;u8 moved=original;u8 parameter=moved*3;if(parameter==9){TARGET(1);};", "", depth + 1),
+                    ("u8 original=3;u8 moved=original;u8 parameter=moved*3;if(parameter==10){TARGET(1);};", "", 0),
+                    ("u8 original=100;u8 parameter=original*3;if(parameter==44){TARGET(1);};", "", 0),
                     ("if(false){};u8 parameter=1;TARGET(parameter);", "", depth + 1),
                     ("u8 parameter=1;parameter=2;TARGET(parameter);", "", 0),
                 ] {

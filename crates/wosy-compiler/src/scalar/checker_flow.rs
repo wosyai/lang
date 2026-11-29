@@ -11308,7 +11308,31 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                         matches!(&origin.kind, super::reference::CheckerOrdinaryScalarLocalKind::SnapshotRead {
                             index: super::reference::CheckerSnapshotReadIndex::Leaf(_), .. }));
                 #[cfg(feature = "internal-checker")]
-                if roots.allow_ordinary_integer_locals || exact_imported_match || history_match || history_snapshot_read {
+                let history_exact_integer = roots.callable_history.is_some()
+                    && !roots.allow_ordinary_integer_locals
+                    && structure.checker_ordinary_scalar_locals.get(&(block, item.position)).is_some_and(|origin| {
+                        let [receiver] = binding.receivers() else { return false; };
+                        if !is_integer_type(&receiver.ty) { return false; }
+                        let singleton_axis = |axis: usize| path.0.iter().all(|row| row.get(axis)
+                            .is_some_and(|cell| cell.singleton_value().is_some()));
+                        use super::reference::CheckerOrdinaryScalarLocalKind as Local;
+                        match &origin.kind {
+                            Local::Copy => match calls.prepared_plain_name(origin.source) {
+                                Some(PlainNameIdentity::Lexical(source))=>roots.lookup(source)
+                                    .is_some_and(|(axis,ty)| ty == &receiver.ty && singleton_axis(axis)),
+                                _=>false,
+                            },
+                            Local::Arithmetic { operands, .. } => operands.iter().all(|operand| {
+                                ordinary_local_operand(calls,roots,&receiver.ty,operand).is_some_and(|(literal,axis)|
+                                    literal.is_some_and(|value| super::typecheck::integer_literal_fits_type(value,&receiver.ty))
+                                    || axis.is_some_and(singleton_axis))
+                            }),
+                            _=>false,
+                        }
+                    });
+                #[cfg(feature = "internal-checker")]
+                if roots.allow_ordinary_integer_locals || exact_imported_match || history_match
+                    || history_snapshot_read || history_exact_integer {
                     if let Some(origin) = structure.checker_ordinary_scalar_locals.get(&(block, item.position)) {
                         let [receiver] = binding.receivers() else { return None; };
                         let BindingInitialization::Outputs(outputs) = &binding.initialization else { return None; };
@@ -11409,7 +11433,19 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                                 let operand = |operand| ordinary_local_operand(calls, roots, &receiver.ty, operand);
                                 let left = operand(&operands[0])?;
                                 let right = operand(&operands[1])?;
-                                if matches!(operation, AuthoredIntegerOperation::Multiply | AuthoredIntegerOperation::Divide
+                                if history_exact_integer {
+                                    // Re-evaluate the original operation on this
+                                    // reaching row; the ingress certificate never
+                                    // supplies replacement values to the walker.
+                                    for row in &mut path.0 {
+                                        let at = |(known,axis):IntegerCalculationOperand<'_>| {
+                                            if let Some(value)=known { return Some(value.clone()); }
+                                            Some(row.get(axis?)?.singleton_value()?.clone())
+                                        };
+                                        let result=apply_observed_integer_operator(&receiver.ty,operator,at(left)?,at(right)?)?;
+                                        row.cells.push(Rc::new(IntegerSet::singleton(&result)));
+                                    }
+                                } else if matches!(operation, AuthoredIntegerOperation::Multiply | AuthoredIntegerOperation::Divide
                                     | AuthoredIntegerOperation::Remainder)
                                 {
                                     if !roots.allow_extended_scalar_locals { return None; }

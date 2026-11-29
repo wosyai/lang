@@ -3772,6 +3772,12 @@ fn whole_package_unit_launches_preserve_the_adversarial_second_caller() {
             let literal_guard=make(2,1,None,false).replace("step_1(1);","u8 p=1;u8 q=3;if(p==1 && q>2){step_1(p);};");
             fixture.package("",target,"dev","",&literal_guard);
             assert_terminal(&fixture.run(flags),0,b"",b"");
+            let arithmetic=make(2,1,None,false).replace("step_1(1);","u8 x=3;u8 y=x;u8 p=y*3;if(p==9){step_1(1);};");
+            fixture.package("",target,"dev","",&arithmetic);
+            assert_terminal(&fixture.run(flags),0,b"",b"");
+            let wrong_arithmetic=make(2,1,Some(2),false).replace("step_1(2);","u8 x=2;u8 y=x;u8 p=y+1;if(p==3){step_1(x);};");
+            fixture.package("",target,"dev","",&wrong_arithmetic);
+            assert_terminal(&fixture.run(flags),82,b"",b"wrong real launch");
             let false_guard=literal_guard.replace("q>2","q>3");
             fixture.package("",target,"dev","",&false_guard);
             assert!(!fixture.run(flags).status.success(),"the false known branch cannot supply an ingress");
