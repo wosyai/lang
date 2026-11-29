@@ -23813,24 +23813,30 @@ run(3,5,7,4);
             Err(failure) => failure.into_ordered_diagnostics(),
         };
         assert!(diagnostics.iter().any(|error| error.code == "B0003"), "{diagnostics:?}");
-        let prepared = prepare(text).unwrap_or_else(|failure| panic!("{:?}", failure.into_ordered_diagnostics()));
-        let build = analyze_scalar_build(&prepared);
-        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
-        let ir = emit_scalar_build_project_llvm(&build).unwrap_or_else(|error| panic!("{error}")).to_text();
-        let run = project_function_name(&source, "run");
-        let caller = self_tail_test_body(&ir, "i64", &run);
-        assert_eq!(caller.matches("call ptr @__wosy_core_alloc").count(), 5, "{caller}");
-        assert_eq!(caller.matches("call void @__wosy_core_free").count(), 3, "{caller}");
-        assert_eq!(caller.matches("store { ptr, i64 }").count(), 4, "{caller}");
-        if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
-            let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
-            let adapter = format!(r#"
-define i64 @wosy_indexed_selected_tree(i64 %rows, i64 %count, i64 %top, i64 %i) {{
-    %value = call i64 @"{run}"(i64 %rows, i64 %count, i64 %top, i64 %i)
-    ret i64 %value
-}}
-"#);
-            write_projected_owner_qualification(out, target, "indexed-selected-tree", &ir, &adapter);
+        let guarded_cleanup = missing_on_right.replace("    *(u64[]) observed = &upper[0].lower[0].payload;
+    (*observed)[index]", "    index");
+        for (program, suffix, different_rows) in [(text, "indexed-selected-tree", false),
+            (guarded_cleanup.as_str(), "indexed-selected-tree-different-rows", true)] {
+            let prepared = prepare(program).unwrap_or_else(|failure| panic!("{:?}", failure.into_ordered_diagnostics()));
+            let build = analyze_scalar_build(&prepared);
+            assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+            let ir = emit_scalar_build_project_llvm(&build).unwrap_or_else(|error| panic!("{error}")).to_text();
+            let run = project_function_name(&source, "run");
+            let caller = self_tail_test_body(&ir, "i64", &run);
+            assert_eq!(caller.matches("call ptr @__wosy_core_alloc").count(), 5, "{caller}");
+            assert_eq!(caller.matches("call void @__wosy_core_free").count(), if different_rows { 4 } else { 3 }, "{caller}");
+            assert_eq!(caller.matches("store { ptr, i64 }").count(), if different_rows { 6 } else { 4 }, "{caller}");
+            assert_eq!(caller.matches("load i1, ptr %indexed_child_present").count(), if different_rows { 2 } else { 0 }, "{caller}");
+            if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
+                let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+                let adapter = format!(r#"
+    define i64 @wosy_indexed_selected_tree(i64 %rows, i64 %count, i64 %top, i64 %i) {{
+        %value = call i64 @"{run}"(i64 %rows, i64 %count, i64 %top, i64 %i)
+        ret i64 %value
+    }}
+    "#);
+                write_projected_owner_qualification(out, target, suffix, &ir, &adapter);
+            }
         }
     }
 }

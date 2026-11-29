@@ -1009,20 +1009,36 @@ impl<'a> ProjectedExtents<'a> {
                 (&root_release_at, &mut indexed_root_releases), returning.as_ref(), &mut carrier_flow)?;
         // These are compile-time inventory keys for mutually exclusive
         // physical roots, never an authority to use a second lexical owner.
-        let mut subtree_choices = BTreeMap::new();
+        let mut subtree_choices = BTreeMap::<ReferenceBindingId, ReferenceBindingId>::new();
         for alternate in carrier_flow.subtree_choices.keys() {
             let mut root = alternate;
+            let mut cached = None;
             let mut traversed = BTreeSet::new();
             while let Some(next) = carrier_flow.subtree_choices.get(root) {
+                if let Some(representative) = subtree_choices.get(root) {
+                    cached = Some(representative.clone());
+                    break;
+                }
                 if !traversed.insert(root) { return None; }
                 root = next;
             }
+            let root = cached.unwrap_or_else(|| root.clone());
             subtree_choices.extend(traversed.into_iter().map(|source| (source.clone(), root.clone())));
         }
         let logical_key = |(root, row, field): IndexedChildKey|
             (subtree_choices.get(&root).cloned().unwrap_or(root), row, field);
-        let conditional_children = conditional_children.into_iter().map(|(key, presence)| (logical_key(key), presence)).collect();
-        let branch_children = branch_children.into_iter().map(|(key, presence)| (logical_key(key), presence)).collect();
+        let logical_presence = |table: BTreeMap<IndexedChildKey, IndexedChildPresence>| {
+            let mut merged = BTreeMap::new();
+            for (key, presence) in table {
+                let provisional = subtree_choices.contains_key(&key.0);
+                let key = logical_key(key);
+                if provisional { merged.entry(key).or_insert(presence); }
+                else { merged.insert(key, presence); }
+            }
+            merged
+        };
+        let conditional_children = logical_presence(conditional_children);
+        let branch_children = logical_presence(branch_children);
         // Hold each absence grant against the exact authored conditional,
         // not against another join involving the same lexical child.
         let mut absent_child_joins = HashMap::new();
@@ -1786,8 +1802,13 @@ impl<'a> ProjectedExtents<'a> {
                                 if left != right {
                                     if !existing.nested_owners.contains(left) || !flow.nested_owners.contains(right)
                                         || replacements.insert(right, left).is_some()
-                                        || existing.children.get(left) != flow.children.get(right)
                                     { return None; }
+                                    // Both branches constructed real typed
+                                    // inventories, but event counts need not
+                                    // agree. The join below gives absent
+                                    // indexed lanes their exact flags.
+                                    existing.children.get(left)?;
+                                    flow.children.get(right)?;
                                 }
                                 let prior = existing.nested.get(left);
                                 let next = flow.nested.get(right);
@@ -1809,6 +1830,15 @@ impl<'a> ProjectedExtents<'a> {
                             for (alternate, primary) in &replacements {
                                 if carrier_flow.subtree_choices.insert((*alternate).clone(), (*primary).clone())
                                     .is_some_and(|prior| prior != **primary) { return None; }
+                                for (&field, rows) in flow.children.get(alternate)? {
+                                    for &row in rows.keys() {
+                                        let old = ((*alternate).clone(), row.clone(), field.clone());
+                                        if let Some(&presence) = branch_children.get(&old) {
+                                            branch_children.entry(((*primary).clone(), row.clone(), field.clone()))
+                                                .or_insert(presence);
+                                        }
+                                    }
+                                }
                             }
                             let mut rewritten = BTreeMap::new();
                             for (owner, contents) in std::mem::take(&mut flow.children) {
