@@ -2953,3 +2953,38 @@ fn isolated_full_width_pair_branches_keep_real_paths_and_diagnostics() {
         }
     }
 }
+
+
+#[test]
+fn exact_wide_started_scalar_calls_keep_every_typed_argument() {
+    for layout in ["native","wasm-wasip1"] {
+        for arity in [3,12,96] {
+            let fixture=Fixture::new();
+            let names=(0..arity).map(|slot|format!("p{slot}")).collect::<Vec<_>>();
+            let types=vec!["i32";arity].join(",");
+            let formals=names.join(",");
+            let mut body=String::from("i32 sum0=p0;");
+            for slot in 1..arity {
+                body.push_str(&format!("i32 sum{slot}=sum{}+p{slot};",slot-1));
+            }
+            let last_sum=format!("sum{}",arity-1);
+            let expected=arity*(arity+1)/2;
+            let run=|last| {
+                let values=(1..arity).chain([last]).map(|v|v.to_string()).collect::<Vec<_>>().join(",");
+                let source=format!(r#"%%start
+                    i32({types}) calc=fn({formals}) {{
+                        {body}
+                        core.require({last_sum}=={expected},{{.stdout="";.stderr="original wide call";.code=72;.files=[];}});
+                        {last_sum}
+                    }};
+                    i32 answer=calc({values});
+                    core.require(answer=={expected},{{.stdout="";.stderr="actual returned binding";.code=73;.files=[];}});
+                %%end"#);
+                fixture.package("",layout,"dev","",&source);
+                fixture.run(&["--main-flow-only"])
+            };
+            assert_terminal(&run(arity),0,b"",b"");
+            assert_terminal(&run(arity+1),72,b"",b"original wide call");
+        }
+    }
+}

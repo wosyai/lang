@@ -3306,7 +3306,13 @@ fn run_initializer_call<'a, Observer: ActualIntegerObserver>(
                     .is_some_and(|(wrapper, _)| wrapper == *target))));
     #[cfg(not(feature = "internal-checker"))]
     let wide_rank = false;
-    let arguments = if wide_rank || (fixed_array && signature.parameters.len() > 2) {
+    #[cfg(feature = "internal-checker")]
+    let exact_startup_wide = signature.parameters.len()>2
+        && actual.real_integer_input_profile(expected,collection.is_some())
+        && signature.parameters.iter().all(is_integer_type);
+    #[cfg(not(feature = "internal-checker"))]
+    let exact_startup_wide = false;
+    let arguments = if wide_rank || exact_startup_wide || (fixed_array && signature.parameters.len() > 2) {
         if signature.parameters.len() < 3 { return Err(ProjectCheck::Unsupported); }
         let tuple = signature.parameters.iter().enumerate().map(|(slot, parameter)| {
             let actual = exact_typed_call_argument_at(&topology.structure, occurrence, slot, false, &initialized_argument);
@@ -4962,7 +4968,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             declaration, concrete: ConcreteCallSelection::Declaration,
         }) = topology.call_targets.get(&call) else { return Err(ProjectCheck::Unsupported); };
         let cross_source = &declaration.source != source;
-        if !ACTUAL_STARTUP || !Observer::ENABLED || (cross_source && !qualified)
+        if !ACTUAL_STARTUP || (cross_source && !qualified)
             || !matches!(signature.outputs.outputs.as_slice(), [result] if &result.ty == expected)
         {
             return Err(ProjectCheck::Unsupported);
@@ -4975,6 +4981,14 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
         {
             return Err(ProjectCheck::Unsupported);
         }
+        if !cross_source && self.real_integer_input_profile(expected,true)
+            && signature.parameters.iter().all(is_integer_type) && closed_startup_scalar_history(body)
+        {
+            // A wide direct ordinary body does not need a ranked proof.
+            // Leave it on the exact typed initializer/return path below.
+            return Ok(None);
+        }
+        if !Observer::ENABLED { return Err(ProjectCheck::Unsupported); }
         let mut arguments = Vec::with_capacity(signature.parameters.len());
         for (i, (ty, slot)) in signature.parameters.iter().zip(&body.boundary.parameters).enumerate() {
             let (checked_ty, value) = exact_typed_call_argument_at(&topology.structure, call, i, false,
@@ -6463,7 +6477,9 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 &pair
             }
             #[cfg(feature = "internal-checker")]
-            (parameters, slots, ActualProjectedArguments::ExactWide(tuple)) if (startup_wide_rank || fixed_array)
+            (parameters, slots, ActualProjectedArguments::ExactWide(tuple))
+                if (startup_wide_rank || fixed_array || startup_plain_scalar
+                    || self.real_integer_input_profile(expected,collection.is_some()))
                 && tuple.len() == parameters.len() && slots.len() == parameters.len()
                 && tuple.iter().zip(parameters.iter().zip(slots)).all(|((ty, value), (parameter, slot))|
                     *ty == parameter && &slot.ty == parameter && integer_literal_fits_type(value, ty)) =>
@@ -13048,7 +13064,7 @@ pub struct PreparedStartupAuthoredCheck {
 #[cfg(feature = "internal-checker")]
 fn closed_startup_scalar_history(body: &FunctionCallSites) -> bool {
     body.checker_closed_calling_frame() && body.contextual_formal().is_none()
-        && body.boundary.parameters.len() <= 2
+        && (body.boundary.parameters.len()<=2 || body.boundary.parameters.iter().all(|parameter| is_integer_type(&parameter.ty)))
         && body.boundary.parameters.iter().all(|parameter| parameter.ty == ScalarType::Bool || is_integer_type(&parameter.ty))
         && matches!(body.boundary.results.as_slice(), [result] if result.ty == ScalarType::Bool || is_integer_type(&result.ty))
         && body.call_occurrences.is_empty() && body.structure.checker_direct_targets.is_empty()

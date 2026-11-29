@@ -8722,27 +8722,37 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
         let initializer_literal_argument = matches!(edge, OccurrenceEdge::CallArgument(0 | 1))
             && matches!(self.mode, WalkMode::ModuleInitialization { .. });
         #[cfg(feature = "internal-checker")]
-        let wide_proof_initializer_argument = match (&self.mode, parent, edge) {
+        let wide_typed_initializer_argument = match (&self.mode, parent, edge) {
             (WalkMode::ModuleInitialization { source, declarations },
                 OccurrenceParent::Expression(call), OccurrenceEdge::CallArgument(slot))
                 if slot >= 2 =>
             {
-                matches!(self.initialization_call_targets.get(&call),
+                match self.initialization_call_targets.get(&call) {
                     Some(ModuleInitializationCallTarget::Direct { declaration, concrete: ConcreteCallSelection::Declaration })
-                        if declaration.source.project == source.project && declaration.source.package == source.package
-                            && declarations.checker_proof_targets.contains(&(&declaration.source, declaration.range)))
-                    && self.checked_call_signatures.get(&call).is_some_and(|signature|
-                        signature.parameters.len() >= 3
-                            && slot < signature.parameters.len()
-                            && signature.parameters.iter().all(is_integer_type)
-                            && matches!(signature.outputs.outputs.as_slice(), [output]
-                                if is_integer_type(&output.ty) || matches!(&output.ty,
-                                    ScalarType::Array { element, .. } if is_integer_type(element))))
+                        if declaration.source.project == source.project && declaration.source.package == source.package =>
+                    {
+                        self.checked_call_signatures.get(&call).is_some_and(|signature| {
+                            let [output] = signature.outputs.outputs.as_slice() else { return false; };
+                            if !signature.parameters.get(slot).is_some_and(is_integer_type) { return false; }
+                            // Local ordinary initializers need the same
+                            // checked actual slot as proof-observed calls.
+                            // Do not give a qualified/indirect call new
+                            // authority or revisit its entire signature per
+                            // local argument.
+                            (&declaration.source == *source && is_integer_type(&output.ty))
+                                || (declarations.checker_proof_targets.contains(&(&declaration.source, declaration.range))
+                                    && signature.parameters.iter().all(is_integer_type)
+                                    && (is_integer_type(&output.ty) || matches!(&output.ty,
+                                        ScalarType::Array { element, .. } if is_integer_type(element))))
+                        })
+                    }
+                    _ => false,
+                }
             }
             _ => false,
         };
         #[cfg(all(test, not(feature = "internal-checker")))]
-        let wide_proof_initializer_argument = false;
+        let wide_typed_initializer_argument = false;
         #[cfg(any(test, feature = "internal-checker"))]
         let checker_enabled = self.occurrence_typing.checker_directives_enabled();
         #[cfg(feature = "internal-checker")]
@@ -8826,11 +8836,11 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                     | OccurrenceEdge::FinalOutput { .. }
             ) || (matches!(edge, OccurrenceEdge::PlaceIndex) && matches!(self.mode, WalkMode::Callable(_))
                 && self.structure.checked_types.expressions.get(&ordinal) == Some(&ScalarType::U64))
-                || initializer_literal_argument || wide_proof_initializer_argument || checked_scalar_pair_argument
+                || initializer_literal_argument || wide_typed_initializer_argument || checked_scalar_pair_argument
                 || (matches!(edge, OccurrenceEdge::CallArgument(0)) && matches!(self.mode, WalkMode::Callable(_))))
             && self.structure.checked_types.expressions.get(&ordinal).is_some_and(is_integer_type)
         {
-            let value = if initializer_literal_argument || wide_proof_initializer_argument || checked_scalar_pair_argument
+            let value = if initializer_literal_argument || wide_typed_initializer_argument || checked_scalar_pair_argument
                 || matches!(edge, OccurrenceEdge::FinalOutput { .. })
             {
                 super::checker_flow::concrete_integer_literal(expression).map(std::borrow::Cow::into_owned)
