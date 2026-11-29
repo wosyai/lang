@@ -13233,7 +13233,7 @@ fn certainly_reached_from_unused_source(
     owner: &PreparedCheckerProject,
     ordered: &[PreparedCallable],
 ) -> Option<SourceLaunchCoverage> {
-    use source_call_census::{SourceCallCensus, SourceOwner, SourceUseKind};
+    use source_call_census::SourceCallCensus;
     use super::reference::{OccurrenceEdge, OccurrenceNode, OccurrenceParent, PlainNameIdentity};
 
     let (project, calls) = owner.parts();
@@ -13242,35 +13242,21 @@ fn certainly_reached_from_unused_source(
     }) {
         return None;
     }
-    let candidates = ordered.iter().copied().collect::<HashSet<_>>();
-    let census = SourceCallCensus::build(project, calls, candidates.iter().copied())?;
-    if census.foreign_or_indirect != 0 {
-        return None;
-    }
-    let mut origins = HashMap::<(PreparedCallable, OccurrenceOrdinal, PreparedCallable), usize>::new();
+    let leading = ordered.iter().filter_map(|&target| {
+        let body = calls.function_body(target.0, target.1, None)?;
+        let first = body.structure.blocks.get(body.structure.root.0)?.items.first()?;
+        let BlockItemKind::Evaluation { expression } = first.kind else { return None; };
+        Some((target, expression))
+    }).collect();
+    let (census, foreign) = SourceCallCensus::build_ingress(project, calls, ordered.iter().copied(), leading)?;
+    if foreign != 0 { return None; }
     let mut remaining = HashMap::new();
     let mut pending = Vec::new();
     for &target in ordered {
         let used = census.uses.get(&target)?;
-        if owner.may_enter_independently(target) || !used.escapes.is_empty() {
-            continue;
-        }
-        if used.sites.is_empty() {
-            pending.push(target);
-            continue;
-        }
-        remaining.insert(target, used.sites.len());
-        // Untyped, conditional and otherwise unauthenticated origins keep
-        // their place in the count and can never discharge it.
-        for use_site in &used.sites {
-            if use_site.kind != SourceUseKind::Direct { continue; }
-            let (SourceOwner::Function { declaration, arms }, Some(site)) =
-                (&use_site.owner, use_site.site)
-            else { continue; };
-            if !arms.is_empty() || !candidates.contains(declaration) { continue; }
-            let count = origins.entry((*declaration, site, target)).or_default();
-            *count = count.checked_add(1)?;
-        }
+        if owner.may_enter_independently(target) || used.escaped { continue; }
+        if used.count == 0 { pending.push(target); }
+        else { remaining.insert(target, used.count); }
     }
     let mut completed = HashSet::new();
     let mut seen = HashSet::new();
@@ -13289,7 +13275,7 @@ fn certainly_reached_from_unused_source(
             let [result] = signature.outputs.outputs.as_slice() else { return None; };
             if result.ty != ScalarType::Unit { return None; }
             let child = authenticate_prepared_direct_edge(project, calls, caller.0, body, site, signature)?;
-            if child.0 != caller.0 || origins.get(&(caller, site, child)) != Some(&1) {
+            if child.0 != caller.0 || census.leading_origins.get(&(caller, site, child)) != Some(&1) {
                 return None;
             }
             for (slot, ty) in signature.parameters.iter().enumerate() {
@@ -22283,6 +22269,7 @@ i32(i32) transform=fn(x) { x };
             let item = |name| (0,project.modules[0].items.iter().position(|item|
                 matches!(item,ScalarItem::Function(f) if f.name==name)).unwrap());
             let (reached,dormant,route,ordinary) = (item("reached"),item("dormant"),item("route"),item("ordinary"));
+            SourceCallCensus::assert_ingress_equivalent(project, calls, &[reached,dormant]);
             let result = SourceCallCensus::build(project,calls,[reached,dormant]).unwrap();
             let used = &result.uses[&reached];
             let unused = &result.uses[&dormant];
@@ -22331,6 +22318,7 @@ i32(i32) transform=fn(x) { x };
                 matches!(item,ScalarItem::Function(f) if f.name==name)).unwrap();
             let target = (provider_module,fn_item(provider_module,"observe"));
             let forward = (root_module,fn_item(root_module,"forward"));
+            SourceCallCensus::assert_ingress_equivalent(project, calls, &[target]);
             let census = SourceCallCensus::build(project,calls,[target]).unwrap();
             let uses = &census.uses[&target];
             assert!(uses.sites.is_empty());
@@ -22360,6 +22348,7 @@ i32(i32) transform=fn(x) { x };
             let item = |name| (0,project.modules[0].items.iter().position(|item|
                 matches!(item,ScalarItem::Function(f) if f.name==name)).unwrap());
             let (keep,extent,allocate) = (item("keep"),item("extent"),item("allocate"));
+            SourceCallCensus::assert_ingress_equivalent(project, calls, &[keep,extent]);
             let result = SourceCallCensus::build(project,calls,[keep,extent]).unwrap();
             let [generic] = result.uses[&keep].sites.as_slice() else { panic!("one generic initializer"); };
             assert_eq!(generic.owner,SourceOwner::Initialization(0));
@@ -23152,6 +23141,8 @@ i32(i32) transform=fn(x) { x };
                     let candidates = prepared.parts().0.modules[0].items.iter().enumerate().filter_map(
                         |(i, item)| matches!(item, ScalarItem::Function(_)).then_some((0, i)),
                     ).collect::<Vec<_>>();
+                    let (project, calls) = prepared.parts();
+                    source_call_census::SourceCallCensus::assert_ingress_equivalent(project, calls, &candidates);
                     let got = certainly_reached_from_unused_source(&prepared, &candidates).unwrap().covered;
                     assert_eq!(got.len(), want, "{layout:?} depth={depth} first={first} other={other}");
                     assert!(!got.contains(candidates.last().unwrap()), "independent activation must remain");

@@ -47,9 +47,22 @@ pub(super) struct SourceUses {
     pub(super) escapes: Vec<ValueUse>,
 }
 
+#[derive(Default)]
+pub(super) struct CompactTargetUses {
+    pub(super) count: usize,
+    pub(super) escaped: bool,
+}
+
+pub(super) struct CompactSourceIngress {
+    pub(super) uses: HashMap<PreparedCallable, CompactTargetUses>,
+    pub(super) leading_origins: HashMap<(PreparedCallable, OccurrenceOrdinal, PreparedCallable), usize>,
+    leading: HashMap<PreparedCallable, OccurrenceOrdinal>,
+}
+
 pub(super) struct SourceCallCensus {
     pub(super) uses: HashMap<PreparedCallable, SourceUses>,
     pub(super) foreign_or_indirect: usize,
+    compact: Option<CompactSourceIngress>,
 }
 
 impl SourceCallCensus {
@@ -60,16 +73,76 @@ impl SourceCallCensus {
         calls: &ProjectCallSiteResults,
         selected: impl IntoIterator<Item = PreparedCallable>,
     ) -> Option<Self> {
+        Self::build_mode(project, calls, selected, None)
+    }
+
+    pub(super) fn build_ingress(
+        project: &ScalarProject, calls: &ProjectCallSiteResults,
+        selected: impl IntoIterator<Item = PreparedCallable>,
+        leading: HashMap<PreparedCallable, OccurrenceOrdinal>,
+    ) -> Option<(CompactSourceIngress, usize)> {
+        let out = Self::build_mode(project, calls, selected, Some(leading))?;
+        Some((out.compact?, out.foreign_or_indirect))
+    }
+
+    #[cfg(test)]
+    pub(super) fn assert_ingress_equivalent(
+        project: &ScalarProject, calls: &ProjectCallSiteResults, selected: &[PreparedCallable],
+    ) {
+        let mut leading = HashMap::new();
+        for (module, owner) in project.modules.iter().enumerate() {
+            for (item, decl) in owner.items.iter().enumerate() {
+                if !matches!(decl, ScalarItem::Function(_)) { continue; }
+                let body = calls.function_body(module, item, None).unwrap();
+                if let Some(first) = body.structure.blocks[body.structure.root.0].items.first() {
+                    if let BlockItemKind::Evaluation { expression } = first.kind {
+                        leading.insert((module, item), expression);
+                    }
+                }
+            }
+        }
+        let detailed = Self::build(project, calls, selected.iter().copied()).unwrap();
+        let (compact, foreign) = Self::build_ingress(project, calls, selected.iter().copied(), leading.clone()).unwrap();
+        assert_eq!(foreign, detailed.foreign_or_indirect);
+        assert_eq!(compact.uses.len(), detailed.uses.len());
+        let mut origins = HashMap::new();
+        for (target, used) in &detailed.uses {
+            let stored = &compact.uses[target];
+            assert_eq!(stored.count, used.sites.len());
+            assert_eq!(stored.escaped, !used.escapes.is_empty());
+            for call in &used.sites {
+                if let (SourceUseKind::Direct, SourceOwner::Function { declaration, arms }, Some(site)) = (call.kind, &call.owner, call.site) {
+                    if arms.is_empty() && leading.get(declaration) == Some(&site) {
+                        *origins.entry((*declaration, site, *target)).or_insert(0usize) += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(compact.leading_origins, origins);
+    }
+
+    fn build_mode(
+        project: &ScalarProject, calls: &ProjectCallSiteResults,
+        selected: impl IntoIterator<Item = PreparedCallable>,
+        leading: Option<HashMap<PreparedCallable, OccurrenceOrdinal>>,
+    ) -> Option<Self> {
         let mut index = HashMap::new();
         let mut uses = HashMap::new();
+        let mut compact = leading.map(|leading| CompactSourceIngress {
+            uses: HashMap::new(), leading_origins: HashMap::new(), leading,
+        });
         for target @ (module, item) in selected {
             let module = project.modules.get(module)?;
             let ScalarItem::Function(function) = module.items.get(item)? else { return None; };
             let source = (&module.source, function.name_span);
             if index.insert(source, target).is_some() { return None; }
-            uses.insert(target, SourceUses::default());
+            if let Some(mode) = &mut compact {
+                mode.uses.insert(target, CompactTargetUses::default());
+            } else {
+                uses.insert(target, SourceUses::default());
+            }
         }
-        let mut out = Self { uses, foreign_or_indirect: 0 };
+        let mut out = Self { uses, foreign_or_indirect: 0, compact };
         // Even a loaded module outside the selected package may contain a
         // typed use or callable escape; it must not vanish from the census.
         for (module, source) in project.modules.iter().enumerate() {
@@ -106,7 +179,7 @@ impl SourceCallCensus {
                 if let Some(target) = index.get(&(&declaration.source, declaration.range)) {
                     let kind = if canonical.contains(&site) { kind } else { SourceUseKind::Unassociated };
                     let span = initializers.occurrences.get(site.0)?.span;
-                    out.record(*target, &owner, kind, Some(site), span, initializers.checked_call_signatures.get(&site));
+                    out.record(*target, &owner, kind, Some(site), span, initializers.checked_call_signatures.get(&site))?;
                 }
             }
             for (item, declaration) in source.items.iter().enumerate() {
@@ -127,7 +200,7 @@ impl SourceCallCensus {
         let owner = project.modules.get(callee.0)?;
         let ScalarItem::Function(function) = owner.items.get(callee.1)? else { return None; };
         let index = HashMap::from([((&owner.source,function.name_span),callee)]);
-        let mut census = Self { uses:HashMap::from([(callee,SourceUses::default())]), foreign_or_indirect:0 };
+        let mut census = Self { uses:HashMap::from([(callee,SourceUses::default())]), foreign_or_indirect:0, compact:None };
         census.scan_function(&index,caller,&body)?;
         Some(census.uses.remove(&callee)?.sites)
     }
@@ -155,7 +228,11 @@ impl SourceCallCensus {
             let declaration = &escape.declaration;
             if let Some(target) = index.get(&(&declaration.source, declaration.range)) {
                 let span = occurrences.get(site.0)?.span;
-                self.uses.get_mut(target)?.escapes.push(ValueUse { owner: owner.clone(), site, span });
+                if let Some(mode) = &mut self.compact {
+                    mode.uses.get_mut(target)?.escaped = true;
+                } else {
+                    self.uses.get_mut(target)?.escapes.push(ValueUse { owner: owner.clone(), site, span });
+                }
             }
         }
         Some(())
@@ -163,10 +240,22 @@ impl SourceCallCensus {
 
     fn record(&mut self, target: PreparedCallable, owner: &SourceOwner, kind: SourceUseKind,
         site: Option<OccurrenceOrdinal>, span: ByteSpan, signature: Option<&CheckedCallSignature>,
-    ) {
-        self.uses.get_mut(&target).expect("registered declaration").sites.push(SourceUse {
-            owner: owner.clone(), kind, site, span, signature: signature.cloned(),
-        });
+    ) -> Option<()> {
+        if let Some(mode) = &mut self.compact {
+            let row = mode.uses.get_mut(&target)?;
+            row.count = row.count.checked_add(1)?;
+            if let (SourceUseKind::Direct, SourceOwner::Function { declaration, arms }, Some(site)) = (kind, owner, site) {
+                if arms.is_empty() && mode.leading.get(declaration) == Some(&site) {
+                    let count = mode.leading_origins.entry((*declaration, site, target)).or_default();
+                    *count = count.checked_add(1)?;
+                }
+            }
+        } else {
+            self.uses.get_mut(&target)?.sites.push(SourceUse {
+                owner: owner.clone(), kind, site, span, signature: signature.cloned(),
+            });
+        }
+        Some(())
     }
 
     fn select_target(
@@ -209,7 +298,7 @@ impl SourceCallCensus {
                 associated[occurrence.site] = true;
                 if let Some((target, kind)) = self.select_target(index, &call.target)? {
                     let span = body.occurrences.get(ordinal.0)?.span;
-                    self.record(target, &owner, kind, Some(ordinal), span, body.checked_call_signatures.get(&ordinal));
+                    self.record(target, &owner, kind, Some(ordinal), span, body.checked_call_signatures.get(&ordinal))?;
                 }
             }
             for (slot, call) in body.sites.iter().enumerate() {
@@ -218,7 +307,7 @@ impl SourceCallCensus {
                         // No executable occurrence was authenticated. Retain
                         // the resolved source range and no checked signature.
                         self.record(target, &owner, SourceUseKind::Unassociated,
-                            None, call.source_span.range, None);
+                            None, call.source_span.range, None)?;
                     }
                 }
             }
@@ -228,7 +317,7 @@ impl SourceCallCensus {
                 if let Some((target, _)) = self.select_target(index, call)? {
                     let span = body.occurrences.get(ordinal.0)?.span;
                     self.record(target, &owner, SourceUseKind::AllocationLength, Some(ordinal), span,
-                        body.checked_call_signatures.get(&ordinal));
+                        body.checked_call_signatures.get(&ordinal))?;
                 }
             }
         }
