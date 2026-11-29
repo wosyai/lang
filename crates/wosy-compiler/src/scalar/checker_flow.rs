@@ -2131,7 +2131,7 @@ struct IntegerRow {
     equal_axes: Option<Rc<Vec<(usize, usize)>>>,
     affine: Option<Rc<IntegerAffineAxes>>,
     entry: Option<Rc<ProjectedEntry>>,
-    projected_from: u16,
+    projected_from: usize,
     #[cfg(feature = "internal-checker")]
     callable_history: usize,
     #[cfg(feature = "internal-checker")]
@@ -5005,7 +5005,7 @@ pub(super) struct ProjectedIntegerPair {
 struct IntegerPairReturnPartition {
     #[cfg(feature = "internal-checker")]
     span: super::ByteSpan,
-    anchor: u16,
+    anchor: usize,
     inputs: [Rc<IntegerSet>; 2],
     output: IntegerPairPartitionOutput,
 }
@@ -5062,65 +5062,126 @@ pub(super) fn covers_all_named_pair_inputs(
 }
 
 #[cfg(feature = "internal-checker")]
-fn covers_pair_inputs(pair: &ProjectedIntegerPair, full: [&IntegerSet; 2], anchor: u16, work: &mut usize) -> Option<bool> {
+fn covers_pair_inputs(pair: &ProjectedIntegerPair, full: [&IntegerSet; 2], anchor: usize, work: &mut usize) -> Option<bool> {
     if pair.caller_axes != [0, 1] || full.iter().any(|axis| axis.is_empty()) { return None; }
-    let [first_count, second_count] = full.map(IntegerSet::interval_count);
-    charge_call_work(work, pair.pieces.len())?;
-    let mut cost = [0usize; 2];
-    for piece in &pair.pieces {
+
+    #[derive(Clone, Copy)]
+    enum Event {
+        Domain(bool),
+        Piece { slot: usize, enter: bool },
+    }
+
+    #[derive(Default, Clone)]
+    struct Node {
+        count: usize,
+        all_required_covered: bool,
+    }
+
+    fn initialize(tree: &mut [Node], id: usize, range: std::ops::Range<usize>, needed: &[bool]) -> Option<()> {
+        if range.end.checked_sub(range.start)? == 1 {
+            tree.get_mut(id)?.all_required_covered = !needed[range.start];
+        } else {
+            let mid = range.start + (range.end - range.start) / 2;
+            let left = id.checked_mul(2)?;
+            let right = left.checked_add(1)?;
+            initialize(tree, left, range.start..mid, needed)?;
+            initialize(tree, right, mid..range.end, needed)?;
+            tree.get_mut(id)?.all_required_covered =
+                tree.get(left)?.all_required_covered && tree.get(right)?.all_required_covered;
+        }
+        Some(())
+    }
+
+    fn shift(tree: &mut [Node], id: usize, range: std::ops::Range<usize>,
+        affected: &std::ops::Range<usize>, enter: bool, needed: &[bool], work: &mut usize) -> Option<()> {
+        charge_call_work(work, 1)?;
+        if range.start >= affected.start && range.end <= affected.end {
+            let node = tree.get_mut(id)?;
+            node.count = if enter { node.count.checked_add(1)? } else { node.count.checked_sub(1)? };
+        } else {
+            let mid = range.start + (range.end - range.start) / 2;
+            let left = id.checked_mul(2)?;
+            if affected.start < mid { shift(tree, left, range.start..mid, affected, enter, needed, work)?; }
+            if affected.end > mid { shift(tree, left.checked_add(1)?, mid..range.end, affected, enter, needed, work)?; }
+        }
+        let covered = if range.end - range.start == 1 {
+            !needed[range.start]
+        } else {
+            let left = id.checked_mul(2)?;
+            tree.get(left)?.all_required_covered && tree.get(left.checked_add(1)?)?.all_required_covered
+        };
+        let node = tree.get_mut(id)?;
+        node.all_required_covered = node.count != 0 || covered;
+        Some(())
+    }
+
+    let mut y_cuts = Vec::new();
+    let mut events = Vec::new();
+    for (lower, upper) in full[1].intervals() {
+        y_cuts.push(lower.clone()); y_cuts.push(upper + 1);
+    }
+    for (lower, upper) in full[0].intervals() {
+        events.push((lower.clone(), Event::Domain(true)));
+        events.push((upper + 1, Event::Domain(false)));
+    }
+    for (slot, piece) in pair.pieces.iter().enumerate() {
         if piece.anchor != anchor { return None; }
-        for (total, axis) in cost.iter_mut().zip(&piece.inputs) {
-            *total = total.checked_add(axis.interval_count())?;
-        }
-    }
-    let sort_work = |count: usize| {
-        let depth = (usize::BITS - count.leading_zeros()) as usize;
-        count.checked_mul(depth.checked_mul(2)?.checked_add(4)?)
-    };
-    let scoped = anchor != 0;
-    let base_cuts = if scoped { first_count.checked_mul(2)? } else { 2 };
-    let cuts = cost[0].checked_mul(2)?.checked_add(base_cuts)?;
-    charge_call_work(work, sort_work(cuts)?.saturating_add(cost[0]).saturating_add(cost[1]))?;
-    let mut starts = Vec::with_capacity(cuts);
-    if scoped {
-        charge_call_work(work, pair.pieces.len().saturating_mul(first_count.saturating_add(second_count)))?;
-        for (lower, upper) in full[0].intervals() {
-            starts.push(lower.clone());
-            starts.push(upper + 1);
-        }
-    } else {
-        let (minimum, maximum) = full[0].extremes()?;
-        starts.push(minimum.clone());
-        starts.push(maximum + 1);
-    }
-    for piece in &pair.pieces {
-        if !piece.inputs[0].is_subset_of(full[0]) || !piece.inputs[1].is_subset_of(full[1]) { return None; }
         for (lower, upper) in piece.inputs[0].intervals() {
-            starts.push(lower.clone());
-            starts.push(upper + 1);
+            if !full[0].covers_closed(lower, upper) { return None; }
+            events.push((lower.clone(), Event::Piece { slot, enter: true }));
+            events.push((upper + 1, Event::Piece { slot, enter: false }));
+        }
+        for (lower, upper) in piece.inputs[1].intervals() {
+            if !full[1].covers_closed(lower, upper) { return None; }
+            y_cuts.push(lower.clone()); y_cuts.push(upper + 1);
         }
     }
-    starts.sort_unstable();
-    starts.dedup();
-    // Between consecutive first-axis boundaries, coverage by a rectangle
-    // cannot change. Check its actual second-axis union in each slab.
-    let mut active = Vec::new();
-    for slab in starts.windows(2) {
-        let first = &slab[0];
-        if scoped {
-            charge_call_work(work, 1usize.saturating_add(first_count))?;
-            if !full[0].contains(first) { continue; }
-        }
-        charge_call_work(work, pair.pieces.len().saturating_add(cost[0]).saturating_add(sort_work(cost[1])?)
-            .saturating_add(if scoped { second_count } else { 0 }))?;
-        active.clear();
-        let last = &slab[1] - 1;
-        for piece in &pair.pieces {
-            if piece.inputs[0].covers_closed(first, &last) { active.push(piece.inputs[1].as_ref()); }
-        }
-        if !full[1].is_subset_of(&IntegerSet::union(active.iter().copied())) { return Some(false); }
+    let sort_work = |count: usize| count.saturating_mul((usize::BITS - count.leading_zeros()) as usize);
+    charge_call_work(work, sort_work(y_cuts.len()).saturating_add(sort_work(events.len())))?;
+    y_cuts.sort_unstable(); y_cuts.dedup();
+    events.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+    let compressed = |point: &BigInt| y_cuts.binary_search(point).ok();
+
+    let leaves = y_cuts.len().checked_sub(1)?;
+    let whole = 0..leaves;
+    let mut needed = vec![false; leaves];
+    for (lower, upper) in full[1].intervals() {
+        needed.get_mut(compressed(lower)?..compressed(&(upper + 1))?)?.fill(true);
     }
-    Some(true)
+    let mut y_ranges = Vec::with_capacity(pair.pieces.len());
+    for piece in &pair.pieces {
+        y_ranges.push(piece.inputs[1].intervals().map(|(lower, upper)| {
+            Some(compressed(lower)?..compressed(&(upper + 1))?)
+        }).collect::<Option<Vec<_>>>()?);
+    }
+    let mut tree = vec![Node::default(); leaves.checked_mul(4)?];
+    initialize(&mut tree, 1, whole.clone(), &needed)?;
+    charge_call_work(work, tree.len())?;
+
+    let mut in_domain = 0usize;
+    let mut at = 0;
+    while let Some((cut, _)) = events.get(at) {
+        // The active set covers exactly [previous_cut, cut). End/start
+        // changes at this cut must settle before examining the next slab.
+        if in_domain != 0 && !tree.get(1)?.all_required_covered { return Some(false); }
+        let mut end = at;
+        while let Some((_, event)) = events.get(end).filter(|(position, _)| position == cut) {
+            charge_call_work(work, 1)?;
+            match event {
+                Event::Domain(inside) => {
+                    in_domain = if *inside { in_domain.checked_add(1)? } else { in_domain.checked_sub(1)? };
+                }
+                Event::Piece { slot, enter } => {
+                    for affected in y_ranges.get(*slot)? {
+                        shift(&mut tree, 1, whole.clone(), affected, *enter, &needed, work)?;
+                    }
+                }
+            }
+            end += 1;
+        }
+        at = end;
+    }
+    (in_domain == 0).then_some(true)
 }
 
 #[cfg(feature = "internal-checker")]
@@ -5534,6 +5595,49 @@ std::thread_local! {
 }
 
 impl ProjectedIntegerArgument<'_> {
+    fn pair_projection_rows(&mut self, axes: [usize; 2]) -> Option<(IntegerInputs, bool)> {
+        let mut affine_work = self.affine_work.as_deref_mut();
+        let mut seeded_affine = false;
+        let rows = self.path.0.iter().enumerate().map(|(index, row)| {
+            let cost = 3usize.saturating_add(row[axes[0]].interval_count())
+                .saturating_add(row[axes[1]].interval_count());
+            if let Some(affine_work) = affine_work.as_deref_mut() {
+                let comparisons = usize::BITS - row.equal_axes().len().leading_zeros();
+                charge_call_work(affine_work, cost.saturating_add(2 * comparisons as usize))?;
+            }
+            let first_axis = row.canonical_axis(axes[0]);
+            let second_axis = row.canonical_axis(axes[1]);
+            let same = first_axis == second_axis;
+            let projected_class = if let Some(class) = row.affine.as_deref() {
+                if !same && class.contains(first_axis) && class.contains(second_axis) {
+                    charge_call_work(affine_work.as_deref_mut()?, 1)?;
+                    let transform = class.between(first_axis, second_axis)?;
+                    seeded_affine = true;
+                    Some(Rc::new(IntegerAffineAxes { anchor: 0, members: vec![(1, transform)] }))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let first = Rc::clone(&row[axes[0]]);
+            let second = Rc::clone(&row[axes[1]]);
+            let mut next = if same {
+                let mut next = IntegerRow::new(vec![first]);
+                next.append_alias(0, second);
+                next
+            } else {
+                IntegerRow::new(vec![first, second])
+            };
+            next.affine = projected_class;
+            // Zero denotes an unprojected root; a projected row records the
+            // actual index of its originating caller row, not a small ID.
+            next.projected_from = index.checked_add(1)?;
+            Some(next)
+        }).collect::<Option<Vec<_>>>()?;
+        Some((IntegerInputs(rows), seeded_affine))
+    }
+
     pub(super) fn materialize_bounded(&mut self) -> Option<Rc<IntegerSet>> {
         let Some(work) = self.affine_work.as_deref_mut() else { return self.materialize(); };
         #[cfg(test)]
@@ -11402,47 +11506,8 @@ impl<'a> ExactCallCursor<'a> {
         calls: &'a FunctionCallSites, argument: &mut ProjectedIntegerArgument<'_>, other: usize, expected: &ScalarType,
     ) -> Option<Self> {
         let axes = [argument.caller_axis, other];
-        let mut work: usize = 0;
-        let mut affine_work = argument.affine_work.as_deref_mut();
-        let mut seeded_affine = false;
-        let rows = argument.path.0.iter().enumerate().map(|(index, row)| {
-            let cost = 3usize.saturating_add(row[axes[0]].interval_count())
-                .saturating_add(row[axes[1]].interval_count());
-            if let Some(affine_work) = affine_work.as_deref_mut() {
-                let comparisons = usize::BITS - row.equal_axes().len().leading_zeros();
-                charge_call_work(affine_work, cost.saturating_add(2 * comparisons as usize))?;
-            } else {
-                work = work.saturating_add(cost);
-            }
-            let first_axis = row.canonical_axis(axes[0]);
-            let second_axis = row.canonical_axis(axes[1]);
-            let same = first_axis == second_axis;
-            let projected_class = if let Some(class) = row.affine.as_deref() {
-                if !same && class.contains(first_axis) && class.contains(second_axis) {
-                    charge_call_work(affine_work.as_deref_mut()?, 1)?;
-                    let transform = class.between(first_axis, second_axis)?;
-                    seeded_affine = true;
-                    Some(Rc::new(IntegerAffineAxes { anchor: 0, members: vec![(1, transform)] }))
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            let first = Rc::clone(&row[axes[0]]);
-            let second = Rc::clone(&row[axes[1]]);
-            let mut next = if same {
-                let mut next = IntegerRow::new(vec![first]);
-                next.append_alias(0, second);
-                next
-            } else {
-                IntegerRow::new(vec![first, second])
-            };
-            next.affine = projected_class;
-            next.projected_from = u16::try_from(index.checked_add(1)?).ok()?;
-            Some(next)
-        }).collect::<Option<Vec<_>>>()?;
-        let mut child = Self::with_rows(calls, expected, IntegerInputs(rows), None, Some(axes))?;
+        let (rows, seeded_affine) = argument.pair_projection_rows(axes)?;
+        let mut child = Self::with_rows(calls, expected, rows, None, Some(axes))?;
         if seeded_affine { child.roots.affine_work = Some(0); }
         Some(child)
     }
@@ -11684,7 +11749,7 @@ impl<'a> ExactCallCursor<'a> {
                 let original = &self.block.path.0;
                 let mut work = self.roots.affine_work.unwrap_or(0);
                 for survivor in &projected.survivors.0 {
-                    let index = usize::from(survivor.projected_from).checked_sub(1)?;
+                    let index = survivor.projected_from.checked_sub(1)?;
                     let row = original.get(index)?;
                     work = work.saturating_add(row.len()).saturating_add(2usize.saturating_mul(row.equal_axes().len()))
                         .saturating_add(survivor[0].interval_count()).saturating_add(survivor[1].interval_count());
@@ -11693,7 +11758,7 @@ impl<'a> ExactCallCursor<'a> {
                 }
                 if let Some(retained) = &mut self.roots.affine_work { *retained = work; }
                 self.block.path.0 = projected.survivors.0.iter().map(|survivor| {
-                    let mut row = original[usize::from(survivor.projected_from) - 1].clone();
+                    let mut row = original.get(survivor.projected_from.checked_sub(1)?)?.clone();
                     row.replace_pair(projected.caller_axes, [Rc::clone(&survivor[0]), Rc::clone(&survivor[1])])?;
                     Some(row)
                 }).collect::<Option<Vec<_>>>()?;
@@ -11707,7 +11772,7 @@ impl<'a> ExactCallCursor<'a> {
                 let types = [self.roots.axes.get(first)?.1, self.roots.axes.get(second)?.1];
                 let axes = [Some(first), Some(second)];
                 for piece in projected.pieces {
-                    let index = usize::from(piece.anchor).checked_sub(1)?;
+                    let index = piece.anchor.checked_sub(1)?;
                     let row = original.get(index)?;
                     uses_affine |= attach_pair_return(row, axes, types, ty, piece.inputs, &piece.output, &mut joined, &mut work)?;
                 }
@@ -14472,6 +14537,82 @@ fn ordered_root_partition_reuses_original_one_sided_rows_and_axes() {
 }
 
 #[cfg(test)]
+#[cfg(feature = "internal-checker")]
+#[test]
+fn projected_pair_sweep_matches_sparse_rectangles_and_scales_by_boundaries() {
+    let mask_set = |bits: u16| {
+        let points = (0..12).filter(|bit| bits & (1u16 << bit) != 0)
+            .map(|bit| IntegerSet::singleton(&BigInt::from(bit - 6))).collect::<Vec<_>>();
+        Rc::new(IntegerSet::union(points.iter()))
+    };
+    let piece = |anchor, inputs| IntegerPairReturnPartition {
+        span: super::ByteSpan { start: 0, end: 0 }, anchor, inputs,
+        output: IntegerPairPartitionOutput::InputAlias(0),
+    };
+    let mut rng = 21u32;
+    let mut next = || { rng = rng.wrapping_mul(1664525).wrapping_add(1013904223); (rng >> 9) as u16 };
+    for case in 0..1_000 {
+        let a = (next() & 0xfff) | 1;
+        let b = (next() & 0xfff) | 1;
+        let [x, y] = [mask_set(a), mask_set(b)];
+        let anchor = if case % 2 == 0 { 0 } else { usize::from(u16::MAX) + 2 };
+        let mut pieces = (0..(next() % 14)).map(|_| piece(anchor,
+            [mask_set(next() & a), mask_set(next() & b)])).collect::<Vec<_>>();
+        if case % 4 == 0 { pieces.push(piece(anchor, [Rc::clone(&x), Rc::clone(&y)])); }
+        let pair = ProjectedIntegerPair { caller_axes: [0, 1], pieces };
+        let expected = (-6..6).map(BigInt::from).filter(|v| x.contains(v)).all(|a|
+            (-6..6).map(BigInt::from).filter(|v| y.contains(v)).all(|b|
+                pair.pieces.iter().any(|p| p.inputs[0].contains(&a) && p.inputs[1].contains(&b))));
+        assert_eq!(covers_pair_inputs(&pair, [&x, &y], anchor, &mut 0), Some(expected), "case {case}");
+    }
+
+    let mut prior = None;
+    let y = mask_set(0b1000_1111_0011);
+    let anchor = usize::from(u16::MAX) + 2;
+    for count in [128usize, 1_024, 8_192, 65_537] {
+        let pieces = (0..count).map(|point| piece(anchor,
+            [Rc::new(IntegerSet::singleton(&BigInt::from(point * 2))), Rc::clone(&y)])).collect::<Vec<_>>();
+        let x = IntegerSet::union(pieces.iter().map(|piece| piece.inputs[0].as_ref()));
+        let mut pair = ProjectedIntegerPair { caller_axes: [0, 1], pieces };
+        let mut work = 0;
+        assert_eq!(covers_pair_inputs(&pair, [&x, &y], anchor, &mut work), Some(true));
+        if let Some(prior) = prior { assert!(work <= 14 * prior, "{count}: {work} vs {prior}"); }
+        prior = Some(work);
+        pair.pieces.remove(count / 2);
+        assert_eq!(covers_pair_inputs(&pair, [&x, &y], anchor, &mut 0), Some(false));
+        pair.pieces.push(piece(anchor - 1, [Rc::new(IntegerSet::singleton(&0.into())), Rc::clone(&y)]));
+        assert_eq!(covers_pair_inputs(&pair, [&x, &y], anchor, &mut 0), None);
+    }
+}
+
+#[test]
+fn projected_pair_preserves_caller_rows_beyond_the_old_u16_limit() {
+    let former_limit = usize::from(u16::MAX);
+    let small = Rc::new(IntegerSet::singleton(&3.into()));
+    let last = Rc::new(IntegerSet::singleton(&97.into()));
+    let other = Rc::new(IntegerSet::singleton(&51.into()));
+    let mut caller = IntegerInputs::from_cells(
+        (0..former_limit + 2).map(|index| vec![Rc::clone(if index == former_limit + 1 { &last } else { &small }),
+            Rc::clone(&other)]).collect(),
+    );
+    let mut argument = ProjectedIntegerArgument {
+        ty: &ScalarType::I32, caller_axis: 0, slot: 0, path: &caller,
+        companion: ProjectedCompanion::Independent { ty: &ScalarType::I32, axis: 1 }, affine_work: None,
+    };
+    let (projected, correlated) = argument.pair_projection_rows([0, 1]).unwrap();
+    assert!(!correlated);
+    assert_eq!(projected.row_count(), former_limit + 2);
+    for (index, row) in projected.0.iter().enumerate() {
+        assert_eq!(row.projected_from, index + 1);
+        assert!(Rc::ptr_eq(&row[0], &caller.0[index][0]));
+        assert!(Rc::ptr_eq(&row[1], &caller.0[index][1]));
+    }
+    let edge = projected.0.last().unwrap();
+    let retained = edge.projected_from.checked_sub(1).unwrap();
+    let saved = caller.0.remove(retained);
+    assert_eq!(saved[0].singleton_value(), Some(&97.into()));
+}
+
 #[test]
 fn actual_call_projection_accepts_only_the_same_singleton_in_every_row() {
     let one = BigInt::from(1);
