@@ -2565,3 +2565,55 @@ fn ranked_ieee_proof_handles_large_finite_guard_without_inventing_a_bound() {
         }
     }
 }
+
+#[test]
+fn authored_array_witness_branches_keep_deep_typed_unions_and_exact_complements() {
+    use wosy_compiler::{
+        check_loaded_scalar_ordered_local_proof_contexts, parse_proof_source,
+        ScalarCheckerScope, ScalarPreparationInputs, ScalarTargetLayout,
+    };
+    let owner = wosy_syntax::SourceIdentity::new(
+        "local".into(), "app".into(), "src/main.w".into(), "typed-array-branch-complement".into());
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        for scope in [ScalarCheckerScope::CurrentPackage, ScalarCheckerScope::MainFlowOnly] {
+            let verify = |depth, witness, reject_type| {
+                let branch = if reject_type { "x == 256 || y == 2" } else { "x == 1 || y == 2" };
+                let guard = format!("{}({branch})", "!".repeat(depth));
+                let invocations = if scope == ScalarCheckerScope::MainFlowOnly {
+                    "u8[2] first = make(1, 0); u8[2] second = make(0, 2); u8[2] third = make(0, 0);"
+                } else { "" };
+                let text = format!(r#"%%start
+                    u8[2](u8, u8) make = fn(left, right) {{
+                        if (left == 1 || right == 2) {{ [7, 0] }} else {{ [0, 7] }}
+                    }};
+                    proof cells for make(x, y) -> (items)
+                        where ((x == 1 && y == 0) || (x == 0 && y == 2) || (x == 0 && y == 0))
+                        ensures (exists (u64 i where i < 2) {{ items[i] == 7 }})
+                    {{ if ({guard}) {{ core.witness(0); }} else {{ core.witness({witness}); }} }}
+                    {invocations}
+                %%end"#);
+                let (_, proof) = parse_proof_source(owner.clone(), text.clone(), &[]).ok().unwrap();
+                (text, check_loaded_scalar_ordered_local_proof_contexts(
+                    Vec::new(), [(proof, Vec::new())], vec![owner.clone()],
+                    ScalarPreparationInputs { target_layout }, scope, Vec::new(),
+                ))
+            };
+            for depth in [0, 72] {
+                let good = verify(depth, 1, false).1.unwrap();
+                assert!(good.active && good.aggregate_diagnostics.is_empty());
+                let (text, bad) = verify(depth, 0, false);
+                let bad = bad.unwrap();
+                let [failure] = bad.aggregate_diagnostics.as_slice() else { panic!("only the actual complement may reject") };
+                let span = failure.failed_step.as_ref().unwrap().range;
+                assert_eq!(&text[span.start as usize..span.end as usize], "core.witness(0)");
+                let cell = failure.cell.as_ref().unwrap();
+                assert_eq!((cell.index.to_string(), cell.value.to_string()), ("0".into(), "0".into()));
+                for axis in [0, 1] {
+                    assert!(failure.witness.intervals_at(0, axis).unwrap().all(|(lo, hi)|
+                        lo.to_string() == "0" && hi.to_string() == "0"));
+                }
+                assert!(verify(depth, 1, true).1.is_err(), "the widened conditional must still typecheck under u8");
+            }
+        }
+    }
+}

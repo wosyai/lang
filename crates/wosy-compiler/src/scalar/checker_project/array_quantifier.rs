@@ -15,6 +15,7 @@ pub(super) struct ArrayProof<'a> {
     shifted_witness: Option<(String, BigInt)>,
     entry_filter: Option<Vec<CheckerPredicate>>,
     entry_decision: Option<std::rc::Rc<EntryDecisionPlan>>,
+    branches: WitnessBranches,
     domain: IntegerSet,
     quantifier: FixedArrayQuantifier<BigInt>,
     relation: IntegerRelation,
@@ -133,8 +134,8 @@ impl<'a> ArrayProof<'a> {
         if existential && witness_split(&block).is_some() {
             let mut branches = Vec::new();
             let mut active = entry_filter.unwrap_or_default();
-            compile_witness_branches(block.clone(), &inputs, body, &mut active, array_work,
-                &mut |leaf, filter, work| {
+            compile_witness_branches(block.clone(), &inputs, body, source, owner.target_layout, &mut active, array_work,
+                &mut |leaf, filter, path, work| {
                     let leaf = derive_witness_leaf(leaf)?;
                     let argument = authored_witness_argument(&leaf)?;
                     let (image, quantifier, shifted_witness) = if let Some((universal, target)) = &witness_dependency {
@@ -154,7 +155,7 @@ impl<'a> ArrayProof<'a> {
                     branches.push(Self {
                         proof, source, owner: &owner.source, target, goal: wosy_syntax::byte_span(&goal_node),
                         failed_step: Some(witness_step_span(&leaf)?), shifted_witness, entry_filter: Some(filter.to_vec()),
-                        entry_decision: entry_decision.clone(),
+                        entry_decision: entry_decision.clone(), branches: path.clone(),
                         domain: image.into_owned(), quantifier, relation, expected: expected.clone(), body, result: &output.ty,
                     });
                     Ok(())
@@ -198,7 +199,7 @@ impl<'a> ArrayProof<'a> {
         }
         let goal = if matches!(quantifier_kind, FixedArrayQuantifier::FindWitness) { &quantifier } else { &goal_node };
         Ok(vec![Self { proof, source, owner: &owner.source, target, goal: wosy_syntax::byte_span(goal), failed_step, shifted_witness,
-            entry_filter, entry_decision, domain, quantifier: quantifier_kind, relation, expected, body,
+            entry_filter, entry_decision, branches: WitnessBranches::default(), domain, quantifier: quantifier_kind, relation, expected, body,
             result: &output.ty }])
     }
 
@@ -271,44 +272,99 @@ fn derive_witness_leaf(leaf: &CstNode) -> Result<ScalarBlock, ProjectCheck> {
     Ok(derive_block(leaf))
 }
 
+#[derive(Clone, Default)]
+struct WitnessBranches(Option<std::rc::Rc<WitnessBranch>>);
+
+struct WitnessBranch {
+    previous: WitnessBranches,
+    decision: std::rc::Rc<EntryDecisionPlan>,
+    selected: bool,
+}
+
+impl WitnessBranches {
+    fn push(&self, decision: std::rc::Rc<EntryDecisionPlan>, selected: bool) -> Self {
+        Self(Some(std::rc::Rc::new(WitnessBranch { previous: self.clone(), decision, selected })))
+    }
+
+    fn entries(&self, work: &mut usize) -> Result<Vec<&WitnessBranch>, ProjectCheck> {
+        let mut entries = Vec::new();
+        let mut cursor = self.0.as_deref();
+        while let Some(branch) = cursor {
+            charge_call_work(work, 1).ok_or(ProjectCheck::Unsupported)?;
+            entries.push(branch);
+            cursor = branch.previous.0.as_deref();
+        }
+        Ok(entries)
+    }
+
+    fn accepts(&self, arguments: &[&BigInt], work: &mut usize) -> Result<bool, ProjectCheck> {
+        for branch in self.entries(work)?.into_iter().rev() {
+            if branch.decision.accepts(arguments, work)? != branch.selected { return Ok(false); }
+        }
+        Ok(true)
+    }
+
+    fn restrict(&self, mut rectangles: Vec<Vec<IntegerSet>>, work: &mut usize) -> Result<Vec<Vec<IntegerSet>>, ProjectCheck> {
+        for branch in self.entries(work)?.into_iter().rev() {
+            let mut admitted = Vec::new();
+            for rectangle in rectangles {
+                admitted.extend(branch.decision.boxes_for(rectangle, branch.selected, work)?);
+            }
+            rectangles = admitted;
+            if rectangles.is_empty() { break; }
+        }
+        Ok(rectangles)
+    }
+}
+
 fn compile_witness_branches(
-    steps: CstNode, inputs: &[String], body: &FunctionCallSites, active: &mut Vec<CheckerPredicate>,
-    work: &mut usize,
-    emit: &mut impl FnMut(&CstNode, &[CheckerPredicate], &mut usize) -> Result<(), ProjectCheck>,
+    steps: CstNode, inputs: &[String], body: &FunctionCallSites, source: &SourceIdentity,
+    layout: ScalarTargetLayout, active: &mut Vec<CheckerPredicate>, work: &mut usize,
+    emit: &mut impl FnMut(&CstNode, &[CheckerPredicate], &WitnessBranches, &mut usize) -> Result<(), ProjectCheck>,
 ) -> Result<(), ProjectCheck> {
     enum Work {
-        Start(CstNode),
+        Start(CstNode, WitnessBranches),
         Finish,
-        Enter(CstNode, CheckerPredicate),
+        Enter(CstNode, WitnessBranches, CheckerPredicate),
     }
-    let mut pending = vec![Work::Start(steps)];
+    let mut pending = vec![Work::Start(steps, WitnessBranches::default())];
     while let Some(next) = pending.pop() {
         charge_call_work(work, 1).ok_or(ProjectCheck::Unsupported)?;
-        let step = match next {
+        let (step, path) = match next {
             Work::Finish => { active.pop().ok_or(ProjectCheck::Unsupported)?; continue; }
-            Work::Enter(step, criterion) => {
+            Work::Enter(step, path, criterion) => {
                 active.push(criterion);
                 pending.push(Work::Finish);
-                step
+                (step, path)
             }
-            Work::Start(step) => step,
+            Work::Start(step, path) => (step, path),
         };
         if let Some((condition, yes, no)) = witness_split(&step) {
-            if condition.descendants().take(MAX_ACTUAL_CALL_DEPTH + 1).count() > MAX_ACTUAL_CALL_DEPTH {
-                return Err(ProjectCheck::Unsupported);
-            }
             let expression = derive_expression(&condition);
-            let passing = proof_input_condition::<true>(&expression, inputs, body, false)?;
-            let failing = proof_input_condition::<true>(&expression, inputs, body, true)?;
-            pending.push(Work::Enter(no, failing));
-            pending.push(Work::Enter(yes, passing));
+            match proof_input_condition::<true>(&expression, inputs, body, false) {
+                Ok(passing) => {
+                    let failing = proof_input_condition::<true>(&expression, inputs, body, true)?;
+                    pending.push(Work::Enter(no, path.clone(), failing));
+                    pending.push(Work::Enter(yes, path, passing));
+                }
+                Err(ProjectCheck::Unsupported) => {
+                    if !pure_proof_input_expression(&expression) { return Err(ProjectCheck::Unsupported); }
+                    let params = inputs.iter().zip(&body.boundary.parameters)
+                        .map(|(name, parameter)| (name.clone(), parameter.ty.clone()));
+                    typecheck_proof_where(source, layout, &expression, params).map_err(ProjectCheck::Invalid)?;
+                    let decision = std::rc::Rc::new(EntryDecisionPlan::prepare(&expression, inputs, body, work)?);
+                    pending.push(Work::Start(no, path.push(decision.clone(), false)));
+                    pending.push(Work::Start(yes, path.push(decision, true)));
+                }
+                Err(error) => return Err(error),
+            }
         } else {
             let cost = active.iter().try_fold(1usize, |total, filter| total.checked_add(match filter {
                 CheckerPredicate::EntryDomain { values, .. } => values.interval_count().saturating_add(1),
                 _ => 1,
             })).ok_or(ProjectCheck::Unsupported)?;
             charge_call_work(work, cost).ok_or(ProjectCheck::Unsupported)?;
-            emit(&step, active, work)?;
+            emit(&step, active, &path, work)?;
         }
     }
     Ok(())
@@ -651,7 +707,7 @@ impl ActualIntegerObserver for Evidence<'_, '_> {
             let selected = if guard.accepts(args) && check.applicable() {
                 let accepted = plan.entry_decision.as_ref().map_or(Ok(true), |decision|
                     decision.accepts(args, &mut self.work))?;
-                accepted.then_some(check)
+                (accepted && plan.branches.accepts(args, &mut self.work)?).then_some(check)
             } else { None };
             applicable |= selected.is_some();
             checks.push(selected);
@@ -721,8 +777,12 @@ impl SymbolicRootProof for Symbolic<'_, '_, '_> {
         let entry = self.symbolic_entry(group, first)?;
         let mut checks = Vec::with_capacity(group.ids.len());
         for (index, &id) in group.ids.iter().enumerate() {
-            let enabled = !matches!(&entry, SymbolicEntry::Nullary)
-                || self.guards[id].as_ref().ok_or(ProjectCheck::Unsupported)?.accepts(&[]);
+            let plan = &self.cohort.plans[id];
+            let enabled = if matches!(&entry, SymbolicEntry::Nullary) {
+                let guard = self.guards[id].as_ref().ok_or(ProjectCheck::Unsupported)?;
+                guard.accepts(&[]) && plan.entry_decision.as_ref().map_or(Ok(true), |decision|
+                    decision.accepts(&[], &mut self.work))? && plan.branches.accepts(&[], &mut self.work)?
+            } else { true };
             let domain = match &entry {
                 SymbolicEntry::Guarded { rectangles, originals, .. } =>
                     Some(rectangles.get(originals[index].clone()).ok_or(ProjectCheck::Unsupported)?),
@@ -769,10 +829,10 @@ impl Symbolic<'_, '_, '_> {
         &mut self, group: &Group, first: &'a ArrayProof<'_>,
     ) -> Result<SymbolicEntry<'a>, ProjectCheck> {
         let common = first.entry_filter.as_deref().unwrap_or_default();
-        let mut same = first.entry_decision.is_none();
+        let mut same = first.entry_decision.is_none() && first.branches.0.is_none();
         for &id in &group.ids[1..] {
             let plan = &self.cohort.plans[id];
-            if plan.entry_decision.is_some() { same = false; break; }
+            if plan.entry_decision.is_some() || plan.branches.0.is_some() { same = false; break; }
             let filter = plan.entry_filter.as_deref().unwrap_or_default();
             let guards = filter.iter().chain(common).try_fold(0usize, |cost, predicate| {
                 cost.checked_add(match predicate {
@@ -795,11 +855,11 @@ impl Symbolic<'_, '_, '_> {
                 .and_then(|guard| guard.integer_rectangle(first.body, &mut self.work))
                 .ok_or(ProjectCheck::Unsupported)?;
             let begin = rectangles.len();
-            if let Some(decision) = self.cohort.plans[id].entry_decision.as_ref() {
-                rectangles.extend(decision.boxes(base, &mut self.work)?);
-            } else {
-                rectangles.push(base);
-            }
+            let plan = &self.cohort.plans[id];
+            let selected = if let Some(decision) = plan.entry_decision.as_ref() {
+                decision.boxes_for(base, true, &mut self.work)?
+            } else { vec![base] };
+            rectangles.extend(plan.branches.restrict(selected, &mut self.work)?);
             originals.push(begin..rectangles.len());
         }
         Ok(SymbolicEntry::Guarded { arity, rectangles, originals })
@@ -893,7 +953,8 @@ impl EntryDecisionPlan {
         }
     }
 
-    fn boxes(&self, full: Vec<IntegerSet>, work: &mut usize) -> Result<Vec<Vec<IntegerSet>>, ProjectCheck> {
+    fn boxes_for(&self, full: Vec<IntegerSet>, selected: bool, work: &mut usize) -> Result<Vec<Vec<IntegerSet>>, ProjectCheck> {
+        let discard = if selected { EntryDecision::Reject } else { EntryDecision::Accept };
         if full.len() != self.arity { return Err(ProjectCheck::Unsupported); }
         if full.iter().any(IntegerSet::is_empty) { return Ok(Vec::new()); }
         let mut boxes = Vec::new();
@@ -902,8 +963,10 @@ impl EntryDecisionPlan {
             loop {
                 charge_call_work(work, 1).ok_or(ProjectCheck::Unsupported)?;
                 match entry {
-                    EntryDecision::Accept => { boxes.push(domains); break; }
-                    EntryDecision::Reject => break,
+                    EntryDecision::Accept | EntryDecision::Reject => {
+                        if entry != discard { boxes.push(domains); }
+                        break;
+                    }
                     EntryDecision::Check(id) => {
                         let (axis, relation, bound, exits) = self.rules.get(id).ok_or(ProjectCheck::Unsupported)?;
                         let axis = *axis;
@@ -913,11 +976,11 @@ impl EntryDecisionPlan {
                             (true, true) => break,
                             (true, false) => { domains[axis] = no; entry = exits[0]; }
                             (false, true) => { domains[axis] = yes; entry = exits[1]; }
-                            (false, false) if exits[0] == EntryDecision::Reject => {
+                            (false, false) if exits[0] == discard => {
                                 domains[axis] = yes;
                                 entry = exits[1];
                             }
-                            (false, false) if exits[1] == EntryDecision::Reject => {
+                            (false, false) if exits[1] == discard => {
                                 domains[axis] = no;
                                 entry = exits[0];
                             }
