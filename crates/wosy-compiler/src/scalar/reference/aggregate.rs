@@ -6649,12 +6649,14 @@ impl ProjectedCheckedUse {
 
 pub(in crate::scalar) type CheckedGenericReceiver =
     (BodyKey, usize, ProjectedCheckedUse, usize, ScalarReferenceMutability);
+type ConcreteCheckedRecipe = (BodyKey, usize);
+type ConcreteCheckedVariants = std::sync::Arc<[ConcreteCheckedRecipe]>;
 pub(in crate::scalar) struct CheckedProjectedGenericCohort {
-    pub(in crate::scalar) mode: ScalarReferenceMutability,
-    pub(in crate::scalar) instances: Vec<Vec<ScalarType>>,
-    pub(in crate::scalar) receivers: Vec<(BodyKey, usize, ProjectedCheckedUse, usize, std::sync::Arc<[usize]>)>,
+    pub(in crate::scalar) recipes: BTreeMap<BodyKey, Vec<Vec<ScalarType>>>,
+    pub(in crate::scalar) receivers: Vec<(BodyKey, usize, ProjectedCheckedUse, usize, ConcreteCheckedVariants, ScalarReferenceMutability)>,
     pub(in crate::scalar) relays: BTreeMap<BodyKey, BTreeSet<usize>>,
 }
+
 
 fn checked_projected_receiver_uses(
     caller: &Body<'_>, occurrence: OccurrenceOrdinal,
@@ -12560,7 +12562,7 @@ impl ProjectReferenceResults {
 
     pub(in crate::scalar) fn checked_projected_generic_cohorts(
         &self, project: &ScalarProject, calls: &ProjectCallSiteResults,
-    ) -> Option<BTreeMap<BodyKey, CheckedProjectedGenericCohort>> {
+    ) -> Option<Vec<CheckedProjectedGenericCohort>> {
         let module_at = |module: usize| {
             let row = project.modules.get(module)?;
             let calls = calls.modules.get(module)?.as_ref().ok()?;
@@ -12577,7 +12579,7 @@ impl ProjectReferenceResults {
                 let ScalarType::CheckedReference { mutability, .. } = &output.ty else { return None; };
                 Some(((module, item, None), *mutability))
             })).collect();
-        if candidates.is_empty() { return Some(BTreeMap::new()); }
+        if candidates.is_empty() { return Some(Vec::new()); }
         let mut declarations = HashMap::new();
         let mut reservations = AggregateReservations::default();
         for (module, row) in project.modules.iter().enumerate() {
@@ -12595,30 +12597,40 @@ impl ProjectReferenceResults {
             calls.modules.iter().filter_map(|module| Some(&module.as_ref().ok()?.initialization)))?;
         let mut receiver_indices = BTreeMap::new();
         let mut receiver_aliases = BTreeMap::new();
-        Some(candidates.into_iter().filter_map(|(key, mode)| {
-            // Initializers don't yet have this lexical checked owner
-            // transport. Do not hide any selected use or alter its ABI.
-            if uses.instantiated_initializers.contains_key(&key) { return None; }
-            let instances = self.exact_tree_generic_arguments(key, project, &reservations, &uses, &declarations, &module_at)?;
-            let ids: HashMap<_, _> = instances.iter().enumerate().map(|(index, arguments)|
-                (arguments.iter().map(scalar_type_identity).collect::<Vec<_>>(), index)).collect();
-            let mut receivers = Vec::new();
-            struct Relay {
-                leaves: BTreeSet<usize>,
-                reached: BTreeMap<usize, std::sync::Arc<[usize]>>,
+        struct Relay {
+            mode: ScalarReferenceMutability,
+            leaves: BTreeSet<usize>,
+            reached: BTreeMap<usize, ConcreteCheckedVariants>,
+        }
+        let mut recipes = BTreeMap::new();
+        let mut relays = BTreeMap::<BodyKey, Relay>::new();
+        let mut receivers = Vec::new();
+        let mut pending = Vec::new();
+        for (key, mode) in candidates {
+            let collect = || {
+                if uses.instantiated_initializers.contains_key(&key) { return None; }
+                let instances = self.exact_tree_generic_arguments(key, project, &reservations, &uses, &declarations, &module_at)?;
+                let ids: HashMap<_, _> = instances.iter().enumerate().map(|(variant, arguments)|
+                    (arguments.iter().map(scalar_type_identity).collect::<Vec<_>>(), variant)).collect();
+                let observed = uses.consumers.get(&key)?.iter().map(|call| {
+                    let cfg = self.reference_cfg(call.body.0, call.body.1, call.body.2)?;
+                    let at = cfg.primary_call_point(call.occurrence)?;
+                    let CfgPointKind::Call { expression: ScalarExpression::Call { type_arguments, .. }, .. } =
+                        &cfg.points.get(at.0)?.kind else { return None; };
+                    let variant = *ids.get(&type_arguments.iter().map(|argument| scalar_type_identity(&argument.ty)).collect::<Vec<_>>())?;
+                    Some((key, *call, ConcreteCheckedVariants::from([(key, variant)]), mode))
+                }).collect::<Option<Vec<_>>>()?;
+                Some((instances, observed))
+            };
+            if let Some((instances, observed)) = collect() {
+                recipes.insert(key, instances);
+                pending.extend(observed);
             }
-            let mut relays = BTreeMap::<BodyKey, Relay>::new();
-            let mut pending = Vec::new();
-            for call in uses.consumers.get(&key)? {
-                let cfg = self.reference_cfg(call.body.0, call.body.1, call.body.2)?;
-                let at = cfg.primary_call_point(call.occurrence)?;
-                let CfgPointKind::Call { expression: ScalarExpression::Call { type_arguments, .. }, .. } =
-                    &cfg.points.get(at.0)?.kind else { return None; };
-                let variant = *ids.get(&type_arguments.iter().map(|argument| scalar_type_identity(&argument.ty)).collect::<Vec<_>>())?;
-                pending.push((key, *call, std::sync::Arc::<[usize]>::from([variant])));
-            }
-            while let Some((target, call, variants)) = pending.pop() {
-                if !call.closed || reservations.bodies.get(&call.body) != Some(&true) || call.body == key || call.body == target {
+        }
+        let mut rejected = BTreeSet::new();
+        while let Some((target, call, variants, mode)) = pending.pop() {
+            let mut visit = || {
+                if !call.closed || reservations.bodies.get(&call.body) != Some(&true) || call.body == target {
                     return None;
                 }
                 let result = self.function_result(call.body.0, call.body.1, call.body.2)?;
@@ -12633,8 +12645,8 @@ impl ProjectReferenceResults {
                 } else { None };
                 let aliases = receiver_aliases.entry(call.body).or_insert_with(std::cell::OnceCell::new);
                 if let Some(receipt) = classify_closed_projected_use(&caller, call.occurrence, primary, index, aliases, mode) {
-                    receivers.push((call.body, call.occurrence.0, receipt, sites.structure.root.0, variants));
-                    continue;
+                    receivers.push((call.body, call.occurrence.0, receipt, sites.structure.root.0, variants.clone(), mode));
+                    return Some(());
                 }
                 let ScalarItem::Function(function) = input.items.get(call.body.1)? else { return None; };
                 let identity = (call.body.0, call.body.1);
@@ -12667,28 +12679,73 @@ impl ProjectReferenceResults {
                             self.projected_array_extents(call.body.0, call.body.1, call.body.2)?
                                 .checked_forward_leaves_for_mode(slot.expression, &allowed, mode)?.0
                         };
-                        entry.insert(Relay { leaves, reached: BTreeMap::new() })
+                        entry.insert(Relay { mode, leaves, reached: BTreeMap::new() })
                     }
                 };
-                if !relay.leaves.contains(&call.occurrence.0) { return None; }
+                if relay.mode != mode || !relay.leaves.contains(&call.occurrence.0) { return None; }
                 if let Some(previous) = relay.reached.get(&call.occurrence.0) {
-                    if previous != &variants { return None; }
-                    continue;
+                    return (previous == &variants).then_some(());
                 }
-                relay.reached.insert(call.occurrence.0, variants);
+                relay.reached.insert(call.occurrence.0, variants.clone());
                 if relay.reached.len() == relay.leaves.len() {
-                    // Reaching one leaf does not authorize a wrapper. Only
-                    // issue its exact caller work after all authored CFG
-                    // alternatives have a concrete receipt of this cohort.
-                    let all: std::sync::Arc<[usize]> = relay.reached.values().flat_map(|values| values.iter().copied())
+                    let all: ConcreteCheckedVariants = relay.reached.values().flat_map(|values| values.iter().copied())
                         .collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>().into();
-                    pending.extend(uses.consumers.get(&call.body)?.iter().map(|next| (call.body, *next, all.clone())));
+                    pending.extend(uses.consumers.get(&call.body)?.iter().map(|next| (call.body, *next, all.clone(), mode)));
+                }
+                Some(())
+            };
+            if visit().is_none() { rejected.extend(variants.iter().map(|&(recipe, _)| recipe)); }
+        }
+
+        // Commit all recipe codecs sharing any physical relay together. A
+        // rejected sibling/specialization cannot leave the other branch with
+        // an ABI that only writes the hidden original on some executions.
+        let mut adjacent = BTreeMap::<BodyKey, Vec<BodyKey>>::new();
+        let mut completed = Vec::new();
+        for (body, relay) in relays {
+            let roots: BTreeSet<_> = relay.reached.values().flat_map(|values| values.iter().map(|&(recipe, _)| recipe)).collect();
+            let Some(&first) = roots.first() else { continue; };
+            if relay.reached.len() != relay.leaves.len() {
+                rejected.extend(roots);
+                continue;
+            }
+            for &other in roots.iter().skip(1) {
+                adjacent.entry(first).or_default().push(other);
+                adjacent.entry(other).or_default().push(first);
+            }
+            completed.push((first, body, relay.leaves));
+        }
+
+        let mut membership = BTreeMap::<BodyKey, usize>::new();
+        let mut cohorts = Vec::new();
+        for (&root, _) in &recipes {
+            if membership.contains_key(&root) { continue; }
+            let component = cohorts.len();
+            let mut work = vec![root];
+            membership.insert(root, component);
+            let mut eligible = true;
+            while let Some(next) = work.pop() {
+                eligible &= !rejected.contains(&next);
+                for &other in adjacent.get(&next).into_iter().flatten() {
+                    if let std::collections::btree_map::Entry::Vacant(entry) = membership.entry(other) {
+                        entry.insert(component);
+                        work.push(other);
+                    }
                 }
             }
-            if receivers.is_empty() || relays.values().any(|relay| relay.reached.len() != relay.leaves.len()) { return None; }
-            let relays = relays.into_iter().map(|(body, relay)| (body, relay.leaves)).collect();
-            Some((key, CheckedProjectedGenericCohort { mode, instances, receivers, relays }))
-        }).collect())
+            cohorts.push(eligible.then(|| CheckedProjectedGenericCohort { recipes: BTreeMap::new(), receivers: Vec::new(), relays: BTreeMap::new() }));
+        }
+        for (recipe, variants) in recipes {
+            if let Some(cohort) = cohorts[membership[&recipe]].as_mut() { cohort.recipes.insert(recipe, variants); }
+        }
+        for (recipe, relay, leaves) in completed {
+            if let Some(cohort) = cohorts[membership[&recipe]].as_mut() { cohort.relays.insert(relay, leaves); }
+        }
+        for receiver in receivers {
+            let &(recipe, _) = receiver.4.first()?;
+            if let Some(cohort) = cohorts[membership[&recipe]].as_mut() { cohort.receivers.push(receiver); }
+        }
+        Some(cohorts.into_iter().flatten().filter(|cohort| !cohort.receivers.is_empty()).collect())
     }
 
     fn is_indexed_tree_producer_edge(

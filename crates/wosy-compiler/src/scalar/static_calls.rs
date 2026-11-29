@@ -1291,27 +1291,32 @@ fn analyze_scalar_build_mode(
     }
     if projected_owners && prepared.checked_access.is_some() && validation.diagnostics.is_empty() {
         let cohorts = validation.results.checked_projected_generic_cohorts(&prepared.project, &prepared.calls).unwrap_or_default();
-        for (key, cohort) in cohorts {
-            let mut optional = Vec::new();
-            let Some(qualified) = cohort.instances.into_iter().map(|arguments| {
-                let concrete = validation.prepare_concrete_projected_checked_producer(key, &arguments).ok()?;
-                optional.push(concrete.plan.projected_checked_return.as_ref()
-                    .and_then(|plan| plan.checked_indexed_alternatives.as_ref())
-                    .is_some_and(|choice| !choice.nulls.is_empty()));
-                Some((arguments.iter().map(scalar_type_identity).collect::<Vec<_>>(), concrete))
-            }).collect::<Option<HashMap<_, _>>>() else { continue; };
-            let Some(receivers) = cohort.receivers.into_iter().map(|(body, call, used, root, variants)| {
+        for cohort in cohorts {
+            let mut optional_by_recipe = BTreeMap::new();
+            let Some(qualified) = cohort.recipes.into_iter().map(|(key, variants)| {
+                let mut optional = Vec::with_capacity(variants.len());
+                let qualified = variants.into_iter().map(|arguments| {
+                    let concrete = validation.prepare_concrete_projected_checked_producer(key, &arguments).ok()?;
+                    optional.push(concrete.plan.projected_checked_return.as_ref()
+                        .and_then(|plan| plan.checked_indexed_alternatives.as_ref())
+                        .is_some_and(|choice| !choice.nulls.is_empty()));
+                    Some((arguments.iter().map(scalar_type_identity).collect::<Vec<_>>(), concrete))
+                }).collect::<Option<HashMap<_, _>>>()?;
+                optional_by_recipe.insert(key, optional);
+                Some((key, qualified))
+            }).collect::<Option<BTreeMap<_, _>>>() else { continue; };
+            let Some(receivers) = cohort.receivers.into_iter().map(|(body, call, used, root, variants, mode)| {
                 if variants.is_empty() { return None; }
-                let optional = variants.iter().try_fold(false, |found, &variant|
-                    optional.get(variant).map(|&candidate| found || candidate))?;
-                (!optional || used.optional()).then_some((body, call, used.with_optional(optional), root, cohort.mode))
+                let optional = variants.iter().try_fold(false, |found, &(recipe, variant)|
+                    optional_by_recipe.get(&recipe)?.get(variant).map(|&candidate| found || candidate))?;
+                (!optional || used.optional()).then_some((body, call, used.with_optional(optional), root, mode))
             }).collect::<Option<Vec<_>>>() else { continue; };
             if cohort.relays.iter().any(|(body, ordinal)| validation.generic_checked_relays.get(body)
                 .is_some_and(|prior| prior != ordinal))
             { continue; }
             validation.generic_checked_relays.extend(cohort.relays);
             validation.generic_checked_receivers.extend(receivers);
-            validation.concrete_checked_producers.insert(key, qualified);
+            validation.concrete_checked_producers.extend(qualified);
         }
     }
     let shapes = validation.concrete_tree_producers.iter().map(|(&key, instances)| (key,
