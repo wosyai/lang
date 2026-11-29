@@ -12353,7 +12353,7 @@ impl PreparedScalarOrderedCheck {
             (Vec::new(), Vec::new(), Vec::new())
         };
         Ok(PreparedStartupAuthoredCheck { owner, empty_root, callable_roots, proven_joins,
-            mandatory_startup_scalars: mandatory_startup_scalars.into_iter().map(|(item, _)| (0, item)).collect() })
+            mandatory_startup_scalars })
     }
 }
 
@@ -12542,7 +12542,7 @@ fn prove_typed_local_roots(
 fn plan_closed_authored_roots(
     owner: &PreparedCheckerProject, root: &SourceIdentity, startup_count: usize,
     ordinals: &HashMap<&SourceIdentity, usize>, mut deferred: HashMap<usize, Vec<usize>>, allow_startup_scalars: bool,
-) -> Result<(Vec<PreparedCallable>, Vec<(usize, ByteSpan)>, Vec<wosy_syntax::SourceSpan>), ProjectCheck> {
+) -> Result<(Vec<PreparedCallable>, Vec<PreparedCallable>, Vec<wosy_syntax::SourceSpan>), ProjectCheck> {
     let (project, calls) = owner.parts();
     let mut callable_roots = Vec::new();
     let mut mandatory_startup_scalars = Vec::new();
@@ -12568,6 +12568,26 @@ fn plan_closed_authored_roots(
         order[ordinals[source]] = position;
     }
     ordered.sort_unstable_by_key(|&(module, item)| (order[module], item));
+    // A startup-only scalar may use its concrete invocation only after a
+    // package-wide typed census excludes independent entries and escapes.
+    let root_module = *ordinals.get(root).ok_or(ProjectCheck::Unsupported)?;
+    let mut singleton = HashSet::new();
+    if allow_startup_scalars && project.initialization_order.len() == project.modules.len() {
+        let mut candidates = Vec::new();
+        for &(module,item) in &ordered {
+            if module != root_module || owner.may_enter_independently((module,item)) { continue; }
+            let body = calls.function_body(module,item,None).ok_or(ProjectCheck::Unsupported)?;
+            if !closed_startup_scalar_history(body) { continue; }
+            let Some(ScalarItem::Function(function)) = project.modules[module].items.get(item) else { return Err(ProjectCheck::Unsupported); };
+            candidates.push((item,function.name_span));
+        }
+        if !candidates.is_empty() {
+            let sources = project.initialization_order.iter().collect::<Vec<_>>();
+            if let Some(uses) = calls.owned_direct_startup_callable_uses_in(root,&sources,candidates.iter().map(|(_,span)| (root,*span)),None) {
+                singleton.extend(candidates.into_iter().filter_map(|(item,span)| (uses.get(&(root,span)).map(Vec::len) == Some(1)).then_some((root_module,item))));
+            }
+        }
+    }
     let mut planned_histories = HashSet::new();
     let mut history_work = 0;
     for (module, item) in ordered {
@@ -12576,11 +12596,8 @@ fn plan_closed_authored_roots(
             return Err(ProjectCheck::Unsupported);
         }
         let body = calls.function_body(module, item, None).ok_or(ProjectCheck::Unsupported)?;
-        if allow_startup_scalars && startup_count == 1 && module == 0
-            && !owner.may_enter_independently((module, item)) && closed_startup_scalar_history(body) {
-            let ScalarItem::Function(function) = source.items.get(item).ok_or(ProjectCheck::Unsupported)?
-                else { return Err(ProjectCheck::Unsupported); };
-            mandatory_startup_scalars.push((item, function.name_span));
+        if singleton.contains(&(module,item)) {
+            mandatory_startup_scalars.push((module,item));
             continue;
         }
         let symbolic_initialized = module < startup_count && !owner.may_enter_independently((module,item));
@@ -12595,14 +12612,6 @@ fn plan_closed_authored_roots(
         callable_roots.push((module, item));
     }
 
-    if !mandatory_startup_scalars.is_empty() {
-        let incoming = calls.owned_direct_startup_callable_uses(root, None,
-            mandatory_startup_scalars.iter().map(|(_, span)| (root, *span)), None)
-            .ok_or(ProjectCheck::Unsupported)?;
-        if mandatory_startup_scalars.iter().any(|(_, span)| incoming.get(&(root, *span)).map(Vec::len) != Some(1)) {
-            return Err(ProjectCheck::Unsupported);
-        }
-    }
     Ok((callable_roots, mandatory_startup_scalars, proven_joins))
 }
 
@@ -24742,7 +24751,6 @@ i32(i32) transform=fn(x) { x };
                 let (_, authored) = package_obligation_roots(&prepared, ScalarCheckerScope::CurrentPackage, 1, root).unwrap();
                 let (roots, mandatory, _) =
                     plan_closed_authored_roots(&prepared, root, 1, &ordinals, authored, true).unwrap();
-                let mandatory = mandatory.into_iter().map(|(item, _)| (0, item)).collect::<Vec<_>>();
                 let (package, _, _, _) = run_startup_authored_path(
                     &prepared, Some(std::num::NonZeroUsize::MIN), &[], false, &roots,
                     Some(&mandatory), None, false, None,
@@ -38790,6 +38798,42 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
         }
         let missing = false_proof.replace("%%end", "unchanged(); %%end");
         assert!(matches!(run(&missing, ScalarCheckerScope::CurrentPackage), Err(ScalarOrderedCheckerOutcome::Unsupported)));
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    fn closed_scalar_startup_uses_complete_namespace_roster() {
+        let main = source("src/main.w","startup-scalar-roster");
+        for width in [1usize,8] {
+            let extras = (0..width).map(|i| source(&format!("src/n{i}.w"),"startup-scalar-roster")).collect::<Vec<_>>();
+            let mut prefix = String::from("%%start\n");
+            let mut bindings = Vec::new();
+            for (i,src) in extras.iter().enumerate() {
+                let line = format!("n{i} = namespace demo \"n{i}.w\";");
+                let start = prefix.len() as u32;
+                prefix.push_str(&line);
+                bindings.push(ScalarNamespaceBinding { binding:format!("n{i}").into(),target:src.clone(),span:ByteSpan::new(start,prefix.len() as u32) });
+                prefix.push('\n');
+            }
+            for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+                for (value,second) in [(1u8,false),(9,false),(1,true)] {
+                    let extra_call=if second { "u8 again=guard(9);" } else { "" };
+                    let text = format!("{prefix} u8(u8) guard=fn(x) {{ core.require(x < 4,{OUTPUT}); x }}; u8 result=guard({value}); {extra_call} %%end");
+                    let mut inputs=vec![(declarations(&main,&text),bindings.clone())];
+                    inputs.extend(extras.iter().map(|src|(declarations(src,"%%start unit() idle=fn{}; %%end"),Vec::new())));
+                    let init=std::iter::once(main.clone()).chain(extras.iter().cloned()).collect();
+                    let prepared=prepare_loaded_scalar_ordered_local_proof_contexts(inputs,[],init,ScalarPreparationInputs { target_layout },ScalarCheckerScope::CurrentPackage,Vec::new()).unwrap();
+                    let result=prepared.run_private_authored_root(std::num::NonZeroUsize::MIN);
+                    if second {
+                        assert!(!matches!(result,Ok((report,_)) if report.directives.is_empty()),
+                            "two calls must not claim the first safe input describes all uses");
+                    } else {
+                        let (report,_)=result.expect("actual scalar call in full typed roster");
+                        assert_eq!(report.directives.len(),usize::from(value>=4));
+                    }
+                }
+            }
+        }
     }
 
     #[cfg(feature = "internal-checker")]
