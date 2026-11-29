@@ -1322,3 +1322,40 @@ fn check_cap_process_reaches_ranked_initializer_with_six_typed_arguments() {
         }
     }
 }
+
+#[test]
+fn check_cap_process_finds_exact_wide_pair_boundary() {
+    let text = r#"%%start
+        (u64, u64)(u64, u64) duo = fn(a, b) { a, b };
+        proof cmp for duo(entry_left, entry_right) -> (first, second)
+            where (entry_left <= 281474976710656 && entry_right >= 281474976710656)
+            ensures (first <= second) {}
+    %%end"#;
+    for layout in ["native", "wasm-wasip1"] {
+        let project = Fixture::new();
+        project.package("", layout, "dev", "", text);
+        let modes = [&["--declared-package"][..], &["--declared-package", "--all-errors"][..]];
+        for flags in modes {
+            assert_terminal(&project.run(flags), 0, b"", b"");
+            assert!(!project.output().exists());
+        }
+        let changed = text.replace("first <= second", "first < second");
+        fs::write(project.0.join("src/main.w"), changed).unwrap();
+        assert_terminal(&project.run(&["--main-flow-only"]), 0, b"", b"");
+        for flags in modes {
+            let result = project.run(flags);
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert_eq!(result.status.code(), Some(1), "{layout}: {stderr}");
+            assert!(stderr.contains("a = 281474976710656, b = 281474976710656"),
+                "{layout}: {stderr}");
+            assert!(result.stdout.is_empty() && !project.output().exists());
+        }
+        let authored = text.replace("%%end", &format!("{}\n%%end", require("original", 13, "original.txt")));
+        fs::write(project.0.join("src/main.w"), authored).unwrap();
+        let capped = project.run(&["--declared-package"]);
+        // A real authored site may be diagnosed or conservatively refused;
+        // it cannot be silently classified as a proof-only program.
+        assert!(matches!(capped.status.code(), Some(2 | 13)),
+            "{layout}: {}", String::from_utf8_lossy(&capped.stderr));
+    }
+}

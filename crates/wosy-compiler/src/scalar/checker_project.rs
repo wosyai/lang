@@ -12492,6 +12492,17 @@ impl PreparedScalarOrderedCheck {
             _ => false,
         };
         if proof_free { return self.into_startup_authored_owner()?.run_report(cap); }
+        // A pure result-pair catalog with no authored failure occurrence
+        // cannot spend the command's authored quota. Select its exact
+        // ordered proof walk before search, not after a bounded refusal.
+        // Mixed catalogs and any source requirement still need the bounded
+        // walker, which keeps source-order limits on actual paths.
+        if self.is_result_pair_only() && self.is_private_named_without_authored_paths()?
+        {
+            let report = self.run()?;
+            if !report.directives.is_empty() { return Err(ScalarOrderedCheckerOutcome::Unsupported); }
+            return Ok((report, Some(StartupAuthoredCompletion::Exhausted)));
+        }
         match self.owner {
             PreparedConfiguredCheck::Named { owner, startup_count }
                 if startup_count != 0 =>
@@ -12504,6 +12515,23 @@ impl PreparedScalarOrderedCheck {
                     .map(|(report, completion)| (report, Some(completion))).map_err(configured_ordered_error),
             _ => Err(ScalarOrderedCheckerOutcome::Unsupported),
         }
+    }
+
+    fn is_result_pair_only(&self) -> bool {
+        let PreparedConfiguredCheck::Named { owner, .. } = &self.owner else { return false; };
+        if owner.context.is_some() { return false; }
+        let mut any = false;
+        for catalog in owner.proofs.values() {
+            for (index, definition) in catalog.definitions.iter().enumerate() {
+                // This is just route selection. Leave a malformed declaration
+                // and its diagnostic order to the ordinary named planner.
+                let Ok(selected) = owner.resolve_selected_proof(definition, catalog.first_query + index)
+                    else { return false; };
+                if !pure_result_pair_proof(selected.body) { return false; }
+                any = true;
+            }
+        }
+        any
     }
 
     /// Use only the already supported bounded owner profiles. Detailed
@@ -19019,8 +19047,7 @@ fn compile_result_pair_clause(
 
 #[cfg(feature = "internal-checker")]
 fn pure_result_pair_proof(body: &FunctionCallSites) -> bool {
-    matches!(body.boundary.parameters.as_slice(), [] | [_])
-        && body.boundary.parameters.iter().all(|parameter| is_integer_type(&parameter.ty))
+    body.boundary.parameters.iter().all(|parameter| is_integer_type(&parameter.ty))
         && super::checker_flow::direct_result_pair(body).is_some() && closed_literal_proof_body(body)
 }
 
@@ -36534,6 +36561,28 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
                 let span = status.invocation.call.range;
                 assert_eq!(&broken[span.start as usize..span.end as usize], expected);
             }
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    fn independent_result_pair_declared_obligation_has_an_exact_wide_boundary() {
+        let text = r#"%%start
+            (u64, u64)(u64, u64) duo = fn(a, b) { a, b };
+            proof cmp for duo(entry_left, entry_right) -> (first, second)
+                where (entry_left <= 281474976710656 && entry_right >= 281474976710656)
+                ensures (first <= second) {}
+        %%end"#;
+        let outcome = check_array_proof_cohort(text, ScalarCheckerScope::CurrentPackage);
+        let good = match outcome { Ok(good) => good, Err(error) => panic!("positive: {error:?}") };
+        assert!(good.active && good.symbolic_diagnostic.is_none());
+        let changed = text.replace("first <= second", "first < second");
+        let outcome = check_array_proof_cohort(&changed, ScalarCheckerScope::CurrentPackage);
+        let bad = match outcome { Ok(bad) => bad, Err(error) => panic!("negative: {error:?}") };
+        let fail = bad.symbolic_diagnostic.expect("strict comparison fails only at the boundary");
+        let value = BigInt::from(281474976710656u64);
+        for axis in 0..2 {
+            assert!(fail.witness.intervals_at(0, axis).unwrap().eq([(&value, &value)]));
         }
     }
 
