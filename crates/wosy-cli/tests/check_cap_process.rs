@@ -2719,3 +2719,62 @@ fn deep_quantified_array_claims_keep_exact_cell_and_checked_element_type() {
         }
     }
 }
+
+#[test]
+fn deep_authored_lent_cell_predicate_never_confuses_the_original_typed_branch() {
+    use wosy_compiler::{
+        check_loaded_scalar_ordered_local_proof_contexts, parse_proof_source,
+        ScalarCheckerScope, ScalarPreparationInputs, ScalarTargetLayout,
+    };
+    let owner = wosy_syntax::SourceIdentity::new(
+        "local".into(), "app".into(), "src/main.w".into(), "one-real-guarded-lent-cell".into());
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        for (depth, selected, delta, other, exit) in [(72usize, true, 3, 5, 0), (73, false, 5, 3, 2)] {
+            let guard = format!("{}(gate == true)", "!".repeat(depth));
+            let verify = |delta, reached: Option<(bool, u8)>, scope| {
+                let call = reached.map_or(String::new(), |(flag, expected)| format!(r#"
+                    unit() start = fn {{
+                        u8 counter = 253;
+                        update(&!counter, {flag});
+                        core.require(counter == {expected},
+                            {{ .stdout = ""; .stderr = "guarded counter"; .code = 1; .files = []; }});
+                    }};
+                    start();"#
+                ));
+                let text = format!(r#"%%start
+                    unit(*!u8, bool) update = fn(cell, selected) {{
+                        if (selected) {{ *cell = *cell +@ 1; *cell = *cell +@ 2; }}
+                        else {{ *cell = *cell +@ 5; }};
+                    }};
+                    proof epoch for update(p, gate) -> () where ({guard})
+                        ensures (*p == core.old(*p) +@ {delta}) {{}}
+                    {call}
+                %%end"#);
+                let (_, catalog) = parse_proof_source(owner.clone(), text.clone(), &[]).ok().unwrap();
+                (text, check_loaded_scalar_ordered_local_proof_contexts(
+                    Vec::new(), [(catalog, Vec::new())], vec![owner.clone()],
+                    ScalarPreparationInputs { target_layout }, scope, Vec::new(),
+                ))
+            };
+            let package = ScalarCheckerScope::CurrentPackage;
+            let declared = verify(delta, None, package).1.unwrap();
+            assert!(declared.active && declared.pointer_effect_diagnostic.is_none());
+            let (original, report) = verify(other, None, package);
+            let failure = report.unwrap().pointer_effect_diagnostic.unwrap();
+            assert_eq!(failure.guard, Some(selected));
+            assert_eq!(failure.entry.to_string(), "0");
+            assert_eq!(failure.observed.to_string(), delta.to_string());
+            let expected = failure.goal.range;
+            assert_eq!(&original[expected.start as usize..expected.end as usize], format!("*p == core.old(*p) +@ {other}"));
+            for scope in [package, ScalarCheckerScope::MainFlowOnly] {
+                let actual = verify(delta, Some((selected, exit)), scope).1.unwrap();
+                assert!(actual.active && actual.directives.is_empty());
+                let (text, rejected) = verify(delta, Some((selected, 253)), scope);
+                let rejected = rejected.unwrap();
+                let [failed] = rejected.directives.as_slice() else { panic!("one original checked value"); };
+                assert_eq!(&text[failed.condition.start as usize..failed.condition.end as usize], "counter == 253");
+                assert!(verify(delta, Some((!selected, exit)), scope).1.is_err(), "cannot use the opposite effect");
+            }
+        }
+    }
+}

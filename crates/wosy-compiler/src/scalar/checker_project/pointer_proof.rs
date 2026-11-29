@@ -35,9 +35,8 @@ impl Plan {
     pub(super) fn prepare(source: &SourceIdentity, selected: SelectedModuleProof<'_>) -> Result<Self, ProjectCheck> {
         let declaration = selected.node;
         let parameters = &selected.body.boundary.parameters;
-        let limit = match parameters.len() { 1 => 48, 2 => 96, _ => return Err(ProjectCheck::Unsupported) };
-        if source != &selected.owner.source || proof_target_tokens(declaration)?.0.is_some()
-            || declaration.descendants().take(limit + 1).count() > limit
+        if !matches!(parameters.as_slice(), [_] | [_, _])
+            || source != &selected.owner.source || proof_target_tokens(declaration)?.0.is_some()
             || declaration.children().any(|node| matches!(node.kind(),
                 SyntaxKind::ProofForall | SyntaxKind::ProofDecreases))
         {
@@ -60,15 +59,7 @@ impl Plan {
         let guard = match (declaration.children().find(|node| node.kind() == SyntaxKind::ProofWhere), guarded_signature) {
             (Some(clause), true) => {
                 let expression = derive_expression(&child(&clause, SyntaxKind::Expression)?);
-                let (expression, positive) = match &expression {
-                    ScalarExpression::Unary { operator: UnaryOperator::LogicalNot, operand, .. } =>
-                        (operand.as_ref(), false),
-                    _ => (&expression, true),
-                };
-                if !matches!(expression, ScalarExpression::Name { name, .. } if name == &names[1]) {
-                    return Err(ProjectCheck::Unsupported);
-                }
-                Some(positive)
+                Some(checked_boolean_claim(&expression, &names[1]).ok_or(ProjectCheck::Unsupported)?)
             }
             (None, false) => None,
             _ => return Err(ProjectCheck::Unsupported),
