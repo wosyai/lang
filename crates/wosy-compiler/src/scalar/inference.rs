@@ -222,6 +222,7 @@ pub(super) struct ScalarInferenceBuilder<'a> {
     in_module_initialization: bool,
     private_runtime_write_formal: Option<String>,
     nominate_local_runtime_write: bool,
+    nominate_generic_copy_row_write: bool,
     suppress_checked_occurrences: bool,
     anonymous_element_sites: HashSet<*const ScalarExpression>,
 }
@@ -236,6 +237,7 @@ impl<'a> ScalarInferenceBuilder<'a> {
             in_module_initialization: false,
             private_runtime_write_formal: None,
             nominate_local_runtime_write: false,
+            nominate_generic_copy_row_write: false,
             suppress_checked_occurrences: true,
             anonymous_element_sites: HashSet::new(),
         }
@@ -540,6 +542,12 @@ impl<'a> ScalarInferenceBuilder<'a> {
         self.nominate_local_runtime_write = !self.suppress_checked_occurrences
             && matches!(item, ScalarItem::Function(function)
                 if function.overload_arms.is_empty() && function.generic_parameters.is_empty());
+        // A generic Copy-row site may be typed provisionally here,
+        // never authorized until its concrete prepared body has custody.
+        self.nominate_generic_copy_row_write = !self.suppress_checked_occurrences
+            && matches!(item, ScalarItem::Function(function) if function.overload_arms.is_empty()
+                && !function.generic_parameters.is_empty() && !function.body.unsafe_context
+                && super::typecheck::is_module_private_name(&function.name));
         self.private_runtime_write_formal = match item {
             ScalarItem::Function(function) if !self.suppress_checked_occurrences && function.overload_arms.is_empty()
                 && ((function.generic_parameters.is_empty() && super::typecheck::is_module_private_name(&function.name))
@@ -573,7 +581,8 @@ impl<'a> ScalarInferenceBuilder<'a> {
         &self, base: &ScalarPlace, index: &ScalarExpression, index_ty: &ScalarType,
         element: &ScalarType, copy_row: bool, scope: &BTreeMap<String, ScalarType>,
     ) -> bool {
-        if !self.nominate_local_runtime_write || self.suppress_checked_occurrences
+        if !(self.nominate_local_runtime_write || (copy_row && self.nominate_generic_copy_row_write))
+            || self.suppress_checked_occurrences
             || *index_ty != ScalarType::U64
             || !(copy_row && matches!(element, ScalarType::Struct(_)) || super::reference::aggregate::ordinary_value(element))
         { return false; }

@@ -5545,15 +5545,36 @@ fn indexed_tree_local_nominal_rows_keep_exact_scalar_fields_through_handoff() {
         .replace("*(Sample[]) alias = first;\n    (*alias)[index].value",
             "(*first)[index].value = 59;\n    (*first)[index].value");
     verify_entire_indexed_tree_result(&mutable, "-local-row-fields-mutable");
+    let formal = mutable.replace(
+        "u64(u64,u64) observe = fn(count,index) {\n    Branch[] incoming = _build(count);",
+        "u64(Branch[],u64) _read = fn(incoming,index) {")
+        .replace("%%end", r#"u64(u64,u64) observe = fn(count,index) {
+    Branch[] original = _build(count);
+    _read(original,index)
+};
+%%end"#);
+    verify_entire_indexed_tree_result(&formal, "-formal-row-fields-handoff");
+    let generic = mutable.replace("u64(u64,u64) observe = fn(count,index) {", r#"generic Tag;
+u64(u64,u64,Tag) _inspect = fn(count,index,tag) {
+    Tag actual = tag;
+    actual;"#)
+        .replace("%%end", r#"u64(u64,u64) observe = fn(count,index) {
+    _inspect<u8>(count,index,7) + _inspect<bool>(count,index,true)
+};
+%%end"#);
+    verify_entire_indexed_tree_result(&generic, "-generic-mutable-row-fields");
     let overlapping = mutable.replace("    *!(Sample[]) first", r#"    *(Sample[]) shared = &incoming[0].tips[0].payload;
     *!(Sample[]) first"#)
         .replace("+ (*second)[0].other", "+ (*second)[0].other + (*shared)[index].value");
     let stale = fixture.replace("    (*alias)[index].value",
         "    unsafe { core.free(&incoming[0].tips[0].payload); };\n    (*alias)[index].value");
+    let generic_stale = generic.replace("    (*first)[index].value = 59;",
+        "    unsafe { core.free(&incoming[0].tips[0].payload); };\n    (*first)[index].value = 59;");
     let src = source("projected_copy_row_alias_after_release", "src/main.w");
     for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         for (reason, invalid) in [("a copied row loan after owner retirement", &stale),
-            ("overlapping shared and exclusive Copy-row loans", &overlapping)] {
+            ("overlapping shared and exclusive Copy-row loans", &overlapping),
+            ("a specialized checked Copy-row write after original retirement", &generic_stale)] {
             let diagnostics = match prepare_scalar_project_with_access(
                 vec![(declarations(&src, invalid), Vec::new())], vec![src.clone()],
                 ScalarPreparationInputs { target_layout }, Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
@@ -6170,7 +6191,7 @@ fn verify_entire_indexed_tree_result(source_text: &str, qualifier: &str) {
                 assert!(!body.contains("__wosy_core_alloc"), "{body}");
             }
         }
-        assert_eq!(caller.matches("call void @__wosy_core_free(").count(), match qualifier { "-formal-handoff" | "-formal-stable-handoff" | "-formal-prior-read-handoff" | "-formal-relayed-handoff" | "-multi-formal-handoff" | "-formal-shared-callee-handoff" | "-generic-receivers" | "-generic-initializer" => 0, "-multi" | "-early-conditional" | "-branch-root-live" | "-nested-paired" => 8, "-early-child" | "-early-composed" | "-branch-child-live" => 5, "-early-subtree" => 7, "-alternative-root" => 12, "-alternative-child" => 6, _ => 4 }, "{caller}");
+        assert_eq!(caller.matches("call void @__wosy_core_free(").count(), match qualifier { "-formal-handoff" | "-formal-stable-handoff" | "-formal-prior-read-handoff" | "-formal-relayed-handoff" | "-multi-formal-handoff" | "-formal-shared-callee-handoff" | "-generic-receivers" | "-generic-initializer" | "-generic-mutable-row-fields" | "-formal-row-fields-handoff" => 0, "-multi" | "-early-conditional" | "-branch-root-live" | "-nested-paired" => 8, "-early-child" | "-early-composed" | "-branch-child-live" => 5, "-early-subtree" => 7, "-alternative-root" => 12, "-alternative-child" => 6, _ => 4 }, "{caller}");
         if let Some(dir) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
             let layout = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
             let llvm = llvm.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);

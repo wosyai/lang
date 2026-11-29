@@ -4214,7 +4214,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
     fn indexed_owner_read_handle(&self, handle: &ReferenceBindingId) -> bool {
         // A local name can copy this shared loan, but it cannot create
         // the original receipt. The CFG proof validates each copy and use.
-        self.capture_projected_owners && self.origins.get(handle).is_some_and(|origins|
+        (self.capture_projected_owners || self.capture_generic_tree_candidates)
+            && self.origins.get(handle).is_some_and(|origins|
             origins.len() == 1 && origins.first().is_some_and(|origin|
                 self.proof_points.indexed_owner_origins.contains(origin)))
     }
