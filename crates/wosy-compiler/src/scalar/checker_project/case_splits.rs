@@ -318,7 +318,7 @@ fn compile_condition(
     }
     let [parameter] = typed.body.boundary.parameters.as_slice() else { return Err(ProjectCheck::Unsupported); };
     let universe = IntegerSet::from_type(&parameter.ty).ok_or(ProjectCheck::Unsupported)?;
-    let (yes, no) = compile_partition(expression, &universe, &leaf, 0, &mut work.preparation)?;
+    let (yes, no) = compile_partition(expression, &universe, &leaf, &mut work.preparation)?;
     charge_call_work(&mut work.observation, yes.interval_count()).ok_or(ProjectCheck::Unsupported)?;
     Ok(Condition::Partition { yes, no })
 }
@@ -336,35 +336,61 @@ fn intersect(left: &IntegerSet, right: &IntegerSet) -> IntegerSet {
 fn compile_partition(
     expression: &ScalarExpression, universe: &IntegerSet,
     leaf: &impl Fn(&ScalarExpression) -> Result<Condition, ProjectCheck>,
-    depth: usize, work: &mut usize,
+    work: &mut usize,
 ) -> Result<(IntegerSet, IntegerSet), ProjectCheck> {
-    if depth == MAX_ACTUAL_CALL_DEPTH { return Err(ProjectCheck::Unsupported); }
-    charge_call_work(work, 1).ok_or(ProjectCheck::Unsupported)?;
-    match expression {
-        ScalarExpression::Unary { operator: UnaryOperator::LogicalNot, operand, .. } => {
-            let (yes, no) = compile_partition(operand, universe, leaf, depth + 1, work)?;
-            Ok((no, yes))
-        }
-        ScalarExpression::Binary { operator: operator @ (BinaryOperator::And | BinaryOperator::Or), left, right, .. } => {
-            // Validate both sides even when a literal makes one side unreachable.
-            let (left_yes, left_no) = compile_partition(left, universe, leaf, depth + 1, work)?;
-            let (right_yes, right_no) = compile_partition(right, universe, leaf, depth + 1, work)?;
-            for set in [&left_yes, &left_no, &right_yes, &right_no] {
-                charge_call_work(work, set.interval_count()).ok_or(ProjectCheck::Unsupported)?;
-            }
-            if *operator == BinaryOperator::And {
-                Ok((intersect(&left_yes, &right_yes), left_no.join(right_no)))
-            } else {
-                Ok((left_yes.join(right_yes), intersect(&left_no, &right_no)))
-            }
-        }
-        _ => match leaf(expression)? {
-            Condition::Boolean(true) => Ok((universe.clone(), IntegerSet::default())),
-            Condition::Boolean(false) => Ok((IntegerSet::default(), universe.clone())),
-            Condition::Integer { relation, bound, .. } => Ok(universe.split_relation(relation, &bound)),
-            Condition::Partition { .. } => Err(ProjectCheck::Unsupported),
-        }
+    enum Task<'a> {
+        Visit(&'a ScalarExpression),
+        Negate,
+        Combine(bool),
     }
+    let mut pending = vec![Task::Visit(expression)];
+    let mut domains: Vec<(IntegerSet, IntegerSet)> = Vec::new();
+    while let Some(task) = pending.pop() {
+        let result = match task {
+            Task::Visit(expression) => {
+                charge_call_work(work, 1).ok_or(ProjectCheck::Unsupported)?;
+                match expression {
+                    ScalarExpression::Unary { operator: UnaryOperator::LogicalNot, operand, .. } => {
+                        pending.extend([Task::Negate, Task::Visit(operand)]);
+                        continue;
+                    }
+                    ScalarExpression::Binary {
+                        operator: operator @ (BinaryOperator::And | BinaryOperator::Or), left, right, ..
+                    } => {
+                        // Validate both sides even if one is unreachable.
+                        pending.extend([Task::Combine(*operator == BinaryOperator::And),
+                            Task::Visit(right), Task::Visit(left)]);
+                        continue;
+                    }
+                    _ => match leaf(expression)? {
+                        Condition::Boolean(true) => (universe.clone(), IntegerSet::default()),
+                        Condition::Boolean(false) => (IntegerSet::default(), universe.clone()),
+                        Condition::Integer { relation, bound, .. } => universe.split_relation(relation, &bound),
+                        Condition::Partition { .. } => return Err(ProjectCheck::Unsupported),
+                    },
+                }
+            }
+            Task::Negate => {
+                let (yes, no) = domains.pop().ok_or(ProjectCheck::InvalidProof)?;
+                (no, yes)
+            }
+            Task::Combine(and) => {
+                let (right_yes, right_no) = domains.pop().ok_or(ProjectCheck::InvalidProof)?;
+                let (left_yes, left_no) = domains.pop().ok_or(ProjectCheck::InvalidProof)?;
+                for set in [&left_yes, &left_no, &right_yes, &right_no] {
+                    charge_call_work(work, set.interval_count()).ok_or(ProjectCheck::Unsupported)?;
+                }
+                if and {
+                    (intersect(&left_yes, &right_yes), left_no.join(right_no))
+                } else {
+                    (left_yes.join(right_yes), intersect(&left_no, &right_no))
+                }
+            }
+        };
+        domains.push(result);
+    }
+    if domains.len() == 1 { domains.pop().ok_or(ProjectCheck::InvalidProof) }
+    else { Err(ProjectCheck::InvalidProof) }
 }
 
 struct ArmPayload<'a> {

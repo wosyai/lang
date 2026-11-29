@@ -31142,7 +31142,13 @@ core.require(false, {leaf_output});
         let checked = run(program, ScalarCheckerScope::CurrentPackage).unwrap();
         assert!(checked.active && checked.symbolic_diagnostic.is_none());
         assert!(!run(program, ScalarCheckerScope::MainFlowOnly).unwrap().active);
-        let wrong = program.replace("x < 10", "x <= 10");
+        // An even run of negations preserves the real (1 <= x < 10)
+        // partition beyond the former predicate-depth cut.
+        let depth = 66;
+        let deep = program.replace("!(x >= 1 && x < 10)", &format!("!{}(x >= 1 && x < 10)", "! ".repeat(depth)));
+        let checked = run(&deep, ScalarCheckerScope::CurrentPackage).unwrap();
+        assert!(checked.active && checked.symbolic_diagnostic.is_none());
+        let wrong = deep.replace("x < 10", "x <= 10");
         let symbolic = run(&wrong, ScalarCheckerScope::CurrentPackage).unwrap().symbolic_diagnostic.unwrap();
         let span = symbolic.failed_step.unwrap().range;
         assert_eq!(&wrong[span.start as usize..span.end as usize], "core.show(out == 2)");
