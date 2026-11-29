@@ -104,6 +104,7 @@ try {
     if ($ReviewedReleaseHash -eq (Hash $default)) { throw 'Qualified and default build artifacts are identical' }
     Remove-Item Env:WOSY_PRIVATE_WINDOWS_INIT_ROOT -ErrorAction SilentlyContinue
     Write-Host "Built tree $tree; default SHA256 $(Hash $default); qualified SHA256 $ReviewedReleaseHash"
+    Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = [IO.Compression.ZipFile]::Open($asset,[IO.Compression.ZipArchiveMode]::Create)
     try { [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip,$ReleaseExe,'wosy.exe') }
