@@ -104,15 +104,8 @@ impl<'a> ArrayProof<'a> {
             None => (None, None),
         };
         let goal_node = child(if existential { &quantifier } else { &ensures }, SyntaxKind::Expression)?;
-        // The ordinary scalar derivation is recursive; reject before handling
-        // a deep or oversized language shape outside this narrow proposition.
-        let claim = |node: &CstNode| -> Result<ScalarExpression, ProjectCheck> {
-            if node.descendants().take(MAX_ACTUAL_CALL_DEPTH + 1).count() > MAX_ACTUAL_CALL_DEPTH {
-                return Err(ProjectCheck::Unsupported);
-            }
-            Ok(derive_expression(node))
-        };
         let checked_claim = |expression: &ScalarExpression| -> Result<(IntegerRelation, BigInt), ProjectCheck> {
+            let (expression, negated) = proof_literal_polarity(expression);
             let ScalarExpression::Binary { operator, left, right, .. } = expression else {
                 return Err(ProjectCheck::Unsupported);
             };
@@ -125,18 +118,19 @@ impl<'a> ArrayProof<'a> {
                 return Err(ProjectCheck::InvalidProof);
             }
             let relation = IntegerRelation::from_operator(operator).ok_or(ProjectCheck::Unsupported)?;
+            let relation = if negated { relation.complement() } else { relation };
             let literal = concrete_integer_literal(right).ok_or(ProjectCheck::Unsupported)?;
             integer_literal_fits_type(literal.as_ref(), element).then(|| (relation, literal.into_owned()))
                 .ok_or(ProjectCheck::InvalidProof)
         };
-        let (relation, expected) = checked_claim(&claim(&goal_node)?)?;
+        let (relation, expected) = checked_claim(&derive_expression(&goal_node))?;
         let block = child(proof, SyntaxKind::Block)?;
         if existential && witness_split(&block).is_some() {
             let mut branches = Vec::new();
             let mut active = entry_filter.unwrap_or_default();
             compile_witness_branches(block.clone(), &inputs, body, source, owner.target_layout, &mut active, array_work,
                 &mut |leaf, filter, path, work| {
-                    let leaf = derive_witness_leaf(leaf)?;
+                    let leaf = derive_witness_leaf(leaf, false)?;
                     let argument = authored_witness_argument(&leaf)?;
                     let (image, quantifier, shifted_witness) = if let Some((universal, target)) = &witness_dependency {
                         let (image, shift) = dependent_witness_image(argument, universal, &domain, target, work)?;
@@ -162,10 +156,7 @@ impl<'a> ArrayProof<'a> {
                 })?;
             return Ok(branches);
         }
-        if block.descendants().take(MAX_ACTUAL_CALL_DEPTH + 1).count() > MAX_ACTUAL_CALL_DEPTH {
-            return Err(ProjectCheck::Unsupported);
-        }
-        let steps = derive_block(&block);
+        let steps = derive_witness_leaf(&block, true)?;
         let mut failed_step = None;
         let mut shifted_witness = None;
         let quantifier_kind = if let Some((universal, target_domain)) = witness_dependency {
@@ -259,15 +250,14 @@ fn witness_split(block: &CstNode) -> Option<(CstNode, CstNode, CstNode)> {
         && no.kind() == SyntaxKind::Block && parts.next().is_none()).then_some((condition, yes, no))
 }
 
-fn derive_witness_leaf(leaf: &CstNode) -> Result<ScalarBlock, ProjectCheck> {
-    // Existing scalar translation is retained only for an individual
-    // currently supported witness step, not for the enclosing proof tree.
+fn derive_witness_leaf(leaf: &CstNode, allow_empty: bool) -> Result<ScalarBlock, ProjectCheck> {
+    // Only an actual supported leaf is translated here. Enclosing case
+    // trees belong to the witness continuation planner, not this block.
     let mut items = leaf.children();
-    let item = items.next().ok_or(ProjectCheck::Unsupported)?;
-    if item.kind() != SyntaxKind::BlockItem || items.next().is_some()
-        || item.descendants().take(MAX_ACTUAL_CALL_DEPTH + 1).count() > MAX_ACTUAL_CALL_DEPTH
-    {
-        return Err(ProjectCheck::Unsupported);
+    match items.next() {
+        None if allow_empty => {}
+        Some(item) if item.kind() == SyntaxKind::BlockItem && items.next().is_none() => {}
+        _ => return Err(ProjectCheck::Unsupported),
     }
     Ok(derive_block(leaf))
 }

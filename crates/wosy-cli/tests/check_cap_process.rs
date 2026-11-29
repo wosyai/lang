@@ -2675,3 +2675,47 @@ fn deep_authored_literal_guards_preserve_boolean_and_unicode_counterexamples() {
         }
     }
 }
+
+#[test]
+fn deep_quantified_array_claims_keep_exact_cell_and_checked_element_type() {
+    use wosy_compiler::{
+        check_loaded_scalar_ordered_local_proof_contexts, parse_proof_source,
+        ScalarCheckerScope, ScalarPreparationInputs, ScalarTargetLayout,
+    };
+    let owner = wosy_syntax::SourceIdentity::new(
+        "local".into(), "app".into(), "src/main.w".into(), "real-deep-array-claim".into());
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        for scope in [ScalarCheckerScope::CurrentPackage, ScalarCheckerScope::MainFlowOnly] {
+            let verify = |depth, maximum, bound| {
+                let claim = format!("{}(items[i] != {bound})", "!".repeat(depth));
+                let invocation = if scope == ScalarCheckerScope::MainFlowOnly {
+                    "u8[2] observed = make();"
+                } else { "" };
+                let text = format!(r#"%%start
+                    u8[2]() make = fn {{ [7, 0] }};
+                    proof cells for make() -> (items)
+                        forall (u64 i where i <= {maximum})
+                        ensures ({claim}) {{ core.show({claim}); }}
+                    {invocation}
+                %%end"#);
+                let (_, proof) = parse_proof_source(owner.clone(), text.clone(), &[]).ok().unwrap();
+                (text, claim, check_loaded_scalar_ordered_local_proof_contexts(
+                    Vec::new(), [(proof, Vec::new())], vec![owner.clone()],
+                    ScalarPreparationInputs { target_layout }, scope, Vec::new(),
+                ))
+            };
+            for depth in [1, 73] {
+                let good = verify(depth, 0, 7).2.unwrap();
+                assert!(good.active && good.aggregate_diagnostics.is_empty());
+                let (text, claim, bad) = verify(depth, 1, 7);
+                let bad = bad.unwrap();
+                let [failure] = bad.aggregate_diagnostics.as_slice() else { panic!("only cell 1 fails"); };
+                let span = failure.failed_step.as_ref().unwrap().range;
+                assert_eq!(&text[span.start as usize..span.end as usize], format!("core.show({claim})"));
+                let cell = failure.cell.as_ref().unwrap();
+                assert_eq!((cell.index.to_string(), cell.value.to_string()), ("1".into(), "0".into()));
+                assert!(verify(depth, 0, 256).2.is_err(), "u8 values cannot be compared with a literal 256");
+            }
+        }
+    }
+}
