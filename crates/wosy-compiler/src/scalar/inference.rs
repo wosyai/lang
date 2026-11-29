@@ -275,6 +275,15 @@ impl<'a> ScalarInferenceBuilder<'a> {
     pub(super) fn nominate_inline_elements(&mut self, binding: &ScalarBinding) {
         if self.in_module_initialization || self.suppress_checked_occurrences { return; }
         let Some(elements) = super::anonymous_callable::candidate_fixed_elements(binding) else { return; };
+        // Owning arms are checked later in isolated callable bodies. A
+        // caller that only discards the returned value still needs their
+        // exact stdlib checked access, even if its own AST never dereferences.
+        if matches!(&binding.declared_type, ScalarType::Array { element, .. }
+            if super::anonymous_callable::inline_tree_signature(element)
+                || super::anonymous_callable::inline_checked_signature(element))
+        {
+            self.occurrences.needs_checked_access = true;
+        }
         self.anonymous_element_sites.extend(elements.iter()
             .filter(|item| matches!(item, ScalarExpression::AnonymousCallable { .. }))
             .map(std::ptr::from_ref));

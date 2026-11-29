@@ -4067,12 +4067,8 @@ impl ClosedAggregates {
                                 receiver_indices.entry(user).or_insert_with(|| selected_receiver_index(&caller)).as_ref()
                             } else { None };
                             let aliases = receiver_aliases.entry(user).or_insert_with(std::cell::OnceCell::new);
-                            let use_ = if !actual_borrows.is_empty() {
-                                exact_checked_projected_receiver_uses_with_caller_loans(&caller, occurrence, point,
-                                    index, Some(aliases), true, mode, &actual_borrows).map(|(receipt, _)| ProjectedCheckedUse::Binding(receipt))
-                            } else {
-                                classify_closed_projected_use(&caller, occurrence, point, index, aliases, mode)
-                            };
+                            let use_ = classify_closed_projected_use_with_caller_loans(&caller, occurrence, point,
+                                index, aliases, mode, &actual_borrows);
                             if let Some(use_) = use_ {
                                 if optional && !use_.optional() { return Err("caller lost its actual optional inline allocation".into()); }
                                 receivers.push((user, occurrence.0, use_.with_optional(optional), sites.structure.root.0, mode));
@@ -7148,12 +7144,24 @@ fn classify_closed_projected_use<'a>(
     aliases: &std::cell::OnceCell<CheckedReceiverAliasRows<'a>>,
     mode: ScalarReferenceMutability,
 ) -> Option<ProjectedCheckedUse> {
-    exact_checked_projected_receiver_uses(caller, occurrence, call, index, Some(aliases), true, mode)
+    classify_closed_projected_use_with_caller_loans(caller, occurrence, call, index, aliases, mode, &BTreeSet::new())
+}
+
+fn classify_closed_projected_use_with_caller_loans<'a>(
+    caller: &Body<'a>, occurrence: OccurrenceOrdinal, call: CfgPointId,
+    index: Option<&CheckedReceiverUseIndex>,
+    aliases: &std::cell::OnceCell<CheckedReceiverAliasRows<'a>>,
+    mode: ScalarReferenceMutability, borrowed: &BTreeSet<usize>,
+) -> Option<ProjectedCheckedUse> {
+    exact_checked_projected_receiver_uses_with_caller_loans(caller, occurrence, call, index, Some(aliases), true, mode, borrowed)
         .map(|(position, _)| ProjectedCheckedUse::Binding(position))
-        .or_else(|| checked_projected_result_discard(caller, occurrence, call, index, mode)
+        .or_else(|| checked_projected_result_discard_with_caller_loans(caller, occurrence, call, index, mode, borrowed)
             .map(ProjectedCheckedUse::Discard))
-        .or_else(|| checked_projected_immediate_read(caller, occurrence, call, index, mode)
-            .map(|(place, optional)| ProjectedCheckedUse::ImmediateRead(place, optional)))
+        .or_else(|| {
+            if !borrowed.is_empty() { return None; }
+            checked_projected_immediate_read(caller, occurrence, call, index, mode)
+                .map(|(place, optional)| ProjectedCheckedUse::ImmediateRead(place, optional))
+        })
 }
 
 fn selected_receiver_index(caller: &Body<'_>) -> Option<CheckedReceiverUseIndex> {
@@ -7339,17 +7347,10 @@ fn exact_checked_projected_receiver_uses_with_caller_loans<'a>(
         }
     }
     let origins = joined.as_ref().unwrap_or(originals);
-    let owned_only = (!borrowed.is_empty()).then(|| origins.iter().copied().filter(|origin|
-        matches!(caller.cfg.facts.get(origin.0), Some(ReferenceOrigin::Fresh { loan, .. })
-            if matches!(loan.origin_place.binding.kind, ReferenceBindingKind::CallOutput { point, output: 0 } if point == call)))
-        .collect::<BTreeSet<_>>());
-    let search = owned_only.as_ref().unwrap_or(origins);
-    // Include every use of the authenticated fresh result. An escaped
-    // interior address needs a more general owner transport, never a
-    // cleanup lowered as though the address itself were the allocation.
+    let search = projected_origin_uses(caller, call, origins, borrowed);
     let observed = if let Some(index) = uses {
         let mut points = Vec::<CfgPointId>::new();
-        for origin in search {
+        for origin in search.iter() {
             points.extend(index.origin_uses.get(origin)?);
         }
         points.sort_unstable();
@@ -7357,10 +7358,23 @@ fn exact_checked_projected_receiver_uses_with_caller_loans<'a>(
         validate_checked_receiver_uses(caller, points.into_iter().map(|id| &caller.cfg.points[id.0]), origins, originals, binding, call, *bind, enclosing, aliases, mode)?
     } else {
         validate_checked_receiver_uses(caller, caller.cfg.points.iter()
-            .filter(|point| owned_only.as_ref().is_none_or(|search|
-                point.possible_origins.as_ref().is_some_and(|possible| !possible.is_disjoint(search)))), origins, originals, binding, call, *bind, enclosing, aliases, mode)?
+            .filter(|point| borrowed.is_empty()
+                || point.possible_origins.as_ref().is_some_and(|possible| !possible.is_disjoint(&search))), origins, originals, binding, call, *bind, enclosing, aliases, mode)?
     };
     Some((((block, item), optional), observed))
+}
+
+// Caller loan alternatives may already be live as arguments before
+// the invocation. Only fresh results of this exact call participate in
+// analysis of its physical original's cleanup, not those prior loans.
+fn projected_origin_uses<'a>(
+    caller: &Body<'_>, call: CfgPointId, origins: &'a BTreeSet<ReferenceOriginId>, borrowed: &BTreeSet<usize>,
+) -> std::borrow::Cow<'a, BTreeSet<ReferenceOriginId>> {
+    if borrowed.is_empty() { return std::borrow::Cow::Borrowed(origins); }
+    std::borrow::Cow::Owned(origins.iter().copied().filter(|origin|
+        matches!(caller.cfg.facts.get(origin.0), Some(ReferenceOrigin::Fresh { loan, .. })
+            if matches!(loan.origin_place.binding.kind, ReferenceBindingKind::CallOutput { point, output: 0 } if point == call)))
+        .collect())
 }
 
 fn checked_projected_call_origins<'a>(
@@ -7581,10 +7595,18 @@ fn checked_projected_result_discard(
     caller: &Body<'_>, occurrence: OccurrenceOrdinal, call: CfgPointId, uses: Option<&CheckedReceiverUseIndex>,
     mode: ScalarReferenceMutability,
 ) -> Option<bool> {
-    let (origins, optional) = checked_projected_call_origins(caller, call, mode)?;
+    checked_projected_result_discard_with_caller_loans(caller, occurrence, call, uses, mode, &BTreeSet::new())
+}
+
+fn checked_projected_result_discard_with_caller_loans(
+    caller: &Body<'_>, occurrence: OccurrenceOrdinal, call: CfgPointId, uses: Option<&CheckedReceiverUseIndex>,
+    mode: ScalarReferenceMutability, borrowed: &BTreeSet<usize>,
+) -> Option<bool> {
+    let (origins, optional) = checked_projected_call_origins_with_caller_loans(caller, call, mode, borrowed)?;
+    let observed = projected_origin_uses(caller, call, origins, borrowed);
     if let Some(uses) = uses {
         if !uses.discarded.contains(&occurrence)
-            || !origins.iter().all(|origin| uses.origin_uses.get(origin).is_some_and(|points| points.as_slice() == [call]))
+            || !observed.iter().all(|origin| uses.origin_uses.get(origin).is_some_and(|points| points.as_slice() == [call]))
         { return None; }
     } else {
         if !caller.sites.declared_unsafe_calls.is_empty() { return None; }
@@ -7593,10 +7615,10 @@ fn checked_projected_result_discard(
         evaluations.next()?;
         if evaluations.next().is_some() || caller.cfg.points.iter().any(|point|
             matches!(point.kind, CfgPointKind::Evaluate(ScalarExpression::RawAddress { .. }))
-            || point.id != call && point.possible_origins.as_ref().is_some_and(|values| !values.is_disjoint(origins)))
+            || point.id != call && point.possible_origins.as_ref().is_some_and(|values| !values.is_disjoint(&observed)))
         { return None; }
     }
-    Some(optional)
+    Some(optional || !borrowed.is_empty())
 }
 
 fn checked_read_operands<'a>(caller: &'a Body<'_>) -> impl Iterator<Item = (OccurrenceOrdinal, OccurrenceOrdinal)> + 'a {

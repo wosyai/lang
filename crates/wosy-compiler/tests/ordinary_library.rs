@@ -5796,12 +5796,16 @@ u64(u64,u64) observe = fn(count,selector) {
             "*u64(u64,u64,*u64,*u64) _second = fn(count,selector,other,input) { _first(count,input,other,selector) }");
     let peer_multi = multi(&peer);
     let peer_multi_null = multi(&peer_null);
+    let discard = peer_multi_null
+        .replace("*u64 result = _second(count,selector,&second,&original);", "_second(count,selector,&second,&original);")
+        .replace("    if (result == null) { 0 } else { *result }", "    79");
     let source = source("checked-anonymous-result-mixed-caller-loan", "src/main.w");
     for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         let prepare = |text: &str| prepare_scalar_project_with_access(vec![(declarations(&source, text), Vec::new())],
             vec![source.clone()], ScalarPreparationInputs { target_layout }, Some(wosy_stdlib_source::CheckedAccessComponent::linked()));
         for (suffix, text) in [("", &text), ("-null", &null), ("-relays", &peer), ("-relays-null", &peer_null),
-            ("-relays-multi", &peer_multi), ("-relays-multi-null", &peer_multi_null)] {
+            ("-relays-multi", &peer_multi), ("-relays-multi-null", &peer_multi_null),
+            ("-relays-multi-discard-null", &discard)] {
             let prepared = prepare(text).unwrap_or_else(|failure| panic!("{target_layout:?}/{suffix}: {:?}", failure.diagnostics));
             let build = analyze_scalar_build(&prepared);
             assert!(build.diagnostics().is_empty(), "{target_layout:?}/{suffix}: {:?}", build.diagnostics());
