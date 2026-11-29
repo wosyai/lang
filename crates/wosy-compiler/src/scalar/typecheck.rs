@@ -7701,6 +7701,7 @@ pub(super) fn validate(
                     std::slice::from_ref(function)
                 };
                 for function in bodies {
+                    inference.set_private_mutable_projection_body(function);
                     let ScalarType::Callable {
                         outputs,
                         parameters,

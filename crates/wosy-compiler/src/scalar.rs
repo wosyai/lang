@@ -3443,6 +3443,7 @@ fn typecheck_scalar_project_with_occurrences_for(
                         std::slice::from_ref(function)
                     };
                     for function in bodies {
+                        inference.set_private_mutable_projection_body(function);
                         let ScalarType::Callable {
                             outputs,
                             parameters,

@@ -4591,6 +4591,65 @@ fn checked_projected_reference_uses_actual_generic_result_instances() {
     verify_indexed_checked_result_artifact(&forwarded, false, "checked-generic-null-forward-");
 }
 
+#[test]
+fn checked_projected_reference_seals_each_real_exclusive_generic_instance() {
+    let text = include_str!("fixtures/projected-owner-returned-indexed-reference.w")
+        .replace("*u64(u64,u64) _make = fn(count,index) {",
+            "generic T;\n*!u64(u64,u64,T) _make = fn(count,index,tag) {\n    T exact = tag;\n    exact;")
+        .replace("&root[0].tips[0].payload[index]", "&!root[0].tips[0].payload[index]")
+        .replace("*u64 result = _make(count,index);\n    if (result == null) { 0 } else { *result }",
+            "*!u64 result = _first8(count,index); *result = 37; *result")
+        .replace("%%end", r#"*!u64(u64,u64) _first8 = fn(count,index) { _make<u8>(count,index,7) };
+*!u64(u64,u64) _first16 = fn(count,index) { _make<u16>(count,index,300) };
+u64(u64,u64) observe16 = fn(count,index) {
+    *!u64 result = _first16(count,index);
+    *result = 39;
+    *result
+};
+%%end"#);
+    let source = source("checked-generic-exclusive", "src/main.w");
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_scalar_project_with_access(vec![(declarations(&source, &text), Vec::new())],
+            vec![source.clone()], ScalarPreparationInputs { target_layout },
+            Some(wosy_stdlib_source::CheckedAccessComponent::linked()))
+            .unwrap_or_else(|failure| panic!("{target_layout:?}: {:?}", failure.diagnostics));
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{target_layout:?}: {:?}", build.diagnostics());
+        let ir = emit_scalar_build_project_llvm(&build).unwrap_or_else(|failure| panic!("{target_layout:?}: {failure}")).to_text();
+        assert_eq!(ir.lines().filter(|line| line.contains("call void @__wosy_core_free(ptr %checked_backing_base")).count(), 2);
+        let context = Context::create();
+        let module = context.create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
+            ir.as_bytes(), "exact exclusive checked generic instances")).unwrap();
+        module.verify().unwrap();
+        let observe8 = function_with_suffix(&module, "observe");
+        let observe16 = function_with_suffix(&module, "observe16");
+        if let Some(dir) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
+            let layout = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+            let ir = ir.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
+            let adapter = format!(r#"
+define i64 @wosy_checked_projected_observe(i64 %count, i64 %index) {{
+    %result = call i64 @{observe8}(i64 %count, i64 %index)
+    ret i64 %result
+}}
+define i64 @wosy_checked_projected_observe16(i64 %count, i64 %index) {{
+    %result = call i64 @{observe16}(i64 %count, i64 %index)
+    ret i64 %result
+}}
+"#);
+            std::fs::write(std::path::PathBuf::from(dir).join(format!("{layout}-checked-generic-exclusive.ll")),
+                format!("{ir}{adapter}")).unwrap();
+        }
+        let escaped = text.replace("_first16", "first16");
+        let prepared = prepare_scalar_project_with_access(vec![(declarations(&source, &escaped), Vec::new())],
+            vec![source.clone()], ScalarPreparationInputs { target_layout },
+            Some(wosy_stdlib_source::CheckedAccessComponent::linked()))
+            .unwrap_or_else(|failure| panic!("public relay negative must reach typed ownership: {:?}", failure.diagnostics));
+        let build = analyze_scalar_build(&prepared);
+        assert!(!build.diagnostics().is_empty() || emit_scalar_build_project_llvm(&build).is_err(),
+            "{target_layout:?}: escaping one instance may not be borrowed from the valid u8 cohort");
+    }
+}
+
 fn authored_inline_checked_table() -> String {
     include_str!("fixtures/projected-owner-inline-tree.w")
         .replace("Branch[](u64)", "*u64(u64)")
@@ -5146,6 +5205,45 @@ fn checked_projected_reference_preserves_exclusive_backing_of_exact_named_produc
 #[test]
 fn checked_projected_reference_preserves_exclusive_backing_of_exact_named_relay() {
     check_named_exclusive_projected_receiver(3, "named-relay-checked-exclusive");
+}
+
+#[test]
+fn checked_projected_reference_keeps_exact_exclusive_overload_arm() {
+    let text = include_str!("fixtures/projected-owner-returned-indexed-reference.w")
+        .replace("*u64(u64,u64) _make = fn(count,index)",
+            "_make = overload { u64() => fn() { 73 }; *!u64(u64,u64) => fn(count,index)")
+        .replace("&root[0].tips[0].payload[index]\n};",
+            "&!root[0].tips[0].payload[index]\n};\n};\nu64 scalar_initializer = _make();")
+        .replace("*u64 result = _make(count,index);\n    if (result == null) { 0 } else { *result }",
+            "*!u64 result = _make(count,index); *result = 37; *result");
+    let source = source("checked-exclusive-overload", "src/main.w");
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_scalar_project_with_access(vec![(declarations(&source, &text), Vec::new())],
+            vec![source.clone()], ScalarPreparationInputs { target_layout },
+            Some(wosy_stdlib_source::CheckedAccessComponent::linked()))
+            .unwrap_or_else(|failure| panic!("{target_layout:?}: {:?}", failure.diagnostics));
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{target_layout:?}: {:?}", build.diagnostics());
+        let ir = emit_scalar_build_project_llvm(&build).unwrap_or_else(|failure| panic!("{target_layout:?}: {failure}")).to_text();
+        assert_eq!(ir.lines().filter(|line| line.contains("call void @__wosy_core_free(ptr %checked_backing_base")).count(), 1);
+        let context = Context::create();
+        let module = context.create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
+            ir.as_bytes(), "exclusive authored overload arm")).unwrap();
+        module.verify().unwrap();
+        let observer = function_with_suffix(&module, "observe");
+        if let Some(dir) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
+            let layout = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+            let ir = ir.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
+            let adapter = format!(r#"
+define i64 @wosy_checked_projected_observe(i64 %count, i64 %index) {{
+    %result = call i64 @{observer}(i64 %count, i64 %index)
+    ret i64 %result
+}}
+"#);
+            std::fs::write(std::path::PathBuf::from(dir).join(format!("{layout}-checked-exclusive-overload.ll")),
+                format!("{ir}{adapter}")).unwrap();
+        }
+    }
 }
 
 #[test]

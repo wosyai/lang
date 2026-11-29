@@ -542,6 +542,11 @@ impl<'a> ScalarInferenceBuilder<'a> {
         self.nominate_private_mutable_projection
     }
 
+    pub(super) fn set_private_mutable_projection_body(&mut self, function: &ScalarFunction) {
+        self.nominate_private_mutable_projection = !self.suppress_checked_occurrences
+            && super::reference::aggregate::private_mutable_projected_return_candidate(function);
+    }
+
     pub(super) fn set_validation_root(&mut self, item: &ScalarItem) {
         self.in_module_initialization =
             matches!(item, ScalarItem::Binding(_) | ScalarItem::Executable(_));

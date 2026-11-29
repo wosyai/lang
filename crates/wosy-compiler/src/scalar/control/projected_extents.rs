@@ -1835,12 +1835,6 @@ impl<'a> ProjectedExtents<'a> {
         Some(CheckedIndexedAlternatives { ordinal: ordinal.0, output, arms, places, addresses, enclosing_choices, nulls })
     }
 
-    pub(in crate::scalar) fn closed_indexed_checked_alternatives(
-        &self, project: &crate::scalar::ScalarProject, ordinal: OccurrenceOrdinal, pointee: &ScalarType,
-    ) -> Option<ClosedProjectedOwner> {
-        self.closed_indexed_checked_alternatives_for_mode(project, ordinal, pointee, crate::scalar::ScalarReferenceMutability::Shared)
-    }
-
     pub(in crate::scalar) fn closed_indexed_checked_alternatives_for_mode(
         &self, project: &crate::scalar::ScalarProject, ordinal: OccurrenceOrdinal, pointee: &ScalarType,
         mode: crate::scalar::ScalarReferenceMutability,

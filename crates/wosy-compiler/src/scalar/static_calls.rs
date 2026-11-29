@@ -617,7 +617,7 @@ pub struct ScalarBuildValidation<'a> {
     concrete_tree_receivers: BTreeMap<reference::aggregate::BodyKey, Vec<(Vec<ScalarType>, CheckedConcreteBody)>>,
     concrete_tree_producers: BTreeMap<reference::aggregate::BodyKey, Vec<(Vec<ScalarType>, CheckedConcreteBody)>>,
     concrete_checked_producers: BTreeMap<reference::aggregate::BodyKey, HashMap<Vec<ScalarTypeIdentity>, CheckedConcreteBody>>,
-    generic_checked_receivers: Vec<(reference::aggregate::BodyKey, usize, reference::aggregate::CheckedProjectedReceiver)>,
+    generic_checked_receivers: Vec<(reference::aggregate::BodyKey, usize, reference::aggregate::CheckedProjectedReceiver, super::ScalarReferenceMutability)>,
     generic_checked_relays: BTreeMap<reference::aggregate::BodyKey, usize>,
     diagnostics: Vec<Diagnostic>,
 }
@@ -964,7 +964,7 @@ impl<'a> ScalarBuildValidation<'a> {
         let error = || format!("could not prove exact instantiated checked projected result in {}", function.name);
         let ScalarType::Callable { parameters, outputs } = &function.signature else { return Err(error()); };
         let [output] = outputs.outputs.as_slice() else { return Err(error()); };
-        let ScalarType::CheckedReference { inner, mutability: super::ScalarReferenceMutability::Shared } = &output.ty
+        let ScalarType::CheckedReference { inner, mutability } = &output.ty
             else { return Err(error()); };
         if function.body.unsafe_context || !reference::aggregate::ordinary_value(inner)
             || !parameters.iter().all(reference::aggregate::ordinary_value) || !results.errors().is_empty()
@@ -978,7 +978,7 @@ impl<'a> ScalarBuildValidation<'a> {
         let plan = if let Some((_, _, _, field)) = query.checked_returned_backing(returned.expression) {
             projected_fields(&prepared.project, field)
                 .and_then(|lanes| query.closed_checked_returned_owner(&lanes, returned.expression))
-        } else { query.closed_indexed_checked_alternatives(&prepared.project, returned.expression, inner) }.ok_or_else(error)?;
+        } else { query.closed_indexed_checked_alternatives_for_mode(&prepared.project, returned.expression, inner, *mutability) }.ok_or_else(error)?;
         let nominal: BTreeSet<&ScalarStructId> = plan.elements.keys().map(|field| &field.structure)
             .chain(plan.indexed_installs.values().flat_map(|install| std::iter::once(&install.field.structure)
                 .chain(match &install.element { ScalarType::Struct(id) => Some(id), _ => None }))).collect();
@@ -1302,7 +1302,7 @@ fn analyze_scalar_build_mode(
             }).collect::<Option<HashMap<_, _>>>() else { continue; };
             let Some(receivers) = cohort.receivers.into_iter().map(|(body, call, (binding, candidate), variant)| {
                 let optional = *optional.get(variant)?;
-                (!optional || candidate).then_some((body, call, (binding, optional)))
+                (!optional || candidate).then_some((body, call, (binding, optional), cohort.mode))
             }).collect::<Option<Vec<_>>>() else { continue; };
             if cohort.relays.iter().any(|(body, ordinal)| validation.generic_checked_relays.get(body)
                 .is_some_and(|prior| prior != ordinal))

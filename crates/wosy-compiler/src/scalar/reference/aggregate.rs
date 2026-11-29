@@ -3675,7 +3675,7 @@ pub(crate) struct ClosedAggregates {
 
 impl ClosedAggregates {
     pub(in crate::scalar) fn install_generic_projected_receivers(
-        &mut self, receipts: &[(BodyKey, usize, CheckedProjectedReceiver)], relays: &BTreeMap<BodyKey, usize>,
+        &mut self, receipts: &[(BodyKey, usize, CheckedProjectedReceiver, ScalarReferenceMutability)], relays: &BTreeMap<BodyKey, usize>,
         reservations: &AggregateReservations,
     ) -> Result<(), String> {
         for (&body, &ordinal) in relays {
@@ -3684,11 +3684,17 @@ impl ClosedAggregates {
                     .is_some_and(|prior| prior != ordinal)
             { return Err("generic checked result lost its exact forwarding occurrence".into()); }
         }
-        for &(body, ordinal, receipt) in receipts {
-            if reservations.bodies.get(&body) != Some(&true)
-                || self.bodies.entry(body).or_default().projected_checked_receivers.insert(ordinal, receipt)
-                    .is_some_and(|prior| prior != receipt)
-            { return Err("generic checked result lost its exact caller receipt".into()); }
+        for &(body, ordinal, receipt, mode) in receipts {
+            if reservations.bodies.get(&body) != Some(&true) {
+                return Err("generic checked result lacks an exact caller reservation".into());
+            }
+            let plan = self.bodies.entry(body).or_default();
+            if let Some(previous) = plan.projected_checked_receivers.insert(ordinal, receipt) {
+                if previous != receipt || plan.projected_checked_mutable_receivers.contains(&ordinal)
+                    != (mode == ScalarReferenceMutability::Mutable)
+                { return Err("generic checked result lost its exact caller receipt".into()); }
+            }
+            if mode == ScalarReferenceMutability::Mutable { plan.projected_checked_mutable_receivers.insert(ordinal); }
         }
         Ok(())
     }
@@ -6596,14 +6602,17 @@ fn closed_checked_projected_forward(
 // This is only a typing nomination. Named producers cannot change
 // their private ABI until the complete typed consumer census is closed.
 pub(in crate::scalar) fn private_mutable_projected_return_candidate(function: &ScalarFunction) -> bool {
-    if function.body.unsafe_context || !function.generic_parameters.is_empty()
-        || !function.overload_arms.is_empty()
+    if function.body.unsafe_context || !function.overload_arms.is_empty()
         || !(function.name.is_empty() || crate::scalar::typecheck::is_module_private_name(&function.name))
     { return false; }
+    // A declared type parameter may nominate the authored occurrence;
+    // the uninstantiated recipe cannot authorize any physical layout.
+    let nominal_scalar = |ty: &ScalarType| ordinary_value(ty) || matches!(ty,
+        ScalarType::Named { name, .. } if function.generic_parameters.iter().any(|formal| formal.name == *name));
     matches!(&function.signature, ScalarType::Callable { parameters, outputs }
-        if parameters.iter().all(ordinary_value) && matches!(outputs.outputs.as_slice(), [output]
+        if parameters.iter().all(nominal_scalar) && matches!(outputs.outputs.as_slice(), [output]
             if matches!(&output.ty, ScalarType::CheckedReference { mutability: ScalarReferenceMutability::Mutable, inner }
-                if ordinary_value(inner))))
+                if nominal_scalar(inner))))
 }
 
 pub(in crate::scalar) type CheckedProjectedReceiver = ((usize, usize), bool);
@@ -6623,16 +6632,10 @@ impl ProjectedCheckedUse {
 }
 
 pub(in crate::scalar) struct CheckedProjectedGenericCohort {
+    pub(in crate::scalar) mode: ScalarReferenceMutability,
     pub(in crate::scalar) instances: Vec<Vec<ScalarType>>,
     pub(in crate::scalar) receivers: Vec<(BodyKey, usize, CheckedProjectedReceiver, usize)>,
     pub(in crate::scalar) relays: BTreeMap<BodyKey, usize>,
-}
-
-fn closed_checked_projected_receiver(
-    caller: &Body<'_>, occurrence: OccurrenceOrdinal,
-    producer: BodyKey, declarations: &HashMap<(&SourceIdentity, ByteSpan), (usize, usize)>,
-) -> Option<((usize, usize), bool)> {
-    checked_projected_receiver_uses(caller, occurrence, producer, declarations).map(|(position, _)| position)
 }
 
 fn checked_projected_receiver_uses(
@@ -12511,10 +12514,10 @@ impl ProjectReferenceResults {
                 if function.generic_parameters.is_empty() || !function.overload_arms.is_empty()
                     || function.body.unsafe_context || !crate::scalar::typecheck::is_module_private_name(&function.name)
                 { return None; }
-                matches!(&function.signature, ScalarType::Callable { outputs, .. } if
-                    matches!(outputs.outputs.as_slice(), [output] if matches!(&output.ty,
-                        ScalarType::CheckedReference { mutability: ScalarReferenceMutability::Shared, .. })))
-                    .then_some((module, item, None))
+                let ScalarType::Callable { outputs, .. } = &function.signature else { return None; };
+                let [output] = outputs.outputs.as_slice() else { return None; };
+                let ScalarType::CheckedReference { mutability, .. } = &output.ty else { return None; };
+                Some(((module, item, None), *mutability))
             })).collect();
         if candidates.is_empty() { return Some(BTreeMap::new()); }
         let mut declarations = HashMap::new();
@@ -12532,7 +12535,7 @@ impl ProjectReferenceResults {
         }
         let uses = IndexedTreeCallableCensus::collect(&reservations, &module_at, &declarations,
             calls.modules.iter().filter_map(|module| Some(&module.as_ref().ok()?.initialization)))?;
-        Some(candidates.into_iter().filter_map(|key| {
+        Some(candidates.into_iter().filter_map(|(key, mode)| {
             // Initializers don't yet have this lexical checked owner
             // transport. Do not hide any selected use or alter its ABI.
             if uses.instantiated_initializers.contains_key(&key) { return None; }
@@ -12559,7 +12562,11 @@ impl ProjectReferenceResults {
                 let sites = input.calls.function_body(call.body.1, call.body.2)?;
                 let caller = Body { facts: Some(&result.aggregate), cfg: &result.cfg, sites,
                     source: input.source, is_monomorphic: true, supports_input_result: false };
-                if let Some(receipt) = closed_checked_projected_receiver(&caller, call.occurrence, target, &declarations) {
+                let primary = caller.cfg.primary_call_point(call.occurrence)?;
+                if target_body(&declarations, caller.cfg, primary) != Some(target) { return None; }
+                if let Some((receipt, _)) = exact_checked_projected_receiver_uses(
+                    &caller, call.occurrence, primary, None, None, false, mode)
+                {
                     receivers.push((call.body, call.occurrence.0, receipt, variant));
                     continue;
                 }
@@ -12570,7 +12577,7 @@ impl ProjectReferenceResults {
                     || uses.declaration_escapes.contains(&identity) || uses.exact_external_uses.contains(&call.body)
                     || uses.instantiated_initializers.contains_key(&call.body)
                 { return None; }
-                closed_checked_projected_forward(&caller, call.occurrence, target, &declarations, ScalarReferenceMutability::Shared)?;
+                closed_checked_projected_forward(&caller, call.occurrence, target, &declarations, mode)?;
                 match relays.entry(call.body) {
                     std::collections::btree_map::Entry::Vacant(entry) => {
                         entry.insert((call.occurrence.0, variant));
@@ -12583,7 +12590,7 @@ impl ProjectReferenceResults {
             }
             if receivers.is_empty() { return None; }
             let relays = relays.into_iter().map(|(body, (ordinal, _))| (body, ordinal)).collect();
-            Some((key, CheckedProjectedGenericCohort { instances, receivers, relays }))
+            Some((key, CheckedProjectedGenericCohort { mode, instances, receivers, relays }))
         }).collect())
     }
 
