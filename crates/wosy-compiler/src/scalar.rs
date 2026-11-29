@@ -3267,7 +3267,8 @@ fn typecheck_scalar_project_with_occurrences_for(
                     }
                     (&binding.name, binding.span, Some(&binding.declared_type))
                 }
-                ScalarItem::Function(function) if isolated_anonymous_arm == Some(function.span) => {
+                ScalarItem::Function(function) if ordinal == 0 && function.name.is_empty()
+                    && isolated_anonymous_arm == Some(function.span) => {
                     // The isolated arm has no declaration name or named scope
                     // entry. Its signature and body use the ordinary checker.
                     validate_module_type(&module.source, &function.signature, function.span, &mut diagnostics);

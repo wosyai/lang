@@ -240,17 +240,19 @@ impl PreparedScalarProject {
     }
 
     pub(super) fn new_anonymous_arm(
-        module: ScalarModule, checked_access: bool,
+        module: ScalarModule, dependencies: Vec<ScalarModule>, checked_access: bool,
     ) -> Result<Self, ScalarProjectPreparationRejection> {
-        let [ScalarItem::Function(arm)] = module.items.as_slice() else {
-            unreachable!("one isolated anonymous callable");
+        let Some(ScalarItem::Function(arm)) = module.items.first() else {
+            unreachable!("isolated callable entry is first");
         };
-        assert!(arm.name.is_empty() && module.namespace_bindings.is_empty()
-            && module.members.is_empty() && module.enums.is_empty());
+        assert!(arm.name.is_empty() && !module.members.contains_key(""));
         let span = arm.span;
         let source = module.source.clone();
         let access = checked_access.then(|| (wosy_stdlib_source::CheckedAccessComponent::linked(), module.target_layout));
-        Self::new_impl(ScalarProject::new(vec![module], vec![source]), access, Some(span))
+        let order = dependencies.iter().map(|dep| dep.source.clone())
+            .chain(std::iter::once(source)).collect();
+        let modules = std::iter::once(module).chain(dependencies).collect();
+        Self::new_impl(ScalarProject::new(modules, order), access, Some(span))
     }
 
     fn new_impl(
@@ -645,6 +647,13 @@ impl<'a> ScalarBuildValidation<'a> {
     pub(crate) fn closed_projected_owner(
         &self, module: usize, item: usize, arm: Option<usize>, nodes: &control::CallableBodyCallNodes<'_>,
     ) -> Option<control::ClosedProjectedOwner> {
+        self.closed_projected_owner_with_calls(module, item, arm, nodes, &BTreeSet::new())
+    }
+
+    pub(super) fn closed_projected_owner_with_calls(
+        &self, module: usize, item: usize, arm: Option<usize>, nodes: &control::CallableBodyCallNodes<'_>,
+        scalar_calls: &BTreeSet<CfgPointId>,
+    ) -> Option<control::ClosedProjectedOwner> {
         if !self.diagnostics.is_empty() || self.prepared.checked_access().is_none() {
             return None;
         }
@@ -665,7 +674,7 @@ impl<'a> ScalarBuildValidation<'a> {
         let lanes = projected_fields(&self.prepared.project, &access.field)?;
         let extents = self.results.projected_array_extents(module, item, arm)?;
         if unit { extents.closed_owners(&lanes, HashMap::new()) }
-        else { extents.closed_plain_scalar_owner(&lanes) }
+        else { extents.closed_plain_scalar_owner(&lanes, scalar_calls) }
     }
 
     #[cfg(test)]

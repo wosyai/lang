@@ -469,7 +469,7 @@ fn check_isolated_arm_with_declarations(
             runtime_array_field_sites: HashMap::new(),
         },
     };
-    check_isolated_definition(source, arm, target, structs, access, false)
+    check_isolated_definition(source, arm, target, structs, access, false, Default::default())
 }
 
 // The LLVM reservation supplies an exact resolved declaration and selected
@@ -478,6 +478,7 @@ fn check_isolated_arm_with_declarations(
 pub(crate) fn prepare_projected_specialization(
     module: &ScalarModule, specialized: &ScalarFunction, substitutions: &BTreeMap<String, ScalarType>,
     access: &static_calls::CheckedAccessDeclarations,
+    build: &ScalarBuildValidation<'_>, template_cfg: &ScalarReferenceCfg,
 ) -> Option<PreparedAnonymousCallable> {
     if !specialized.generic_parameters.is_empty() || !specialized.overload_arms.is_empty()
         || !closed_scalar_signature(&specialized.signature)
@@ -493,22 +494,77 @@ pub(crate) fn prepare_projected_specialization(
     for (value, output) in definition.body.final_output_values.iter_mut().zip(&outputs.outputs) {
         value.ty = output.ty.clone();
     }
+    let dependencies = isolated_scalar_dependencies(module, build, template_cfg)?;
     check_isolated_definition(&module.source, definition, module.target_layout,
-        &module.structs, Some(access), true).ok()
+        &module.structs, Some(access), true, dependencies).ok()
+}
+
+#[derive(Default)]
+struct IsolatedDependencies {
+    same_source: Vec<ScalarItem>,
+    namespaces: Vec<ScalarNamespaceBinding>,
+    other: Vec<ScalarModule>,
+    calls: HashSet<SourceSpan>,
+}
+
+// Use only real, immutable callable declarations selected by the actual
+// checked source call. The allowed effect is independent scalar computation;
+// exact typing and the selected declaration are checked again in isolation.
+fn isolated_scalar_dependencies(
+    module: &ScalarModule, build: &ScalarBuildValidation<'_>, cfg: &ScalarReferenceCfg,
+) -> Option<IsolatedDependencies> {
+    let mut selected = IsolatedDependencies::default();
+    let mut by_module = BTreeMap::<usize, Vec<ScalarItem>>::new();
+    let project = build.prepared().project();
+    for point in &cfg.initial_points {
+        let CfgPointKind::Call { output: 0, expression: ScalarExpression::Call { type_arguments, .. },
+            target: ResolvedCallTarget::ModuleCallable { source, declaration_span,
+                concrete: ConcreteCallSelection::Declaration }, .. } = &point.kind else { continue; };
+        if !type_arguments.is_empty() { continue; }
+        let id = SourceSpan::new(source.clone(), *declaration_span);
+        if selected.calls.contains(&id) { continue; }
+        let (ordinal, row) = project.modules.iter().enumerate().find(|(_, row)| &row.source == source)?;
+        let (item, callee) = row.items.iter().enumerate().find_map(|(i, candidate)| match candidate {
+            ScalarItem::Function(fun) if fun.name_span == *declaration_span => Some((i, fun)),
+            _ => None,
+        })?;
+        if !callee.generic_parameters.is_empty() || !callee.overload_arms.is_empty()
+            || callee.body.unsafe_context
+            || !crate::llvm::closed_scalar_target(callee, build.reference_cfg(ordinal, item, None)?)
+        { continue; }
+        selected.calls.insert(id);
+        let item = ScalarItem::Function(callee.clone());
+        if source == &module.source {
+            selected.same_source.push(item);
+        } else {
+            by_module.entry(ordinal).or_default().push(item);
+        }
+    }
+    for (ordinal, items) in by_module {
+        let source = project.modules[ordinal].source.clone();
+        selected.namespaces.extend(module.namespace_bindings.iter().filter(|ns| ns.target == source).cloned());
+        let mut dependency = ScalarModule::new(source, items, Vec::new());
+        dependency.target_layout = module.target_layout;
+        dependency.layouts = ScalarTargetLayouts::new(module.target_layout);
+        selected.other.push(dependency);
+    }
+    Some(selected)
 }
 
 fn check_isolated_definition(
     source: &SourceIdentity, arm: ScalarFunction, target: ScalarTargetLayout,
     structs: &[ScalarStruct], access: Option<&static_calls::CheckedAccessDeclarations>, require_projection: bool,
+    dependencies: IsolatedDependencies,
 ) -> Result<PreparedAnonymousCallable, Vec<Diagnostic>> {
     let span = arm.span;
     // An anonymous slot has no module member or initialization entry.
-    let mut module = ScalarModule::new(source.clone(), Vec::new(), Vec::new());
-    module.items.push(ScalarItem::Function(arm));
+    let mut module = ScalarModule::new(source.clone(), dependencies.same_source, dependencies.namespaces);
+    for node in &mut module.initialization_nodes { node.item_index += 1; }
+    module.items.insert(0, ScalarItem::Function(arm));
     module.structs = structs.to_vec();
     module.target_layout = target;
     module.layouts = ScalarTargetLayouts::new(target);
-    let prepared = PreparedScalarProject::new_anonymous_arm(module, access.is_some())
+    let prepared = PreparedScalarProject::new_anonymous_arm(module, dependencies.other, access.is_some())
         .map_err(|error| error.diagnostics.clone())?;
     let checked = analyze_scalar_build(&prepared);
     if !checked.diagnostics().is_empty() { return Err(checked.diagnostics().to_vec()); }
@@ -518,7 +574,16 @@ fn check_isolated_definition(
         .map_err(|_| vec![arm_diagnostic(source, span, "missing typed anonymous body")])?;
     let projected = match (access, prepared.checked_access()) {
         (Some(outer), Some(inner)) if outer.source == inner.source && outer.non_null == inner.non_null
-            && outer.in_extent == inner.in_extent => checked.closed_projected_owner(0, 0, None, &nodes),
+            && outer.in_extent == inner.in_extent => {
+                let calls = cfg.points.iter().filter_map(|point| {
+                    let CfgPointKind::Call { output: 0, target: ResolvedCallTarget::ModuleCallable {
+                        source, declaration_span, concrete: ConcreteCallSelection::Declaration,
+                    }, .. } = &point.kind else { return None; };
+                    dependencies.calls.contains(&SourceSpan::new(source.clone(), *declaration_span))
+                        .then_some(point.id)
+                }).collect();
+                checked.closed_projected_owner_with_calls(0, 0, None, &nodes, &calls)
+            },
         _ => None,
     };
     if projected.is_none() && (require_projection

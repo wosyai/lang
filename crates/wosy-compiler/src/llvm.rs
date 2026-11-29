@@ -1879,10 +1879,9 @@ fn emit_project_llvm<'a>(
         )
     {
         if !original {
-            if let Some(concrete) = project_build.and_then(|build| build.prepared().checked_access())
-                .and_then(|access| crate::scalar::anonymous_callable::prepare_projected_specialization(
-                    source_module, function, concrete_types.get(name)?, access,
-                ))
+            if let Some(concrete) = project_build.and_then(|build| crate::scalar::anonymous_callable::prepare_projected_specialization(
+                source_module, function, concrete_types.get(name)?, build.prepared().checked_access()?, build, cfg,
+            ))
             {
                 let nodes = concrete.typed_nodes()?;
                 emit_project_function(

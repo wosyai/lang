@@ -14331,7 +14331,8 @@ impl<'a> CallDeclarationIndex<'a> {
             }
             for (item_ordinal, item) in module.items.iter().enumerate() {
                 match item {
-                    ScalarItem::Function(function) if isolated_anonymous_arm == Some(function.span) => {
+                    ScalarItem::Function(function) if module_ordinal == 0 && item_ordinal == 0
+                        && function.name.is_empty() && isolated_anonymous_arm == Some(function.span) => {
                         debug_assert!(function.name.is_empty());
                     }
                     ScalarItem::Function(function) => {

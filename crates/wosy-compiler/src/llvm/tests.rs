@@ -21475,3 +21475,74 @@ define i64 @wosy_generic_scalar(i64 %count, i64 %index) {{
         }
     }
 }
+
+#[test]
+fn projected_owner_generic_qualified_call_keeps_a_live_array_across_pure_scalar_call() {
+    let text = "%%start
+math = namespace package \"math.w\";
+struct Envelope { u64[] storage; }
+generic T;
+u64(T,u64,u64) inspect = fn(input,count,index) {
+    u64[count] backing;
+    Envelope owner = { .storage = backing; };
+    T local = input;
+    local;
+    owner.storage[index] = 19;
+    u64 same = math.same(index);
+    owner.storage[same]
+};
+if (inspect<u8>(7,4,3) != 19 || inspect<bool>(true,4,2) != 19) { core.system_panic(); };
+%%end";
+    let lib = "%%start\nu64(u64) same = fn(index) { index };\n%%end";
+    let root = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
+    let math = SourceIdentity::new("project".into(), "package".into(), "math.w".into(), "r1".into());
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let declarations = |source, text: &str| {
+            let parsed = parse_source(source, text.to_owned(), &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            derive_scalar_declarations_from_cst(parsed.result.canonical_cst())
+        };
+        let prepare = |library| {
+            let main = declarations(root.clone(), text);
+            let ns = main.namespaces().map(|ns| ScalarNamespaceBinding {
+                binding: ns.binding.clone(), target: math.clone(), span: ns.binding_span,
+            }).collect();
+            crate::prepare_scalar_project_with_access(
+                vec![(main, ns), (declarations(math.clone(), library), vec![])],
+                vec![math.clone(), root.clone()], ScalarPreparationInputs { target_layout: layout },
+                Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+            )
+        };
+        let prepared = prepare(lib).unwrap_or_else(|e| panic!("{:?}", e.diagnostics));
+        let checked = analyze_scalar_build(&prepared);
+        assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
+        let ir = emit_scalar_build_project_llvm(&checked).unwrap().to_text();
+        let bodies: Vec<_> = ir.split("define i64 @wosy_generic__").skip(1)
+            .map(|body| body.split_once("\n}").unwrap().0).collect();
+        assert_eq!(bodies.len(), 2);
+        for body in bodies {
+            assert!(body.contains("projected_array_pair"), "{body}");
+            assert_eq!(body.matches(super::CORE_FREE_SYMBOL).count(), 1, "{body}");
+            assert_eq!(body.matches(&project_function_name(&math, "same")).count(), 1, "{body}");
+        }
+        if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
+            let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+            let base = project_function_name(&root, "inspect");
+            let unsigned = super::generic_specialization_name(&base, &[ScalarType::U8]);
+            let boolean = super::generic_specialization_name(&base, &[ScalarType::Bool]);
+            let adapter = format!(r#"
+define i64 @wosy_generic_scalar(i64 %count, i64 %index) {{
+    %a = call i64 @{unsigned}(i8 7, i64 %count, i64 %index)
+    %b = call i64 @{boolean}(i1 true, i64 %count, i64 %index)
+    %both = add i64 %a, %b
+    ret i64 %both
+}}
+"#);
+            write_projected_owner_qualification(out, target, "generic-qualified", &ir, &adapter);
+        }
+        let opaque = lib.replace("u64(u64) same", "u64 offset = 1;\nu64(u64) same")
+            .replace("{ index }", "{ index + offset }");
+        let unsafe_plan = prepare(&opaque).unwrap_or_else(|e| panic!("{:?}", e.diagnostics));
+        assert!(emit_scalar_build_project_llvm(&analyze_scalar_build(&unsafe_plan)).is_err());
+    }
+}
