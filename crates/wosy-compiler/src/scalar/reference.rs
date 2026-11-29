@@ -6500,6 +6500,8 @@ pub(super) struct OccurrenceStructure {
     #[cfg(feature = "internal-checker")]
     pub(super) checker_has_affine_scalar_local: bool,
     #[cfg(feature = "internal-checker")]
+    pub(super) checker_has_exact_nested_integer_local: bool,
+    #[cfg(feature = "internal-checker")]
     pub(super) checker_has_finite_scalar_local: bool,
     #[cfg(any(test, feature = "internal-checker"))]
     pub(super) checker_contextual_read_locals: HashMap<(BlockOrdinal, usize), ReferenceBindingId>,
@@ -6642,7 +6644,8 @@ impl OccurrenceStructure {
 
     #[cfg(feature = "internal-checker")]
     pub(super) fn has_ordinary_integer_operations(&self) -> bool {
-        !self.checker_ordinary_scalar_locals.is_empty() || !self.checker_selected_snapshots.is_empty() || self.has_ordinary_predicates()
+        !self.checker_ordinary_scalar_locals.is_empty() || self.checker_has_exact_nested_integer_local
+            || !self.checker_selected_snapshots.is_empty() || self.has_ordinary_predicates()
             || self.has_ordinary_contextual_places() || self.checker_has_bool_contextual_declaration
     }
 
@@ -6722,6 +6725,8 @@ impl OccurrenceStructure {
             checker_has_authored_match_history: false,
             #[cfg(feature = "internal-checker")]
             checker_has_affine_scalar_local: false,
+            #[cfg(feature = "internal-checker")]
+            checker_has_exact_nested_integer_local: false,
             #[cfg(feature = "internal-checker")]
             checker_has_finite_scalar_local: false,
             #[cfg(feature = "internal-checker")]
@@ -10569,6 +10574,11 @@ impl StructuralWalker<'_, '_> {
                         let resolver = callable.target_resolver;
                         self.structure.projected_integer_locals.insert((position.block,position.item),
                             lexical.reference_id(resolver.source,resolver.function_span));
+                        let binary=&self.structure.prepared_range_binary;
+                        self.structure.checker_has_exact_nested_integer_local |= binary.get(&outputs.primary)
+                            .is_some_and(|(left, op, right)| matches!(op,BinaryOperator::Add|BinaryOperator::Subtract)
+                                && [left,right].iter().any(|operand| binary.get(operand)
+                                    .is_some_and(|(_,op,_)| matches!(op,BinaryOperator::Add|BinaryOperator::Subtract))));
                     }
                     if binding.receivers.len() == 1 && receiver.ty == ScalarType::F32 && outputs.secondary.is_empty()
                         && self.structure.checked_types.expressions.get(&outputs.primary) == Some(&ScalarType::F32) {

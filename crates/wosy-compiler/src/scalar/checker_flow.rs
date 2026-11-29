@@ -11396,6 +11396,25 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                         continue;
                     }
                 }
+                #[cfg(feature = "internal-checker")]
+                if roots.allow_ordinary_integer_locals && structure.checker_has_exact_nested_integer_local {
+                    if let ([receiver], BindingInitialization::Outputs(outputs), Some(identity)) = (
+                        binding.receivers(), &binding.initialization,
+                        structure.projected_integer_locals.get(&(block,item.position)),
+                    ) {
+                        if receiver.contextual_storage.is_none() && outputs.secondary.is_empty()
+                            && is_integer_type(&receiver.ty)
+                            && structure.prepared_range_binary.contains_key(&outputs.primary)
+                        {
+                            if let Some(program) = exact_integer_tree(calls, roots, outputs.primary, &receiver.ty) {
+                                path.append_exact_integer_tree(&program, &receiver.ty,
+                                    roots.ordinary_local_work.get_or_insert(0))?;
+                                roots.add(identity,&receiver.ty);
+                                continue;
+                            }
+                        }
+                    }
+                }
                 if let Some((identity, ty, value)) = integer_local(calls, binding, block, item.position) {
                     roots.add(identity, ty);
                     path.append_local(IntegerSet::singleton(value));
@@ -12300,7 +12319,9 @@ impl<'a> ExactCallCursor<'a> {
         }
         #[cfg(feature = "internal-checker")]
         {
-            self.roots.allow_ordinary_integer_locals = allow_ordinary_integer_locals && !calls.structure.checker_ordinary_scalar_locals.is_empty();
+            self.roots.allow_ordinary_integer_locals = allow_ordinary_integer_locals
+                && (!calls.structure.checker_ordinary_scalar_locals.is_empty()
+                    || calls.structure.checker_has_exact_nested_integer_local);
             self.roots.allow_ordinary_affine_overwrites = allow_ordinary_integer_locals;
             self.roots.allow_ordinary_contextual_places =
                 allow_ordinary_integer_locals && calls.structure.has_ordinary_contextual_places();
@@ -12910,6 +12931,34 @@ impl IntegerInputs {
         Some(Self(output))
     }
 
+    fn append_exact_integer_tree(
+        &mut self, program:&[ExactIntegerTreeStep<'_>], ty:&ScalarType, work:&mut usize,
+    )->Option<()> {
+        let (min,max)=super::typecheck::integer_bounds(ty)?;
+        charge_call_work(work, program.len().checked_mul(self.0.len().saturating_add(1))?)?;
+        let mut stack=Vec::<BigInt>::new();
+        let mut values=Vec::with_capacity(self.0.len());
+        for row in &self.0 {
+            for step in program {
+                match *step {
+                    ExactIntegerTreeStep::Literal(value)=>stack.push(value.clone()),
+                    ExactIntegerTreeStep::Axis(axis)=>stack.push(row.get(axis)?.singleton_value()?.clone()),
+                    ExactIntegerTreeStep::Operation(operation)=>{
+                        let right=stack.pop()?;
+                        let left=stack.pop()?;
+                        let value=operation.apply(Cow::Owned(left),Cow::Owned(right),&min,&max)?;
+                        if value<min || value>max { return None; }
+                        stack.push(value);
+                    }
+                }
+            }
+            if stack.len()!=1 { return None; }
+            values.push(Rc::new(IntegerSet::singleton(&stack.pop()?)));
+        }
+        for (row,value) in self.0.iter_mut().zip(values) { row.push(value); }
+        Some(())
+    }
+
     fn append_ordinary_calculation(
         &mut self, operation: AuthoredIntegerOperation,
         left: IntegerCalculationOperand<'_>, right: IntegerCalculationOperand<'_>, ty: &ScalarType,
@@ -12956,6 +13005,42 @@ impl IntegerInputs {
         // collected diagnostics are published on an Unsupported result.
         Some(())
     }
+}
+
+#[cfg(feature = "internal-checker")]
+enum ExactIntegerTreeStep<'a> {
+    Literal(&'a BigInt),
+    Axis(usize),
+    Operation(AuthoredIntegerOperation),
+}
+
+#[cfg(feature = "internal-checker")]
+fn exact_integer_tree<'a>(
+    calls:&'a FunctionCallSites, roots:&IntegerRoots<'_>, source:OccurrenceOrdinal, ty:&ScalarType,
+)->Option<Vec<ExactIntegerTreeStep<'a>>> {
+    let structure=&calls.structure;
+    let mut pending=vec![(source,false)];
+    let mut tape=Vec::new();
+    while let Some((site,post))=pending.pop() {
+        if structure.checked_types.expressions.get(&site)!=Some(ty) { return None; }
+        if let Some((left,op,right))=structure.prepared_range_binary.get(&site) {
+            let (BinaryOperator::Add | BinaryOperator::Subtract)=op else { return None; };
+            if post {
+                tape.push(ExactIntegerTreeStep::Operation(AuthoredIntegerOperation::checked(op)?));
+            } else {
+                pending.extend([(site,true),(*right,false),(*left,false)]);
+            }
+        } else if let Some(literal)=structure.prepared_range_literals.get(&site) {
+            if !super::typecheck::integer_literal_fits_type(literal,ty) { return None; }
+            tape.push(ExactIntegerTreeStep::Literal(literal));
+        } else {
+            let PlainNameIdentity::Lexical(binding)=calls.prepared_plain_name(site)? else { return None; };
+            let (axis,axis_ty)=roots.lookup(binding)?;
+            if axis_ty!=ty { return None; }
+            tape.push(ExactIntegerTreeStep::Axis(axis));
+        }
+    }
+    Some(tape)
 }
 
 #[cfg(feature = "internal-checker")]

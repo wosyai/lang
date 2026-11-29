@@ -2969,7 +2969,10 @@ fn exact_wide_started_scalar_calls_keep_every_typed_argument() {
             }
             let last_sum=format!("sum{}",arity-1);
             let expected=arity*(arity+1)/2;
-            let run=|last| {
+            let run=|last, nested| {
+                let (body,last_sum)=if nested {
+                    (format!("i32 nested={};",names.join("+")),"nested")
+                } else { (body.clone(),last_sum.as_str()) };
                 let values=(1..arity).chain([last]).map(|v|v.to_string()).collect::<Vec<_>>().join(",");
                 let source=format!(r#"%%start
                     i32({types}) calc=fn({formals}) {{
@@ -2983,8 +2986,33 @@ fn exact_wide_started_scalar_calls_keep_every_typed_argument() {
                 fixture.package("",layout,"dev","",&source);
                 fixture.run(&["--main-flow-only"])
             };
-            assert_terminal(&run(arity),0,b"",b"");
-            assert_terminal(&run(arity+1),72,b"",b"original wide call");
+            for nested in [false,true] {
+                assert_terminal(&run(arity,nested),0,b"",b"");
+                assert_terminal(&run(arity+1,nested),72,b"",b"original wide call");
+            }
         }
+    }
+}
+
+#[test]
+fn exact_nested_local_arithmetic_keeps_signed_width_and_operand_grouping() {
+    let program=r#"%%start
+        i8(i8,i8,i8) calc=fn(a,b,c) {
+            i8 nested=a-(b+c);
+            core.require(nested == -128,{.stdout="";.stderr="nested signed group";.code=74;.files=[];});
+            nested
+        };
+        i8 answer=calc(-110,7,11);
+        core.require(answer == -128,{.stdout="";.stderr="exact local return";.code=75;.files=[];});
+    %%end"#;
+    for layout in ["native","wasm-wasip1"] {
+        let fixture=Fixture::new();
+        fixture.package("",layout,"dev","",program);
+        assert_terminal(&fixture.run(&["--main-flow-only"]),0,b"",b"");
+        fixture.package("",layout,"dev","",&program.replace("a-(b+c)","a-b+c"));
+        assert_terminal(&fixture.run(&["--main-flow-only"]),74,b"",b"nested signed group");
+        fixture.package("",layout,"dev","",&program.replace("calc(-110,7,11)","calc(-127,7,11)"));
+        assert!(!fixture.run(&["--main-flow-only"]).status.success(),
+            "an out-of-width intermediate/result cannot establish the original signed claim");
     }
 }
