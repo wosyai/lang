@@ -23775,6 +23775,84 @@ run(3,5,7,4);
 }
 
 #[test]
+fn projected_owner_nested_copy_return_tracks_actual_width_and_last_use() {
+    for (payload, width) in [("u32", "i32"), ("u64", "i64")] {
+        let text = format!("%%start
+struct copy Cell {{ u8 tag; {payload} value; }}
+struct Parent {{ u64 mark; Cell[] payload; }}
+struct Root {{ u64 mark; Parent[] lower; }}
+unit(*!(Cell[]),u64,{payload}) _store = fn(view,index,value) {{ (*view)[index].value = value; }};
+generic T;
+*{payload}(*(Cell[]),u64) _get = fn(view,index) {{
+    *{payload} result = &(*view)[index].value;
+    result
+}};
+{payload}(u64,u64,u64,u64) run = fn(rows,count,top,index) {{
+    Parent[rows] parents;
+    Cell[count] payload;
+    parents[0].payload = payload;
+    Root[top] roots;
+    roots[0].lower = parents;
+    _store(&!roots[0].lower[0].payload,index,77);
+    *{payload} held = _get<bool>(&roots[0].lower[0].payload,index);
+    {payload} value = *held;
+    unsafe {{ core.free(&roots[0].lower); }};
+    value
+}};
+run(3,5,7,4);
+%%end");
+        for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            let source = SourceIdentity::new("project".into(), "package".into(), "src/projected-nested-copy-return.w".into(), "r1".into());
+            let prepare = |text: &str| {
+                let parsed = parse_source(source.clone(), text.to_owned(), &[]);
+                assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+                crate::prepare_scalar_project_with_access(
+                    vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+                    vec![source.clone()], ScalarPreparationInputs { target_layout: layout },
+                    Some(wosy_stdlib_source::CheckedAccessComponent::linked()))
+            };
+            let prior = format!("    {payload} value = *held;
+    unsafe {{ core.free(&roots[0].lower); }};");
+            let after = format!("    unsafe {{ core.free(&roots[0].lower); }};
+    {payload} value = *held;");
+            let early = text.replace(&prior, &after);
+            let escaping = text.replace(&format!("{payload}(u64,u64,u64,u64) run"), &format!("*{payload}(u64,u64,u64,u64) run"))
+                .replace(&format!("{prior}
+    value"), "    held");
+            for invalid in [early, escaping] {
+                let diagnostics = match prepare(&invalid) {
+                    Ok(prepared) => analyze_scalar_build(&prepared).diagnostics().to_vec(),
+                    Err(failure) => failure.into_ordered_diagnostics(),
+                };
+                assert!(diagnostics.iter().any(|error| error.code == "B0003"), "{diagnostics:?}");
+            }
+            let prepared = prepare(&text).unwrap_or_else(|failure| panic!("{:?}", failure.into_ordered_diagnostics()));
+            let build = analyze_scalar_build(&prepared);
+            assert!(build.diagnostics().is_empty(), "{payload}: {:?}", build.diagnostics());
+            let ir = emit_scalar_build_project_llvm(&build).unwrap_or_else(|error| panic!("{payload}: {error}")).to_text();
+            let run = project_function_name(&source, "run");
+            let caller = self_tail_test_body(&ir, width, &run);
+            assert_eq!(caller.matches("call ptr @__wosy_core_alloc").count(), 3, "{caller}");
+            assert_eq!(caller.matches("call void @__wosy_core_free").count(), 3, "{caller}");
+            assert!(caller.find(&format!("load {width}")).unwrap() < caller.find("call void @__wosy_core_free").unwrap(), "{caller}");
+            if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
+                let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+                let widen = if width == "i32" { "%wide = zext i32 %value to i64
+    ret i64 %wide" }
+                    else { "ret i64 %value" };
+                let adapter = format!(r#"
+define i64 @wosy_indexed_nested_return(i64 %rows, i64 %count, i64 %top, i64 %i) {{
+    %value = call {width} @"{run}"(i64 %rows, i64 %count, i64 %top, i64 %i)
+    {widen}
+}}
+"#);
+                write_projected_owner_qualification(out, target, &format!("indexed-nested-return-{payload}"), &ir, &adapter);
+            }
+        }
+    }
+}
+
+#[test]
 fn projected_owner_indexed_child_accepts_a_generic_move_only_inline_row() {
     let text = "%%start
 struct Cell { u8 tag; u64 value; }
