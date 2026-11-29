@@ -20689,7 +20689,8 @@ fn build_function_reference_cfg(
         let selected_tree = builder.capture_projected_owners
             && !builder.proof_points.indexed_tree_call_receivers.is_empty();
         let has_candidate = sealed_indexed.is_none()
-            && (builder.capture_private_runtime_reads || selected_tree) && !builder.proof_points.indexed_owner_borrows.is_empty()
+            && (selected_tree || (builder.capture_private_runtime_reads
+                && !builder.proof_points.indexed_owner_borrows.is_empty()))
             && (!builder.proof_points.indexed_owner_releases.is_empty()
                 || !builder.proof_points.indexed_owner_root_releases.is_empty()
                 || !builder.proof_points.indexed_owner_accesses.is_empty())

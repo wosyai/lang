@@ -837,7 +837,7 @@ impl<'a> ProjectedExtents<'a> {
             { return None; }
         }
         let mut mandatory = BTreeSet::new();
-        if !self.facts.indexed_owner_root_releases.is_empty() {
+        if !self.facts.indexed_owner_root_releases.is_empty() || !self.facts.indexed_owner_releases.is_empty() {
             // In the forward authored graph, an edge skipping a point
             // witnesses an execution not taking that retirement.
             let mut farthest = CfgPointId(0);
@@ -910,17 +910,120 @@ impl<'a> ProjectedExtents<'a> {
             }
             routes.insert(occurrence, paths);
         }
-        let loans = self.indexed_loans(&BTreeSet::new(), &HashMap::new())?;
-        for loan in loans.borrows.values() {
-            let paths = routes.get(by_owner.get(&loan.owner)?)?;
+        let mut consumed = BTreeSet::new();
+        let mut indexed_releases = HashMap::new();
+        let mut indexed_release_points = BTreeSet::new();
+        let mut child_events = BTreeMap::new();
+        let mut child_effect_points = BTreeMap::new();
+        let mut retired_at = BTreeMap::new();
+        for (&invocation, event) in &self.facts.indexed_owner_releases {
+            let receipt = self.facts.indexed_owner_borrows.get(&event.address)?;
+            let occurrence = *by_owner.get(&receipt.owner)?;
+            let input = received_trees.get(&occurrence)?;
+            let paths = routes.get(&occurrence)?;
+            let mut parent = None;
+            for step in &receipt.prefix {
+                let &(slot, node) = paths.get(&(parent, &step.row, &step.field))?;
+                if node.element != step.element || node.presence != IndexedChildPresence::Live { return None; }
+                parent = Some(slot);
+            }
+            let &(slot, node) = paths.get(&(parent, &receipt.row, &receipt.field))?;
+            if node.element != receipt.element || node.presence != IndexedChildPresence::Live { return None; }
+            let issued = self.cfg.points.get(event.address.0)?;
+            let retired = self.cfg.points.get(event.release.0)?;
+            let called = self.cfg.points.get(invocation.0)?;
+            let K::Borrow { place, loan } = &issued.kind else { return None; };
+            let K::Release { target: crate::scalar::ReleaseTarget::Checked { address_point, candidates, .. } } =
+                &retired.kind else { return None; };
+            if place.binding != receipt.owner || loan.mode != receipt.mode
+                || !matches!(candidates.as_slice(), [candidate]
+                    if candidate.origin == receipt.origin && candidate.place == *place && candidate.loan == *loan)
+                || *address_point != event.address || issued.scope != retired.scope || called.scope != retired.scope
+                || issued.successors.as_slice() != [event.release] || retired.successors.as_slice() != [invocation]
+                || self.cfg.primary_call_point(event.call) != Some(invocation)
+                || !matches!(&called.kind, K::Call {
+                    target: crate::scalar::ResolvedCallTarget::Core(crate::scalar::CoreOperationId::Free),
+                    output: 0, argument_points, ..
+                } if argument_points.as_slice() == [event.address])
+                || *owner_start.get(&receipt.owner)? >= event.address
+                || owner_end.get(&receipt.owner).is_some_and(|end| *end <= event.address)
+                || !call_points.insert(invocation) || !release_addresses.insert(event.address)
+                || !consumed.insert(event.address) || !indexed_release_points.insert(event.release)
+                || child_events.insert((occurrence, slot), event.address).is_some()
+                || child_effect_points.insert(event.call.0, event.release).is_some()
+            { return None; }
+            let identity = match parent {
+                Some(parent) => input.subtree_identity(parent)?,
+                None => input.owner.clone(),
+            };
+            let mut descendants = BTreeMap::new();
+            let mut retired_slots = BTreeSet::from([slot]);
+            for (child_slot, child) in input.shape.nodes.iter().enumerate().skip(slot + 1) {
+                let Some(parent) = child.parent else { continue; };
+                if !retired_slots.contains(&parent) { continue; }
+                retired_slots.insert(child_slot);
+                descendants.insert((input.subtree_identity(parent)?, child.row.clone(), child.field.clone()), child.presence);
+            }
+            let key = (identity, node.row.clone(), node.field.clone());
+            if retired_at.insert(key.clone(), event.release).is_some()
+                || conditional_children.insert(key, IndexedChildPresence::Conditional).is_some()
+                || indexed_releases.insert(event.call.0, EmittableIndexedOwnerRelease {
+                    owner: receipt.owner.clone(), prefix: receipt.prefix.clone(), field: receipt.field.clone(),
+                    element: receipt.element.clone(), row: receipt.row.clone(), address: receipt.address.0,
+                    place: receipt.issuance.0, selector: receipt.selector.0, mode: receipt.mode, descendants,
+                }).is_some()
+            { return None; }
+        }
+        let overlaps = |occurrence, mut first: usize, second| -> Option<bool> {
+            let nodes = &received_trees.get(&occurrence)?.shape.nodes;
+            loop {
+                if first == second { return Some(true); }
+                let Some(parent) = nodes.get(first)?.parent else { return Some(false); };
+                first = parent;
+            }
+        };
+        for (&(occurrence, slot), &address) in &child_events {
+            let input = received_trees.get(&occurrence)?;
+            let mut cursor = input.shape.nodes.get(slot)?.parent;
+            while let Some(parent) = cursor {
+                if child_events.get(&(occurrence, parent)).is_some_and(|earlier| *earlier <= address) { return None; }
+                cursor = input.shape.nodes.get(parent)?.parent;
+            }
+        }
+        // Explicit retirement of a descendant may precede retirement of
+        // an ancestor. The original allocation index is still the same,
+        // but the previous event's exact flag now governs its custody.
+        let presence_at = |inventory: &mut BTreeMap<IndexedChildKey, IndexedChildPresence>, at| {
+            for (key, presence) in inventory {
+                let Some(&retired) = retired_at.get(key).filter(|point| **point < at) else { continue; };
+                *presence = if mandatory.contains(&retired) { IndexedChildPresence::Released }
+                else { IndexedChildPresence::Conditional };
+            }
+        };
+        for (&call, release) in &mut indexed_releases {
+            presence_at(&mut release.descendants, *child_effect_points.get(&call)?);
+        }
+        for event in self.facts.indexed_owner_root_releases.values() {
+            presence_at(&mut indexed_root_releases.get_mut(&event.call.0)?.children, event.release);
+        }
+        let loans = self.indexed_loans(&consumed, &HashMap::new())?;
+        for (&issue, region) in &loans.region {
+            let loan = loans.borrows.get(loans.issuances.get(&issue)?)?;
+            let occurrence = *by_owner.get(&loan.owner)?;
+            let paths = routes.get(&occurrence)?;
             let mut parent = None;
             for step in &loan.prefix {
                 let &(slot, node) = paths.get(&(parent, &step.row, &step.field))?;
                 if node.element != step.element || node.presence != IndexedChildPresence::Live { return None; }
                 parent = Some(slot);
             }
-            let (_, node) = paths.get(&(parent, &loan.row, &loan.field))?;
+            let &(slot, node) = paths.get(&(parent, &loan.row, &loan.field))?;
             if node.element != loan.element || node.presence != IndexedChildPresence::Live { return None; }
+            for (&(root, child), &retired) in &child_events {
+                if root == occurrence && region.last().is_some_and(|last| *last >= retired)
+                    && (overlaps(root, slot, child)? || overlaps(root, child, slot)?)
+                { return None; }
+            }
         }
         // Each region is computed from actual uses of one issued loan.
         // A different compatible borrow can coexist only when its typed
@@ -950,7 +1053,7 @@ impl<'a> ProjectedExtents<'a> {
             K::ReadPlace { candidates, .. } => !candidates.is_empty() && !read_points.contains(&point.id),
             K::AssignThrough { .. } => !writes.contains(&point.id),
             K::Move { .. } => !moved.contains(&point.id),
-            K::Release { .. } => !release_points.contains(&point.id),
+            K::Release { .. } => !release_points.contains(&point.id) && !indexed_release_points.contains(&point.id),
             K::Assign { .. } | K::MoveThrough { .. }
             | K::DeferredMove { .. } | K::DeferredMoveThrough { .. } | K::DeferredArrayElement { .. }
             | K::Invalidate { .. } | K::ReborrowThrough { .. } => true,
@@ -966,6 +1069,7 @@ impl<'a> ProjectedExtents<'a> {
             bindings: events, received_trees, conditional_children, indexed_move_roots, indexed_plain_releases,
             indexed_borrows: loans.borrows, indexed_accesses: loans.reads,
             indexed_root_releases, indexed_root_release_points: release_points, conditional_root_releases,
+            indexed_releases, indexed_release_points,
             ..Default::default()
         })
     }

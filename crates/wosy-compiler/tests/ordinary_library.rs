@@ -4594,6 +4594,32 @@ fn received_indexed_tree_can_be_explicitly_retired_once_at_the_sealed_owner() {
         .replace(" + (*second)[0]", "")
         .replace("unsafe { core.free(&incoming); };", "if (index != 0) { unsafe { core.free(&incoming); }; } else {};");
     verify_entire_indexed_tree_result(&conditional, "-early-conditional");
+    let unread = source_text
+        .replace("    *(u64[]) first = &incoming[0].tips[0].payload;
+", "")
+        .replace("    *(u64[]) second = &incoming[0].tips[1].payload;
+", "")
+        .replace("(*first)[index] + (*second)[0]", "index + 20");
+    verify_entire_indexed_tree_result(&unread, "-early-unread");
+
+}
+
+#[test]
+fn received_indexed_tree_can_retire_a_child_without_retiring_its_siblings() {
+    let template = include_str!("fixtures/projected-owner-returned-indexed-tree.w");
+    let leaf = template.replace("(*first)[index] + (*second)[0]", r#"u64 kept = (*second)[0];
+    if (index != 0) { unsafe { core.free(&incoming[0].tips[1].payload); }; } else {};
+    (*first)[index] + kept"#);
+    verify_entire_indexed_tree_result(&leaf, "-early-child");
+    let subtree = template.replace("(*first)[index] + (*second)[0]", r#"u64 result = (*first)[index] + (*second)[0];
+    unsafe { core.free(&incoming[0].tips); };
+    result"#);
+    verify_entire_indexed_tree_result(&subtree, "-early-subtree");
+    let composed = subtree.replace("    unsafe { core.free(&incoming[0].tips); };", r#"
+    if (index != 0) { unsafe { core.free(&incoming[0].tips[1].payload); }; } else {};
+    unsafe { core.free(&incoming[0].tips); };
+    unsafe { core.free(&incoming); };"#);
+    verify_entire_indexed_tree_result(&composed, "-early-composed");
 }
 
 fn verify_entire_indexed_tree_result(source_text: &str, qualifier: &str) {
@@ -4656,7 +4682,7 @@ fn verify_entire_indexed_tree_result(source_text: &str, qualifier: &str) {
                 assert_eq!(calls[0].get_operand(2).unwrap().value(), function.get_last_param(), "{ir}");
             }
         }
-        assert_eq!(caller.matches("call void @__wosy_core_free(").count(), if ["-multi", "-early-conditional"].contains(&qualifier) { 8 } else { 4 }, "{caller}");
+        assert_eq!(caller.matches("call void @__wosy_core_free(").count(), match qualifier { "-multi" | "-early-conditional" => 8, "-early-child" | "-early-composed" => 5, "-early-subtree" => 7, _ => 4 }, "{caller}");
         if let Some(dir) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
             let layout = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
             let llvm = llvm.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
@@ -4678,8 +4704,12 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %index) {{
                 "-sequential" => source_text.replace("    u64 prior = (*prior_view)[index];\n", "")
                     .replace("+ prior", "+ (*prior_view)[index]"),
                 "-move" => source_text.replacen("first = &final_owner", "first = &incoming", 1),
-                "-early" => source_text.replace("unsafe { core.free(&incoming); };",
+                "-early" | "-early-unread" => source_text.replace("unsafe { core.free(&incoming); };",
                     "unsafe { core.free(&incoming); core.free(&incoming); };"),
+                "-early-child" => source_text.replace("+ kept", "+ kept + (*second)[0]"),
+                "-early-subtree" | "-early-composed" => source_text.replace("    result
+", "    (*first)[0] + result
+"),
                 "-early-conditional" => source_text.replace(" else {};\n    result", " else {};\n    unsafe { core.free(&incoming); };\n    result"),
                 _ => source_text.replace("tips[1].payload", "tips[2].payload"),
             },

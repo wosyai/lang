@@ -1245,9 +1245,17 @@ pub(super) fn bind_tree_input<'ctx>(
         || !matches!(&receiver.ty, ScalarType::RuntimeArray { element, .. } if element.as_ref() == &input.shape.root_element)
     { return Err("indexed tree changed its exact destination declaration".into()); }
     let mut flags = BTreeMap::new();
-    for (slot, node) in input.shape.nodes.iter().enumerate() {
-        if node.presence == IndexedChildPresence::Conditional {
-            flags.insert(slot, entry_alloca(state, context.bool_type().into(), "tree_received_live_flag")?);
+    {
+        let plan = &state.projected_owner.as_ref().ok_or("missing indexed tree binding frame")?.plan;
+        for (slot, node) in input.shape.nodes.iter().enumerate() {
+            let parent = match node.parent {
+                Some(parent) if parent < slot => input.subtree_identity(parent).ok_or("invalid indexed subtree identity")?,
+                Some(_) => return Err("unordered indexed tree child receipt".into()),
+                None => input.owner.clone(),
+            };
+            if plan.conditional_children.contains_key(&(parent, node.row.clone(), node.field.clone())) {
+                flags.insert(slot, entry_alloca(state, context.bool_type().into(), "tree_received_live_flag")?);
+            }
         }
     }
     let root_live = if state.projected_owner.as_ref().is_some_and(|frame|
