@@ -1,4 +1,4 @@
-name: Darwin local Git one-off (4b4eaae4)
+name: Darwin native init one-off
 on:
   push:
     branches: ['test/darwin-local-4b4eaae4-once']
@@ -9,66 +9,175 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 15
     steps:
-      - name: Record native Darwin path API availability
-        continue-on-error: true
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 8aa2be4679c4d94b5478364f11d1009128bb0614
+          persist-credentials: false
+
+      - name: Verify exact source and native toolchain
         shell: bash
         run: |
           set -euo pipefail
-          test "$(uname -s)" = Darwin
+          candidate=8aa2be4679c4d94b5478364f11d1009128bb0614
+          tree=2e2f50fe76f1f05bf6ca9171bcc86b9f9ef5d9af
+          test "$(uname -s):$(uname -m)" = Darwin:arm64
+          test "$(git rev-parse HEAD)" = "$candidate"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$tree"
+          test -z "$(git status --porcelain=v1)"
+          git grep -F 'native macOS Git package transactions require Darwin qualification' -- crates/wosy-project/src/packages/snapshot.rs
+          printf 'candidate=%s\ntree=%s\n' "$candidate" "$tree"
           sw_vers
           sysctl -n kern.version
           printf 'macOS SDK: %s\n' "$(xcrun --sdk macosx --show-sdk-version)"
-          macros="$(printf '#include <fcntl.h>\n' | xcrun --sdk macosx clang -dM -E -x c -)"
-          for macro in O_RESOLVE_BENEATH O_NOFOLLOW_ANY; do
-            if grep -q "^#define ${macro}[[:space:]]" <<< "$macros"; then
-              printf '%s: present\n' "$macro"
-            else
-              printf '%s: absent\n' "$macro"
-            fi
-          done
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          ref: b298357e29d9fb81cf01a6da4cd8b9c74416e377
-          persist-credentials: false
-      - name: Run exact private qualification
+          xcode-select -p
+          clang --version
+          git --version
+          cargo -V
+          rust_version="$(rustc -vV)"
+          printf '%s\n' "$rust_version"
+          grep -qx 'host: aarch64-apple-darwin' <<< "$rust_version"
+
+      - name: Run deterministic scaffold rollback cases
         shell: bash
         run: |
           set -euo pipefail
-          report="$RUNNER_TEMP/wosy-darwin-4b4eaae4.log"
+          failures=0
+          for case in \
+            late_manifest_collision_recovers_every_unmodified_published_entry \
+            rollback_leaves_replaced_entry_and_added_directory_child_in_place
+          do
+            log="$RUNNER_TEMP/wosy-darwin-$case.log"
+            if ! RUSTC_WRAPPER="" RUSTFLAGS="" cargo test --release --locked \
+              -p wosy-project --lib "packages::init::tests::$case" -- --exact --nocapture 2>&1 | tee "$log"; then
+              failures=1
+            fi
+            if ! grep -Fx "test packages::init::tests::$case ... ok" "$log" ||
+               ! grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log"; then
+              printf 'Expected exactly one passing rollback test: %s\n' "$case" >&2
+              failures=1
+            fi
+          done
+          test "$failures" -eq 0
+
+      - name: Build exact CLI and run scaffold smoke
+        id: cli
+        shell: bash
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/wosy-darwin-cli.log"
           (
             set -euo pipefail
-            candidate=b298357e29d9fb81cf01a6da4cd8b9c74416e377
-            tree=2406b57234b0d2bac2455ac485f17447c2e17925
-            test "$(uname -s)" = Darwin
-            test "$(uname -m)" = arm64
-            test "$(git rev-parse HEAD)" = "$candidate"
-            test "$(git rev-parse 'HEAD^{tree}')" = "$tree"
-            test -z "$(git status --porcelain=v1)"
-            sw_vers
-            printf 'candidate=%s\ntree=%s\n' "$candidate" "$tree"
-            git --version
-            xcode-select -p
-            cargo -V
-            rust_version="$(rustc -vV)"
-            printf '%s\n' "$rust_version"
-            grep -qx 'host: aarch64-apple-darwin' <<< "$rust_version"
-            RUSTC_WRAPPER="" RUSTFLAGS="" cargo test --release --locked -p wosy-project --lib darwin_git_package_transactions -- --nocapture
+            llvm_brew=
+            if command -v brew >/dev/null 2>&1; then
+              llvm_brew="$(HOMEBREW_NO_AUTO_UPDATE=1 brew --prefix llvm@18 2>/dev/null || true)"
+            fi
+            for tool in "${LLVM_SYS_181_PREFIX:-}/bin/llvm-config" \
+              "$(command -v llvm-config || true)" "$llvm_brew/bin/llvm-config"
+            do
+              if [ "$tool" != /bin/llvm-config ] && [ -x "$tool" ]; then
+                version="$("$tool" --version)"
+                case $version in
+                  18.1.*)
+                    export LLVM_SYS_181_PREFIX="$("$tool" --prefix)"
+                    printf 'LLVM %s (%s)\n' "$version" "$LLVM_SYS_181_PREFIX"
+                    break
+                    ;;
+                esac
+              fi
+            done
+            if [ "${version:-}" = "" ] || [[ "$version" != 18.1.* ]]; then
+              printf 'CLI NOT RUN: existing LLVM 18.1 development toolchain not found\n'
+              exit 0
+            fi
+            RUSTC_WRAPPER="" RUSTFLAGS="" cargo build --release --locked -p wosy-cli --bin wosy
+            exe="$PWD/target/release/wosy"
+            file "$exe" | tee "$RUNNER_TEMP/wosy-darwin-file.log"
+            grep -Eq 'Mach-O .*arm64' "$RUNNER_TEMP/wosy-darwin-file.log"
+            shasum -a 256 "$exe"
+            tmp="$(mktemp -d "$RUNNER_TEMP/wosy-init.XXXXXXXX")"
+            trap 'rm -rf -- "$tmp"' EXIT
+            mkdir "$tmp/qa_app"
+            cd "$tmp/qa_app"
+            PATH=/usr/bin:/bin "$exe" init
+            test -f wosy.toml
+            test -f src/main.w
+            grep -Fq 'command = ["sh", "scripts/build-native"]' wosy.toml
+            if grep -iq python wosy.toml; then printf 'Unexpected Python scaffold\n' >&2; exit 1; fi
+            for script in build-native run-native build-wasm run-wasmtime; do
+              /bin/sh -n "scripts/$script"
+            done
+            if compgen -G '.wosy-dep-sync-*' >/dev/null; then
+              printf 'Unexpected leftover init stage\n' >&2
+              exit 1
+            fi
+            "$exe" build
+            "$exe" run
+            printf 'PASS macOS init / native Build / Run\n'
+            printf 'built=true\n' >> "$GITHUB_OUTPUT"
           ) 2>&1 | tee "$report"
-          grep -Eq '^test .*::darwin_git_package_transactions \.\.\. ok$' "$report"
-          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$report"
-          printf 'PASS private darwin-local package fixture\n' | tee -a "$report"
-      - name: Hash the report
+
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        if: steps.cli.outputs.built == 'true'
+        with:
+          ref: 3c049a606d9cc239769f5a5a2e31a7918c754e8e
+          path: installer-source
+          persist-credentials: false
+
+      - name: Verify pinned installer against local release assets only
+        if: steps.cli.outputs.built == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          (
+            set -euo pipefail
+            installer="$PWD/installer-source/install.sh"
+            test "$(git -C installer-source rev-parse HEAD)" = 3c049a606d9cc239769f5a5a2e31a7918c754e8e
+            test "$(git hash-object --no-filters "$installer")" = b2c751ea337e8f939a8a369c23a0098bffe0766d
+            tmp="$(mktemp -d "$RUNNER_TEMP/wosy-install.XXXXXXXX")"
+            trap 'rm -rf -- "$tmp"' EXIT
+            mkdir "$tmp/bin" "$tmp/home" "$tmp/tmp"
+            export QA_RELEASE_ASSETS="$tmp"
+            asset=wosy-macos-arm64.tar.gz
+            COPYFILE_DISABLE=1 tar -czf "$tmp/$asset" -C "$PWD/target/release" wosy
+            shasum -a 256 "$tmp/$asset" | awk '{print $1}' > "$tmp/$asset.sha256"
+            cat > "$tmp/bin/curl" <<'SH'
+            #!/bin/sh
+            set -eu
+            test "$#" -eq 6
+            test "$1" = -fsSL
+            test "$2" = --proto
+            test "$3" = '=https'
+            test "$5" = -o
+            case $4 in
+                https://github.com/wosyai/lang/releases/download/v0.0.1/wosy-macos-arm64.tar.gz|\
+                https://github.com/wosyai/lang/releases/download/v0.0.1/wosy-macos-arm64.tar.gz.sha256)
+                    cp "$QA_RELEASE_ASSETS/${4##*/}" "$6"
+                    ;;
+                *) exit 1 ;;
+            esac
+          SH
+            chmod 755 "$tmp/bin/curl"
+            HOME="$tmp/home" TMPDIR="$tmp/tmp" PATH="$tmp/bin:/usr/bin:/bin" \
+              WOSY_INSTALL_DIR="$tmp/install" /bin/sh "$installer" v0.0.1
+            cmp "$PWD/target/release/wosy" "$tmp/install/wosy"
+            shasum -a 256 "$tmp/install/wosy"
+            "$tmp/install/wosy" --help
+            printf 'PASS local macOS installer / executable provenance\n'
+          ) 2>&1 | tee "$RUNNER_TEMP/wosy-darwin-install.log"
+
+      - name: Hash logs
         if: always()
         shell: bash
         run: |
           cd "$RUNNER_TEMP"
-          if test -f wosy-darwin-4b4eaae4.log; then
-            shasum -a 256 wosy-darwin-4b4eaae4.log | tee wosy-darwin-4b4eaae4.log.sha256
-          fi
+          for log in wosy-darwin-*.log; do
+            if [ -f "$log" ]; then shasum -a 256 "$log" > "$log.sha256"; fi
+          done
+
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: wosy-darwin-4b4eaae4-report
-          path: ${{ runner.temp }}/wosy-darwin-4b4eaae4.log*
+          name: wosy-darwin-native-init-report
+          path: ${{ runner.temp }}/wosy-darwin-*.log*
           retention-days: 1
           if-no-files-found: warn

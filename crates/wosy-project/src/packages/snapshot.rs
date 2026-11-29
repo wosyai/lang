@@ -1,4 +1,4 @@
-#[cfg(any(target_os = "linux", all(target_os = "macos", test)))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::GitDirectory;
 use super::{GitProject, LockedPackage, PackageLock, LOCKFILE};
 use super::graph::GitRequirement;
@@ -169,6 +169,14 @@ impl ProjectSnapshot {
             Err(_) if reached.is_empty() => Ok(()),
             Err(error) => Err(error),
         }
+    }
+
+    // Init needs a held project root, not a public Git transaction.
+    #[cfg(target_os = "macos")]
+    pub(super) fn scaffold_project(&self) -> Result<GitProject, String> {
+        let file = self.directory_lock.as_ref().expect("Darwin directory lock").try_clone()
+            .map_err(|error| format!("cannot clone Darwin project directory handle: {error}"))?;
+        Ok(GitProject { root: self.root.clone(), directory: GitDirectory::new(file)? })
     }
 
     pub(super) fn git_project(&self) -> Result<GitProject, String> {
