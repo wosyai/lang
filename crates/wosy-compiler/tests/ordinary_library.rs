@@ -4408,10 +4408,22 @@ u64(u64,u64) direct = fn(count,index) {
 };
 %%end"#)
     };
+    verify_projected_checked_result(&source_text, 13);
+}
+
+#[test]
+fn checked_reference_return_preserves_a_detached_projected_allocation() {
+    let source_text = include_str!("fixtures/projected-owner-returned-reference.w").replace(
+        "&envelope.values[index]", "u64[] detached = envelope.values;\n    &detached[index]",
+    );
+    verify_projected_checked_result(&source_text, 0);
+}
+
+fn verify_projected_checked_result(source_text: &str, wrapper_count: usize) {
     let src = source("checked_projected_return", "src/main.w");
     for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         let prepared = prepare_scalar_project_with_access(
-            vec![(declarations(&src, &source_text), Vec::new())], vec![src.clone()],
+            vec![(declarations(&src, source_text), Vec::new())], vec![src.clone()],
             ScalarPreparationInputs { target_layout },
             Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
         ).unwrap_or_else(|failure| panic!("{:?}", failure.diagnostics));
@@ -4428,7 +4440,7 @@ u64(u64,u64) direct = fn(count,index) {
         let definition = module.get_function(&producer_name).unwrap();
         assert_eq!(definition.get_linkage(), inkwell::module::Linkage::Internal);
         let producer = definition.print_to_string().to_string();
-        for depth in 0..13 {
+        for depth in 0..wrapper_count {
             let wrapper = module.get_function(&function_with_suffix(&module, &format!("_carry{depth}"))).unwrap();
             assert_eq!(wrapper.get_linkage(), inkwell::module::Linkage::Internal);
             let ir = wrapper.print_to_string().to_string();
@@ -4438,9 +4450,11 @@ u64(u64,u64) direct = fn(count,index) {
         let caller = module.get_function(&caller_name).unwrap().print_to_string().to_string();
         assert_eq!(producer.matches("call ptr @__wosy_core_alloc(").count(), 1, "{producer}");
         assert!(!producer.contains("call void @__wosy_core_free"), "{producer}");
-        let direct_name = function_with_suffix(&module, "direct");
-        let direct = module.get_function(&direct_name).unwrap().print_to_string().to_string();
-        for consumer in [&caller, &direct] {
+        let direct = (wrapper_count != 0).then(|| {
+            let name = function_with_suffix(&module, "direct");
+            module.get_function(&name).unwrap().print_to_string().to_string()
+        });
+        for consumer in std::iter::once(&caller).chain(direct.iter()) {
             assert_eq!(consumer.matches("call void @__wosy_core_free").count(), 1, "{consumer}");
             assert!(consumer.contains("call void @__wosy_core_free(ptr %checked_backing_base)"), "{consumer}");
         }

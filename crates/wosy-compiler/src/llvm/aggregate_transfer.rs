@@ -2716,6 +2716,11 @@ pub(super) fn forwarded_mixed_return(state: &EmitState<'_, '_>) -> bool {
 
 pub(super) fn holds_registered_return(state: &EmitState<'_, '_>, output: &ScalarExpression) -> bool {
     let Some(aggregate) = state.aggregate.as_ref() else { return false };
+    if aggregate.plan.projected_checked_return.as_ref().and_then(|plan| plan.returning.as_ref())
+        .is_some_and(|result| state.body_call_nodes.and_then(|nodes| nodes.expression_ordinal(output)) == Some(result.ordinal))
+    {
+        return true;
+    }
     if aggregate.registered_allocation.is_some() {
         return true;
     }

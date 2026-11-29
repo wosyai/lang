@@ -1194,9 +1194,25 @@ pub(super) fn capture_checked_return<'ctx>(
                 if inner.as_ref() == element))
         || !matches!(result, EmitValue::Basic(BasicValueEnum::IntValue(_)))
     { return Err("checked projected result changed its exact origin or output".into()); }
-    let pair = frame.fields.remove(&(returned.source.clone(), returned.field.clone()))
-        .ok_or("checked projected result lost its original backing slot")?.current(context, state)?;
-    if !pair.matches(state.target_layout, element) { return Err("checked projected result changed its storage domain".into()); }
+    let key = (returned.source.clone(), returned.field.clone());
+    let pair = if access.detached {
+        // The field was already moved into a local array binding. Transfer
+        // that binding's live original allocation, not the vacant slot.
+        let owner = returned.owner.clone();
+        let element = element.clone();
+        if returned.owner == returned.source || !frame.vacant.remove(&key) || frame.fields.remove(&key).is_none() {
+            return Err("checked projected result lost its exact detached owner".into());
+        }
+        take_generated(state, &mut frame, &owner, &element)?
+    } else {
+        if returned.owner != returned.source || frame.vacant.contains(&key) {
+            return Err("checked projected result is not the live original field".into());
+        }
+        frame.fields.remove(&key).ok_or("checked projected result lost its original backing slot")?.current(context, state)?
+    };
+    if !pair.matches(state.target_layout, &frame.plan.elements[&key.1]) {
+        return Err("checked projected result changed its storage domain".into());
+    }
     frame.returned = true;
     state.projected_owner = Some(frame);
     Ok(pair.backing())

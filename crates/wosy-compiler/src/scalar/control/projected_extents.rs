@@ -625,12 +625,11 @@ impl<'a> ProjectedExtents<'a> {
     pub(in crate::scalar) fn closed_checked_returned_owner(
         &self, lanes: &BTreeMap<ScalarStructFieldId, ScalarType>, ordinal: OccurrenceOrdinal,
     ) -> Option<ClosedProjectedOwner> {
-        let (read, output, owner, field) = self.checked_returned_backing(ordinal)?;
-        if !lanes.contains_key(field) || self.facts.projected_array_accesses.get(&read)?.detached_from.is_some() {
-            return None;
-        }
+        let (read, output, source, field) = self.checked_returned_backing(ordinal)?;
+        let access = self.facts.projected_array_accesses.get(&read)?;
+        if !lanes.contains_key(field) { return None; }
         self.closed_owners_with_return(lanes, HashMap::new(), Some(EmittableProjectedReturn {
-            owner: owner.clone(), source: owner.clone(), field: field.clone(),
+            owner: access.owner.clone(), source: source.clone(), field: field.clone(),
             ordinal: ordinal.0, checked_reference: true, read, moved: output, output,
         }), None, &BTreeSet::new())
     }
@@ -1527,7 +1526,7 @@ impl<'a> ProjectedExtents<'a> {
                     || !live.indexed_loans.is_empty() || live.children.contains_key(root) || live.nested_owners.contains(root)
                 { return None; }
                 let lane = (&result.source, Some(&result.field));
-                if result.checked_reference {
+                if result.checked_reference && result.owner == result.source {
                     if live.carried.contains_key(&lane) || !live.owners.remove(&lane) { return None; }
                 } else if !live.owners.remove(&(&result.owner, None))
                     || live.vacant.remove(&lane) != Some(Some(&result.owner))
