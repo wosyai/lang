@@ -167,6 +167,7 @@ pub(crate) type ProjectedFieldLane = (ReferenceBindingId, ScalarStructFieldId);
 pub(crate) struct ClosedProjectedOwner {
     pub(crate) bindings: HashMap<(usize, usize, usize), Vec<EmittableProjectedBindingEvent>>,
     pub(crate) conditional_children: BTreeMap<IndexedChildKey, IndexedChildPresence>,
+    pub(crate) branch_children: BTreeMap<IndexedChildKey, IndexedChildPresence>,
     pub(crate) indexed_release_points: BTreeSet<CfgPointId>,
     pub(crate) indexed_releases: HashMap<usize, EmittableIndexedOwnerRelease>,
     pub(crate) indexed_borrows: HashMap<usize, EmittableIndexedOwnerBorrow>,
@@ -778,7 +779,7 @@ impl<'a> ProjectedExtents<'a> {
         if returning.as_ref().is_some_and(|output| !transfers.contains(&output.moved)) { return None; }
         roots.sort_unstable();
         let transitions = self.closed_lineage(roots, &neutral, &mut crossed_births, &mut crossed_detaches)?;
-        let (retirements, indexed_replacements, detached_releases, vacant_releases, conditional_children) =
+        let (retirements, indexed_replacements, detached_releases, vacant_releases, conditional_children, branch_children) =
             self.verify_closed_owner_flow(&transitions, exit, &releases, &indexed_plain_releases, &borrows, &indexed_loans, (&index_release_at, &indexed_releases), returning.as_ref())?;
         for (&point, receipt) in &self.facts.indexed_owner_installs {
             indexed_installs.get_mut(&receipt.receiver.0)?.previous = *indexed_replacements.get(&point)?;
@@ -932,7 +933,7 @@ impl<'a> ProjectedExtents<'a> {
                 _ => {}
             }
         }
-        Some(ClosedProjectedOwner { bindings, indexed_installs, indexed_releases, conditional_children,
+        Some(ClosedProjectedOwner { bindings, indexed_installs, indexed_releases, conditional_children, branch_children,
             indexed_release_points: index_release_at.into_keys().collect(), indexed_borrows: indexed_loans.borrows,
             indexed_accesses: indexed_loans.reads, replacements, accesses, borrows,
             elements: lanes.clone(), releases, returning, recover_standard_origin, indexed_plain_releases, detached_releases, vacant_releases })
@@ -947,7 +948,8 @@ impl<'a> ProjectedExtents<'a> {
         indexed_releases: (&'b BTreeMap<CfgPointId, usize>, &'b HashMap<usize, EmittableIndexedOwnerRelease>),
         returning: Option<&'b EmittableProjectedReturn>,
     ) -> Option<(BTreeMap<CfgPointId, bool>, BTreeMap<CfgPointId, IndexedChildPresence>, BTreeMap<ProjectedFieldLane, ReferenceBindingId>,
-        BTreeSet<ProjectedFieldLane>, BTreeMap<IndexedChildKey, IndexedChildPresence>)> {
+        BTreeSet<ProjectedFieldLane>, BTreeMap<IndexedChildKey, IndexedChildPresence>,
+        BTreeMap<IndexedChildKey, IndexedChildPresence>)> {
         use CfgPointKind as K;
         use ProjectedOwnerTransition as T;
         type Owner<'a> = (&'a ReferenceBindingId, Option<&'a ScalarStructFieldId>);
@@ -976,6 +978,7 @@ impl<'a> ProjectedExtents<'a> {
         let mut retirements = BTreeMap::new();
         let mut indexed_replacements = BTreeMap::new();
         let mut conditional_children = BTreeMap::new();
+        let mut branch_children = BTreeMap::new();
         let mut detached_releases = BTreeMap::new();
         let mut vacant_releases = BTreeSet::new();
         for transition in transitions.values().flatten() {
@@ -1124,6 +1127,13 @@ impl<'a> ProjectedExtents<'a> {
                         .any(|(_, &presence)| presence != IndexedChildPresence::Released),
                 };
                 if has_conflict { return None; }
+                if point.scope != crate::scalar::ReferenceScopeId(0) {
+                    // The paired slot must be initialized by a dominating
+                    // install before a branch may select a replacement.
+                    if !rows.contains_key(&receipt.index) { return None; }
+                    branch_children.insert((receipt.owner.clone(), receipt.index.clone(), receipt.child_field.clone()),
+                        IndexedChildPresence::Live);
+                }
                 let previous = rows.insert(&receipt.index, IndexedChildPresence::Live)
                     .unwrap_or(IndexedChildPresence::Released);
                 indexed_replacements.insert(point.id, previous);
@@ -1155,8 +1165,11 @@ impl<'a> ProjectedExtents<'a> {
                     let mut retirement = |owner: &ReferenceBindingId, rows: ChildRows<'b>| {
                         for (field, indexes) in rows {
                             for (index, presence) in indexes {
-                                if let Some(terminal) = conditional_children.get_mut(&(owner.clone(), index.clone(), field.clone())) {
-                                    *terminal = presence;
+                                let key = (owner.clone(), index.clone(), field.clone());
+                                for table in [&mut conditional_children, &mut branch_children] {
+                                    if let Some(terminal) = table.get_mut(&key) {
+                                        *terminal = presence;
+                                    }
                                 }
                             }
                         }
@@ -1229,7 +1242,7 @@ impl<'a> ProjectedExtents<'a> {
                 }
             }
         }
-        Some((retirements, indexed_replacements, detached_releases, vacant_releases, conditional_children))
+        Some((retirements, indexed_replacements, detached_releases, vacant_releases, conditional_children, branch_children))
     }
 
     // Keep joins as predecessor edges, not a merged count or a copied

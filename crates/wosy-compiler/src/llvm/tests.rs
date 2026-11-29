@@ -23052,3 +23052,63 @@ define i64 @wosy_conditional_child(i64 %flag, i64 %rows, i64 %a, i64 %b, i64 %c,
         }
     }
 }
+
+#[test]
+fn projected_owner_indexed_child_replacement_joins_a_paired_descriptor() {
+    let text = "%%start
+struct Row { u64 marker; u64[] child; }
+u64(bool,u64,u64,u64,u64,u64) run = fn(choose,count,extent,left_len,right_len,index) {
+    Row[count] rows;
+    u64[extent] original;
+    rows[0].child = original;
+    if (choose) {
+        u64[left_len] left;
+        rows[0].child = left;
+    } else {
+        u64[right_len] right;
+        rows[0].child = right;
+    };
+    *(u64[]) selected = &rows[0].child;
+    (*selected)[index]
+};
+run(true,3,5,7,9,6);
+%%end";
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let source = SourceIdentity::new("project".into(), "package".into(), "src/projected-joined-indexed-child.w".into(), "r1".into());
+        let prepare = |text: &str| {
+            let parsed = parse_source(source.clone(), text.to_owned(), &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            crate::prepare_scalar_project_with_access(
+                vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+                vec![source.clone()], ScalarPreparationInputs { target_layout: layout },
+                Some(wosy_stdlib_source::CheckedAccessComponent::linked()))
+        };
+        let invalid = text.replace("if (choose) {", "*(u64[]) prior = &rows[0].child; if (choose) {")
+            .replace("(*selected)[index]", "(*selected)[index] ^ (*prior)[index]");
+        let diagnostics = match prepare(&invalid) {
+            Ok(prepared) => analyze_scalar_build(&prepared).diagnostics().to_vec(),
+            Err(failure) => failure.into_ordered_diagnostics(),
+        };
+        assert!(diagnostics.iter().any(|error| error.code == "B0003"), "{diagnostics:?}");
+        let prepared = prepare(text).unwrap_or_else(|failure| panic!("{:?}", failure.into_ordered_diagnostics()));
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        let ir = emit_scalar_build_project_llvm(&build).unwrap().to_text();
+        let run = project_function_name(&source, "run");
+        let caller = self_tail_test_body(&ir, "i64", &run);
+        assert_eq!(caller.matches("alloca { ptr, i64 }").count(), 1, "{caller}");
+        assert_eq!(caller.matches("store { ptr, i64 }").count(), 3, "{caller}");
+        assert!(!caller.contains("indexed_child_present"), "{caller}");
+        if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
+            let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+            let adapter = format!(r#"
+define i64 @wosy_branch_child(i64 %flag, i64 %rows, i64 %a, i64 %b, i64 %c, i64 %i) {{
+    %choose = icmp ne i64 %flag, 0
+    %value = call i64 @{run}(i1 %choose, i64 %rows, i64 %a, i64 %b, i64 %c, i64 %i)
+    ret i64 %value
+}}
+"#);
+            write_projected_owner_qualification(out, target, "paired-child-branch", &ir, &adapter);
+        }
+    }
+}

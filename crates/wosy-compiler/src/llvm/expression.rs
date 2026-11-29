@@ -731,7 +731,7 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
             emit_project_block(context, state, block, module, modules)
         }
         ScalarExpression::RawAddress { place, .. } | ScalarExpression::CheckedAddress { place, .. } => {
-            let address = match super::projected_owner::capture_indexed_address(state, expression)? {
+            let address = match super::projected_owner::capture_indexed_address(context, state, expression)? {
                 Some(address) => address,
                 None => place_pointer(context, state, place, Some(ProjectCallScope { module, modules }))?,
             };

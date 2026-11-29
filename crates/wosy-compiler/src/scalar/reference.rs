@@ -4106,7 +4106,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
         let installed = (|| {
             let install = self.cfg.points.get(point.0)?;
             let CfgPointKind::Assign { target, rhs_point, .. } = &install.kind else { return None; };
-            if *rhs_point != rhs || self.proof_points.evaluations.get(&written) != Some(&rhs) || install.scope != ReferenceScopeId(0) { return None; }
+            if *rhs_point != rhs || self.proof_points.evaluations.get(&written) != Some(&rhs) { return None; }
             let ScalarPlace::Field { base, field: ScalarFieldReference::Resolved(child_field), .. } = &target.place
                 else { return None; };
             let ScalarPlace::Index { base, index, .. } = base.as_ref() else { return None; };
