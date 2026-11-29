@@ -1986,7 +1986,7 @@ fn emit_project_llvm<'a>(
         let projected = match (project_build, nodes.as_ref()) {
             (Some(build), Some(nodes)) if original && build.projected_owner_lowering_enabled()
                 && projected_owner::uses_ordinary_cleanup(aggregate) =>
-                aggregate.and_then(|body| body.projected_array_return.as_ref().or(body.projected_checked_return.as_ref()).cloned())
+                aggregate.and_then(|body| body.projected_array_return.as_ref().or(body.projected_checked_return.as_ref()).or(body.projected_tree.as_ref()).cloned())
                     .or_else(|| build.closed_projected_owner(ordinal, item, arm, nodes))
                     .filter(|plan| plan.elements.values().all(|element| {
                         memory::ordinary_scalar_storage(element) || matches!(element, ScalarType::Struct(id)
@@ -1995,7 +1995,7 @@ fn emit_project_llvm<'a>(
                     })),
             _ => None,
         };
-        if projected.is_none() && (aggregate.is_some_and(|body| body.projected_array_return.is_some() || body.projected_checked_return.is_some())
+        if projected.is_none() && (aggregate.is_some_and(|body| body.projected_array_return.is_some() || body.projected_checked_return.is_some() || body.projected_tree.is_some())
             || (original && project_build.is_some_and(|build| build.needs_projected_borrow_caller(ordinal, item, arm))))
         {
             return Err("prepared projected ownership cannot share an incompatible lowering route".into());
@@ -2497,6 +2497,7 @@ pub(crate) use local_callable::closed_scalar_target;
 mod portable_reborrow;
 mod memory;
 mod projected_owner;
+mod projected_tree_transfer;
 use memory::{
     aggregate_type, align_storage_alloca, allocation_layout, basic_type, build_aggregate, builder_error,
     emit_array_literal, emit_place_value, emit_place_value_in_project, emit_struct_literal,
@@ -2606,6 +2607,7 @@ fn store_binding_outputs<'ctx, 'module>(
         };
         return store_runtime_allocation(context, state, binding, receiver, element, length, RuntimeArrayConstructionKind::Ordinary, |_, _| Ok(()));
     }
+    if projected_owner::bind_tree_input(state, binding, &value)? { return Ok(()); }
     if aggregate_transfer::store_received_binding(context, state, binding, &value)? {
         return Ok(());
     }

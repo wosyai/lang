@@ -3540,6 +3540,7 @@ pub(crate) struct ClosedBody {
     pub(crate) replacement_extent_observation: Option<usize>,
     pub(crate) array_descriptor_return: bool,
     pub(crate) projected_array_return: Option<crate::scalar::control::ClosedProjectedOwner>,
+    pub(crate) projected_tree: Option<crate::scalar::control::ClosedProjectedOwner>,
     pub(crate) projected_checked_return: Option<crate::scalar::control::ClosedProjectedOwner>,
     pub(crate) projected_checked_receivers: BTreeMap<usize, (usize, usize)>,
     pub(crate) guarded_array_descriptor_leaf: bool,
@@ -10799,6 +10800,16 @@ impl ClosedAggregates {
     pub(in crate::scalar) fn install_private_runtime_reads(
         &mut self, plans: &PrivateRuntimeReadPlans, reservations: &AggregateReservations,
     ) -> Result<(), String> {
+        for (&key, plan) in &plans.projected {
+            if plan.returning_tree.is_none() && plan.received_trees.is_empty() { continue; }
+            if reservations.bodies.get(&key) != Some(&true) {
+                return Err("closed indexed tree lost its precise reserved body".into());
+            }
+            let body = self.bodies.entry(key).or_default();
+            if body.projected_tree.replace(plan.clone()).is_some() || body.projected_array_return.is_some()
+                || body.projected_checked_return.is_some()
+            { return Err("competing indexed tree ownership protocol".into()); }
+        }
         for (&key, plan) in &plans.bodies {
             if reservations.bodies.get(&key) != Some(&true)
                 && !(plans.generic_writers.contains_key(&key) && reservations.generic_runtime_writers.contains(&key))
@@ -11772,6 +11783,106 @@ impl ProjectReferenceResults {
         }
     }
 
+    fn seal_indexed_tree_result_cohorts(
+        &self, project: &ScalarProject, calls: &ProjectCallSiteResults,
+        plans: &mut PrivateRuntimeReadPlans,
+    ) -> Option<()> {
+        if !self.pending_runtime_reads.iter().any(|&(module, item)| self.function_result(module, item, None)
+            .is_some_and(|body| !body.proof_points.indexed_tree_call_receivers.is_empty()))
+        { return Some(()); }
+        let module_at = |module: usize| {
+            let row = project.modules.get(module)?;
+            let sites = calls.modules.get(module)?.as_ref().ok()?;
+            Some(ModuleInput { source: &row.source, items: &row.items, structs: &row.structs, calls: sites })
+        };
+        let mut declarations = HashMap::new();
+        let mut reservations = AggregateReservations::default();
+        let mut producers = BTreeMap::new();
+        for (module, row) in project.modules.iter().enumerate() {
+            let input = module_at(module)?;
+            for (item, entry) in row.items.iter().enumerate() {
+                let ScalarItem::Function(function) = entry else { continue; };
+                let key = (module, item, None);
+                let mono = function.generic_parameters.is_empty() && function.overload_arms.is_empty();
+                declarations.insert((&row.source, function.name_span), (module, item));
+                reservations.bodies.insert(key, mono);
+                for arm in 0..function.overload_arms.len() { reservations.bodies.insert((module, item, Some(arm)), false); }
+                if !mono || function.body.unsafe_context
+                    || !crate::scalar::typecheck::is_module_private_name(&function.name)
+                { continue; }
+                let ScalarType::Callable { parameters, outputs } = &function.signature else { continue; };
+                let [output] = outputs.outputs.as_slice() else { continue; };
+                let ScalarType::RuntimeArray { element, .. } = &output.ty else { continue; };
+                if !matches!(element.as_ref(), ScalarType::Struct(_)) || !parameters.iter().all(ordinary_value) { continue; }
+                let Some(sites) = input.calls.function_body(item, None) else { continue; };
+                if !sites.declared_unsafe_calls.is_empty() { continue; }
+                let Some(block) = sites.structure.blocks.get(sites.structure.root.0) else { continue; };
+                let mut outputs = block.final_outputs();
+                let Some(output) = outputs.next().filter(|output| output.output == 0) else { continue; };
+                if outputs.next().is_some() { continue; }
+                let Some(query) = self.projected_array_extents(module, item, None) else { continue; };
+                if let Some(plan) = query.closed_indexed_tree_return(&BTreeMap::new(), output.expression, element) {
+                    producers.insert(key, plan);
+                }
+            }
+        }
+        if producers.is_empty() { return Some(()); }
+        let uses = CheckedBackingUseCensus::collect(&reservations, &module_at, &declarations,
+            calls.modules.iter().filter_map(|module| Some(&module.as_ref().ok()?.initialization))).ok()?;
+        if uses.opaque { return None; }
+        let mut reverse = BTreeMap::<BodyKey, BTreeMap<usize, BodyKey>>::new();
+        let mut edges = BTreeMap::<BodyKey, BTreeSet<BodyKey>>::new();
+        let mut invalid = BTreeSet::new();
+        for &producer in producers.keys() {
+            let identity = (producer.0, producer.1);
+            if uses.excluded.contains(&identity) { invalid.insert(producer); }
+            let Some(receivers) = uses.consumers.get(&identity) else { invalid.insert(producer); continue; };
+            for site in receivers {
+                if !site.closed || site.body == producer || producers.contains_key(&site.body) {
+                    invalid.insert(producer);
+                }
+                if reverse.entry(site.body).or_default().insert(site.occurrence.0, producer).is_some() {
+                    return None;
+                }
+                edges.entry(producer).or_default().insert(site.body);
+            }
+        }
+        let mut seen = BTreeSet::new();
+        for &start in producers.keys() {
+            if !seen.insert(start) { continue; }
+            let mut next = vec![start];
+            let mut cohort = vec![start];
+            let mut receivers = BTreeSet::new();
+            while let Some(producer) = next.pop() {
+                for &site in edges.get(&producer).into_iter().flatten() {
+                    if !receivers.insert(site) { continue; }
+                    for &neighbor in reverse.get(&site)?.values() {
+                        if seen.insert(neighbor) { cohort.push(neighbor); next.push(neighbor); }
+                    }
+                }
+            }
+            if cohort.iter().any(|member| invalid.contains(member) || plans.projected.contains_key(member))
+                || receivers.iter().any(|site| plans.projected.contains_key(site))
+            { continue; }
+            let body_plans = receivers.iter().map(|&site @ (module, item, arm)| {
+                let input = module_at(module)?;
+                let sites = input.calls.function_body(item, arm)?;
+                if !sites.declared_unsafe_calls.is_empty() || !sites.structure.module_storage_uses.is_empty()
+                    || !matches!(sites.boundary.root_outputs.as_slice(), [output] if ordinary_value(&output.ty))
+                { return None; }
+                let selected: BTreeMap<_, _> = reverse.get(&site)?.iter().map(|(&call, producer)|
+                    Some((call, &producers.get(producer)?.returning_tree.as_ref()?.2))).collect::<Option<_>>()?;
+                let query = self.projected_array_extents(module, item, arm)?;
+                Some((site, query.indexed_tree_receiver(&selected)?))
+            }).collect::<Option<Vec<_>>>();
+            if let Some(body_plans) = body_plans {
+                plans.projected.extend(cohort.into_iter().map(|member| (member, producers[&member].clone())));
+                plans.projected.extend(body_plans);
+            }
+        }
+        Some(())
+    }
+
     pub(in crate::scalar) fn finalize_private_runtime_reads(
         &self, project: &ScalarProject, calls: &ProjectCallSiteResults, checked_access: bool,
         projected_owners: bool,
@@ -11795,6 +11906,9 @@ impl ProjectReferenceResults {
             let borrows = &result.proof_points.private_runtime_formal_copy_borrows;
             (!borrows.is_empty()).then_some(((module, item, None), (result, borrows)))
         }).collect();
+        if projected_owners && checked_access && self.errors.is_empty() {
+            let _ = self.seal_indexed_tree_result_cohorts(project, calls, &mut plans);
+        }
         if pending.is_empty() && pending_writes.is_empty() && pending_borrows.is_empty() {
             let mut errors = Vec::new();
             self.validate_deferred_indexed_ownership(&plans, &mut errors);

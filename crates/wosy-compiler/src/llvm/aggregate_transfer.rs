@@ -116,6 +116,7 @@ pub(super) struct AggregateEmitter<'ctx, 'plan> {
     failure_arm_visited: bool,
     committed: bool,
     scalar_descriptor_enrolled: bool,
+    projected_tree_output: Option<PointerValue<'ctx>>,
     checked_backing_output: Option<PointerValue<'ctx>>,
     checked_backing_base: Option<(PointerValue<'ctx>, String)>,
     checked_backing_arms: u8,
@@ -218,6 +219,9 @@ impl<'ctx, 'plan> AggregateEmitter<'ctx, 'plan> {
                 .ok_or_else(|| "missing aggregate formal input base".to_owned())?;
             Ok((slot, base.into_pointer_value()))
         }).collect::<Result<BTreeMap<_, _>, String>>()?;
+        let projected_tree_output = plan.projected_tree.as_ref().is_some_and(|plan| plan.returning_tree.is_some())
+            .then(|| definition.get_last_param().ok_or("missing indexed tree return sidecar")
+                .map(|value| value.into_pointer_value())).transpose()?;
         let checked_backing_output = (plan.checked_backing_producer.is_some() || plan.checked_backing_wrapper.is_some()
             || plan.projected_checked_return.is_some()).then(|| definition.get_nth_param(definition.count_params() - 1)
             .ok_or_else(|| "missing private checked backing output".to_owned())
@@ -268,6 +272,7 @@ impl<'ctx, 'plan> AggregateEmitter<'ctx, 'plan> {
             committed: false,
             scalar_descriptor_enrolled: false,
             checked_backing_output,
+            projected_tree_output,
             checked_backing_base: None,
             checked_backing_arms: 0,
             checked_backing_pending: None,
@@ -301,6 +306,7 @@ pub(super) fn fixed_view_result_destination<'ctx>(state: &EmitState<'ctx, '_>) -
 pub(super) fn linkage(plan: Option<&ClosedBody>) -> Option<Linkage> {
     plan.filter(|body| body.fixed_view_backing.is_some() || body.fallible_allocation_leaf || body.fallible_allocation_relay || body.returning.is_some() || !body.inputs.is_empty() || body.checked_backing_producer.is_some()
         || body.checked_backing_wrapper.is_some() || body.projected_checked_return.is_some()
+        || body.projected_tree.as_ref().is_some_and(|tree| tree.returning_tree.is_some())
         || body.ordinary_result || body.array_descriptor_return || body.array_descriptor_identity || body.grouped_owning_extent.is_some() || body.borrowed_extent_observer.is_some() || body.borrowed_extent_forward.is_some() || body.private_runtime_access_formal.is_some())
         .map(|_| Linkage::Internal)
 }
@@ -1058,7 +1064,8 @@ pub(super) fn definition_type<'ctx>(
     }
     if plan.and_then(|body| body.returning).is_none() {
         if !plan.is_some_and(|body| !body.inputs.is_empty() || body.checked_backing_producer.is_some()
-            || body.checked_backing_wrapper.is_some() || body.projected_checked_return.is_some()) {
+            || body.checked_backing_wrapper.is_some() || body.projected_checked_return.is_some()
+            || body.projected_tree.as_ref().is_some_and(|tree| tree.returning_tree.is_some())) {
             return definition_function_type(context, function, cfg, layout, inline_results, layouts);
         }
         let original = legacy_definition_function_type(context, function, cfg, layout)?;
@@ -1066,7 +1073,8 @@ pub(super) fn definition_type<'ctx>(
             .collect::<Vec<BasicMetadataTypeEnum<'ctx>>>();
         let sidecars = plan.map_or(0, |body| body.inputs.len())
             + usize::from(plan.is_some_and(|body| body.checked_backing_producer.is_some()
-                || body.checked_backing_wrapper.is_some() || body.projected_checked_return.is_some()));
+                || body.checked_backing_wrapper.is_some() || body.projected_checked_return.is_some()
+                || body.projected_tree.as_ref().is_some_and(|tree| tree.returning_tree.is_some())));
         let sidecar = BasicMetadataTypeEnum::from(context.ptr_type(AddressSpace::default()));
         parameters.extend(std::iter::repeat_n(sidecar, sidecars));
         return Ok(match original.get_return_type() {
@@ -2018,6 +2026,9 @@ pub(super) fn emit_call<'ctx, 'module>(
     }
     let Some(aggregate) = &state.aggregate else { return Ok(None) };
     let Some(ordinal) = state.body_call_nodes.and_then(|nodes| nodes.expression_ordinal(expression)) else { return Ok(None) };
+    if aggregate.plan.projected_tree.as_ref().is_some_and(|tree| tree.received_trees.contains_key(&ordinal)) {
+        return super::projected_tree_transfer::emit_call(context, state, expression, arguments, project, ordinal).map(Some);
+    }
     if aggregate.plan.multi_receives.contains_key(&ordinal) {
         return emit_multiple_owner_call(context, state, expression, arguments, project, ordinal).map(Some);
     }
@@ -2837,6 +2848,9 @@ pub(super) fn commit_return<'ctx>(
     result: &EmitValue<'ctx>,
     outputs: &crate::ScalarOutputSequence,
 ) -> Result<(), String> {
+    if let Some(sidecar) = state.aggregate.as_ref().and_then(|frame| frame.projected_tree_output) {
+        return super::projected_tree_transfer::emit_return(context, state, sidecar, block, result, outputs);
+    }
     if state.aggregate.as_ref().is_some_and(|frame| frame.plan.projected_checked_return.is_some()) {
         let backing = super::projected_owner::capture_checked_return(context, state, block, result, outputs)?;
         let frame = state.aggregate.as_mut().expect("checked projected return");

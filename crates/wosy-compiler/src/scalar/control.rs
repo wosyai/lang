@@ -10,6 +10,7 @@ use wosy_syntax::{ByteSpan, SourceIdentity, SourceSpan};
 
 mod initializer_call_nodes;
 pub(super) mod projected_extents;
+pub(crate) mod projected_tree;
 pub(crate) use projected_extents::{IndexedChildKey, IndexedChildPresence, ClosedProjectedOwner, EmittableProjectedBinding, EmittableProjectedBindingEvent, EmittableIndexedOwnerBorrow, EmittableProjectedBorrow};
 
 pub(crate) use super::reference::{
@@ -73,6 +74,8 @@ pub(crate) struct CallablePointFacts {
     pub(super) projected_array_accesses: HashMap<super::CfgPointId, ProjectedArrayAccess>,
     pub(super) projected_checked_result_addresses:
         HashMap<super::CfgPointId, (OccurrenceOrdinal, super::ReferenceOriginId)>,
+    pub(super) indexed_tree_call_receivers:
+        HashMap<super::ReferenceBindingId, (super::CfgPointId, OccurrenceOrdinal, ScalarType)>,
     pub(super) indexed_checked_result_addresses:
         HashMap<super::CfgPointId, (IndexedOwnerBorrow, OccurrenceOrdinal, OccurrenceOrdinal)>,
     pub(super) indexed_owner_releases: HashMap<super::CfgPointId, IndexedOwnerRelease>,

@@ -4465,6 +4465,74 @@ fn checked_projected_reference_escapes_the_reaching_branch_owner() {
     verify_indexed_checked_result(&source_text, true);
 }
 
+#[test]
+fn returning_an_indexed_tree_keeps_the_entire_owner_and_retires_it_in_the_caller() {
+    let source_text = include_str!("fixtures/projected-owner-returned-indexed-tree.w");
+    verify_entire_indexed_tree_result(source_text, false);
+}
+
+#[test]
+fn indexed_tree_receipts_are_distinct_across_independent_calls_in_one_scope() {
+    let source_text = include_str!("fixtures/projected-owner-returned-indexed-tree.w")
+        .replace("Branch[] incoming = _build(count);", "Branch[] incoming = _build(count);\n    Branch[] other = _build(count + 1);")
+        .replace("(*first)[index] + (*second)[0]", r#"*(u64[]) third = &other[0].tips[0].payload;
+    (*first)[index] + (*second)[0] + (*third)[0]"#);
+    verify_entire_indexed_tree_result(&source_text, true);
+}
+
+fn verify_entire_indexed_tree_result(source_text: &str, multiple: bool) {
+    let src = source("projected_indexed_tree_return", "src/main.w");
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_scalar_project_with_access(
+            vec![(declarations(&src, source_text), Vec::new())], vec![src.clone()],
+            ScalarPreparationInputs { target_layout },
+            Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+        ).unwrap_or_else(|failure| panic!("{:?}", failure.diagnostics));
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        let llvm = emit_scalar_build_project_llvm(&build)
+            .unwrap_or_else(|error| panic!("{target_layout:?}: {error}")).to_text();
+        let context = Context::create();
+        let buffer = MemoryBuffer::create_from_memory_range_copy(llvm.as_bytes(), "returned indexed ownership tree");
+        let module = context.create_module_from_ir(buffer).unwrap();
+        module.verify().unwrap();
+        use inkwell::values::AnyValue;
+        let producer = module.get_function(&function_with_suffix(&module, "_build")).unwrap()
+            .print_to_string().to_string();
+        let caller_name = function_with_suffix(&module, "observe");
+        let caller = module.get_function(&caller_name).unwrap()
+            .print_to_string().to_string();
+        assert_eq!(producer.matches("call ptr @__wosy_core_alloc(").count(), 4, "{producer}");
+        assert!(!producer.contains("call void @__wosy_core_free("), "{producer}");
+        assert_eq!(caller.matches("call void @__wosy_core_free(").count(), if multiple { 8 } else { 4 }, "{caller}");
+        if let Some(dir) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
+            let layout = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+            let llvm = llvm.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
+            let adapter = format!(r#"
+define i64 @wosy_checked_projected_observe(i64 %count, i64 %index) {{
+    %value = call i64 @{caller_name}(i64 %count, i64 %index)
+    ret i64 %value
+}}
+"#);
+            std::fs::write(std::path::PathBuf::from(dir).join(format!("{layout}-projected-entire-indexed-tree{}.ll", if multiple { "-multi" } else { "" })),
+                format!("{llvm}{adapter}")).unwrap();
+        }
+        for invalid in [
+            source_text.replace("tips[1].payload", "tips[2].payload"),
+            source_text.replace(" _build ", " exported_build ").replace("_build(", "exported_build("),
+        ] {
+            let invalid = prepare_scalar_project_with_access(
+                vec![(declarations(&src, &invalid), Vec::new())], vec![src.clone()],
+                ScalarPreparationInputs { target_layout },
+                Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+            ).unwrap_or_else(|failure| panic!("negative must parse and type: {:?}", failure.diagnostics));
+            let invalid = analyze_scalar_build(&invalid);
+            assert!(emit_scalar_build_project_llvm(&invalid).is_err(),
+                "a non-owned row or an unsealed public producer must not get an incoming owner plan");
+        }
+    }
+}
+
 fn verify_indexed_checked_result(source_text: &str, branch: bool) {
     let src = source("checked_projected_indexed_return", "src/main.w");
     for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {

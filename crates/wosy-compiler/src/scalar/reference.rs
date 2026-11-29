@@ -4113,6 +4113,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
         if loan.origin_place != *place
             || (!self.proof_points.detached_projected_arrays.contains_key(&place.binding)
                 && !self.cfg.allocations.contains(&place.binding)
+                && !self.proof_points.indexed_tree_call_receivers.contains_key(&place.binding)
                 && !self.proof_points.indexed_owner_moves.contains_key(&place.binding))
         { return None; }
         let types = &self.call_sites.structure.checked_types;
@@ -6778,6 +6779,23 @@ impl<'a> ReferenceFlowBuilder<'a> {
             kind: ReferenceBindingKind::Declared,
         };
         self.binding_types.record(id.clone(), receiver.ty.clone(), self.deferred_local_reborrow.then_some(scope));
+        if self.capture_projected_owners && scope == ReferenceScopeId(0)
+            && !block.unsafe_context && !binding.is_allocation && binding.fallible_assignment.is_none()
+            && binding_region.receivers().len() == 1 && outputs.secondary.is_empty()
+            && matches!(&receiver.ty, ScalarType::RuntimeArray { element, .. } if matches!(element.as_ref(), ScalarType::Struct(_)))
+            && matches!(primary, ScalarExpression::Call { .. })
+            && !calls.declared_unsafe_calls.contains(&primary_ordinal.0)
+        {
+            if let Some(point) = call_producer.filter(|point| {
+                matches!(&self.cfg.points[point.0].kind, CfgPointKind::Call {
+                    output: 0, target: ResolvedCallTarget::ModuleCallable {
+                        concrete: ConcreteCallSelection::Declaration, .. }, ..
+                })
+            }) {
+                self.proof_points.indexed_tree_call_receivers.insert(id.clone(),
+                    (point, primary_ordinal, receiver.ty.clone()));
+            }
+        }
         if let Some(paths) = ordinary_array_receive {
             self.proof_points.ordinary_array_receivers.insert(id.clone(), primary_ordinal);
             self.aggregate_result.ordinary_array_receivers.push((
@@ -18779,6 +18797,7 @@ fn derive_module_reference_cohort(
                 || !result.proof_points.private_runtime_formal_copy_borrows.is_empty()
                 || !result.proof_points.deferred_indexed_owner_releases.is_empty()
                 || !result.proof_points.deferred_indexed_owner_accesses.is_empty()
+                || !result.proof_points.indexed_tree_call_receivers.is_empty()
                 || result.arms.iter().any(|arm| !arm.proof_points.deferred_indexed_owner_releases.is_empty()
                     || !arm.proof_points.deferred_indexed_owner_accesses.is_empty())
             ) {
@@ -20666,10 +20685,11 @@ fn build_function_reference_cfg(
             && (!builder.proof_points.indexed_owner_releases.is_empty()
                 || !builder.proof_points.indexed_owner_root_releases.is_empty()
                 || !builder.proof_points.indexed_owner_accesses.is_empty())
-            && builder.cfg.points.iter().any(|point| matches!(&point.kind, CfgPointKind::Call {
-                target: ResolvedCallTarget::ModuleCallable { .. }, argument_points, ..
-            } if argument_points.first().is_some_and(|first|
-                builder.proof_points.indexed_owner_borrows.contains_key(first))));
+            && (!builder.proof_points.indexed_tree_call_receivers.is_empty()
+                || builder.cfg.points.iter().any(|point| matches!(&point.kind, CfgPointKind::Call {
+                    target: ResolvedCallTarget::ModuleCallable { .. }, argument_points, ..
+                } if argument_points.first().is_some_and(|first|
+                    builder.proof_points.indexed_owner_borrows.contains_key(first)))));
         if sealed_indexed.is_none() {
             let mut releases: Vec<_> = builder.proof_points.indexed_owner_releases.values().map(|release| (release.release, false))
                 .chain(builder.proof_points.indexed_owner_root_releases.values().map(|release| (release.release, true))).collect();
@@ -21253,6 +21273,42 @@ fn returning_checked_element_has_a_closed_projected_backing_owner() {
         let lanes = crate::scalar::static_calls::projected_fields(prepared.project(), field).unwrap();
         let plan = query.closed_checked_returned_owner(&lanes, OccurrenceOrdinal(ordinal)).expect("the original backing has a closed transfer");
         assert!(plan.returning.unwrap().checked_reference && plan.releases.is_empty());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn explicit_tree_result_freezes_every_owned_descendant() {
+    let source = SourceIdentity::new("project".into(), "package".into(), "src/indexed-tree-result.w".into(), "r1".into());
+    let fixture = include_str!("../../tests/fixtures/projected-owner-returned-indexed-tree.w");
+    let (producer, _) = fixture.split_once("u64(u64,u64) observe").unwrap();
+    let text = format!("{producer}%%end");
+    for target_layout in [super::ScalarTargetLayout::NATIVE64, super::ScalarTargetLayout::WASM32] {
+        let parsed = crate::parse_source(source.clone(), text.clone(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = crate::prepare_scalar_project_with_access(
+            vec![(super::derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
+            vec![source.clone()], super::ScalarPreparationInputs { target_layout },
+            Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+        ).unwrap_or_else(|failure| panic!("{:?}", failure.diagnostics));
+        let checked = super::analyze_scalar_build(&prepared);
+        let item = prepared.project().modules[0].items.iter().position(|item|
+            matches!(item, ScalarItem::Function(function) if function.name == "_build")).unwrap();
+        let ScalarItem::Function(function) = &prepared.project().modules[0].items[item] else { unreachable!(); };
+        let nodes = checked.bind_original_project_body(0, item, function).unwrap();
+        let ordinal = nodes.expression_ordinal(function.body.final_expressions().next().unwrap().0).unwrap();
+        let ScalarType::Callable { outputs, .. } = &function.signature else { unreachable!(); };
+        let ScalarType::RuntimeArray { element, .. } = &outputs.outputs[0].ty else { unreachable!(); };
+        let results = checked.into_reference_results();
+        let query = results.projected_array_extents(0, item, None).unwrap();
+        let plan = query.closed_indexed_tree_return(&BTreeMap::new(), OccurrenceOrdinal(ordinal), element)
+            .expect("the exact root move carries all actual, independently managed children");
+        let (_, actual_ordinal, shape) = plan.returning_tree.expect("complete physical result shape");
+        assert_eq!(actual_ordinal, ordinal);
+        assert_eq!(&shape.root_element, element.as_ref());
+        assert_eq!(shape.nodes.len(), 3);
+        assert_eq!(shape.nodes.iter().map(|node| node.parent).collect::<Vec<_>>(), [None, Some(0), Some(0)]);
+        assert!(plan.indexed_plain_releases.is_empty());
     }
 }
 
