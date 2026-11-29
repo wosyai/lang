@@ -726,6 +726,44 @@ fn check_cap_stops_after_an_authored_path_before_a_real_qualified_call() {
     }
 }
 
+
+#[test]
+fn check_nested_actual_callback_route_reuses_shape_not_lexical_values() {
+    let app = |startup: &str| format!(r#"%%start
+        unit(i32) _private = fn(value) {{
+            core.require(value >= 6,
+                {{.stdout = ""; .stderr = "current callback argument"; .code = 27; .files = [];}});
+        }};
+        unit((unit(i32)),i32) invoke = fn(callback,input) {{ callback(input); }};
+        unit((unit(i32)),i32) dispatch = fn(callback,input) {{ invoke(callback,input); }};
+        unit(i32) tick = fn(value) {{
+            if (value >= 5) {{ dispatch(_private,value); }};
+        }};
+        {startup}
+    %%end"#);
+    for layout in ["native", "wasm-wasip1"] {
+        let fixture = Fixture::new();
+        for (startup, expected) in [
+            ("tick(6); tick(4); tick(7);", 0),
+            ("tick(5);", 27),
+            ("tick(6); tick(4); tick(5);", 27),
+        ] {
+            fixture.package("", layout, "dev", "", &app(startup));
+            for scope in ["--declared-package", "--main-flow-only"] {
+                for flags in [
+                    vec![scope],
+                    vec![scope, "--max-errors", "2"],
+                    vec![scope, "--all-errors"],
+                ] {
+                    let stderr: &[u8] = if expected == 0 { b"" } else { b"current callback argument" };
+                    assert_terminal(&fixture.run(&flags), expected, b"", stderr);
+                    assert!(!fixture.output().exists());
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn check_cap_process_composes_more_than_four_qualified_return_occurrences() {
     for layout in ["native", "wasm-wasip1"] {

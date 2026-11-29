@@ -12232,6 +12232,16 @@ impl<'a> ExactCallCursor<'a> {
         Some(())
     }
 
+    #[cfg(feature = "internal-checker")]
+    pub(super) fn exact_callback_integer<'borrow>(
+        &'borrow self, calls: &'borrow FunctionCallSites, call: OccurrenceOrdinal,
+    ) -> Option<ExactIntegerArgument<'borrow>> {
+        match nested_integer_operand(calls, call, 1, &self.roots, &self.block.path, false, None)? {
+            NestedIntegerOperand::Exact(argument) => Some(argument),
+            NestedIntegerOperand::Axis(..) => None,
+        }
+    }
+
     pub(super) fn arguments<'borrow>(
         &'borrow mut self, calls: &'borrow FunctionCallSites, call: OccurrenceOrdinal, parameters: usize,
         collect: bool, project: bool, project_pair: bool, project_independent: bool, allow_bool: bool,

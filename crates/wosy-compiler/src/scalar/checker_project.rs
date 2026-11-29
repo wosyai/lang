@@ -4218,6 +4218,8 @@ struct ExactCallActivation<'a> {
     entry: Option<BigInt>,
     followed_self_edge: bool,
     #[cfg(feature = "internal-checker")]
+    callback_route: Option<PreparedCallbackRoute>,
+    #[cfg(feature = "internal-checker")]
     named_site: Option<NamedStackSite<'a>>,
     #[cfg(feature = "internal-checker")]
     named_nested_scalars: bool,
@@ -5270,6 +5272,8 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
         } else { None };
         let mut frames = vec![ExactCallActivation { body, source, cursor, entry, followed_self_edge: false,
             #[cfg(feature = "internal-checker")]
+            callback_route: None,
+            #[cfg(feature = "internal-checker")]
             named_site: None,
             #[cfg(feature = "internal-checker")]
             named_nested_scalars: named_root.is_some_and(|root| root.nested_scalars),
@@ -5284,6 +5288,10 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             target: None }];
         let result = self.drive_exact_calls::<NAMED>(&mut frames, collection, named_root);
         for frame in frames.into_iter().rev() {
+            #[cfg(feature = "internal-checker")]
+            if let Some(route) = &frame.callback_route {
+                for relay in &route.relays { self.active.remove(relay); }
+            }
             if let Some((target, first_activation, _, _)) = frame.target {
                 if first_activation { self.active.remove(&target); }
             }
@@ -5504,6 +5512,15 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                             }
                         }
                     }
+                    #[cfg(feature = "internal-checker")]
+                    if ACTUAL_STARTUP && !NAMED && !Observer::ENABLED && !Observer::CONTEXTUAL {
+                        if let (ExactCallEffect::Unit(site), Some(ordered)) = (call, active_collection) {
+                            if let Some(child) = self.prepare_exact_callback_child(frame, site, ordered)? {
+                                frames.push(child);
+                                continue;
+                            }
+                        }
+                    }
                     #[allow(unused_mut)]
                     let mut child = self.prepare_exact_child::<NAMED>(frame, call, active_collection, routed_unit)?;
                     #[cfg(feature = "internal-checker")]
@@ -5581,6 +5598,10 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                     let hypothetical = false;
                     if !hypothetical { self.note_reached(target); }
                     if first_activation { self.active.remove(&target); }
+                    #[cfg(feature = "internal-checker")]
+                    if let Some(route) = &completed.callback_route {
+                        for relay in &route.relays { self.active.remove(relay); }
+                    }
                     #[cfg(feature = "internal-checker")]
                     if NAMED {
                         let site = completed.named_site.ok_or(ProjectCheck::Unsupported)?;
@@ -5739,6 +5760,13 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                                 target, site: inner, outer: Some(outer), arguments, returned: returned.clone(),
                             });
                         }
+                        if let Some(route) = &completed.callback_route {
+                            for &span in route.forwarded.iter().rev() {
+                                trace.append(failure_search::PathStep::Return(
+                                    wosy_syntax::SourceSpan::new(parent.source.clone(), span),
+                                )).ok_or(ProjectCheck::Unsupported)?;
+                            }
+                        }
                         trace.append(failure_search::PathStep::Return(site)).ok_or(ProjectCheck::Unsupported)?;
                     }
                     parent.cursor.resume(effect, caller_axis, result).ok_or(ProjectCheck::Unsupported)?;
@@ -5788,6 +5816,59 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             return None;
         }
         Some(())
+    }
+
+    // A live actual frame owns the lexical argument. Authentication of the
+    // exact relay does not prove another occurrence or an opaque host call.
+    #[cfg(feature = "internal-checker")]
+    fn prepare_exact_callback_child(
+        &mut self, parent: &ExactCallActivation<'project>, site: OccurrenceOrdinal,
+        ordered: OrderedCallCollection<'_, '_>,
+    ) -> Result<Option<ExactCallActivation<'project>>, ProjectCheck> {
+        let caller = parent.body;
+        let Some(signature) = caller.checked_call_signatures.get(&site) else { return Ok(None); };
+        let [ScalarType::Callable { .. }, input] = signature.parameters.as_slice() else { return Ok(None); };
+        let Some(&wrapper) = caller.structure.checker_direct_targets.get(&site) else { return Ok(None); };
+        if self.project.modules.get(wrapper.0).map(|module| &module.source) != Some(parent.source)
+            || authenticate_prepared_direct_edge(self.project,self.calls,wrapper.0,caller,site,signature) != Some(wrapper)
+            || caller.contextual_formal().is_some()
+        {return Ok(None);}
+        let Some(route) = prepare_callback_route(self.project,self.calls,wrapper,&caller.structure,site,signature)
+            else {return Ok(None);};
+        let (&source, callback) = (&parent.source, route.callback);
+        if self.active.contains(&callback) || route.relays.iter().any(|relay| self.active.contains(relay)) {
+            return Err(ProjectCheck::Unsupported);
+        }
+        let (ty, value) = parent.cursor.exact_callback_integer(caller,site).ok_or(ProjectCheck::Unsupported)?;
+        if ty != input || !integer_literal_fits_type(value,input) {return Err(ProjectCheck::Unsupported);}
+        let body = self.calls.function_body(callback.0,callback.1,None).ok_or(ProjectCheck::MissingRootOccurrences)?;
+        if !closed_actual_unit_history_frame(body) {return Err(ProjectCheck::Unsupported);}
+        let mut cursor = ExactCallCursor::new(body,&[value],&ScalarType::Unit).ok_or(ProjectCheck::Unsupported)?;
+        let trace = ordered.failures.borrow().startup_search.clone();
+        if let Some(trace) = &trace {
+            if !parent.plain_unit_frame {return Err(ProjectCheck::Unsupported);}
+            {
+                let mut track = trace.borrow_mut();
+                for &(module,item) in &route.relays {
+                    let relay = self.calls.function_body(module,item,None).ok_or(ProjectCheck::MissingRootOccurrences)?;
+                    track.charge_plain_history_frame(relay).ok_or(ProjectCheck::Unsupported)?;
+                }
+                track.charge_plain_history_frame(body).ok_or(ProjectCheck::Unsupported)?;
+                let call = caller.occurrences.get(site.0).ok_or(ProjectCheck::MissingRootOccurrences)?.span;
+                for span in std::iter::once(call).chain(route.forwarded.iter().copied()) {
+                    track.append(failure_search::PathStep::Call(wosy_syntax::SourceSpan::new(source.clone(),span)))
+                        .ok_or(ProjectCheck::Unsupported)?;
+                }
+            }
+            cursor.track_startup_path(source,Rc::clone(trace),false).ok_or(ProjectCheck::Unsupported)?;
+        }
+        for &relay in &route.relays {self.active.insert(relay); self.note_reached(relay);}
+        self.active.insert(callback);
+        Ok(Some(ExactCallActivation {
+            body,source,cursor,entry:None,followed_self_edge:false,callback_route:Some(route),named_site:None,
+            named_nested_scalars:false,plain_unit_frame:trace.is_some(),contextual_origin:None,contextual_explicit:None,
+            verified_contextual_result:None,target:Some((callback,true,ExactCallEffect::Unit(site),None)),
+        }))
     }
 
     fn prepare_exact_child<const NAMED: bool>(
@@ -6154,6 +6235,8 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             self.active.insert(target);
             return Ok(ExactCallActivation {
                 body, source: &owner.source, cursor, entry: None, followed_self_edge: false,
+            #[cfg(feature = "internal-checker")]
+            callback_route: None,
                 #[cfg(feature = "internal-checker")]
                 named_site: None,
                 #[cfg(feature = "internal-checker")]
@@ -6298,6 +6381,8 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             body, source: &owner.source, cursor,
             entry: if traced_self || forward_recipe.is_some() { exact.first().copied() } else { self.exact_self_entry(Some(exact)) }.cloned(),
             followed_self_edge: false,
+            #[cfg(feature = "internal-checker")]
+            callback_route: None,
             #[cfg(feature = "internal-checker")]
             named_site,
             #[cfg(feature = "internal-checker")]
@@ -26973,6 +27058,54 @@ i32(i32) transform=fn(x) { x };
                 assert_eq!(first,all.directives);
                 let [failure] = first.as_slice() else { panic!("actual startup and two labels do not close a custom artifact"); };
                 assert!(failure.witness.intervals_at(0,0).unwrap().eq([(&i32::MIN.into(),&5.into())]));
+            }
+        }
+    }
+
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    fn source_usage_and_opaque_artifact_authority_keep_distinct_paths() {
+        use std::num::NonZeroUsize;
+        let app = source("src/main.w", "source-usage-versus-artifact");
+        let exports = std::collections::BTreeMap::from([("public_tick".into(), "tick".into())]);
+        let code = |condition: &str, call: &str, extra: &str| format!(r#"%%start
+            unit(i32) _private = fn(value) {{ core.require(value >= 6, {OUTPUT}); }};
+            unit((unit(i32)),i32) dispatch = fn(callback, value) {{ callback(value); }};
+            unit(i32) tick = fn(value) {{ if ({condition}) {{ {call}; }}; }};
+            {extra}
+            tick(6);
+        %%end"#);
+        for (program, expected, opaque) in [
+            (code("value >= 6", "_private(value)", ""), None, false),
+            (code("value >= 6", "dispatch(_private,value)", ""), None, false),
+            (code("value >= 5", "dispatch(_private,value)", "").replace("tick(6);", "tick(5);"), Some((5,5)), false),
+            (code("value >= 6", "dispatch(_private,value)", "unit(i32) independent = fn(value) { _private(value); };"), Some((i32::MIN,5)), false),
+            (code("value >= 6", "dispatch(_private,value)", ""), Some((i32::MIN,5)), true),
+        ] {
+            for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+                if opaque && target_layout != ScalarTargetLayout::WASM32 { continue; }
+                let prepare = || {
+                    let prepared = prepare_loaded_scalar_ordered_local_proof_contexts(
+                        vec![(declarations(&app, &program), Vec::new())], [], vec![app.clone()],
+                        ScalarPreparationInputs { target_layout },
+                        ScalarCheckerScope::CurrentPackage, Vec::new(),
+                    ).unwrap();
+                    if opaque { prepared.with_selected_wasm_entries(&app, &exports).unwrap() } else { prepared }
+                };
+                let all = prepare().run().unwrap();
+                let (first, _) = prepare().run_private_authored_root(NonZeroUsize::MIN).unwrap();
+                assert_eq!(all.directives, first.directives);
+                match expected {
+                    None => assert!(first.directives.is_empty()),
+                    Some((lo,hi)) => {
+                        let [record] = first.directives.as_slice() else { panic!("one failed original requirement"); };
+                        assert_eq!(record.source, app);
+                        let span = record.condition;
+                        assert_eq!(&program[span.start as usize..span.end as usize], "value >= 6");
+                        assert!(record.witness.intervals_at(0,0).unwrap().eq([(&lo.into(),&hi.into())]));
+                    }
+                }
             }
         }
     }
