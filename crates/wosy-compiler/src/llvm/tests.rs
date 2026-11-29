@@ -23702,12 +23702,21 @@ run(3,5,7,4);
             Err(failure) => failure.into_ordered_diagnostics(),
         };
         assert!(diagnostics.iter().any(|error| error.code == "B0003"), "{diagnostics:?}");
+        let free_middle = free_tree.replace("core.free(&upper);", "core.free(&upper[0].lower);");
+        let free_middle_active = nested_read.replace("(*received)[index]",
+            "unsafe { core.free(&upper[0].lower); }; (*received)[index]");
+        let diagnostics = match prepare(&free_middle_active) {
+            Ok(prepared) => analyze_scalar_build(&prepared).diagnostics().to_vec(),
+            Err(failure) => failure.into_ordered_diagnostics(),
+        };
+        assert!(diagnostics.iter().any(|error| error.code == "B0003"), "{diagnostics:?}");
         for (program, fixture, allocations) in [(text, "indexed-storage-tree", 4),
             (conditional.as_str(), "indexed-storage-tree-joined", 4), (deep.as_str(), "indexed-storage-tree-deep", 42),
             (nested_read.as_str(), "indexed-storage-tree-read", 4),
             (through_generic.as_str(), "indexed-storage-tree-generic", 4),
             (free_leaf.as_str(), "indexed-storage-tree-free-leaf", 4), (free_tree.as_str(), "indexed-storage-tree-free-root", 4),
-            (free_root_branch.as_str(), "indexed-storage-tree-free-root-branch", 4)] {
+            (free_root_branch.as_str(), "indexed-storage-tree-free-root-branch", 4),
+            (free_middle.as_str(), "indexed-storage-tree-free-interior", 4)] {
             let prepared = prepare(program).unwrap_or_else(|failure| panic!("{:?}", failure.into_ordered_diagnostics()));
             let build = analyze_scalar_build(&prepared);
             assert!(build.diagnostics().is_empty(), "{fixture}: {:?}", build.diagnostics());

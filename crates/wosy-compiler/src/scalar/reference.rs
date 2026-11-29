@@ -4088,7 +4088,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         if matches!(element.as_ref(), ScalarType::Struct(id) if id == &field.structure))
                 { return None; }
                 if path.is_empty() {
-                    if !aggregate::ordinary_inline_row(element, &|id| self.structs.iter().find(|row| row.id == *id)) {
+                    if !matches!(element.as_ref(), ScalarType::Struct(_))
+                        && !aggregate::ordinary_inline_row(element, &|id| self.structs.iter().find(|row| row.id == *id))
+                    {
                         return None;
                     }
                     final_selector = Some(selector);

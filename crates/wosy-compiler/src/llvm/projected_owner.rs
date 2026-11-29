@@ -148,6 +148,14 @@ impl<'ctx> IndexedChild<'ctx> {
         }
     }
 
+    fn matches(&self, layout: ScalarTargetLayout, element: &ScalarType) -> bool {
+        match &self.storage {
+            IndexedChildStorage::Dominating(pair) => pair.matches(layout, element),
+            IndexedChildStorage::Selected(slot) => slot.target == layout && &slot.element == element
+                && slot.domain.matches_consumer(layout, element),
+        }
+    }
+
     fn same_receipt(&self, other: &Self) -> bool {
         self.subtree == other.subtree && self.flag == other.flag && match (&self.storage, &other.storage) {
             (IndexedChildStorage::Dominating(left), IndexedChildStorage::Dominating(right)) =>
@@ -898,16 +906,21 @@ pub(super) fn release_indexed_child<'ctx>(
     let key = (release.row, release.field);
     let children = frame.children.get_mut(&root).ok_or("indexed child lacks its owning array")?;
     let child = children.get(&key).ok_or("indexed child release lacks an active backing")?.clone();
-    let pair = child.current(context, state)?;
-    if !pair.matches(state.target_layout, &release.element) {
+    if !child.matches(state.target_layout, &release.element) {
         return Err("indexed child release lost its allocation domain".into());
     }
     if let Some(flag) = child.flag {
         set_indexed_live(context, state, flag, false)?;
-    } else if matches!(child.storage, IndexedChildStorage::Dominating(_)) {
-        children.remove(&key);
     }
-    release_pair(context, state, pair)?;
+    if child.flag.is_none() && matches!(child.storage, IndexedChildStorage::Dominating(_)) {
+        children.remove(&key);
+    } else if child.subtree.is_some() {
+        // The projected lane's slot can still be needed for a later
+        // checked install. It no longer owns the retired descendants.
+        children.get_mut(&key).ok_or("indexed release changed its child slot")?.subtree = None;
+    }
+    retire_indexed_child_tree(context, state, &mut frame.children, &frame.plan, child,
+        IndexedChildPresence::Live, false)?;
     state.projected_owner = Some(frame);
     Ok(true)
 }
@@ -941,12 +954,9 @@ fn borrow_parent<'a, 'ctx>(
     for step in &borrow.prefix {
         let child = frame.children.get(root).and_then(|children| children.get(&(step.row.clone(), step.field.clone())))
             .ok_or("indexed child borrow lost an enclosing allocation")?;
-        let valid = match &child.storage {
-            IndexedChildStorage::Dominating(pair) => pair.matches(layout, &step.element),
-            IndexedChildStorage::Selected(slot) => slot.target == layout && slot.element == step.element
-                && slot.domain.matches_consumer(layout, &step.element),
-        };
-        if !valid { return Err("indexed child borrow changed an enclosing address domain".into()); }
+        if !child.matches(layout, &step.element) {
+            return Err("indexed child borrow changed an enclosing address domain".into());
+        }
         root = child.subtree.as_ref().ok_or("indexed child borrow lost its checked descendants")?;
     }
     Ok(root)

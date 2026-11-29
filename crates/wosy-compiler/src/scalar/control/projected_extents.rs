@@ -1522,12 +1522,8 @@ impl<'a> ProjectedExtents<'a> {
                     }
                     root = *live.nested.get(root)?.get(&(&step.row, &step.field))?;
                 }
-                if live.nested.get(root).is_some_and(|nested| nested.contains_key(&(&release.row, &release.field))) {
-                    return None;
-                }
                 let released = release.projection();
-                let presence = live.children.get_mut(root)?
-                    .get_mut(&release.field)?.get_mut(&release.row)?;
+                let presence = live.children.get(root)?.get(&release.field)?.get(&release.row)?;
                 if !live.pending.is_empty() || !live.owners.contains(&(&release.owner, None))
                     || live.indexed_loans.iter().any(|issue| {
                         let active = &indexed_loans.borrows[&indexed_loans.issuances[issue]];
@@ -1535,7 +1531,14 @@ impl<'a> ProjectedExtents<'a> {
                     })
                     || *presence != IndexedChildPresence::Live
                 { return None; }
-                *presence = IndexedChildPresence::Released;
+                let key = (&release.row, &release.field);
+                if let Some(subtree) = live.nested.get_mut(root).and_then(|nested| nested.remove(&key)) {
+                    if drain(subtree, &mut live.children, &mut live.nested, &mut live.nested_owners)?.into_iter()
+                        .any(|(_, fields)| fields.values().any(|rows| rows.values().any(|p| *p != IndexedChildPresence::Live)))
+                    { return None; }
+                    if live.nested.get(root).is_some_and(|nested| nested.is_empty()) { live.nested.remove(root); }
+                }
+                *live.children.get_mut(root)?.get_mut(&release.field)?.get_mut(&release.row)? = IndexedChildPresence::Released;
             }
             if let Some(&address) = indexed_loans.issuances.get(&point.id) {
                 let loan = indexed_loans.borrows.get(&address)?;

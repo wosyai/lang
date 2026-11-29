@@ -5532,9 +5532,10 @@ fn checked_address_type_in_module(
                             if scope.get(name) == Some(&ScalarType::U64))
                         || matches!(index.as_ref(), ScalarExpression::Binary { .. }))
                 && matches!(&inner, ScalarType::RuntimeArray { element, .. }
-                    if super::reference::aggregate::ordinary_inline_row(element, &|id|
-                        modules.get(overloads.module_ordinal_for_source(&id.source)?)?
-                            .structs.get(id.index).filter(|structure| &structure.id == id)))
+                    if matches!(element.as_ref(), ScalarType::Struct(_))
+                        || super::reference::aggregate::ordinary_inline_row(element, &|id|
+                            modules.get(overloads.module_ordinal_for_source(&id.source)?)?
+                                .structs.get(id.index).filter(|structure| &structure.id == id)))
             {
                 return ScalarType::CheckedReference { mutability, inner: Box::new(inner) };
             }
