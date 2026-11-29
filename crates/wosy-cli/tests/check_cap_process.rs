@@ -1969,3 +1969,58 @@ fn signed_radix_lexical_requirements_preserve_finite_comparison_with_an_independ
         }
     }
 }
+
+#[test]
+fn wide_extended_integer_identities_keep_the_actual_correlations_and_checked_floor() {
+    use wosy_compiler::{
+        derive_scalar_declarations_from_cst, parse_source, prepare_loaded_scalar_ordered_local_proof_contexts,
+        ScalarCheckerScope, ScalarPreparationInputs, ScalarTargetLayout,
+    };
+    let owner = wosy_syntax::SourceIdentity::new("local".into(), "app".into(), "src/main.w".into(),
+        "wide-extended-integer-identities".into());
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let run = |guard: &str, operation: &str, claim: &str| {
+            let alias = if operation.contains("alias_key") || claim.contains("alias_key") {
+                "i32 alias_key = key;"
+            } else { "" };
+            let unit = if operation.contains("one") { "i32 one = 1;" } else { "" };
+            let src = format!(r#"%%start
+                f32(i32) query = fn(key) {{
+                    if ({guard}) {{
+                        {alias}
+                        {unit}
+                        i32 computed = {operation};
+                        core.require({claim}, {{.stdout="";.stderr="identity relation";.code=13;.files=[];}});
+                        1.0
+                    }} else {{ 0.0 }}
+                }};
+            %%end"#);
+            let parsed = parse_source(owner.clone(), src, &[]);
+            assert!(parsed.diagnostics.is_empty(), "{operation}: {:?}", parsed.diagnostics);
+            prepare_loaded_scalar_ordered_local_proof_contexts(
+                vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
+                [], vec![owner.clone()], ScalarPreparationInputs { target_layout }, ScalarCheckerScope::CurrentPackage, Vec::new(),
+            ).unwrap().run()
+        };
+        for (op, claim) in [
+            ("key * 1", "computed == key"), ("1 * key", "computed == key"),
+            ("one * key", "computed == alias_key"), ("key / alias_key", "computed == 1"),
+            ("key % alias_key", "computed == 0"),
+            ("key / 1", "computed == key"), ("0 * key", "computed == 0"),
+            ("key % 1", "computed == 0"), ("key % -1", "computed == 0"),
+            ("key / -1", "computed < 0"), ("-1 * key", "computed < 0"),
+        ] {
+            let result = run("key >= 500", op, claim).unwrap_or_else(|err| panic!("{op}: {err:?}"));
+            assert!(result.active && result.directives.is_empty(), "{op}");
+        }
+        let result = run("key >= 500", "key / -1", "computed < -500").unwrap();
+        assert!(result.active);
+        let [failure] = &result.directives[..] else { panic!("expected exact rejection"); };
+        assert!(failure.witness.intervals_at(0, 0).unwrap()
+            .map(|(lo, hi)| (lo.to_string(), hi.to_string())).eq([("500".into(), "500".into())]));
+        assert!(run("key >= 0", "key / alias_key", "computed == 1").is_err(),
+            "possible zero denominator must not become a proved identity");
+        assert!(run("key <= -500", "key % -1", "computed == 0").is_err(),
+            "the signed lower endpoint cannot be silently discarded");
+    }
+}

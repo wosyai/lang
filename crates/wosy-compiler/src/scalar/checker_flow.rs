@@ -10915,7 +10915,10 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                                 {
                                     if !roots.allow_extended_scalar_locals { return None; }
                                     let work = roots.ordinary_local_work.get_or_insert(0);
-                                    if authored_return.discards_closed_float_output() && block == structure.root
+                                    if has_exact_extended_integer_identity(&path, operation, left, right) {
+                                        path.append_ordinary_calculation(operation, left, right, &receiver.ty,
+                                            &mut roots.ordinary_local_work, &mut roots.affine_work)?;
+                                    } else if authored_return.discards_closed_float_output() && block == structure.root
                                         && matches!(operation, AuthoredIntegerOperation::Divide | AuthoredIntegerOperation::Remainder)
                                         && left.1.is_some_and(|axis| axis < roots.parameters)
                                         && right.0.is_some_and(|value| value.sign() == num_bigint::Sign::Plus)
@@ -12075,6 +12078,32 @@ enum ComputedRowInteger {
     Affine(usize, IntegerAffineTransform),
 }
 
+// Identities of the checked integer operators preserve the complete
+// lexical domain and its correlations. A signed -1 divisor still has the
+// same lower-end overflow precondition as ordinary evaluation.
+#[cfg(feature = "internal-checker")]
+fn has_exact_extended_integer_identity(
+    path: &IntegerInputs, operation: AuthoredIntegerOperation,
+    left: IntegerCalculationOperand<'_>, right: IntegerCalculationOperand<'_>,
+) -> bool {
+    let identity_values = |left: Option<&BigInt>, right: Option<&BigInt>| match operation {
+        AuthoredIntegerOperation::Multiply =>
+            left.is_some_and(|value| value.bits() <= 1)
+                || right.is_some_and(|value| value.bits() <= 1),
+        AuthoredIntegerOperation::Divide | AuthoredIntegerOperation::Remainder =>
+            right.is_some_and(|value| value.bits() == 1),
+        _ => false,
+    };
+    if identity_values(left.0, right.0) { return true; }
+    path.0.iter().all(|row| {
+        let a = singleton_calculation_operand(row, left);
+        let b = singleton_calculation_operand(row, right);
+        (a.is_some() && b.is_some()) || identity_values(a, b)
+            || (matches!(operation, AuthoredIntegerOperation::Divide | AuthoredIntegerOperation::Remainder)
+                && left.1.zip(right.1).is_some_and(|(a, b)| row.canonical_axis(a) == row.canonical_axis(b)))
+    })
+}
+
 #[cfg(feature = "internal-checker")]
 fn compute_row_integer_operation(
     row: &IntegerRow, operation: AuthoredIntegerOperation,
@@ -12084,6 +12113,20 @@ fn compute_row_integer_operation(
     let fits = |value: &BigInt| value >= min && value <= max;
     let left_exact = singleton_calculation_operand(row, left);
     let right_exact = singleton_calculation_operand(row, right);
+    if let (None, None, operation @ (AuthoredIntegerOperation::Divide | AuthoredIntegerOperation::Remainder)) =
+        (left_exact, right_exact, operation)
+    {
+        if let Some((left, right)) = left.1.zip(right.1) {
+            if row.canonical_axis(left) == row.canonical_axis(right) {
+                // x/x and x%x are exact for a proven nonzero x. Equal
+                // marginal sets alone are never a proof of equal operands.
+                if row[left].contains(&BigInt::from(0)) { return None; }
+                return Some(ComputedRowInteger::Singleton(BigInt::from(u8::from(
+                    matches!(operation, AuthoredIntegerOperation::Divide),
+                ))));
+            }
+        }
+    }
     let (axis, reflected, offset) = match (left_exact, right_exact, operation) {
         (Some(left), Some(right), operation) if fits(left) && fits(right) => {
             let value = operation.apply(Cow::Borrowed(left), Cow::Borrowed(right), min, max)?;
@@ -12093,6 +12136,27 @@ fn compute_row_integer_operation(
         (Some(value), None, AuthoredIntegerOperation::Add) if fits(value) => (right.1?, false, value.clone()),
         (None, Some(value), AuthoredIntegerOperation::Subtract) if fits(value) => (left.1?, false, -value),
         (Some(value), None, AuthoredIntegerOperation::Subtract) if fits(value) => (right.1?, true, value.clone()),
+        (None, Some(value), AuthoredIntegerOperation::Multiply)
+        | (Some(value), None, AuthoredIntegerOperation::Multiply)
+            if fits(value) && value.bits() <= 1 =>
+        {
+            if value.bits() == 0 { return Some(ComputedRowInteger::Singleton(BigInt::from(0))); }
+            let axis = if left_exact.is_none() { left.1? } else { right.1? };
+            (axis, value.sign() == num_bigint::Sign::Minus, BigInt::from(0))
+        }
+        (None, Some(value), AuthoredIntegerOperation::Divide | AuthoredIntegerOperation::Remainder)
+            if fits(value) && value.bits() == 1 =>
+        {
+            let axis = left.1?;
+            let reflected = value.sign() == num_bigint::Sign::Minus;
+            if reflected && row[axis].contains(min) {
+                return None;
+            }
+            if matches!(operation, AuthoredIntegerOperation::Remainder) {
+                return Some(ComputedRowInteger::Singleton(BigInt::from(0)));
+            }
+            (axis, reflected, BigInt::from(0))
+        }
         _ => return None,
     };
     let transform = IntegerAffineTransform { reflected, offset };

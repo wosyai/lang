@@ -9180,11 +9180,9 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
             return self.ordinary_bool_call(expression, source).map(CheckerOrdinaryScalarLocalKind::BoolCall);
         }
         let (operator, [left, right]) = self.simple_integer_operation(source, expression, true)?;
-        if matches!(operator, BinaryOperator::Multiply | BinaryOperator::Divide | BinaryOperator::Remainder)
-            && left.1.is_some() == right.1.is_some()
-        {
-            return None;
-        };
+        // Extended operators may have exact typed lexical operands
+        // (for example, two aliases or a constant read from a local).
+        // The transfer, not syntactic literal count, checks its authority.
         let typed = |(ordinal, literal): (_, Option<std::borrow::Cow<'_, BigInt>>)| {
             if let Some(literal) = literal {
                 Some(CheckerOrdinaryIntegerOperand::Literal(literal.into_owned()))
