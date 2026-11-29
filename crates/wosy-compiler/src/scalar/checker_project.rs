@@ -44049,6 +44049,17 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
         let access=piece("i32(i32) nav_a","bool(f32,f32,i32) nav_road");
         let length=piece("f32(f32,f32) length","f32(f32,f32) min_f");
         let abs=engine.lines().find(|l|l.starts_with("f32(f32) abs_f")).unwrap();
+        let buildings=piece("f32[5][36] buildings","f32[2][12] trees");
+        let trees=piece("f32[2][12] trees","f32[2][4] mailbox_home");
+        let blockers=piece("bool(f32,f32,f32,i32) wall_hit","bool(f32,f32,i32) inside_annex_gate");
+        let collide=piece("i32(f32,f32,f32,bool) static_hit","i32(f32,f32,f32,f32) car_hit");
+        let geometry=piece("bool(f32,f32,f32,f32,f32,bool,bool,i32) nav_segment","unit(f32,f32) nav_add");
+        let float_i=engine.lines().find(|l|l.starts_with("f32(i32) float_i")).unwrap();
+        let clamp=engine.lines().find(|l|l.starts_with("f32(f32, f32, f32) clamp")).unwrap();
+        let sq=engine.lines().find(|l|l.starts_with("f32(f32) sq")).unwrap();
+        let min=engine.lines().find(|l|l.starts_with("f32(f32,f32) min_f")).unwrap();
+        let max=engine.lines().find(|l|l.starts_with("f32(f32,f32) max_f")).unwrap();
+        let harbor=engine.lines().find(|l|l.starts_with("f32 harbor_bollard_z")).unwrap();
         let cached=piece("bool(i32,bool) nav_edge_clear","unit(i32,i32,bool) nav_seed");
         let ix=engine.lines().find(|line|line.starts_with("u64(i32) ix =")).unwrap();
         let append=piece("unit(f32,f32) nav_add","bool(f32,f32,f32,f32,f32,f32,f32,bool,i32) nav_curve");
@@ -44084,10 +44095,12 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
                   bool(i32,i32,bool) nav_junction=fn(before,after,draw){{
                     core.system_panic(); draw && before==after
                   }};
-                  {abs}{length}{cached}
-                  bool(f32,f32,f32,f32,bool,bool) nav_line=fn(a,b,c,d,drive,street){{
-                    core.system_panic();drive&&street&&a+b==c+d
-                  }};
+                  {abs}{length}{cached}{sq}{float_i}{clamp}{min}{max}
+                  {harbor}{buildings}{trees}{blockers}{collide}{geometry}
+                  bool(f32,f32,f32) annex_clear=fn(x,z,r){{core.system_panic();x+z>r}};
+                  i32(f32,f32,f32,f32) car_hit=fn(x,z,u,v){{core.system_panic(); if(x+z>u+v) {{1}} else {{0}}}};
+                  bool(f32,f32,i32) nav_road=fn(x,z,i){{core.system_panic();x>z&&i==0}};
+                  bool(f32,f32,i32) nav_footway=fn(x,z,i){{core.system_panic();x>z&&i==0}};
                   {selected_trace}
                   i32() finish=fn{{
                     bool traced=nav_trace(82,false);
@@ -44210,6 +44223,19 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
                     // the pre-constructed link used by the suffix fixture.
                     for walk_state in [1,-1,0] {
                         let mut state=one_open.clone();
+                        if walk_state==0 {
+                            state.observe_f32(decl("harbor_bollard_z"),72.2f32.to_bits());
+                            for (name,rows) in [("buildings",rows::<f32,5>(buildings).into_iter().map(|x|x.to_vec()).collect::<Vec<_>>()),
+                                ("trees",rows::<f32,2>(trees).into_iter().map(|x|x.to_vec()).collect::<Vec<_>>())] {
+                                state.observe_aggregate(decl(name));
+                                for (row,columns) in rows.iter().enumerate() {
+                                    for (column,value) in columns.iter().enumerate() {
+                                        state.overwrite_f32_array_element(cell(name,&[row as u64,column as u64]),
+                                            ExactF32(value.to_bits())).unwrap();
+                                    }
+                                }
+                            }
+                        }
                         let field=|index| ObservedNominalCell {cell:cell("nav_edge",&[82]),structure:edge.id.clone(),field:index};
                         let cost_cell=super::super::checker_flow::FloatFieldCell {declaration:decl("nav_edge"),
                             indices:Some(82).into(),structure:edge.id.clone(),field:cost};
@@ -44217,16 +44243,22 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
                             state.overwrite_integer_field(field(index),ScalarType::I32,value).unwrap();
                         }
                         state.overwrite_observed_field(cost_cell.clone(),ExactF32(far.to_bits())).unwrap();
-                        let before=state.clone();
                         let (searched,stop)=run("nav_search",&mut state,vec![bool_value(false)]);
                         assert!(stop.is_none());
+                        assert!(searched.is_some(),"walk state {walk_state}");
+                        assert_eq!(state.observed_integer_field(&field(closed),&ScalarType::I32),Some(i32::from(walk_state>=0)));
+                        assert_eq!(state.observed_integer_field(&field(next),&ScalarType::I32),Some(if walk_state>=0 {84}else{-1}));
+                        assert_eq!(state.observed_field(&cost_cell).unwrap().0==far.to_bits(),walk_state<0);
                         if walk_state==0 {
-                            assert!(searched.is_none()&&state==before);
-                        } else {
-                            assert!(searched.is_some());
-                            assert_eq!(state.observed_integer_field(&field(closed),&ScalarType::I32),Some(i32::from(walk_state==1)));
-                            assert_eq!(state.observed_integer_field(&field(next),&ScalarType::I32),Some(if walk_state==1 {84}else{-1}));
-                            assert_eq!(state.observed_field(&cost_cell).unwrap().0==far.to_bits(),walk_state<0);
+                            assert_eq!(state.observed_integer_field(&field(walk),&ScalarType::I32),Some(1));
+                            let mut unknown=one_open.clone();
+                            for (index,value) in [(closed,0),(next,-1),(walk,0)] {
+                                unknown.overwrite_integer_field(field(index),ScalarType::I32,value).unwrap();
+                            }
+                            unknown.overwrite_observed_field(cost_cell.clone(),ExactF32(far.to_bits())).unwrap();
+                            let saved=unknown.clone();
+                            assert!(run("nav_search",&mut unknown,vec![bool_value(false)]).0.is_none());
+                            assert_eq!(unknown,saved);
                         }
                     }
                     let (result,stop)=run("nav_trace",&mut state,vec![int(82),bool_value(false)]);
