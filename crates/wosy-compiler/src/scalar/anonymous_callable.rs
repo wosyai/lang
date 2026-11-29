@@ -537,9 +537,10 @@ fn isolated_scalar_dependencies(
             if !callee.overload_arms.is_empty() || callee.body.unsafe_context { continue; }
             let checked = build.reference_cfg(ordinal, item, None)?;
             if type_arguments.is_empty() {
-                if !callee.generic_parameters.is_empty() || !crate::llvm::closed_scalar_target(callee, checked) {
-                    continue;
-                }
+                if !callee.generic_parameters.is_empty()
+                    || (!crate::llvm::closed_scalar_target(callee, checked)
+                        && !closed_anonymous_scalar_locals(callee, checked))
+                { continue; }
                 selected.calls.insert(id);
             } else {
                 if callee.generic_parameters.len() != type_arguments.len() { continue; }

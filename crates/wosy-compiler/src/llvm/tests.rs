@@ -21493,7 +21493,7 @@ u64(T,u64,u64) inspect = fn(input,count,index) {
 };
 if (inspect<u8>(7,4,3) != 19 || inspect<bool>(true,4,2) != 19) { core.system_panic(); };
 %%end";
-    let lib = "%%start\nu64(u64) same = fn(index) { index };\n%%end";
+    let lib = "%%start\nu64(u64) same = fn(index) { u64 local = index; *u64 loan = &local; *loan };\n%%end";
     let root = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
     let math = SourceIdentity::new("project".into(), "package".into(), "math.w".into(), "r1".into());
     for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
@@ -21541,7 +21541,7 @@ define i64 @wosy_generic_scalar(i64 %count, i64 %index) {{
             write_projected_owner_qualification(out, target, "generic-qualified", &ir, &adapter);
         }
         let opaque = lib.replace("u64(u64) same", "u64 offset = 1;\nu64(u64) same")
-            .replace("{ index }", "{ index + offset }");
+            .replace("*loan }", "*loan + offset }");
         let unsafe_plan = prepare(&opaque).unwrap_or_else(|e| panic!("{:?}", e.diagnostics));
         assert!(emit_scalar_build_project_llvm(&analyze_scalar_build(&unsafe_plan)).is_err());
     }
@@ -21635,7 +21635,7 @@ u64(T,u64,u64,u64) second = fn(input,count,index,depth) {
     u64 earlier = if (depth == 0) { 0 } else { first<u8>(7,count,index,depth - 1) };
     earlier + owner.storage[index]
 };
-if (first<u8>(7,4,3,2) != 57 || second<bool>(true,4,2,2) != 57) { core.system_panic(); };
+if (first<u8>(7,4,3,2) != 57) { core.system_panic(); };
 %%end";
     let source = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
     for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
@@ -21660,9 +21660,12 @@ if (first<u8>(7,4,3,2) != 57 || second<bool>(true,4,2,2) != 57) { core.system_pa
             assert_eq!(body.matches(super::CORE_FREE_SYMBOL).count(), 1, "{body}");
             assert_eq!(body.matches(&format!("call i64 @{target}")).count(), 1, "{body}");
         }
-        let incomplete = text.replace(" || second<bool>(true,4,2,2) != 57", "");
-        let unreserved = prepare(&incomplete).unwrap_or_else(|e| panic!("{:?}", e.diagnostics));
-        assert!(emit_scalar_build_project_llvm(&analyze_scalar_build(&unreserved)).is_err());
+        let opaque = text.replacen("struct Envelope", "u64 hidden = 1;\nu64() offset = fn { hidden };\nstruct Envelope", 1);
+        let (first_source, second_source) = opaque.split_once("u64(T,u64,u64,u64) second").unwrap();
+        let bad = format!("{first_source}u64(T,u64,u64,u64) second{}", second_source.replace(
+            "earlier + owner.storage[index]", "earlier + owner.storage[index] + offset()"));
+        let unproved = prepare(&bad).unwrap_or_else(|e| panic!("{:?}", e.diagnostics));
+        assert!(emit_scalar_build_project_llvm(&analyze_scalar_build(&unproved)).is_err());
 
         if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
             let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };

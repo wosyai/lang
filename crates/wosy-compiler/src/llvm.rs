@@ -6712,7 +6712,58 @@ fn reserve_checked_body_generics<'a>(
             }
         }
     }
+    // A finite substitution worklist: an outgoing edge may pass through
+    // an existing concrete argument or introduce an authored closed type.
+    // This never expands the type of an existing argument. Deduplication
+    // reaches all such edges, including mutually recursive ones.
+    let mut pending: Vec<_> = specializations.iter().flat_map(|(&module, rows)|
+        rows.values().map(move |specialization| (
+            module, specialization.item_ordinal, specialization.substitutions.clone()
+        ))).collect();
+    while let Some((module, item, substitutions)) = pending.pop() {
+        let Some(cfg) = build.reference_cfg(module, item, None) else { continue; };
+        for call in &cfg.initial_points {
+            let CfgPointKind::Call {
+                output: 0, expression: ScalarExpression::Call { type_arguments, .. },
+                target: ResolvedCallTarget::ModuleCallable {
+                    source, declaration_span, concrete: crate::scalar::ConcreteCallSelection::Declaration,
+                }, ..
+            } = &call.kind else { continue; };
+            if type_arguments.is_empty() { continue; }
+            let Some(&(target_module, target_item, template)) = declarations.get(&(source, *declaration_span))
+                else { continue; };
+            let Some(arguments) = type_arguments.iter().map(|arg|
+                finite_generic_argument(&arg.ty, &substitutions)).collect::<Option<Vec<_>>>() else { continue; };
+            let base = project_function_name(source, &template.name);
+            let key = generic_specialization_key(&base, &arguments);
+            let variants = specializations.get_mut(&target_module).ok_or("missing transitive generic reservation module")?;
+            if !variants.contains_key(&key) {
+                insert_generic_specialization(variants, template, target_item, &arguments, &base)?;
+                pending.push((target_module, target_item, variants[&key].substitutions.clone()));
+            }
+        }
+    }
     Ok(())
+}
+
+fn finite_generic_argument(
+    argument: &ScalarType, substitutions: &BTreeMap<String, ScalarType>,
+) -> Option<ScalarType> {
+    fn closed(ty: &ScalarType) -> bool {
+        match ty {
+            ScalarType::Named { .. } | ScalarType::Qualified { .. } | ScalarType::Error => false,
+            ScalarType::RawPointer(inner) | ScalarType::CheckedReference { inner, .. } |
+            ScalarType::Array { element: inner, .. } | ScalarType::RuntimeArray { element: inner, .. } => closed(inner),
+            ScalarType::Callable { parameters, outputs } =>
+                parameters.iter().all(closed) && outputs.outputs.iter().all(|o| closed(&o.ty)),
+            _ => true,
+        }
+    }
+    match argument {
+        ScalarType::Named { name, .. } => substitutions.get(name).filter(|arg| closed(arg)).cloned(),
+        ty if closed(ty) => Some(ty.clone()),
+        _ => None,
+    }
 }
 
 fn insert_generic_specialization<'a>(
