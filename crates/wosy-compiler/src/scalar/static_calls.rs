@@ -707,14 +707,55 @@ impl<'a> ScalarBuildValidation<'a> {
             && !reference::aggregate::private_runtime_copy_return_signature(parameters, &outputs.outputs) {
             return Err(error());
         }
+        // A generic instantiated with a caller-declared row must retype
+        // against its original nominal declarations, not the callee's
+        // name table or a layout that merely has the same byte size.
+        let mut pending = Vec::new();
+        if let Some(ScalarType::CheckedReference { inner, .. }) = parameters.first() {
+            if let ScalarType::RuntimeArray { element, .. } = inner.as_ref() {
+                if let ScalarType::Struct(id) = element.as_ref() {
+                    pending.push(id.clone());
+                }
+            }
+        }
+        let mut rows = BTreeSet::new();
+        let mut nominal_modules = BTreeMap::<usize, Vec<ScalarStruct>>::new();
+        while let Some(id) = pending.pop() {
+            if !rows.insert(id.clone()) { continue; }
+            let (module, owner) = self.prepared.project.modules.iter().enumerate()
+                .find(|(_, module)| module.source == id.source && module.target_layout == source.target_layout)
+                .ok_or_else(error)?;
+            let declaration = owner.structs.iter().find(|row| row.id == id).ok_or_else(error)?;
+            for field in &declaration.fields {
+                if let ScalarType::Struct(dependency) = &field.ty { pending.push(dependency.clone()); }
+            }
+            nominal_modules.entry(module).or_default().push(declaration.clone());
+        }
         let mut module = ScalarModule::new(source.source.clone(), vec![ScalarItem::Function(function)], Vec::new());
         module.target_layout = source.target_layout;
         module.layouts = ScalarTargetLayouts::new(source.target_layout);
-        module.structs = source.structs.clone();
+        module.structs = nominal_modules.remove(&key.0).unwrap_or_default();
+        let mut modules = vec![module];
+        for (module, declarations) in nominal_modules {
+            let identity = self.prepared.project.modules[module].source.clone();
+            let mut nominal = ScalarModule::new(identity, Vec::new(), Vec::new());
+            nominal.target_layout = source.target_layout;
+            nominal.layouts = ScalarTargetLayouts::new(source.target_layout);
+            nominal.structs = declarations;
+            modules.push(nominal);
+        }
+        let order = modules.iter().map(|module| module.source.clone()).collect();
         let prepared = PreparedScalarProject::new_with_access(
-            ScalarProject::new(vec![module], vec![source.source.clone()]),
+            ScalarProject::new(modules, order),
             Some((wosy_stdlib_source::CheckedAccessComponent::linked(), source.target_layout)),
         ).map_err(|_| error())?;
+        for id in &rows {
+            let geometry = |project: &ScalarProject| project.modules.iter()
+                .find(|module| module.source == id.source)
+                .and_then(|module| module.layouts.aggregate(id)).cloned();
+            let original = geometry(&self.prepared.project).ok_or_else(error)?;
+            if geometry(&prepared.project) != Some(original) { return Err(error()); }
+        }
         let original = self.prepared.checked_access().ok_or_else(error)?;
         let actual = prepared.checked_access().ok_or_else(error)?;
         if original.source != actual.source || original.in_extent != actual.in_extent ||

@@ -11706,10 +11706,10 @@ impl ProjectReferenceResults {
                 let copy_fields = whole_copy || private_runtime_copy_read_signature(&signature.parameters, &signature.outputs.outputs)
                     || private_runtime_copy_write_signature(&signature.parameters, &signature.outputs.outputs)
                     || child_store || child_return;
-                // The callee's exact field receipt already authenticated Copy.
-                // The declaration, actual and formal must share the same
-                // authored module and exact type identity below.
-                if copy_fields && caller.0 != target.0 { return None; }
+                // Ordinary callees retain their same-source field seal.
+                // Generic callees retype the concrete source and check
+                // the original nominal layout before the build can pass.
+                if copy_fields && caller.0 != target.0 && !generic_access { return None; }
                 let mode = if mutable { ScalarReferenceMutability::Mutable } else { ScalarReferenceMutability::Shared };
                 let exact_signature = if child_return {
                     private_runtime_copy_return_signature(&signature.parameters, &signature.outputs.outputs)

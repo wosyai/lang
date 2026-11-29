@@ -22142,42 +22142,63 @@ unit(u64,u64) short = fn(count,index) {
 wide(6,4);
 short(7,5);
 %%end";
-    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
-        let source = SourceIdentity::new("project".into(), "package".into(), "src/projected-whole-copy.w".into(), "r1".into());
-        let prepare = |text: &str| {
-            let parsed = parse_source(source.clone(), text.to_owned(), &[]);
-            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
-            let declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
-            crate::prepare_scalar_project_with_access(vec![(declarations, vec![])], vec![source.clone()],
-                ScalarPreparationInputs { target_layout: layout },
-                Some(wosy_stdlib_source::CheckedAccessComponent::linked()))
-        };
-        let prepared = prepare(text).unwrap_or_else(|failure| panic!("{:?}", failure.into_ordered_diagnostics()));
-        let build = analyze_scalar_build(&prepared);
-        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
-        let ir = emit_scalar_build_project_llvm(&build).unwrap().to_text();
-        for (name, stride) in [("wide", 16), ("short", 4)] {
-            let caller = self_tail_test_body(&ir, "void", &project_function_name(&source, name));
-            assert!(caller.contains("projected_array_pair") && caller.contains("call void "), "{caller}");
-            assert!(ir.contains(&format!("getelementptr inbounds [{stride} x i8]")), "{ir}");
-        }
-        for invalid in [
-            text.replace("write<WideCell>(&!live.storage", "write<ShortCell>(&!live.storage"),
-            text.replace("struct copy ShortCell", "struct ShortCell"),
-            text.replace("write<WideCell>(&!live.storage,index,sample);",
-                "write<WideCell>(&!old.storage,index,sample); write<WideCell>(&!live.storage,index,sample);"),
-        ] {
-            let errors = match prepare(&invalid) {
-                Ok(prepared) => analyze_scalar_build(&prepared).diagnostics().to_vec(),
-                Err(failure) => failure.into_ordered_diagnostics(),
+    let writer = "generic T;\nunit(*!(T[]),u64,T) write = fn(view,index,value) { (*view)[index] = value; };";
+    let library = format!("%%start\n{writer}\n%%end");
+    for (cross_module, authored) in [
+        (false, text.to_owned()),
+        (true, text.replace(writer, "peer = namespace package \"peer.w\";")
+            .replace("write<", "peer.write<")),
+    ] {
+        for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            let source = SourceIdentity::new("project".into(), "package".into(), "src/projected-whole-copy.w".into(), "r1".into());
+            let peer = SourceIdentity::new("project".into(), "package".into(), "peer.w".into(), "r1".into());
+            let prepare = |text: &str| {
+                let declarations = |identity: &SourceIdentity, text: &str| {
+                    let parsed = parse_source(identity.clone(), text.to_owned(), &[]);
+                    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+                    derive_scalar_declarations_from_cst(parsed.result.canonical_cst())
+                };
+                let root = declarations(&source, text);
+                let ns = root.namespaces().map(|entry| ScalarNamespaceBinding {
+                    binding: entry.binding.clone(), target: peer.clone(), span: entry.binding_span,
+                }).collect();
+                let mut order = vec![source.clone()];
+                let mut inputs = vec![(root, ns)];
+                if cross_module {
+                    inputs.push((declarations(&peer, &library), vec![]));
+                    order.insert(0, peer.clone());
+                }
+                crate::prepare_scalar_project_with_access(inputs, order, ScalarPreparationInputs { target_layout: layout },
+                    Some(wosy_stdlib_source::CheckedAccessComponent::linked()))
             };
-            assert!(errors.iter().any(|error| error.code == "B0003"), "{errors:?}");
-        }
-        if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
-            let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
-            let wide = project_function_name(&source, "wide");
-            let short = project_function_name(&source, "short");
-            let adapter = format!(r#"
+            let text = authored.as_str();
+            let prepared = prepare(text).unwrap_or_else(|failure| panic!("{:?}", failure.into_ordered_diagnostics()));
+            let build = analyze_scalar_build(&prepared);
+            assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+            let ir = emit_scalar_build_project_llvm(&build).unwrap().to_text();
+            for (name, stride) in [("wide", 16), ("short", 4)] {
+                let caller = self_tail_test_body(&ir, "void", &project_function_name(&source, name));
+                assert!(caller.contains("projected_array_pair") && caller.contains("call void "), "{caller}");
+                assert!(ir.contains(&format!("getelementptr inbounds [{stride} x i8]")), "{ir}");
+            }
+            let concrete = if cross_module { "peer.write<WideCell>" } else { "write<WideCell>" };
+            for invalid in [
+                text.replace("write<WideCell>(&!live.storage", "write<ShortCell>(&!live.storage"),
+                text.replace("struct copy ShortCell", "struct ShortCell"),
+                text.replace(&format!("{concrete}(&!live.storage,index,sample);"),
+                    &format!("{concrete}(&!old.storage,index,sample); {concrete}(&!live.storage,index,sample);")),
+            ] {
+                let errors = match prepare(&invalid) {
+                    Ok(prepared) => analyze_scalar_build(&prepared).diagnostics().to_vec(),
+                    Err(failure) => failure.into_ordered_diagnostics(),
+                };
+                assert!(errors.iter().any(|error| error.code == "B0003"), "{errors:?}");
+            }
+            if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
+                let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+                let wide = project_function_name(&source, "wide");
+                let short = project_function_name(&source, "short");
+                let adapter = format!(r#"
 define void @wosy_replace_copy_row(i64 %variant, i64 %count, i64 %index) {{
     %is_short = icmp ne i64 %variant, 0
     br i1 %is_short, label %short, label %wide
@@ -22189,7 +22210,9 @@ short:
     ret void
 }}
 "#);
-            write_projected_owner_qualification(out, target, "projected-whole-copy", &ir, &adapter);
+                let scenario = if cross_module { "projected-whole-copy-foreign" } else { "projected-whole-copy" };
+                write_projected_owner_qualification(out, target, scenario, &ir, &adapter);
+            }
         }
     }
 }
