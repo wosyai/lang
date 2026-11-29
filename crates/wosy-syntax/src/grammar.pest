@@ -89,7 +89,7 @@ struct_literal_field = { "." ~ identifier ~ "=" ~ expression ~ ";" }
 array_literal = { "[" ~ (expression ~ ("," ~ expression)*)? ~ "]" }
 raw_address = { "&?" ~ place_target }
 checked_address = { "&" ~ checked_address_mutability? ~ (checked_indexed_field_place | place_target | parenthesized_dereference_place) }
-checked_indexed_field_place = { identifier ~ (index_suffix ~ index_field_suffix)+ }
+checked_indexed_field_place = { identifier ~ (index_suffix ~ index_field_suffix)+ ~ index_suffix* }
 checked_address_mutability = { "!" }
 parenthesized_dereference_place = { "(" ~ dereference ~ ")" }
 place_target = { indexed_place | non_indexed_assignment_target }

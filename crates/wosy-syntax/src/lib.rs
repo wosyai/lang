@@ -1075,6 +1075,33 @@ mod tests {
     }
 
     #[test]
+    fn checked_address_keeps_index_after_nested_indexed_fields() {
+        for operator in ["&", "&!"] {
+            for suffix in ["", "[lane]"] {
+                let text = format!("%%start\n*u64 selected = {operator}rows[0].tips[1].payload[index]{suffix};\n%%end");
+                let parsed = parse(identity(), text.clone().into(), &[]);
+                assert!(parsed.is_valid(), "{:?}", parsed.errors);
+                assert_eq!(parsed.reconstruct(), text);
+                let place = parsed.root.descendants()
+                    .find(|node| node.kind() == SyntaxKind::IndexedPlace).unwrap();
+                let actual: Vec<_> = place.children()
+                    .map(|node| (node.kind(), node.text().to_string())).collect();
+                let mut expected = vec![
+                    (SyntaxKind::IndexSuffix, "[0]".into()),
+                    (SyntaxKind::IndexFieldSuffix, ".tips".into()),
+                    (SyntaxKind::IndexSuffix, "[1]".into()),
+                    (SyntaxKind::IndexFieldSuffix, ".payload".into()),
+                    (SyntaxKind::IndexSuffix, "[index]".into()),
+                ];
+                if !suffix.is_empty() {
+                    expected.push((SyntaxKind::IndexSuffix, suffix.into()));
+                }
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[test]
     fn named_field_chains_keep_lossless_suffixes_and_legacy_members() {
         let text = "%%start\nu8 x = map.finish # note: field\n .center.x;\nmap.home.x = x;\n*u8 v = &map.home.x;\nu8 y = map.home.x[0];\nu8 z = map.home;\nTag t = defs.Tag::up;\n%%end";
         let parsed = parse(identity(), text.into(), &["note".to_owned()]);
