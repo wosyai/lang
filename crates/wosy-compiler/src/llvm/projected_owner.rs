@@ -643,6 +643,15 @@ pub(super) fn release_root<'ctx>(
         || !state.body_call_nodes.is_some_and(|nodes| nodes.is_root_block(block))
     { return Ok(()); }
     let mut frame = state.projected_owner.take().expect("projected root cleanup");
+    let direct = frame.plan.indexed_plain_releases.clone();
+    for (owner, element) in direct {
+        let children = frame.children.remove(&owner).ok_or("ordinary indexed owner lost its child receipts")?;
+        for child in children.into_values() {
+            release_pair(context, state, child)?;
+        }
+        let pair = take_generated(state, &mut frame, &owner, &element)?;
+        release_pair(context, state, pair)?;
+    }
     let releases = frame.plan.releases.clone();
     for release in releases {
         let slot = frame.fields.remove(&release)

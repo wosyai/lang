@@ -3957,7 +3957,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
             let ScalarExpression::Integer { value, .. } = index.as_ref() else { return None; };
             let index = u64::try_from(value).ok()?;
             let ScalarPlace::Name { .. } = base.as_ref() else { return None; };
-            let (carrier, outer_field) = self.proof_points.detached_projected_arrays.get(&target.binding)?;
+            let carrier = self.proof_points.detached_projected_arrays.get(&target.binding).cloned();
+            if carrier.is_none() && !self.cfg.allocations.contains(&target.binding) { return None; }
             let [ReferencePlaceProjection::Index(_), ReferencePlaceProjection::Field(ScalarFieldReference::Resolved(field))] =
                 target.projections.as_slice() else { return None; };
             if field != child_field { return None; }
@@ -3980,7 +3981,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 || moved != element || !self.cfg.allocations.contains(child)
             { return None; }
             Some(super::control::IndexedOwnerInstall {
-                owner: target.binding.clone(), carrier: carrier.clone(), outer_field: outer_field.clone(),
+                owner: target.binding.clone(), carrier,
                 child_field: child_field.clone(), child: child.clone(), element: element.as_ref().clone(),
                 receiver: destination, selector, index, rhs, value: written, transfer: *transfer,
             })

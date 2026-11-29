@@ -814,8 +814,12 @@ impl<'a> ScalarBuildValidation<'a> {
             return Some(owner.clone());
         }
         let facts = self.results.callable_point_facts(module, item, arm)?;
-        let lanes = projected_field_lanes(&self.prepared.project, facts.projected_array_accesses.values().map(|access| &access.field)
-            .chain(facts.indexed_owner_installs.values().map(|install| &install.outer_field)))?;
+        let mut fields = facts.projected_array_accesses.values().map(|access| &access.field)
+            .chain(facts.indexed_owner_installs.values().filter_map(|install| install.carrier.as_ref().map(|(_, field)| field)))
+            .peekable();
+        let lanes = if fields.peek().is_some() { projected_field_lanes(&self.prepared.project, fields)? }
+            else if !facts.indexed_owner_installs.is_empty() { BTreeMap::new() }
+            else { return None; };
         let extents = self.results.projected_array_extents(module, item, arm)?;
         if unit { extents.closed_owners(&lanes, HashMap::new()) }
         else { extents.closed_plain_scalar_owner(&lanes, scalar_calls) }

@@ -118,6 +118,7 @@ pub(crate) struct ClosedProjectedOwner {
     pub(crate) releases: Vec<ProjectedFieldLane>,
     pub(crate) returning: Option<EmittableProjectedReturn>,
     pub(crate) recover_standard_origin: bool,
+    pub(crate) indexed_plain_releases: BTreeMap<ReferenceBindingId, ScalarType>,
     pub(crate) detached_releases: BTreeMap<ProjectedFieldLane, ReferenceBindingId>,
     pub(crate) vacant_releases: BTreeSet<ProjectedFieldLane>,
 }
@@ -543,8 +544,9 @@ impl<'a> ProjectedExtents<'a> {
         let mut crossed_detaches = BTreeSet::new();
         let mut exact_detaches = BTreeSet::new();
         let mut indexed_installs = HashMap::new();
+        let mut indexed_plain_releases = BTreeMap::new();
         for (&point, receipt) in &self.facts.indexed_owner_installs {
-            if returning.is_some() || !lanes.contains_key(&receipt.outer_field)
+            if returning.is_some() || receipt.carrier.as_ref().is_some_and(|(_, field)| !lanes.contains_key(field))
                 || !neutral.insert(point) || !assign.insert(point) || !transfers.insert(receipt.transfer)
                 || indexed_installs.insert(receipt.receiver.0, EmittableIndexedOwnerInstall {
                     owner: receipt.owner.clone(), field: receipt.child_field.clone(),
@@ -552,14 +554,23 @@ impl<'a> ProjectedExtents<'a> {
                     rhs: receipt.value.0, selector: receipt.selector.0, index: receipt.index, replaced: false,
                 }).is_some()
             { return None; }
+            if receipt.carrier.is_none() {
+                let row = ScalarType::Struct(receipt.child_field.structure.clone());
+                if indexed_plain_releases.insert(receipt.owner.clone(), row.clone()).is_some_and(|prior| prior != row) {
+                    return None;
+                }
+            }
         }
         let anchors = self.facts.projected_array_accesses.values()
             .map(|access| (&access.field.structure, access.detached_from.as_ref().unwrap_or(&access.owner)))
             .chain(borrows.values().map(|loan| (&loan.field.structure, &loan.owner)))
-            .chain(self.facts.indexed_owner_installs.values().map(|receipt| (&receipt.outer_field.structure, &receipt.carrier)))
+            .chain(self.facts.indexed_owner_installs.values().filter_map(|receipt|
+                receipt.carrier.as_ref().map(|(owner, field)| (&field.structure, owner))))
             .chain(returning.as_ref().map(|output| (&output.field.structure, &output.source)))
             .collect::<BTreeSet<_>>();
-        let terminals = self.retirement_owners(exit, anchors)?;
+        let terminals = if !anchors.is_empty() { self.retirement_owners(exit, anchors)? }
+            else if !indexed_plain_releases.is_empty() { BTreeSet::new() }
+            else { return None; };
         let mut groups = BTreeMap::<_, Vec<_>>::new();
         for field in lanes.keys() {
             groups.entry(&field.structure).or_default().push(field);
@@ -593,11 +604,12 @@ impl<'a> ProjectedExtents<'a> {
         roots.sort_unstable();
         let transitions = self.closed_lineage(roots, &neutral, &mut crossed_births, &mut crossed_detaches)?;
         let (retirements, indexed_replacements, detached_releases, vacant_releases) =
-            self.verify_closed_owner_flow(&transitions, exit, &releases, &borrows, returning.as_ref())?;
+            self.verify_closed_owner_flow(&transitions, exit, &releases, &indexed_plain_releases, &borrows, returning.as_ref())?;
         for (&point, receipt) in &self.facts.indexed_owner_installs {
             indexed_installs.get_mut(&receipt.receiver.0)?.replaced = *indexed_replacements.get(&point)?;
         }
         let mut plain_types = HashMap::new();
+        plain_types.extend(indexed_plain_releases.iter());
         for receipt in self.facts.indexed_owner_installs.values() {
             if plain_types.insert(&receipt.child, &receipt.element).is_some_and(|prior| prior != &receipt.element) {
                 return None;
@@ -746,12 +758,13 @@ impl<'a> ProjectedExtents<'a> {
             }
         }
         Some(ClosedProjectedOwner { bindings, indexed_installs, replacements, accesses, borrows,
-            elements: lanes.clone(), releases, returning, recover_standard_origin, detached_releases, vacant_releases })
+            elements: lanes.clone(), releases, returning, recover_standard_origin, indexed_plain_releases, detached_releases, vacant_releases })
     }
 
     fn verify_closed_owner_flow<'b>(
         &'b self, transitions: &BTreeMap<CfgPointId, Vec<ProjectedOwnerTransition<'b>>>,
         release: CfgPointId, releases: &'b [ProjectedFieldLane],
+        indexed_plain_releases: &'b BTreeMap<ReferenceBindingId, ScalarType>,
         borrows: &'b HashMap<usize, EmittableProjectedBorrow>,
         returning: Option<&'b EmittableProjectedReturn>,
     ) -> Option<(BTreeMap<CfgPointId, bool>, BTreeMap<CfgPointId, bool>, BTreeMap<ProjectedFieldLane, ReferenceBindingId>,
@@ -908,6 +921,10 @@ impl<'a> ProjectedExtents<'a> {
                     if returning.is_some() && !live.transferred_result { return None; }
                     if !live.loans.is_empty() { return None; }
                     let leaving = leaving?;
+                    for owner in indexed_plain_releases.keys() {
+                        if !leaving.contains(owner) || !live.owners.remove(&(owner, None)) { return None; }
+                        live.children.remove(owner)?;
+                    }
                     for (owner, field) in releases {
                         let lane = (owner, Some(field));
                         if live.owners.remove(&lane) { continue; }

@@ -285,8 +285,7 @@ pub(super) struct StandardProjectedBirth {
 #[derive(Clone, Debug)]
 pub(super) struct IndexedOwnerInstall {
     pub(super) owner: super::ReferenceBindingId,
-    pub(super) carrier: super::ReferenceBindingId,
-    pub(super) outer_field: ScalarStructFieldId,
+    pub(super) carrier: Option<(super::ReferenceBindingId, ScalarStructFieldId)>,
     pub(super) child_field: ScalarStructFieldId,
     pub(super) child: super::ReferenceBindingId,
     pub(super) element: ScalarType,
