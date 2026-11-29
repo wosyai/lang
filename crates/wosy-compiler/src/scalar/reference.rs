@@ -4146,6 +4146,11 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 else { return None; };
             let lane = (target.binding.clone(), field.clone());
             if *rhs_point != rhs { return None; }
+            let known_carrier = |lane| self.proof_points.indexed_carrier_installs.values().rev()
+                .find_map(|(candidate, root)| (candidate == lane).then_some(root.as_ref()))
+                .unwrap_or_else(|| self.proof_points.indexed_carrier_roots.get(lane));
+            let was_indexed = known_carrier(&lane).is_some()
+                || self.proof_points.indexed_carrier_roots.contains_key(&lane);
             let read = self.cfg.points.get(rhs.0)?;
             let [moved] = read.successors.as_slice() else { return None; };
             let CfgPointKind::Move { owner, place, ty: ScalarType::RuntimeArray { .. } } =
@@ -4158,8 +4163,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     let [ReferencePlaceProjection::Field(ScalarFieldReference::Resolved(field))] =
                         source.projections.as_slice() else { return None; };
                     if source != place { return None; }
-                    let root = self.proof_points.indexed_carrier_roots.get(&(source.binding.clone(), field.clone()))?;
-                    return Some((lane, root.clone()));
+                    let root = known_carrier(&(source.binding.clone(), field.clone())).cloned();
+                    return (was_indexed || root.is_some()).then_some((lane, root));
                 }
                 _ => return None,
             };
@@ -4168,7 +4173,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 .or_else(|| self.proof_points.indexed_detached_roots.get(source)).unwrap_or(source);
             let populated = self.proof_points.indexed_owner_installs.values().any(|receipt| receipt.carrier.is_none()
                 && moves.get(&receipt.owner).map_or(&receipt.owner, |moved| &moved.root) == root);
-            populated.then(|| (lane, root.clone()))
+            (populated || was_indexed).then(|| (lane, populated.then(|| root.clone())))
         })();
         if let Some(candidate) = candidate { self.proof_points.indexed_carrier_installs.insert(install, candidate); }
     }
@@ -6960,8 +6965,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 if let CfgPointKind::Bind { binding: detached } = &self.cfg.points[bind.0].kind {
                     let key = (source.clone(), field.clone());
                     let candidate = self.proof_points.indexed_carrier_installs.values().rev()
-                        .find_map(|(lane, root)| (lane == &key).then_some(root))
-                        .or_else(|| self.proof_points.indexed_carrier_roots.get(&key));
+                        .find_map(|(lane, root)| (lane == &key).then_some(root.as_ref()))
+                        .unwrap_or_else(|| self.proof_points.indexed_carrier_roots.get(&key));
                     if let Some(root) = candidate {
                         self.proof_points.indexed_detached_roots.insert(detached.clone(), root.clone());
                     }

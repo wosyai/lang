@@ -883,7 +883,7 @@ impl<'a> ProjectedExtents<'a> {
         let mut successor = BTreeMap::new();
         let mut terminal_cache = BTreeMap::new();
         let wrapped: BTreeSet<_> = self.facts.indexed_carrier_roots.values()
-            .chain(self.facts.indexed_carrier_installs.values().map(|(_, root)| root)).collect();
+            .chain(self.facts.indexed_carrier_installs.values().filter_map(|(_, root)| root.as_ref())).collect();
         for (destination, receipt) in &self.facts.indexed_owner_moves {
             successor.entry(&receipt.source).and_modify(|entry| *entry = None).or_insert(Some(destination));
         }
@@ -1246,7 +1246,8 @@ impl<'a> ProjectedExtents<'a> {
                 T::FieldReplacement { owner, field, source, transfer, source_field: None, .. } => {
                     let carried = self.facts.indexed_carrier_roots.get(&((*owner).clone(), (*field).clone()));
                     let indexed = self.facts.indexed_carrier_installs.get(&assignment).is_some_and(|(lane, root)|
-                        &lane.0 == *owner && &lane.1 == *field && root == self.indexed_root(source));
+                        &lane.0 == *owner && &lane.1 == *field
+                        && root.as_ref().is_none_or(|root| root == self.indexed_root(source)));
                     if carried.is_some() && !indexed { return None; }
                     ((*source, None), None, *transfer, if indexed { Vacancy::IndexedMove } else { Vacancy::Unchanged })
                 }
@@ -1376,18 +1377,22 @@ impl<'a> ProjectedExtents<'a> {
                             if &checked_lane.0 != *owner || &checked_lane.1 != *field { return None; }
                             let incoming = if let Some(from_field) = source_field {
                                 let from = (*source, Some(*from_field));
-                                if from == lane || live.vacant.get(&from) != Some(&None)
-                                    || self.facts.indexed_carrier_roots.get(&((*source).clone(), (*from_field).clone())) != Some(nominal)
-                                { return None; }
-                                live.carried.remove(&from)?
+                                if from == lane || live.vacant.get(&from) != Some(&None) { return None; }
+                                let actual = live.carried.remove(&from);
+                                if actual.is_some() != nominal.is_some() { return None; }
+                                actual
                             } else {
-                                if nominal != self.indexed_root(source) { return None; }
+                                if nominal.as_ref().is_some_and(|root| root != self.indexed_root(source)) { return None; }
+                                let alias = live.aliases.remove(source);
+                                if nominal.is_none() && (alias.is_some() || live.children.contains_key(self.indexed_root(source))) {
+                                    return None;
+                                }
                                 live.standalone.remove(source);
-                                live.aliases.remove(source).unwrap_or(nominal)
+                                alias.or(nominal.as_ref())
                             };
                             if retire {
                                 if let Some(old) = live.carried.remove(&lane) {
-                                    if old == incoming || live.indexed_loans.iter().any(|issue|
+                                    if Some(old) == incoming || live.indexed_loans.iter().any(|issue|
                                         root_of(&live.aliases, &indexed_loans.borrows[&indexed_loans.issuances[issue]].owner) == old)
                                     { return None; }
                                     let mut inventory = BTreeMap::new();
@@ -1400,12 +1405,14 @@ impl<'a> ProjectedExtents<'a> {
                                 let previous = live.vacant.get(&lane).copied().flatten()?;
                                 if source_field.is_some() || previous != *source {
                                     if !live.owners.contains(&(previous, None))
-                                        || root_of(&live.aliases, previous) == incoming
+                                        || Some(root_of(&live.aliases, previous)) == incoming
                                         || live.standalone.insert(previous, field).is_some()
                                     { return None; }
                                 }
                             }
-                            if live.carried.insert(lane, incoming).is_some() { return None; }
+                            if let Some(root) = incoming {
+                                if live.carried.insert(lane, root).is_some() { return None; }
+                            }
                         } else if live.carried.contains_key(&lane)
                             || source_field.is_some_and(|field| live.carried.contains_key(&(*source, Some(field))))
                         {
