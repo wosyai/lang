@@ -524,6 +524,7 @@ pub struct DirectDependencyCheckTarget {
     pub project: ProjectContext,
     pub configuration: ProjectConfiguration,
     pub layout: TargetLayout,
+    pub opaque_artifact: bool,
     pub exports: Option<BTreeMap<String, String>>,
 }
 
@@ -684,7 +685,8 @@ impl ProjectConfiguration {
         let layout = artifact.target_layout()?;
         let exports = artifact.exports.clone();
         let git_checkout = self.git_package(dependency)?.map(|(_, checkout)| checkout.clone());
-        Ok(DirectDependencyCheckTarget { source_directory, git_checkout, project, configuration: child_configuration, layout, exports })
+        let opaque_artifact=child_configuration.builders.contains_key(&artifact.builder)||exports.is_some();
+        Ok(DirectDependencyCheckTarget { source_directory, git_checkout, project, configuration: child_configuration, layout, opaque_artifact, exports })
     }
 
     pub fn git_package(&self, name: &str) -> Result<Option<(&ResolvedPackage, &packages::GitDirectory)>, String> {

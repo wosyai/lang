@@ -276,7 +276,8 @@ fn prepare_target_from_manifest(
             ProjectContext::declared_package_source_root(manifest.as_table()).map_err(LoadError::PackageSourceRoot)?,
         ),
     };
-    prepare_configured_proof_scope(&project, configuration, layout, scope, selection, None, artifact.exports.as_ref())
+    let opaque_artifact=configuration.builders.contains_key(&artifact.builder)||artifact.exports.is_some();
+    prepare_configured_proof_scope(&project, configuration, layout, scope, selection, None, opaque_artifact, artifact.exports.as_ref())
 }
 
 pub(crate) fn check_target_with_dependencies(
@@ -420,7 +421,7 @@ fn prepare_resolved_dependency_primary(
 ) -> Result<PreparedConfiguredCheckReceipt, ConfiguredCheckLoadError> {
     prepare_configured_proof_scope(
         &selection.project, &selection.configuration, selection.layout, ScalarCheckerScope::CurrentPackage,
-        DormantSelection::DeclaredPackage(selection.source_directory.clone()), selection.git_checkout.as_ref(), selection.exports.as_ref(),
+        DormantSelection::DeclaredPackage(selection.source_directory.clone()), selection.git_checkout.as_ref(), selection.opaque_artifact, selection.exports.as_ref(),
     )
 }
 
@@ -428,6 +429,7 @@ fn prepare_configured_proof_scope(
     project: &ProjectContext, configuration: &ProjectConfiguration, layout: wosy_project::TargetLayout,
     scope: ScalarCheckerScope, selection: DormantSelection<'_>,
     checkout: Option<&wosy_project::packages::GitDirectory>,
+    opaque_artifact: bool,
     exports: Option<&BTreeMap<String, String>>,
 ) -> Result<PreparedConfiguredCheckReceipt, ConfiguredCheckLoadError> {
     use ConfiguredCheckLoadError as LoadError;
@@ -466,7 +468,11 @@ fn prepare_configured_proof_scope(
         loaded.declarations, loaded.proofs.into_values(), loaded.initialization_order,
         ScalarPreparationInputs { target_layout }, scope, dormant,
     ).and_then(|prepared| match selected_root.as_ref() {
-        Some(selected_root) => prepared.with_selected_opaque_artifact(selected_root, exports),
+        Some(selected_root) if opaque_artifact => prepared.with_selected_opaque_artifact(selected_root, exports),
+        // A source-only check may intentionally omit its build tool. No
+        // executable can enter through an opaque builder not in the selected
+        // configuration. Real builders remain opaque even with an empty map.
+        Some(_) => Ok(prepared),
         None => Err(ScalarOrderedCheckerOutcome::Unsupported),
     });
     Ok(PreparedConfiguredCheckReceipt { root: root.to_owned(), check, texts: loaded.texts })

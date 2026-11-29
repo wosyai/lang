@@ -851,18 +851,26 @@ fn check_cap_process_initializes_prepared_passive_float_array_but_refuses_unknow
             }
         }
         let source = project.0.join("src/main.w");
-        for change in [
-            format!("{binding} f64 sample = profile[0];"),
-            format!("{binding} f64[113] replica = profile;"),
-            "f64[2] profile = [0.5 + 0.25, 0.75];".to_owned(),
+        for (change,passive) in [
+            (format!("{binding} f64 sample = profile[0];"),false),
+            (format!("{binding} f64[113] replica = profile;"),true),
+            ("f64[2] profile = [0.5 + 0.25, 0.75];".to_owned(),false),
         ] {
             fs::write(&source, format!("%%start {change} {authored} %%end")).unwrap();
             for mode in [&[][..], &["--all-errors"][..]] {
                 let mut flags = vec!["--main-flow-only"];
                 flags.extend(mode);
-                assert_terminal(&project.run(&flags), 2, b"",
-                    b"wosy: check: unsupported analysis; no result published\n");
-                assert!(!project.output().exists());
+                if passive {
+                    // Exact passive copies do not consume the initializers;
+                    // check must still reach the following authored failure.
+                    assert_terminal(&project.run(&flags),13,b"reachable",b"[reachable]");
+                    assert_eq!(fs::read(project.output().join("selected.txt")).unwrap(),b"reachable");
+                    project.clear();
+                } else {
+                    assert_terminal(&project.run(&flags),2,b"",
+                        b"wosy: check: unsupported analysis; no result published\n");
+                    assert!(!project.output().exists());
+                }
             }
         }
     }
@@ -889,20 +897,28 @@ fn check_cap_process_initializes_exact_passive_part_and_nested_literals() {
             }
         }
         let source = project.0.join("src/main.w");
-        for change in [
-            format!("Part empty={literal}; Part replica=empty;"),
-            format!("Part empty={literal}; i32 barrier=0; Part[1] row=[empty];"),
-            format!("Part empty={literal}; core.require(true, {{ .stdout = \"\"; .stderr = \"\"; .code = 0; .files = []; }}); Part[1] row=[empty];"),
-            format!("Part empty={literal}; f32 sample=empty.x;"),
-            format!("Part empty={};", literal.replace(".taper=1.0;", ".taper=0.75+0.25;")),
+        for (change,passive) in [
+            (format!("Part empty={literal}; Part replica=empty;"),true),
+            (format!("Part empty={literal}; i32 barrier=0; Part[1] row=[empty];"),true),
+            (format!("Part empty={literal}; core.require(true, {{ .stdout = \"\"; .stderr = \"\"; .code = 0; .files = []; }}); Part[1] row=[empty];"),false),
+            (format!("Part empty={literal}; f32 sample=empty.x;"),false),
+            (format!("Part empty={};", literal.replace(".taper=1.0;", ".taper=0.75+0.25;")),false),
         ] {
             fs::write(&source, format!("%%start {declaration} {change} {authored} %%end")).unwrap();
             for mode in [&[][..], &["--all-errors"][..]] {
                 let mut flags = vec!["--main-flow-only"];
                 flags.extend(mode);
-                assert_terminal(&project.run(&flags), 2, b"",
-                    b"wosy: check: unsupported analysis; no result published\n");
-                assert!(!project.output().exists());
+                if passive {
+                    // Exact passive copies do not consume the initializers;
+                    // check must still reach the following authored failure.
+                    assert_terminal(&project.run(&flags),13,b"reachable",b"[reachable]");
+                    assert_eq!(fs::read(project.output().join("selected.txt")).unwrap(),b"reachable");
+                    project.clear();
+                } else {
+                    assert_terminal(&project.run(&flags),2,b"",
+                        b"wosy: check: unsupported analysis; no result published\n");
+                    assert!(!project.output().exists());
+                }
             }
         }
     }
@@ -915,6 +931,29 @@ args = []
 toolchain_identity = "opaque-check-fixture"
 "#;
 const DEV_EXPORTS: &str = "[targets.app.artifacts.main.profiles.dev.exports]\n";
+
+#[test]
+fn configured_source_only_check_does_not_invent_an_external_builder() {
+    let text=r#"%%start
+        i32 fixed=7; i32 current=1;
+        i32() assemble=fn {
+            current=3;
+            core.require(fixed+current==10,{.stdout="invalid";.stderr="";.code=27;.files=[];});
+            current
+        };
+    %%end"#;
+    for layout in ["native","wasm-wasip1"] {
+        let fixture=Fixture::new();
+        for (addition,expected) in [("",0),(OPAQUE_CHECK_BUILDER,2)] {
+            fixture.package("",layout,"dev",addition,text);
+            for choice in [vec!["--declared-package"],vec!["--declared-package","--all-errors"]] {
+                let output=fixture.run(&choice);
+                assert_eq!(output.status.code(),Some(expected),"{layout} {addition}: {output:?}");
+                assert!(output.stdout.is_empty(),"{output:?}");
+            }
+        }
+    }
+}
 
 #[test]
 fn check_configured_opaque_builder_does_not_infer_no_escape_from_missing_exports() {
