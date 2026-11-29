@@ -22895,3 +22895,41 @@ define i64 @wosy_indexed_child_view(i64 %rows, i64 %count, i64 %sibling, i64 %in
         }
     }
 }
+
+#[test]
+fn deeply_nested_short_circuit_analysis_preserves_the_bypass_and_operand_order() {
+    let condition = format!("head{} && tail", " && head".repeat(90));
+    let text = format!("%%start
+bool(bool,bool) ready = fn(head,tail) {{ {condition} }};
+ready(true,false);
+%%end");
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let source = SourceIdentity::new("project".into(), "package".into(), "src/deep-binary-bypass.w".into(), "r1".into());
+        let parsed = parse_source(source.clone(), text.clone(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = crate::prepare_scalar_project_with_access(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+            vec![source.clone()], ScalarPreparationInputs { target_layout: layout },
+            Some(wosy_stdlib_source::CheckedAccessComponent::linked()))
+            .unwrap_or_else(|failure| panic!("{:?}", failure.into_ordered_diagnostics()));
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        let ir = emit_scalar_build_project_llvm(&build).unwrap().to_text();
+        let run = project_function_name(&source, "ready");
+        let caller = self_tail_test_body(&ir, "i1", &run);
+        assert_eq!(caller.matches("phi i1").count(), 91, "{caller}");
+        if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
+            let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+            let adapter = format!(r#"
+define i64 @wosy_deep_bypass(i64 %head, i64 %tail) {{
+    %left = icmp ne i64 %head, 0
+    %right = icmp ne i64 %tail, 0
+    %value = call i1 @{run}(i1 %left, i1 %right)
+    %observed = zext i1 %value to i64
+    ret i64 %observed
+}}
+"#);
+            write_projected_owner_qualification(out, target, "deep-short-circuit", &ir, &adapter);
+        }
+    }
+}

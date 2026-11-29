@@ -1953,104 +1953,110 @@ impl<'a> ReferenceFlowBuilder<'a> {
         &mut self,
         expression: &ScalarExpression,
         scope: ReferenceScopeId,
-        ordinal: OccurrenceOrdinal,
-    ) -> Result<ReferenceValue, ReferenceAnalysisError> {
-        let ScalarExpression::Binary { operator, left, right, .. } = expression else {
-            unreachable!("only binary expressions use the binary evaluator");
-        };
-        let span = expression_span(expression);
-        if !matches!(operator, BinaryOperator::And | BinaryOperator::Or) {
-            return self.evaluate_eager_binary_tree(expression, scope, ordinal);
-        }
-        let calls = self.call_sites;
-        let region = &calls.short_circuits[&ordinal];
-        let guarded_short_circuit = if let Some((owner, present_on_true)) = self.guarded_fallible_binding(left, region.left)? {
-            self.local_borrow = None;
-            let left_end = self.point(CfgPointKind::Evaluate(left.as_ref().clone()),
-                expression_span(left), scope, BTreeSet::new());
-            self.aggregate_result.conditional_input_barriers.insert(left_end);
-            let branch = self.point(CfgPointKind::Branch { condition: left.as_ref().clone() },
-                expression_span(left), scope, BTreeSet::new());
-            let incoming_checked = self.checked.clone();
-            self.expression(right, scope, region.right)?;
-            self.checked.extend(incoming_checked);
-            // Both paths meet at Boolean evaluation; provisional origins
-            // from the evaluated operand cannot stand for the bypass.
-            self.origins.clear();
-            Some((branch, region.left, owner, present_on_true))
-        } else {
-            self.expression(left, scope, region.left)?;
-            // Keep other historical scalar short circuits out of the
-            // exact aggregate branch/producer proof.
-            if let Some(left_end) = self.cursor {
-                self.aggregate_result.conditional_input_barriers.insert(left_end);
-            }
-            self.expression(right, scope, region.right)?;
-            None
-        };
-        let point = self.point(
-            CfgPointKind::Evaluate(expression.clone()),
-            span,
-            scope,
-            BTreeSet::new(),
-        );
-        if let Some((branch, condition, binding, present_on_true)) = guarded_short_circuit {
-            let edges = &mut self.cfg.points[branch.0].successors;
-            let [rhs] = edges.as_slice() else {
-                return Err(self.missing_context(span, ReferenceAnalysisErrorReason::UnsupportedFallibleAllocationAccess));
-            };
-            let entries = if *operator == BinaryOperator::And { [*rhs, point] } else { [point, *rhs] };
-            edges.clear();
-            edges.extend(entries);
-            let rhs_on_true = *operator == BinaryOperator::And;
-            if present_on_true == rhs_on_true {
-                // && can be true only after true-left; || can be false
-                // only after false-left. Neither converse is true.
-                self.short_circuit_presence = Some((ordinal, binding.clone(), rhs_on_true));
-            }
-            self.proof_points.record_guarded_allocation(branch, condition, binding, entries, present_on_true);
-        }
-        Ok(ReferenceValue::Other)
-    }
-
-    fn evaluate_eager_binary_tree(
-        &mut self,
-        expression: &ScalarExpression,
-        scope: ReferenceScopeId,
         root: OccurrenceOrdinal,
     ) -> Result<ReferenceValue, ReferenceAnalysisError> {
+        struct GuardedShortCircuit {
+            branch: CfgPointId,
+            condition: OccurrenceOrdinal,
+            binding: ReferenceBindingId,
+            present_on_true: bool,
+            incoming_checked: HashSet<ReferenceBindingId>,
+        }
         enum Task<'a> {
             Visit(&'a ScalarExpression, OccurrenceOrdinal),
             ReadRight(&'a ScalarExpression, OccurrenceOrdinal),
             Finish(&'a ScalarExpression, OccurrenceOrdinal, CfgPointId),
+            LazyRight(&'a ScalarExpression, OccurrenceOrdinal),
+            FinishLazy(&'a ScalarExpression, OccurrenceOrdinal, Option<Box<GuardedShortCircuit>>),
         }
+        let calls = self.call_sites;
         let mut work = vec![Task::Visit(expression, root)];
         while let Some(next) = work.pop() {
-            match next {
+            let finished = match next {
                 Task::Visit(expression, ordinal) => {
-                    if let ScalarExpression::Binary { operator, left, .. } = expression {
-                        if !matches!(operator, BinaryOperator::And | BinaryOperator::Or) {
+                    if let ScalarExpression::Binary { operator, left, right, .. } = expression {
+                        if matches!(operator, BinaryOperator::And | BinaryOperator::Or) {
+                            let region = &calls.short_circuits[&ordinal];
+                            if let Some((binding, present_on_true)) = self.guarded_fallible_binding(left, region.left)? {
+                                self.local_borrow = None;
+                                let left_end = self.point(CfgPointKind::Evaluate(left.as_ref().clone()),
+                                    expression_span(left), scope, BTreeSet::new());
+                                self.aggregate_result.conditional_input_barriers.insert(left_end);
+                                let branch = self.point(CfgPointKind::Branch { condition: left.as_ref().clone() },
+                                    expression_span(left), scope, BTreeSet::new());
+                                work.push(Task::FinishLazy(expression, ordinal, Some(Box::new(GuardedShortCircuit {
+                                    branch, condition: region.left, binding, present_on_true,
+                                    incoming_checked: self.checked.clone(),
+                                }))));
+                                work.push(Task::Visit(right, region.right));
+                            } else {
+                                work.push(Task::LazyRight(expression, ordinal));
+                                work.push(Task::Visit(left, region.left));
+                            }
+                        } else {
                             let lhs = self.expression_ordinal(OccurrenceParent::Expression(ordinal), OccurrenceEdge::BinaryLeft);
                             work.push(Task::ReadRight(expression, ordinal));
                             work.push(Task::Visit(left, lhs));
-                            continue;
                         }
+                    } else {
+                        self.expression(expression, scope, ordinal)?;
                     }
-                    self.expression(expression, scope, ordinal)?;
+                    None
                 }
                 Task::ReadRight(expression, ordinal) => {
                     let ScalarExpression::Binary { right, .. } = expression else { unreachable!() };
                     let rhs = self.expression_ordinal(OccurrenceParent::Expression(ordinal), OccurrenceEdge::BinaryRight);
                     work.push(Task::Finish(expression, ordinal, self.cursor.expect("evaluated left scalar operand")));
                     work.push(Task::Visit(right, rhs));
+                    None
                 }
-                Task::Finish(expression, ordinal, left_point) => {
-                    let point = self.finish_eager_binary(expression, scope, ordinal, left_point)?;
-                    // The outer expression wrapper will record the root;
-                    // each internal node replaces exactly one old wrapper.
-                    if self.capture_call_points && ordinal != root {
-                        self.proof_points.evaluations.insert(ordinal, point);
+                Task::LazyRight(expression, ordinal) => {
+                    let ScalarExpression::Binary { right, .. } = expression else { unreachable!() };
+                    // Preserve the existing aggregate barrier immediately
+                    // after the left side and before evaluating the right.
+                    if let Some(left_end) = self.cursor {
+                        self.aggregate_result.conditional_input_barriers.insert(left_end);
                     }
+                    work.push(Task::FinishLazy(expression, ordinal, None));
+                    work.push(Task::Visit(right, calls.short_circuits[&ordinal].right));
+                    None
+                }
+                Task::Finish(expression, ordinal, left_point) =>
+                    Some((ordinal, self.finish_eager_binary(expression, scope, ordinal, left_point)?)),
+                Task::FinishLazy(expression, ordinal, guarded) => {
+                    let ScalarExpression::Binary { operator, .. } = expression else { unreachable!() };
+                    let guarded = guarded.map(|guarded| {
+                        let GuardedShortCircuit { branch, condition, binding, present_on_true, incoming_checked } = *guarded;
+                        self.checked.extend(incoming_checked);
+                        // Facts from the evaluated right are not facts on the bypass.
+                        self.origins.clear();
+                        (branch, condition, binding, present_on_true)
+                    });
+                    let span = expression_span(expression);
+                    let point = self.point(CfgPointKind::Evaluate(expression.clone()), span, scope, BTreeSet::new());
+                    if let Some((branch, condition, binding, present_on_true)) = guarded {
+                        let edges = &mut self.cfg.points[branch.0].successors;
+                        let [rhs] = edges.as_slice() else {
+                            return Err(self.missing_context(span, ReferenceAnalysisErrorReason::UnsupportedFallibleAllocationAccess));
+                        };
+                        let rhs_on_true = *operator == BinaryOperator::And;
+                        let entries = if rhs_on_true { [*rhs, point] } else { [point, *rhs] };
+                        edges.clear();
+                        edges.extend(entries);
+                        if present_on_true == rhs_on_true {
+                            // Only the edge that evaluated the right inherits this test.
+                            self.short_circuit_presence = Some((ordinal, binding.clone(), rhs_on_true));
+                        }
+                        self.proof_points.record_guarded_allocation(branch, condition, binding, entries, present_on_true);
+                    }
+                    Some((ordinal, point))
+                }
+            };
+            // The outer expression wrapper records the root. No binary node
+            // produces a lexical ReadPlace, so internal nodes need only this receipt.
+            if self.capture_call_points {
+                if let Some((ordinal, point)) = finished.filter(|(ordinal, _)| *ordinal != root) {
+                    self.proof_points.evaluations.insert(ordinal, point);
                 }
             }
         }
