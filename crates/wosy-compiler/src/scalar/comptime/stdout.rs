@@ -906,22 +906,25 @@ mod continuation_tests {
     #[ignore = "qualifies native WASI tools and retained compiler continuation, not default routing"]
     fn real_deep_nominal_wasi_value_compiles_then_resumes_the_ordinary_artifact() {
         use std::{fmt::Write as _, fs, process::Command, time::{SystemTime, UNIX_EPOCH}};
-        const DEPTH: usize = 72;
+        let depth = std::env::var("WOSY_TEST_NOMINAL_DEPTH").ok()
+            .map(|text| text.parse::<usize>().expect("fixture nominal depth")).unwrap_or(72);
+        let wire = format!("{}7{}\n", "[".repeat(depth), "]".repeat(depth));
+        eprintln!("validated nominal fixture depth: {depth}, wire bytes: {}", wire.len());
         let mut source = "%%start\nstruct copy Level0 { u32 value; }\n".to_owned();
-        for index in 1..DEPTH {
+        for index in 1..depth {
             writeln!(source, "struct copy Level{index} {{ Level{} next; }}", index - 1).unwrap();
         }
-        writeln!(source, "Level{} result = comptime solve {{", DEPTH - 1).unwrap();
+        writeln!(source, "Level{} result = comptime solve {{", depth - 1).unwrap();
         source.push_str("u32 seed = 7;\nLevel0 layer0 = { .value = seed ^ 0; };\n");
-        for index in 1..DEPTH {
+        for index in 1..depth {
             writeln!(source, "Level{index} layer{index} = {{ .next = layer{}; }};", index - 1).unwrap();
         }
-        writeln!(source, "layer{}\n}};\n%%end", DEPTH - 1).unwrap();
+        writeln!(source, "layer{}\n}};\n%%end", depth - 1).unwrap();
 
         let fresh = authored(source);
         let order = vec![fresh.result().source.clone()];
         let owner = prepare_wasip1_comptime_continuation(
-            vec![(fresh, Vec::new())], order, "solve", 1 << 20, 256,
+            vec![(fresh, Vec::new())], order, "solve", 1 << 20, wire.len(),
         ).expect("authored selected deep WASI evaluator");
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         struct Temp(std::path::PathBuf);
@@ -939,11 +942,10 @@ mod continuation_tests {
         assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
         let exit = Command::new("wasmtime").args(["run", "-C", "cache=n"]).arg(&module).output().unwrap();
         assert!(exit.status.success(), "{}", String::from_utf8_lossy(&exit.stderr));
-        assert_eq!(exit.stdout, format!("{}7{}\n", "[".repeat(DEPTH), "]".repeat(DEPTH)).as_bytes());
+        assert_eq!(exit.stdout, wire.as_bytes());
         eprintln!("actual guest passed; start held readback and ordinary compilation");
-        let value = RetainedFixtureCompletion::capture_successful_fixture(owner, &exit.stdout).expect("typed guest readback");
+        let value = owner.evaluator().output().parse_stdout(&exit.stdout, wire.len()).expect("typed guest readback");
         eprintln!("typed guest readback passed; start ordinary compilation");
-        let RetainedFixtureCompletion { owner, value } = value;
         let declarations = owner.sources.into_iter().enumerate().map(|(index, (fresh, namespaces))| {
             let embedding = (index == 0).then_some(EmbeddedComptimeExpression {
                 site: &owner.occurrence.site, expression: &owner.occurrence.initializer, value: &value,

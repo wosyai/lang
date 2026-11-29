@@ -1078,6 +1078,44 @@ impl<'a> Binder<'a, '_> {
         edge: Edge,
         expression: &'a ScalarExpression,
     ) -> Result<(), String> {
+        // This borrowed walk replays canonical facts before LLVM lowering.
+        // Aggregate nodes can be arbitrarily deeply nested independently of
+        // the authored code that produced them.
+        type Visit<'a> = (Parent, Edge, &'a ScalarExpression);
+        fn schedule<'a>(node: &'a ScalarExpression, ordinal: OccurrenceOrdinal, pending: &mut Vec<Visit<'a>>) -> bool {
+            let parent = Parent::Expression(ordinal);
+            match node {
+                ScalarExpression::StructLiteral { fields, .. } => {
+                    pending.extend(fields.iter().enumerate().rev().map(|(index, field)|
+                        (parent, Edge::AggregateField(index), &field.value)));
+                    true
+                }
+                ScalarExpression::ArrayLiteral { elements, .. } => {
+                    pending.extend(elements.iter().enumerate().rev().map(|(index, child)|
+                        (parent, Edge::AggregateElement(index), child)));
+                    true
+                }
+                _ => false,
+            }
+        }
+        let ordinal = self.expression_head(parent, edge, expression)?;
+        if !matches!(expression, ScalarExpression::StructLiteral { .. } | ScalarExpression::ArrayLiteral { .. }) {
+            return self.expression_children(ordinal, expression);
+        }
+        let mut pending = Vec::new();
+        schedule(expression, ordinal, &mut pending);
+        while let Some((parent, edge, child)) = pending.pop() {
+            let child_ordinal = self.expression_head(parent, edge, child)?;
+            if !schedule(child, child_ordinal, &mut pending) {
+                self.expression_children(child_ordinal, child)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn expression_head(
+        &mut self, parent: Parent, edge: Edge, expression: &'a ScalarExpression,
+    ) -> Result<OccurrenceOrdinal, String> {
         let Some(&Node::Expression(ordinal)) = self.structure.edges.get(&(parent, edge)) else {
             return Err(self.invalid_edge(parent, edge));
         };
@@ -1096,6 +1134,12 @@ impl<'a> Binder<'a, '_> {
         if let Some(bind_type) = &mut self.bind_type {
             bind_type(ordinal, expression);
         }
+        Ok(ordinal)
+    }
+
+    fn expression_children(
+        &mut self, ordinal: OccurrenceOrdinal, expression: &'a ScalarExpression,
+    ) -> Result<(), String> {
         let parent = Parent::Expression(ordinal);
         match expression {
             ScalarExpression::Call { arguments, .. } => {
@@ -1139,16 +1183,8 @@ impl<'a> Binder<'a, '_> {
             | ScalarExpression::IndexedRead { place, .. } => {
                 self.place(parent, Edge::ExpressionPlace, place)?;
             }
-            ScalarExpression::StructLiteral { fields, .. } => {
-                for (index, field) in fields.iter().enumerate() {
-                    self.expression(parent, Edge::AggregateField(index), &field.value)?;
-                }
-            }
-            ScalarExpression::ArrayLiteral { elements, .. } => {
-                for (index, element) in elements.iter().enumerate() {
-                    self.expression(parent, Edge::AggregateElement(index), element)?;
-                }
-            }
+            ScalarExpression::StructLiteral { .. } | ScalarExpression::ArrayLiteral { .. } =>
+                unreachable!("aggregate children use the canonical worklist"),
             ScalarExpression::Member { .. } => (self.bind_call)(ordinal, expression)?,
             ScalarExpression::Name { .. }
             | ScalarExpression::Integer { .. }

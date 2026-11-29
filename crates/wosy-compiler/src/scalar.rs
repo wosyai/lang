@@ -1789,7 +1789,7 @@ pub enum UnaryOperator {
     Negate,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub enum ScalarExpression {
     Name {
         name: String,
@@ -1896,6 +1896,152 @@ pub enum ScalarExpression {
         span: ByteSpan,
     },
     Block(ScalarBlock),
+}
+
+
+// Cloning a closed typed record is a linear worklist. Leaves retain their
+// ordinary Clone semantics; each shared field spelling stays shared.
+impl Clone for ScalarExpression {
+    fn clone(&self) -> Self {
+        match self {
+            Self::StructLiteral { .. } | Self::ArrayLiteral { .. } => self.clone_aggregate(),
+            Self::Name { name, span } => Self::Name {
+                name: name.clone(),
+                span: span.clone(),
+            },
+            Self::Member { receiver, name, enum_tag, receiver_span, name_span, span } => Self::Member {
+                receiver: receiver.clone(),
+                name: name.clone(),
+                enum_tag: enum_tag.clone(),
+                receiver_span: receiver_span.clone(),
+                name_span: name_span.clone(),
+                span: span.clone(),
+            },
+            Self::ValueField { receiver, name, name_span, span } => Self::ValueField {
+                receiver: receiver.clone(),
+                name: name.clone(),
+                name_span: name_span.clone(),
+                span: span.clone(),
+            },
+            Self::Integer { value, span } => Self::Integer {
+                value: value.clone(),
+                span: span.clone(),
+            },
+            Self::InvalidInteger { span, error_span } => Self::InvalidInteger {
+                span: span.clone(),
+                error_span: error_span.clone(),
+            },
+            Self::Float { value, spelling, span } => Self::Float {
+                value: value.clone(),
+                spelling: spelling.clone(),
+                span: span.clone(),
+            },
+            Self::InvalidFloat { span } => Self::InvalidFloat {
+                span: span.clone(),
+            },
+            Self::Boolean { value, span } => Self::Boolean {
+                value: value.clone(),
+                span: span.clone(),
+            },
+            Self::Char { value, spelling, span } => Self::Char {
+                value: value.clone(),
+                spelling: spelling.clone(),
+                span: span.clone(),
+            },
+            Self::Utf8 { value, span } => Self::Utf8 {
+                value: value.clone(),
+                span: span.clone(),
+            },
+            Self::RawAddress { place, span } => Self::RawAddress {
+                place: place.clone(),
+                span: span.clone(),
+            },
+            Self::CheckedAddress { mutability, place, span } => Self::CheckedAddress {
+                mutability: mutability.clone(),
+                place: place.clone(),
+                span: span.clone(),
+            },
+            Self::Dereference { place, span } => Self::Dereference {
+                place: place.clone(),
+                span: span.clone(),
+            },
+            Self::IndexedRead { place, span } => Self::IndexedRead {
+                place: place.clone(),
+                span: span.clone(),
+            },
+            Self::Binary { operator, left, right, span } => Self::Binary {
+                operator: operator.clone(),
+                left: left.clone(),
+                right: right.clone(),
+                span: span.clone(),
+            },
+            Self::Unary { operator, operand, span } => Self::Unary {
+                operator: operator.clone(),
+                operand: operand.clone(),
+                span: span.clone(),
+            },
+            Self::Call { receiver, name, receiver_span, name_span, type_arguments, arguments, overload_selection, span } => Self::Call {
+                receiver: receiver.clone(),
+                name: name.clone(),
+                receiver_span: receiver_span.clone(),
+                name_span: name_span.clone(),
+                type_arguments: type_arguments.clone(),
+                arguments: arguments.clone(),
+                overload_selection: overload_selection.clone(),
+                span: span.clone(),
+            },
+            Self::If { condition, then_branch, else_branch, span } => Self::If {
+                condition: condition.clone(),
+                then_branch: then_branch.clone(),
+                else_branch: else_branch.clone(),
+                span: span.clone(),
+            },
+            Self::UnitIf { condition, then_branch, span } => Self::UnitIf {
+                condition: condition.clone(),
+                then_branch: then_branch.clone(),
+                span: span.clone(),
+            },
+            Self::Block(block) => Self::Block(block.clone()),
+        }
+    }
+}
+
+impl ScalarExpression {
+    fn clone_aggregate(&self) -> Self {
+        enum Task<'a> {
+            Visit(&'a ScalarExpression),
+            Array(ByteSpan, usize),
+            Structure(ByteSpan, &'a [ScalarStructLiteralField]),
+        }
+        let mut tasks = vec![Task::Visit(self)];
+        let mut results = Vec::new();
+        while let Some(task) = tasks.pop() {
+            match task {
+                Task::Visit(Self::ArrayLiteral { elements, span }) => {
+                    tasks.push(Task::Array(*span, elements.len()));
+                    tasks.extend(elements.iter().rev().map(Task::Visit));
+                }
+                Task::Visit(Self::StructLiteral { fields, span }) => {
+                    tasks.push(Task::Structure(*span, fields));
+                    tasks.extend(fields.iter().rev().map(|field| Task::Visit(&field.value)));
+                }
+                Task::Visit(leaf) => results.push(leaf.clone()),
+                Task::Array(span, count) => {
+                    let elements = results.split_off(results.len() - count);
+                    results.push(Self::ArrayLiteral { elements, span });
+                }
+                Task::Structure(span, definition) => {
+                    let start = results.len() - definition.len();
+                    let fields = definition.iter().zip(results.drain(start..)).map(|(field, value)| {
+                        ScalarStructLiteralField { name: Arc::clone(&field.name), name_span: field.name_span,
+                            span: field.span, value }
+                    }).collect();
+                    results.push(Self::StructLiteral { fields, span });
+                }
+            }
+        }
+        results.pop().expect("one cloned aggregate")
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

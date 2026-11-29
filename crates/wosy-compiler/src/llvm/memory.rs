@@ -706,45 +706,18 @@ pub(super) fn struct_member_place<'ctx, 'module>(
     }))
 }
 
+enum Literal<'a> {
+    Struct(&'a [crate::ScalarStructLiteralField]),
+    Array(&'a [ScalarExpression]),
+}
+
 pub(super) fn emit_struct_literal<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
-    expected: &crate::ScalarType,
+    expected: &ScalarType,
     fields: &[crate::ScalarStructLiteralField],
 ) -> Result<EmitValue<'ctx>, String> {
-    let crate::ScalarType::Struct(id) = expected else {
-        return Err("struct literal requires a resolved struct type".to_owned());
-    };
-    let structure = structure(state.structs, id.clone())?;
-    let (storage, alignment) =
-        storage_type_and_alignment(context, expected, state.layouts, state.target_layout)?;
-    let destination = entry_alloca(state, storage, "struct_literal")?;
-    align_storage_alloca(destination, alignment)?;
-    let mut values = BTreeMap::new();
-    for field in &structure.fields {
-        values.entry(field.name.as_str()).or_insert((&field.ty, None));
-    }
-    for field in fields {
-        let (ty, value) = values
-            .get_mut(field.name.as_ref())
-            .expect("validated struct field");
-        *value = Some(emit_typed_expression(context, state, &field.value, ty)?);
-    }
-    for field in &structure.fields {
-        let value = values
-            .get_mut(field.name.as_str())
-            .and_then(|(_, value)| value.take())
-            .ok_or_else(|| format!("missing LLVM struct literal field {}", field.name))?;
-        let offset = state
-            .layouts
-            .field(&field.id)
-            .and_then(|result| result.offset)
-            .ok_or_else(|| format!("LLVM struct field {} has no valid offset", field.id.index))?;
-        let pointer =
-            byte_layout_field_pointer(context, state, destination, offset, field.name.as_str())?;
-        store_value(context, state, pointer, &field.ty, value)?;
-    }
-    Ok(EmitValue::Basic(destination.into()))
+    emit_aggregate_literal(context, state, expected, Literal::Struct(fields))
 }
 
 pub(super) fn emit_array_literal<'ctx, 'module>(
@@ -753,36 +726,134 @@ pub(super) fn emit_array_literal<'ctx, 'module>(
     expected: &ScalarType,
     elements: &[ScalarExpression],
 ) -> Result<EmitValue<'ctx>, String> {
-    let ScalarType::Array {
-        element, length, ..
-    } = expected
-    else {
-        return Err("array literal requires a resolved fixed array type".to_owned());
-    };
-    if elements.len() as u64 != *length {
-        return Err("array literal element count does not match fixed array length".to_owned());
+    emit_aggregate_literal(context, state, expected, Literal::Array(elements))
+}
+
+fn emit_aggregate_literal<'a, 'ctx, 'module: 'a>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    expected: &'a ScalarType,
+    root: Literal<'a>,
+) -> Result<EmitValue<'ctx>, String> {
+    struct StructFrame<'a, 'ctx> {
+        destination: PointerValue<'ctx>,
+        authored: std::slice::Iter<'a, crate::ScalarStructLiteralField>,
+        declared: &'a [crate::ScalarStructField],
+        indices: BTreeMap<&'a str, usize>,
+        values: Vec<Option<EmitValue<'ctx>>>,
     }
-    let (storage, alignment) =
-        storage_type_and_alignment(context, expected, state.layouts, state.target_layout)?;
-    let destination = entry_alloca(state, storage, "array_literal")?;
-    align_storage_alloca(destination, alignment)?;
-    for (index, expression) in elements.iter().enumerate() {
-        let pointer = unsafe {
-            state.builder.build_in_bounds_gep(
-                storage,
-                destination,
-                &[
-                    context.i32_type().const_zero(),
-                    context.i32_type().const_int(index as u64, false),
-                ],
-                "array_element",
-            )
+    struct ArrayFrame<'a, 'ctx> {
+        destination: PointerValue<'ctx>,
+        storage: BasicTypeEnum<'ctx>,
+        elements: std::iter::Enumerate<std::slice::Iter<'a, ScalarExpression>>,
+        element_type: &'a ScalarType,
+    }
+    enum Task<'a, 'ctx> {
+        Begin(Literal<'a>, &'a ScalarType),
+        Eval(&'a ScalarExpression, &'a ScalarType),
+        NextField(StructFrame<'a, 'ctx>),
+        FieldValue(StructFrame<'a, 'ctx>, usize),
+        NextElement(ArrayFrame<'a, 'ctx>),
+        ElementValue(ArrayFrame<'a, 'ctx>, PointerValue<'ctx>),
+    }
+    let mut work = vec![Task::Begin(root, expected)];
+    let mut value = None;
+    // Preserve original behavior: evaluate each field in authored order,
+    // write struct storage in declaration order, and store each array
+    // element immediately after its evaluation. No aggregate-sized copy
+    // is added merely to flatten the host traversal.
+    while let Some(job) = work.pop() {
+        match job {
+            Task::Begin(literal, expected) => {
+                match literal {
+                    Literal::Struct(fields) => {
+                        let ScalarType::Struct(id) = expected else {
+                            return Err("struct literal requires a resolved struct type".to_owned());
+                        };
+                        let declared = &structure(state.structs, id.clone())?.fields;
+                        let (storage, alignment) =
+                            storage_type_and_alignment(context, expected, state.layouts, state.target_layout)?;
+                        let destination = entry_alloca(state, storage, "struct_literal")?;
+                        align_storage_alloca(destination, alignment)?;
+                        let mut indices = BTreeMap::new();
+                        for (index, field) in declared.iter().enumerate() {
+                            indices.entry(field.name.as_str()).or_insert(index);
+                        }
+                        let mut values = Vec::with_capacity(declared.len());
+                        values.resize_with(declared.len(), || None);
+                        work.push(Task::NextField(StructFrame {
+                            destination, authored: fields.iter(), declared, indices, values,
+                        }));
+                    }
+                    Literal::Array(elements) => {
+                        let ScalarType::Array { element, length, .. } = expected else {
+                            return Err("array literal requires a resolved fixed array type".to_owned());
+                        };
+                        if elements.len() as u64 != *length {
+                            return Err("array literal element count does not match fixed array length".to_owned());
+                        }
+                        let (storage, alignment) =
+                            storage_type_and_alignment(context, expected, state.layouts, state.target_layout)?;
+                        let destination = entry_alloca(state, storage, "array_literal")?;
+                        align_storage_alloca(destination, alignment)?;
+                        work.push(Task::NextElement(ArrayFrame {
+                            destination, storage, elements: elements.iter().enumerate(), element_type: element,
+                        }));
+                    }
+                }
+            }
+            Task::Eval(ScalarExpression::StructLiteral { fields, .. }, ty @ ScalarType::Struct(_)) =>
+                work.push(Task::Begin(Literal::Struct(fields), ty)),
+            Task::Eval(ScalarExpression::ArrayLiteral { elements, .. }, ty @ ScalarType::Array { .. }) =>
+                work.push(Task::Begin(Literal::Array(elements), ty)),
+            Task::Eval(expression, ty) => value = Some(emit_typed_expression(context, state, expression, ty)?),
+            Task::NextField(mut frame) => {
+                if let Some(field) = frame.authored.next() {
+                    let index = frame.indices[field.name.as_ref()];
+                    let ty = &frame.declared[index].ty;
+                    work.push(Task::FieldValue(frame, index));
+                    work.push(Task::Eval(&field.value, ty));
+                } else {
+                    for (field, result) in frame.declared.iter().zip(frame.values) {
+                        let result = result.ok_or_else(|| format!("missing LLVM struct literal field {}", field.name))?;
+                        let offset = state.layouts.field(&field.id).and_then(|layout| layout.offset)
+                            .ok_or_else(|| format!("LLVM struct field {} has no valid offset", field.id.index))?;
+                        let pointer = byte_layout_field_pointer(
+                            context, state, frame.destination, offset, field.name.as_str(),
+                        )?;
+                        store_value(context, state, pointer, &field.ty, result)?;
+                    }
+                    value = Some(EmitValue::Basic(frame.destination.into()));
+                }
+            }
+            Task::FieldValue(mut frame, index) => {
+                frame.values[index] = Some(value.take().expect("evaluated field"));
+                work.push(Task::NextField(frame));
+            }
+            Task::NextElement(mut frame) => {
+                if let Some((index, expression)) = frame.elements.next() {
+                    let pointer = unsafe {
+                        state.builder.build_in_bounds_gep(
+                            frame.storage,
+                            frame.destination,
+                            &[context.i32_type().const_zero(), context.i32_type().const_int(index as u64, false)],
+                            "array_element",
+                        )
+                    }.map_err(builder_error)?;
+                    let ty = frame.element_type;
+                    work.push(Task::ElementValue(frame, pointer));
+                    work.push(Task::Eval(expression, ty));
+                } else {
+                    value = Some(EmitValue::Basic(frame.destination.into()));
+                }
+            }
+            Task::ElementValue(frame, pointer) => {
+                store_value(context, state, pointer, frame.element_type, value.take().expect("evaluated array element"))?;
+                work.push(Task::NextElement(frame));
+            }
         }
-        .map_err(builder_error)?;
-        let value = emit_typed_expression(context, state, expression, element)?;
-        store_value(context, state, pointer, element, value)?;
     }
-    Ok(EmitValue::Basic(destination.into()))
+    Ok(value.expect("completed aggregate literal"))
 }
 
 pub(super) fn emit_typed_expression<'ctx, 'module>(
