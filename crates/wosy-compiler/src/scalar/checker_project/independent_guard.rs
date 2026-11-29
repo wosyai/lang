@@ -22,30 +22,66 @@ impl GuardRow {
     }
 }
 
-pub(super) fn plan(project:&ScalarProject,calls:&ProjectCallSiteResults,target:PreparedCallable,
-    body:&FunctionCallSites)->Option<GuardRow> {
+// Find the common occurrence ancestor once. A node off the first path
+// is visited once, then memoized at its join depth on that path. A branch
+// is inherited only when its exact child edge dominates every obligation.
+fn common_predecessor_branches(
+    body:&FunctionCallSites, visits:&mut usize,
+)->Option<Vec<(OccurrenceOrdinal,bool)>> {
     let structure=&body.structure;
     let parents=super::range_envelopes::occurrence_parents(body)?;
-    let mut shared:Option<HashSet<OccurrenceOrdinal>>=None;
-    for site in structure.checker_directives.keys() {
-        let mut here=OccurrenceParent::Expression(*site);
-        let mut guards=HashSet::new();
-        while here!=OccurrenceParent::Block(structure.root) {
-            let &(parent,edge)=parents.get(&here)?;
-            if let (OccurrenceParent::Expression(at),OccurrenceEdge::ThenBranch)=(parent,edge) {
-                if let Some(ConditionalRegion::Unit {condition,..}|ConditionalRegion::Value {condition,..})=body.conditionals.get(&at) {
-                    guards.insert(*condition);
-                }
-            }
-            here=parent;
-        }
-        if let Some(shared)=&mut shared {
-            shared.retain(|condition|guards.contains(condition));
-        } else { shared=Some(guards); }
+    let root=OccurrenceParent::Block(structure.root);
+    let mut sites=structure.checker_directives.keys();
+    let mut here=OccurrenceParent::Expression(*sites.next()?);
+    let mut first=Vec::new();
+    while here!=root {
+        let &(parent,edge)=parents.get(&here)?;
+        *visits+=1;
+        first.push((here,parent,edge));
+        here=parent;
     }
+    let mut index=HashMap::from([(root,0)]);
+    for (offset,(child,_,_)) in first.iter().rev().enumerate() {
+        index.insert(*child,offset+1);
+    }
+    let mut common=first.len();
+    let mut trail=Vec::new();
+    for site in sites {
+        let mut here=OccurrenceParent::Expression(*site);
+        let join=loop {
+            if let Some(&depth)=index.get(&here) { break depth; }
+            trail.push(here);
+            *visits+=1;
+            here=parents.get(&here)?.0;
+        };
+        common=common.min(join);
+        if common==0 { return Some(Vec::new()); }
+        for child in trail.drain(..) { index.insert(child,join); }
+    }
+    Some(first.into_iter().rev().take(common).filter_map(|(_,parent,edge)| {
+        let OccurrenceParent::Expression(at)=parent else {return None;};
+        let (ConditionalRegion::Unit {condition,..}|ConditionalRegion::Value {condition,..})=
+            body.conditionals.get(&at)? else {return None;};
+        match edge {
+            OccurrenceEdge::ThenBranch => Some((*condition,true)),
+            OccurrenceEdge::ElseBranch => Some((*condition,false)),
+            _ => None,
+        }
+    }).collect())
+}
+
+#[cfg(test)]
+pub(super) fn common_guard_visits(body:&FunctionCallSites)->Option<(usize,usize)> {
+    let mut visits=0;
+    Some((common_predecessor_branches(body,&mut visits)?.len(),visits))
+}
+
+pub(super) fn plan(project:&ScalarProject,calls:&ProjectCallSiteResults,target:PreparedCallable,
+    body:&FunctionCallSites)->Option<GuardRow> {
+    let shared=common_predecessor_branches(body,&mut 0)?;
     let owner=&project.modules.get(target.0)?.source;
-    let mut suitable=shared?.into_iter().filter_map(|condition|
-        guard_atoms(body,condition,owner).map(|row|(condition,row))).collect::<Vec<_>>();
+    let mut suitable=shared.into_iter().filter_map(|(condition,accepted)|
+        guard_atoms(body,condition,accepted,owner).map(|row|(condition,row))).collect::<Vec<_>>();
     if suitable.is_empty() { return None; }
     suitable.sort_unstable_by_key(|(condition,_)|condition.0);
     let candidates = suitable.iter().flat_map(|(_,row)| row.facts.keys().cloned()).collect();
@@ -66,7 +102,7 @@ pub(super) fn plan(project:&ScalarProject,calls:&ProjectCallSiteResults,target:P
     (!facts.is_empty()).then_some(GuardRow { facts })
 }
 
-fn guard_atoms(body:&FunctionCallSites,root:OccurrenceOrdinal,owner:&SourceIdentity)->Option<GuardRow> {
+fn guard_atoms(body:&FunctionCallSites,root:OccurrenceOrdinal,accepted:bool,owner:&SourceIdentity)->Option<GuardRow> {
     use super::super::checker_flow::projected_f32::ExactF32;
     let st=&body.structure;
     let module=|at| match body.prepared_plain_name(at)? {
@@ -99,23 +135,27 @@ fn guard_atoms(body:&FunctionCallSites,root:OccurrenceOrdinal,owner:&SourceIdent
         None
     };
     let mut facts=HashMap::new();
-    let mut pending=vec![root];
-    while let Some(at)=pending.pop() {
+    let mut pending=vec![(root,accepted)];
+    while let Some((at,accept))=pending.pop() {
         if st.checked_types.expressions.get(&at)!=Some(&ScalarType::Bool) {return None;}
+        if let Some(operand)=st.observed_bool_negations.get(&at) {
+            pending.push((*operand,!accept));
+            continue;
+        }
         if let Some(cut)=body.short_circuits.get(&at) {
-            if !cut.evaluate_right_when||cut.bypass {return None;}
-            pending.extend([cut.right,cut.left]);
+            // The required output is not the short-circuit value. Both
+            // operands therefore have the same unique required truth value.
+            if cut.bypass==accept||cut.evaluate_right_when!=accept {return None;}
+            pending.extend([(cut.right,accept),(cut.left,accept)]);
             continue;
         }
         let (declaration,value)=if let Some(decl)=module(at) {
-            (decl,ObservedExactValue::Boolean(true))
-        } else if let Some(operand)=st.observed_bool_negations.get(&at) {
-            if st.checked_types.expressions.get(operand)!=Some(&ScalarType::Bool) {return None;}
-            (module(*operand)?,ObservedExactValue::Boolean(false))
+            (decl,ObservedExactValue::Boolean(accept))
         } else {
-            let (left,BinaryOperator::Equal,right)=st.prepared_range_binary.get(&at)
+            let (left,operator,right)=st.prepared_range_binary.get(&at)
                 .or_else(||st.projected_f32_comparisons.get(&at))
-                .or_else(||st.observed_enum_comparisons.get(&at))? else {return None;};
+                .or_else(||st.observed_enum_comparisons.get(&at))?;
+            if !matches!((operator,accept),(BinaryOperator::Equal,true)|(BinaryOperator::NotEqual,false)) {return None;}
             let (place,atom)=if module(*left).is_some() {(*left,*right)} else {(*right,*left)};
             let value=literal(atom)?;
             if st.checked_types.expressions.get(&place)!=Some(&value.ty()) {return None;}

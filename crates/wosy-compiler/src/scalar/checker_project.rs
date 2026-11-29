@@ -23339,10 +23339,52 @@ i32(i32) transform=fn(x) { x };
             assert!(coverage(&callee_writes).is_none(), "a real transitive write invalidates the entry premise");
             let outside = program.replace("            };\n        %%end", "                core.require(observed == 10, {.stdout=\"\";.stderr=\"outside guard\";.code=35;.files=[];});\n            };\n        %%end");
             assert!(coverage(&outside).is_none(), "do not import premises into an undominated requirement");
+            let false_or = program.replace("if (left == 3) {", "if (left != 3 || right != 7) {} else {")
+                .replace("if (right == 7) {", "if (!(right != 7)) {");
+            assert!(coverage(&false_or).is_some(), "false disjunction retains both real input equalities");
+            let false_and = false_or.replace("left != 3 || right != 7", "left != 3 && right != 7");
+            assert!(coverage(&false_and).is_none(), "a false conjunction cannot manufacture both equalities");
             let unrelated = program.replace("if (right == 7)", "if (left == 4)")
                 .replace("observed = left + right;", "observed = 1;");
             assert!(coverage(&unrelated).is_none(), "contradictory predicates are not an invented entry state");
         }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    fn independent_guard_dominance_visits_an_authored_occurrence_once() {
+        // Isolate ancestor traversal from the debug frontend's smaller
+        // default test-thread stack; the planner itself is iterative.
+        std::thread::Builder::new().stack_size(16 * 1024 * 1024).spawn(|| {
+            let app = source("src/main.w", "shared-branches-on-authored-witness-sites");
+            let clause = r#"core.require(left == 3, {.stdout="";.stderr="guard";.code=34;.files=[];});"#;
+            for (depth,width) in [(8,16),(32,144)] {
+                let prefix = "if (left == 3) {".repeat(depth);
+                let suffix = "};".repeat(depth);
+                let siblings = clause.repeat(width);
+                let inspect = |outside: &str| {
+                    let text = format!(r#"%%start
+                        i32 left=0; i32 right=0;
+                        unit() inspect = fn {{
+                            {prefix} {siblings} if (right == 7) {{ {clause} }};
+                            {suffix} {outside}
+                        }};
+                %%end"#);
+                    let prepared = prepare_checker_project(
+                        vec![(declarations(&app, &text), Vec::new())], vec![app.clone()],
+                        ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+                    ).unwrap();
+                    let (project,calls) = prepared.parts();
+                    let item = project.modules[0].items.iter().position(|item|
+                        matches!(item, ScalarItem::Function(f) if f.name == "inspect")).unwrap();
+                    independent_guard::common_guard_visits(calls.function_body(0,item,None).unwrap()).unwrap()
+                };
+                let (guards,visits) = inspect("");
+                assert_eq!(guards,depth,"sibling branch is not a dominator");
+                assert!(visits <= 4*(depth+width+2),"{visits} visits at ({depth},{width})");
+                assert_eq!(inspect(clause).0,0,"outside clause has no shared ancestor branch");
+            }
+        }).unwrap().join().unwrap();
     }
 
     #[cfg(feature = "internal-checker")]
