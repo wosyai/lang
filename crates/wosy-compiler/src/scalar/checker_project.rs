@@ -3307,7 +3307,7 @@ fn run_initializer_call<'a, Observer: ActualIntegerObserver>(
     #[cfg(not(feature = "internal-checker"))]
     let wide_rank = false;
     let arguments = if wide_rank {
-        if !(3..=MAX_RANKED_INTEGER_AXES).contains(&signature.parameters.len()) { return Err(ProjectCheck::Unsupported); }
+        if signature.parameters.len() < 3 { return Err(ProjectCheck::Unsupported); }
         let tuple = signature.parameters.iter().enumerate().map(|(slot, parameter)| {
             let actual = exact_typed_call_argument_at(&topology.structure, occurrence, slot, false, &initialized_argument);
             #[cfg(feature = "internal-checker")]
@@ -4890,7 +4890,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
         qualified: bool, visits: &[InitializationVisit],
     ) -> Result<Option<BigInt>, ProjectCheck> {
         let Some(signature) = topology.checked_call_signatures.get(&call) else { return Ok(None); };
-        if !(3..=MAX_RANKED_INTEGER_AXES).contains(&signature.parameters.len()) { return Ok(None); }
+        if signature.parameters.len() < 3 { return Ok(None); }
         let Some(ModuleInitializationCallTarget::Direct {
             declaration, concrete: ConcreteCallSelection::Declaration,
         }) = topology.call_targets.get(&call) else { return Err(ProjectCheck::Unsupported); };
@@ -6148,7 +6148,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             let matches_wide_rank = pending == Some(&(target, Ranked))
                 && (caller == &owner.source || search.allows_qualified_scalar_proof(caller, call, target))
                 && ordered.scalar_initializer.is_some() && search.wide_rank_recipe.as_ref().is_some_and(|recipe| recipe.target == target || recipe.forwarder.is_some_and(|(wrapper, _)| wrapper == target))
-                && (3..=MAX_RANKED_INTEGER_AXES).contains(&signature.parameters.len());
+                && signature.parameters.len() >= 3;
             let matches_ranked = pending == Some(&(target, Ranked))
                 && (caller == &owner.source || search.allows_qualified_scalar_proof(caller, call, target))
                 && ordered.scalar_initializer.is_some() && (signature.parameters.len() == 1 || matches_wide_rank) && is_integer_type(expected);
@@ -11447,7 +11447,7 @@ impl<'a> OrderedRunEvidence for NamedOrderedEvidence<'a> {
 #[cfg(feature = "internal-checker")]
 struct RankedOrderedEvidence<'a, 'proof> {
     plan: &'proof PlannedModuleProof<'a>,
-    rank: TypedInductionRank<'a>,
+    rank: &'proof TypedInductionRank<'a>,
     allow_reached: bool,
     allow_wide_initializer: bool,
     allow_qualified_wide_initializer: bool,
@@ -11474,7 +11474,7 @@ impl ActualIntegerObserver for RankedOrderedEvidence<'_, '_> {
         }
         let (plan, rank) = (self.plan, self.rank);
         self.reached_return.get_or_insert_with(|| VerifiedInductionExactReturn::verify_with_arity(
-            plan, rank, MAX_RANKED_INTEGER_AXES).1).as_mut()?.consume(target, arguments, expected)
+            plan, rank, rank.entries().len()).1).as_mut()?.consume(target, arguments, expected)
     }
 
     fn proved_qualified_nested_return(
@@ -11514,7 +11514,7 @@ enum QualifiedRankVerification {
 #[cfg(feature = "internal-checker")]
 struct RankedOrderedSymbolic<'a, 'proof> {
     plan: &'proof PlannedModuleProof<'a>,
-    rank: TypedInductionRank<'a>,
+    rank: &'proof TypedInductionRank<'a>,
     failure: Option<SymbolicProofDiagnostic>,
     allow_summary: bool,
     allow_qualified_demand: bool,
@@ -11684,7 +11684,7 @@ fn ranked_symbolic_equality<'proof>(
         return None;
     };
     let guards = checked_scalar_guard_slots_with_arity::<true>(
-        plan.typed.body, plan.filter.as_deref().unwrap_or_default(), false, false, MAX_RANKED_INTEGER_AXES)?;
+        plan.typed.body, plan.filter.as_deref().unwrap_or_default(), false, false, plan.typed.body.boundary.parameters.len())?;
     if guards.always_rejects {
         return None;
     }
@@ -11862,7 +11862,7 @@ impl SymbolicRootProof for MixedOrderedSymbolic<'_, '_, '_> {
 
 #[cfg(feature = "internal-checker")]
 fn closed_ranked_evidence<'a, 'proof, const LOCAL_CATALOGS: bool>(
-    root_source: &SourceIdentity, startup_count: usize, plan: &'proof PlannedModuleProof<'a>, rank: TypedInductionRank<'a>,
+    root_source: &SourceIdentity, startup_count: usize, plan: &'proof PlannedModuleProof<'a>, rank: &'proof TypedInductionRank<'a>,
 ) -> Result<RankedOrderedEvidence<'a, 'proof>, ProjectCheck> {
     if plan.proof_source != &plan.typed.target.source {
         return Err(ProjectCheck::Unsupported);
@@ -11892,7 +11892,7 @@ fn run_closed_ranked_checks<'a, 'proof, const LOCAL_CATALOGS: bool>(
     arrays: Option<&array_quantifier::Cohort<'_>>,
 ) -> Result<MainFlowProofReceipt, ProjectCheck> {
     if others.is_empty() {
-        let rank = first.typed.measure.ok_or(ProjectCheck::Unsupported)?;
+        let rank = first.typed.measure.as_ref().ok_or(ProjectCheck::Unsupported)?;
         let ranked = closed_ranked_evidence::<LOCAL_CATALOGS>(&prepared.source, startup_count, first, rank)?;
         return catalog_composition::run(prepared, scope, startup_count, ranked, arrays);
     }
@@ -11900,7 +11900,7 @@ fn run_closed_ranked_checks<'a, 'proof, const LOCAL_CATALOGS: bool>(
     let plans = || std::iter::once(first).chain(others);
     let mut ranked = HashMap::new();
     for plan in plans() {
-        if let Some(rank) = plan.typed.measure {
+        if let Some(rank) = plan.typed.measure.as_ref() {
             if !matches!(&plan.typed.goal, TypedProofGoal::Literal { operator: BinaryOperator::Equal, .. }) {
                 return Err(ProjectCheck::Unsupported);
             }
@@ -14888,7 +14888,7 @@ fn run_private_named_after_startup(
             // The original typed proof runs independently; no startup reach,
             // no imported equality, no fake call/return or authored quota use.
             let ranked = closed_ranked_evidence::<false>(&owner.source, startup_count, plan,
-                plan.typed.measure.ok_or(ProjectCheck::Unsupported)?)?;
+                plan.typed.measure.as_ref().ok_or(ProjectCheck::Unsupported)?)?;
             let mut proof = ranked.symbolic();
             proof.allow_summary = false;
             active |= proof.try_collect(plan.target, plan.typed.body, plan.function, plan.proof_source, &mut effects,
@@ -14916,7 +14916,7 @@ fn prepare_capped_ranked_receipts<'a>(
         || !body.self_tail_candidates.contains(&call.ordinal)
         || body.structure.checker_direct_targets.get(&call.ordinal) != Some(&plan.target)
     { return Err(ProjectCheck::Unsupported); }
-    VerifiedInductionExactReturn::verify(plan, plan.typed.measure.ok_or(ProjectCheck::Unsupported)?)
+    VerifiedInductionExactReturn::verify(plan, plan.typed.measure.as_ref().ok_or(ProjectCheck::Unsupported)?)
         .1.ok_or(ProjectCheck::Unsupported)
 }
 
@@ -14971,13 +14971,13 @@ fn private_wide_rank_forwarder(
 fn prepare_capped_wide_ranked_receipts<'a>(
     plan: &'a PlannedModuleProof<'_>,
 ) -> Result<(VerifiedInductionExactReturn<'a>, ranked::CappedTailRecipe), ProjectCheck> {
-    let measure = plan.typed.measure.ok_or(ProjectCheck::Unsupported)?;
+    let measure = plan.typed.measure.as_ref().ok_or(ProjectCheck::Unsupported)?;
     let recipe = ranked::verify_capped_wide(plan, measure)?;
     let TypedProofGoal::Literal { operator: BinaryOperator::Equal, bound, .. } = &plan.typed.goal else {
         return Err(ProjectCheck::Unsupported);
     };
     let where_guard = checked_scalar_guard_slots_with_arity::<true>(
-        plan.typed.body, plan.filter.as_deref().unwrap_or_default(), false, false, MAX_RANKED_INTEGER_AXES,
+        plan.typed.body, plan.filter.as_deref().unwrap_or_default(), false, false, plan.typed.body.boundary.parameters.len(),
     ).ok_or(ProjectCheck::Unsupported)?;
     Ok((VerifiedInductionExactReturn {
         target: plan.target, result_type: plan.typed.result_type, value: bound, where_guard, used: false,
@@ -15213,7 +15213,7 @@ mod production_bound_reuse {
             guards: Vec<ImportedEntryGuard<'a>>,
         ) -> Option<Self> {
             let body = plan.typed.body;
-            let values = if let Some(rank) = plan.typed.measure {
+            let values = if let Some(rank) = plan.typed.measure.as_ref() {
                 if !matches!(plan.verify_unused_induction(rank), Ok(ProjectCheck::Proved)) {
                     return None;
                 }
@@ -16099,7 +16099,7 @@ impl PreparedProofModule {
             && configured_paired_formal_witness(typed.body, &typed.goal);
         #[cfg(not(feature = "internal-checker"))]
         let paired_formal_domain = false;
-        let filter = if typed.measure.and_then(TypedInductionRank::float_entry).is_some() {
+        let filter = if typed.measure.as_ref().and_then(TypedInductionRank::float_entry).is_some() {
             // The ranked verifier checks the typed, finite float guard. It
             // must not be represented as an integer-path precondition.
             None
@@ -16122,7 +16122,7 @@ impl PreparedProofModule {
         &self, proof_source: &SourceIdentity, proof_name: &str,
     ) -> Result<InductionPremise, ProjectCheck> {
         let plan = self.plan_module_proof_in_scope::<true, false, false>(proof_source, proof_name)?;
-        ranked::audit_premise(&plan, plan.typed.measure.ok_or(ProjectCheck::Unsupported)?)
+        ranked::audit_premise(&plan, plan.typed.measure.as_ref().ok_or(ProjectCheck::Unsupported)?)
     }
 
     #[cfg(test)]
@@ -16130,7 +16130,7 @@ impl PreparedProofModule {
         &self, proof_source: &SourceIdentity, proof_name: &str,
     ) -> Result<InductionPremise, ProjectCheck> {
         let plan = self.plan_module_proof_in_scope::<true, false, false>(proof_source, proof_name)?;
-        let measure = plan.typed.measure.ok_or(ProjectCheck::Unsupported)?;
+        let measure = plan.typed.measure.as_ref().ok_or(ProjectCheck::Unsupported)?;
         match plan.verify_induction_return_witness(measure)? {
             RankedInductionOutcome::NoApplicable => Ok(InductionPremise::Unreachable),
             RankedInductionOutcome::Premise(premise) => Ok(premise),
@@ -16239,7 +16239,7 @@ impl PreparedProofModule {
             if plan.proof_source == root && &plan.typed.target.source == root
                 && matches!(&plan.typed.goal, TypedProofGoal::Literal { operator: BinaryOperator::Equal, .. })
             {
-                if let Some(rank) = plan.typed.measure {
+                if let Some(rank) = plan.typed.measure.as_ref() {
                     let (checked, token) = VerifiedInductionExactReturn::verify(plan, rank);
                     induction = token;
                     independently_checked = Some(checked);
@@ -16275,7 +16275,7 @@ impl PreparedProofModule {
             {
                 continue;
             }
-            if let Some(measure) = plan.typed.measure {
+            if let Some(measure) = plan.typed.measure.as_ref() {
                 let used_verified_equality = observers.induction.as_ref()
                     .is_some_and(|token| token.target == plan.target && token.used);
                 if !initialization.reached.contains(&plan.target) || used_verified_equality {
@@ -16737,12 +16737,12 @@ impl PlannedModuleProof<'_> {
     }
 
     fn verify_induction_return_witness(
-        &self, measure: TypedInductionRank<'_>,
+        &self, measure: &TypedInductionRank<'_>,
     ) -> Result<RankedInductionOutcome<'_>, ProjectCheck> {
         ranked::verify(self, measure)
     }
 
-    fn verify_unused_induction(&self, measure: TypedInductionRank<'_>) -> Result<ProjectCheck, ProjectCheck> {
+    fn verify_unused_induction(&self, measure: &TypedInductionRank<'_>) -> Result<ProjectCheck, ProjectCheck> {
         match self.verify_induction_return_witness(measure)? {
             RankedInductionOutcome::NoApplicable => Ok(ProjectCheck::NoApplicableInputs),
             RankedInductionOutcome::Premise(InductionPremise::Established | InductionPremise::Unreachable) =>
@@ -17274,13 +17274,13 @@ struct VerifiedInductionExactReturn<'a> {
 
 #[cfg(feature = "internal-checker")]
 impl<'a> VerifiedInductionExactReturn<'a> {
-    fn verify(plan: &'a PlannedModuleProof<'_>, rank: TypedInductionRank<'_>)
+    fn verify(plan: &'a PlannedModuleProof<'_>, rank: &TypedInductionRank<'_>)
         -> (Result<ProjectCheck, ProjectCheck>, Option<Self>)
     {
         Self::verify_with_arity(plan, rank, 2)
     }
 
-    fn verify_with_arity(plan: &'a PlannedModuleProof<'_>, rank: TypedInductionRank<'_>, max_arity: usize)
+    fn verify_with_arity(plan: &'a PlannedModuleProof<'_>, rank: &TypedInductionRank<'_>, max_arity: usize)
         -> (Result<ProjectCheck, ProjectCheck>, Option<Self>)
     {
         let checked = plan.verify_unused_induction(rank);
@@ -18463,27 +18463,25 @@ impl TypedProofPostcondition<'_> {
 
 type TypedEntryMeasure<'a> = (&'a super::reference::ParameterSlot, &'a ReferenceBindingId);
 
-pub(super) const MAX_RANKED_INTEGER_AXES: usize = 4;
-
-#[derive(Clone, Copy)]
 struct TypedInductionRank<'a> {
-    parameters: [Option<TypedEntryMeasure<'a>>; MAX_RANKED_INTEGER_AXES],
-    components: [Option<TypedEntryMeasure<'a>>; MAX_RANKED_INTEGER_AXES],
+    parameters: Vec<TypedEntryMeasure<'a>>,
+    components: Vec<TypedEntryMeasure<'a>>,
+    priorities: Vec<Option<usize>>,
     sum: bool,
 }
 
 impl<'a> TypedInductionRank<'a> {
-    fn entries(self) -> impl Iterator<Item = TypedEntryMeasure<'a>> {
-        self.parameters.into_iter().flatten()
+    fn entries(&self) -> impl ExactSizeIterator<Item = TypedEntryMeasure<'a>> + '_ {
+        self.parameters.iter().copied()
     }
 
-    fn float_entry(self) -> Option<TypedEntryMeasure<'a>> {
-        let first = self.parameters[0]?;
+    fn float_entry(&self) -> Option<TypedEntryMeasure<'a>> {
+        let first = *self.parameters.first()?;
         matches!(first.0.ty, ScalarType::F32 | ScalarType::F64).then_some(first)
     }
 
-    fn axes(self) -> impl Iterator<Item = TypedEntryMeasure<'a>> {
-        self.components.into_iter().flatten()
+    fn axes(&self) -> impl Iterator<Item = TypedEntryMeasure<'a>> + '_ {
+        self.components.iter().copied()
     }
 }
 
@@ -18495,7 +18493,7 @@ fn typed_proof_decreases<'a>(
     let Some(clause) = declaration.children().find(|node| node.kind() == SyntaxKind::ProofDecreases) else {
         return Ok(None);
     };
-    if !(1..=MAX_RANKED_INTEGER_AXES).contains(&input_names.len()) {
+    if input_names.is_empty() {
         return Err(ProjectCheck::Unsupported);
     }
     let mut expressions = clause.children().filter(|node| node.kind() == SyntaxKind::Expression).peekable();
@@ -18519,42 +18517,40 @@ fn typed_proof_decreases<'a>(
         Ok(selected)
     };
     let first_expression = derive_expression(&first);
-    let mut components = [None; MAX_RANKED_INTEGER_AXES];
+    let mut components = Vec::new();
+    let mut priorities = vec![None; input_names.len()];
     let sum = if let ScalarExpression::Binary { operator: BinaryOperator::Add, left, right, .. } = &first_expression {
         if expressions.peek().is_some() || input_names.len() != 2 { return Err(ProjectCheck::Unsupported); }
         let (left, right) = (scalar(left)?, scalar(right)?);
         if !is_integer_type(&left.0.ty) || left.0.ty != right.0.ty || left.0.ordinal == right.0.ordinal {
             return Err(ProjectCheck::Unsupported);
         }
-        components[0] = Some(left);
-        components[1] = Some(right);
+        components.extend([left, right]);
         true
     } else {
         let first = scalar(&first_expression)?;
-        components[0] = Some(first);
-        let mut selected = [false; MAX_RANKED_INTEGER_AXES];
-        selected[first.0.ordinal] = true;
-        for (i, expression) in expressions.enumerate() {
-            let component = components.get_mut(i + 1).ok_or(ProjectCheck::Unsupported)?;
+        components.push(first);
+        priorities[first.0.ordinal] = Some(0);
+        for expression in expressions {
             let axis = scalar(&derive_expression(&expression))?;
-            if std::mem::replace(&mut selected[axis.0.ordinal], true) {
+            if priorities[axis.0.ordinal].replace(components.len()).is_some() {
                 return Err(ProjectCheck::Unsupported);
             }
-            *component = Some(axis);
+            components.push(axis);
         }
         false
     };
-    let mut parameters = [None; MAX_RANKED_INTEGER_AXES];
-    for (i, slot) in parameters.iter_mut().take(input_names.len()).enumerate() {
+    let mut parameters = Vec::with_capacity(input_names.len());
+    for i in 0..input_names.len() {
         let parameter = entry(i)?;
         if !is_integer_type(&parameter.0.ty)
             && !(input_names.len() == 1 && matches!(parameter.0.ty, ScalarType::F32 | ScalarType::F64))
         {
             return Err(ProjectCheck::Unsupported);
         }
-        *slot = Some(parameter);
+        parameters.push(parameter);
     }
-    let rank = TypedInductionRank { parameters, components, sum };
+    let rank = TypedInductionRank { parameters, components, priorities, sum };
     Ok(Some(rank))
 }
 
@@ -20338,7 +20334,7 @@ mod tests {
                     let unsearched_suffix = crossed.replace("core.require(recursed == 5", "core.require(false || true");
                     let (_, end) = prepare(&unsearched_suffix).search_startup_with_invoked_bare_and_reached_rank(NonZeroUsize::MIN).unwrap();
                     assert_eq!(end, StartupAuthoredCompletion::LimitReached);
-                    let opaque = crossed.replace(&decoy, &format!("core.require(false || true, {later});"));
+                    let opaque = crossed.replace(&decoy, &format!("core.require(false || echo(6) == 6, {later});"));
                     let pruned = crossed.replace(&decoy, &format!("core.narrow(false, {later});"));
                     let wrong_rank = crossed.replace("where (entry <= 8)", "where (entry <= 7)");
                     for unsupported in [opaque, pruned, wrong_rank] {
@@ -33538,6 +33534,48 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
 
     #[cfg(feature = "internal-checker")]
     #[test]
+    fn ordered_induction_rank_accepts_all_six_typed_axes_in_source_order() {
+        let app = source("src/main.w", "ordered-six-axis-rank");
+        let program = r#"%%start
+            u8(u8,u8,u8,u8,u8,u8) descend = fn(n, a, b, c, d, e) {
+                if (n > 0) { descend(n - 1, a, b, c, d, e) } else { 7 }
+            };
+            proof rank for descend(n, a, b, c, d, e) -> (out)
+                where (n <= 3 && a == 1 && b == 2 && c == 3 && d == 4 && e == 5)
+                ensures (out == 7) decreases (a, b, c, d, e, n) {
+                if (n > 0) { core.use(rank(n - 1, a, b, c, d, e)); } else { core.show(out == 7); }
+            }
+        %%end"#;
+        for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            let run = |text: &str, scope| {
+                let (_, proof) = crate::parse_proof_source(app.clone(), text.to_owned(), &[]).ok().unwrap();
+                check_loaded_scalar_ordered_local_proof_contexts(
+                    Vec::new(), [(proof, Vec::new())], vec![app.clone()],
+                    ScalarPreparationInputs { target_layout }, scope, Vec::new(),
+                )
+            };
+            let active = program.replace("%%end", &format!(
+                "u8 last=5; u8 result=descend(3,1,2,3,4,last); core.require(result==7,{OUTPUT}); %%end"));
+            for scope in [ScalarCheckerScope::MainFlowOnly, ScalarCheckerScope::CurrentPackage] {
+                let receipt = run(&active, scope).unwrap();
+                assert!(receipt.active && receipt.directives.is_empty() && receipt.symbolic_diagnostic.is_none());
+                let stalled = active.replace("descend(n - 1,", "descend(n - 0,").replace("rank(n - 1,", "rank(n - 0,");
+                assert!(matches!(run(&stalled, scope), Err(ScalarOrderedCheckerOutcome::Unsupported)));
+                let invalid = active.replace("descend(3,1,2,3,4,last)", "descend(3,1,2,3,4,6)");
+                assert!(matches!(run(&invalid, scope), Err(ScalarOrderedCheckerOutcome::Unsupported)));
+            }
+            let invalid_goal = program.replace("out == 7) decreases", "out == 8) decreases");
+            let diagnostic = run(&invalid_goal, ScalarCheckerScope::CurrentPackage).unwrap().symbolic_diagnostic.unwrap();
+            assert_eq!(diagnostic.returned, 7.into());
+            for (axis, value) in [0, 1, 2, 3, 4, 5].into_iter().enumerate() {
+                let value = BigInt::from(value);
+                assert!(diagnostic.witness.intervals_at(0, axis).unwrap().eq([(&value, &value)]));
+            }
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
     fn ordered_induction_rank_checks_a_coupled_checked_sum() {
         let app = source("src/main.w", "ordered-coupled-rank");
         let program = r#"%%start
@@ -34918,7 +34956,7 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
             ModuleInitializationCallTarget::Direct { declaration, .. } if declaration.source == owner => Some(call),
             _ => None,
         }).min_by_key(|call| call.0).unwrap();
-        let rank = plan.typed.measure.unwrap();
+        let rank = plan.typed.measure.as_ref().unwrap();
         let observer = closed_ranked_evidence::<true>(&app, project.modules.len(), &plan, rank).unwrap();
         let mut actual = CheckedCalls::<_, true> {
             project, calls, active: HashSet::new(), active_depth: 0, reached: HashSet::new(),
@@ -40356,7 +40394,7 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
             %%end"#);
             let prepared = PreparedProofModule::prepare(file.clone(), text.clone(), inputs()).unwrap();
             let plan = prepared.plan_module_proof_in_scope::<true, false, false>(&prepared.source, "rank").unwrap();
-            let rank = plan.typed.measure.unwrap();
+            let rank = plan.typed.measure.as_ref().unwrap();
             let outcome = plan.verify_induction_return_witness(rank).unwrap();
             let Some(expected_step) = expected_step else {
                 assert!(matches!(outcome, RankedInductionOutcome::NoApplicable));

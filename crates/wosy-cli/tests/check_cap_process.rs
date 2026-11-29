@@ -1277,3 +1277,48 @@ fn check_cap_process_pointer_proof_does_not_depend_on_unrelated_module_size() {
         }
     }
 }
+
+#[test]
+fn check_cap_process_reaches_ranked_initializer_with_six_typed_arguments() {
+    let requirement = require("six axes", 13, "six.txt");
+    let program = format!(r#"%%start
+        u8(u8,u8,u8,u8,u8,u8) descend = fn(n, a, b, c, d, e) {{
+            if (n > 0) {{ descend(n-1,a,b,c,d,e) }} else {{ 7 }}
+        }};
+        proof rank for descend(n,a,b,c,d,e) -> (out)
+            where (n<=3 && a==1 && b==2 && c==3 && d==4 && e==5)
+            ensures (out==7) decreases (a,b,c,d,e,n) {{
+            if (n>0) {{ core.use(rank(n-1,a,b,c,d,e)); }} else {{ core.show(out==7); }}
+        }}
+        u8 last=5;
+        u8 sample=descend(3,1,2,3,4,last);
+        {}
+    %%end"#, requirement.replacen("false", "sample==7", 1));
+    for layout in ["native", "wasm-wasip1"] {
+        let project = Fixture::new();
+        project.package("", layout, "dev", "", &program);
+        for (source, expected) in [
+            (program.clone(), 0),
+            (program.replace("sample==7", "sample==8"), 13),
+            (program.replace("descend(3,1,2,3,4,last)", "descend(3,1,2,3,4,6)"), 2),
+        ] {
+            fs::write(project.0.join("src/main.w"), source).unwrap();
+            for scope in ["--main-flow-only", "--declared-package"] {
+                for mode in [&[][..], &["--all-errors"][..]] {
+                    let mut flags = vec![scope];
+                    flags.extend(mode);
+                    let result = project.run(&flags);
+                    assert_eq!(result.status.code(), Some(expected),
+                        "{layout} {scope}: {}", String::from_utf8_lossy(&result.stderr));
+                    if expected == 13 {
+                        assert_terminal(&result, 13, b"six axes", b"[six axes]");
+                        assert_eq!(fs::read(project.output().join("six.txt")).unwrap(), b"six axes");
+                        project.clear();
+                    } else {
+                        assert!(result.stdout.is_empty() && !project.output().exists());
+                    }
+                }
+            }
+        }
+    }
+}

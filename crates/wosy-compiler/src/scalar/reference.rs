@@ -8723,14 +8723,14 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
         let wide_rank_initializer_argument = match (&self.mode, parent, edge) {
             (WalkMode::ModuleInitialization { source, declarations },
                 OccurrenceParent::Expression(call), OccurrenceEdge::CallArgument(slot))
-                if slot >= 2 && slot < super::checker_project::MAX_RANKED_INTEGER_AXES =>
+                if slot >= 2 =>
             {
                 matches!(self.initialization_call_targets.get(&call),
                     Some(ModuleInitializationCallTarget::Direct { declaration, concrete: ConcreteCallSelection::Declaration })
                         if declaration.source.project == source.project && declaration.source.package == source.package
                             && declarations.checker_proof_targets.contains(&(&declaration.source, declaration.range)))
                     && self.checked_call_signatures.get(&call).is_some_and(|signature|
-                        (3..=super::checker_project::MAX_RANKED_INTEGER_AXES).contains(&signature.parameters.len())
+                        signature.parameters.len() >= 3
                             && slot < signature.parameters.len()
                             && signature.parameters.iter().all(is_integer_type)
                             && matches!(signature.outputs.outputs.as_slice(), [output] if is_integer_type(&output.ty)))
@@ -10266,7 +10266,7 @@ impl StructuralWalker<'_, '_> {
             ]))),
             #[cfg(feature = "internal-checker")]
             (expressions, parameters) if expressions.len() == parameters.len()
-                && (3..=super::checker_project::MAX_RANKED_INTEGER_AXES).contains(&parameters.len())
+                && parameters.len() >= 3
                 && parameters.iter().all(is_integer_type) =>
             {
                 let WalkMode::Callable(walk) = &self.mode else { return None; };

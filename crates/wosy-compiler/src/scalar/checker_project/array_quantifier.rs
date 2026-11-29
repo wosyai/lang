@@ -482,7 +482,7 @@ impl<'a> Cohort<'a> {
                 .collect::<Vec<_>>();
             if let Some(plan) = rank.filter(|_| verified_rank.is_none()) {
                 ranked.insert(plan.target, closed_ranked_evidence::<false>(root, 1, plan,
-                    plan.typed.measure.ok_or(ProjectCheck::Unsupported)?)?);
+                    plan.typed.measure.as_ref().ok_or(ProjectCheck::Unsupported)?)?);
                 deferred_numeric.push(plan);
             }
             let numeric = MixedOrderedEvidence { ranked, bare: bare_evidence };

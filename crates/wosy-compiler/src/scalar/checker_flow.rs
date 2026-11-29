@@ -9921,7 +9921,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                     };
                     use ImportedScalarArgument as Argument;
                     #[cfg(feature = "internal-checker")]
-                    let mut arguments = [None; super::checker_project::MAX_RANKED_INTEGER_AXES];
+                    let mut arguments = vec![None; origin.arguments.as_slice().len()];
                     #[cfg(not(feature = "internal-checker"))]
                     let mut arguments = [None; 2];
                     for (slot, (ordinal, argument)) in origin.arguments.as_slice().iter().enumerate() {

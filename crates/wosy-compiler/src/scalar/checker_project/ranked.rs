@@ -17,7 +17,7 @@ struct Rectangle(Vec<IntegerSet>);
 
 impl Rectangle {
     fn entry(
-        rank: TypedInductionRank<'_>, filter: &[CheckerPredicate], work: &mut usize,
+        rank: &TypedInductionRank<'_>, filter: &[CheckerPredicate], work: &mut usize,
     ) -> Result<Self, ProjectCheck> {
         let mut axes = rank.entries().map(|(slot, _)| IntegerSet::from_type(&slot.ty)
             .ok_or(ProjectCheck::Unsupported)).collect::<Result<Vec<_>, _>>()?;
@@ -65,7 +65,7 @@ impl Rectangle {
     fn reachable(&self) -> bool { self.0.iter().all(|domain| !domain.is_empty()) }
 
     fn split(
-        mut self, rank: TypedInductionRank<'_>, guard: &CheckerPredicate, work: &mut usize,
+        mut self, rank: &TypedInductionRank<'_>, guard: &CheckerPredicate, work: &mut usize,
     ) -> Result<(Self, Self), ProjectCheck> {
         // Pay for partitioning one axis and transporting its unchanged companions.
         for axis in &self.0 { charge(work, axis.interval_count().saturating_add(1))?; }
@@ -134,7 +134,7 @@ impl<'a> Coordinate<'a> {
 
 fn self_use<'a>(
     name: &str, item: &'a ScalarBlockItem, terminated: bool,
-    typed: &TypedProofPostcondition<'_>, rank: TypedInductionRank<'_>,
+    typed: &TypedProofPostcondition<'_>, rank: &TypedInductionRank<'_>,
 ) -> Result<Vec<Coordinate<'a>>, ProjectCheck> {
     let ScalarBlockItem::Expression(ScalarExpression::Call {
         receiver: Some(core), name: instruction, type_arguments: outer_types, arguments: outer, ..
@@ -155,7 +155,7 @@ fn self_use<'a>(
 }
 
 fn check_tail(
-    plan: &PlannedModuleProof<'_>, rank: TypedInductionRank<'_>, call: OccurrenceOrdinal,
+    plan: &PlannedModuleProof<'_>, rank: &TypedInductionRank<'_>, call: OccurrenceOrdinal,
     runtime: &ScalarBlock, proof_args: &[Coordinate<'_>],
 ) -> Result<(), ProjectCheck> {
     let body = plan.typed.body;
@@ -196,11 +196,14 @@ fn check_tail(
 // Each expression consumes only its own coordinate. Thus whenever an earlier
 // axis can tie, *all* values in the next axis are possible on that tie.
 fn transition(
-    rank: TypedInductionRank<'_>, entry: &Rectangle, path: &Rectangle, arguments: &[Coordinate<'_>], work: &mut usize,
+    rank: &TypedInductionRank<'_>, entry: &Rectangle, path: &Rectangle, arguments: &[Coordinate<'_>], work: &mut usize,
 ) -> Result<InductionPremise, ProjectCheck> {
     if !path.reachable() { return Ok(InductionPremise::Unreachable); }
     use std::cmp::Ordering;
-    let mut comparisons = [Ordering::Equal; MAX_RANKED_INTEGER_AXES];
+    if arguments.len() != rank.entries().len() || entry.0.len() != arguments.len()
+        || path.0.len() != arguments.len()
+    { return Err(ProjectCheck::Unsupported); }
+    let mut decisive: Option<(usize, Ordering)> = None;
     let mut sum_delta = rank.sum.then(BigInt::default);
     // Authenticate every actual call argument and its guard, even if a
     // coordinate is not ranked or an earlier coordinate already descends.
@@ -208,7 +211,7 @@ fn transition(
         let domain = &entry.0[i];
         let active = &path.0[i];
         let (low, high) = active.extremes().ok_or(ProjectCheck::Unsupported)?;
-        comparisons[i] = match arg {
+        let compared = match arg {
             Coordinate::Entry => Ordering::Equal,
             Coordinate::Literal(value) => {
                 charge(work, domain.interval_count())?;
@@ -236,6 +239,13 @@ fn transition(
             }
             Coordinate::FloatLiteral(_) | Coordinate::FloatOffset { .. } => return Err(ProjectCheck::Unsupported),
         };
+        if compared != Ordering::Equal {
+            if let Some(priority) = rank.priorities[i] {
+                if decisive.is_none_or(|(current, _)| priority < current) {
+                    decisive = Some((priority, compared));
+                }
+            }
+        }
     }
     if let Some(max_delta) = sum_delta {
         // These coordinate changes use independent input axes, so their
@@ -243,16 +253,13 @@ fn transition(
         return Ok(if max_delta.sign() == num_bigint::Sign::Minus { InductionPremise::Established }
             else { InductionPremise::NotStrict });
     }
-    // With independent axes, if an earlier coordinate can tie, all values
-    // in each suffix coordinate are possible on that tie.
-    for (slot, _) in rank.axes() {
-        match comparisons[slot.ordinal] {
-            Ordering::Greater => return Ok(InductionPremise::NotStrict),
-            Ordering::Less => return Ok(InductionPremise::Established),
-            Ordering::Equal => {}
-        }
-    }
-    Ok(InductionPremise::NotStrict)
+    // The earliest possible non-tie in declared measure order decides,
+    // but every argument above was still authenticated at its source slot.
+    Ok(if decisive.is_some_and(|(_, comparison)| comparison == Ordering::Less) {
+        InductionPremise::Established
+    } else {
+        InductionPremise::NotStrict
+    })
 }
 
 #[derive(Clone)]
@@ -273,7 +280,7 @@ impl RankLane {
     // complement has no active entry without changing the incoming lane.
     fn proves_entry_show(
         &self, claim: &ScalarExpression, typed: &TypedProofPostcondition<'_>,
-        rank: TypedInductionRank<'_>, work: &mut usize,
+        rank: &TypedInductionRank<'_>, work: &mut usize,
     ) -> Result<bool, ProjectCheck> {
         match self {
             Self::Integers(path) => {
@@ -304,7 +311,7 @@ impl RankLane {
     }
 
     fn transition(
-        &self, entry: &Self, rank: TypedInductionRank<'_>, arguments: &[Coordinate<'_>], work: &mut usize,
+        &self, entry: &Self, rank: &TypedInductionRank<'_>, arguments: &[Coordinate<'_>], work: &mut usize,
     ) -> Result<InductionPremise, ProjectCheck> {
         match (self, entry) {
             (Self::Integers(path), Self::Integers(entry)) => transition(rank, entry, path, arguments, work),
@@ -372,9 +379,9 @@ impl CappedTailRecipe {
 }
 
 pub(super) fn verify_capped_wide<'a>(
-    plan: &'a PlannedModuleProof<'_>, rank: TypedInductionRank<'_>,
+    plan: &'a PlannedModuleProof<'_>, rank: &TypedInductionRank<'_>,
 ) -> Result<CappedTailRecipe, ProjectCheck> {
-    if !(3..=MAX_RANKED_INTEGER_AXES).contains(&rank.entries().count()) || rank.float_entry().is_some() || rank.sum {
+    if rank.entries().len() < 3 || rank.float_entry().is_some() || rank.sum {
         return Err(ProjectCheck::Unsupported);
     }
     let mut captured = None;
@@ -385,13 +392,13 @@ pub(super) fn verify_capped_wide<'a>(
 }
 
 pub(super) fn verify<'a>(
-    plan: &'a PlannedModuleProof<'_>, rank: TypedInductionRank<'_>,
+    plan: &'a PlannedModuleProof<'_>, rank: &TypedInductionRank<'_>,
 ) -> Result<RankedInductionOutcome<'a>, ProjectCheck> {
     verify_impl(plan, rank, None)
 }
 
 fn verify_impl<'a>(
-    plan: &'a PlannedModuleProof<'_>, rank: TypedInductionRank<'_>,
+    plan: &'a PlannedModuleProof<'_>, rank: &TypedInductionRank<'_>,
     mut capture: Option<&mut Option<CappedTailRecipe>>,
 ) -> Result<RankedInductionOutcome<'a>, ProjectCheck> {
     let typed = &plan.typed;
@@ -601,7 +608,7 @@ fn verify_impl<'a>(
 
 #[cfg(test)]
 pub(super) fn audit_premise(
-    plan: &PlannedModuleProof<'_>, rank: TypedInductionRank<'_>,
+    plan: &PlannedModuleProof<'_>, rank: &TypedInductionRank<'_>,
 ) -> Result<InductionPremise, ProjectCheck> {
     let [ScalarBlockItem::Expression(ScalarExpression::If { condition, else_branch, .. })] = plan.steps.items.as_slice()
         else { return Err(ProjectCheck::Unsupported); };
