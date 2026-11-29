@@ -637,8 +637,8 @@ impl<'a> ScalarBuildValidation<'a> {
         self.projected_owner_lowering
     }
 
-    pub(crate) fn needs_projected_borrow_caller(&self, module: usize, item: usize) -> bool {
-        self.private_runtime_reads.projected.contains_key(&(module, item, None))
+    pub(crate) fn needs_projected_borrow_caller(&self, module: usize, item: usize, arm: Option<usize>) -> bool {
+        self.private_runtime_reads.projected.contains_key(&(module, item, arm))
     }
 
     pub(crate) fn closed_projected_owner(

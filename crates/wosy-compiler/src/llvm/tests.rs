@@ -20427,13 +20427,17 @@ fn projected_owner_borrowed_recursive_worker_keeps_extent_and_caller_retirement(
     );
     let text = include_str!("../../tests/fixtures/projected-owner-recursive.w");
     for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
-        for (authored, sealed) in [
-            (text.to_owned(), true),
-            (text.replace("_walk", "walk"), false),
+        for (authored, sealed, arm) in [
+            (text.to_owned(), true, false),
+            (text.replace("unit(u64,u64,u64) inspect = fn", "inspect = overload { u64(u64) => fn(n) { n }; unit(u64,u64,u64) => fn")
+                .replace("%%end", "};
+inspect(3,0,1);
+%%end"), true, true),
+            (text.replace("_walk", "walk"), false, false),
             (text.replace("unit(u64,u64,u64) inspect", "u64(u64) opaque = fn(n) { n };
 unit(u64,u64,u64) inspect")
                 .replace("    _walk(&!local.storage", "    opaque(count);
-    _walk(&!local.storage"), false),
+    _walk(&!local.storage"), false, false),
         ] {
             let parsed = parse_source(source.clone(), authored, &[]);
             assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
@@ -20466,7 +20470,14 @@ unit(u64,u64,u64) inspect")
                 MemoryBuffer::create_from_memory_range_copy(ir.as_bytes(), "projected recursive loan"),
             ).unwrap();
             module.verify().unwrap();
-            let inspect = module.get_function(&symbol("inspect")).unwrap();
+            let inspect_symbol = if arm {
+                let root = symbol("inspect");
+                let arm = super::encoded_llvm_name("wosy_overload", [root.as_str(), "1"]);
+                super::generic_specialization_name(&arm, &[])
+            } else {
+                symbol("inspect")
+            };
+            let inspect = module.get_function(&inspect_symbol).unwrap();
             let worker = module.get_function(&symbol("_walk")).unwrap();
             let leaf = module.get_function(&symbol("_write")).unwrap();
             let alloc = module.get_function(super::CORE_ALLOC_SYMBOL).unwrap();
@@ -20505,14 +20516,14 @@ unit(u64,u64,u64) inspect")
             assert!(calls(worker, alloc).is_empty() && calls(leaf, alloc).is_empty());
             if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
                 let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
-                let inspect = symbol("inspect");
+                let inspect = inspect_symbol;
                 let adapter = format!(r#"
 define void @wosy_recursive(i64 %count, i64 %index, i64 %remaining) {{
     call void @{inspect}(i64 %count, i64 %index, i64 %remaining)
     ret void
 }}
 "#);
-                write_projected_owner_qualification(out, target, "recursive", &ir, &adapter);
+                write_projected_owner_qualification(out, target, if arm { "recursive-arm" } else { "recursive" }, &ir, &adapter);
             }
         }
     }

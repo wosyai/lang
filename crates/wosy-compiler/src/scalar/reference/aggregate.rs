@@ -5870,6 +5870,7 @@ struct OrdinaryCohorts {
     transport_uses: HashMap<BodyKey, Option<Vec<(BodyKey, usize)>>>,
     checked_length_uses: BTreeSet<(BodyKey, usize)>,
     allow_disjoint_scalar_local_calls: bool,
+    allow_authored_transport_candidates: bool,
     namespace: BTreeMap<BodyKey, Vec<SnapshotUse>>,
     indexed: BTreeMap<BodyKey, ClosedIndexedSnapshot>,
     terminal_indexed: BTreeMap<BodyKey, [ClosedIndexedSnapshot; 2]>,
@@ -6018,7 +6019,8 @@ impl OrdinaryCohorts {
                     ResolvedCallTarget::ModuleCallable { source, declaration_span, concrete } => {
                         let Some(target) = selected(source, *declaration_span) else { continue };
                         self.record_transport_use(target,
-                            (monomorphic && arm.is_none() && matches!(concrete, ConcreteCallSelection::Declaration)
+                            (monomorphic && (arm.is_none() || self.allow_authored_transport_candidates)
+                                && matches!(concrete, ConcreteCallSelection::Declaration)
                                 && !sites.declared_unsafe_calls.contains(&occurrence.ordinal.0))
                             .then_some((caller, occurrence.ordinal.0)));
                         if let Some((candidate, copy)) = self.private.get_mut(&target) {
@@ -11272,6 +11274,7 @@ impl ProjectReferenceResults {
         };
         let mut census = OrdinaryCohorts {
             allow_disjoint_scalar_local_calls: true,
+            allow_authored_transport_candidates: projected_owners,
             ..OrdinaryCohorts::default()
         };
         let mut reservations = AggregateReservations::default();
@@ -11302,8 +11305,8 @@ impl ProjectReferenceResults {
                         })();
                         possible_relays.extend(relay);
                     }
-                    for arm in 0..function.overload_arms.len() {
-                        reservations.bodies.insert((module, item, Some(arm)), false);
+                    for (arm, declaration) in function.overload_arms.iter().enumerate() {
+                        reservations.bodies.insert((module, item, Some(arm)), projected_owners && normal(declaration));
                     }
                 }
             }
@@ -11507,7 +11510,7 @@ impl ProjectReferenceResults {
                     }
                 }
                 let CfgPointKind::Borrow { place, loan } = &cfg.points.get(borrow.0)?.kind else { return None };
-                if projected_owners && exclusive_relay && caller.2.is_none() && caller.0 == target.0
+                if projected_owners && exclusive_relay && caller.0 == target.0
                     && loan.mode == mode && loan.parent.is_none() && mode == ScalarReferenceMutability::Mutable
                     && loan.origin_place == *place
                 {
@@ -11524,7 +11527,11 @@ impl ProjectReferenceResults {
                         }) if actual == &place.place)
                             || cfg.points.get(borrow.0)?.source_span.range != sites.occurrences.get(address.0)?.span
                         { return None; }
-                        let callee = function(caller.0, caller.1)?;
+                        let declaration = function(caller.0, caller.1)?;
+                        let callee = match caller.2 {
+                            Some(arm) => declaration.overload_arms.get(arm)?,
+                            None => declaration,
+                        };
                         let ScalarType::Callable { outputs, .. } = &callee.signature else { return None; };
                         if !normal(callee) || callee.body.unsafe_context
                             || !matches!(outputs.outputs.as_slice(), [output] if output.ty == ScalarType::Unit)
@@ -11543,7 +11550,7 @@ impl ProjectReferenceResults {
                         return None;
                     }
                 }
-                if loan.mode != mode || loan.parent.is_some()
+                if caller.2.is_some() || loan.mode != mode || loan.parent.is_some()
                     || &loan.origin_place.binding != &place.binding || !place.projections.is_empty()
                     || !matches!(place.place, ScalarPlace::Name { .. })
                 { return None; }

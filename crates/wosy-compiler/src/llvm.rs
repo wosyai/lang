@@ -1874,7 +1874,7 @@ fn emit_project_llvm<'a>(
             _ => None,
         };
         if projected.is_none() && (aggregate.is_some_and(|body| body.projected_array_return.is_some())
-            || (original && arm.is_none() && project_build.is_some_and(|build| build.needs_projected_borrow_caller(ordinal, item))))
+            || (original && project_build.is_some_and(|build| build.needs_projected_borrow_caller(ordinal, item, arm))))
         {
             return Err("prepared projected ownership cannot share an incompatible lowering route".into());
         }
