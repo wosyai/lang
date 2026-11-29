@@ -68,9 +68,13 @@ function Restore-ExactLibXml([string]$LlvmLib) {
     [void](Invoke-Stage DownloadLibXml $curl @('--disable','--fail','--silent','--show-error','--location','--max-redirs','3','--proto','=https','--proto-redir','=https','--connect-timeout','20','--max-time','60','--max-filesize','8388608','--output',$xml,$xmlUrl) 60 -ProgressPath $xml -OutputLimit 8MB)
     if ((Get-FileHash -LiteralPath $xml -Algorithm SHA256).Hash -ine $xmlSha) { throw 'GNOME libxml2 source changed' }
     Mark "LIBXML SOURCE sha256=$xmlSha compressed_bytes=$((Get-Item -LiteralPath $xml).Length)"
-    $tar=(Join-Path $env:SystemRoot 'System32\tar.exe')
-    [void](Invoke-Stage ExpandLibXml $tar @('-xf',$xml,'-C',$root) 45)
+    $xmlTar=Join-Path $root 'libxml2-2.9.12.tar'
+    [void](Invoke-Stage ExpandLibXmlXZ $seven @('x','-y','-bb0',"-o$root",'--',$xml) 45 -ProgressPath $xmlTar -OutputLimit 128MB)
+    $xmlTarItem=Get-Item -LiteralPath $xmlTar
+    if ($xmlTarItem.PSIsContainer -or $xmlTarItem.Length -eq 0 -or ($xmlTarItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unexpected GNOME tar member' }
     $src=Join-Path $root 'libxml2-2.9.12'
+    [void](Invoke-Stage ExpandLibXmlTar $seven @('x','-y','-bb0',"-o$root",'--',$xmlTar,'libxml2-2.9.12/*') 45 -ProgressPath $src)
+    Remove-Item -LiteralPath $xmlTar -Force
     $build=Join-Path $root 'xml-build'
     $stage=Join-Path $root 'xml-prefix'
     if (!(Test-Path -LiteralPath (Join-Path $src 'CMakeLists.txt') -PathType Leaf)) { throw 'Unexpected GNOME libxml2 source layout' }

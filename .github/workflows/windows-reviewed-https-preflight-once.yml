@@ -27,7 +27,7 @@ jobs:
           $sealed = Join-Path $env:GITHUB_WORKSPACE 'qualification/.github/windows-native-qa'
           $source = Join-Path $env:GITHUB_WORKSPACE 'exact-source'
           $records = @{
-            'qualify.ps1' = '667c4f5fcb69297d80dba2932c5bf88b298f94fa9baf6b435b84750a90e6958a'
+            'qualify.ps1' = 'bf71229c1f9840dc55e83363791048ef101d390a47d5b697464c056194d9bf4a'
             'private-source.patch' = '2f026dcf13b1d86c87d086511af6dc2e35b1249547505f07deb69deb78322cb4'
             'private-qualification.ps1' = '71e6cab1db30d214333198839537aea2e39a3628536dd102f235ae2cafcac406'
           }
