@@ -23833,9 +23833,21 @@ run(3,5,7,4);
             Err(failure) => failure.into_ordered_diagnostics(),
         };
         assert!(diagnostics.iter().any(|error| error.code == "B0003"), "{diagnostics:?}");
+        let carrier = text.replace("struct Top { u64 mark; Bottom[] lower; }", "struct Top { Bottom[] lower; }")
+            .replace("Top[top] upper;", "Bottom[top] initial; Top upper = { .lower = initial; };")
+            .replace("upper[0].lower = ", "upper.lower = ")
+            .replace("*(u64[]) observed = &upper[0].lower[0].payload;",
+                "Bottom[] selected = upper.lower; *(u64[]) observed = &selected[0].payload;");
+        let unavailable_from_carrier = carrier.replace("right[0].payload", "right[1].payload");
+        let diagnostics = match prepare(&unavailable_from_carrier) {
+            Ok(prepared) => analyze_scalar_build(&prepared).diagnostics().to_vec(),
+            Err(failure) => failure.into_ordered_diagnostics(),
+        };
+        assert!(diagnostics.iter().any(|error| error.code == "B0003"), "{diagnostics:?}");
         for (program, suffix, allocations, frees, stores, flags) in [(text, "indexed-selected-tree", 5, 3, 4, 0),
             (guarded_cleanup.as_str(), "indexed-selected-tree-different-rows", 5, 4, 6, 2),
-            (deep_optional.as_str(), "indexed-selected-tree-deep-optional", 7, 6, 10, 4)] {
+            (deep_optional.as_str(), "indexed-selected-tree-deep-optional", 7, 6, 10, 4),
+            (carrier.as_str(), "indexed-selected-tree-carrier", 5, 4, 5, 0)] {
             let prepared = prepare(program).unwrap_or_else(|failure| panic!("{:?}", failure.into_ordered_diagnostics()));
             let build = analyze_scalar_build(&prepared);
             assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());

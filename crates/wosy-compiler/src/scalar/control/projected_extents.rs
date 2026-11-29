@@ -1784,23 +1784,34 @@ impl<'a> ProjectedExtents<'a> {
                                 }
                             }
                         }
-                        if existing.nested != flow.nested {
+                        if existing.nested != flow.nested || existing.carried != flow.carried {
                             if !matches!(self.cfg.points.get(successor.0)?.kind, K::Join | K::ConditionalOutput { .. }) {
                                 return None;
                             }
-                            let roots = |branch: &Live<'b>| branch.nested.keys()
-                                .filter(|root| !branch.nested_owners.contains(*root))
-                                .copied().collect::<Vec<_>>();
+                            if !existing.carried.keys().eq(flow.carried.keys()) { return None; }
+                            let mut direct_pairs = BTreeSet::new();
+                            for (&lane, &left) in &existing.carried {
+                                let &right = flow.carried.get(&lane)?;
+                                if !existing.owners.contains(&lane) || !flow.owners.contains(&lane)
+                                    || !direct_pairs.insert((left, right)) { return None; }
+                            }
+                            let roots = |branch: &Live<'b>| {
+                                let carried: BTreeSet<_> = branch.carried.values().copied().collect();
+                                branch.nested.keys().filter(|root| !branch.nested_owners.contains(*root)
+                                    && !carried.contains(*root)).copied().collect::<Vec<_>>()
+                            };
                             let left_roots = roots(existing);
                             let right_roots = roots(&flow);
                             if left_roots != right_roots { return None; }
-                            let mut work: Vec<_> = left_roots.into_iter().map(|root| (root, root)).collect();
+                            let mut work: Vec<_> = left_roots.into_iter().map(|root| (root, root))
+                                .chain(direct_pairs.iter().copied()).collect();
                             let mut replacements = BTreeMap::new();
                             let mut seen = BTreeSet::new();
                             while let Some((left, right)) = work.pop() {
                                 if !seen.insert((left, right)) { return None; }
                                 if left != right {
-                                    if !existing.nested_owners.contains(left) || !flow.nested_owners.contains(right)
+                                    if !(direct_pairs.contains(&(left, right))
+                                        || (existing.nested_owners.contains(left) && flow.nested_owners.contains(right)))
                                         || replacements.insert(right, left).is_some()
                                     { return None; }
                                     // Both branches constructed real typed
@@ -1856,6 +1867,7 @@ impl<'a> ProjectedExtents<'a> {
                                     }
                                 }
                             }
+                            for root in flow.carried.values_mut() { *root = normalize(*root); }
                             let mut rewritten = BTreeMap::new();
                             for (owner, contents) in std::mem::take(&mut flow.children) {
                                 if rewritten.insert(normalize(owner), contents).is_some() { return None; }
