@@ -23,6 +23,8 @@ pub(super) mod ranked_float;
 #[cfg(feature = "internal-checker")]
 mod independent_guard;
 #[cfg(feature = "internal-checker")]
+mod finite_float_pairs;
+#[cfg(feature = "internal-checker")]
 mod range_envelopes;
 #[cfg(feature = "internal-checker")]
 mod source_call_census;
@@ -1470,6 +1472,18 @@ fn check_unused_module<const COLLECT: bool, const ENTRY_EVIDENCE: bool, Proof: S
         let body = calls.function_body(ordinal, item, None).ok_or(ProjectCheck::MissingRootOccurrences)?;
         if !function.generic_parameters.is_empty() || !function.overload_arms.is_empty() {
             return Err(ProjectCheck::Unsupported);
+        }
+        #[cfg(feature = "internal-checker")]
+        if COLLECT && !Proof::ENABLED {
+            if let Some(plan)=finite_float_pairs::Plan::new(body) {
+                let effects=failures.as_deref_mut().ok_or(ProjectCheck::Unsupported)?;
+                let plan=plan.search(|failure,_| {effects.push_callable(body,&module.source,failure);Some(false)})
+                    .ok_or(ProjectCheck::Unsupported)?;
+                let super::checker_flow::CallableHistoryCompletion::Exhausted(observed)=plan
+                    else {return Err(ProjectCheck::Unsupported);};
+                active|=observed;
+                continue;
+            }
         }
         #[cfg(feature = "internal-checker")]
         if let Some(stable)=stable_source.filter(|_| COLLECT && ENTRY_EVIDENCE && !Proof::ENABLED) {
@@ -13136,7 +13150,8 @@ fn plan_closed_authored_roots(
             continue;
         }
         let symbolic_initialized = module < startup_count && !owner.may_enter_independently((module,item));
-        if allow_startup_scalars && (mixed_guard_plan(project, calls, (module, item), body, symbolic_initialized).is_some()
+        if allow_startup_scalars && (finite_float_pairs::Plan::new(body).is_some()
+            || mixed_guard_plan(project, calls, (module, item), body, symbolic_initialized).is_some()
             // Only terminal read identities, dimensions and types enter this
             // plan. No value from initialized storage is substituted.
             || closed_dormant_float_plan(project, calls, (module, item), body, module < startup_count).is_some()) {
@@ -14121,6 +14136,19 @@ fn collect_unreached_authored_paths(
         let graph = ClosedAuthoredHistories { project, calls, visits: symbolic_visits, work: &work,
             observed: &nested_active, record: &record, callbacks:owner.callable_value_graph() };
         let body = calls.function_body(ordinal, item, None).ok_or(ProjectCheck::Unsupported)?;
+        if let Some(plan)=finite_float_pairs::Plan::new(body) {
+            match plan.search(|failure,steps| record((ordinal,item),failure,&[],steps))
+                .ok_or(ProjectCheck::Unsupported)? {
+                CallableHistoryCompletion::Exhausted(observed)=>active|=observed,
+                CallableHistoryCompletion::LimitReached if selected.borrow().0.remaining()==0=>{
+                    active=true;
+                    completion=StartupAuthoredCompletion::LimitReached;
+                    break;
+                }
+                CallableHistoryCompletion::LimitReached=>return Err(ProjectCheck::Unsupported),
+            }
+            continue;
+        }
         if expected==InitializationVisit::Completed && !owner.has_opaque_artifact() && stateful_independent_shape(body) {
             let stable=stable_startup.get_or_insert_with(||independent_guard::CompletedSourceValues::authenticate(owner,initialization))
                 .as_ref().and_then(|snapshot|snapshot.for_module(ordinal));

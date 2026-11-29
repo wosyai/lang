@@ -3237,3 +3237,39 @@ fn exact_plain_startup_return_carries_the_original_pure_nested_expression() {
         assert!(!fixture.run(&["--main-flow-only"]).status.success());
     }
 }
+#[test]
+fn finite_float_pairs_use_every_order_cell_and_original_branch_diagnostics() {
+    for layout in ["native","wasm-wasip1"] {
+        for ty in ["f32","f64"] {
+            let original=r#"%%start
+                unit(TYPE,TYPE) compare=fn(a,b){
+                    if(a<b) {
+                        core.require(b>a,{.stdout="L";.stderr="[less]";.code=90;.files=[];});
+                    } else {
+                        if(a==b) {
+                            core.require(b<=a,{.stdout="E";.stderr="[equal]";.code=91;.files=[];});
+                        } else {
+                            core.require(a>b,{.stdout="G";.stderr="[greater]";.code=92;.files=[];});
+                        };
+                    };
+                    core.require(a==a,{.stdout="R";.stderr="[reflexive]";.code=93;.files=[];});
+                };
+            %%end"#.replace("TYPE",ty);
+            for manifest in ["",OPAQUE_CHECK_BUILDER] {
+                let fixture=Fixture::new();
+                for flags in [&["--declared-package"][..],&["--declared-package","--all-errors"][..]] {
+                    fixture.package("",layout,"dev",manifest,&original);
+                    assert_terminal(&fixture.run(flags),0,b"",b"");
+                    fixture.package("",layout,"dev",manifest,&original.replace("b<=a", "b<a"));
+                    assert_terminal(&fixture.run(flags),91,b"E",b"[equal]");
+                }
+                let altered=original.replace("b>a,{","b<a,{").replace("b<=a,{","b<a,{").replace("a>b,{","a<b,{");
+                fixture.package("",layout,"dev",manifest,&altered);
+                assert_terminal(&fixture.run(&["--main-flow-only"]),0,b"",b"");
+                assert_terminal(&fixture.run(&["--declared-package"]),90,b"L",b"[less]");
+                assert_terminal(&fixture.run(&["--declared-package","--max-errors","2"]),90,b"LE",b"[less][equal]");
+                assert_terminal(&fixture.run(&["--declared-package","--all-errors"]),90,b"LEG",b"[less][equal][greater]");
+            }
+        }
+    }
+}
