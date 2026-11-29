@@ -526,8 +526,11 @@ pub(super) fn install_indexed_owner<'ctx>(
     { return Err("indexed owner does not belong to its containing array".into()); }
     memory::check_release_index(state, context.i64_type().const_int(install.index, false), outer.pair.extent)?;
     let child = take_generated(state, &mut frame, &install.child, &install.element)?;
-    if frame.children.entry(install.owner).or_default().insert((install.index, install.field), child).is_some() {
-        return Err("cannot overwrite a live indexed owner".into());
+    let replaced = frame.children.entry(install.owner).or_default().insert((install.index, install.field), child);
+    match (replaced, install.replaced) {
+        (Some(previous), true) => release_pair(context, state, previous)?,
+        (None, false) => {},
+        _ => return Err("indexed replacement disagrees with the checked predecessor".into()),
     }
     state.projected_owner = Some(frame);
     Ok(true)

@@ -22610,3 +22610,56 @@ define void @wosy_indexed_owner(i64 %rows, i64 %bytes, i64 %words, i64 %other) {
         }
     }
 }
+
+#[test]
+fn projected_owner_replacing_an_indexed_child_retires_only_the_displaced_backing() {
+    let text = "%%start
+struct Row { u64 marker; u64[] child; }
+struct Pack { Row[] rows; }
+unit(u64,u64,u64,u64) run = fn(count,old_len,new_len,sibling_len) {
+    Row[count] backing;
+    Pack sealed = { .rows = backing; };
+    Row[] rows = sealed.rows;
+    u64[old_len] old;
+    rows[0].child = old;
+    u64[sibling_len] sibling;
+    rows[1].child = sibling;
+    u64[new_len] replacement;
+    rows[0].child = replacement;
+};
+run(2,3,5,7);
+%%end";
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let source = SourceIdentity::new("project".into(), "package".into(), "src/projected-indexed-replacement.w".into(), "r1".into());
+        let parsed = parse_source(source.clone(), text.to_owned(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = crate::prepare_scalar_project_with_access(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+            vec![source.clone()], ScalarPreparationInputs { target_layout: layout },
+            Some(wosy_stdlib_source::CheckedAccessComponent::linked()))
+            .unwrap_or_else(|failure| panic!("{:?}", failure.into_ordered_diagnostics()));
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        let ir = emit_scalar_build_project_llvm(&build).unwrap().to_text();
+        let run = project_function_name(&source, "run");
+        let caller = self_tail_test_body(&ir, "void", &run);
+        let allocations: Vec<_> = caller.lines().filter(|line| line.contains("call ptr @__wosy_core_alloc"))
+            .map(|line| line.split_once(" = ").unwrap().0.trim()).collect();
+        let releases: Vec<_> = caller.lines().filter_map(|line| line.split_once("call void @__wosy_core_free(ptr "))
+            .map(|(_, operand)| operand.trim_end_matches(')')).collect();
+        assert_eq!(allocations.len(), 4, "{caller}");
+        assert_eq!(releases.len(), 4, "{caller}");
+        assert_eq!(&releases[..3], [allocations[1], allocations[3], allocations[2]], "{caller}");
+        assert!(releases[3].starts_with("%projected_array_backing"), "{caller}");
+        if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
+            let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+            let adapter = format!(r#"
+define void @wosy_indexed_owner(i64 %rows, i64 %old, i64 %new, i64 %sibling) {{
+    call void @{run}(i64 %rows, i64 %old, i64 %new, i64 %sibling)
+    ret void
+}}
+"#);
+            write_projected_owner_qualification(out, target, "projected-indexed-replace", &ir, &adapter);
+        }
+    }
+}
