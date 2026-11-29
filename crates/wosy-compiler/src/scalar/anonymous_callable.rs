@@ -297,21 +297,95 @@ pub(super) fn collect_prepared_generated_callables(
     Ok(arms)
 }
 
-fn indexed_tree_factories(module: &ScalarModule, body: &ScalarBlock) -> IsolatedDependencies {
-    let wanted: HashSet<_> = body.items.iter().filter_map(|item| {
-        let ScalarBlockItem::LocalBinding(binding) = item else { return None; };
-        if !matches!(binding.declared_type, ScalarType::RuntimeArray { .. }) { return None; }
-        let ScalarExpression::GeneratedArray { factory, .. } = &binding.value else { return None; };
-        let ScalarExpression::Name { name, .. } = factory.as_ref() else { return None; };
-        Some(name.as_str())
-    }).collect();
+fn indexed_factory_declarations(module: &ScalarModule) -> HashMap<&str, (&ScalarItem, ByteSpan)> {
+    module.items.iter().filter_map(|item| {
+        let ScalarItem::Function(function) = item else { return None; };
+        (function.generic_parameters.is_empty() && function.overload_arms.is_empty()
+            && !function.body.unsafe_context && closed_scalar_signature(&function.signature))
+            .then_some((function.name.as_str(), (item, function.name_span)))
+    }).collect()
+}
+
+fn indexed_tree_factories(
+    module: &ScalarModule, body: &ScalarBlock, declarations: &HashMap<&str, (&ScalarItem, ByteSpan)>,
+) -> IsolatedDependencies {
+    // Only generated-array initializers in the actual arm's own lexical
+    // blocks may request helper declarations. A nested callable owns a
+    // different scope and contributes no dependencies to its parent.
+    enum Work<'a> { Block(&'a ScalarBlock), Expression(&'a ScalarExpression), Place(&'a ScalarPlace) }
+    let mut work = vec![Work::Block(body)];
+    let mut wanted = BTreeSet::new();
+    while let Some(next) = work.pop() {
+        match next {
+            Work::Block(block) => {
+                for item in &block.items {
+                    match item {
+                        ScalarBlockItem::LocalBinding(binding) => {
+                            if let (ScalarType::RuntimeArray { .. }, ScalarExpression::GeneratedArray { factory, .. }) =
+                                (&binding.declared_type, &binding.value) {
+                                if let ScalarExpression::Name { name, .. } = factory.as_ref() {
+                                    wanted.insert(name.as_str());
+                                }
+                            }
+                            work.push(Work::Expression(&binding.value));
+                        }
+                        ScalarBlockItem::Expression(expression) => work.push(Work::Expression(expression)),
+                        ScalarBlockItem::Assignment(assignment) => {
+                            work.extend(assignment.values.iter().map(Work::Expression));
+                            work.extend(assignment.targets.iter().map(|target| Work::Place(&target.place)));
+                        }
+                    }
+                }
+            }
+            Work::Expression(expression) => match expression {
+                ScalarExpression::If { condition, then_branch, else_branch, .. } => {
+                    work.push(Work::Expression(condition));
+                    work.push(Work::Block(then_branch));
+                    work.push(Work::Block(else_branch));
+                }
+                ScalarExpression::UnitIf { condition, then_branch, .. } => {
+                    work.push(Work::Expression(condition));
+                    work.push(Work::Block(then_branch));
+                }
+                ScalarExpression::Block(block) => work.push(Work::Block(block)),
+                ScalarExpression::Binary { left, right, .. } => {
+                    work.push(Work::Expression(left));
+                    work.push(Work::Expression(right));
+                }
+                ScalarExpression::Unary { operand, .. } | ScalarExpression::ValueField { receiver: operand, .. } =>
+                    work.push(Work::Expression(operand)),
+                ScalarExpression::Call { arguments, .. } => work.extend(arguments.iter().map(Work::Expression)),
+                ScalarExpression::IndexedInvoke { selected, arguments, .. } => {
+                    work.push(Work::Expression(selected));
+                    work.extend(arguments.iter().map(Work::Expression));
+                }
+                ScalarExpression::StructLiteral { fields, .. } =>
+                    work.extend(fields.iter().map(|field| Work::Expression(&field.value))),
+                ScalarExpression::ArrayLiteral { elements, .. } => work.extend(elements.iter().map(Work::Expression)),
+                ScalarExpression::GeneratedArray { factory, count, .. } => {
+                    work.push(Work::Expression(factory));
+                    work.push(Work::Expression(count));
+                }
+                ScalarExpression::RawAddress { place, .. } | ScalarExpression::CheckedAddress { place, .. }
+                | ScalarExpression::Dereference { place, .. } | ScalarExpression::IndexedRead { place, .. } =>
+                    work.push(Work::Place(place)),
+                _ => {}
+            },
+            Work::Place(place) => match place {
+                ScalarPlace::Name { .. } => {}
+                ScalarPlace::Field { base, .. } => work.push(Work::Place(base)),
+                ScalarPlace::Dereference { pointer, .. } => work.push(Work::Expression(pointer)),
+                ScalarPlace::Index { base, index, .. } => {
+                    work.push(Work::Place(base));
+                    work.push(Work::Expression(index));
+                }
+            },
+        }
+    }
     let mut result = IsolatedDependencies::default();
-    for item in &module.items {
-        let ScalarItem::Function(function) = item else { continue; };
-        if wanted.contains(function.name.as_str()) && function.generic_parameters.is_empty()
-            && function.overload_arms.is_empty() && !function.body.unsafe_context && closed_scalar_signature(&function.signature)
-        {
-            result.factories.insert(SourceSpan::new(module.source.clone(), function.name_span));
+    for name in wanted {
+        if let Some(&(item, span)) = declarations.get(name) {
+            result.factories.insert(SourceSpan::new(module.source.clone(), span));
             result.same_source.push(item.clone());
         }
     }
@@ -323,6 +397,7 @@ pub(super) fn collect_prepared_inline_arms(
 ) -> Result<BTreeMap<PreparedInlineOwner, PreparedAnonymousCallable>, Vec<Diagnostic>> {
     let mut arms = BTreeMap::new();
     for (module, actual) in outer.project().modules.iter().enumerate() {
+        let mut indexed_factories = None;
         for (item, value) in actual.items.iter().enumerate() {
             let ScalarItem::Function(fun) = value else { continue; };
             if !fun.generic_parameters.is_empty() || !fun.overload_arms.is_empty() { continue; }
@@ -355,7 +430,9 @@ pub(super) fn collect_prepared_inline_arms(
                     let arm = check_isolated_arm_with_declarations(source, value.clone(), element.as_ref().clone(),
                         target, None, if has_owner { &actual.structs } else { &[] },
                         if has_owner { outer.checked_access() } else { None },
-                        if owning_result { indexed_tree_factories(actual, body) } else { Default::default() })?;
+                        if owning_result {
+                            indexed_tree_factories(actual, body, indexed_factories.get_or_insert_with(|| indexed_factory_declarations(actual)))
+                        } else { Default::default() })?;
                     if arms.insert(key, arm).is_some() {
                         return Err(vec![arm_diagnostic(source, expression_span(value), "duplicate prepared inline callable element")]);
                     }

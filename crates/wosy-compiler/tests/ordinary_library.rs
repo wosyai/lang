@@ -4599,9 +4599,7 @@ fn checked_projected_reference_from_selected_anonymous_callable_keeps_its_actual
         .replace("    Branch[] incoming = selected(count);\n    *(u64[]) first = &incoming[0].tips[0].payload;\n    *(u64[]) second = &incoming[0].tips[1].payload;\n    (*first)[0] + (*second)[0]",
             "    *u64 chosen = selected(count);\n    if (chosen == null) { 0 } else { *chosen }");
     let nullable = text.replacen("slots = [fn(count) {\n", "slots = [fn(count) {\n        if (count == 0) { null } else {\n", 1)
-        .replacen("    }, fn(count)", "        }\n    }, fn(count)", 1)
-        .replacen("u64[] selected = [first_factory; count];", "u64[count] selected; selected[0] = 10;", 1)
-        .replacen("u64[] sibling = [first_factory; sibling_count];", "u64[sibling_count] sibling;", 1);
+        .replacen("    }, fn(count)", "        }\n    }, fn(count)", 1);
     assert_ne!(nullable, text);
     for (nullable, text) in [(false, text.as_str()), (true, nullable.as_str())] {
         let source = source("checked_projected_inline_family", "src/main.w");
