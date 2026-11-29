@@ -184,6 +184,7 @@ pub(crate) type ProjectedFieldLane = (ReferenceBindingId, ScalarStructFieldId);
 
 #[derive(Default)]
 struct IndexedCarrierFlow {
+    aliases: BTreeMap<ReferenceBindingId, ReferenceBindingId>,
     terminal: BTreeMap<ProjectedFieldLane, ReferenceBindingId>,
     replacement: BTreeMap<CfgPointId, (ReferenceBindingId, BTreeMap<(IndexedOwnerRow, ScalarStructFieldId), IndexedChildPresence>)>,
 }
@@ -1002,7 +1003,8 @@ impl<'a> ProjectedExtents<'a> {
                         || plain_types.insert(*source, *element).is_some_and(|prior| prior != *element)
                         || plain_types.insert(*owner, *element).is_some_and(|prior| prior != *element)
                     { return None; }
-                    indexed_move_roots.insert((*owner).clone(), self.indexed_root(owner).clone());
+                    indexed_move_roots.insert((*owner).clone(), carrier_flow.aliases.get(owner)
+                        .unwrap_or_else(|| self.indexed_root(owner)).clone());
                     continue;
                 }
                 T::FieldFromLiteral { source, transfer, .. }
@@ -1064,10 +1066,8 @@ impl<'a> ProjectedExtents<'a> {
                     }
                     T::DetachField { owner, field, source, transfer, rhs } => {
                         if !transfers.insert(*transfer) || !exact_detaches.insert(*transfer) { return None; }
-                        if let Some(root) = self.facts.indexed_detached_roots.get(owner) {
-                            if self.facts.indexed_carrier_roots.get(&((*source).clone(), (*field).clone())) != Some(root) {
-                                return None;
-                            }
+                        if self.facts.indexed_detached_roots.contains_key(owner) {
+                            let root = carrier_flow.aliases.get(owner)?;
                             indexed_move_roots.insert((*owner).clone(), root.clone());
                         }
                         (*owner, lanes.get(field)?, EmittableProjectedBinding::Detach {
@@ -1193,6 +1193,7 @@ impl<'a> ProjectedExtents<'a> {
             // Exact roots presently held by live carrier lanes, not their
             // original declaration roots. Must agree at ordinary CFG joins.
             carried: BTreeMap<Owner<'a>, &'a ReferenceBindingId>,
+            aliases: BTreeMap<&'a ReferenceBindingId, &'a ReferenceBindingId>,
 
             // No dynamic alias or implicit release is assumed for rows:
             // reaching paths must agree on exactly which children they own.
@@ -1202,6 +1203,9 @@ impl<'a> ProjectedExtents<'a> {
             maybe_root_retired: BTreeSet<&'a ReferenceBindingId>,
             transferred_result: bool,
         }
+        let root_of = |aliases: &BTreeMap<&'b ReferenceBindingId, &'b ReferenceBindingId>, owner: &'b ReferenceBindingId| {
+            aliases.get(owner).copied().unwrap_or_else(|| self.indexed_root(owner))
+        };
         #[derive(Clone, Copy)]
         enum Vacancy<'a> {
             Unchanged,
@@ -1289,9 +1293,9 @@ impl<'a> ProjectedExtents<'a> {
             if let Some(moved) = moves.get(&point.id) {
                 for &(source, key, detached) in moved {
                     if live.loans.contains_key(&source)
-                        || (live.children.contains_key(self.indexed_root(source.0)) && !matches!(detached, Vacancy::IndexedMove))
+                        || (live.children.contains_key(root_of(&live.aliases, source.0)) && !matches!(detached, Vacancy::IndexedMove))
                         || (matches!(detached, Vacancy::IndexedMove) && live.indexed_loans.iter().any(|issue|
-                            self.indexed_root(&indexed_loans.borrows[&indexed_loans.issuances[issue]].owner) == self.indexed_root(source.0)))
+                            root_of(&live.aliases, &indexed_loans.borrows[&indexed_loans.issuances[issue]].owner) == root_of(&live.aliases, source.0)))
                         || !live.owners.remove(&source) || !live.pending.insert((point.id, key))
                         || match detached {
                             Vacancy::Unchanged | Vacancy::IndexedMove => false,
@@ -1309,6 +1313,10 @@ impl<'a> ProjectedExtents<'a> {
                         if !live.pending.remove(&(*transfer, None)) || !live.owners.insert((owner, None)) {
                             return None;
                         }
+                        if let Some(root) = live.aliases.remove(source) {
+                            if live.aliases.insert(owner, root).is_some()
+                                || carrier_flow.aliases.insert((*owner).clone(), root.clone()).is_some() { return None; }
+                        }
                         // A vacant carrier is not a second owner. Its
                         // cleanup obligation follows the one actual local
                         // owner after another complete array move.
@@ -1316,11 +1324,12 @@ impl<'a> ProjectedExtents<'a> {
                             if *detached == Some(*source) { *detached = Some(*owner); }
                         }
                     }
-                    T::FieldFromLiteral { owner, field, transfer, .. } => {
+                    T::FieldFromLiteral { owner, field, source, transfer, .. } => {
                         if !live.pending.remove(&(*transfer, None)) || !live.owners.insert((owner, Some(field))) {
                             return None;
                         }
-                        if let Some(root) = self.facts.indexed_carrier_roots.get(&((*owner).clone(), (*field).clone())) {
+                        if self.facts.indexed_carrier_roots.contains_key(&((*owner).clone(), (*field).clone())) {
+                            let root = live.aliases.remove(source).unwrap_or_else(|| self.indexed_root(source));
                             if live.carried.insert((owner, Some(field)), root).is_some() { return None; }
                         }
                     }
@@ -1337,7 +1346,10 @@ impl<'a> ProjectedExtents<'a> {
                             return None;
                         }
                         if let Some(root) = live.carried.remove(&(*source, Some(*field))) {
-                            if root != self.indexed_root(owner) { return None; }
+                            if !self.facts.indexed_detached_roots.contains_key(owner)
+                                || live.aliases.insert(owner, root).is_some()
+                                || carrier_flow.aliases.insert((*owner).clone(), root.clone()).is_some()
+                            { return None; }
                         }
                     }
                     T::FieldReplacement { owner, field, source, source_field, transfer, .. } => {
@@ -1345,14 +1357,15 @@ impl<'a> ProjectedExtents<'a> {
                         if live.loans.contains_key(&lane) || !live.pending.remove(&(*transfer, None)) { return None; }
                         let retire = live.owners.contains(&lane);
                         if self.facts.indexed_carrier_roots.contains_key(&((*owner).clone(), (*field).clone())) {
-                            let (checked_lane, incoming) = self.facts.indexed_carrier_installs.get(&point.id)?;
+                            let (checked_lane, nominal) = self.facts.indexed_carrier_installs.get(&point.id)?;
                             if source_field.is_some() || &checked_lane.0 != *owner || &checked_lane.1 != *field
-                                || incoming != self.indexed_root(source)
+                                || nominal != self.indexed_root(source)
                             { return None; }
+                            let incoming = live.aliases.remove(source).unwrap_or(nominal);
                             if retire {
                                 let old = live.carried.remove(&lane)?;
                                 if old == incoming || live.indexed_loans.iter().any(|issue|
-                                    self.indexed_root(&indexed_loans.borrows[&indexed_loans.issuances[issue]].owner) == old)
+                                    root_of(&live.aliases, &indexed_loans.borrows[&indexed_loans.issuances[issue]].owner) == old)
                                 { return None; }
                                 let mut inventory = BTreeMap::new();
                                 for (field, rows) in live.children.remove(old)? {
@@ -1376,11 +1389,11 @@ impl<'a> ProjectedExtents<'a> {
             if let Some(&call) = root_releases.0.get(&point.id) {
                 let release = root_releases.1.get_mut(&call)?;
                 let owner = indexed_plain_releases.get_key_value(&release.owner)?.0;
-                let root = self.indexed_root(owner);
+                let root = root_of(&live.aliases, owner);
                 if !live.pending.is_empty() || !live.owners.remove(&(owner, None))
                     || !live.root_retired.insert(owner) || live.loans.contains_key(&(owner, None))
                     || live.indexed_loans.iter().any(|issue|
-                        self.indexed_root(&indexed_loans.borrows[&indexed_loans.issuances[issue]].owner) == root)
+                        root_of(&live.aliases, &indexed_loans.borrows[&indexed_loans.issuances[issue]].owner) == root)
                 { return None; }
                 // Keep the pair inventory until the scope or the
                 // complementary predecessor is sealed. Absence of the
@@ -1393,7 +1406,7 @@ impl<'a> ProjectedExtents<'a> {
             }
             if let Some(&call) = indexed_releases.0.get(&point.id) {
                 let release = indexed_releases.1.get(&call)?;
-                let presence = live.children.get_mut(self.indexed_root(&release.owner))?
+                let presence = live.children.get_mut(root_of(&live.aliases, &release.owner))?
                     .get_mut(&release.field)?.get_mut(&release.row)?;
                 if !live.pending.is_empty() || !live.owners.contains(&(&release.owner, None))
                     || live.indexed_loans.iter().any(|issue| {
@@ -1407,7 +1420,7 @@ impl<'a> ProjectedExtents<'a> {
             if let Some(&address) = indexed_loans.issuances.get(&point.id) {
                 let loan = indexed_loans.borrows.get(&address)?;
                 if !live.owners.contains(&(&loan.owner, None))
-                    || live.children.get(self.indexed_root(&loan.owner)).and_then(|children| children.get(&loan.field))
+                    || live.children.get(root_of(&live.aliases, &loan.owner)).and_then(|children| children.get(&loan.field))
                         .and_then(|rows| rows.get(&loan.row)) != Some(&IndexedChildPresence::Live)
                     || live.indexed_loans.iter().any(|issue| {
                         let active = &indexed_loans.borrows[&indexed_loans.issuances[issue]];
@@ -1430,7 +1443,7 @@ impl<'a> ProjectedExtents<'a> {
                     })
                     || !live.pending.remove(&(receipt.transfer, None))
                 { return None; }
-                let rows = live.children.entry(self.indexed_root(&receipt.owner)).or_default().entry(&receipt.child_field).or_default();
+                let rows = live.children.entry(root_of(&live.aliases, &receipt.owner)).or_default().entry(&receipt.child_field).or_default();
                 // A second name can select the same physical row. Only
                 // distinct literal indexes guarantee disjointness today;
                 // repeated uses of the same stable value are one owner.
@@ -1448,7 +1461,7 @@ impl<'a> ProjectedExtents<'a> {
                     // Each reaching branch must carry this exact key.
                     // LLVM stores into one slot even when no prior install
                     // dominates both branches.
-                    branch_children.insert((self.indexed_root(&receipt.owner).clone(), receipt.index.clone(), receipt.child_field.clone()),
+                    branch_children.insert((root_of(&live.aliases, &receipt.owner).clone(), receipt.index.clone(), receipt.child_field.clone()),
                         IndexedChildPresence::Live);
                 }
                 let previous = rows.insert(&receipt.index, IndexedChildPresence::Live)
@@ -1493,7 +1506,7 @@ impl<'a> ProjectedExtents<'a> {
                     };
                     for owner in indexed_plain_releases.keys() {
                         if !leaving.contains(owner) { return None; }
-                        let root = self.indexed_root(owner);
+                        let root = root_of(&live.aliases, owner);
                         if live.root_retired.remove(owner) {
                             explicit_roots.insert(owner.clone());
                             live.children.remove(root)?;
@@ -1514,7 +1527,7 @@ impl<'a> ProjectedExtents<'a> {
                         let detached = live.vacant.remove(&lane)?;
                         if let Some(detached) = detached.filter(|owner| live.owners.remove(&(*owner, None))) {
                             if !leaving.contains(detached) { return None; }
-                            let root = self.indexed_root(detached);
+                            let root = live.aliases.remove(detached).unwrap_or_else(|| self.indexed_root(detached));
                             if let Some(children) = live.children.remove(root) { retirement(root, children); }
                             detached_releases.insert((owner.clone(), field.clone()), detached.clone());
                         } else {
@@ -1527,7 +1540,7 @@ impl<'a> ProjectedExtents<'a> {
                 { return None; }
             }
             if point.successors.is_empty() && (!live.owners.is_empty() || !live.pending.is_empty()
-                || !live.vacant.is_empty() || !live.carried.is_empty() || !live.children.is_empty() || !live.root_retired.is_empty()
+                || !live.vacant.is_empty() || !live.carried.is_empty() || !live.aliases.is_empty() || !live.children.is_empty() || !live.root_retired.is_empty()
                 || !live.maybe_root_retired.is_empty()) {
                 return None;
             }

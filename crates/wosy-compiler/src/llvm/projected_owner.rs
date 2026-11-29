@@ -660,6 +660,9 @@ pub(super) fn replace<'ctx>(
             return Err("projected carrier cannot retire contents from a vacant slot".into());
         }
         let children = frame.children.remove(&root).ok_or("replacement lost its previous indexed carrier")?;
+        if inventory.iter().any(|(key, presence)| *presence != IndexedChildPresence::Released
+            && !children.contains_key(key))
+        { return Err("replacement lost a live previous child".into()); }
         for (key, child) in children {
             let presence = inventory.get(&key).ok_or("replacement found an unplanned previous child")?;
             retire_indexed_child(context, state, child, *presence)?;

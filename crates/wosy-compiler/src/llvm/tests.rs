@@ -23538,16 +23538,19 @@ run(true,3,5,7,6);
             .replace("if (change) { u64[other_len] other; rows[0].child = other; };",
                 "u64 next_count = if (change) { count + 2 } else { count + 1 }; Row[next_count] next; u64[other_len] other; next[0].child = other;")
             .replace("lifted.stamp = index;", "lifted.storage = next; lifted.stamp = index;");
+        let replaced_and_read = replaced.replace("lifted.stamp = index; lifted.stamp",
+            "Row[] successor = lifted.storage; Row[] endpoint = successor; *(u64[]) actual = &endpoint[0].child; lifted.stamp = index; (*actual)[lifted.stamp]");
         for (candidate, fixture) in [(text, "indexed-carrier-move"),
             (composed.as_str(), "indexed-carrier-composed"), (retained.as_str(), "indexed-carrier-retained"),
-            (reattached.as_str(), "indexed-carrier-reattached"), (replaced.as_str(), "indexed-carrier-replaced")] {
+            (reattached.as_str(), "indexed-carrier-reattached"), (replaced.as_str(), "indexed-carrier-replaced"),
+            (replaced_and_read.as_str(), "indexed-carrier-replaced-detached")] {
             let prepared = prepare(candidate).unwrap_or_else(|failure| panic!("{:?}", failure.into_ordered_diagnostics()));
             let build = analyze_scalar_build(&prepared);
             assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
             let ir = emit_scalar_build_project_llvm(&build).unwrap_or_else(|error| panic!("{fixture}: {error}")).to_text();
             let run = project_function_name(&source, "run");
             let caller = self_tail_test_body(&ir, "i64", &run);
-            let expected_calls = if fixture == "indexed-carrier-replaced" { 4 } else { 3 };
+            let expected_calls = if fixture.starts_with("indexed-carrier-replaced") { 4 } else { 3 };
             assert_eq!(caller.matches("call ptr @__wosy_core_alloc").count(), expected_calls, "{caller}");
             assert_eq!(caller.matches("call void @__wosy_core_free").count(), expected_calls, "{caller}");
             if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
