@@ -88,6 +88,22 @@ pub struct RootedNamedArtifact {
     pub artifact_identity: String,
     pub output: String,
     pub partition: RootedLlvmPartition,
+    source_input: NamedArtifactSourceInput,
+}
+
+/// Authority observed inside the same source lease and compiler plan as
+/// the emitted partition. These are reachable authored inputs, not the
+/// complete locked Git package tree or an observation of builder tools.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NamedArtifactSourceInput {
+    pub package_sources: NodeId,
+    pub dependency_routes: NodeId,
+    pub locked_inputs_and_patches: NodeId,
+    pub selected_codegen: NodeId,
+}
+
+impl RootedNamedArtifact {
+    pub fn source_input(&self) -> NamedArtifactSourceInput { self.source_input }
 }
 
 #[derive(Debug)]
@@ -128,13 +144,54 @@ struct ProjectionEvidence {
     executable: Option<ExecutableLlvmKey>,
 }
 
+
+fn named_artifact_source_input(
+    config: &wosy_protocol::SourceConfig, profile: &str, key: &str, name: &str,
+    artifact: &wosy_project::ArtifactProfile, order: &RootedOrder,
+) -> Result<NamedArtifactSourceInput> {
+    let node = |hash: blake3::Hasher| NodeId(*hash.finalize().as_bytes());
+    let mut files = blake3::Hasher::new_derive_key("Wosy reachable artifact source v1");
+    let mut routes = blake3::Hasher::new_derive_key("Wosy reachable artifact imports v1");
+    for module in &order.modules {
+        let metadata = &module.file.metadata;
+        // No physical checkout path is included in a portable graph
+        // identity. The actual IR digest is still required independently.
+        serde_json::to_writer(&mut files, &(
+            &metadata.source.package, &metadata.source.path, metadata.revision, metadata.policy,
+        ))?;
+        serde_json::to_writer(&mut routes, &(
+            &metadata.source.package, &metadata.source.path, metadata.imports.len(), module.imports.len(),
+        ))?;
+        for site in &metadata.imports {
+            serde_json::to_writer(&mut routes, &site.binding)?;
+        }
+        for ordinal in &module.imports {
+            // Fixed-width framing makes e.g. [1,23] unambiguous vs [12,3].
+            routes.update(&(ordinal.0 as u64).to_le_bytes());
+        }
+    }
+    let mut pins = blake3::Hasher::new_derive_key("Wosy artifact locked selection v1");
+    for (name, namespace) in &config.namespaces {
+        serde_json::to_writer(&mut pins, &(name, &namespace.source_root, &namespace.git))?;
+    }
+    let mut codegen = blake3::Hasher::new_derive_key("Wosy named artifact code generation inputs v1");
+    serde_json::to_writer(&mut codegen, &(
+        &config.target, profile, key, name, &artifact.backend, &artifact.output,
+        &artifact.builder, &artifact.exports, artifact.target_layout()?,
+    ))?;
+    Ok(NamedArtifactSourceInput {
+        package_sources: node(files), dependency_routes: node(routes),
+        locked_inputs_and_patches: node(pins), selected_codegen: node(codegen),
+    })
+}
+
 pub(super) enum ScalarPlanning {
     Ready(ScalarPlan),
     Unsupported(RootedLlvmUnsupported),
 }
 
 pub(super) struct ScalarPlan {
-    named_artifact: Option<(String, String)>,
+    named_artifact: Option<(String, String, NamedArtifactSourceInput)>,
     root: NodeId,
     profile: String,
     exports: Option<BTreeMap<String, String>>,
@@ -344,14 +401,14 @@ impl SourceStore {
             ScalarPlanning::Ready(plan) => plan,
             ScalarPlanning::Unsupported(reason) => return Ok(Projection::Unsupported(reason)),
         };
-        let (manifest_key, artifact_identity) = plan.named_artifact.clone().expect("named artifact plan");
+        let (manifest_key, artifact_identity, source_input) = plan.named_artifact.clone().expect("named artifact plan");
         let output = plan.output.clone();
         let mut evidence = ProjectionEvidence::default();
         let result = self.project_planned_ll(&tx, plan, limits, output_bytes, None, &mut evidence)?;
         drop(self.finish_ll(lease, &result, evidence)?);
         Ok(match result {
             RootedLlvmProjection::Emitted(partition) =>
-                Projection::Emitted(RootedNamedArtifact { manifest_key, artifact_identity, output, partition }),
+                Projection::Emitted(RootedNamedArtifact { manifest_key, artifact_identity, output, partition, source_input }),
             RootedLlvmProjection::Unsupported(reason) => Projection::Unsupported(reason),
             RootedLlvmProjection::Rejected(reason) => Projection::Rejected(reason),
         })
@@ -422,6 +479,10 @@ impl SourceStore {
         // The admitted index fixes the same first-discovery order and
         // ordered destinations as the ordinary project source loader.
         let order = RootedOrder::from_parts(&config.entry, index.modules, index.files, index.module_edges);
+        let named_artifact = named_artifact.map(|(key, name)| {
+            let source = named_artifact_source_input(&config, &profile, &key, &name, &artifact, &order)?;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((key, name, source))
+        }).transpose()?;
         let receipt_key = (named_artifact.is_none()
             && identity == RootedLlvmIdentity::Executable && receipts == ExecutableReceiptPolicy::Derivation).then(|| {
             ExecutableLlvmKey::new(image, config_id, executable, dependencies, &profile, &order)

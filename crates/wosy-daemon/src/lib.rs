@@ -105,7 +105,7 @@ pub use rooted_comptime::{
     RootedForwardedPairStartupComptimePlan, RootedForwardedPairStartupComptimeProjection,
     RootedPairCallGraphComptimePlan, RootedPairCallGraphComptimeProjection, RootedStartupComptimeEvaluator,
 };
-pub use rooted_llvm::{RootedLlvmIdentity, RootedLlvmOrigin, RootedLlvmPartition, RootedLlvmProjection, RootedLlvmRejection, RootedLlvmUnsupported, RootedNamedArtifact, RootedNamedArtifactProjection};
+pub use rooted_llvm::{NamedArtifactSourceInput, RootedLlvmIdentity, RootedLlvmOrigin, RootedLlvmPartition, RootedLlvmProjection, RootedLlvmRejection, RootedLlvmUnsupported, RootedNamedArtifact, RootedNamedArtifactProjection};
 pub use retention_plan::{SourceCasInventory, SourceRetentionInventory, SourceRetentionPlan};
 pub use source_impact::{SourceFileChange, SourceImpact, SourceImpactLimits};
 pub use source_proposal::{

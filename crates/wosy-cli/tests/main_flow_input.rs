@@ -1220,7 +1220,7 @@ panel_draw = "draw"
                     assert_eq!(default.digest, main.partition.digest);
                 }
                 let main: RootedNamedArtifact = main;
-                (main.partition.digest, panel.partition.digest)
+                (main.partition.digest, panel.partition.digest, main.source_input(), panel.source_input())
             }
         };
         let old = observe(first.clone(), "panel_draw", true).await;
@@ -1233,6 +1233,19 @@ panel_draw = "draw"
         let new = observe(second, "panel_render", false).await;
         assert_eq!(old.0, new.0, "one artifact's export change cannot change its sibling LLVM");
         assert_ne!(old.1, new.1);
+        assert_eq!(old.2, new.2);
+        assert_eq!(old.3.package_sources, new.3.package_sources);
+        assert_eq!(old.3.dependency_routes, new.3.dependency_routes);
+        assert_eq!(old.3.locked_inputs_and_patches, new.3.locked_inputs_and_patches);
+        assert_ne!(old.3.selected_codegen, new.3.selected_codegen);
+
+        fs::write(root.join("wosy.toml"), variant
+            .replace("panel_draw =", "panel_render =")
+            .replace("fixture-must-not-run", "different-runner-only")).unwrap();
+        select(&mut client, &store).await;
+        let runtime_only = client.acknowledged_build_source("app").unwrap().unwrap();
+        assert_eq!(new, observe(runtime_only, "panel_render", false).await,
+            "runner configuration is not source or code generation identity");
         assert!(!root.join(".wosy/artifacts").exists(), "opaque builders never launched by this projection");
         drop(worker);
         Arc::into_inner(store).unwrap().close().await.unwrap();
