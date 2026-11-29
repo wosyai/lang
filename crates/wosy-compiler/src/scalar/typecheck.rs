@@ -5551,7 +5551,14 @@ fn checked_address_type_in_module(
         };
         if named_root {
             let inner = place_type_in_module(place, scope, module, modules, diagnostics, overloads, inference);
-            if direct && super::reference::aggregate::ordinary_value(&inner) {
+            let nested_copy = !direct && mutability == ScalarReferenceMutability::Shared
+                && overloads.module_ordinal_for_source(&field.structure.source)
+                    .and_then(|ordinal| modules.get(ordinal))
+                    .and_then(|owner| owner.structs.get(field.structure.index))
+                    .is_some_and(|row| row.id == field.structure && row.copy_policy == CopyPolicy::Copy);
+            if (direct || nested_copy) && super::reference::aggregate::ordinary_value(&inner) {
+                // The typed nested candidate does not establish the array extent or lifetime.
+                // A closed projected-result occurrence must prove its actual backing.
                 return ScalarType::CheckedReference { mutability, inner: Box::new(inner) };
             }
             // This nominates a checked borrow of a literal, lexical or

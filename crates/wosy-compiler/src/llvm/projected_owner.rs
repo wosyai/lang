@@ -275,6 +275,10 @@ impl<'ctx> ProjectedOwnerEmitter<'ctx> {
             handoff_sidecars: BTreeMap::new(), handed_off_trees: BTreeSet::new(), released: false, returned: false }
     }
 
+    pub(super) fn indexed_result(&self) -> Option<&crate::scalar::control::EmittableIndexedCheckedResult> {
+        self.plan.returning.as_ref()?.indexed.as_ref()
+    }
+
     pub(super) fn finish(self) -> Result<(), String> {
         if !self.released || self.returned != (self.plan.returning.is_some() || self.plan.returning_tree.is_some())
             || !self.pending_trees.is_empty() || self.received_trees.len() != self.plan.received_trees.len() || !self.generated.is_empty() || !self.fields.is_empty() || !self.vacant.is_empty()
@@ -1456,11 +1460,12 @@ pub(super) fn capture_checked_return<'ctx>(
         else { return Err("missing checked projected result expression".into()); };
     let place = nodes.place_ordinal(place).ok_or("checked projected result lacks its typed place")?;
     if let Some(indexed) = &returned.indexed {
+        let terminal = indexed.member.as_ref().map_or(indexed.element_place, |(place, _)| *place);
         if frame.returned || expressions.next().is_some() || !nodes.is_root_block(block)
-            || nodes.expression_ordinal(expression) != Some(returned.ordinal) || place != indexed.element_place
+            || nodes.expression_ordinal(expression) != Some(returned.ordinal) || place != terminal
             || !matches!(outputs.outputs.as_slice(), [output] if matches!(&output.ty,
                 ScalarType::CheckedReference { inner, mutability: crate::scalar::ScalarReferenceMutability::Shared }
-                    if inner.as_ref() == &indexed.backing.element))
+                    if inner.as_ref() == &indexed.pointee))
             || !matches!(result, EmitValue::Basic(BasicValueEnum::IntValue(_)))
         { return Err("indexed checked result changed its authored signature".into()); }
         let root = borrow_parent(&frame, state.target_layout, &indexed.backing)?.clone();

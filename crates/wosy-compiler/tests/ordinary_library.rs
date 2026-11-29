@@ -4490,6 +4490,17 @@ fn checked_projected_reference_retires_only_unescaped_indexed_siblings() {
 }
 
 #[test]
+fn checked_projected_reference_returns_an_interior_copy_row_field() {
+    let source_text = include_str!("fixtures/projected-owner-returned-indexed-reference.w")
+        .replace("struct Leaf { u64[] payload; }",
+            "struct copy Sample { u64 guard; u64 value; }\nstruct Leaf { Sample[] payload; }")
+        .replace("u64[] selected = [factory; count];", "Sample[count] selected;\n    selected[count-1].value = 41;")
+        .replace("u64[] sibling = [factory; sibling_count];", "Sample[sibling_count] sibling;")
+        .replace("tips[0].payload[index]", "tips[0].payload[index].value");
+    verify_indexed_checked_result_artifact(&source_text, false, "member-");
+}
+
+#[test]
 fn checked_projected_reference_escapes_the_reaching_branch_owner() {
     let source_text = include_str!("fixtures/projected-owner-returned-indexed-reference.w")
         .replace("u64(u64) factory", "u64(u64) other = fn(index) { index + 100 };\nu64(u64) factory")
@@ -6283,6 +6294,10 @@ define i64 @wosy_checked_projected_alternate(i64 %count, i64 %index) {{
 }
 
 fn verify_indexed_checked_result(source_text: &str, branch: bool) {
+    verify_indexed_checked_result_artifact(source_text, branch, if branch { "branch-" } else { "" });
+}
+
+fn verify_indexed_checked_result_artifact(source_text: &str, branch: bool, artifact: &str) {
     let src = source("checked_projected_indexed_return", "src/main.w");
     for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         let prepared = prepare_scalar_project_with_access(
@@ -6316,7 +6331,7 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %index) {{
     ret i64 %value
 }}
 "#);
-            std::fs::write(std::path::PathBuf::from(dir).join(format!("{layout}-projected-indexed-{}checked-return.ll", if branch { "branch-" } else { "" })),
+            std::fs::write(std::path::PathBuf::from(dir).join(format!("{layout}-projected-indexed-{artifact}checked-return.ll")),
                 format!("{llvm}{adapter}")).unwrap();
         }
         let missing = source_text.replace("tips[0].payload[index]", "tips[2].payload[index]");

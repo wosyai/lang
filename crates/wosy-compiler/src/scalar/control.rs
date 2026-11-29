@@ -11,7 +11,7 @@ use wosy_syntax::{ByteSpan, SourceIdentity, SourceSpan};
 mod initializer_call_nodes;
 pub(super) mod projected_extents;
 pub(crate) mod projected_tree;
-pub(crate) use projected_extents::{IndexedChildKey, IndexedChildPresence, ClosedProjectedOwner, EmittableProjectedBinding, EmittableProjectedBindingEvent, EmittableIndexedOwnerBorrow, EmittableProjectedBorrow};
+pub(crate) use projected_extents::{IndexedChildKey, IndexedChildPresence, ClosedProjectedOwner, EmittableProjectedBinding, EmittableProjectedBindingEvent, EmittableIndexedCheckedResult, EmittableIndexedOwnerBorrow, EmittableProjectedBorrow};
 
 pub(crate) use super::reference::{
     DirectDestinationIdentity, NamedPlaceRootIdentity, PlainNameIdentity,
@@ -80,7 +80,7 @@ pub(crate) struct CallablePointFacts {
     // receive the hidden input receipt until the caller cohort is closed.
     pub(super) indexed_tree_formals: HashMap<super::ReferenceBindingId, (usize, ScalarType)>,
     pub(super) indexed_checked_result_addresses:
-        HashMap<super::CfgPointId, (IndexedOwnerBorrow, OccurrenceOrdinal, OccurrenceOrdinal)>,
+        HashMap<super::CfgPointId, (IndexedOwnerBorrow, IndexedCheckedResultPlace)>,
     pub(super) indexed_owner_releases: HashMap<super::CfgPointId, IndexedOwnerRelease>,
     pub(super) indexed_owner_root_releases: HashMap<super::CfgPointId, IndexedOwnerRootRelease>,
     pub(super) deferred_indexed_owner_releases: Vec<(super::CfgPointId, bool)>,
@@ -375,6 +375,14 @@ pub(crate) struct IndexedOwnerProjection {
     pub(crate) element: ScalarType,
     pub(crate) row: IndexedOwnerRow,
     pub(crate) selector: usize,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct IndexedCheckedResultPlace {
+    pub(super) element: OccurrenceOrdinal,
+    pub(super) selector: OccurrenceOrdinal,
+    pub(super) member: Option<(OccurrenceOrdinal, ScalarStructFieldId)>,
+    pub(super) pointee: ScalarType,
 }
 
 pub(super) struct IndexedOwnerBorrow {

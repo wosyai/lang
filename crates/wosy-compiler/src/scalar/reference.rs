@@ -3741,10 +3741,10 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         self.record_projected_array_access(borrow, place_ordinal, None);
                         if self.proof_points.projected_array_accesses.contains_key(&borrow) {
                             self.proof_points.projected_checked_result_addresses.insert(borrow, (ordinal, id));
-                        } else if let Some((receipt, Some(selector))) =
+                        } else if let Some((receipt, Some(result))) =
                             self.indexed_owner_borrow_receipt(borrow, ordinal, place_ordinal, id, true)
                         {
-                            self.proof_points.indexed_checked_result_addresses.insert(borrow, (receipt, place_ordinal, selector));
+                            self.proof_points.indexed_checked_result_addresses.insert(borrow, (receipt, result));
                         }
                     }
                     let mut indexed_field = proof_place.as_ref();
@@ -3762,10 +3762,15 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         if parent_id.is_some() || !typed {
                             return Err(self.missing_context(span, ReferenceAnalysisErrorReason::MissingDereferencedArrayExtent));
                         }
-                        if self.record_runtime_array_field_site(borrow, place_ordinal, proof_place.as_ref(), Some((*mutability, id))) {
-                            self.proof_points.runtime_field_borrows.insert(span, (borrow, id));
-                        } else if !self.record_indexed_owner_borrow(borrow, ordinal, place_ordinal, id) {
-                            return Err(self.missing_context(span, ReferenceAnalysisErrorReason::MissingDereferencedArrayExtent));
+                        // A terminal checked result has already classified its distinct
+                        // exact interior index and field. It is not a borrowed array
+                        // receiver and must not nominate a second loan or backing.
+                        if !self.proof_points.indexed_checked_result_addresses.contains_key(&borrow) {
+                            if self.record_runtime_array_field_site(borrow, place_ordinal, proof_place.as_ref(), Some((*mutability, id))) {
+                                self.proof_points.runtime_field_borrows.insert(span, (borrow, id));
+                            } else if !self.record_indexed_owner_borrow(borrow, ordinal, place_ordinal, id) {
+                                return Err(self.missing_context(span, ReferenceAnalysisErrorReason::MissingDereferencedArrayExtent));
+                            }
                         }
                     }
                     if parent_id.is_none() && self.exact_local_runtime_copy_row(place, place_ordinal, ordinal, *mutability) {
@@ -4114,7 +4119,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
     fn indexed_owner_borrow_receipt(
         &self, point: CfgPointId, address: OccurrenceOrdinal, issuance: OccurrenceOrdinal,
         origin: ReferenceOriginId, scalar_tail: bool,
-    ) -> Option<(super::control::IndexedOwnerBorrow, Option<OccurrenceOrdinal>)> {
+    ) -> Option<(super::control::IndexedOwnerBorrow, Option<super::control::IndexedCheckedResultPlace>)> {
         if !self.capture_call_points || !(self.capture_projected_owners || self.capture_generic_tree_candidates) { return None; }
 
         let CfgPointKind::Borrow { place, loan } = &self.cfg.points.get(point.0)?.kind else { return None; };
@@ -4129,17 +4134,35 @@ impl<'a> ReferenceFlowBuilder<'a> {
         let types = &self.call_sites.structure.checked_types;
         let mut current = &place.place;
         let mut ordinal = issuance;
-        let leaf_selector = if scalar_tail {
+        let leaf = if scalar_tail {
+            let pointee = types.places.get(&issuance)?;
+            if !aggregate::ordinary_value(pointee) { return None; }
+            let member = if let ScalarPlace::Field { base, field: ScalarFieldReference::Resolved(field), .. } = current {
+                current = base;
+                ordinal = self.place_ordinal(OccurrenceParent::Place(issuance), OccurrenceEdge::PlaceBase);
+                Some((issuance, field.clone()))
+            } else { None };
             let ScalarPlace::Index { base, .. } = current else { return None; };
-            let selector = self.expression_ordinal(OccurrenceParent::Place(issuance), OccurrenceEdge::PlaceIndex);
-            ordinal = self.place_ordinal(OccurrenceParent::Place(issuance), OccurrenceEdge::PlaceBase);
+            let element_place = ordinal;
+            let selector = self.expression_ordinal(OccurrenceParent::Place(element_place), OccurrenceEdge::PlaceIndex);
+            ordinal = self.place_ordinal(OccurrenceParent::Place(element_place), OccurrenceEdge::PlaceBase);
             let ScalarType::RuntimeArray { element, .. } = types.places.get(&ordinal)? else { return None; };
-            if types.places.get(&issuance) != Some(element.as_ref()) || !aggregate::ordinary_value(element)
+            if types.places.get(&element_place) != Some(element.as_ref())
                 || types.expressions.get(&selector) != Some(&ScalarType::U64)
                 || self.proof_points.evaluations.get(&selector).is_none()
             { return None; }
+            if let Some((_, field)) = &member {
+                let row = self.structs.iter().find(|row| row.id == field.structure)?;
+                if row.copy_policy != crate::scalar::CopyPolicy::Copy
+                    || element.as_ref() != &ScalarType::Struct(row.id.clone())
+                    || row.fields.get(field.index)?.ty != *pointee
+                    || !aggregate::ordinary_inline_row(element, &|id| self.structs.iter().find(|row| row.id == *id))
+                { return None; }
+            } else if element.as_ref() != pointee { return None; }
             current = base;
-            Some(selector)
+            Some(super::control::IndexedCheckedResultPlace {
+                element: element_place, selector, member, pointee: pointee.clone(),
+            })
         } else { None };
         let issuance = ordinal;
         let mut path = Vec::new();
@@ -4177,7 +4200,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
         Some((super::control::IndexedOwnerBorrow {
             owner: place.binding.clone(), prefix: path, field, element,
             row, issuance, address, selector, origin, mode: loan.mode,
-        }, leaf_selector))
+        }, leaf))
     }
 
     fn recognize_indexed_root_release(

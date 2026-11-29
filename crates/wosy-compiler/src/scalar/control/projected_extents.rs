@@ -182,6 +182,8 @@ pub(crate) struct EmittableIndexedCheckedResult {
     pub(crate) backing: EmittableIndexedOwnerBorrow,
     pub(crate) element_place: usize,
     pub(crate) element_selector: usize,
+    pub(crate) member: Option<(usize, ScalarStructFieldId)>,
+    pub(crate) pointee: ScalarType,
 }
 
 #[derive(Clone, Debug)]
@@ -621,9 +623,9 @@ impl<'a> ProjectedExtents<'a> {
             let access = self.checked_access_shape(issue)?;
             (origin, access.detached_from.as_ref().unwrap_or(&access.owner), &access.field)
         } else {
-            let (receipt, _, selector) = self.facts.indexed_checked_result_addresses.get(&issue)?;
+            let (receipt, place) = self.facts.indexed_checked_result_addresses.get(&issue)?;
             if receipt.address != ordinal { return None; }
-            let evaluated = *self.facts.evaluations.get(selector)?;
+            let evaluated = *self.facts.evaluations.get(&place.selector)?;
             self.install_corridor(evaluated, issue, &[])?;
             (receipt.origin, &receipt.owner, &receipt.field)
         };
@@ -1506,13 +1508,15 @@ impl<'a> ProjectedExtents<'a> {
         let (read, output, source, field) = self.checked_returned_backing(ordinal)?;
         if !lanes.contains_key(field) { return None; }
         let indexed = self.facts.indexed_checked_result_addresses.get(&read)
-            .map(|(receipt, place, selector)| EmittableIndexedCheckedResult {
+            .map(|(receipt, place)| EmittableIndexedCheckedResult {
                 backing: EmittableIndexedOwnerBorrow {
                     owner: receipt.owner.clone(), prefix: receipt.prefix.clone(), field: receipt.field.clone(),
                     element: receipt.element.clone(), row: receipt.row.clone(), address: receipt.address.0,
                     place: receipt.issuance.0, selector: receipt.selector.0, mode: receipt.mode,
                 },
-                element_place: place.0, element_selector: selector.0,
+                element_place: place.element.0, element_selector: place.selector.0,
+                member: place.member.as_ref().map(|(ordinal, field)| (ordinal.0, field.clone())),
+                pointee: place.pointee.clone(),
             });
         let owner = if indexed.is_some() { source } else { &self.facts.projected_array_accesses.get(&read)?.owner };
         self.closed_owners_with_return(lanes, HashMap::new(), Some(EmittableProjectedReturn {

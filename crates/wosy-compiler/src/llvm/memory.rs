@@ -731,6 +731,22 @@ fn require_runtime_field_extent(
     if !state.require_release_checked_access { return Ok(()); }
     let ScalarPlace::Index { base: owner, index, .. } = base else { return Ok(()); };
     let nodes = state.body_call_nodes;
+    if let Some(result) = state.projected_owner.as_ref().and_then(|frame| frame.indexed_result())
+        .filter(|result| nodes.and_then(|nodes| nodes.place_ordinal(base)) == Some(result.element_place))
+    {
+        let nodes = nodes.ok_or("indexed checked result member lacks prepared places")?;
+        if !result.member.as_ref().is_some_and(|(ordinal, actual)|
+            nodes.place_ordinal(leaf) == Some(*ordinal) && actual == field)
+            || result.backing.element != ScalarType::Struct(field.structure.clone())
+            || nodes.checked_place_type(base) != Some(&result.backing.element)
+            || nodes.checked_place_type(leaf) != Some(&result.pointee)
+            || !nodes.checked_place_type(owner).is_some_and(|ty| matches!(ty, ScalarType::RuntimeArray { element, .. }
+                if element.as_ref() == &result.backing.element))
+            || nodes.expression_ordinal(index) != Some(result.element_selector)
+            || nodes.checked_expression_type(index) != Some(&ScalarType::U64)
+        { return Err("indexed checked result changed its exact member projection".into()); }
+        return require_runtime_copy_field_geometry(state, field);
+    }
     if let ScalarPlace::Dereference { .. } = owner.as_ref() {
         let Some(ScalarType::RuntimeArray { element, .. }) = nodes.and_then(|nodes| nodes.checked_place_type(owner))
             else { return Ok(()); };
