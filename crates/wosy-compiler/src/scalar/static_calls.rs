@@ -118,6 +118,7 @@ pub struct PreparedScalarProject {
     generated_callables: BTreeMap<super::anonymous_callable::PreparedInlineOwner, super::anonymous_callable::PreparedGeneratedCallable>,
     inline_arms: BTreeMap<super::anonymous_callable::PreparedInlineOwner, super::anonymous_callable::PreparedAnonymousCallable>,
     inline_tree_calls: super::anonymous_callable::InlineTreeCalls,
+    inline_checked_calls: super::anonymous_callable::InlineCheckedCalls,
 }
 
 pub(crate) struct CheckedAccessDeclarations {
@@ -337,7 +338,7 @@ impl PreparedScalarProject {
                 kind: ProjectPreparationRejectionKind::StaticLookup(calls),
             });
         }
-        let mut prepared = Self { project, calls, checked_access, require_release_checked_access, inline_arms: BTreeMap::new(), inline_tree_calls: BTreeMap::new(), generated_callables: BTreeMap::new(), root_array_uses: Default::default() };
+        let mut prepared = Self { project, calls, checked_access, require_release_checked_access, inline_arms: BTreeMap::new(), inline_tree_calls: BTreeMap::new(), inline_checked_calls: BTreeMap::new(), generated_callables: BTreeMap::new(), root_array_uses: Default::default() };
         if inline_count != 0 {
             if isolated_anonymous_arm.is_some() {
                 return Err(ScalarProjectPreparationRejection::extraction_or_typing(ScalarProjectValidation {
@@ -365,6 +366,13 @@ impl PreparedScalarProject {
                     project: prepared.project, diagnostics,
                 })),
             };
+            prepared.inline_checked_calls = match super::anonymous_callable::collect_prepared_inline_checked_calls(&prepared, &arms) {
+                Ok(calls) => calls,
+                Err(diagnostics) => return Err(ScalarProjectPreparationRejection::extraction_or_typing(ScalarProjectValidation {
+                    project: prepared.project, diagnostics,
+                })),
+            };
+            prepared.calls.install_inline_checked_results(&prepared.inline_checked_calls);
             prepared.inline_arms = arms;
         }
         if generated_count != 0 {
@@ -624,6 +632,8 @@ impl<'a> ScalarBuildValidation<'a> {
         let mut result = self.results.closed_aggregates(&self.prepared.project, &self.prepared.calls, reservations, self.projected_owner_lowering_enabled(), &self.private_runtime_reads.projected)?;
         result.install_private_runtime_reads(&self.private_runtime_reads, reservations)?;
         result.install_generic_projected_receivers(&self.generic_checked_receivers, &self.generic_checked_relays, reservations)?;
+        result.install_inline_checked_receivers(&self.prepared.project, &self.prepared.calls,
+            &self.prepared.inline_checked_calls, &self.results, reservations)?;
         Ok(result)
     }
 
@@ -716,6 +726,34 @@ impl<'a> ScalarBuildValidation<'a> {
         if returned.next().is_some() { return None; }
         self.results.projected_array_extents(0, 0, None)?
             .closed_indexed_tree_return(&BTreeMap::new(), exact.expression, element)
+    }
+
+    /// A checked result from an isolated authored callable must carry an
+    /// exact original owner, not merely the signature's shared reference.
+    pub(super) fn closed_inline_checked_result(&self) -> Option<control::ClosedProjectedOwner> {
+        let ScalarItem::Function(function) = self.prepared.project.modules.first()?.items.first()? else {
+            return None;
+        };
+        if !function.name.is_empty() || function.body.unsafe_context || !self.diagnostics.is_empty() {
+            return None;
+        }
+        let ScalarType::Callable { outputs, .. } = &function.signature else { return None; };
+        let [output] = outputs.outputs.as_slice() else { return None; };
+        let ScalarType::CheckedReference { inner, mutability: super::ScalarReferenceMutability::Shared } = &output.ty
+            else { return None; };
+        if !reference::aggregate::ordinary_value(inner) { return None; }
+        let sites = self.prepared.calls.function_body(0, 0, None)?;
+        if sites.has_declared_unsafe_calls() { return None; }
+        let mut returned = sites.structure.blocks.get(sites.structure.root.0)?.final_outputs();
+        let exact = returned.next().filter(|output| output.output == 0)?;
+        if returned.next().is_some() { return None; }
+        let query = self.results.projected_array_extents(0, 0, None)?;
+        if let Some((_, _, _, field)) = query.checked_returned_backing(exact.expression) {
+            let lanes = projected_fields(&self.prepared.project, field)?;
+            query.closed_checked_returned_owner(&lanes, exact.expression)
+        } else {
+            query.closed_indexed_checked_alternatives(&self.prepared.project, exact.expression, inner)
+        }
     }
 
     pub(crate) fn concrete_indexed_tree_receiver(

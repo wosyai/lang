@@ -4592,6 +4592,75 @@ fn checked_projected_reference_uses_actual_generic_result_instances() {
 }
 
 #[test]
+fn checked_projected_reference_from_selected_anonymous_callable_keeps_its_actual_backing() {
+    let text = include_str!("fixtures/projected-owner-inline-tree.w")
+        .replace("Branch[](u64)", "*u64(u64)")
+        .replace("        root\n", "        &root[0].tips[0].payload[0]\n")
+        .replace("    Branch[] incoming = selected(count);\n    *(u64[]) first = &incoming[0].tips[0].payload;\n    *(u64[]) second = &incoming[0].tips[1].payload;\n    (*first)[0] + (*second)[0]",
+            "    *u64 chosen = selected(count);\n    if (chosen == null) { 0 } else { *chosen }");
+    let nullable = text.replacen("slots = [fn(count) {\n", "slots = [fn(count) {\n        if (count == 0) { null } else {\n", 1)
+        .replacen("    }, fn(count)", "        }\n    }, fn(count)", 1)
+        .replacen("u64[] selected = [first_factory; count];", "u64[count] selected; selected[0] = 10;", 1)
+        .replacen("u64[] sibling = [first_factory; sibling_count];", "u64[sibling_count] sibling;", 1);
+    assert_ne!(nullable, text);
+    for (nullable, text) in [(false, text.as_str()), (true, nullable.as_str())] {
+        let source = source("checked_projected_inline_family", "src/main.w");
+        for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            let prepared = prepare_scalar_project_with_access(vec![(declarations(&source, &text), Vec::new())],
+                vec![source.clone()], ScalarPreparationInputs { target_layout },
+                Some(wosy_stdlib_source::CheckedAccessComponent::linked()))
+                .unwrap_or_else(|failure| panic!("{target_layout:?}: {:?}", failure.diagnostics));
+            let build = analyze_scalar_build(&prepared);
+            assert!(build.diagnostics().is_empty(), "{target_layout:?}: {:?}", build.diagnostics());
+            let emitter = emit_scalar_build_project_llvm(&build).unwrap_or_else(|failure| panic!("{target_layout:?}: {failure}"));
+            let ir = emitter.to_text();
+            let ctx = Context::create();
+            let buffer = MemoryBuffer::create_from_memory_range_copy(ir.as_bytes(), "anonymous selected checked result");
+            let module = ctx.create_module_from_ir(buffer).unwrap();
+            module.verify().unwrap();
+            use inkwell::values::AnyValue;
+            let observer = function_with_suffix(&module, "observe");
+            let caller = module.get_function(&observer).unwrap().print_to_string().to_string();
+            assert_eq!(caller.matches("inline_checked_backing_call = call").count(), 1, "{caller}");
+            assert_eq!(caller.matches("call void @__wosy_core_free(ptr %inline_checked_backing_base)").count(), 1, "{caller}");
+            assert_eq!(caller.contains("icmp ne ptr %inline_checked_backing_base, null"), nullable, "{caller}");
+            let arms = module.get_functions().filter(|function|
+                function.get_name().to_str().unwrap().starts_with("__wosy_private_inline_array_")).collect::<Vec<_>>();
+            assert_eq!(arms.len(), 2);
+            for arm in arms {
+                assert_eq!(arm.count_params(), 2);
+                assert_eq!(arm.get_linkage(), inkwell::module::Linkage::Private);
+                assert_eq!(arm.print_to_string().to_string().matches("call void @__wosy_core_free(").count(), 3);
+            }
+            if let Some(dir) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
+                let layout = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+                let ir = ir.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
+                let adapter = format!(r#"
+define i64 @wosy_checked_projected_observe(i64 %count, i64 %selector) {{
+    %result = call i64 @{observer}(i64 %count, i64 %selector)
+    ret i64 %result
+}}
+"#);
+                std::fs::write(std::path::PathBuf::from(dir).join(format!("{layout}-inline-checked{}.ll", if nullable { "-null" } else { "" })),
+                    format!("{ir}{adapter}")).unwrap();
+            }
+        }
+    }
+    // Adding an opaque lexical snapshot use breaks the private table ABI
+    // census before any lowering can mistake it for an ordinary callable.
+    let unclosed = text.replace("    *u64 chosen = selected(count);",
+        "    *u64(u64) copied = selected;\n    *u64 chosen = selected(count);");
+    assert_ne!(unclosed, text);
+    let source = source("checked_projected_inline_family_unclosed", "src/main.w");
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepare = prepare_scalar_project_with_access(vec![(declarations(&source, &unclosed), Vec::new())],
+            vec![source.clone()], ScalarPreparationInputs { target_layout },
+            Some(wosy_stdlib_source::CheckedAccessComponent::linked()));
+        assert!(prepare.is_err(), "unclosed inline checked table unexpectedly prepared");
+    }
+}
+
+#[test]
 fn checked_projected_reference_returns_an_interior_copy_row_field() {
     let source_text = include_str!("fixtures/projected-owner-returned-indexed-reference.w")
         .replace("struct Leaf { u64[] payload; }",

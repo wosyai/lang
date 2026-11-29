@@ -1804,6 +1804,9 @@ fn emit_project_llvm<'a>(
             let abi = if arm.indexed_tree_shape().is_some() {
                 let ScalarType::Callable { parameters, .. } = signature else { return Err("inline indexed tree is not callable".into()); };
                 projected_tree_transfer::inline_tree_abi(&context, target_layout, parameters)?
+            } else if crate::scalar::anonymous_callable::inline_checked_signature(signature) {
+                let ScalarType::Callable { parameters, outputs } = signature else { unreachable!() };
+                local_callable::checked_owner_abi(&context, target_layout, parameters, outputs)?
             } else { function_type(&context, signature, target_layout)? };
             let function = module.add_function(&name, abi, Some(Linkage::Private));
             signatures.insert(name.clone(), signature.clone());
@@ -1904,13 +1907,17 @@ fn emit_project_llvm<'a>(
         let nodes = arm.typed_nodes()?;
         if let Some(projected) = arm.projected() {
             let source = modules[ordered_positions[*ordinal]];
-            let tree = arm.indexed_tree_shape().map(|_| {
+            let owner_plan = if arm.indexed_tree_shape().is_some() {
                 let mut plan = crate::scalar::ClosedBody::default();
                 plan.projected_tree = Some(projected.clone());
-                plan
-            });
+                Some(plan)
+            } else if crate::scalar::anonymous_callable::inline_checked_signature(&arm.function().signature) {
+                let mut plan = crate::scalar::ClosedBody::default();
+                plan.projected_checked_return = Some(projected.clone());
+                Some(plan)
+            } else { None };
             emit_project_function(
-                true, tree.as_ref(), Some(projected), &context, &builder, &functions, &call_targets, &signatures,
+                true, owner_plan.as_ref(), Some(projected), &context, &builder, &functions, &call_targets, &signatures,
                 &runtime_array_results, &dynamic_owner_outputs, arm.function(), arm.cfg(),
                 Some(&nodes), &initializer_symbols, source, &modules, &globals, &names,
                 &names.scopes[ordered_positions[*ordinal]], name, &module, &all_structs, &layouts,

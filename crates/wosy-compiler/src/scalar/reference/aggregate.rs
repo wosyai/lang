@@ -3550,6 +3550,7 @@ pub(crate) struct ClosedBody {
     pub(crate) projected_tree: Option<crate::scalar::control::ClosedProjectedOwner>,
     pub(crate) projected_checked_return: Option<crate::scalar::control::ClosedProjectedOwner>,
     pub(crate) projected_checked_receivers: BTreeMap<usize, CheckedProjectedReceiver>,
+    pub(crate) inline_checked_receivers: BTreeSet<usize>,
     pub(crate) guarded_array_descriptor_leaf: bool,
     pub(crate) guarded_array_descriptor_forward: Option<usize>,
     pub(crate) guarded_array_descriptor_producer_choice: Option<usize>,
@@ -3684,6 +3685,39 @@ impl ClosedAggregates {
                 || self.bodies.entry(body).or_default().projected_checked_receivers.insert(ordinal, receipt)
                     .is_some_and(|prior| prior != receipt)
             { return Err("generic checked result lost its exact caller receipt".into()); }
+        }
+        Ok(())
+    }
+
+    pub(in crate::scalar) fn install_inline_checked_receivers(
+        &mut self, project: &ScalarProject, calls: &ProjectCallSiteResults,
+        tables: &crate::scalar::anonymous_callable::InlineCheckedCalls,
+        references: &ProjectReferenceResults, reservations: &AggregateReservations,
+    ) -> Result<(), String> {
+        for (&(module, item, arm), uses) in tables {
+            let body = (module, item, arm);
+            if reservations.bodies.get(&body) != Some(&true) { continue; }
+            let exact = references.function_result(module, item, arm).ok_or("missing inline checked reference analysis")?;
+            let sites = calls.function_body(module, item, arm).ok_or("missing inline checked call census")?;
+            let caller = Body { facts: Some(&exact.aggregate), cfg: &exact.cfg, sites,
+                source: &project.modules[module].source, is_monomorphic: true, supports_input_result: false };
+            let plan = self.bodies.entry(body).or_default();
+            for (&ordinal, origins) in &uses.calls {
+                let occurrence = OccurrenceOrdinal(ordinal);
+                let point = caller.cfg.primary_call_point(occurrence).ok_or("missing inline checked call point")?;
+                if !matches!(&caller.cfg.points[point.0].kind, CfgPointKind::Call {
+                    target: ResolvedCallTarget::LocalCallable(_), output: 0, ..
+                }) {
+                    return Err("inline checked result changed its resolved callable occurrence".into());
+                }
+                let (receipt, _) = exact_checked_projected_receiver_uses(&caller, occurrence, point)
+                    .ok_or("inline checked result lacks a sealed exact lexical receiver")?;
+                let optional = origins.iter().any(|origin| matches!(origin, ReferenceOrigin::Null { .. }));
+                if receipt.1 != optional || plan.projected_checked_receivers.insert(ordinal, receipt).is_some()
+                    || !plan.inline_checked_receivers.insert(ordinal) {
+                    return Err("inline checked result changed its caller receipt".into());
+                }
+            }
         }
         Ok(())
     }
@@ -6548,14 +6582,20 @@ fn checked_projected_receiver_uses(
     caller: &Body<'_>, occurrence: OccurrenceOrdinal,
     producer: BodyKey, declarations: &HashMap<(&SourceIdentity, ByteSpan), (usize, usize)>,
 ) -> Option<(((usize, usize), bool), BTreeSet<CfgPointId>)> {
+    let call = caller.cfg.primary_call_point(occurrence)?;
+    if target_body(declarations, caller.cfg, call)? != producer { return None; }
+    exact_checked_projected_receiver_uses(caller, occurrence, call)
+}
+
+fn exact_checked_projected_receiver_uses(
+    caller: &Body<'_>, occurrence: OccurrenceOrdinal, call: CfgPointId,
+) -> Option<(((usize, usize), bool), BTreeSet<CfgPointId>)> {
     // A raw address could be retained without a checked-origin use. The
     // local receiver transport requires an entirely checked read scope.
     if !caller.sites.declared_unsafe_calls.is_empty()
         || caller.cfg.points.iter().any(|point| matches!(&point.kind,
             CfgPointKind::Evaluate(ScalarExpression::RawAddress { .. })))
     { return None; }
-    let call = caller.cfg.primary_call_point(occurrence)?;
-    if target_body(declarations, caller.cfg, call)? != producer { return None; }
     let at = caller.cfg.points.get(call.0)?;
     let [bind] = at.successors.as_slice() else { return None; };
     let bound = caller.cfg.points.get(bind.0)?;

@@ -11039,6 +11039,7 @@ struct ReferenceTransferCfg<'a> {
     checked_binding_initializers: &'a [(CfgPointId, CfgPointId)],
     checked_shared_copy_installs: &'a [CfgPointId],
     resolved_checked_call_outputs: &'a [CfgPointId],
+    inline_checked_origins: &'a [(CfgPointId, std::sync::Arc<[ReferenceOrigin]>)],
     checked_pointee_reads: &'a [CfgPointId],
     joined_reborrow_descendants: &'a [CfgPointId],
     joined_shared_aliases: &'a [(CfgPointId, CfgPointId)],
@@ -11091,6 +11092,7 @@ impl<'a> ReferenceTransferCfg<'a> {
             checked_binding_initializers: proof.map_or(&[], |proof| &proof.checked_binding_initializers),
             checked_shared_copy_installs: proof.map_or(&[], |proof| &proof.checked_shared_copy_installs),
             resolved_checked_call_outputs: proof.map_or(&[], |proof| &proof.resolved_checked_call_outputs),
+            inline_checked_origins: &[],
             checked_pointee_reads: proof.map_or(&[], |proof| &proof.checked_pointee_reads),
             joined_reborrow_descendants: proof.map_or(&[], |proof| &proof.joined_reborrow_descendants),
             joined_shared_aliases: proof.map_or(&[], |proof| &proof.joined_shared_aliases),
@@ -12394,7 +12396,7 @@ fn transfer_reference_facts(
     if !deferred_policies.is_empty()
         || cfg.pending_named_reborrow.is_some_and(|pending| cfg.resolve_pending_named_reborrow
             || !cfg.local_borrow.is_some_and(|sealed| sealed.admits_deferred_child(pending, original_points)))
-        || cfg.local_borrow.is_some_and(|sealed| !sealed.admits_contracts(contracts.len(), &return_edges))
+        || cfg.local_borrow.is_some_and(|sealed| !sealed.admits_contracts(contracts.len() + cfg.inline_checked_origins.len(), &return_edges))
     {
         cfg.local_borrow = None;
     }
@@ -13223,7 +13225,10 @@ fn transfer_reference_facts(
             } else if let CfgPointKind::Call { output, argument_points, .. } =
                 &cfg.points[id.0].kind
             {
-                contracts.get(&id).map(|&transfer| {
+                contracts.get(&id).copied().or_else(|| {
+                    let found = cfg.inline_checked_origins.binary_search_by_key(&id, |&(point, _)| point).ok()?;
+                    Some(CallOriginTransfer::Explicit(&cfg.inline_checked_origins[found].1))
+                }).map(|transfer| {
                     if let Some(edge) = return_edges.get(&id) {
                         return state.point_values.get(edge.argument).cloned().unwrap_or_else(|| {
                             errors.push(ReferenceAnalysisError::MissingContext {
@@ -15879,6 +15884,7 @@ pub(super) struct FunctionCallSites {
     pub(super) call_occurrences: Vec<CallOccurrence>,
     imported_shared_readers: HashMap<OccurrenceOrdinal, (SourceSpan, SharedScalarReadEffect)>,
     pub(super) local_shared_call_families: HashMap<OccurrenceOrdinal, bool>,
+    local_checked_result_families: BTreeMap<usize, std::sync::Arc<[ReferenceOrigin]>>,
     exclusive_scalar_writers: HashSet<OccurrenceOrdinal>,
     declared_unsafe_calls: BTreeSet<usize>,
     pub(super) callable_escapes: HashSet<SourceSpan>,
@@ -16082,6 +16088,16 @@ impl ProjectCallSiteResults {
         match arm_index {
             Some(arm) => function.arms.get(arm),
             None => Some(function),
+        }
+    }
+
+    pub(super) fn install_inline_checked_results(&mut self, tables: &super::anonymous_callable::InlineCheckedCalls) {
+        for (&(module, item, arm), body) in tables {
+            debug_assert!(arm.is_none());
+            let sites = self.modules[module].as_mut().expect("prepared inline checked module");
+            let function = sites.functions.get_mut(&item).expect("prepared inline checked owner");
+            function.local_checked_result_families = body.calls.iter()
+                .map(|(&ordinal, origins)| (ordinal, origins.clone())).collect();
         }
     }
 
@@ -18705,6 +18721,7 @@ fn resolve_function_call_sites(
         imported_shared_readers: HashMap::new(),
         exclusive_scalar_writers: HashSet::new(),
         local_shared_call_families: HashMap::new(),
+        local_checked_result_families: BTreeMap::new(),
         declared_unsafe_calls: {
             let mut unsafe_calls = callable.declared_unsafe_calls;
             unsafe_calls.extend(resolver.allocation_length_unsafe_calls);
@@ -19749,6 +19766,7 @@ fn transfer_function_output_contracts<'a>(
         });
         let mut transfer = ReferenceTransferCfg::new(&mut result.cfg, Some(&result.proof_points));
         transfer.forward_initial_graph = topology;
+        transfer.inline_checked_origins = &result.inline_checked_origins;
         // Sealing admits only authored exact calls. Definitive transfer checks
         // each of their resolved contracts before it can use this candidate.
         transfer.local_borrow = result.proof_points.local_borrow.as_deref();
@@ -20083,6 +20101,7 @@ fn derive_function_specialized_copy_policies<'a>(
                     checked_binding_initializers: &template_result.proof_points.checked_binding_initializers,
                     checked_shared_copy_installs: &template_result.proof_points.checked_shared_copy_installs,
                     resolved_checked_call_outputs: &template_result.proof_points.resolved_checked_call_outputs,
+                    inline_checked_origins: &[],
                     checked_pointee_reads: &template_result.proof_points.checked_pointee_reads,
                     joined_reborrow_descendants: &template_result.proof_points.joined_reborrow_descendants,
                     joined_shared_aliases: &template_result.proof_points.joined_shared_aliases,
@@ -20142,6 +20161,7 @@ struct FunctionReferenceResult {
     cfg: ScalarReferenceCfg,
     checked_contract_returns: Vec<CheckedContractReturn>,
     whole_generic_formal: Option<String>,
+    inline_checked_origins: Vec<(CfgPointId, std::sync::Arc<[ReferenceOrigin]>)>,
     proof_points: CallablePointFacts,
     aggregate: aggregate::AggregateFlowResult,
     arms: Vec<FunctionReferenceResult>,
@@ -20529,9 +20549,17 @@ fn derive_function_reference_result(
         build_function_reference_cfg(builder, function, errors.len() == entry_errors);
     let whole_generic_formal = current_errors.is_empty().then(|| prepared_whole_generic_formal(call_sites, &cfg)).flatten();
     errors.extend(current_errors);
+    let mut inline_checked_origins: Vec<_> = call_sites.local_checked_result_families.iter().filter_map(|(&ordinal, origins)| {
+        let id = cfg.primary_call_point(OccurrenceOrdinal(ordinal))?;
+        matches!(&cfg.initial_points.get(id.0)?.kind,
+            CfgPointKind::Call { target: ResolvedCallTarget::LocalCallable(_), output: 0, .. })
+            .then(|| (id, origins.clone()))
+    }).collect();
+    inline_checked_origins.sort_unstable_by_key(|(point, _)| *point);
     FunctionReferenceResult {
         checked_contract_returns,
         whole_generic_formal,
+        inline_checked_origins,
         cfg,
         arms,
         proof_points,

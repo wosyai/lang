@@ -2084,6 +2084,9 @@ pub(super) fn emit_call<'ctx, 'module>(
     if aggregate.plan.multi_receives.contains_key(&ordinal) {
         return emit_multiple_owner_call(context, state, expression, arguments, project, ordinal).map(Some);
     }
+    if aggregate.plan.inline_checked_receivers.contains(&ordinal) {
+        return emit_inline_checked_backing(context, state, expression, arguments, project, ordinal).map(Some);
+    }
     let forwards = forwards_checked_backing(&aggregate.plan, ordinal);
     let projected = aggregate.plan.projected_checked_receivers.contains_key(&ordinal).then_some(ordinal);
     if forwards || projected.is_some() || aggregate.plan.checked_backing_consumer.is_some_and(|(_, call)| ordinal == call) {
@@ -2127,6 +2130,36 @@ fn forwards_checked_backing(plan: &ClosedBody, ordinal: usize) -> bool {
     plan.checked_backing_wrapper.is_some() &&
         plan.projected_tree.as_ref().filter(|tree| !tree.forwarded_checked.is_empty())
             .map_or(plan.checked_backing_wrapper == Some(ordinal), |tree| tree.forwarded_checked.contains(&ordinal))
+}
+
+fn emit_inline_checked_backing<'ctx, 'module>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, 'module>, expression: &ScalarExpression,
+    arguments: &[ScalarExpression], project: Option<(&ScalarModule, &[&ScalarModule])>, ordinal: usize,
+) -> Result<EmitValue<'ctx>, String> {
+    let (callee, parameters, outputs) = super::local_callable::checked_owner_target(context, state, expression)?;
+    if arguments.len() != parameters.len() { return Err("invalid inline checked callable arity".into()); }
+    let mut operands = Vec::with_capacity(arguments.len() + 1);
+    for (argument, parameter) in arguments.iter().zip(&parameters) {
+        let value = match project {
+            Some((module, modules)) => emit_project_typed_expression(context, state, argument, parameter, module, modules)?,
+            None => emit_typed_expression(context, state, argument, parameter)?,
+        };
+        operands.push(BasicMetadataValueEnum::from(take_basic(value)?));
+    }
+    let pointer = context.ptr_type(AddressSpace::default());
+    let slot = entry_alloca(state, pointer.into(), "inline_checked_backing_out")?;
+    operands.push(slot.into());
+    let abi = super::local_callable::checked_owner_abi(context, state.target_layout, &parameters, &outputs)?;
+    let value = state.builder.build_indirect_call(abi, callee, &operands, "inline_checked_backing_call")
+        .map_err(builder_error)?;
+    let base = state.builder.build_load(pointer, slot, "inline_checked_backing_base").map_err(builder_error)?.into_pointer_value();
+    let frame = state.aggregate.as_mut().ok_or("missing inline checked caller frame")?;
+    if !frame.plan.projected_checked_receivers.contains_key(&ordinal)
+        || frame.projected_checked_pending.insert(ordinal, base).is_some()
+    {
+        return Err("duplicate or unsealed inline checked origin receipt".into());
+    }
+    super::expression::ordinary_call_result(value.try_as_basic_value(), &outputs)
 }
 
 fn emit_checked_backing_call<'ctx, 'module>(

@@ -1116,6 +1116,15 @@ impl<'a> CallableBodyCallNodes<'a> {
     pub(crate) fn inline_tree_selected_calls(
         &self, body: &ScalarBlock, tables: &std::collections::HashSet<ByteSpan>,
     ) -> Option<(std::collections::BTreeMap<usize, ByteSpan>, std::collections::BTreeSet<usize>)> {
+        use super::super::anonymous_callable::{inline_tree_signature, same_inline_tree_signature};
+        self.inline_owned_result_selected_calls(body, tables, inline_tree_signature, same_inline_tree_signature)
+    }
+
+    pub(in crate::scalar) fn inline_owned_result_selected_calls(
+        &self, body: &ScalarBlock, tables: &std::collections::HashSet<ByteSpan>,
+        signature: impl Fn(&ScalarType) -> bool,
+        same_signature: impl Fn(&ScalarType, &ScalarType) -> bool,
+    ) -> Option<(std::collections::BTreeMap<usize, ByteSpan>, std::collections::BTreeSet<usize>)> {
         let calls = self.proof_nodes.calls?;
         let mut snapshots = std::collections::HashMap::new();
         let mut selections = std::collections::HashSet::new();
@@ -1132,7 +1141,7 @@ impl<'a> CallableBodyCallNodes<'a> {
                 }
             }
             if binding.is_allocation || binding.fallible_assignment.is_some()
-                || !super::super::anonymous_callable::inline_tree_signature(&receiver.ty)
+                || !signature(&receiver.ty)
             { continue; }
             let ScalarExpression::IndexedRead { place, .. } = &binding.value else { continue; };
             let ScalarPlace::Index { base, .. } = place else { continue; };
@@ -1141,7 +1150,7 @@ impl<'a> CallableBodyCallNodes<'a> {
             if !matches!(base.as_ref(), ScalarPlace::Name { .. })
                 || self.binding_position(binding).is_none()
                 || !self.checked_expression_type(&binding.value).is_some_and(|value|
-                    super::super::anonymous_callable::same_inline_tree_signature(value, &receiver.ty))
+                    same_signature(value, &receiver.ty))
                 || snapshots.insert(receiver.name_span, table.declaration_span).is_some()
                 || !selections.insert(std::ptr::from_ref(base.as_ref()))
             { return None; }

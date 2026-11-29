@@ -72,8 +72,20 @@ pub(crate) fn same_inline_tree_signature(left: &ScalarType, right: &ScalarType) 
         && scalar_type_identity(left) == scalar_type_identity(right)
 }
 
+pub(crate) fn inline_checked_signature(ty: &ScalarType) -> bool {
+    let ScalarType::Callable { parameters, outputs } = ty else { return false; };
+    parameters.iter().all(scalar)
+        && matches!(outputs.outputs.as_slice(), [output] if matches!(&output.ty,
+            ScalarType::CheckedReference { inner, mutability: ScalarReferenceMutability::Shared } if scalar(inner)))
+}
+
+pub(crate) fn same_inline_checked_signature(left: &ScalarType, right: &ScalarType) -> bool {
+    inline_checked_signature(left) && inline_checked_signature(right)
+        && scalar_type_identity(left) == scalar_type_identity(right)
+}
+
 pub(super) fn inline_fixed_signature(ty: &ScalarType) -> bool {
-    closed_scalar_signature(ty) || inline_tree_signature(ty)
+    closed_scalar_signature(ty) || inline_tree_signature(ty) || inline_checked_signature(ty)
 }
 
 pub(super) fn candidate_fixed_elements(binding: &ScalarBinding) -> Option<&[ScalarExpression]> {
@@ -336,14 +348,14 @@ pub(super) fn collect_prepared_inline_arms(
                     let ScalarExpression::AnonymousCallable { body, .. } = value else { unreachable!() };
                     // Standard projected allocation is prepared from an actual
                     // root declaration. Other scalar arms need no layout context.
-                    let owning_tree = inline_tree_signature(element);
-                    let has_owner = owning_tree || body.items.iter().any(|item| matches!(item,
+                    let owning_result = inline_tree_signature(element) || inline_checked_signature(element);
+                    let has_owner = owning_result || body.items.iter().any(|item| matches!(item,
                         ScalarBlockItem::LocalBinding(binding) if binding.is_allocation
                             && matches!(binding.declared_type, ScalarType::RuntimeArray { .. })));
                     let arm = check_isolated_arm_with_declarations(source, value.clone(), element.as_ref().clone(),
                         target, None, if has_owner { &actual.structs } else { &[] },
                         if has_owner { outer.checked_access() } else { None },
-                        if owning_tree { indexed_tree_factories(actual, body) } else { Default::default() })?;
+                        if owning_result { indexed_tree_factories(actual, body) } else { Default::default() })?;
                     if arms.insert(key, arm).is_some() {
                         return Err(vec![arm_diagnostic(source, expression_span(value), "duplicate prepared inline callable element")]);
                     }
@@ -435,6 +447,80 @@ pub(super) fn collect_prepared_inline_tree_calls(
     Ok(selected)
 }
 
+pub(super) struct InlineCheckedBody {
+    pub(super) calls: BTreeMap<usize, std::sync::Arc<[ReferenceOrigin]>>,
+}
+
+pub(super) type InlineCheckedCalls = BTreeMap<reference::aggregate::BodyKey, InlineCheckedBody>;
+
+pub(super) fn collect_prepared_inline_checked_calls(
+    outer: &PreparedScalarProject,
+    arms: &BTreeMap<PreparedInlineOwner, PreparedAnonymousCallable>,
+) -> Result<InlineCheckedCalls, Vec<Diagnostic>> {
+    let mut tables = BTreeMap::<(usize, usize), HashMap<ByteSpan, (u64, usize, Option<ReferenceOrigin>, Vec<ReferenceOrigin>)>>::new();
+    for (owner, arm) in arms {
+        if !inline_checked_signature(&arm.function().signature) { continue; }
+        let row = &outer.project().modules[owner.module];
+        let invalid = || vec![arm_diagnostic(&row.source, arm.function().span, "missing exact checked callable table member")];
+        let _plan = arm.projected.as_ref().ok_or_else(invalid)?;
+        let cfg = arm.cfg();
+        let mut returns = cfg.points.iter().filter(|point| matches!(point.kind,
+            CfgPointKind::ReturnOutput { output: 0, checked: true, .. }));
+        let origins = returns.next().and_then(|point| point.possible_origins.as_ref()).ok_or_else(invalid)?;
+        if returns.next().is_some() || origins.is_empty() { return Err(invalid()); }
+
+        let ScalarItem::Function(function) = &row.items[owner.item] else { return Err(invalid()); };
+        let Some(ScalarBlockItem::LocalBinding(binding)) = function.body.items.get(owner.binding) else {
+            return Err(invalid());
+        };
+        let ScalarType::Array { element, length, .. } = &binding.declared_type else { return Err(invalid()); };
+        if scalar_type_identity(element) != scalar_type_identity(&arm.function().signature) {
+            return Err(invalid());
+        }
+        let cohort = tables.entry((owner.module, owner.item)).or_default()
+            .entry(binding.name_span).or_insert((*length, 0, None, Vec::new()));
+        if *length != cohort.0 || u64::try_from(owner.rank).ok().is_none_or(|rank| rank >= *length)
+            || owner.rank != cohort.1
+        {
+            return Err(invalid());
+        }
+        cohort.1 += 1;
+        for origin in origins {
+            match &cfg.facts[origin.0] {
+                actual @ ReferenceOrigin::Fresh { loan, .. }
+                    if loan.mode == ScalarReferenceMutability::Shared => cohort.3.push(actual.clone()),
+                actual @ ReferenceOrigin::Null { .. } if cohort.2.is_none() => cohort.2 = Some(actual.clone()),
+                ReferenceOrigin::Null { .. } => {},
+                _ => return Err(invalid()),
+            }
+        }
+    }
+    let mut selected = BTreeMap::new();
+    for ((module, item), tables) in tables {
+        let row = &outer.project().modules[module];
+        let ScalarItem::Function(function) = &row.items[item] else { unreachable!("authored checked table owner") };
+        let open = || vec![arm_diagnostic(&row.source, function.span, "inline checked callable table has an unclosed use")];
+        if tables.values().any(|(expected, actual, _, _)| u64::try_from(*actual) != Ok(*expected)) {
+            return Err(open());
+        }
+        let nodes = outer.bind_callable_body_call_nodes(module, item, None, &function.body).map_err(|_| open())?;
+        let keys = tables.keys().copied().collect();
+        let (calls, _) = nodes.inline_owned_result_selected_calls(
+            &function.body, &keys, inline_checked_signature,
+            same_inline_checked_signature,
+        ).ok_or_else(open)?;
+        let mut origins = HashMap::new();
+        for (table, (_, _, nullable, mut actual)) in tables {
+            if actual.is_empty() { return Err(open()); }
+            actual.extend(nullable);
+            origins.insert(table, std::sync::Arc::<[ReferenceOrigin]>::from(actual));
+        }
+        let calls = calls.into_iter().map(|(ordinal, table)| (ordinal, origins[&table].clone())).collect();
+        selected.insert((module, item, None), InlineCheckedBody { calls });
+    }
+    Ok(selected)
+}
+
 fn diagnostic(source: &SourceIdentity, at: &CstNode, message: &str) -> Diagnostic {
     arm_diagnostic(source, wosy_syntax::byte_span(at), message)
 }
@@ -465,9 +551,7 @@ fn declaration_context(array: &CstNode) -> Option<(CstNode, CstNode, ScalarType,
     if receivers.next().is_some() { return None; }
     let ty = derive_type(&receiver.children().next()?);
     let ScalarType::Array { element, length, .. } = ty else { return None; };
-    let ScalarType::Callable { parameters, outputs } = element.as_ref() else { return None; };
-    let [output] = outputs.outputs.as_slice() else { return None; };
-    (parameters.iter().all(scalar) && (scalar(&output.ty) || inline_tree_signature(element.as_ref())))
+    inline_fixed_signature(element.as_ref())
         .then_some((owner, binding, *element, length))
 }
 
@@ -756,11 +840,14 @@ fn check_isolated_definition(
         .map_err(|_| vec![arm_diagnostic(source, span, "missing typed anonymous body")])?;
     let mut required_specializations = BTreeSet::new();
     let tree = inline_tree_signature(&arm.signature);
+    let checked_result = inline_checked_signature(&arm.signature);
     let projected = match (access, prepared.checked_access()) {
         (Some(outer), Some(inner)) if outer.source == inner.source && outer.non_null == inner.non_null
             && outer.in_extent == inner.in_extent => {
                 if tree {
                     checked.closed_inline_tree_result()
+                } else if checked_result {
+                    checked.closed_inline_checked_result()
                 } else {
                     let calls = cfg.points.iter().filter_map(|point| {
                         let CfgPointKind::Call { output: 0,
@@ -782,9 +869,10 @@ fn check_isolated_definition(
             },
         _ => None,
     };
-    if projected.is_none() && (tree || require_projection
+    if projected.is_none() && (tree || checked_result || require_projection
         || (!crate::llvm::closed_scalar_target(arm, cfg) && !closed_anonymous_scalar_locals(arm, cfg))) {
         return Err(vec![arm_diagnostic(source, span, if tree { "inline callable did not prove its exact indexed tree result" }
+            else if checked_result { "inline callable did not prove its exact checked result owner" }
             else { "inline callable pool admits only closed scalar computation" })]);
     }
     let results = checked.into_reference_results();
