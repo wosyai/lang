@@ -1040,10 +1040,10 @@ fn durable_common_semantic_snapshot_requires_two_exact_owned_projections_and_reo
     use wosy_daemon::BaseCstAdmissionLimits;
     use wosy_protocol::SemanticSnapshotRoot;
 
-    struct CommonChecker { complete: bool, calls: Arc<AtomicUsize> }
+    struct CommonChecker { complete: bool, policy: u8, calls: Arc<AtomicUsize> }
     impl EmbeddedMainFlowChecker for CommonChecker {
         type Report = Vec<String>;
-        fn semantic_epoch(&self) -> MainFlowSemanticEpoch { epoch(if self.complete { 29 } else { 30 }) }
+        fn semantic_epoch(&self) -> MainFlowSemanticEpoch { epoch(self.policy) }
         fn accepts_local_graphs(&self) -> bool { true }
         fn evaluate(&self, input: &MainFlowSourceInput, _: Option<&Self::Report>)
             -> Result<MainFlowEvaluation<Self::Report>, CheckError> {
@@ -1073,9 +1073,9 @@ fn durable_common_semantic_snapshot_requires_two_exact_owned_projections_and_reo
         let deadline = || std::time::Instant::now() + Duration::from_secs(20);
         let calls = Arc::new(AtomicUsize::new(0));
         let complete = Arc::new(MainFlowCheckCoordinator::new(Arc::clone(&worker),
-            CommonChecker { complete: true, calls: Arc::clone(&calls) }));
+            CommonChecker { complete: true, policy: 29, calls: Arc::clone(&calls) }));
         let partial = Arc::new(MainFlowCheckCoordinator::new(Arc::clone(&worker),
-            CommonChecker { complete: false, calls: Arc::clone(&calls) }));
+            CommonChecker { complete: false, policy: 30, calls: Arc::clone(&calls) }));
         let capture = |owner: &Arc<MainFlowCheckCoordinator<CommonChecker>>, build_first| {
             let owner = Arc::clone(owner);
             let selected = selected.clone();
@@ -1141,7 +1141,23 @@ fn durable_common_semantic_snapshot_requires_two_exact_owned_projections_and_reo
         drop(complete);
         drop(worker);
         Arc::into_inner(store).unwrap().close().await.unwrap();
-        let historical = SourceStore::open(&path, 8 << 20).unwrap();
+        let historical = Arc::new(SourceStore::open(&path, 8 << 20).unwrap());
+        let restarted_worker = storage(&historical);
+        let restarted_calls = Arc::new(AtomicUsize::new(0));
+        let restarted = Arc::new(MainFlowCheckCoordinator::new(Arc::clone(&restarted_worker),
+            CommonChecker { complete: true, policy: 29, calls: Arc::clone(&restarted_calls) }));
+        assert_eq!(restarted.persist_common_semantic_snapshot(selected.clone(), "dev".into(), limits,
+            usize::MAX, false, deadline()).await.unwrap(), Some(old));
+        assert_eq!(restarted_calls.load(Ordering::Relaxed), 0, "reopened store resolves the exact completed proof from data");
+        let changed = Arc::new(MainFlowCheckCoordinator::new(Arc::clone(&restarted_worker),
+            CommonChecker { complete: true, policy: 31, calls: Arc::clone(&restarted_calls) }));
+        let changed_root = changed.persist_common_semantic_snapshot(selected.clone(), "dev".into(), limits,
+            usize::MAX, false, deadline()).await.unwrap().expect("new checker epoch independently runs");
+        assert_ne!(changed_root, old);
+        assert_eq!(restarted_calls.load(Ordering::Relaxed), 1);
+        drop(changed);
+        drop(restarted);
+        drop(restarted_worker);
         assert_eq!(historical.read_semantic_snapshot(old).unwrap().unwrap().root, old);
         assert_eq!(historical.read_semantic_snapshot(newer).unwrap().unwrap().root, newer);
         fs::write(&cas, vec![0; report.len()]).unwrap();
@@ -1149,7 +1165,7 @@ fn durable_common_semantic_snapshot_requires_two_exact_owned_projections_and_reo
         assert_eq!(historical.read_semantic_snapshot(newer).unwrap().unwrap().root, newer);
         fs::write(&cas, &report).unwrap();
         assert_eq!(historical.read_semantic_snapshot(old).unwrap().unwrap().root, old);
-        historical.close().await.unwrap();
+        Arc::into_inner(historical).unwrap().close().await.unwrap();
         assert!(!root.join(".wosy/artifacts").exists());
     });
 }

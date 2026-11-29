@@ -234,7 +234,10 @@ impl<C: EmbeddedMainFlowChecker> MainFlowCheckCoordinator<C> {
         &self, root: wosy_protocol::SemanticSnapshotRoot,
     ) -> Result<Option<super::StoredSemanticSnapshot>> {
         let slot = self.storage.try_slot()?;
-        self.storage.spawn_reserved(slot, move |store| store.read_semantic_snapshot(root)).await?
+        self.storage.spawn_reserved(slot, move |store| {
+            let record = store.read_semantic_snapshot(root)?;
+            Ok(record.filter(|row| store.derivation_image() == Some(row.compiler_image)))
+        }).await?
     }
 
     /// Linearize a staged local metadata commit with semantic retirement.
@@ -262,16 +265,51 @@ impl<C: EmbeddedMainFlowChecker> MainFlowCheckCoordinator<C> {
         deadline: std::time::Instant,
     ) -> Result<Option<wosy_protocol::SemanticSnapshotRoot>>
     where C::Report: serde::Serialize {
+        self.persist_semantic_with_input(selection, profile, None, limits, output_bytes, build_first, deadline).await
+    }
+
+    /// Reuse a previously verified authored packet only if selection,
+    /// profile, grammar and store still select its exact contents.
+    #[cfg(target_os = "linux")]
+    #[doc(hidden)]
+    pub async fn persist_semantic_with_input(
+        self: &Arc<Self>, selection: wosy_protocol::BuildSourceSelection, profile: String,
+        prior: Option<Arc<MainFlowSourceInput>>, limits: super::BaseCstAdmissionLimits,
+        output_bytes: usize, build_first: bool, deadline: std::time::Instant,
+    ) -> Result<Option<wosy_protocol::SemanticSnapshotRoot>>
+    where C::Report: serde::Serialize {
         use std::{future::{Future, poll_fn}, task::Poll};
         use crate::semantic_snapshot::{CompleteCheck, SnapshotPlan};
         let duration = deadline.saturating_duration_since(std::time::Instant::now());
         if duration.is_zero() { return Ok(None); }
         let Some(session) = self.storage.open_build_diagnostics(selection.clone(), duration).await?
             else { return Ok(None); };
-        let basis = self.prepare_input(selection.clone(), profile.clone(), None, deadline).await?;
+        let basis = self.prepare_input(selection.clone(), profile.clone(), prior, deadline).await?;
         let MainFlowInputPreparation::Ready(basis) = basis else { return Ok(None); };
         if basis.selection() != &selection || basis.profile() != profile {
             return Err("selected check input differs from staged Build source/profile".into());
+        }
+        let scope = wosy_protocol::SemanticSnapshotScope {
+            authored: selection.root, project: selection.project.clone(),
+            target: selection.target.clone(), profile: profile.clone(),
+        };
+        let current_epoch = self.epoch;
+        // Restart and A→B→A may reuse a fully revalidated historical IR and
+        // Check graph, not a source hash or a binary builder result.
+        let historical = {
+            let slot = self.storage.try_slot()?;
+            let lookup = wosy_protocol::SemanticSnapshotScope {
+                authored: scope.authored, project: scope.project.clone(), target: scope.target.clone(),
+                profile: scope.profile.clone(),
+            };
+            let input = basis.identity();
+            self.storage.spawn_reserved(slot, move |store| {
+                store.lookup_semantic_snapshot(&lookup, current_epoch, input)
+            }).await??
+        };
+        if let Some(record) = historical {
+            if std::time::Instant::now() >= deadline { return Ok(None); }
+            return Ok(session.with_live(|| self.with_current(current_epoch, |_| record.root)).flatten());
         }
         let run_check = async {
             Ok::<_, super::Error>(match self.check(Arc::clone(&basis), deadline).await? {
@@ -300,9 +338,6 @@ impl<C: EmbeddedMainFlowChecker> MainFlowCheckCoordinator<C> {
         }
         let epoch = check.epoch();
         let checked = CompleteCheck { epoch, input: check.input(), bytes: serde_json::to_vec(check.report())? };
-        let scope = wosy_protocol::SemanticSnapshotScope {
-            authored: selection.root, project: selection.project, target: selection.target, profile,
-        };
         let Some(SnapshotPlan { root, mut tx, _source }) =
             session.stage_semantic_snapshot(scope, build, checked).await? else { return Ok(None); };
         let mut commit = std::pin::pin!(tx.commit());

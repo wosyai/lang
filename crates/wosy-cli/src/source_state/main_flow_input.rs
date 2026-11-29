@@ -219,8 +219,9 @@ impl SelectedMainFlowInput {
             None => None,
         };
         let snapshot = if let Some(row) = already { row.root } else {
-            let Some(new) = coordinator.persist_common_semantic_snapshot(selection.clone(), profile.to_owned(),
-                source_limits, output_bytes, build_first, deadline.into_std()).await? else { return Ok(None); };
+            let Some(new) = coordinator.persist_semantic_with_input(selection.clone(), profile.to_owned(),
+                Some(Arc::clone(&self.input)), source_limits, output_bytes, build_first,
+                deadline.into_std()).await? else { return Ok(None); };
             let Some(row) = coordinator.read_semantic_snapshot(new).await?.filter(matches)
                 else { return Err("durable semantic snapshot does not match the selected checker/source".into()); };
             row.root

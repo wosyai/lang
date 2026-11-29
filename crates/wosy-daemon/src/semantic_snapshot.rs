@@ -12,6 +12,16 @@ use wosy_protocol::{
 };
 
 pub(super) const SEMANTIC_ROOTS: u8 = 16;
+const SEMANTIC_QUERIES: u8 = 17;
+
+fn query_identity(scope: &SemanticSnapshotScope, image: NodeId, epoch: super::MainFlowSemanticEpoch,
+    input: NodeId) -> Result<NodeId> {
+    let mut hash = blake3::Hasher::new_derive_key("Wosy durable common semantic query v1");
+    hash.update(&image.0).update(&epoch.checker_image.0).update(&epoch.semantic_policy.0)
+        .update(&epoch.result_schema.0).update(&input.0);
+    hash.update(&serde_json::to_vec(scope)?);
+    Ok(NodeId(*hash.finalize().as_bytes()))
+}
 
 #[derive(Deserialize, Serialize)]
 struct BuildProjection {
@@ -55,6 +65,7 @@ pub struct StoredSemanticSnapshot {
     pub children: SemanticSnapshotChildren,
     pub checker_epoch: super::MainFlowSemanticEpoch,
     pub check_input: NodeId,
+    pub compiler_image: NodeId,
 }
 
 pub(super) struct SnapshotPlan {
@@ -104,6 +115,7 @@ impl SourceStore {
             return Err("invalid authenticated semantic snapshot scope".into());
         }
 
+        let query = query_identity(&scope, build.compiler_image, check.epoch, check.input)?;
         let complete = ComptimeResultRoot::identify(scope.authored, &scope.target, &scope.profile, [])?;
         let build_payload = self.pack_payload(build.bytes, true)?;
         let check_payload = self.pack_payload(check.bytes, true)?;
@@ -137,6 +149,14 @@ impl SourceStore {
         let id = root.identity();
         intern(&mut tx, id, &node)?;
         tx.set(&key(SEMANTIC_ROOTS, id), &id.0)?;
+        let indexed = key(SEMANTIC_QUERIES, query);
+        if let Some(previous) = tx.get_for_update(&indexed)? {
+            if previous.as_slice() != id.0 {
+                return Err("same semantic query yielded incompatible immutable snapshots".into());
+            }
+        } else {
+            tx.set(&indexed, &id.0)?;
+        }
         // The previously admitted SourcePreparation can have eventual
         // durability. Flush it before this new historical root commits.
         self.tree.flush_wal(true)?;
@@ -161,23 +181,48 @@ impl SourceStore {
     /// not provide a current generation, issue effects or act on a selector.
     pub fn read_semantic_snapshot(&self, id: SemanticSnapshotRoot) -> Result<Option<StoredSemanticSnapshot>> {
         let tx = self.tree.begin_with_mode(surrealkv::Mode::ReadOnly)?;
+        self.read_semantic_snapshot_in(&tx, id)
+    }
+
+    pub(super) fn lookup_semantic_snapshot(
+        &self, scope: &SemanticSnapshotScope, epoch: super::MainFlowSemanticEpoch, input: NodeId,
+    ) -> Result<Option<StoredSemanticSnapshot>> {
+        // Exact running compiler image, not a version label, participates
+        // even when the selected source and checker epoch stayed the same.
+        let Some(image) = self.derivation_image() else { return Ok(None); };
+        let query = query_identity(scope, image, epoch, input)?;
+        let tx = self.tree.begin_with_mode(surrealkv::Mode::ReadOnly)?;
+        let Some(value) = tx.get(&key(SEMANTIC_QUERIES, query))? else { return Ok(None); };
+        let id = SemanticSnapshotRoot::from_identity(NodeId(value.as_slice().try_into()?));
+        let result = self.read_semantic_snapshot_in(&tx, id)?
+            .ok_or("semantic query index names an unpublished root")?;
+        if &result.scope != scope || result.checker_epoch != epoch || result.check_input != input
+            || result.compiler_image != image {
+            return Err("semantic query index crossed its owned source or compiler/checker identities".into());
+        }
+        Ok(Some(result))
+    }
+
+    fn read_semantic_snapshot_in(
+        &self, tx: &Transaction, id: SemanticSnapshotRoot,
+    ) -> Result<Option<StoredSemanticSnapshot>> {
         let identity = id.identity();
         let Some(marker) = tx.get(&key(SEMANTIC_ROOTS, identity))? else { return Ok(None); };
         if marker.as_slice() != identity.0 { return Err("bad semantic snapshot catalog record".into()); }
-        let node = read_verified_node_with(&tx, identity, |_| Ok(()))?;
+        let node = read_verified_node_with(tx, identity, |_| Ok(()))?;
         let (root, scope, children) = SemanticSnapshotRoot::decode(&node).ok_or("bad semantic snapshot record")?;
         if root != id { return Err("semantic snapshot content does not match its marker".into()); }
         let authored = tx.get(&key(SNAPSHOT_ROOTS, scope.authored))?
             .ok_or("semantic snapshot's authored marker is missing")?;
         super::check_source_marker(scope.authored, &authored)?;
-        let source = read_verified_node_with(&tx, scope.authored, |_| Ok(()))?;
+        let source = read_verified_node_with(tx, scope.authored, |_| Ok(()))?;
         let parts = source_preparation_parts(&source).ok_or("bad semantic snapshot authored record")?;
         if [parts.config, parts.executable, parts.annotation, parts.dependencies]
             != [children.configuration, children.executable, children.annotations, children.dependencies] {
             return Err("semantic snapshot source children differ from its admitted authored graph".into());
         }
         let component = |expected, kind| -> Result<Node> {
-            let node = read_verified_node_with(&tx, expected, |_| Ok(()))?;
+            let node = read_verified_node_with(tx, expected, |_| Ok(()))?;
             if node.kind != kind || node.children != [scope.authored] {
                 return Err("semantic snapshot projection belongs to another source".into());
             }
@@ -194,6 +239,7 @@ impl SourceStore {
         self.retained_semantic_payload(&check.payload, false)?;
         let checker_epoch = super::MainFlowSemanticEpoch { checker_image: check.image,
             semantic_policy: check.policy, result_schema: check.schema };
-        Ok(Some(StoredSemanticSnapshot { root, scope, children, checker_epoch, check_input: check.input }))
+        Ok(Some(StoredSemanticSnapshot { root, scope, children, checker_epoch,
+            check_input: check.input, compiler_image: build.image }))
     }
 }
