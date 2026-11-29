@@ -973,3 +973,44 @@ fn check_configured_opaque_builder_does_not_treat_invalid_exports_as_omitted() {
         b"wosy: check: unsupported analysis; no result published\n");
     assert!(!fixture.output().exists());
 }
+
+#[test]
+#[ignore = "requires the authored four-game source checkout"]
+fn pinned_ferry_cli_proves_and_refutes_the_actual_independent_route_query() {
+    let path = PathBuf::from(std::env::var_os("WOSY_TEST_AUTHORED_GAME_PAIRS").unwrap())
+        .join("authored/ferry/src/engine.w");
+    let source = fs::read_to_string(path).unwrap();
+    let route = "core.require(count>=2 && count<=10,";
+    let message = b"guided route has fewer than two or more than ten points";
+    assert_eq!(source.matches("core.require(").count(), 3);
+    assert_eq!(source.matches(route).count(), 1);
+    // Keep the complete game in this fixture. Only the two independently
+    // tracked navigation obligations are neutralized; their code still types.
+    let mut selected = source.clone();
+    for nav in [
+        "nav_count>=2 && nav_count<=96",
+        "nav_count>=2 && nav_count<=96 && dx*dx+dz*dz<0.0004",
+    ] {
+        let from = format!("core.require({nav},");
+        assert_eq!(selected.matches(&from).count(), 1);
+        selected = selected.replace(&from, &format!("core.require(true || ({nav}),"));
+    }
+    for (program, valid) in [
+        (selected.clone(), true),
+        (selected.replace(route, "core.require(count>=3 && count<=10,"), false),
+    ] {
+        let fixture = Fixture::new();
+        fixture.package("", "wasm-wasip1", "dev", OPAQUE_CHECK_BUILDER, &program);
+        for args in [vec!["--declared-package"], vec!["--declared-package", "--all-errors"]] {
+            let output = fixture.run(&args);
+            assert_eq!(output.status.code(), Some(if valid {0} else {1}));
+            assert!(output.stdout.is_empty());
+            if valid {
+                assert!(output.stderr.is_empty());
+            } else {
+                assert!(output.stderr.starts_with(message));
+                if args.len()==1 { assert_eq!(output.stderr,message); }
+            }
+        }
+    }
+}
