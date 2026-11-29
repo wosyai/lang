@@ -703,6 +703,30 @@ fn check_cap_process_preserves_the_existing_declared_dormant_fallback_proof() {
 }
 
 #[test]
+fn check_cap_stops_after_an_authored_path_before_a_real_qualified_call() {
+    let main=r#"%%start
+        core.require(false,{.stdout="";.stderr="early ordinary path";.code=82;.files=[];});
+        library = namespace app "library.w";
+        u8 observed = library.echo(3);
+        core.require(observed==4,{.stdout="";.stderr="later actual return";.code=83;.files=[];});
+    %%end"#;
+    let source=r#"%%start
+        u8(u8) echo=fn(value){if(value<4){value}else{7}};
+        proof live for echo(entry) -> (out) where (entry==3) ensures (out==3) {}
+    %%end"#;
+    for layout in ["native","wasm-wasip1"] {
+        let fixture=Fixture::new();
+        fixture.package("",layout,"dev","",main);
+        fs::write(fixture.0.join("src/library.w"),source).unwrap();
+        for scope in ["--declared-package","--main-flow-only"] {
+            assert_terminal(&fixture.run(&[scope]),82,b"",b"early ordinary path");
+            assert_terminal(&fixture.run(&[scope,"--max-errors","2"]),82,b"",b"early ordinary pathlater actual return");
+            assert_terminal(&fixture.run(&[scope,"--all-errors"]),82,b"",b"early ordinary pathlater actual return");
+        }
+    }
+}
+
+#[test]
 fn check_cap_process_composes_more_than_four_qualified_return_occurrences() {
     for layout in ["native", "wasm-wasip1"] {
         let project = Fixture::new();

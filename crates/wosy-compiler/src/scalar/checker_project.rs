@@ -14305,12 +14305,12 @@ fn run_startup_authored_path(
     owner: &PreparedCheckerProject, cap: Option<std::num::NonZeroUsize>, named: &[(PreparedCallable, &[OccurrenceOrdinal])], qualified: bool, callable_roots: &[PreparedCallable], proof_free_scalars: Option<&[PreparedCallable]>, ranked: Option<(PreparedCallable, &[OccurrenceOrdinal])>, retain_single_bare: bool, wide_rank: Option<Rc<ranked::CappedTailRecipe>>,
 ) -> Result<(Vec<ScalarOrderedCheckerFailure>, StartupAuthoredCompletion, failure_search::StartUpSearch, bool), ProjectCheck> {
     run_startup_authored_path_with_binary(owner, cap, named, qualified, callable_roots, proof_free_scalars,
-        ranked, retain_single_bare, wide_rank, &[], false)
+        ranked, retain_single_bare, wide_rank, &[], false, false)
 }
 
 #[cfg(feature = "internal-checker")]
 fn run_startup_authored_path_with_binary(
-    owner: &PreparedCheckerProject, cap: Option<std::num::NonZeroUsize>, named: &[(PreparedCallable, &[OccurrenceOrdinal])], qualified: bool, callable_roots: &[PreparedCallable], proof_free_scalars: Option<&[PreparedCallable]>, ranked: Option<(PreparedCallable, &[OccurrenceOrdinal])>, retain_single_bare: bool, wide_rank: Option<Rc<ranked::CappedTailRecipe>>, binary_bare: &[PreparedCallable], allow_dormant: bool,
+    owner: &PreparedCheckerProject, cap: Option<std::num::NonZeroUsize>, named: &[(PreparedCallable, &[OccurrenceOrdinal])], qualified: bool, callable_roots: &[PreparedCallable], proof_free_scalars: Option<&[PreparedCallable]>, ranked: Option<(PreparedCallable, &[OccurrenceOrdinal])>, retain_single_bare: bool, wide_rank: Option<Rc<ranked::CappedTailRecipe>>, binary_bare: &[PreparedCallable], allow_dormant: bool, stop_after_qualified_authored_limit: bool,
 ) -> Result<(Vec<ScalarOrderedCheckerFailure>, StartupAuthoredCompletion, failure_search::StartUpSearch, bool), ProjectCheck> {
     let (project, _) = owner.parts();
     let count = if proof_free_scalars.is_some() || qualified { project.initialization_order.len() }
@@ -14339,7 +14339,8 @@ fn run_startup_authored_path_with_binary(
     let bare_activations = named.iter().try_fold(0usize, |total, (_, sites)| total.checked_add(sites.len()))
         .ok_or(ProjectCheck::Unsupported)?;
     search.metered_frames = bare_activations > 1 || ranked.is_some_and(|(_, sites)| sites.len() > 1);
-    search.retain_after_cutoff = cap.is_none() || bare_activations > 1 || ranked.is_some() || retain_single_bare;
+    search.retain_after_cutoff = !stop_after_qualified_authored_limit
+        && (cap.is_none() || bare_activations > 1 || ranked.is_some() || retain_single_bare);
     use failure_search::StartupProofRole::{Bare, Ranked};
     search.binary_bare.extend(binary_bare.iter().copied());
     for &(target, sites) in named {
@@ -14355,7 +14356,11 @@ fn run_startup_authored_path_with_binary(
     );
     let mut search = Rc::try_unwrap(effects.startup_search.take().ok_or(ProjectCheck::Unsupported)?)
         .map_err(|_| ProjectCheck::Unsupported)?.into_inner();
-    if search.invalid() || !search.required_sites.is_empty() || search.pending_wide_forward.is_some() { return Err(ProjectCheck::Unsupported); }
+    let selected_qualified_prefix = stop_after_qualified_authored_limit && search.remaining() == 0
+        && matches!(outcome, Err(ProjectCheck::StartupAuthoredLimitReached));
+    if search.invalid() || (!selected_qualified_prefix && !search.required_sites.is_empty())
+        || search.pending_wide_forward.is_some()
+    { return Err(ProjectCheck::Unsupported); }
     let (completion, active) = match outcome {
         Ok((initialization, _)) if cap.is_none() =>
             (StartupAuthoredCompletion::LimitReached, initialization.had_obligations),
@@ -15443,8 +15448,22 @@ fn run_private_named_after_startup(
             (Some(verified), Some(Rc::new(recipe)))
         } else { (Some(prepare_capped_ranked_receipts(plan)?), None) }
     } else { (None, None) };
+    // Configured output prioritizes these actual authored paths. If the
+    // user quota is already full, a later named activation cannot become
+    // a prerequisite for reporting the complete, authenticated prefix.
+    let stop_after_qualified_authored_limit = expected.is_none() && cap.is_some()
+        && mode == StartupNamedMode::Qualified;
     let (records, end, mut trace, mut active) = run_startup_authored_path_with_binary(&owner.prepared, cap, &invoked, qualified,
-        authored, None, verified_rank.as_ref().map(|rank| (rank.target, ranked_sites)), reached_scalar_relation, wide_rank, &binary_bare, has_dormant)?;
+        authored, None, verified_rank.as_ref().map(|rank| (rank.target, ranked_sites)), reached_scalar_relation, wide_rank, &binary_bare, has_dormant,
+        stop_after_qualified_authored_limit)?;
+    if stop_after_qualified_authored_limit && end == StartupAuthoredCompletion::LimitReached {
+        return Ok((MainFlowProofReceipt {
+            active, directives: records, diagnostics: Vec::new(), contextual_diagnostic: None,
+            additional_contextual_diagnostics: Vec::new(), mixed_context_after_scalar: None, pointer_effect_diagnostic: None,
+            aggregate_diagnostics: Vec::new(), symbolic_diagnostic: None, additional_symbolic_diagnostics: Vec::new(),
+            entry_evidence: None,
+        }, end));
+    }
     if let Some(rank) = &mut verified_rank {
         if trace.wide_rank_recipe.is_some() {
             if !trace.ranked_observations.is_empty() || trace.wide_rank_observations.len() != ranked_sites.len() {
