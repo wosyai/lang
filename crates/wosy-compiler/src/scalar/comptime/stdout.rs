@@ -20,9 +20,6 @@ use crate::{
 use std::{collections::HashMap, fmt, io::{self, Write}, sync::Arc};
 use wosy_syntax::{ByteSpan, CanonicalCstRoot, ComptimeCst, CstNode, FreshParseResult, SourceIdentity, SourceSpan, SyntaxKind};
 
-// Bound recursive AST representation as well as the parser's stack.
-const MAX_VALUE_DEPTH: usize = 64;
-
 mod literal;
 use literal::LiteralStdout;
 
@@ -319,7 +316,7 @@ fn prepare(
         (&binding.declared_type, literal_body)
     };
     let mut text_fields = matches!(delivery, Delivery::Wasip1 { .. }).then(HashMap::new);
-    let shape = shape_for(project, result_type, &mut text_fields, Some(MAX_VALUE_DEPTH))
+    let shape = shape_for(project, result_type, &mut text_fields)
         .ok_or_else(|| unsupported("unsupported resolved comptime stdout type"))?;
     let literal = literal_body.and_then(|value| LiteralStdout::from_checked(&shape, shape.root, value));
     let llvm = match delivery {
@@ -400,39 +397,36 @@ impl ShapePlan {
 fn shape_for<'a>(
     project: &'a ScalarProject, ty: &'a ScalarType,
     text_fields: &mut Option<HashMap<ScalarStructId, [&'a ScalarStructFieldId; 2]>>,
-    max_depth: Option<usize>,
 ) -> Option<ShapePlan> {
     enum Task<'a> {
-        Enter(&'a ScalarType, usize),
+        Enter(&'a ScalarType),
         Array(usize),
         Struct(&'a ScalarStruct),
     }
-    enum Visit { Active, Complete(usize, usize) }
+    enum Visit { Active, Complete(usize) }
     let mut nodes = Vec::new();
     let mut results = Vec::new();
     let mut memo = HashMap::new();
     let structs: HashMap<_, _> = project.modules.iter().flat_map(|module| &module.structs)
         .map(|structure| (&structure.id, structure)).collect();
-    let mut tasks = vec![Task::Enter(ty, 0)];
+    let mut tasks = vec![Task::Enter(ty)];
     while let Some(task) = tasks.pop() {
-        let (shape, height, complete) = match task {
-            Task::Enter(ty, depth) => {
-                if max_depth.is_some_and(|max| depth > max) { return None; }
+        let (shape, complete) = match task {
+            Task::Enter(ty) => {
                 if let Some(shape) = Shape::scalar(ty) {
-                    (shape, 0, None)
+                    (shape, None)
                 } else {
                     match ty {
                         ScalarType::Array { element, length, .. } => {
                             tasks.push(Task::Array(usize::try_from(*length).ok()?));
-                            tasks.push(Task::Enter(element, depth + 1));
+                            tasks.push(Task::Enter(element));
                             continue;
                         }
                         ScalarType::Struct(id) => {
                             match memo.get(id) {
                                 Some(Visit::Active) => return None,
-                                Some(&Visit::Complete(index, height)) => {
-                                    if max_depth.is_some_and(|max| height > max - depth) { return None; }
-                                    results.push((index, height));
+                                Some(&Visit::Complete(index)) => {
+                                    results.push(index);
                                     continue;
                                 }
                                 None => {}
@@ -449,11 +443,11 @@ fn shape_for<'a>(
                                 if let Some(fields) = text_fields {
                                     fields.insert(id.clone(), [&data.id, &length.id]);
                                 }
-                                (Shape::Utf8, 0, Some(&structure.id))
+                                (Shape::Utf8, Some(&structure.id))
                             } else {
                                 memo.insert(&structure.id, Visit::Active);
                                 tasks.push(Task::Struct(structure));
-                                tasks.extend(structure.fields.iter().rev().map(|field| Task::Enter(&field.ty, depth + 1)));
+                                tasks.extend(structure.fields.iter().rev().map(|field| Task::Enter(&field.ty)));
                                 continue;
                             }
                         }
@@ -462,26 +456,22 @@ fn shape_for<'a>(
                 }
             }
             Task::Array(count) => {
-                let (element, height) = results.pop()?;
-                (Shape::Array { count, element }, height + 1, None)
+                let element = results.pop()?;
+                (Shape::Array { count, element }, None)
             }
             Task::Struct(structure) => {
                 let first = results.len().checked_sub(structure.fields.len())?;
-                let mut height = 0;
                 let fields = structure.fields.iter().zip(results.drain(first..))
-                    .map(|(field, (index, child_height))| {
-                        height = height.max(child_height + 1);
-                        (Arc::from(field.name.as_str()), index)
-                    }).collect();
-                (Shape::Struct(fields), height, Some(&structure.id))
+                    .map(|(field, index)| (Arc::from(field.name.as_str()), index)).collect();
+                (Shape::Struct(fields), Some(&structure.id))
             }
         };
         let index = nodes.len();
-        if let Some(id) = complete { memo.insert(id, Visit::Complete(index, height)); }
+        if let Some(id) = complete { memo.insert(id, Visit::Complete(index)); }
         nodes.push(shape);
-        results.push((index, height));
+        results.push(index);
     }
-    let [(root, _)] = results.as_slice() else { return None; };
+    let [root] = results.as_slice() else { return None; };
     Some(ShapePlan { nodes, root: *root })
 }
 
@@ -807,8 +797,7 @@ mod continuation_tests {
             let project = prepared.project();
             let top = project.modules[0].structs.iter().find(|structure| structure.name == "Top").unwrap();
             let ty = ScalarType::Struct(top.id.clone());
-            assert!(shape_for(project, &ty, &mut None, Some(MAX_VALUE_DEPTH)).is_none());
-            let plan = shape_for(project, &ty, &mut None, None).expect("finite resolved nominal shape");
+            let plan = shape_for(project, &ty, &mut None).expect("finite resolved nominal shape");
             assert_eq!(plan.nodes.len(), 74); // one scalar and 73 declarations
             let Shape::Struct(fields) = &plan.nodes[plan.root] else { panic!("Top shape"); };
             let [(first, first_index), (second, second_index)] = fields.as_slice() else { panic!("Top fields"); };
@@ -910,6 +899,96 @@ mod continuation_tests {
         let llvm = RetainedFixtureCompletion::capture_successful_fixture(scalar, b"14\n").unwrap()
             .resume().unwrap().to_text();
         assert!(llvm.contains("store i32 14") && !llvm.contains("@fd_write"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "qualifies native WASI tools and retained compiler continuation, not default routing"]
+    fn real_deep_nominal_wasi_value_compiles_then_resumes_the_ordinary_artifact() {
+        use std::{fmt::Write as _, fs, process::Command, time::{SystemTime, UNIX_EPOCH}};
+        const DEPTH: usize = 72;
+        let mut source = "%%start\nstruct copy Level0 { u32 value; }\n".to_owned();
+        for index in 1..DEPTH {
+            writeln!(source, "struct copy Level{index} {{ Level{} next; }}", index - 1).unwrap();
+        }
+        writeln!(source, "Level{} result = comptime solve {{", DEPTH - 1).unwrap();
+        source.push_str("u32 seed = 7;\nLevel0 layer0 = { .value = seed ^ 0; };\n");
+        for index in 1..DEPTH {
+            writeln!(source, "Level{index} layer{index} = {{ .next = layer{}; }};", index - 1).unwrap();
+        }
+        writeln!(source, "layer{}\n}};\n%%end", DEPTH - 1).unwrap();
+
+        let fresh = authored(source);
+        let order = vec![fresh.result().source.clone()];
+        let owner = prepare_wasip1_comptime_continuation(
+            vec![(fresh, Vec::new())], order, "solve", 1 << 20, 256,
+        ).expect("authored selected deep WASI evaluator");
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        struct Temp(std::path::PathBuf);
+        impl Drop for Temp { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+        let temp = Temp(std::env::temp_dir().join(format!("wosy-real-deep-{}-{now}", std::process::id())));
+        fs::create_dir(&temp.0).unwrap();
+        let ir = temp.0.join("evaluator.ll");
+        let manifest = temp.0.join("manifest.json");
+        let module = temp.0.join("selected.wasm");
+        fs::write(&ir, owner.evaluator().llvm().to_text()).unwrap();
+        fs::write(&manifest, serde_json::to_vec(&serde_json::json!({"executable": module})).unwrap()).unwrap();
+        fs::write(temp.0.join("ordinary.py"), include_str!("../../../../wosy-cli/tests/fixtures/ordinary_wasip1_pair.py")).unwrap();
+        let build = Command::new("python3").current_dir(&temp.0).args(["ordinary.py", "build"])
+            .arg(&ir).arg(&temp.0).arg(&manifest).output().unwrap();
+        assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+        let exit = Command::new("wasmtime").args(["run", "-C", "cache=n"]).arg(&module).output().unwrap();
+        assert!(exit.status.success(), "{}", String::from_utf8_lossy(&exit.stderr));
+        assert_eq!(exit.stdout, format!("{}7{}\n", "[".repeat(DEPTH), "]".repeat(DEPTH)).as_bytes());
+        eprintln!("actual guest passed; start held readback and ordinary compilation");
+        let value = RetainedFixtureCompletion::capture_successful_fixture(owner, &exit.stdout).expect("typed guest readback");
+        eprintln!("typed guest readback passed; start ordinary compilation");
+        let RetainedFixtureCompletion { owner, value } = value;
+        let declarations = owner.sources.into_iter().enumerate().map(|(index, (fresh, namespaces))| {
+            let embedding = (index == 0).then_some(EmbeddedComptimeExpression {
+                site: &owner.occurrence.site, expression: &owner.occurrence.initializer, value: &value,
+            });
+            let declaration = derive_scalar_declarations_with_embedding(fresh.result().canonical_cst(), embedding);
+            (declaration, namespaces)
+        }).collect();
+        eprintln!("ordinary retained-source extraction completed");
+        let prepared = prepare_scalar_project(declarations, owner.order, ScalarPreparationInputs {
+            target_layout: ScalarTargetLayout::WASM32,
+        }).unwrap_or_else(|error| panic!("{:?}", error.into_ordered_diagnostics()));
+        eprintln!("ordinary contextual preparation completed");
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        eprintln!("ordinary reference analysis completed");
+        let resumed = emit_scalar_build_single_module_artifact_llvm(&build).expect("ordinary artifact").to_text();
+        assert!(resumed.contains("store i32 7") && !resumed.contains("@fd_write"));
+        let ordinary_ir = temp.0.join("ordinary.ll");
+        let ordinary_object = temp.0.join("ordinary.o");
+        let ordinary_module = temp.0.join("ordinary.wasm");
+        fs::write(&ordinary_ir, resumed).unwrap();
+        let compile = Command::new("clang").args(["--target=wasm32-wasi", "-c"])
+            .arg(&ordinary_ir).arg("-o").arg(&ordinary_object).output().unwrap();
+        assert!(compile.status.success(), "{}", String::from_utf8_lossy(&compile.stderr));
+        // Present a zero-argument fixture entry rather than the toolchain's
+        // C main export adapter, whose wasm calling shape includes argv.
+        let entry_ir = temp.0.join("fixture-entry.ll");
+        let entry_object = temp.0.join("fixture-entry.o");
+        fs::write(&entry_ir, r#"target triple = "wasm32-wasi"
+declare i32 @main()
+define i32 @observe_fixture() {
+ %status = call i32 @main()
+ ret i32 %status
+}
+"#).unwrap();
+        let compile = Command::new("clang").args(["--target=wasm32-wasi", "-c"])
+            .arg(&entry_ir).arg("-o").arg(&entry_object).output().unwrap();
+        assert!(compile.status.success(), "{}", String::from_utf8_lossy(&compile.stderr));
+        let link = Command::new("wasm-ld").args(["--no-entry", "--export=observe_fixture"])
+            .arg(&ordinary_object).arg(&entry_object).arg("-o").arg(&ordinary_module).output().unwrap();
+        assert!(link.status.success(), "{}", String::from_utf8_lossy(&link.stderr));
+        let resumed = Command::new("wasmtime").args(["run", "-C", "cache=n", "--invoke", "observe_fixture"])
+            .arg(&ordinary_module).output().unwrap();
+        assert!(resumed.status.success(), "{}", String::from_utf8_lossy(&resumed.stderr));
+
     }
 
 }
