@@ -259,6 +259,7 @@ impl ConditionalInputCertificate {
         Some((fork, side, boundary))
     }
 
+    #[cfg(test)]
     fn merge_transfers(
         &self, first: (usize, usize, usize), second: Option<(usize, usize, usize)>,
     ) -> Option<Vec<(usize, [ReceiptGate; 2])>> {
@@ -9706,7 +9707,12 @@ fn closed_aggregates<'a>(
         consumer: CfgPointId,
         moved: CfgPointId,
     }
-    let mut discharged_by_inputs = BTreeMap::<(BodyKey, CfgPointId), [Option<TerminalInputSite>; 2]>::new();
+    enum InputDischarge {
+        Direct,
+        Terminal(TerminalInputSite),
+        Alternatives(Vec<TerminalInputSite>),
+    }
+    let mut discharged_by_inputs = BTreeMap::<(BodyKey, CfgPointId), InputDischarge>::new();
     let active = |caller, source| {
         let producer = match source {
             Some(InputOrigin::Owner(OwnerSource::Call(producer)) | InputOrigin::Immediate(producer)) => producer,
@@ -9744,7 +9750,7 @@ fn closed_aggregates<'a>(
     // A body with a conditional formal may also close ordinary local receipts.
     // Hand off its already-owned certificate rather than walking its CFG again.
     for (&(caller, _), origin) in &recommitted {
-        if discharged_by_inputs.insert((caller, origin.previous), [None; 2]).is_some() {
+        if discharged_by_inputs.insert((caller, origin.previous), InputDischarge::Direct).is_some() {
             return Err(format!("aggregate recommit has competing ownership transfers in {:?}", bodies[&caller].source));
         }
     }
@@ -10003,14 +10009,19 @@ fn closed_aggregates<'a>(
                     });
                     match discharged_by_inputs.entry((caller, producer)) {
                         std::collections::btree_map::Entry::Vacant(entry) => {
-                            entry.insert([eligible, None]);
+                            entry.insert(eligible.map_or(InputDischarge::Direct, InputDischarge::Terminal));
                         }
-                        std::collections::btree_map::Entry::Occupied(mut entry)
-                            if eligible.is_some() && entry.get()[0].is_some() && entry.get()[1].is_none() =>
-                        {
-                            entry.get_mut()[1] = eligible;
+                        std::collections::btree_map::Entry::Occupied(mut entry) => {
+                            let discharge = entry.get_mut();
+                            match (eligible, discharge) {
+                                (Some(site), discharge @ InputDischarge::Terminal(_)) => {
+                                    let InputDischarge::Terminal(first) = *discharge else { unreachable!() };
+                                    *discharge = InputDischarge::Alternatives(vec![first, site]);
+                                }
+                                (Some(site), InputDischarge::Alternatives(sites)) => sites.push(site),
+                                _ => return Err(format!("aggregate owning input has ambiguous source transfer in {:?} at call {ordinal}", bodies[&caller].source)),
+                            }
                         }
-                        _ => return Err(format!("aggregate owning input has ambiguous source transfer in {:?} at call {ordinal}", bodies[&caller].source)),
                     }
                     ClosedInput::Transfer(call.0)
                 }
@@ -10035,7 +10046,7 @@ fn closed_aggregates<'a>(
                         }
                     }
                     let call = facts.calls.get(producer).ok_or_else(|| "missing immediate owning input receipt".to_owned())?;
-                    if discharged_by_inputs.insert((caller, *producer), [None; 2]).is_some() {
+                    if discharged_by_inputs.insert((caller, *producer), InputDischarge::Direct).is_some() {
                         return Err(format!("aggregate owning input has ambiguous source transfer in {:?} at call {ordinal}", caller_body.source));
                     }
                     ClosedInput::Transfer(call.0)
@@ -10505,12 +10516,17 @@ fn closed_aggregates<'a>(
             }
 
             let is_sibling = local_choice.is_some_and(|choice| choice.sibling_calls.binary_search(&point).is_ok());
-            if let Some(&[first, second]) = discharged_by_inputs.get(&(key, point)) {
+            if let Some(discharge) = discharged_by_inputs.get(&(key, point)) {
+                let consumed = match discharge {
+                    InputDischarge::Direct => &[][..],
+                    InputDischarge::Terminal(site) => std::slice::from_ref(site),
+                    InputDischarge::Alternatives(sites) => sites.as_slice(),
+                };
                 if is_sibling {
                     return Err("selected sibling receipt must remain with its lexical binding".into());
                 }
                 let endpoint = endpoints.next();
-                if endpoint.is_some() || second.is_some() {
+                if endpoint.is_some() || consumed.len() > 1 {
                     let ordinary_producer = target_body(&declarations, body.cfg, point)
                         .and_then(|target| bodies.get(&target))
                         .is_some_and(|producer| !producer.has_mixed_struct_result());
@@ -10524,7 +10540,7 @@ fn closed_aggregates<'a>(
                     if returning || !ordinary_producer || endpoints.next().is_some() {
                         return Err(uncovered());
                     }
-                    let primary = first.ok_or_else(uncovered)?;
+                    if consumed.is_empty() { return Err(uncovered()); }
                     let exit_point = endpoint.map(|((exit, _), _)| exit);
                     let install = if points[point.0].scope == points[0].scope {
                         None // Retain the existing root receipt routes.
@@ -10546,19 +10562,12 @@ fn closed_aggregates<'a>(
                         }
                         Some(site)
                     };
-                    let first = classify(primary).ok_or_else(uncovered)?;
-                    let second_arm = match second {
-                        Some(candidate) => Some(classify(candidate).ok_or_else(uncovered)?),
-                        None => None,
-                    };
-                    let sites = match second_arm {
-                        Some(other) if other < first => (other, Some(first)),
-                        _ => (first, second_arm),
-                    };
+                    let mut sites = consumed.iter().copied().map(classify).collect::<Option<Vec<_>>>().ok_or_else(uncovered)?;
+                    sites.sort_unstable();
                     let (expression, gate) = if let Some(&coverage) = shared_transfer_coverage.get(&sites) {
                         coverage
                     } else {
-                        let merges = certificate.merge_transfers(sites.0, sites.1).ok_or_else(uncovered)?;
+                        let merges = certificate.merge_all_transfers(sites.iter().copied()).ok_or_else(uncovered)?;
                         let mut merge_guards = BTreeMap::new();
                         let mut final_gate = None;
                         for (fork, arms) in merges {
@@ -10581,7 +10590,7 @@ fn closed_aggregates<'a>(
                             if let ReceiptGate::Guard(guard) = gate {
                                 merge_guards.insert(fork, guard);
                             }
-                            if fork == sites.0.2 {
+                            if fork == sites[0].2 {
                                 final_gate = Some((expression, gate));
                             }
                         }
@@ -10607,10 +10616,11 @@ fn closed_aggregates<'a>(
                         }
                         _ => return Err(uncovered()),
                     }
-                    if let Some(other) = second {
-                        plan.deferred_call_inputs.insert(other.ordinal, call.0);
+                    for terminal in consumed {
+                        if plan.deferred_call_inputs.insert(terminal.ordinal, call.0).is_some_and(|old| old != call.0) {
+                            return Err(uncovered());
+                        }
                     }
-                    plan.deferred_call_inputs.insert(primary.ordinal, call.0);
                 }
                 if previous.is_none() { plan.calls.insert(call.0, ClosedCall::Receive); }
                 continue;

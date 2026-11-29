@@ -4944,6 +4944,79 @@ define i64 @wosy_formal_single(i64 %length, i32 %take) {{
     }
 }
 
+#[test]
+fn conditional_local_transfers_cover_all_selected_ordered_subtree_paths() {
+    let template = include_str!("fixtures/conditional-aggregate-transfer.w");
+    let all = template.replace("u64(u64, bool) drive", r#"
+u64(u64, Packet) alternative = fn(delta, incoming) { incoming.length + delta };
+u64(u64, bool) drive"#).replace("if (take) { result = accept_packet(packet); };", r#"
+    if (take) {
+        if (length > 2) { result = accept_packet(packet); } else { result = alternative(7, packet); };
+    } else {
+        if (length > 3) { result = alternative(5, packet); } else { result = accept_packet(packet); };
+    };"#);
+    let partial = all.replace("if (length > 3) { result = alternative(5, packet); } else { result = accept_packet(packet); };",
+        "if (length > 3) { result = alternative(5, packet); };");
+    let src = source("conditional_local_nested_paths", "src/main.w");
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepare = |text: &str| prepare_scalar_project(
+            vec![(declarations(&src, text), Vec::new())], vec![src.clone()], ScalarPreparationInputs { target_layout });
+        for (suffix, text, transfers, guards) in [("all", &all, 4, 0), ("partial", &partial, 3, 2)] {
+            let prepared = prepare(text).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+            let build = analyze_scalar_build(&prepared);
+            assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+            let ir = emit_scalar_build_project_llvm(&build).unwrap_or_else(|error| panic!("{target_layout:?} {suffix}: {error}")).to_text();
+            let context = Context::create();
+            let module = context.create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(ir.as_bytes(), "nested local owners")).unwrap();
+            module.verify().unwrap();
+            let drive_name = function_with_suffix(&module, "drive");
+            let drive = module.get_function(&drive_name).unwrap();
+            let make = module.get_function(&function_with_suffix(&module, "make_packet")).unwrap();
+            let accept = module.get_function(&function_with_suffix(&module, "accept_packet")).unwrap();
+            let alternative = module.get_function(&function_with_suffix(&module, "alternative")).unwrap();
+            let release = module.get_function("__wosy_core_free").unwrap();
+            let mut obtained = None;
+            let mut moved = Vec::new();
+            let mut free = Vec::new();
+            let mut guard = 0;
+            for row in drive.get_basic_blocks().into_iter().flat_map(|block| block.get_instructions()) {
+                if row.get_opcode() == InstructionOpcode::Phi && row.to_string().contains("aggregate_receipt_active") { guard += 1; }
+                if row.get_opcode() != InstructionOpcode::Call { continue; }
+                let call = CallSiteValue::try_from(row).unwrap();
+                match call.get_called_fn_value() {
+                    Some(callee) if callee == make => assert!(obtained.replace(call.try_as_basic_value().basic().unwrap()).is_none()),
+                    Some(callee) if callee == accept || callee == alternative =>
+                        moved.push(row.get_operand(call.count_arguments()-1).unwrap().value()),
+                    Some(callee) if callee == release => free.push(row.get_operand(0).unwrap().value()),
+                    _ => {},
+                }
+            }
+            assert!(obtained.is_some());
+            assert_eq!((moved.len(), guard, free.len()), (transfers, guards, usize::from(guards != 0)), "{suffix}: {ir}");
+            assert!(moved.into_iter().chain(free).all(|value| value == obtained));
+            if let Some(dir) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
+                let layout = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+                let ir = ir.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
+                let adapter = format!(r#"
+define i64 @wosy_formal_single(i64 %length, i32 %take) {{
+    %flag = trunc i32 %take to i1
+    %base = call i64 @{drive_name}(i64 %length, i1 %flag)
+    ret i64 %base
+}}
+"#);
+                std::fs::write(std::path::PathBuf::from(dir).join(format!("{layout}-local-nested-{suffix}.ll")),
+                    format!("{ir}{adapter}")).unwrap();
+            }
+        }
+        let invalid = all.replacen("result = accept_packet(packet);",
+            "result = accept_packet(packet); result = alternative(9, packet);", 1);
+        if let Ok(prepared) = prepare(&invalid) {
+            assert!(emit_scalar_build_project_llvm(&analyze_scalar_build(&prepared)).is_err(),
+                "two calls on one path cannot transfer the same local allocation");
+        }
+    }
+}
+
 fn verify_entire_indexed_tree_result(source_text: &str, qualifier: &str) {
     let src = source("projected_indexed_tree_return", "src/main.w");
     for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
