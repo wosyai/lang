@@ -1606,7 +1606,7 @@ fn check_unused_module<const COLLECT: bool, const ENTRY_EVIDENCE: bool, Proof: S
             let sink = RefCell::new(failures.as_deref_mut().ok_or(ProjectCheck::Unsupported)?);
             let collection = OrderedCallCollection::new(&sink, completed_visits);
             let mut symbolic = CheckedCalls::<ProofFreeSymbolic<true>, false> {
-                project, calls, active: HashSet::from([(ordinal, item)]), active_depth: 1, reached: HashSet::new(),
+                project, calls, active: HashSet::from([(ordinal, item)]), legacy_native_depth: 0, reached: HashSet::new(),
             #[cfg(feature = "internal-checker")] mixed_reached: None,
             #[cfg(feature = "internal-checker")] nominal_store_routes: HashMap::new(),
                 had_obligations: false, observer: ProofFreeSymbolic { ordinary_projected_effects: !Proof::ENABLED, citation_only: false, named_pair: false, named_mixed_pair: false, named_pair_work: 0 }, symbolic_module: ordinal,
@@ -1651,7 +1651,7 @@ fn check_unused_module<const COLLECT: bool, const ENTRY_EVIDENCE: bool, Proof: S
             }
         } else {
             let mut symbolic = CheckedCalls::<(), false> {
-                project, calls, active: HashSet::from([(ordinal, item)]), active_depth: 1, reached: HashSet::new(),
+                project, calls, active: HashSet::from([(ordinal, item)]), legacy_native_depth: 0, reached: HashSet::new(),
             #[cfg(feature = "internal-checker")] mixed_reached: None,
             #[cfg(feature = "internal-checker")] nominal_store_routes: HashMap::new(),
                 had_obligations: false, observer: (), symbolic_module: ordinal,
@@ -1763,7 +1763,7 @@ fn walk_prepared_initialization<'a, Observer: ActualIntegerObserver, const COLLE
     let (project, calls) = prepared.parts();
     let mut visits = vec![InitializationVisit::Unseen; project.modules.len()];
     let mut actual = CheckedCalls {
-        project, calls, active: HashSet::new(), active_depth: 0, reached: HashSet::new(),
+        project, calls, active: HashSet::new(), legacy_native_depth: 0, reached: HashSet::new(),
             #[cfg(feature = "internal-checker")] mixed_reached: None,
             #[cfg(feature = "internal-checker")] nominal_store_routes: HashMap::new(),
         had_obligations: false, observer, symbolic_module: 0,
@@ -4134,7 +4134,9 @@ struct CheckedCalls<'a, Observer, const ACTUAL_STARTUP: bool = true> {
     project: &'a ScalarProject,
     calls: &'a ProjectCallSiteResults,
     active: HashSet<(usize, usize)>,
-    active_depth: usize,
+    // Native recursive fallback activations only. Exact continuation-stack
+    // frames have their own active-target roster and never consume this.
+    legacy_native_depth: usize,
     reached: HashSet<(usize, usize)>,
     #[cfg(feature = "internal-checker")]
     mixed_reached: Option<HashMap<PreparedCallable, usize>>,
@@ -4561,7 +4563,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
         }
         let (target, owner, function, body) = self.validated_direct_body(&caller.structure, call, source, declaration)?;
         if !completed_namespace_owner(caller_source, &owner.source, target.0, visits)
-            || self.active.contains(&target) || self.active_depth == MAX_ACTUAL_CALL_DEPTH
+            || self.active.contains(&target)
             || !function.generic_parameters.is_empty() || !function.overload_arms.is_empty()
             || body.contextual_formal().is_some() || !body.assignments.is_empty()
             || !body.structure.checker_directives.is_empty() || !body.allocation_length_calls.is_empty()
@@ -5140,7 +5142,6 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
         let result = self.drive_exact_calls::<NAMED>(&mut frames, collection, named_root);
         for frame in frames.into_iter().rev() {
             if let Some((target, first_activation, _, _)) = frame.target {
-                self.active_depth -= 1;
                 if first_activation { self.active.remove(&target); }
             }
         }
@@ -5436,7 +5437,6 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                     #[cfg(not(feature = "internal-checker"))]
                     let hypothetical = false;
                     if !hypothetical { self.note_reached(target); }
-                    self.active_depth -= 1;
                     if first_activation { self.active.remove(&target); }
                     #[cfg(feature = "internal-checker")]
                     if NAMED {
@@ -6009,7 +6009,6 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 cursor.allow_projected_scalar_local_write().ok_or(ProjectCheck::Unsupported)?;
             }
             self.active.insert(target);
-            self.active_depth += 1;
             return Ok(ExactCallActivation {
                 body, source: &owner.source, cursor, entry: None, followed_self_edge: false,
                 #[cfg(feature = "internal-checker")]
@@ -6152,7 +6151,6 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
         } else {
             parent.followed_self_edge = true;
         }
-        self.active_depth += 1;
         Ok(ExactCallActivation {
             body, source: &owner.source, cursor,
             entry: if traced_self || forward_recipe.is_some() { exact.first().copied() } else { self.exact_self_entry(Some(exact)) }.cloned(),
@@ -6426,7 +6424,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                     || !body.call_occurrences.is_empty() || !body.allocation_length_calls.is_empty()
                     || !body.assignments.is_empty() || !body.arms.is_empty()
                     || body.structure.checker_directives.values().any(|directive| directive.call_signature.is_some())
-                    || self.active_depth == MAX_ACTUAL_CALL_DEPTH || self.active.contains(&target)
+                    || self.active.contains(&target)
                 {
                     return Err(ProjectCheck::Unsupported);
                 }
@@ -6475,7 +6473,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             }
             _ => return Err(ProjectCheck::Unsupported),
         };
-        if self.active_depth == MAX_ACTUAL_CALL_DEPTH {
+        if self.legacy_native_depth >= MAX_ACTUAL_CALL_DEPTH {
             return Err(ProjectCheck::Unsupported);
         }
         #[cfg(feature = "internal-checker")]
@@ -6499,7 +6497,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 return Err(error);
             }
         }
-        self.active_depth += 1;
+        self.legacy_native_depth += 1;
         #[cfg(feature = "internal-checker")]
         let exact_literal = named_literal.map(|watch| {
             if watch.result_pair {
@@ -6631,7 +6629,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             let quiet = collection.is_none() && !Observer::ENABLED && !Observer::CONTEXTUAL;
             if quiet && exact.is_empty() {
                 if let Some(result) = self.folded_plain_unit_chain(target, &owner.source, body, collection) {
-                    self.active_depth -= 1;
+                    self.legacy_native_depth -= 1;
                     self.active.remove(&target);
                     if result.is_ok() { self.note_reached(target); }
                     return result;
@@ -6639,7 +6637,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             }
             if !metered_legacy_unit && ACTUAL_STARTUP && !Observer::ENABLED && !Observer::CONTEXTUAL {
                 let result = self.run_exact_calls::<false>(body, &owner.source, exact, expected, collection, None, &[]);
-                self.active_depth -= 1;
+                self.legacy_native_depth -= 1;
                 self.active.remove(&target);
                 #[cfg(feature = "internal-checker")]
                 if matches!(result, Ok(ActualCallResult::Unit)) {
@@ -6731,7 +6729,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 proved.map(ActualCallResult::Integer).ok_or(ProjectCheck::Unsupported)
             }
         };
-        self.active_depth -= 1;
+        self.legacy_native_depth -= 1;
         self.active.remove(&target);
         if ACTUAL_STARTUP && Observer::ENABLED {
             if let Ok(ActualCallResult::Integer(value)) = &result {
@@ -8735,7 +8733,7 @@ fn run_named_partition_cursor<'a, const ORDINARY_LOCALS: bool>(
 ) -> Result<(ActualCallResult, bool, HashSet<PreparedCallable>), ProjectCheck> {
     let mut evaluator = CheckedCalls::<ProofFreeSymbolic<ORDINARY_LOCALS, true>, false> {
         project: runtime.project, calls: runtime.calls, active: HashSet::from([target]),
-        active_depth: 1, reached: HashSet::new(),
+        legacy_native_depth: 0, reached: HashSet::new(),
             #[cfg(feature = "internal-checker")] mixed_reached: None,
             #[cfg(feature = "internal-checker")] nominal_store_routes: HashMap::new(), had_obligations: false,
         observer: ProofFreeSymbolic { ordinary_projected_effects: false, citation_only, named_pair, named_mixed_pair, named_pair_work: 0 }, symbolic_module: target.0,
@@ -29212,7 +29210,7 @@ unit(u8) parent = fn(a) {
         let narrow = topology.structure.checker_directives.iter().find_map(|(site, directive)|
             (directive.operation == CheckerOperation::Narrow).then_some(*site)).unwrap();
         let mut actual = CheckedCalls {
-            project, calls, active: HashSet::new(), active_depth: 0, reached: HashSet::new(),
+            project, calls, active: HashSet::new(), legacy_native_depth: 0, reached: HashSet::new(),
             #[cfg(feature = "internal-checker")] mixed_reached: None,
             #[cfg(feature = "internal-checker")] nominal_store_routes: HashMap::new(),
             had_obligations: false, observer: ProofFreeOrderedEvidence, symbolic_module: 0,
@@ -35362,7 +35360,7 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
         let rank = plan.typed.measure.as_ref().unwrap();
         let observer = closed_ranked_evidence::<true>(&app, project.modules.len(), &plan, rank).unwrap();
         let mut actual = CheckedCalls::<_, true> {
-            project, calls, active: HashSet::new(), active_depth: 0, reached: HashSet::new(),
+            project, calls, active: HashSet::new(), legacy_native_depth: 0, reached: HashSet::new(),
             #[cfg(feature = "internal-checker")] mixed_reached: None,
             #[cfg(feature = "internal-checker")] nominal_store_routes: HashMap::new(),
             had_obligations: false, observer, symbolic_module: 0,
@@ -38657,7 +38655,7 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
             visits[root] = InitializationVisit::Started;
             visits[target] = not_ready;
             let mut actual = CheckedCalls {
-                project, calls, active: HashSet::new(), active_depth: 0, reached: HashSet::new(),
+                project, calls, active: HashSet::new(), legacy_native_depth: 0, reached: HashSet::new(),
             #[cfg(feature = "internal-checker")] mixed_reached: None,
             #[cfg(feature = "internal-checker")] nominal_store_routes: HashMap::new(),
                 had_obligations: false, observer: (), symbolic_module: 0,
@@ -40518,7 +40516,7 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
             visits[root] = InitializationVisit::Started;
             visits[target] = visit;
             let mut actual = CheckedCalls {
-                project, calls, active: HashSet::new(), active_depth: 0, reached: HashSet::new(),
+                project, calls, active: HashSet::new(), legacy_native_depth: 0, reached: HashSet::new(),
             #[cfg(feature = "internal-checker")] mixed_reached: None,
             #[cfg(feature = "internal-checker")] nominal_store_routes: HashMap::new(),
                 had_obligations: false, observer: ProofFreeOrderedEvidence, symbolic_module: 0,
@@ -40602,7 +40600,7 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
             visits[root] = InitializationVisit::Started;
             visits[target] = visit;
             let mut actual = CheckedCalls {
-                project, calls, active: HashSet::new(), active_depth: 0, reached: HashSet::new(),
+                project, calls, active: HashSet::new(), legacy_native_depth: 0, reached: HashSet::new(),
             #[cfg(feature = "internal-checker")] mixed_reached: None,
             #[cfg(feature = "internal-checker")] nominal_store_routes: HashMap::new(),
                 had_obligations: false, observer: ProofFreeOrderedEvidence, symbolic_module: 0,
