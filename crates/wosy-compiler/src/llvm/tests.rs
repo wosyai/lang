@@ -22452,3 +22452,106 @@ define void @wosy_two_nominal_carriers(i64 %bytes, i64 %words, i64 %b, i64 %w) {
         }
     }
 }
+
+#[test]
+fn projected_owner_rejects_moving_a_field_out_of_an_array_element() {
+    let text = "%%start
+struct Row { u64 marker; u64[] child; }
+struct Pack { Row[] rows; }
+unit(u64,u64,u64) case_run = fn(count,extent,index) {
+    Row[count] backing;
+    Pack packet = { .rows = backing; };
+    Pack live = packet;
+    Row[] rows = live.rows;
+    u64[extent] nested;
+    rows[0].child = nested;
+    u64[] taken = rows[0].child;
+    taken[index] = 45;
+};
+case_run(3,5,4);
+%%end";
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let source = SourceIdentity::new("project".into(), "package".into(), "src/projected-indexed-resource-transfer.w".into(), "r1".into());
+        let parsed = parse_source(source.clone(), text.to_owned(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = crate::prepare_scalar_project_with_access(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+            vec![source], ScalarPreparationInputs { target_layout: layout },
+            Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+        ).unwrap_or_else(|failure| panic!("{:?}", failure.into_ordered_diagnostics()));
+        let build = analyze_scalar_build(&prepared);
+        let span = text.find("taken = ").unwrap() as u32 + "taken = ".len() as u32;
+        assert!(build.diagnostics().iter().any(|error| {
+            error.message == "array elements cannot be moved individually"
+                && error.labels.iter().any(|label| label.span.range.start == span)
+        }), "{:?}", build.diagnostics());
+    }
+}
+
+#[test]
+fn projected_owner_returned_child_lifetime_is_specific_to_reaching_cfg_edges() {
+    let text = "%%start
+struct Row { u64 marker; u64 sentinel; u64[] child; }
+struct Pack { Row[] rows; }
+generic T;
+unit(*!(Row[]),u64,u64) mark = fn(view,index,value) { (*view)[index].marker = value; };
+generic T;
+*u64(*(Row[]),u64) link = fn(view,index) {
+    *u64 cell = &(*view)[index].marker;
+    cell
+};
+unit(bool,u64,u64) run = fn(keep,count,index) {
+    Row[count] backing;
+    Pack old = { .rows = backing; };
+    Pack live = old;
+    *u64 selected = link<bool>(&live.rows,index);
+    if (keep) {
+        *selected;
+        *selected;
+    } else {
+        mark<bool>(&!live.rows,index,202);
+    };
+};
+run(true,5,4);
+run(false,5,4);
+%%end";
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let source = SourceIdentity::new("project".into(), "package".into(), "src/projected-returned-edges.w".into(), "r1".into());
+        let prepare = |text: &str| {
+            let parsed = parse_source(source.clone(), text.to_owned(), &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            crate::prepare_scalar_project_with_access(
+                vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+                vec![source.clone()], ScalarPreparationInputs { target_layout: layout },
+                Some(wosy_stdlib_source::CheckedAccessComponent::linked()))
+        };
+        let inputs = prepare(text).unwrap_or_else(|failure| panic!("{:?}", failure.into_ordered_diagnostics()));
+        let build = analyze_scalar_build(&inputs);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        let ir = emit_scalar_build_project_llvm(&build).unwrap().to_text();
+        let run = project_function_name(&source, "run");
+        let caller = self_tail_test_body(&ir, "void", &run);
+        assert!(caller.contains("br i1") && caller.contains("projected_array_pair"), "{caller}");
+        assert_eq!(caller.matches("call void @__wosy_core_free").count(), 1, "{caller}");
+        let invalid = text.replace("    };\n};\nrun(true", "    };\n    *selected;\n};\nrun(true");
+        assert_ne!(invalid, text);
+        let errors = match prepare(&invalid) {
+            Ok(prepared) => analyze_scalar_build(&prepared).diagnostics().to_vec(),
+            Err(failure) => failure.into_ordered_diagnostics(),
+        };
+        assert!(errors.iter().flat_map(|error| &error.labels)
+            .any(|label| label.message == "origin of conflicting place or loan"), "{errors:?}");
+
+        if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
+            let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+            let adapter = format!(r#"
+define void @wosy_resource_row(i64 %write_first, i64 %count, i64 %index) {{
+    %keep = icmp eq i64 %write_first, 0
+    call void @{run}(i1 %keep, i64 %count, i64 %index)
+    ret void
+}}
+"#);
+            write_projected_owner_qualification(out, target, "projected-returned-edges", &ir, &adapter);
+        }
+    }
+}

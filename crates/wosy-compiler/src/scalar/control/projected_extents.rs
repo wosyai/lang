@@ -760,8 +760,26 @@ impl<'a> ProjectedExtents<'a> {
             row.push((from, key, detached));
         }
         let loan_starts: HashMap<_, _> = borrows.values().map(|loan| (loan.issuance, loan)).collect();
-        let loan_ends: HashMap<_, _> = borrows.values().map(|loan| (loan.retirement, loan)).collect();
-        if loan_starts.len() != borrows.len() || loan_ends.len() != borrows.len() { return None; }
+        if loan_starts.len() != borrows.len() { return None; }
+        let mut loan_uses = HashMap::new();
+        let mut loan_regions = HashMap::new();
+        for loan in borrows.values() {
+            let mut needed = BTreeSet::new();
+            let mut work = loan.result_reads.clone();
+            work.push(loan.invocation);
+            for &point in &work {
+                if loan_uses.insert(point, loan).is_some() { return None; }
+            }
+            while let Some(point) = work.pop() {
+                if point < loan.issuance { return None; }
+                if !needed.insert(point) || point == loan.issuance { continue; }
+                let incoming = self.predecessors.get(point.0)?;
+                if incoming.is_empty() || incoming.iter().any(|edge| *edge >= point) { return None; }
+                work.extend(incoming);
+            }
+            if !needed.contains(&loan.issuance) { return None; }
+            loan_regions.insert(loan.issuance, needed);
+        }
         let mut entries = vec![None; self.cfg.points.len()];
         *entries.first_mut()? = Some(Live::default());
         for point in &self.cfg.points {
@@ -818,18 +836,21 @@ impl<'a> ProjectedExtents<'a> {
             if let Some(borrow) = loan_starts.get(&point.id) {
                 let owner = (&borrow.owner, Some(&borrow.field));
                 if !live.pending.is_empty() || !live.owners.contains(&owner)
-                    || live.loans.insert(owner, borrow.retirement).is_some()
+                    || live.loans.insert(owner, borrow.issuance).is_some()
                 { return None; }
             }
-            if let Some(borrow) = loan_ends.get(&point.id) {
-                if live.loans.remove(&(&borrow.owner, Some(&borrow.field))) != Some(point.id) { return None; }
+            if let Some(borrow) = loan_uses.get(&point.id) {
+                if live.loans.get(&(&borrow.owner, Some(&borrow.field))) != Some(&borrow.issuance) { return None; }
             }
-            if !live.loans.is_empty() && point.successors.len() != 1 { return None; }
             if matches!(point.kind, K::ScopeExit) {
-                if !live.pending.is_empty() || !live.loans.is_empty() { return None; }
+                let leaving = self.facts.scope_exit_bindings.as_ref()?.get(&point.id);
+                if !live.pending.is_empty()
+                    || leaving.is_some_and(|leaving| live.loans.keys().any(|(owner, _)| leaving.contains(owner)))
+                { return None; }
                 if point.id == release {
                     if returning.is_some() && !live.transferred_result { return None; }
-                    let leaving = self.facts.scope_exit_bindings.as_ref()?.get(&point.id)?;
+                    if !live.loans.is_empty() { return None; }
+                    let leaving = leaving?;
                     for (owner, field) in releases {
                         let lane = (owner, Some(field));
                         if live.owners.remove(&lane) { continue; }
@@ -853,8 +874,12 @@ impl<'a> ProjectedExtents<'a> {
             for (index, &successor) in point.successors.iter().enumerate() {
                 if successor <= point.id { return None; }
                 let entry = entries.get_mut(successor.0)?;
-                let flow = if index + 1 == point.successors.len() { transfer.take()? }
+                let mut flow = if index + 1 == point.successors.len() { transfer.take()? }
                     else { transfer.as_ref()?.clone() };
+                // Keep a returned loan only on successors that can reach
+                // one of its precise typed uses. A sibling branch with no
+                // such use can move or reborrow the owner independently.
+                flow.loans.retain(|_, issuance| loan_regions[&*issuance].contains(&successor));
                 match entry {
                     Some(existing) if existing != &flow => return None,
                     Some(_) => {}

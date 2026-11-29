@@ -10992,30 +10992,31 @@ fn projected_child_result_reads(
     if loan.mode != ScalarReferenceMutability::Shared || origins.len() != 1
         || call.possible_origins.as_ref() != Some(origins) || bind.scope != call.scope
     { return None; }
-    let mut uses = HashSet::new();
     let mut loads = Vec::new();
-    let mut previous = bind.id;
-    while let Some(read) = next(previous).filter(|read|
-        matches!(&read.kind, CfgPointKind::Read { binding } if binding == holder))
-    {
+    for point in &cfg.points {
+        let read = match &point.kind {
+            CfgPointKind::Read { binding } if binding == holder => point,
+            CfgPointKind::Move { owner, .. } if owner == holder => return None,
+            CfgPointKind::Assign { target, .. } if &target.binding == holder => return None,
+            _ => continue,
+        };
+        // Every read of this lexical holder must be the immediate
+        // dereference of the exact returned origin. Unrelated branch
+        // operations are handled by the owner's CFG, not by this census.
         let load = next(read.id)?;
         let CfgPointKind::ReadPlace { pointer_point: Some(pointer), candidates, reads_origin: false, .. } = &load.kind
             else { return None; };
         let [loaded] = candidates.as_slice() else { return None; };
-        if read.possible_origins.as_ref() != Some(origins) || load.possible_origins.as_ref() != Some(origins)
+        if read.id <= bind.id || read.possible_origins.as_ref() != Some(origins)
+            || load.possible_origins.as_ref() != Some(origins)
             || loaded.binding != place.binding || *pointer != read.id
             || !matches!(loaded.projections.strip_prefix(place.projections.as_slice()),
                 Some([ReferencePlaceProjection::Dereference(reaching)]) if reaching.as_ref() == loan)
-            || read.scope != call.scope || load.scope != call.scope
+            || load.scope != read.scope
         { return None; }
-        uses.insert(read.id);
         loads.push(load.id);
-        previous = load.id;
     }
-    // The caller cannot store, copy, return or forward the reference.
-    (!loads.is_empty() && !cfg.points.iter().any(|point| !uses.contains(&point.id) && matches!(&point.kind,
-        CfgPointKind::Read { binding } | CfgPointKind::Move { owner: binding, .. } if binding == holder)))
-        .then_some(loads)
+    (!loads.is_empty()).then_some(loads)
 }
 
 fn private_shared_index_forward(
