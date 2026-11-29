@@ -1393,6 +1393,24 @@ fn prepares_ordinary_builder_inputs_by_executing_first_selected_comptime() {
 }
 
 #[cfg(target_os = "linux")]
+fn check_observed_evaluator_order(observation: &wosy_project::ArtifactComptimeObservation, terminals: &[&[u8]]) {
+    assert_eq!(observation.observed_evaluators.len(), terminals.len());
+    let mut keys = std::collections::HashSet::new();
+    for (item, terminal) in observation.observed_evaluators.iter().zip(terminals) {
+        assert!(keys.insert(item.key), "duplicate evaluator in this fixture");
+        assert_eq!(item.terminal, *blake3::hash(terminal).as_bytes());
+        assert_ne!(item.result, [0; 32]);
+        assert_ne!(item.fragment_ir, [0; 32]);
+        assert_ne!(item.module, [0; 32]);
+        let typed = item.typed_scalar.as_ref().expect("durable typed evaluator value");
+        let expected: i64 = std::str::from_utf8(terminal).unwrap().trim().parse().unwrap();
+        assert!(typed.value == wosy_protocol::ComptimeScalarValue::Signed { width: 32, value: expected }
+            || typed.value == wosy_protocol::ComptimeScalarValue::Unsigned { width: 32, value: expected as u64 });
+        assert_ne!(typed.resolved_type, [0; 32]);
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn exercise_first_selected_pair(run_tools: bool) {
     use wosy_compiler::ScalarTargetLayout;
     use wosy_daemon::{RootedClosedComptimeRefusal, RootedClosedComptimeRequest, SelectedPairComptimePreparation};
@@ -1545,6 +1563,7 @@ u32 different = solve(7, 13);
     let first = chosen();
     let original = first.manifest().comptime.as_ref().expect("selected comptime observation");
     assert_eq!(first.manifest().identity.compiler_identity, wosy_cli::artifact_inputs::compiler_identity());
+    check_observed_evaluator_order(original, &[b"34\n", b"10\n"]);
     assert_eq!(original.site, "prepare");
     assert_eq!(original.watches.len(), 1);
     let original_wasm = fs::read(&first.manifest().executable).unwrap();
@@ -1688,6 +1707,7 @@ u32 tied = first ^ second;
     let original = first.manifest().comptime.as_ref().unwrap();
     assert_ne!(first.manifest().identity.compiler_identity, wosy_cli::artifact_inputs::compiler_identity());
     assert!(first.manifest().identity.compiler_identity.ends_with(":ordered-comptime-v1"));
+    check_observed_evaluator_order(original, &[b"14\n", b"10\n"]);
     assert_eq!(original.site, "zeta");
     assert_eq!(original.additional_sites.iter().map(|site| site.site.as_str()).collect::<Vec<_>>(), ["alpha"]);
     let retained = fs::read(&first.manifest().executable).unwrap();
@@ -1830,9 +1850,15 @@ u32() unknown = fn { solve(nonliteral(), 1) };
     assert_eq!(typed_plan.tuples().len(), 2);
 
     let order = project.join("evaluator-order");
-    let partition_command = |verb: &str, target: &str, profile: &str| Command::new(env!("CARGO_BIN_EXE_wosy"))
-        .current_dir(project).env("WOSY_INCREMENTAL", "1").args([verb, target, "--profile", profile])
-        .output().unwrap();
+    let fixture_environment = "WOSY_FIXTURE_ALTERNATE_EVALUATOR";
+    let invoking = |verb: &str, target: &str, profile: &str, alternate: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_wosy"));
+        command.current_dir(project).env("WOSY_INCREMENTAL", "1").args([verb, target, "--profile", profile]);
+        if alternate { command.env(fixture_environment, "1"); }
+        else { command.env_remove(fixture_environment); }
+        command.output().unwrap()
+    };
+    let partition_command = |verb: &str, target: &str, profile: &str| invoking(verb, target, profile, false);
     let command = |verb: &str, profile: &str| partition_command(verb, "app", profile);
     let checked = |verb: &str, profile: &str| {
         let output = command(verb, profile);
@@ -1854,11 +1880,14 @@ u32() unknown = fn { solve(nonliteral(), 1) };
         assert!(output.status.success(), "{export}: {}", String::from_utf8_lossy(&output.stderr));
         assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), expected);
     };
+    // Observe the invoking process without adding any product setting.
+    fs::write(project.join("assert-no-forensic-staging"), b"observe parent descriptors").unwrap();
     checked("build", "dev");
     checked("run", "dev");
     let first = chosen("dev");
     let original_wasm = fs::read(&first.manifest().executable).unwrap();
     let observation = first.manifest().comptime.as_ref().unwrap();
+    check_observed_evaluator_order(observation, &[b"34\n", b"10\n"]);
     assert_eq!(observation.site, "calculate");
     for (export, expected) in [("west", "34"), ("south", "34"), ("north", "10"), ("mirror", "34")] {
         check_export(&first, export, expected);
@@ -1926,6 +1955,17 @@ u32() unknown = fn { solve(nonliteral(), 1) };
     let warm = chosen("dev");
     assert_ne!(warm.manifest_path(), current.manifest_path());
     assert_eq!(read_ir(&warm), read_ir(&current));
+    let assert_no_pack = |generation: &SelectedArtifactGeneration| {
+        let manifest = generation.manifest_path();
+        assert!(!manifest.parent().unwrap().join("evaluator-modules-v1").exists());
+        let json: serde_json::Value = serde_json::from_slice(&fs::read(manifest).unwrap()).unwrap();
+        let records = json["comptime"]["observed_evaluators"].as_array().unwrap();
+        assert_eq!(records.len(), 2);
+        assert!(records.iter().all(|record| record.get("retained_module_bytes").is_none()));
+    };
+    assert_no_pack(&first);
+    assert_no_pack(&warm);
+
     assert_eq!(count("evaluator-builds"), 2);
     assert_eq!(count("evaluator-order"), start_runs + 2);
     assert_eq!(count("final-builds"), 1);
@@ -1962,6 +2002,40 @@ u32() unknown = fn { solve(nonliteral(), 1) };
     assert_eq!(count("final-builds"), 4);
 
     fs::remove_file(project.join("different-result")).unwrap();
+
+    // The child inherits the invoking environment. Only that environment
+    // changes here (not the tool paths, arguments, manifest or watch).
+    // Therefore even same-image/same-watch inputs cannot admit this runner
+    // to no-launch reuse. A subsequent LLVM hit must still run both tools.
+    build(false);
+    let normal = chosen("dev");
+    let run_order = count("evaluator-order");
+    for warm in [false, true] {
+        let output = invoking("build", "app", "dev", true);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert_eq!(stderr.contains(hit), warm, "{stderr}");
+        let alternate = chosen("dev");
+        let prior = normal.manifest().comptime.as_ref().unwrap();
+        let now = alternate.manifest().comptime.as_ref().unwrap();
+        assert_eq!(prior.source_root, now.source_root);
+        assert_eq!(prior.configuration_inputs, now.configuration_inputs);
+        assert_eq!(prior.watches, now.watches);
+        assert_ne!(prior.result_root, now.result_root);
+        assert_eq!(prior.observed_evaluators.len(), 2);
+        assert_eq!(now.observed_evaluators.len(), 2);
+        for (old, new) in prior.observed_evaluators.iter().zip(&now.observed_evaluators) {
+            assert_eq!((old.key, old.fragment_ir), (new.key, new.fragment_ir));
+        }
+        assert_eq!(prior.observed_evaluators[0].result, now.observed_evaluators[0].result);
+        assert_ne!(prior.observed_evaluators[1].result, now.observed_evaluators[1].result);
+        assert_ne!(prior.observed_evaluators[1].terminal, now.observed_evaluators[1].terminal);
+        check_export(&alternate, "north", "12");
+    }
+    assert_eq!(count("evaluator-order"), run_order + 4);
+    assert_eq!(fs::read_to_string(&order).unwrap().lines().skip(run_order).collect::<Vec<_>>(),
+        ["34", "12", "34", "12"]);
+
     let check_partition_build = |target: &str, profile: &str, warm: bool, evaluator_count: usize| {
         let before = (count("evaluator-builds"), count("evaluator-order"), count("final-builds"));
         let started = std::time::Instant::now();
@@ -2020,6 +2094,38 @@ u32() unknown = fn { solve(nonliteral(), 1) };
     check_partition_build("app", "dev", true, 2);
     check_partition_build("app", "subset", true, 1);
     let current = chosen("dev");
+
+    // Tampering with the completed WASI bytes must not reach the configured
+    // runner after process restart. LLVM-only warm recovery still rebuilds.
+    let before_damage = fs::read(&current.manifest().executable).unwrap();
+    let receipt = current.manifest().committed_builder_output.as_ref().unwrap();
+    assert_eq!(receipt.bytes, before_damage.len() as u64);
+    assert_eq!(receipt.digest, *blake3::hash(&before_damage).as_bytes());
+    let mut damaged = before_damage;
+    damaged[0] ^= 1;
+    fs::write(&current.manifest().executable, &damaged).unwrap();
+    let rejected = command("run", "dev");
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("selected artifact output verification failed"));
+    check_partition_build("app", "dev", true, 2);
+    let current = chosen("dev");
+
+    // The builder returns a completed artifact, then the normal live
+    // source admission refuses it. Neither attached modules nor a new
+    // manifest may remain visible in the store.
+    let store = current.manifest_path().parent().unwrap().parent().unwrap();
+    let entries = || fs::read_dir(store).unwrap().map(|entry| entry.unwrap().file_name())
+        .collect::<std::collections::BTreeSet<_>>();
+    let before = entries();
+    let edit_after_link = project.join("edit-after-final-link");
+    fs::write(&edit_after_link, b"change source").unwrap();
+    let refused = command("build", "dev");
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("workspace changed during incremental build"));
+    assert_eq!(entries(), before);
+    assert_eq!(chosen("dev").manifest_path(), current.manifest_path());
+    fs::remove_file(edit_after_link).unwrap();
+    fs::write(project.join("main.w"), source).unwrap();
 
     // Making the unknown edge reachable rejects the complete plan before
     // any selected evaluator or the final artifact builder is called.

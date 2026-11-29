@@ -16,6 +16,10 @@ pub fn invoke_unpublished_builder(
 ) -> Result<(), String> {
     let pending_bytes = serde_json::to_vec_pretty(&inputs.manifest).map_err(|error| error.to_string())?;
     std::fs::write(&paths.pending_manifest, pending_bytes).map_err(|error| error.to_string())?;
+    invoke_configured_builder(root, paths, inputs)
+}
+
+fn invoke_configured_builder(root: &Path, paths: &BuilderInputPaths, inputs: &PendingBuilderInputs) -> Result<(), String> {
     let arguments = paths.arguments();
     invoke_direct(root, &inputs.builder.command, &inputs.builder.args, &arguments.each_ref().map(|arg| arg.as_ref()))
 }
@@ -83,7 +87,7 @@ pub fn pending_builder_inputs(
     let (identity, builder) = artifact_identity(configuration_identity, configuration, target, profile,
         artifact, artifact_profile, source_identity, llvm_input_identity)?;
     Ok(PendingBuilderInputs {
-        manifest: ArtifactManifest { identity, executable: output.join("main"), source_observations, comptime: None },
+        manifest: ArtifactManifest { identity, executable: output.join("main"), source_observations, comptime: None, committed_builder_output: None },
         builder: builder.clone(),
     })
 }

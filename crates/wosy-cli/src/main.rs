@@ -219,18 +219,20 @@ fn build_command(target: Option<&str>, profile: &str) -> Result<(), String> {
     let artifact_name = &target_profile.main_artifact;
     let paths = BuilderInputPaths::new(root.join(".wosy/artifacts")
         .join(&target_name).join(profile).join(artifact_name));
-    #[cfg(target_os = "linux")]
-    if ordinary_incremental::enabled() && ordinary_incremental::try_retained_partition(
-        &root, &target_name, profile, &paths, &configuration, &configuration_identity, artifact, artifact_profile,
-    )? {
-        return Ok(());
-    }
+    // A no-comptime receipt predates selected-tool admission and cannot
+    // skip a currently admissible configured evaluation.
     #[cfg(target_os = "linux")]
     if ordinary_incremental::enabled() && artifact_profile.output == "wasm-wasip1"
         && ordinary_incremental::try_selected_comptime(
             &root, &target_name, profile, &paths, &configuration_identity, &artifact.artifact,
         )?
     {
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    if ordinary_incremental::enabled() && ordinary_incremental::try_retained_partition(
+        &root, &target_name, profile, &paths, &configuration, &configuration_identity, artifact, artifact_profile,
+    )? {
         return Ok(());
     }
     let (llvm, source_observations) = compile_project(
@@ -267,7 +269,7 @@ fn finalize_ordinary_build(
         identity,
         executable,
         source_observations,
-        comptime: _,
+        comptime: _, committed_builder_output: _,
     } = inputs.manifest;
     publish_artifact(&paths.output, executable, identity, source_observations)?;
     fs::remove_file(paths.pending_manifest).map_err(|error| error.to_string())?;
@@ -317,6 +319,16 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
     let selected = ordinary_incremental::select_for_run(&manifest_path)?;
     #[cfg(target_os = "linux")]
     let manifest_path = selected.as_ref().map_or(manifest_path.as_path(), |selected| selected.manifest_path());
+    #[cfg(target_os = "linux")]
+    if let Some(selected) = selected.as_ref() {
+        let runner = validate_run_observation(&root, selected.manifest(), &configuration,
+            &configuration_identity, &target_name, profile, artifact, artifact_profile)?;
+        let held = selected.hold_for_run()
+            .map_err(|error| format!("selected artifact output verification failed: {error}"))?;
+        let status = invoke_direct_with_arguments(&root, &runner.command, &runner.args, held.manifest_path(), arguments);
+        drop(held);
+        return status;
+    }
     let runner = validate_run_manifest(
         &root, &manifest_path, &configuration, &configuration_identity, &target_name, profile, artifact, artifact_profile,
     )?;
@@ -338,6 +350,20 @@ fn validate_run_manifest<'a>(
 ) -> Result<&'a wosy_project::RunnerConfig, String> {
     let manifest = load_artifact_manifest(manifest_path)
         .map_err(|error| format!("artifact manifest error: {error}"))?;
+    validate_run_observation(_project, &manifest, configuration, configuration_identity,
+        target_name, profile, artifact, artifact_profile)
+}
+
+fn validate_run_observation<'a>(
+    _project: &std::path::Path,
+    manifest: &wosy_project::ArtifactManifest,
+    configuration: &'a ProjectConfiguration,
+    configuration_identity: &str,
+    target_name: &str,
+    profile: &str,
+    artifact: &wosy_project::ArtifactConfig,
+    artifact_profile: &wosy_project::ArtifactProfile,
+) -> Result<&'a wosy_project::RunnerConfig, String> {
     if manifest.identity.configuration_identity != configuration_identity {
         return Err("artifact manifest is stale".to_owned());
     }

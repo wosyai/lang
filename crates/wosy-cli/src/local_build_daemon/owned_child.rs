@@ -7,7 +7,7 @@ use crate::{artifact_inputs::PendingBuilderInputs, source_state::{
 }};
 use serde::{Deserialize, Serialize};
 use std::{
-    cell::RefCell,
+    cell::RefCell, future::Future,
     env, fs::{self, File, Metadata},
     num::NonZeroUsize,
     os::fd::{AsFd, OwnedFd},
@@ -258,16 +258,36 @@ pub async fn compare_owned_child(
             },
         ).await?;
         let child = active.borrow_mut().take();
-        let status = match child {
-            Some(child) => Some(child.finish(deadline).await?),
-            None => None,
+        let successful_terminal = async {
+            match child {
+                Some(child) => Ok(child.finish(deadline).await? == Outcome::Eligible),
+                None => Ok(false),
+            }
         };
-        // The frame verified the exact image/root/profile/partition and the
-        // client generation. The owned child's terminal outcome contributes
-        // only the separate positive all-source no-comptime observation.
-        Ok(if status == Some(Outcome::Eligible) { answer.map(|source| (ComparedOrdinaryLlvm { source, profile: profile.to_owned(),
-            digest: ordinary.manifest.identity.llvm_input_identity.clone() }, replayed)) } else { None })
+        Ok(finish_owned_comparison(source, answer, profile, ordinary, deadline, successful_terminal)
+            .await?.map(|receipt| (receipt, replayed)))
     }).await?
+}
+
+/// The wire evidence and the owned child terminal are separate. Neither
+/// suffices to issue the receipt, and a cut changed while waiting for the
+/// terminal cannot become authoritative after the child exits.
+pub(super) async fn finish_owned_comparison(
+    source: &mut SqliteSourceState, framed: Option<AcknowledgedSourceGeneration>,
+    profile: &str, ordinary: &PendingBuilderInputs, deadline: Instant,
+    terminal: impl Future<Output = Result<bool>>,
+) -> Result<Option<ComparedOrdinaryLlvm>> {
+    let eligible = tokio::time::timeout_at(deadline, terminal).await??;
+    let Some(acknowledged) = framed.filter(|_| eligible) else { return Ok(None); };
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero()
+        || !source.revalidate_ordinary_build_inputs(&acknowledged, profile, ordinary, remaining)?
+        || Instant::now() >= deadline
+    {
+        return Ok(None);
+    }
+    Ok(Some(ComparedOrdinaryLlvm { source: acknowledged, profile: profile.to_owned(),
+        digest: ordinary.manifest.identity.llvm_input_identity.clone() }))
 }
 
 pub(crate) fn parent_pid() -> Option<u32> {
@@ -309,8 +329,8 @@ async fn child_main(socket: StdUnixStream, reservation: File) -> Result<Outcome>
         let one = NonZeroUsize::MIN;
         let worker = SourceStorageWorker::new(Arc::clone(&store), tokio::runtime::Handle::current(), one, one, one)?;
         send(&mut socket, &Ready { version: VERSION }, cutoff).await?;
-        let ended = worker.serve_scoped_ordinary_llvm_session(
-            &mut socket, selected, None, activation.profile, LIMITS, MAX_SESSION_FRAME_BYTES, cutoff.into_std(),
+        let ended = worker.serve_owned_ordinary_llvm_session(
+            &mut socket, selected, activation.profile, LIMITS, MAX_SESSION_FRAME_BYTES, cutoff.into_std(),
         ).await;
         // The inherited stdin descriptor still owns a reference to this
         // socket. Explicitly issue EOF before closing store and exiting.

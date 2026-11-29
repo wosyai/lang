@@ -1,6 +1,6 @@
 //! Custody over one actual ordinary builder run, not an immutable tool image.
 use crate::source_state::AcknowledgedSourceGeneration;
-use super::{invoke_unpublished_builder, BuilderInputPaths, PendingBuilderInputs};
+use super::{invoke_configured_builder, BuilderInputPaths, PendingBuilderInputs};
 use std::{fs, path::{Path, PathBuf}, time::{Duration, Instant}};
 use wosy_project::{PreparedArtifactGeneration, StagedArtifactGeneration};
 
@@ -11,16 +11,18 @@ pub struct ExecutedOrdinaryGeneration {
     source: Option<AcknowledgedSourceGeneration>,
     inputs: PendingBuilderInputs,
     prepared: PreparedArtifactGeneration,
-    manifest_path: PathBuf,
     builder_elapsed: Duration,
 }
 
 impl ExecutedOrdinaryGeneration {
     pub fn execute(
-        project: &Path, mut stage: StagedArtifactGeneration, inputs: PendingBuilderInputs,
+        project: &Path, mut stage: StagedArtifactGeneration, mut inputs: PendingBuilderInputs,
         partition: Option<&[u8]>, profile: &str, source: Option<AcknowledgedSourceGeneration>,
         verified: Option<&VerifiedCompilerPartition>,
     ) -> Result<Self, String> {
+        if inputs.manifest.committed_builder_output.is_some() {
+            return Err("ordinary builder observation must come from this execution".into());
+        }
         if source.is_none() && (inputs.manifest.comptime.is_some() || verified.is_some()) {
             return Err("unselected ordinary build cannot publish a selected compiler receipt".into());
         }
@@ -54,19 +56,21 @@ impl ExecutedOrdinaryGeneration {
             return Err("ordinary builder output does not match its reservation".into());
         }
         let runtime = wosy_compiler::core_runtime(&identity.backend, &identity.output)?;
-        stage.materialize_llvm_inputs(partition, runtime.as_bytes()).map_err(|error| error.to_string())?;
+        let pending = serde_json::to_vec_pretty(&inputs.manifest).map_err(|error| error.to_string())?;
+        stage.materialize_owned_builder_inputs(partition, runtime.as_bytes(), &pending).map_err(|error| error.to_string())?;
         let started = Instant::now();
-        invoke_unpublished_builder(project, &paths, &inputs)?;
+        invoke_configured_builder(project, &paths, &inputs)?;
         let builder_elapsed = started.elapsed();
-        let output = stage.capture_output().map_err(|error| error.to_string())?;
-        fs::remove_file(&paths.pending_manifest).map_err(|error| error.to_string())?;
+        stage.finish_owned_builder_inputs().map_err(|error| error.to_string())?;
+        let mut output = stage.capture_output().map_err(|error| error.to_string())?;
+        inputs.manifest.committed_builder_output = Some(output.committed_observation().map_err(|error| error.to_string())?);
         if let Some(key) = verified.and_then(|verified| verified.key.as_ref()) {
             // Only retained compiler LLVM; never emit a tool or binary
             // cache receipt from an ordinary, unsealed tool environment.
             let _ = stage.record_compiler_partition(key, &identity.llvm_input_identity);
         }
         let prepared = stage.prepare_with_output(&inputs.manifest, output).map_err(|error| error.to_string())?;
-        Ok(Self { source, inputs, prepared, manifest_path: paths.output.join("artifact-manifest.json"), builder_elapsed })
+        Ok(Self { source, inputs, prepared, builder_elapsed })
     }
 
     pub fn builder_elapsed(&self) -> Duration { self.builder_elapsed }
@@ -74,12 +78,14 @@ impl ExecutedOrdinaryGeneration {
     /// Only the ordinary no-comparison fallback uses this path. It validates
     /// the live manifest, without claiming an acknowledged generation.
     pub fn publish_without_selection(
-        self, validate_current: impl FnOnce(&Path) -> Result<(), String>,
+        self, validate_current: impl FnOnce(&wosy_project::ArtifactManifest) -> Result<(), String>,
     ) -> Result<PathBuf, String> {
         if self.source.is_some() {
             return Err("selected builder output requires its source-generation reservation".into());
         }
-        validate_current(&self.manifest_path)?;
+        // Reobserve the workspace against the exact typed builder input,
+        // not against a second read of an unpublished scratch pathname.
+        validate_current(&self.inputs.manifest)?;
         self.prepared.publish().map_err(|error| error.to_string())
     }
 

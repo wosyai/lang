@@ -60,6 +60,7 @@ pub struct SelectedPairComptimeEmission {
 pub struct SelectedComptimeContinuation<'a> {
     lease: &'a SourceLease,
     independent_export_inputs: Option<(NodeId, [u8; 32], NodeId)>,
+    observed_evaluators: Vec<wosy_project::ObservedArtifactEvaluator>,
     source_root: NodeId,
     result_root: wosy_protocol::ComptimeResultRoot,
     compiler_image: NodeId,
@@ -71,6 +72,9 @@ impl SelectedComptimeContinuation<'_> {
     pub fn source_root(&self) -> NodeId { self.source_root }
     pub fn result_root(&self) -> wosy_protocol::ComptimeResultRoot { self.result_root }
     pub fn compiler_image(&self) -> NodeId { self.compiler_image }
+    pub fn take_observed_evaluators(&mut self) -> Vec<wosy_project::ObservedArtifactEvaluator> {
+        std::mem::take(&mut self.observed_evaluators)
+    }
     /// Exact authored CST, authenticated selected typed emitter inputs,
     /// and currently executed result members. Only the restricted
     /// dependency-free explicit export emitter can issue this projection.
@@ -121,6 +125,7 @@ impl SelectedPairComptimeOwner<'_> {
         Ok(self.lease.finish_current(|| SelectedComptimeContinuation {
             lease: self.lease, source_root: plan.source_root(), result_root: decoded.root, compiler_image: plan.compiler_image(),
             independent_export_inputs: None,
+            observed_evaluators: decoded.observed_evaluators,
             emit: Box::new(move || output.emit_ordinary_startup(&decoded.values)
                 .map_err(|error| format!("ordinary comptime continuation rejected: {error:?}").into())),
         }))
@@ -165,6 +170,7 @@ impl SelectedExportedComptimeOwner<'_> {
         Ok(self.lease.finish_current(|| SelectedComptimeContinuation {
             lease: self.lease, source_root: plan.source_root(), result_root: decoded.root, compiler_image: plan.compiler_image(),
             independent_export_inputs,
+            observed_evaluators: decoded.observed_evaluators,
             emit: Box::new(move || plan.evaluator.emit(&decoded.values)
                 .map_err(|error| format!("selected comptime export continuation rejected: {error:?}").into())),
         }))
@@ -195,12 +201,14 @@ impl SelectedOrderedComptimeOwner<'_> {
         if plan.evaluators().len() != executions.len() {
             return Err("selected comptime set is incomplete".into());
         }
+        let mut observations = Vec::with_capacity(executions.len());
         let mut identities = Vec::with_capacity(executions.len());
         let mut values = Vec::with_capacity(executions.len());
         for (evaluator, executed) in plan.evaluators().iter().zip(executions) {
-            let (identity, value) = super::source_proposal::decode_ordered_closed_result(
+            let (identity, value, observation) = super::source_proposal::decode_ordered_closed_result(
                 plan, evaluator, self.configuration_inputs, generation, &self.execution_seal, executed,
             )?;
+            observations.push(observation);
             identities.push(identity);
             values.push(value);
         }
@@ -210,6 +218,7 @@ impl SelectedOrderedComptimeOwner<'_> {
         Ok(self.lease.finish_current(|| SelectedComptimeContinuation {
             lease: self.lease, source_root: plan.source_root(), result_root, compiler_image: plan.compiler_image(),
             independent_export_inputs: None,
+            observed_evaluators: observations,
             emit: Box::new(move || plan.evaluator.emit_with_values(values)
                 .map_err(|error| format!("ordered comptime continuation rejected: {error:?}").into())),
         }))

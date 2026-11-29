@@ -1133,6 +1133,39 @@ pub struct ArtifactComptimeSiteObservation {
     pub watches: Vec<packages::WatchedComptimeFile>,
 }
 
+/// Signed and unsigned integers are kept distinct even when their bits
+/// describe the same number. Widths are supplied by the resolved type.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComptimeScalarValue {
+    Bool(bool),
+    Signed { width: u16, value: i64 },
+    Unsigned { width: u16, value: u64 },
+}
+
+/// Exact scalar representation from owned terminal decoding. Legacy
+/// digest-only records can still be read, but cannot reconstruct a value.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ObservedArtifactTypedScalar {
+    pub site: String,
+    pub resolved_type: [u8; 32],
+    pub value: ComptimeScalarValue,
+}
+
+/// Forensic metadata from one actually completed evaluator. These identities
+/// describe a past observation; neither this record nor an exact comparison
+/// of records grants permission to skip tools or rebuild a result root.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ObservedArtifactEvaluator {
+    pub key: [u8; 32],
+    pub result: [u8; 32],
+    pub fragment_ir: [u8; 32],
+    pub module: [u8; 32],
+    pub terminal: [u8; 32],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typed_scalar: Option<ObservedArtifactTypedScalar>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ArtifactComptimeObservation {
     pub source_root: [u8; 32],
@@ -1142,9 +1175,39 @@ pub struct ArtifactComptimeObservation {
     pub watches: Vec<packages::WatchedComptimeFile>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub additional_sites: Vec<ArtifactComptimeSiteObservation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub observed_evaluators: Vec<ObservedArtifactEvaluator>,
 }
 
+// Keep this field order and encoding equal to the legacy observation on
+// disk. These borrowed fields alone fed the compiler partition key.
+#[derive(Eq, PartialEq, Serialize)]
+struct SemanticComptimeObservation<'a> {
+    source_root: &'a [u8; 32],
+    result_root: &'a [u8; 32],
+    configuration_inputs: &'a [u8; 32],
+    site: &'a str,
+    watches: &'a [packages::WatchedComptimeFile],
+    #[serde(skip_serializing_if = "no_observed_sites")]
+    additional_sites: &'a [ArtifactComptimeSiteObservation],
+}
+
+fn no_observed_sites(sites: &[ArtifactComptimeSiteObservation]) -> bool { sites.is_empty() }
+
 impl ArtifactComptimeObservation {
+    /// Exact legacy compiler-key inputs, without copying verification-only records.
+    #[doc(hidden)]
+    pub fn semantic_observation(&self) -> impl Eq + Serialize + '_ {
+        SemanticComptimeObservation {
+            source_root: &self.source_root,
+            result_root: &self.result_root,
+            configuration_inputs: &self.configuration_inputs,
+            site: &self.site,
+            watches: &self.watches,
+            additional_sites: &self.additional_sites,
+        }
+    }
+
     #[cfg(target_os = "linux")]
     pub fn matches_current(&self, project: &Path, target: &str, profile: &str) -> bool {
         let (sites, expected): (Vec<_>, Vec<_>) = std::iter::once((self.site.as_str(), self.watches.as_slice()))
@@ -1157,6 +1220,14 @@ impl ArtifactComptimeObservation {
     }
 }
 
+/// Byte custody of the completed builder output, not a binary cache key
+/// or an attestation about the configured tool's hidden inputs.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CommittedBuilderOutput {
+    pub bytes: u64,
+    pub digest: [u8; 32],
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ArtifactManifest {
     pub identity: ArtifactIdentity,
@@ -1164,6 +1235,8 @@ pub struct ArtifactManifest {
     pub source_observations: Vec<SourceObservation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comptime: Option<ArtifactComptimeObservation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub committed_builder_output: Option<CommittedBuilderOutput>,
 }
 
 pub fn load_artifact_manifest(path: &Path) -> Result<ArtifactManifest, String> {
@@ -1196,6 +1269,7 @@ pub fn publish_artifact(
         executable,
         source_observations,
         comptime: None,
+        committed_builder_output: None,
     };
     let manifest_path = output_dir.join("artifact-manifest.json");
     let bytes = serde_json::to_vec_pretty(&manifest).map_err(|error| error.to_string())?;
@@ -1309,6 +1383,47 @@ pub fn discover_root(start: &Path) -> Result<PathBuf, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn comptime_semantic_observation_preserves_legacy_key_encoding() {
+        let mut observation = super::ArtifactComptimeObservation {
+            source_root: [1; 32], result_root: [2; 32], configuration_inputs: [3; 32],
+            site: "zeta".into(), watches: Vec::new(), additional_sites: Vec::new(),
+            observed_evaluators: Vec::new(),
+        };
+        for multi_site in [false, true] {
+            if multi_site {
+                observation.additional_sites.push(super::ArtifactComptimeSiteObservation {
+                    site: "alpha".into(), watches: Vec::new(),
+                });
+            }
+            observation.observed_evaluators.clear();
+            let legacy = serde_json::to_vec(&observation).unwrap();
+            let recovered: super::ArtifactComptimeObservation = serde_json::from_slice(&legacy).unwrap();
+            assert!(recovered.observed_evaluators.is_empty());
+            observation.observed_evaluators.push(super::ObservedArtifactEvaluator {
+                key: [4; 32], result: [5; 32], fragment_ir: [6; 32], module: [7; 32], terminal: [8; 32], typed_scalar: None,
+            });
+            assert_eq!(serde_json::to_vec(&observation.semantic_observation()).unwrap(), legacy);
+            assert!(observation.semantic_observation() == recovered.semantic_observation());
+            let mut partial = serde_json::to_value(&observation).unwrap();
+            partial["observed_evaluators"] = serde_json::json!([]);
+            let partial: super::ArtifactComptimeObservation = serde_json::from_value(partial).unwrap();
+            assert!(partial.semantic_observation() == recovered.semantic_observation());
+            assert!(partial.observed_evaluators.is_empty());
+            let one_evaluator = observation.observed_evaluators[0].clone();
+            let mut second_evaluator = one_evaluator.clone();
+            second_evaluator.key[0] = 9;
+            observation.observed_evaluators.push(second_evaluator);
+            let mut partial = serde_json::to_value(&observation).unwrap();
+            partial["observed_evaluators"].as_array_mut().unwrap().pop();
+            let partial: super::ArtifactComptimeObservation = serde_json::from_value(partial).unwrap();
+            assert!(partial.semantic_observation() == recovered.semantic_observation());
+            assert_eq!(partial.observed_evaluators, [one_evaluator]);
+            assert_eq!(serde_json::from_slice::<super::ArtifactComptimeObservation>(
+                &serde_json::to_vec(&observation).unwrap()).unwrap(), observation);
+        }
+    }
+
     use super::*;
     use std::path::PathBuf;
 
@@ -1421,6 +1536,7 @@ mod tests {
             executable: PathBuf::from("main"),
             source_observations: observations,
             comptime: None,
+        committed_builder_output: None,
         })
         .expect("artifact manifest serialization");
         assert_eq!(

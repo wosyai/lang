@@ -4,15 +4,7 @@
 use crate::NodeId;
 use serde::Serialize;
 
-/// Signed and unsigned integers are kept distinct even when their bits
-/// describe the same number. Widths are supplied by the resolved type.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ComptimeScalarValue {
-    Bool(bool),
-    Signed { width: u16, value: i64 },
-    Unsigned { width: u16, value: u64 },
-}
+pub use wosy_project::ComptimeScalarValue;
 
 /// Type identity comes from the compiler's resolved type, not stdout syntax.
 /// Child order is compiler field/index order, including for single-field types.
@@ -77,6 +69,24 @@ impl ComptimeInputs {
             scope: identify("Wosy comptime target and profile v1", &(&self.target, &self.profile))?,
         })
     }
+}
+
+/// Compare reconstructed scalar evidence to the live expected key. A
+/// persisted observation never issues a key or authorizes an evaluator hit.
+pub fn verify_observed_artifact_scalar(
+    record: &wosy_project::ObservedArtifactEvaluator, current_result: ComptimeResult,
+    expected_fragment_ir: NodeId, expected_type: NodeId, expected_site: &str,
+) -> Result<Option<ComptimeScalarValue>, ComptimeIdentityError> {
+    let Some(observed) = &record.typed_scalar else { return Ok(None); };
+    let expected_key = current_result.key;
+    if record.result != current_result.identity().0 || record.key != expected_key.identity().0
+        || record.fragment_ir != expected_fragment_ir.0
+        || observed.site != expected_site || observed.resolved_type != expected_type.0
+    {
+        return Ok(None);
+    }
+    let result = expected_key.identify_result(expected_type, &ComptimeValue::Scalar(observed.value.clone()))?;
+    Ok((result.identity().0 == record.result).then(|| observed.value.clone()))
 }
 
 impl ComptimeKey {
@@ -198,6 +208,38 @@ mod tests {
         let mut conflict = inputs();
         conflict.watches.push(ComptimeWatchIdentity { input: id(10), content: id(14) });
         assert!(matches!(conflict.key(), Err(ComptimeIdentityError::DuplicateWatch)));
+    }
+
+    #[test]
+    fn readback_requires_exact_fresh_evaluator_evidence() {
+        let key = inputs().key().unwrap();
+        let scalar = ComptimeScalarValue::Signed { width: 32, value: -19 };
+        let result = key.identify_result(id(15), &ComptimeValue::Scalar(scalar.clone())).unwrap();
+        let record = wosy_project::ObservedArtifactEvaluator {
+            key: key.identity().0, result: result.identity().0, fragment_ir: id(1).0,
+            module: id(19).0, terminal: id(20).0,
+            typed_scalar: Some(wosy_project::ObservedArtifactTypedScalar {
+                resolved_type: id(15).0, site: "select".into(), value: scalar.clone(),
+            }),
+        };
+        let read = |record| verify_observed_artifact_scalar(record, result, id(1), id(15), "select").unwrap();
+        let encoded = serde_json::to_vec(&record).unwrap();
+        let persisted: wosy_project::ObservedArtifactEvaluator = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(read(&persisted), Some(scalar));
+        assert!(verify_observed_artifact_scalar(&record, result, id(2), id(15), "select").unwrap().is_none());
+        assert!(verify_observed_artifact_scalar(&record, result, id(1), id(16), "select").unwrap().is_none());
+        assert!(verify_observed_artifact_scalar(&record, result, id(1), id(15), "other").unwrap().is_none());
+        let mut changed = record.clone();
+        let value = ComptimeScalarValue::Unsigned { width: 32, value: 19 };
+        changed.typed_scalar.as_mut().unwrap().value = value.clone();
+        changed.result = key.identify_result(id(15), &ComptimeValue::Scalar(value)).unwrap().identity().0;
+        assert!(read(&changed).is_none(), "even matching substituted digest needs current evidence");
+        let mut changed = record.clone();
+        changed.key = id(2).0;
+        assert!(read(&changed).is_none());
+        let mut legacy = record;
+        legacy.typed_scalar = None;
+        assert!(read(&legacy).is_none());
     }
 
     #[test]

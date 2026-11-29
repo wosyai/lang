@@ -47,6 +47,7 @@ struct OrdinaryLlvmScope {
     bytes: usize,
     version: u16,
     pinned_profile: Option<String>,
+    require_completed_projection: bool,
 }
 
 enum Opening {
@@ -117,7 +118,7 @@ impl SourceStorageWorker {
     ) -> Result<BuildSessionEnd> {
         let ordinary_llvm = Some(OrdinaryLlvmScope {
             limits, bytes: max_partition_bytes.min(MAX_SESSION_FRAME_BYTES), version: ORDINARY_LLVM_PROJECTION_VERSION,
-            pinned_profile: None,
+            pinned_profile: None, require_completed_projection: false,
         });
         self.serve_selected_session(stream, selected, lifetime,
             Opening::Recoverable { replay, limits, ordinary_llvm }, None).await
@@ -131,13 +132,31 @@ impl SourceStorageWorker {
         &self, stream: T, selected: BuildSourceSelection, replay: Option<Delta>, profile: String,
         limits: BaseCstAdmissionLimits, max_partition_bytes: usize, cutoff: Instant,
     ) -> Result<BuildSessionEnd> {
+        self.serve_scoped_ordinary_llvm(stream, selected, replay, profile, limits, max_partition_bytes, cutoff, false).await
+    }
+
+    /// A linked child can report an eligible terminal only after a whole
+    /// ordinary projection was delivered and explicitly disconnected.
+    #[doc(hidden)]
+    pub async fn serve_owned_ordinary_llvm_session<T: AsyncRead + AsyncWrite + Unpin>(
+        &self, stream: T, selected: BuildSourceSelection, profile: String,
+        limits: BaseCstAdmissionLimits, max_partition_bytes: usize, cutoff: Instant,
+    ) -> Result<BuildSessionEnd> {
+        self.serve_scoped_ordinary_llvm(stream, selected, None, profile, limits, max_partition_bytes, cutoff, true).await
+    }
+
+    async fn serve_scoped_ordinary_llvm<T: AsyncRead + AsyncWrite + Unpin>(
+        &self, stream: T, selected: BuildSourceSelection, replay: Option<Delta>, profile: String,
+        limits: BaseCstAdmissionLimits, max_partition_bytes: usize, cutoff: Instant,
+        require_completed_projection: bool,
+    ) -> Result<BuildSessionEnd> {
         if profile.is_empty() || profile.len() > MAX_ORDINARY_LLVM_PROFILE_BYTES {
             return Err("invalid selected ordinary LLVM profile".into());
         }
         let lifetime = cutoff.saturating_duration_since(Instant::now());
         let ordinary_llvm = Some(OrdinaryLlvmScope {
             limits, bytes: max_partition_bytes.min(MAX_SESSION_FRAME_BYTES),
-            version: ORDINARY_LLVM_PROJECTION_VERSION, pinned_profile: Some(profile),
+            version: ORDINARY_LLVM_PROJECTION_VERSION, pinned_profile: Some(profile), require_completed_projection,
         });
         self.serve_selected_session(stream, selected, lifetime,
             Opening::Recoverable { replay, limits, ordinary_llvm }, Some(cutoff)).await
@@ -168,7 +187,7 @@ impl SourceStorageWorker {
         limits: BaseCstAdmissionLimits, max_partition_bytes: usize, lifetime: Duration, version: u16,
     ) -> Result<BuildSessionEnd> {
         let ordinary_llvm = Some(OrdinaryLlvmScope {
-            limits, bytes: max_partition_bytes.min(MAX_SESSION_FRAME_BYTES), version, pinned_profile: None,
+            limits, bytes: max_partition_bytes.min(MAX_SESSION_FRAME_BYTES), version, pinned_profile: None, require_completed_projection: false,
         });
         self.serve_selected_session(stream, selected, lifetime,
             Opening::Recoverable { replay: None, limits, ordinary_llvm }, None).await
@@ -181,7 +200,7 @@ impl SourceStorageWorker {
     ) -> Result<BuildSessionEnd> {
         let ordinary_llvm = Some(OrdinaryLlvmScope {
             limits, bytes: max_partition_bytes.min(MAX_SESSION_FRAME_BYTES),
-            version: ORDINARY_EXECUTABLE_BUILDER_INPUT_VERSION, pinned_profile: Some(profile),
+            version: ORDINARY_EXECUTABLE_BUILDER_INPUT_VERSION, pinned_profile: Some(profile), require_completed_projection: false,
         });
         self.serve_selected_session(stream, selected, lifetime,
             Opening::Recoverable { replay: None, limits, ordinary_llvm }, Some(cutoff)).await
@@ -278,7 +297,9 @@ impl SourceStorageWorker {
             Reply::Started { version: BUILD_DIAGNOSTIC_VERSION, source_root }
         };
         if !send(&mut output, deadline.min(start_deadline), hard_deadline, id, started).await? { return Ok(BuildSessionEnd::Expired); }
-        let end = run(&session, &mut frames, &mut input, &mut output, projection.as_ref(), ordinary_llvm).await;
+        let strict_close = ordinary_llvm.as_ref().is_some_and(|scope| scope.require_completed_projection);
+        let mut completed_ordinary = false;
+        let end = run(&session, &mut frames, &mut input, &mut output, projection.as_ref(), ordinary_llvm, &mut completed_ordinary).await;
         let deadline = session.deadline();
         session.release();
         if cutoff_reached(hard_deadline) { return Ok(BuildSessionEnd::Expired); }
@@ -290,7 +311,8 @@ impl SourceStorageWorker {
                 } else if hard_deadline.is_some() {
                     return Ok(BuildSessionEnd::Expired);
                 }
-                BuildSessionEnd::Disconnected
+                if strict_close && !completed_ordinary { BuildSessionEnd::Refused }
+                else { BuildSessionEnd::Disconnected }
             }
             Close::Peer => BuildSessionEnd::PeerClosed,
             Close::Deadline => BuildSessionEnd::Expired,
@@ -301,6 +323,7 @@ impl SourceStorageWorker {
 async fn run<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     session: &BuildDiagnosticSession<'_>, frames: &mut SessionFrameReader, input: &mut R,
     output: &mut W, projection: Option<&ProjectionScope>, mut ordinary_llvm: Option<OrdinaryLlvmScope>,
+    completed_ordinary: &mut bool,
 ) -> Result<Close> {
     let mut owner = None;
     let cutoff = session.hard_deadline();
@@ -329,7 +352,7 @@ async fn run<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                     Refusal::BaseProjectionAlreadyHeld
                 } else if let Some(scope) = projection {
                     if let Some(end) = drive(session, id, Operation::Project(scope, proposal),
-                        frames, input, output, &mut owner).await?
+                        frames, input, output, &mut owner, completed_ordinary).await?
                     {
                         return Ok(end);
                     }
@@ -364,7 +387,7 @@ async fn run<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                 continue;
             }
         };
-        if let Some(end) = drive(session, id, operation, frames, input, output, &mut owner).await? {
+        if let Some(end) = drive(session, id, operation, frames, input, output, &mut owner, completed_ordinary).await? {
             return Ok(end);
         }
     }
@@ -373,7 +396,7 @@ async fn run<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 async fn drive<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     session: &BuildDiagnosticSession<'_>, id: CommandId, operation: Operation<'_>,
     frames: &mut SessionFrameReader, input: &mut R, output: &mut W,
-    owner: &mut Option<PreparedBaseDeclarations>,
+    owner: &mut Option<PreparedBaseDeclarations>, completed_ordinary: &mut bool,
 ) -> Result<Option<Close>> {
     let failure = match &operation {
         Operation::Analyze(_) => Refusal::AnalysisUnavailable,
@@ -429,10 +452,15 @@ async fn drive<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                         Reply::Refused { reason: refusal(&error, failure) }
                     }
                 };
+                let sent_projection = matches!(&reply, Reply::OrdinaryLlvmProjection { .. });
                 let written = match send(output, deadline, cutoff, id, reply).await {
                     Err(SessionFrameError::TooLarge) =>
                         send(output, deadline, cutoff, id, Reply::Refused { reason: Refusal::ResponseTooLarge }).await?,
-                    result => result?,
+                    Ok(written) => {
+                        *completed_ordinary |= sent_projection && written;
+                        written
+                    }
+                    Err(error) => return Err(error.into()),
                 };
                 return Ok((!written).then_some(Close::Deadline));
             }

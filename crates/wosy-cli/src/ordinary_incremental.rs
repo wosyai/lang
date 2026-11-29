@@ -175,6 +175,10 @@ pub(super) fn try_selected_comptime(
     }
     let (state, result) = match attempt {
         Ok(Some(result)) => result,
+        // A decision to enter the tool-bearing route is one-way. A
+        // freshness refusal may follow successful tool execution; never
+        // hide it with an unrelated ordinary artifact.
+        Ok(None) if admitted => return Err("selected comptime did not produce a current builder input".into()),
         Ok(None) => return Ok(false),
         Err(error) if admitted => return Err(format!("selected comptime tool execution did not complete: {error}")),
         Err(error) => {
@@ -187,7 +191,7 @@ pub(super) fn try_selected_comptime(
     if identity.configuration_identity != config_identity
         || identity.artifact_identity != format!("{target}:{profile}:{artifact_identity_name}")
     {
-        return Ok(false);
+        return Err("selected comptime builder identity changed during preparation".into());
     }
     let (source, pending, partition, _runtime, compiler_partition) = result.into_builder_inputs();
     let selected = SelectedOrdinarySource { state, acknowledged: source, cut: None, verified: None };
@@ -208,10 +212,13 @@ fn publish_generation(
     let paths = BuilderInputPaths::new(stage.output_dir());
     pending.manifest.executable = paths.output.join("main");
     let selected_comptime = pending.manifest.comptime.is_some();
-    if comparison.is_none() && (warm || selected_comptime) { return Ok(false); }
+    if comparison.is_none() {
+        if selected_comptime { return Err("selected comptime no longer has publication authority".into()); }
+        if warm { return Ok(false); }
+    }
     if let Some(selected) = comparison.as_mut() {
         if !selected.state.revalidate_ordinary_build_inputs(&selected.acknowledged, profile, &pending, Duration::from_secs(120)).unwrap_or(false) {
-            return if warm || selected_comptime { Ok(false) }
+            return if warm && !selected_comptime { Ok(false) }
                 else { Err("workspace changed before incremental build".into()) };
         }
         if warm {
@@ -246,11 +253,11 @@ fn publish_generation(
     Ok(true)
 }
 
-pub(super) fn validate_current_generation(root: &Path, target: &str, profile: &str, manifest: &Path) -> Result<(), String> {
+pub(super) fn validate_current_generation(root: &Path, target: &str, profile: &str, manifest: &wosy_project::ArtifactManifest) -> Result<(), String> {
     let (current, document) = ProjectConfiguration::load_with_manifest(root)?;
     let identity = project_configuration_identity(document.raw().as_bytes(), &current)?;
     let (_, artifact, artifact_profile, _) = current.artifact_profile(target, profile)?;
-    validate_run_manifest(root, manifest, &current, &identity, target, profile, artifact, artifact_profile)?;
+    validate_run_observation(root, manifest, &current, &identity, target, profile, artifact, artifact_profile)?;
     Ok(())
 }
 

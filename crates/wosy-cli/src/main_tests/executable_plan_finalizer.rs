@@ -166,6 +166,16 @@ main_artifact = "main"
                 .err().unwrap().to_string().contains("output changed"));
             assert_eq!(wosy_project::SelectedArtifactGeneration::open(&generations).unwrap().unwrap().manifest_path(), first);
 
+            let replaced_inputs = stage();
+            let runtime_path = replaced_inputs.output_dir().join("runtime.ll");
+            let completed = run(Some(selected_generation.clone()), replaced_inputs).unwrap();
+            let incoming = root.join("same-runtime-replacement");
+            fs::write(&incoming, fs::read(&runtime_path).unwrap()).unwrap();
+            fs::rename(incoming, runtime_path).unwrap();
+            assert!(client.publish_ordinary_build_generation("dev", completed, ttl, 1 << 20)
+                .err().unwrap().to_string().contains("staged builder input runtime.ll changed"));
+            assert_eq!(wosy_project::SelectedArtifactGeneration::open(&generations).unwrap().unwrap().manifest_path(), first);
+
             fs::write(root.join("fail-generation"), "").unwrap();
             assert!(run(Some(selected_generation.clone()), stage()).err().unwrap().contains("72"));
             fs::remove_file(root.join("fail-generation")).unwrap();
@@ -199,7 +209,7 @@ main_artifact = "main"
                 ordinary_incremental::validate_current_generation(&root, "app", "dev", manifest)).unwrap();
             assert_ne!(published, first);
             assert_eq!(fs::read(retained_binary).unwrap(), b"fixture artifact");
-            assert_eq!(fs::read(root.join("builder.invocations")).unwrap(), b"invoked\n".repeat(8));
+            assert_eq!(fs::read(root.join("builder.invocations")).unwrap(), b"invoked\n".repeat(9));
         }
         drop(worker);
         Arc::try_unwrap(store).ok().unwrap().close().await.unwrap();

@@ -30,11 +30,12 @@ struct Activation {
     profile: String,
     replay: Option<Vec<(NodeId, Vec<u8>)>>,
     remaining: Duration,
+    hold_terminal: bool,
     terminal: ExpectedEnd,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
-enum ExpectedEnd { ReplayRequired, Disconnected, PeerClosed, Expired }
+enum ExpectedEnd { ReplayRequired, Disconnected, PeerClosed, Expired, Refused }
 
 impl ExpectedEnd {
     fn session(self) -> BuildSessionEnd {
@@ -43,6 +44,7 @@ impl ExpectedEnd {
             Self::Disconnected => BuildSessionEnd::Disconnected,
             Self::PeerClosed => BuildSessionEnd::PeerClosed,
             Self::Expired => BuildSessionEnd::Expired,
+            Self::Refused => BuildSessionEnd::Refused,
         }
     }
 }
@@ -78,6 +80,12 @@ impl Drop for OwnedChild {
 }
 
 fn boot(path: &Path, setup: &Activation) -> Result<(OwnedChild, UnixStream)> {
+    boot_with_terminal(path, setup, None)
+}
+
+fn boot_with_terminal(
+    path: &Path, setup: &Activation, gate: Option<StdUnixStream>,
+) -> Result<(OwnedChild, UnixStream)> {
     let running_image = open_running_image()?;
     let expected_image = running_image.metadata()?;
     let (local, daemon) = StdUnixStream::pair()?;
@@ -90,7 +98,7 @@ fn boot(path: &Path, setup: &Activation) -> Result<(OwnedChild, UnixStream)> {
             .args(["--exact", CHILD, "--ignored", "--nocapture"])
             .env(LAUNCH, path)
             .stdin(Stdio::from(OwnedFd::from(daemon)))
-            .stdout(Stdio::null())
+            .stdout(gate.map_or_else(Stdio::null, |gate| Stdio::from(OwnedFd::from(gate))))
             .spawn()?;
         let owned = OwnedChild { child, activation: Some(path.to_owned()) };
         let pid = owned.child.id();
@@ -127,9 +135,15 @@ fn comparison_child() {
         let worker = SourceStorageWorker::new(Arc::clone(&store), tokio::runtime::Handle::current(), one, one, one).unwrap();
         let selected = BuildSourceSelection { root: setup.root, project: setup.project, target: setup.target };
         let replay = setup.replay.map(|nodes| Delta { nodes: nodes.into_iter().collect() });
-        let ended = worker.serve_scoped_ordinary_llvm_session(
-            &mut socket, selected, replay, setup.profile, LIMITS, WIDTH, cutoff,
-        ).await;
+        let ended = if replay.is_some() {
+            worker.serve_scoped_ordinary_llvm_session(
+                &mut socket, selected, replay, setup.profile, LIMITS, WIDTH, cutoff,
+            ).await
+        } else {
+            worker.serve_owned_ordinary_llvm_session(
+                &mut socket, selected, setup.profile, LIMITS, WIDTH, cutoff,
+            ).await
+        };
         // stdin still names this same kernel socket; closing just our dup
         // would not signal EOF. Explicitly finish the write side even on
         // error, before closing our SourceStore and exiting.
@@ -139,6 +153,15 @@ fn comparison_child() {
         assert_eq!(ended, setup.terminal.session());
         drop(worker);
         Arc::into_inner(store).unwrap_or_else(|| panic!("child retained the source store")).close().await.unwrap();
+        if setup.hold_terminal {
+            let gate = StdUnixStream::from(std::io::stdout().as_fd().try_clone_to_owned().unwrap());
+            gate.set_nonblocking(true).unwrap();
+            let mut gate = UnixStream::from_std(gate).unwrap();
+            let mut release = [0; 1];
+            use tokio::io::AsyncReadExt;
+            tokio::time::timeout_at(Instant::from_std(cutoff), gate.read_exact(&mut release)).await.unwrap().unwrap();
+            assert_eq!(release, [1]);
+        }
     });
 }
 
@@ -243,7 +266,7 @@ main_artifact = "main"
                 let mut setup = Activation { parent, store: self.remote.clone(),
                     root: selected.root, project: selected.project, target: selected.target, profile: profile.into(),
                     replay: replay.map(|resume| resume.source.delta.nodes.into_iter().collect()),
-                    remaining: Duration::ZERO, terminal };
+                    remaining: Duration::ZERO, hold_terminal: false, terminal };
                 let active = Rc::clone(&active);
                 async move {
                     let previous = active.borrow_mut().take();
@@ -265,6 +288,90 @@ main_artifact = "main"
         else { assert_eq!(opened, [false]); }
         assert_eq!(fs::read(self.project.join("builder-calls")).unwrap(), before_builder);
     }
+}
+
+async fn run_late_generation_cut(
+    fixture: &mut Fixture, source: &mut SqliteSourceState, previous: &AcknowledgedSourceGeneration,
+    ordinary: &PendingBuilderInputs, entry: &Path,
+) -> AcknowledgedSourceGeneration {
+    use crate::local_build_daemon::owned_child::finish_owned_comparison;
+    let authored = fs::read_to_string(entry).unwrap();
+    let altered = authored.replace("calls + 1", "calls + 2");
+    assert_ne!(altered, authored);
+    // prepare_ordinary(false) produces the baseline independently of
+    // the opt-in store. Capture that real output, not a presumed pointer.
+    let baseline = artifact_manifest_path(&fixture.project, "app", "dev", "main");
+    let before = fs::read(&baseline).unwrap();
+    let completed = load_artifact_manifest(&baseline).unwrap();
+    assert_eq!(completed.identity, ordinary.manifest.identity);
+    let digest = |path: &Path| blake3::Hasher::new()
+        .update_reader(File::open(path).unwrap()).unwrap().finalize();
+    let output = digest(&completed.executable);
+    let pointer = baseline.parent().unwrap().join("incremental/artifact-manifest.json");
+    let incremental = || match fs::read(&pointer) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => panic!("cannot read optional incremental pointer: {error}"),
+    };
+    let selected_before = incremental();
+    let builders = fs::read(fixture.project.join("builder-calls")).unwrap();
+    let mut expected = previous.clone();
+    for switch in [true, false] {
+        fixture.child_count += 1;
+        let control_path = fixture.private.join(format!("activation-{}", fixture.child_count));
+        let deadline = Instant::now() + BUDGET;
+        let (local_gate, peer_gate) = StdUnixStream::pair().unwrap();
+        local_gate.set_nonblocking(true).unwrap();
+        let mut local_gate = UnixStream::from_std(local_gate).unwrap();
+        let activation = Activation {
+            parent: std::process::id(), store: fixture.remote.clone(), root: expected.selection().root,
+            project: expected.selection().project.clone(), target: "app".into(), profile: "dev".into(),
+            replay: None, remaining: deadline.saturating_duration_since(Instant::now()),
+            hold_terminal: true, terminal: ExpectedEnd::Disconnected,
+        };
+        let (child, peer) = boot_with_terminal(&control_path, &activation, Some(peer_gate)).unwrap();
+        let authorized = AuthorizedOrdinaryBuilderPeer::from_open_executable(open_running_image().unwrap()).unwrap();
+        let mut peer = Some(peer);
+        let framed = source.compare_selected_ordinary_llvm(
+            "app", "dev", BUDGET, LIMITS.authored_bytes, WIDTH, &authorized, ordinary,
+            |selected, replay| {
+                assert_eq!(&selected, expected.selection());
+                assert!(replay.is_none());
+                std::future::ready(Ok(peer.take().expect("one owned terminal")))
+            },
+        ).await.unwrap();
+        assert_eq!(framed.as_ref().unwrap().generation(), expected.generation());
+        let mut replacement = None;
+        let receipt = finish_owned_comparison(source, framed, "dev", ordinary, deadline, async {
+            if switch {
+                let mut contender = SqliteSourceState::open(&fixture.project, ClientSourceLimits {
+                    nodes: 10_000, encoded_bytes: 2 << 20,
+                })?;
+                fs::write(entry, &altered)?;
+                let middle = fixture.publish_source(&mut contender).await;
+                assert_ne!(middle.selection().root, expected.selection().root);
+                fs::write(entry, &authored)?;
+                let reverted = fixture.publish_source(&mut contender).await;
+                assert_eq!(reverted.selection(), expected.selection());
+                assert!(reverted.generation() > middle.generation());
+                replacement = Some(reverted);
+            }
+            local_gate.write_all(&[1]).await?;
+            child.wait(deadline).await?;
+            Ok(true)
+        }).await.unwrap();
+        if switch {
+            assert!(receipt.is_none(), "obsolete framed result must not become a receipt");
+            expected = replacement.take().unwrap();
+        } else {
+            assert_eq!(receipt.unwrap().source().generation(), expected.generation());
+        }
+        assert_eq!(fs::read(&baseline).unwrap(), before);
+        assert_eq!(digest(&completed.executable), output);
+        assert_eq!(incremental(), selected_before);
+        assert_eq!(fs::read(fixture.project.join("builder-calls")).unwrap(), builders);
+    }
+    expected
 }
 
 async fn run_project_across_processes() {
@@ -301,7 +408,7 @@ async fn run_project_across_processes() {
 
     let edited = original.replace("calls + 1", "calls + 2");
     assert_ne!(edited, original);
-    fs::write(&entry, edited).unwrap();
+    fs::write(&entry, &edited).unwrap();
     let dev_new = fixture.prepare_ordinary("dev").await;
     let second = fixture.publish_source(&mut source).await;
     assert_ne!(first.selection().root, second.selection().root);
@@ -326,11 +433,17 @@ async fn run_project_across_processes() {
     assert_eq!(dev.manifest.identity.llvm_input_identity, dev_reverted.manifest.identity.llvm_input_identity);
     fixture.compare(&mut source, &third, "dev", &dev_reverted, false).await;
 
+    // Hold a genuine same-image socket child's terminal AFTER reading
+    // its complete comparison. Another client acknowledges B and A in
+    // that exact gap; neither a reused root nor a good wire reply admits it.
+    let confirmed = run_late_generation_cut(&mut fixture, &mut source, &third, &dev_reverted, &entry).await;
+    assert_eq!(confirmed.selection(), third.selection());
+    assert!(confirmed.generation() > third.generation());
     let deadline = Instant::now() + BUDGET;
     let setup = |terminal, remaining| Activation {
         parent: std::process::id(), store: fixture.remote.clone(), root: third.selection().root,
         project: third.selection().project.clone(), target: "app".into(), profile: "dev".into(),
-        replay: None, remaining, terminal,
+        replay: None, remaining, hold_terminal: false, terminal,
     };
     let (disconnect, peer) = boot(&fixture.private.join("disconnect"),
         &setup(ExpectedEnd::PeerClosed, BUDGET)).unwrap();
@@ -338,17 +451,34 @@ async fn run_project_across_processes() {
     // The exact peer-closed terminal state is checked inside the child.
     disconnect.wait(deadline).await.unwrap();
 
+    for wrong_profile in [false, true] {
+        let label = if wrong_profile { "refused-wrong-profile" } else { "refused-empty-close" };
+        let (child, mut peer) = boot(&fixture.private.join(label),
+            &setup(ExpectedEnd::Refused, BUDGET)).unwrap();
+        let mut frames = SessionFrameReader::default();
+        assert!(matches!(super::command(&mut peer, &mut frames, 1,
+            Request::StartRecoverable { version: BUILD_RECONCILIATION_VERSION }).await,
+            Reply::RecoverableStarted { .. }));
+        if wrong_profile {
+            assert!(matches!(super::command(&mut peer, &mut frames, 2,
+                Request::ProjectOrdinaryLlvm { version: ORDINARY_LLVM_PROJECTION_VERSION, profile: "verify".into() }).await,
+                Reply::Refused { reason: Refusal::OrdinaryLlvmUnavailable }));
+        }
+        assert!(matches!(super::command(&mut peer, &mut frames, 3, Request::Disconnect).await, Reply::Closed));
+        child.wait(deadline).await.unwrap();
+    }
+
     let (expiry, mut peer) = boot(&fixture.private.join("expiry"),
         &setup(ExpectedEnd::Expired, Duration::ZERO)).unwrap();
     assert!(SessionFrameReader::default().read::<_, BuildSessionResponse<Diagnostic>>(&mut peer).await.unwrap().is_none());
     expiry.wait(deadline).await.unwrap();
-    assert_eq!(fixture.child_count + 2, 9);
+    assert_eq!(fixture.child_count + 4, 13);
     assert_eq!(fs::read_to_string(fixture.project.join("builder-calls")).unwrap().lines().count(), 6);
     assert!(!fs::read_dir(&fixture.private).unwrap().any(|item| {
         let name = item.unwrap().file_name();
-        name.to_string_lossy().starts_with("activation-") || name == "disconnect" || name == "expiry"
+        name.to_string_lossy().starts_with("activation-") || name.to_string_lossy().starts_with("refused-") || name == "disconnect" || name == "expiry"
     }));
-    println!("owned compiler children=9, scoped comparisons=5, independent real builders=6, generations={:?}",
+    println!("owned compiler children=13, scoped comparisons=7, independent real builders=6, generations={:?}",
         [first.generation(), second.generation(), third.generation()]);
 }
 

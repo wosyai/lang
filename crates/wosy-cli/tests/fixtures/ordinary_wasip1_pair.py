@@ -1,9 +1,72 @@
 """Fixture for the ordinary selected tool ABI, not the private known-image gate."""
+import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+
+def evaluator_import_shape(module):
+    """Audit guest imports only; this does not qualify the host tools."""
+    image = module.read_bytes()
+    if image[:8] != b"\0asm\x01\0\0\0":
+        raise ValueError("expected core Wasm v1")
+    data = memoryview(image)
+
+    def number(section, offset):
+        result = 0
+        for shift in range(0, 35, 7):
+            if offset >= len(section):
+                raise ValueError("truncated Wasm integer")
+            byte = section[offset]
+            offset += 1
+            if shift == 28 and byte > 15:
+                raise ValueError("Wasm integer beyond u32")
+            result |= (byte & 127) << shift
+            if byte < 128:
+                return result, offset
+        raise ValueError("invalid Wasm integer")
+
+    def name(section, offset):
+        size, offset = number(section, offset)
+        end = offset + size
+        if end > len(section):
+            raise ValueError("truncated Wasm name")
+        return bytes(section[offset:end]).decode("utf-8"), end
+
+    allowed = {"fd_write", "proc_exit"}
+    seen = set()
+    audited_imports = False
+    offset = 8
+    while offset < len(data):
+        section_id = data[offset]
+        size, offset = number(data, offset + 1)
+        end = offset + size
+        if end > len(data):
+            raise ValueError("truncated Wasm section")
+        if section_id == 2:
+            if audited_imports:
+                raise ValueError("duplicate Wasm import section")
+            audited_imports = True
+            imports = data[offset:end]
+            count, index = number(imports, 0)
+            for _ in range(count):
+                namespace, index = name(imports, index)
+                field, index = name(imports, index)
+                if (index >= len(imports) or imports[index] != 0
+                        or namespace != "wasi_snapshot_preview1"
+                        or field not in allowed or field in seen):
+                    raise ValueError(f"unexpected evaluator import {namespace}.{field}")
+                _, index = number(imports, index + 1)  # function type index
+                seen.add(field)
+            if index != len(imports):
+                raise ValueError("trailing bytes in Wasm imports")
+        offset = end
+    if seen != allowed:
+        raise ValueError("fixture did not link both evaluator ABI functions")
+    return {"module_sha256": hashlib.sha256(image).hexdigest(), "imports": sorted(seen)}
+
 
 def sample_evaluator_scratch(module):
     if not Path("audit-evaluator-footprint").exists():
@@ -19,8 +82,22 @@ def sample_evaluator_scratch(module):
         print(len(active), count, file=log)
 
 
+def require_no_forensic_spool():
+    if not Path("assert-no-forensic-staging").exists():
+        return
+    cwd = Path.cwd()
+    for fd in Path(f"/proc/{os.getppid()}/fd").iterdir():
+        try:
+            target = fd.readlink()
+        except FileNotFoundError:
+            continue
+        if target.parent == cwd and target.name.startswith("#") and target.name.endswith(" (deleted)"):
+            raise RuntimeError("ordinary builder depends on anonymous optional evaluator storage")
+
+
 operation, *args = sys.argv[1:]
 if operation == "build":
+    require_no_forensic_spool()
     if Path("audit-compiler-reuse").exists():
         with Path("evaluator-builds").open("ab") as log:
             log.write(b"build\n")
@@ -50,8 +127,13 @@ attributes #0 = { noreturn "wasm-import-module"="wasi_snapshot_preview1" "wasm-i
                         f"--allow-undefined-file={allowed}", directory / "evaluator.o",
                         directory / "start.o", "-o", module], check=True)
     sample_evaluator_scratch(module)
+    if Path("audit-evaluator-footprint").exists():
+        with Path("evaluator-imports").open("a") as log:
+            print(json.dumps(evaluator_import_shape(module)), file=log)
+
 elif operation in ("artifact-check", "artifact-build", "artifact-build-min", "artifact-build-ordered",
                    "artifact-build-exported", "artifact-build-footprint"):
+    require_no_forensic_spool()
     if operation == "artifact-check":
         ir, runtime, output = map(Path, args[:3])
         expected = int(args[3])
@@ -74,7 +156,8 @@ elif operation in ("artifact-check", "artifact-build", "artifact-build-min", "ar
         authored = tomllib.loads(Path("wosy.toml").read_text())["targets"][target]
         artifact_name = authored["profiles"][profile]["main_artifact"]
         roster = authored["artifacts"][artifact_name]["profiles"][profile]["exports"]
-        north = 11 if Path("different-result").exists() else 10
+        north = (12 if os.environ.get("WOSY_FIXTURE_ALTERNATE_EVALUATOR") == "1"
+                 else 11 if Path("different-result").exists() else 10)
         returns = {"first": 34, "again": 34, "other": north}
         checks = [(label, returns[declaration]) for label, declaration in roster.items()]
     elif operation == "artifact-build-footprint":
@@ -130,6 +213,9 @@ attributes #0 = { noreturn "wasm-import-module"="wasi_snapshot_preview1" "wasm-i
         exports = [f"--export={name}" for name, _ in checks] if export_check else []
         subprocess.run(["wasm-ld", "--no-entry", "--export=_start", "--export-memory", *exports,
                         f"--allow-undefined-file={allowed}", *objects, "-o", output], check=True)
+    if operation == "artifact-build-exported" and Path("edit-after-final-link").is_file():
+        entry = Path("main.w")
+        entry.write_text(entry.read_text().replace("%%end", "# WHY: edit after linked output\n%%end"))
     if operation == "artifact-check":
         sys.exit(subprocess.run(["wasmtime", "run", "-C", "cache=n", output]).returncode)
 elif operation == "artifact-run":
@@ -140,18 +226,28 @@ elif operation == "artifact-run":
 elif operation == "ordered-run":
     manifest, = map(Path, args)
     module = json.loads(manifest.read_text())["executable"]
+    inventory_requested = Path("audit-evaluator-footprint").exists()
+    opened = evaluator_import_shape(Path(module)) if inventory_requested else None
     completed = subprocess.run(["wasmtime", "run", "-C", "cache=n", module], capture_output=True)
     sys.stderr.buffer.write(completed.stderr)
     result = completed.stdout
     if not completed.returncode:
+        if result == b"10\n" and os.environ.get("WOSY_FIXTURE_ALTERNATE_EVALUATOR") == "1":
+            result = b"12\n"
         if result == b"10\n" and Path("different-result").exists():
             # Simulate a configured host runner changing its delivered
             # value without a source, configuration, or watch change.
             result = b"11\n"
         with Path("evaluator-order").open("ab") as log:
             log.write(result)
+        if opened is not None:
+            with Path("evaluator-run-imports").open("a") as log:
+                print(json.dumps({**opened, "terminal": result.decode("ascii")}), file=log)
         if result == b"10\n" and Path("refuse-second-evaluator").exists():
             sys.exit(74)
+        watch_edit = Path("edit-watch-at-evaluator-output")
+        if watch_edit.is_file() and result == watch_edit.read_bytes():
+            Path("interlock.txt").write_text("edited by evaluator fixture\n")
         refused = Path("refuse-evaluator-output")
         if refused.is_file() and result == refused.read_bytes():
             sys.exit(74)

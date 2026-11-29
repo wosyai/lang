@@ -4,10 +4,10 @@
 //! driver custody, and exclude non-participating writers. Ordinary artifacts
 //! do not use this store. Creation grants no permission to launch a process.
 use super::GitDirectory;
-use crate::ArtifactManifest;
+use crate::{ArtifactManifest, CommittedBuilderOutput};
 use std::{
     fs::{self, File, Metadata, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
@@ -30,6 +30,7 @@ const STAGE_FILES: [&str; 7] = [
 pub struct StagedArtifactGeneration {
     parent: GitDirectory,
     _writer: File,
+    _generation_writer: File,
     dir: GitDirectory,
     descriptor: PathBuf,
     parent_descriptor: PathBuf,
@@ -39,6 +40,8 @@ pub struct StagedArtifactGeneration {
     recorded_cache_receipt: bool,
     recorded_compiler_partition: bool,
     pending_pointer: Option<PathBuf>,
+    publication: Option<HeldPublication>,
+    builder_inputs: Option<HeldBuilderInputs>,
 }
 
 /// A materialized manifest and pointer candidate, not yet visible as current.
@@ -47,7 +50,20 @@ pub struct PreparedArtifactGeneration(StagedArtifactGeneration, StagedOutput);
 
 /// Holds the actual completed output inode, not an open-by-name promise.
 #[doc(hidden)]
-pub struct StagedOutput { file: File, identity: OutputIdentity }
+pub struct StagedOutput { file: File, identity: OutputIdentity, observation: Option<CommittedBuilderOutput> }
+
+/// Two names which must still carry the same bytes at the visibility cut.
+struct HeldPublication {
+    manifest: StagedOutput,
+    pointer: StagedOutput,
+}
+
+/// Direct Builder ABI inputs; configured processes may read, not replace them.
+struct HeldBuilderInputs {
+    partition: StagedOutput,
+    runtime: StagedOutput,
+    pending: Option<StagedOutput>,
+}
 
 #[derive(Eq, PartialEq)]
 struct OutputIdentity {
@@ -64,8 +80,26 @@ impl OutputIdentity {
 }
 
 impl StagedOutput {
-    fn verify(&self, directory: &GitDirectory) -> io::Result<()> {
-        let current = directory.source(Path::new(OUTPUT)).map_err(io::Error::other)?
+    /// Measure exactly the descriptor captured after a successful
+    /// configured builder, rejecting a concurrent change during hashing.
+    pub fn committed_observation(&mut self) -> io::Result<CommittedBuilderOutput> {
+        let before = self.file.metadata()?;
+        if self.identity != OutputIdentity::from_metadata(&before) {
+            return Err(io::Error::other("completed artifact output changed before hashing"));
+        }
+        self.file.rewind()?;
+        let mut reader = (&self.file).take(self.identity.size);
+        let digest = blake3::Hasher::new().update_reader(&mut reader)?.finalize();
+        if reader.limit() != 0 || self.identity != OutputIdentity::from_metadata(&self.file.metadata()?) {
+            return Err(io::Error::other("completed artifact output changed during hashing"));
+        }
+        let observation = CommittedBuilderOutput { bytes: self.identity.size, digest: *digest.as_bytes() };
+        self.observation = Some(observation.clone());
+        Ok(observation)
+    }
+
+    fn verify_at(&self, directory: &GitDirectory, path: &Path) -> io::Result<()> {
+        let current = directory.source(path).map_err(io::Error::other)?
             .ok_or_else(|| io::Error::other("completed artifact output disappeared"))?;
         if self.identity != OutputIdentity::from_metadata(&self.file.metadata()?)
             || self.identity != OutputIdentity::from_metadata(&current.metadata()?) {
@@ -82,6 +116,21 @@ pub struct SelectedArtifactGeneration {
     _directory: GitDirectory,
     manifest_path: PathBuf,
     manifest: ArtifactManifest,
+    manifest_digest: blake3::Hash,
+}
+
+/// Keeps the selected generation available to a synchronous runner while
+/// participating writers use the corresponding exclusive directory lock.
+/// This is not inherited by arbitrary runners and does not protect against
+/// changes by software that ignores the reservation.
+#[doc(hidden)]
+pub struct HeldSelectedArtifactRun<'a> {
+    selected: &'a SelectedArtifactGeneration,
+    _reservation: File,
+}
+
+impl HeldSelectedArtifactRun<'_> {
+    pub fn manifest_path(&self) -> &Path { self.selected.manifest_path() }
 }
 
 impl SelectedArtifactGeneration {
@@ -124,7 +173,7 @@ impl SelectedArtifactGeneration {
         Ok(Some(Self {
             _directory: directory,
             manifest_path: parent_path.join(name).join(MANIFEST),
-            manifest,
+            manifest, manifest_digest: blake3::hash(&generation_bytes),
         }))
     }
 
@@ -174,6 +223,64 @@ impl SelectedArtifactGeneration {
         Ok(&bytes[32..] == digest.as_bytes())
     }
 
+    /// Reserve the exact selected directory and verify outputs once just
+    /// before handing the runner its ordinary on-disk manifest pathname.
+    /// Parent publication does not require this generation's lock.
+    #[doc(hidden)]
+    pub fn hold_for_run(&self) -> io::Result<HeldSelectedArtifactRun<'_>> {
+        let directory = self.generation_directory_path()?;
+        // A fresh open file description, so dropping this lease cannot
+        // release a reservation held by a different Run in this process.
+        let lock = GitDirectory::open_absolute(directory)?;
+        lock.lock_shared()?;
+        self.require_generation_directory(lock.try_clone()?)?;
+        if self.manifest.committed_builder_output.is_some() {
+            self.verify_committed_builder_output()?;
+        } else {
+            self.require_generation_directory(GitDirectory::open_absolute(directory)?)?;
+        }
+        Ok(HeldSelectedArtifactRun { selected: self, _reservation: lock })
+    }
+
+    fn generation_directory_path(&self) -> io::Result<&Path> {
+        self.manifest_path.parent().ok_or_else(|| io::Error::other("missing generation path"))
+    }
+
+    fn require_generation_directory(&self, file: File) -> io::Result<GitDirectory> {
+        let current = GitDirectory::new(file).map_err(io::Error::other)?;
+        if current != self._directory {
+            return Err(io::Error::other("committed builder output directory changed"));
+        }
+        Ok(current)
+    }
+
+    /// Run's restart readback checks exact bytes in the selected owned
+    /// generation. Older generations have no assertion to verify. This
+    /// does not lock an external runner against unrelated namespace writes.
+    pub fn verify_committed_builder_output(&self) -> io::Result<()> {
+        let Some(expected) = &self.manifest.committed_builder_output else { return Ok(()); };
+        let file = self._directory.source(Path::new(OUTPUT)).map_err(io::Error::other)?
+            .ok_or_else(|| io::Error::other("committed builder output is missing"))?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.uid() != owner() || meta.nlink() != 1 || expected.bytes != meta.len() {
+            return Err(io::Error::other("committed builder output custody changed"));
+        }
+        let mut output = StagedOutput { file, identity: OutputIdentity::from_metadata(&meta), observation: None };
+        if output.committed_observation()?.ne(expected) {
+            return Err(io::Error::other("committed builder output bytes changed"));
+        }
+        output.verify_at(&self._directory, Path::new(OUTPUT))?;
+        let current = self.require_generation_directory(GitDirectory::open_absolute(self.generation_directory_path()?)?)?;
+        let manifest = current.source(Path::new(MANIFEST)).map_err(io::Error::other)?
+            .ok_or_else(|| io::Error::other("committed builder manifest is missing"))?;
+        let mut bytes = Vec::new();
+        read_manifest_file(manifest, &mut bytes, ManifestLink::Retained)?;
+        if blake3::hash(&bytes) != self.manifest_digest {
+            return Err(io::Error::other("committed builder manifest changed"));
+        }
+        Ok(())
+    }
+
     pub fn manifest_path(&self) -> &Path { &self.manifest_path }
 
     pub fn manifest(&self) -> &ArtifactManifest { &self.manifest }
@@ -190,12 +297,20 @@ impl StagedArtifactGeneration {
         let name = PathBuf::from(format!("build-{}", uuid::Uuid::now_v7()));
         parent.mkdir_private(&name)?;
         let opened = (|| {
-            let dir = parent.directory(&name).map_err(io::Error::other)?
+            let generation_writer = parent.open(&name).map_err(io::Error::other)?
                 .ok_or_else(|| io::Error::other("new artifact generation is missing"))?;
+            if !generation_writer.metadata()?.is_dir() {
+                return Err(io::Error::other("new artifact generation is not a directory"));
+            }
+            generation_writer.lock()?;
+            let dir = GitDirectory::new(generation_writer.try_clone()?).map_err(io::Error::other)?;
+            if parent.directory(&name).map_err(io::Error::other)?.as_ref() != Some(&dir) {
+                return Err(io::Error::other("artifact generation changed during reservation"));
+            }
             let descriptor = dir.descriptor_path()?;
-            Ok::<_, io::Error>((dir, descriptor))
+            Ok::<_, io::Error>((dir, descriptor, generation_writer))
         })();
-        let (dir, descriptor) = match opened {
+        let (dir, descriptor, generation_writer) = match opened {
             Ok(opened) => opened,
             Err(error) => {
                 let _ = parent.remove_empty_directory(&name);
@@ -203,8 +318,8 @@ impl StagedArtifactGeneration {
             }
         };
         let stage = Self {
-            parent, _writer: writer, dir, descriptor, parent_descriptor,
-            parent_path: parent_path.to_owned(), name, published: false, recorded_cache_receipt: false, recorded_compiler_partition: false, pending_pointer: None,
+            parent, _writer: writer, _generation_writer: generation_writer, dir, descriptor, parent_descriptor,
+            parent_path: parent_path.to_owned(), name, published: false, recorded_cache_receipt: false, recorded_compiler_partition: false, pending_pointer: None, publication: None, builder_inputs: None,
         };
         require_private(&fs::metadata(&stage.descriptor)?)?;
         Ok(stage)
@@ -234,6 +349,46 @@ impl StagedArtifactGeneration {
     pub fn materialize_llvm_inputs(&self, partition: &[u8], runtime: &[u8]) -> io::Result<()> {
         write_new(&self.descriptor.join("partition.ll"), partition)?;
         write_new(&self.descriptor.join("runtime.ll"), runtime)
+    }
+
+    /// Create the direct builder ABI inputs through generation custody.
+    /// Keep the exact inodes across the external tool invocation.
+    #[doc(hidden)]
+    pub fn materialize_owned_builder_inputs(
+        &mut self, partition: &[u8], runtime: &[u8], manifest: &[u8],
+    ) -> io::Result<()> {
+        if self.builder_inputs.is_some() { return Err(io::Error::other("builder inputs already materialized")); }
+        self.builder_inputs = Some(HeldBuilderInputs {
+            partition: write_held_new(&self.descriptor.join("partition.ll"), partition)?,
+            runtime: write_held_new(&self.descriptor.join("runtime.ll"), runtime)?,
+            pending: Some(write_held_new(&self.descriptor.join("artifact-manifest.pending.json"), manifest)?),
+        });
+        self.verify_owned_builder_inputs()?;
+        Ok(())
+    }
+
+    fn verify_owned_builder_inputs(&self) -> io::Result<()> {
+        let Some(inputs) = &self.builder_inputs else { return Ok(()); };
+        let verify = |held: &StagedOutput, name: &str| held.verify_at(&self.dir, Path::new(name))
+            .map_err(|error| io::Error::other(format!("staged builder input {name} changed: {error}")));
+        verify(&inputs.partition, "partition.ll")?;
+        verify(&inputs.runtime, "runtime.ll")?;
+        if let Some(pending) = &inputs.pending {
+            verify(pending, "artifact-manifest.pending.json")?;
+        }
+        Ok(())
+    }
+
+    /// Only after successful return, exclude modified ABI inputs and
+    /// retire the pending manifest from the held directory.
+    #[doc(hidden)]
+    pub fn finish_owned_builder_inputs(&mut self) -> io::Result<()> {
+        self.verify_owned_builder_inputs()?;
+        let inputs = self.builder_inputs.as_mut().ok_or_else(|| io::Error::other("missing held builder inputs"))?;
+        if inputs.pending.is_none() { return Err(io::Error::other("builder inputs already finished")); }
+        fs::remove_file(self.descriptor.join("artifact-manifest.pending.json"))?;
+        inputs.pending = None;
+        Ok(())
     }
 
     /// Record a compiler-owned result key, only after the external builder
@@ -280,7 +435,7 @@ impl StagedArtifactGeneration {
         if identity.uid != owner() || identity.links != 1 {
             return Err(io::Error::other("expected an artifact owned only by this generation"));
         }
-        Ok(StagedOutput { file, identity })
+        Ok(StagedOutput { file, identity, observation: None })
     }
 
     pub fn prepare(self, manifest: &ArtifactManifest) -> io::Result<PreparedArtifactGeneration> {
@@ -293,7 +448,14 @@ impl StagedArtifactGeneration {
         if manifest.executable != self.output_dir().join(OUTPUT) {
             return Err(io::Error::other("artifact executable path does not match its reservation"));
         }
-        output.verify(&self.dir)?;
+        self.verify_owned_builder_inputs()?;
+        if self.builder_inputs.as_ref().is_some_and(|inputs| inputs.pending.is_some()) {
+            return Err(io::Error::other("builder did not finish its held inputs"));
+        }
+        output.verify_at(&self.dir, Path::new(OUTPUT))?;
+        if output.observation != manifest.committed_builder_output {
+            return Err(io::Error::other("artifact manifest does not match the held builder observation"));
+        }
         if !self.recorded_cache_receipt {
             match fs::remove_file(self.descriptor.join(CACHE_RECEIPT)) {
                 Ok(()) => {}
@@ -309,12 +471,14 @@ impl StagedArtifactGeneration {
             }
         }
         let bytes = serde_json::to_vec_pretty(manifest).map_err(io::Error::other)?;
-        write_new(&self.descriptor.join(MANIFEST), &bytes)?;
+        let manifest = write_held_new(&self.descriptor.join(MANIFEST), &bytes)?;
         let pointer = self.parent_descriptor.join(self.name.with_extension("manifest"));
-        let mut pending = OpenOptions::new().write(true).create_new(true).mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW).open(&pointer)?;
+        let file = open_new(&pointer)?;
+        // Arm rollback immediately after successful exclusive creation, even
+        // when writing or reading metadata subsequently fails.
         self.pending_pointer = Some(pointer);
-        pending.write_all(&bytes)?;
+        let pointer = fill_held(file, &bytes)?;
+        self.publication = Some(HeldPublication { manifest, pointer });
         Ok(PreparedArtifactGeneration(self, output))
     }
 }
@@ -334,7 +498,13 @@ impl PreparedArtifactGeneration {
         }
         let generation_path = stage.output_dir().join(MANIFEST);
         let pointer = stage.pending_pointer.as_ref().expect("prepared generation pointer");
-        self.1.verify(&stage.dir)?;
+        stage.verify_owned_builder_inputs()?;
+        let publication = stage.publication.as_ref().expect("held publication files");
+        publication.manifest.verify_at(&stage.dir, Path::new(MANIFEST))
+            .map_err(|error| io::Error::other(format!("prepared generation manifest changed: {error}")))?;
+        publication.pointer.verify_at(&stage.parent, &stage.name.with_extension("manifest"))
+            .map_err(|error| io::Error::other(format!("prepared generation pointer changed: {error}")))?;
+        self.1.verify_at(&stage.dir, Path::new(OUTPUT))?;
         fs::rename(pointer, stage.parent_descriptor.join(MANIFEST))?;
         // No operations that can fail after visibility.
         stage.published = true;
@@ -392,6 +562,24 @@ fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .custom_flags(libc::O_NOFOLLOW).open(path)?.write_all(bytes)
 }
 
+fn open_new(path: &Path) -> io::Result<File> {
+    OpenOptions::new().read(true).write(true).create_new(true).mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW).open(path)
+}
+
+fn write_held_new(path: &Path, bytes: &[u8]) -> io::Result<StagedOutput> {
+    fill_held(open_new(path)?, bytes)
+}
+
+fn fill_held(mut file: File, bytes: &[u8]) -> io::Result<StagedOutput> {
+    file.write_all(bytes)?;
+    let identity = OutputIdentity::from_metadata(&file.metadata()?);
+    if identity.uid != owner() || identity.links != 1 || identity.size != bytes.len() as u64 {
+        return Err(io::Error::other("written file lost generation custody"));
+    }
+    Ok(StagedOutput { file, identity, observation: None })
+}
+
 fn owner() -> u32 {
     // SAFETY: the effective UID syscall takes no argument.
     unsafe { libc::geteuid() }
@@ -445,7 +633,109 @@ mod tests {
             executable: stage.output_dir().join(OUTPUT),
             source_observations: Vec::new(),
             comptime: None,
+            committed_builder_output: None,
         }
+    }
+
+    #[test]
+    fn publication_refuses_either_changed_manifest_without_advancing_selection() {
+        let scratch = Scratch::new();
+        let first = StagedArtifactGeneration::create(&scratch.0).unwrap();
+        let before = manifest(&first, "before");
+        fs::write(&before.executable, b"original").unwrap();
+        let baseline = first.prepare(&before).unwrap().publish().unwrap();
+        let current = scratch.0.join(MANIFEST);
+        let previous = fs::read(&current).unwrap();
+        for pointer in [false, true] {
+            let candidate = StagedArtifactGeneration::create(&scratch.0).unwrap();
+            let next = manifest(&candidate, "candidate");
+            fs::write(&next.executable, b"candidate").unwrap();
+            let manifest_path = candidate.output_dir().join(MANIFEST);
+            let pointer_path = scratch.0.join(candidate.name.with_extension("manifest"));
+            let dir = candidate.output_dir();
+            let prepared = candidate.prepare(&next).unwrap();
+            if pointer {
+                let bytes = fs::read(&pointer_path).unwrap();
+                let replacement = scratch.0.join("replacement");
+                fs::write(&replacement, bytes).unwrap();
+                fs::rename(replacement, &pointer_path).unwrap();
+            } else {
+                // Preserve the inode and file length; the change still invalidates custody.
+                let mut file = OpenOptions::new().write(true).open(&manifest_path).unwrap();
+                file.write_all(b"x").unwrap();
+            }
+            let error = prepared.publish().unwrap_err();
+            assert!(error.to_string().contains(if pointer { "prepared generation pointer changed" }
+                else { "prepared generation manifest changed" }), "{error}");
+            assert_eq!(fs::read(&current).unwrap(), previous);
+            assert_eq!(SelectedArtifactGeneration::open(&scratch.0).unwrap().unwrap().manifest_path(), baseline);
+            assert!(!dir.exists());
+            assert!(!pointer_path.exists());
+        }
+        let next = StagedArtifactGeneration::create(&scratch.0).unwrap();
+        let after = manifest(&next, "after");
+        fs::write(&after.executable, b"recovered").unwrap();
+        let recovered = next.prepare(&after).unwrap().publish().unwrap();
+        assert_eq!(SelectedArtifactGeneration::open(&scratch.0).unwrap().unwrap().manifest_path(), recovered);
+        assert_eq!(fs::read(before.executable).unwrap(), b"original");
+    }
+
+    #[test]
+    fn shared_run_lease_blocks_exclusive_writer_for_selected_generation_only() {
+        let scratch = Scratch::new();
+        let initial = StagedArtifactGeneration::create(&scratch.0).unwrap();
+        let first = manifest(&initial, "legacy");
+        fs::write(&first.executable, b"one").unwrap();
+        initial.prepare(&first).unwrap().publish().unwrap();
+        let selected = SelectedArtifactGeneration::open(&scratch.0).unwrap().unwrap();
+
+        let a = selected.hold_for_run().unwrap();
+        let b = selected.hold_for_run().unwrap();
+        let contender = GitDirectory::open_absolute(a.manifest_path().parent().unwrap()).unwrap();
+        assert!(matches!(contender.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+        drop(a);
+        assert!(matches!(contender.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+
+        let next = StagedArtifactGeneration::create(&scratch.0).unwrap();
+        let candidate = manifest(&next, "next");
+        fs::write(&candidate.executable, b"two").unwrap();
+        let next_path = next.prepare(&candidate).unwrap().publish().unwrap();
+        assert_ne!(b.manifest_path(), next_path);
+        assert!(matches!(contender.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+        drop(b);
+        contender.try_lock().unwrap();
+    }
+
+    #[test]
+    fn committed_run_observation_rejects_foreign_receipt_and_late_mutation() {
+        let scratch = Scratch::new();
+        let initial = StagedArtifactGeneration::create(&scratch.0).unwrap();
+        let mut first = manifest(&initial, "valid");
+        fs::write(&first.executable, b"stable").unwrap();
+        let mut output = initial.capture_output().unwrap();
+        first.committed_builder_output = Some(output.committed_observation().unwrap());
+        let previous = initial.prepare_with_output(&first, output).unwrap().publish().unwrap();
+        SelectedArtifactGeneration::open(&scratch.0).unwrap().unwrap().verify_committed_builder_output().unwrap();
+
+        let invalid = StagedArtifactGeneration::create(&scratch.0).unwrap();
+        let mut forged = manifest(&invalid, "foreign");
+        fs::write(&forged.executable, b"forged").unwrap();
+        let mut output = invalid.capture_output().unwrap();
+        output.committed_observation().unwrap();
+        forged.committed_builder_output = first.committed_builder_output.clone();
+        assert!(invalid.prepare_with_output(&forged, output).is_err());
+
+        let pending = StagedArtifactGeneration::create(&scratch.0).unwrap();
+        let mut stale = manifest(&pending, "late-edit");
+        fs::write(&stale.executable, b"before").unwrap();
+        let mut output = pending.capture_output().unwrap();
+        stale.committed_builder_output = Some(output.committed_observation().unwrap());
+        let prepared = pending.prepare_with_output(&stale, output).unwrap();
+        fs::write(&stale.executable, b"edited").unwrap();
+        assert!(prepared.publish().is_err());
+        let selected = SelectedArtifactGeneration::open(&scratch.0).unwrap().unwrap();
+        assert_eq!(selected.manifest_path(), previous);
+        selected.verify_committed_builder_output().unwrap();
     }
 
     #[test]

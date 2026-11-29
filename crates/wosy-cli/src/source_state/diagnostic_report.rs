@@ -677,6 +677,9 @@ fn matches_ordinary_builder(
         recomputed.manifest.identity.compiler_identity = expected_artifact_compiler_identity(Some(observation));
         recomputed.manifest.comptime = Some(observation.clone());
     }
+    // The execution-owned generation verifies this observation against
+    // its held inode at preparation/publication. It is not a source input.
+    recomputed.manifest.committed_builder_output.clone_from(&ordinary.manifest.committed_builder_output);
     Ok(recomputed.manifest == ordinary.manifest && recomputed.builder == ordinary.builder)
 }
 
@@ -713,7 +716,7 @@ fn bind_builder_inputs(
 fn prepare_comptime_builder_inputs(
     source: AcknowledgedSourceGeneration, observed: Option<ObservedBuilderBasis>, target: &str, profile: &str,
     output: &Path, observation: wosy_project::ArtifactComptimeObservation,
-    ready: wosy_daemon::SelectedComptimeContinuation<'_>, deadline: Instant, tool_elapsed: Duration,
+    mut ready: wosy_daemon::SelectedComptimeContinuation<'_>, deadline: Instant, tool_elapsed: Duration,
 ) -> Result<Option<SelectedPairOrdinaryInputs>> {
     require_diagnostic_time(deadline)?;
     let observed = observed.ok_or("selected comptime artifact has no live builder inputs")?;
@@ -748,7 +751,8 @@ fn prepare_comptime_builder_inputs(
     } else {
         serde_json::to_vec(&(
             source.selection().project.as_str(), source.selection().target.as_str(), source.selection().root.0,
-            ready.compiler_image().0, &inputs.manifest.identity, &inputs.manifest.comptime,
+            ready.compiler_image().0, &inputs.manifest.identity,
+            inputs.manifest.comptime.as_ref().map(|item| item.semantic_observation()),
         )).ok().map(|material| {
             blake3::Hash::from(blake3::derive_key("Wosy ordinary compiler with freshly executed comptime v1", &material))
         })
@@ -767,7 +771,7 @@ fn prepare_comptime_builder_inputs(
             }
             previous.configuration_identity.clear();
             expected.configuration_identity.clear();
-        } else if prior != current {
+        } else if prior.semantic_observation() != current.semantic_observation() {
             return None;
         }
         expected.llvm_input_identity.clone_from(&previous.llvm_input_identity);
@@ -776,6 +780,7 @@ fn prepare_comptime_builder_inputs(
         Some((bytes, expected.llvm_input_identity))
     });
     if !ready.is_live() { return Ok(None); }
+    let ready_observations = ready.take_observed_evaluators();
     let reused = retained.is_some();
     let (partition, digest) = if let Some(retained) = retained {
         retained
@@ -787,6 +792,8 @@ fn prepare_comptime_builder_inputs(
         (bytes, digest)
     };
     require_diagnostic_time(deadline)?;
+    inputs.manifest.comptime.as_mut().expect("selected comptime observation")
+        .observed_evaluators = ready_observations;
     let verified = crate::artifact_inputs::VerifiedCompilerPartition::issued(source.clone(), profile, digest.clone(), key);
     inputs.manifest.identity.llvm_input_identity = digest;
     Ok(Some(SelectedPairOrdinaryInputs { source, result_root, inputs, partition, runtime,
@@ -845,7 +852,7 @@ impl SqliteSourceState {
         let observation = wosy_project::ArtifactComptimeObservation {
             source_root: ready.source_root().0, result_root: ready.result_root().identity().0,
             configuration_inputs: owner.configuration_inputs().0, site: plan.id().to_owned(),
-            watches: watches.watches().to_vec(), additional_sites: Vec::new(),
+            watches: watches.watches().to_vec(), additional_sites: Vec::new(), observed_evaluators: Vec::new(),
         };
         prepare_comptime_builder_inputs(source, current.builder, plan.target(), plan.profile(), output, observation, ready, deadline, tool_elapsed)
     }
@@ -889,7 +896,7 @@ impl SqliteSourceState {
         }
         let observation = ArtifactComptimeObservation {
             source_root: ready.source_root().0, result_root: ready.result_root().identity().0, configuration_inputs,
-            site: plan.id().to_owned(), watches: execution.observed().watches().to_vec(), additional_sites: Vec::new(),
+            site: plan.id().to_owned(), watches: execution.observed().watches().to_vec(), additional_sites: Vec::new(), observed_evaluators: Vec::new(),
         };
         if !observation.matches_current(&self.project, plan.target(), plan.profile())
             || !current.captured.is_current(self)? || owner.plan().is_none()
@@ -965,7 +972,7 @@ impl SqliteSourceState {
         let first = watches.next().ok_or("selected comptime batch has no site")?;
         let observation = ArtifactComptimeObservation {
             source_root: ready.source_root().0, result_root: ready.result_root().identity().0, configuration_inputs,
-            site: first.site, watches: first.watches, additional_sites: watches.collect(),
+            site: first.site, watches: first.watches, additional_sites: watches.collect(), observed_evaluators: Vec::new(),
         };
         if !observation.matches_current(&self.project, plan.target(), plan.profile())
             || !current.captured.is_current(self)? || owner.plan().is_none()

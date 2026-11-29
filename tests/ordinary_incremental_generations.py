@@ -29,15 +29,24 @@ started = time.perf_counter_ns()
 subprocess.run(["clang", "-x", "ir", partition, runtime, "-o", output_dir + "/main"], check=True)
 with open("builder-ms", "a", encoding="utf-8") as ledger:
     print((time.perf_counter_ns() - started) / 1e6, file=ledger)
+if Path("mutate-staged-runtime").exists():
+    with Path(runtime).open("ab") as changed:
+        changed.write(b"\\n; changed after linker returned\\n")
+
 '''
 
 RUNNER_HOLD = '''from pathlib import Path
 import time
 
+if Path("audit-run-dispatch").exists():
+    with Path("run-dispatch").open("a") as ledger:
+        print(manifest["executable"], file=ledger)
 if Path("hold-runner").exists():
     Path("runner-captured").write_text(manifest["executable"])
     deadline = time.monotonic() + 10
     while not Path("release-runner").exists():
+        if Path("cancel-runner").exists():
+            sys.exit(80)
         if time.monotonic() >= deadline:
             sys.exit(79)
         time.sleep(.01)
@@ -97,20 +106,35 @@ def partition(manifest):
 def has_receipt(manifest):
     return Path(manifest["executable"]).with_name("compiler-partition-v1").is_file()
 
+def no_evaluator_pack(manifest):
+    executable = Path(manifest["executable"])
+    if manifest.get("comptime") is not None or executable.with_name("evaluator-modules-v1").exists():
+        raise RuntimeError("ordinary Build published optional evaluator storage")
+
+
 def expect_cold(root, profile="dev"):
     message, elapsed = command(root, "build", profile)
     assert f"local Unix socket for app:{profile} in an owned compiler process" in message, message
     assert "reused compiler LLVM" not in message and has_receipt(current(root, profile)), message
+    no_evaluator_pack(current(root, profile))
     return message, elapsed
 
 def expect_warm(root, profile="dev"):
     message, elapsed = command(root, "build", profile)
     assert "reused compiler LLVM" in message and "owned compiler process" not in message, message
     assert has_receipt(current(root, profile))
+    no_evaluator_pack(current(root, profile))
     return elapsed
 
 def verify_lifecycle(path):
     setup(path)
+    command(path, "build", opted=False)
+    command(path, "run", opted=False)
+    default_manifest = pointer(path).parent.parent / "artifact-manifest.json"
+    default = json.loads(default_manifest.read_bytes())
+    no_evaluator_pack(default)
+    assert "committed_builder_output" not in default
+    assert not pointer(path).exists()
     expect_cold(path)
     a = generation(path)
     old = current(path)
@@ -119,29 +143,83 @@ def verify_lifecycle(path):
     expect_warm(path)
     assert generation(path) == a and current(path)["executable"] != str(old_path)
 
-    # A distinct runner process gets the prior immutable generation path.
-    # The next Build publishes while that reader is still using the older one.
-    (path / "hold-runner").touch()
-    held = current(path)
-    runner = subprocess.Popen([COMPILER, "run", "app"], cwd=path, env=OPT_IN_ENV,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    try:
-        deadline = time.monotonic() + 10
-        while not (path / "runner-captured").exists():
-            assert runner.poll() is None, runner.communicate()
-            assert time.monotonic() < deadline, "runner never reached its captured path"
-            time.sleep(.01)
-        expect_warm(path)
-        assert current(path)["executable"] != held["executable"]
-        (path / "release-runner").touch()
-        _, stderr = runner.communicate(timeout=10)
-        assert runner.returncode == 0, stderr
-        assert (path / "runner-captured").read_text() == held["executable"]
-    finally:
-        if runner.poll() is None:
-            runner.kill()
-            runner.wait()
-        (path / "hold-runner").unlink()
+    # Restart sees the actual committed builder bytes, not merely a still
+    # readable manifest and executable pathname. Reject before runner launch,
+    # then recover through the normal compiler-LLVM-only warm path.
+    receipt = current(path)["committed_builder_output"]
+    damaged_path = Path(current(path)["executable"])
+    damaged_bytes = damaged_path.read_bytes()
+    assert receipt["bytes"] == len(damaged_bytes) and len(receipt["digest"]) == 32
+    damaged_path.write_bytes(bytes([damaged_bytes[0] ^ 1]) + damaged_bytes[1:])
+    (path / "audit-run-dispatch").touch()
+    blocked, _ = command(path, "run", status=1)
+    assert "selected artifact output verification failed" in blocked, blocked
+    assert not (path / "run-dispatch").exists()
+    expect_warm(path)
+    command(path, "run")
+    assert (path / "run-dispatch").read_text().strip() == current(path)["executable"]
+    assert old_path.read_bytes() == old_bytes
+    (path / "audit-run-dispatch").unlink()
+
+    # Emulate a restart with a readable current pointer but an incomplete
+    # generation (lost manifest). Run refuses instead of selecting default
+    # or a prior generation; a real Build regenerates from live input.
+    incomplete = current(path)
+    untouched = Path(incomplete["executable"])
+    digest = hashlib.sha256(untouched.read_bytes()).digest()
+    untouched.with_name("artifact-manifest.json").unlink()
+    blocked, _ = command(path, "run", status=1)
+    if "current artifact generation manifest is missing" not in blocked:
+        raise RuntimeError(blocked)
+    if current(path)["executable"] != str(untouched):
+        raise RuntimeError("Run advanced incomplete selected generation")
+    expect_cold(path)
+    command(path, "run")
+    expect_warm(path)
+    if generation(path) != a or hashlib.sha256(untouched.read_bytes()).digest() != digest:
+        raise RuntimeError("recovery changed live source or rewrote previous binary")
+
+    # A sibling builder can select a new generation while the exact
+    # generation handed to Run excludes an exclusive participant.
+    # Normal runner exit and controlled cancellation both release it.
+    for cancel in (False, True):
+        (path / "hold-runner").touch()
+        held = current(path)
+        lease_path = Path(held["executable"]).parent
+        lease_probe = os.open(lease_path, os.O_RDONLY | os.O_DIRECTORY)
+        runner = subprocess.Popen([COMPILER, "run", "app"], cwd=path, env=OPT_IN_ENV,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+        def assert_generation_is_held():
+            try:
+                fcntl.flock(lease_probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return
+            raise RuntimeError("selected runner generation was not reserved")
+
+        try:
+            deadline = time.monotonic() + 10
+            while not (path / "runner-captured").exists():
+                assert runner.poll() is None, runner.communicate()
+                assert time.monotonic() < deadline, "runner never reached its captured path"
+                time.sleep(.01)
+            assert_generation_is_held()
+            expect_warm(path)
+            assert current(path)["executable"] != held["executable"]
+            assert_generation_is_held()
+            (path / ("cancel-runner" if cancel else "release-runner")).touch()
+            _, stderr = runner.communicate(timeout=10)
+            assert runner.returncode == (80 if cancel else 0), stderr
+            assert (path / "runner-captured").read_text() == held["executable"]
+            fcntl.flock(lease_probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            assert Path(held["executable"]).is_file()
+        finally:
+            if runner.poll() is None:
+                runner.kill()
+                runner.communicate(timeout=12)
+            os.close(lease_probe)
+            for marker in ("hold-runner", "runner-captured", "release-runner", "cancel-runner"):
+                (path / marker).unlink(missing_ok=True)
 
     expect_cold(path, "verify")
     expect_warm(path, "verify")
@@ -158,6 +236,21 @@ def verify_lifecycle(path):
     assert "72" in aborted, aborted
     assert pointer(path).read_bytes() == before and set(pointer(path).parent.iterdir()) == before_entries
     (path / "fail-builder").unlink()
+    command(path, "run")
+
+    # The configured linker returns success and leaves an executable,
+    # then changes the direct ABI input. A successful exit cannot promote
+    # that output, even though the old compiler receipt is still warm.
+    before_runtime_edit = current(path)
+    prior_digest = hashlib.sha256(Path(before_runtime_edit["executable"]).read_bytes()).hexdigest()
+    calls = len((path / "builder-ms").read_text().splitlines())
+    (path / "mutate-staged-runtime").touch()
+    invalid, _ = command(path, "build", status=1)
+    assert "staged builder input runtime.ll changed" in invalid, invalid
+    assert len((path / "builder-ms").read_text().splitlines()) == calls + 1
+    assert pointer(path).read_bytes() == before and set(pointer(path).parent.iterdir()) == before_entries
+    assert hashlib.sha256(Path(before_runtime_edit["executable"]).read_bytes()).hexdigest() == prior_digest
+    (path / "mutate-staged-runtime").unlink()
     command(path, "run")
 
     # Another cooperating OS process holds source-store custody. Both the
@@ -246,7 +339,7 @@ def verify_lifecycle(path):
     command(path, "run")
     print(json.dumps({"package_lifecycle": "pass", "generations": [a[1], b[1], c[1], d[1], e[1]],
         "pinned_runner": "pass", "partial_output_rollback": "pass", "busy_custody_fallback": "pass",
-        "recovery_fresh_child": "pass", "builder_invocations_completed": len((path / "builder-ms").read_text().splitlines())}))
+        "recovery_fresh_child": "pass", "incomplete_generation_recovery": "pass", "builder_invocations_completed": len((path / "builder-ms").read_text().splitlines())}))
 
 def measure(root, count):
     rows = []

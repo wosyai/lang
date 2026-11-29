@@ -287,6 +287,7 @@ pub(super) struct PairDecodedResults {
     pub members: NodeId,
     pub values: Vec<wosy_compiler::ScalarExpression>,
     pub modules: Vec<NodeId>,
+    pub observed_evaluators: Vec<wosy_project::ObservedArtifactEvaluator>,
 }
 
 #[cfg(target_os = "linux")]
@@ -294,7 +295,7 @@ pub(super) fn decode_ordered_closed_result(
     plan: &super::RootedOrderedComptime, evaluator: &wosy_compiler::OrderedClosedWasip1Site,
     config: NodeId, generation: i64, seal: &wosy_project::packages::PreparedComptimeExecutionSeal,
     executed: &wosy_project::packages::OwnedLocalComptimeExecution,
-) -> Result<(wosy_protocol::ComptimeResult, wosy_compiler::ScalarExpression)> {
+) -> Result<(wosy_protocol::ComptimeResult, wosy_compiler::ScalarExpression, wosy_project::ObservedArtifactEvaluator)> {
     use wosy_project::packages::WatchRoot;
     use wosy_protocol::{ComptimeInputs, ComptimeValue, ComptimeWatchIdentity};
     let attempt = executed.attempt();
@@ -344,10 +345,27 @@ pub(super) fn decode_ordered_closed_result(
         permissions: comptime_digest("Wosy empty comptime permissions v1", &())?,
         watches,
     }.key()?;
-    let result = key.identify_result(
-        comptime_digest("Wosy resolved comptime scalar type v1", &type_name)?, &ComptimeValue::Scalar(value),
-    )?;
-    Ok((result, decoded))
+    let resolved_type = comptime_digest("Wosy resolved comptime scalar type v1", &type_name)?;
+    let result = key.identify_result(resolved_type, &ComptimeValue::Scalar(value.clone()))?;
+    Ok((result, decoded, evaluator_observation(key, result, receipt, evaluator.id(), resolved_type, value)))
+}
+
+#[cfg(target_os = "linux")]
+fn evaluator_observation(
+    key: wosy_protocol::ComptimeKey, result: wosy_protocol::ComptimeResult,
+    receipt: &wosy_project::packages::OwnedStagedComptimePair,
+    site: &str, resolved_type: NodeId, value: wosy_protocol::ComptimeScalarValue,
+) -> wosy_project::ObservedArtifactEvaluator {
+    wosy_project::ObservedArtifactEvaluator {
+        key: key.identity().0,
+        result: result.identity().0,
+        fragment_ir: *receipt.ir().as_bytes(),
+        module: *receipt.module().as_bytes(),
+        terminal: *blake3::hash(receipt.runner().stdout()).as_bytes(),
+        typed_scalar: Some(wosy_project::ObservedArtifactTypedScalar {
+            site: site.to_owned(), resolved_type: resolved_type.0, value,
+        }),
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -477,6 +495,7 @@ fn decode_owned_concrete_results(
     let mut results = Vec::with_capacity(executions.len());
     let mut values = Vec::with_capacity(executions.len());
     let mut modules = Vec::with_capacity(executions.len());
+    let mut observed_evaluators = Vec::with_capacity(executions.len());
     for ((expected, evaluator), receipt) in expected.iter().zip(evaluators).zip(executions) {
         if expected.fragment_ir.0 != *receipt.ir().as_bytes()
             || !matches_owned_comptime_tool(observed.project(), receipt.builder(), &builder.command, &builder.args, 3)
@@ -495,16 +514,17 @@ fn decode_owned_concrete_results(
             builder: builder_id, runner: runner_id, toolchain, params: no_parameters, permissions: no_permissions,
             watches: watches.clone(),
         }.key()?;
-        results.push(key.identify_result(
-            comptime_digest("Wosy resolved comptime scalar type v1", &type_name)?, &ComptimeValue::Scalar(value),
-        )?);
+        let resolved_type = comptime_digest("Wosy resolved comptime scalar type v1", &type_name)?;
+        let result = key.identify_result(resolved_type, &ComptimeValue::Scalar(value.clone()))?;
+        observed_evaluators.push(evaluator_observation(key, result, receipt, selected.id, resolved_type, value));
+        results.push(result);
         values.push(decoded);
         modules.push(NodeId(*receipt.module().as_bytes()));
     }
     let (root, members) = ComptimeResultRoot::identify_with_members(
         selected.root, selected.target, selected.profile, results,
     )?;
-    Ok(PairDecodedResults { root, members, values, modules })
+    Ok(PairDecodedResults { root, members, values, modules, observed_evaluators })
 }
 
 impl PreparedPendingPairCallGraphComptime {
