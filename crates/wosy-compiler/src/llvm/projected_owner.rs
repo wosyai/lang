@@ -137,7 +137,7 @@ pub(super) struct ProjectedOwnerEmitter<'ctx> {
     vacant: BTreeSet<(ReferenceBindingId, ScalarStructFieldId)>,
     fields: BTreeMap<(ReferenceBindingId, ScalarStructFieldId), ProjectedPairSlot<'ctx>>,
     bindings: BTreeSet<(usize, usize, usize)>,
-    indexed_reads: BTreeSet<usize>,
+    indexed_accesses: BTreeSet<usize>,
     indexed_borrows: BTreeSet<usize>,
     indexed_installs: BTreeSet<usize>,
     replacements: BTreeSet<usize>,
@@ -154,14 +154,14 @@ impl<'ctx> ProjectedOwnerEmitter<'ctx> {
             Some((*rhs, (field.clone(), source.clone())))
         }).collect();
         Self { plan, literal_members, generated: BTreeMap::new(), children: BTreeMap::new(), vacant: BTreeSet::new(), fields: BTreeMap::new(), bindings: BTreeSet::new(),
-            indexed_reads: BTreeSet::new(), indexed_borrows: BTreeSet::new(), indexed_installs: BTreeSet::new(), replacements: BTreeSet::new(), accesses: BTreeSet::new(), borrows: BTreeSet::new(), released: false, returned: false }
+            indexed_accesses: BTreeSet::new(), indexed_borrows: BTreeSet::new(), indexed_installs: BTreeSet::new(), replacements: BTreeSet::new(), accesses: BTreeSet::new(), borrows: BTreeSet::new(), released: false, returned: false }
     }
 
     pub(super) fn finish(self) -> Result<(), String> {
         if !self.released || self.returned != self.plan.returning.is_some() || !self.generated.is_empty() || !self.fields.is_empty() || !self.vacant.is_empty()
             || self.bindings.len() != self.plan.bindings.len()
             || !self.children.is_empty() || self.indexed_installs.len() != self.plan.indexed_installs.len()
-            || self.indexed_reads.len() != self.plan.indexed_reads.len()
+            || self.indexed_accesses.len() != self.plan.indexed_accesses.len()
             || self.indexed_borrows.len() != self.plan.indexed_borrows.len()
             || self.replacements.len() != self.plan.replacements.len()
             || self.accesses.len() != self.plan.accesses.len() || self.borrows.len() != self.plan.borrows.len()
@@ -548,13 +548,13 @@ pub(super) fn capture_indexed_address<'ctx>(
     let Some(ordinal) = nodes.expression_ordinal(expression) else { return Ok(None); };
     let Some(borrow) = frame.plan.indexed_borrows.get(&ordinal) else { return Ok(None); };
     let ScalarExpression::CheckedAddress {
-        mutability: crate::scalar::ScalarReferenceMutability::Shared,
+        mutability,
         place: place @ crate::ScalarPlace::Field { base, field: ScalarFieldReference::Resolved(field), .. },
         ..
     } = expression else { return Err("indexed child borrow lost its checked address".into()); };
     let crate::ScalarPlace::Index { base, index, .. } = base.as_ref()
         else { return Err("indexed child borrow lost its checked row".into()); };
-    if nodes.place_ordinal(place) != Some(borrow.place)
+    if *mutability != borrow.mode || nodes.place_ordinal(place) != Some(borrow.place)
         || *field != borrow.field || nodes.expression_ordinal(index) != Some(borrow.selector)
         || !matches!(index.as_ref(), ScalarExpression::Integer { value, .. }
             if u64::try_from(value).ok() == Some(borrow.row))
@@ -578,7 +578,7 @@ pub(super) fn capture_index<'ctx>(
     let Some(frame) = state.projected_owner.as_mut() else { return Ok(None); };
     let nodes = state.body_call_nodes.ok_or("projected index lacks canonical nodes")?;
     let Some(ordinal) = nodes.place_ordinal(place) else { return Ok(None); };
-    if let Some(read) = frame.plan.indexed_reads.get(&ordinal) {
+    if let Some(read) = frame.plan.indexed_accesses.get(&ordinal) {
         let crate::ScalarPlace::Index { base, index, .. } = place else {
             return Err("indexed loan read lost its exact selector".into());
         };
@@ -589,7 +589,7 @@ pub(super) fn capture_index<'ctx>(
             .ok_or("indexed loan read did not preserve its issuance")?;
         if !frame.indexed_borrows.contains(&read.address) || element != &borrow.element
             || nodes.expression_ordinal(pointer) != Some(read.handle) || nodes.expression_ordinal(index) != Some(read.selector)
-            || nodes.lexical_expression_binding(pointer) != Some(&borrow.handle) || !frame.indexed_reads.insert(ordinal)
+            || nodes.lexical_expression_binding(pointer) != Some(&borrow.handle) || !frame.indexed_accesses.insert(ordinal)
         { return Err("indexed loan read does not match its checked occurrence".into()); }
         let pair = frame.children.get(&borrow.owner)
             .and_then(|children| children.get(&(borrow.row, borrow.field.clone())))

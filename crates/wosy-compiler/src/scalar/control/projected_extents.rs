@@ -102,10 +102,11 @@ pub(crate) struct EmittableIndexedOwnerBorrow {
     pub(crate) row: u64,
     pub(crate) place: usize,
     pub(crate) selector: usize,
+    pub(crate) mode: crate::scalar::ScalarReferenceMutability,
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct EmittableIndexedOwnerRead {
+pub(crate) struct EmittableIndexedOwnerAccess {
     pub(crate) address: usize,
     pub(crate) handle: usize,
     pub(crate) selector: usize,
@@ -115,7 +116,7 @@ pub(crate) struct EmittableIndexedOwnerRead {
 #[derive(Default)]
 struct IndexedLoans {
     borrows: HashMap<usize, EmittableIndexedOwnerBorrow>,
-    reads: HashMap<usize, EmittableIndexedOwnerRead>,
+    reads: HashMap<usize, EmittableIndexedOwnerAccess>,
     issuances: BTreeMap<CfgPointId, usize>,
     uses: BTreeMap<CfgPointId, CfgPointId>,
     region: BTreeMap<CfgPointId, BTreeSet<CfgPointId>>,
@@ -139,7 +140,7 @@ pub(crate) type ProjectedFieldLane = (ReferenceBindingId, ScalarStructFieldId);
 pub(crate) struct ClosedProjectedOwner {
     pub(crate) bindings: HashMap<(usize, usize, usize), Vec<EmittableProjectedBindingEvent>>,
     pub(crate) indexed_borrows: HashMap<usize, EmittableIndexedOwnerBorrow>,
-    pub(crate) indexed_reads: HashMap<usize, EmittableIndexedOwnerRead>,
+    pub(crate) indexed_accesses: HashMap<usize, EmittableIndexedOwnerAccess>,
     pub(crate) indexed_installs: HashMap<usize, EmittableIndexedOwnerInstall>,
     pub(crate) replacements: HashMap<usize, EmittableProjectedReplacement>,
     pub(crate) accesses: HashMap<usize, EmittableProjectedAccess>,
@@ -517,29 +518,37 @@ impl<'a> ProjectedExtents<'a> {
             let [bind] = point.successors.as_slice() else { return None; };
             let K::Borrow { place, loan } = &point.kind else { return None; };
             let K::Bind { binding } = &self.cfg.points.get(bind.0)?.kind else { return None; };
-            if place.binding != receipt.owner || loan.mode != crate::scalar::ScalarReferenceMutability::Shared
+            if place.binding != receipt.owner || loan.mode != receipt.mode
                 || self.initialized.get(bind).copied().flatten() != Some(issue)
                 || !handles.insert(binding)
                 || origins.insert(receipt.origin, (issue, receipt, binding)).is_some()
                 || loans.issuances.insert(issue, receipt.address.0).is_some()
                 || loans.borrows.insert(receipt.address.0, EmittableIndexedOwnerBorrow {
                     owner: receipt.owner.clone(), field: receipt.field.clone(), element: receipt.element.clone(),
-                    handle: binding.clone(), row: receipt.row, place: receipt.issuance.0, selector: receipt.selector.0,
+                    handle: binding.clone(), row: receipt.row, place: receipt.issuance.0, selector: receipt.selector.0, mode: receipt.mode,
                 }).is_some()
             { return None; }
         }
-        for (&point, read) in &self.facts.indexed_owner_reads {
+        for (&point, read) in &self.facts.indexed_owner_accesses {
             let candidate = self.cfg.points.get(point.0)?;
-            let Some(possible) = candidate.possible_origins.as_ref() else { continue; };
+            let pointer = match (&candidate.kind, read.write) {
+                (K::ReadPlace { pointer_point: Some(pointer), reads_origin: false, .. }, false)
+                | (K::AssignThrough { pointer_point: pointer, .. }, true) => *pointer,
+                _ => return None,
+            };
+            let holder = self.cfg.points.get(pointer.0)?;
+            let possible = if read.write { holder.possible_origins.as_ref() }
+                else { candidate.possible_origins.as_ref().filter(|origins| !origins.is_empty())
+                    .or(holder.possible_origins.as_ref()) };
+            let Some(possible) = possible else { continue; };
             let mut from_indexed = possible.iter().filter_map(|origin| origins.get(origin));
             let Some(&(issue, receipt, handle)) = from_indexed.next() else { continue; };
-            if possible.len() != 1 { return None; }
-            let K::ReadPlace { pointer_point: Some(pointer), reads_origin: false, .. } = &candidate.kind else { return None; };
-            if !matches!(&self.cfg.points.get(pointer.0)?.kind, K::Read { binding } if binding == handle)
-                || self.facts.evaluations.get(&read.handle) != Some(pointer)
-                || !used_holders.insert(*pointer)
+            if possible.len() != 1 || (read.write && receipt.mode != crate::scalar::ScalarReferenceMutability::Mutable)
+                || !matches!(&holder.kind, K::Read { binding } if binding == handle)
+                || self.facts.evaluations.get(&read.handle) != Some(&pointer)
+                || !used_holders.insert(pointer)
                 || loans.uses.insert(point, issue).is_some()
-                || loans.reads.insert(read.access.0, EmittableIndexedOwnerRead {
+                || loans.reads.insert(read.access.0, EmittableIndexedOwnerAccess {
                     address: receipt.address.0, handle: read.handle.0, selector: read.selector.0, point,
                 }).is_some()
             { return None; }
@@ -842,7 +851,7 @@ impl<'a> ProjectedExtents<'a> {
                 K::ReturnOutput { .. } if returning.as_ref().is_some_and(|result| result.output == point.id) => {},
                 K::ReturnOutput { .. } if plain_scalar_tail.is_some_and(|(output, _)| output == point.id) => {},
                 K::Return if (returning.is_some() || plain_scalar_tail.is_some()) && point.successors.is_empty() => {},
-                K::Call { .. } | K::Borrow { .. } if typed_effects.contains(&point.id) => {},
+                K::Call { .. } | K::Borrow { .. } | K::AssignThrough { .. } if typed_effects.contains(&point.id) => {},
                 K::Call { .. } | K::AssignThrough { .. } | K::MoveThrough { .. }
                 | K::DeferredMoveThrough { .. } | K::DeferredArrayElement { .. }
                 | K::DeferredMove { .. } | K::Borrow { .. } | K::ReborrowThrough { .. }
@@ -853,7 +862,7 @@ impl<'a> ProjectedExtents<'a> {
             }
         }
         Some(ClosedProjectedOwner { bindings, indexed_installs, indexed_borrows: indexed_loans.borrows,
-            indexed_reads: indexed_loans.reads, replacements, accesses, borrows,
+            indexed_accesses: indexed_loans.reads, replacements, accesses, borrows,
             elements: lanes.clone(), releases, returning, recover_standard_origin, indexed_plain_releases, detached_releases, vacant_releases })
     }
 
@@ -991,6 +1000,12 @@ impl<'a> ProjectedExtents<'a> {
                 let loan = indexed_loans.borrows.get(&address)?;
                 if !live.owners.contains(&(&loan.owner, None))
                     || !live.children.get(&loan.owner).is_some_and(|children| children.contains(&(loan.row, &loan.field)))
+                    || live.indexed_loans.iter().any(|issue| {
+                        let active = &indexed_loans.borrows[&indexed_loans.issuances[issue]];
+                        active.owner == loan.owner && active.row == loan.row && active.field == loan.field
+                            && (active.mode == crate::scalar::ScalarReferenceMutability::Mutable
+                                || loan.mode == crate::scalar::ScalarReferenceMutability::Mutable)
+                    })
                     || !live.indexed_loans.insert(point.id)
                 { return None; }
             }

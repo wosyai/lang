@@ -3954,7 +3954,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
         if !self.capture_call_points || !self.capture_projected_owners { return false; }
         let receipt = (|| {
             let CfgPointKind::Borrow { place, loan } = &self.cfg.points.get(point.0)?.kind else { return None; };
-            if loan.mode != ScalarReferenceMutability::Shared || loan.origin_place != *place
+            if loan.origin_place != *place
                 || (!self.proof_points.detached_projected_arrays.contains_key(&place.binding)
                     && !self.cfg.allocations.contains(&place.binding))
             { return None; }
@@ -3972,12 +3972,36 @@ impl<'a> ReferenceFlowBuilder<'a> {
             { return None; }
             Some(super::control::IndexedOwnerBorrow {
                 owner: place.binding.clone(), field: field.clone(), element: element.as_ref().clone(),
-                row, issuance, address, selector, origin,
+                row, issuance, address, selector, origin, mode: loan.mode,
             })
         })();
         let Some(receipt) = receipt else { return false; };
+        self.proof_points.indexed_owner_origins.insert(origin);
         self.proof_points.indexed_owner_borrows.insert(point, receipt);
         true
+    }
+
+    fn record_indexed_owner_access(
+        &mut self, point: CfgPointId, pointer: CfgPointId, access: OccurrenceOrdinal, write: bool,
+    ) -> bool {
+        if self.proof_points.indexed_owner_borrows.is_empty() { return false; }
+        let handle_place = self.place_ordinal(OccurrenceParent::Place(access), OccurrenceEdge::PlaceBase);
+        let handle = self.expression_ordinal(OccurrenceParent::Place(handle_place), OccurrenceEdge::DereferencePointer);
+        let selector = self.expression_ordinal(OccurrenceParent::Place(access), OccurrenceEdge::PlaceIndex);
+        let Some(CfgPointKind::Read { binding }) = self.cfg.points.get(pointer.0).map(|row| &row.kind)
+            else { return false; };
+        if !matches!(self.call_sites.prepared_plain_name(handle), Some(PlainNameIdentity::Lexical(actual)) if actual == binding)
+            || self.call_sites.structure.checked_types.expressions.get(&selector) != Some(&ScalarType::U64)
+        { return false; }
+        // Candidate only: the terminated-flow solver later proves actual
+        // reaching loan, custody, liveness and all uses of this handle.
+        let matches_issued = self.cfg.points.get(pointer.0).and_then(|point| point.possible_origins.as_ref())
+            .is_some_and(|origins| origins.iter().any(|origin| self.proof_points.indexed_owner_origins.contains(origin)));
+        if !matches_issued && write { return false; }
+        self.proof_points.indexed_owner_accesses.insert(point, super::control::IndexedOwnerAccess {
+            access, handle, selector, write,
+        });
+        matches_issued
     }
 
     fn record_indexed_owner_install(&mut self, point: CfgPointId, destination: OccurrenceOrdinal, rhs: CfgPointId, written: OccurrenceOrdinal) {
@@ -4335,18 +4359,16 @@ impl<'a> ReferenceFlowBuilder<'a> {
         }
         if let Some(access) = runtime_exclusive_read {
             let pointer = pointer_point.expect("typed runtime exclusive read pointer");
-            let site = self.local_runtime_exclusive_site(pointer, access).ok_or_else(||
-                self.missing_context(span, ReferenceAnalysisErrorReason::MissingDereferencedArrayExtent))?;
-            self.cfg.runtime_array_exclusive_sites.insert(point, site);
+            if let Some(site) = self.local_runtime_exclusive_site(pointer, access) {
+                self.cfg.runtime_array_exclusive_sites.insert(point, site);
+            } else if !self.record_indexed_owner_access(point, pointer, access, false) {
+                return Err(self.missing_context(span, ReferenceAnalysisErrorReason::MissingDereferencedArrayExtent));
+            }
         }
         if let Some((access, handle, field)) = runtime_read {
-            if !self.proof_points.indexed_owner_borrows.is_empty() && handle.is_some() && field.is_none() {
-                if let Some(root) = &canonical_root {
-                    let handle = self.expression_ordinal(OccurrenceParent::Place(root.ordinal), OccurrenceEdge::DereferencePointer);
-                    let selector = self.expression_ordinal(OccurrenceParent::Place(access), OccurrenceEdge::PlaceIndex);
-                    if self.call_sites.structure.checked_types.expressions.get(&selector) == Some(&ScalarType::U64) {
-                        self.proof_points.indexed_owner_reads.insert(point, super::control::IndexedOwnerRead { access, handle, selector });
-                    }
+            if handle.is_some() && field.is_none() {
+                if let Some(pointer) = pointer_point {
+                    self.record_indexed_owner_access(point, pointer, access, false);
                 }
             }
             self.cfg.runtime_array_read_sites.insert(point, RuntimeArrayReadSite {
@@ -7322,6 +7344,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         && self.local_runtime_exclusive_place(&target.place, slot.destination).is_some();
                     if let Some(site) = local.then(|| self.local_runtime_exclusive_site(pointer_point, slot.destination)).flatten() {
                         self.cfg.runtime_array_exclusive_sites.insert(install, site);
+                    } else if local && self.record_indexed_owner_access(install, pointer_point, slot.destination, true) {
+                        // Candidate for the full indexed loan proof; an
+                        // unsealed occurrence is rejected before lowering.
                     } else if let Some((prefix, field)) = (self.capture_private_runtime_reads && ordinary_store
                         && (!field_store || (block.terminated_items.get(item_index) == Some(&true)
                             && group.projected_outputs().len() == 0)))
@@ -20094,7 +20119,7 @@ fn build_function_reference_cfg(
             && aggregate::private_runtime_read_declaration(function);
         let sealed_indexed = (|| {
             if function.body.unsafe_context || !function.generic_parameters.is_empty()
-                || builder.proof_points.indexed_owner_reads.is_empty()
+                || builder.proof_points.indexed_owner_accesses.is_empty()
             { return None; }
             let mut fields = builder.proof_points.projected_array_accesses.values().map(|access| &access.field)
                 .chain(builder.proof_points.indexed_owner_installs.values().filter_map(|install|
@@ -20111,7 +20136,7 @@ fn build_function_reference_cfg(
             } else if aggregate::ordinary_value(&output.ty) {
                 extents.closed_plain_scalar_owner(&lanes, &BTreeSet::new())?
             } else { return None; };
-            Some(plan.indexed_reads.into_values().map(|read| read.point).collect::<HashSet<_>>())
+            Some(plan.indexed_accesses.into_values().map(|read| read.point).collect::<HashSet<_>>())
         })();
         let mut rejected_runtime_reads: Vec<_> = builder.cfg.runtime_array_read_sites.keys().copied()
             .filter(|&point| builder.cfg.runtime_array_read_origin(point).is_none()
@@ -20124,6 +20149,17 @@ fn build_function_reference_cfg(
                 source_span: builder.cfg.points[point.0].source_span.clone(),
                 reason: ReferenceAnalysisErrorReason::MissingDereferencedArrayExtent,
             });
+        }
+        for (&point, access) in &builder.proof_points.indexed_owner_accesses {
+            if !builder.cfg.runtime_array_read_sites.contains_key(&point)
+                && !sealed_indexed.as_ref().is_some_and(|reads| reads.contains(&point))
+            {
+                errors.push(ReferenceAnalysisError::MissingContext {
+                    source_span: builder.cfg.points[point.0].source_span.clone(),
+                    reason: if access.write { ReferenceAnalysisErrorReason::MissingDereferencedArrayWriteExtent }
+                        else { ReferenceAnalysisErrorReason::MissingDereferencedArrayExtent },
+                });
+            }
         }
         if !builder.cfg.runtime_array_exclusive_sites.is_empty() {
             let mut refused: Vec<_> = builder.cfg.runtime_array_exclusive_sites.iter().filter_map(|(&point, site)|
