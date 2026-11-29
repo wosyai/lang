@@ -2459,3 +2459,60 @@ fn authored_enum_selector_proves_and_refutes_a_deep_real_guard_with_exact_payloa
         }
     }
 }
+
+#[test]
+fn deep_authored_case_blocks_preserve_dominating_facts_and_first_exact_failure() {
+    use wosy_compiler::{
+        check_loaded_scalar_ordered_local_proof_contexts, parse_proof_source,
+        ScalarCheckerScope, ScalarPreparationInputs, ScalarTargetLayout,
+    };
+    let owner = wosy_syntax::SourceIdentity::new("local".into(), "app".into(), "src/main.w".into(),
+        "deep-real-proof-case-block".into());
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let verify = |depth: usize, claim: &str, leak: bool, scope| {
+            let reached = if scope == ScalarCheckerScope::MainFlowOnly {
+                "u8 high = clamp(12); u8 lower = clamp(2);"
+            } else { "" };
+            let premise = if leak { "if (x > 10) { core.show(out == 10); };" } else { "core.show(out == 10);" };
+            let cases = format!("{} core.rewrite(out == 10, _ <= 10); core.show({claim}); {}",
+                "if (x > 10) { ".repeat(depth), " };".repeat(depth));
+            let text = format!(r#"%%start
+                u8(u8) clamp = fn(value) {{ if (value > 10) {{ 10 }} else {{ value }} }};
+                proof deep_cases for clamp(x) -> (out) ensures (out <= 10) {{
+                    if (x > 10) {{
+                        {premise}
+                        {cases}
+                    }} else {{ core.show(out == x); }}
+                }}
+                {reached}
+            %%end"#);
+            let (_, catalog) = parse_proof_source(owner.clone(), text.clone(), &[]).ok().unwrap();
+            (text, check_loaded_scalar_ordered_local_proof_contexts(
+                Vec::new(), [(catalog, Vec::new())], vec![owner.clone()],
+                ScalarPreparationInputs { target_layout }, scope, Vec::new(),
+            ))
+        };
+        for depth in [1, 70] {
+            for scope in [ScalarCheckerScope::CurrentPackage, ScalarCheckerScope::MainFlowOnly] {
+                let (_, good) = verify(depth, "out >= 10", false, scope);
+                let good = good.unwrap();
+                assert!(good.active && good.diagnostics.is_empty() && good.symbolic_diagnostic.is_none());
+                let (text, rejected) = verify(depth, "out > 10", false, scope);
+                let rejected = rejected.unwrap();
+                if scope == ScalarCheckerScope::CurrentPackage {
+                    let failure = rejected.symbolic_diagnostic.unwrap();
+                    let step = failure.failed_step.unwrap().range;
+                    assert_eq!(&text[step.start as usize..step.end as usize], "core.show(out > 10)");
+                    assert_eq!(failure.returned.to_string(), "10");
+                } else {
+                    let [failure] = rejected.diagnostics.as_slice() else { panic!("exactly the high call should fail"); };
+                    let call = failure.invocation.call.range;
+                    assert_eq!(&text[call.start as usize..call.end as usize], "clamp(12)");
+                    assert_eq!(failure.invocation.returned.to_string(), "10");
+                }
+                assert!(verify(depth, "out >= 10", true, scope).1.is_err(),
+                    "a checked sibling branch must never export a premise");
+            }
+        }
+    }
+}

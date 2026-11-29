@@ -119,7 +119,7 @@ impl<'a> CaseShows<'a> {
         let steps = if let Some(matching) = plan.variant_match {
             vec![matching.compile(plan, entry, catalog, goal, &mut work)?]
         } else {
-            compile(&plan.steps, plan, entry, catalog, goal, None, None, 0, &mut work)?
+            compile(&plan.steps, plan, entry, catalog, goal, None, &mut work)?
         };
         Ok(Self { steps, work: work.observation, has_citations: work.has_citations })
     }
@@ -131,32 +131,26 @@ impl<'a> CaseShows<'a> {
     pub(super) fn check_actual(
         &self, input: &BigInt, returned: &BigInt, cite: impl Fn(u32) -> Option<bool>,
     ) -> Option<Verdict<ByteSpan>> {
-        fn check(
-            steps: &[Step<'_>], input: &BigInt, returned: &BigInt, cite: &impl Fn(u32) -> Option<bool>,
-        ) -> Option<Verdict<ByteSpan>> {
-            for step in steps {
-                match step {
-                    Step::Show(span, claim) => {
-                        if !claim.holds(input, returned)? { return Some(Verdict::Refuted(*span)); }
-                    }
-                    Step::Use { declaration, .. } => {
-                        if !cite(*declaration)? { return Some(Verdict::Blocked); }
-                    }
-                    Step::Split(condition, yes, no) => {
-                        let branch = if condition.holds(input) { yes } else { no };
-                        let verdict = check(branch, input, returned, cite)?;
-                        if !matches!(verdict, Verdict::Established) { return Some(verdict); }
-                    }
-                    Step::Match(arms) => {
-                        let (_, branch) = arms.iter().find(|(domain, _)| domain.contains(input))?;
-                        let verdict = check(branch, input, returned, cite)?;
-                        if !matches!(verdict, Verdict::Established) { return Some(verdict); }
-                    }
+        let mut pending = vec![self.steps.as_slice()];
+        while let Some(steps) = pending.pop() {
+            let Some((head, rest)) = steps.split_first() else { continue; };
+            if !rest.is_empty() { pending.push(rest); }
+            match head {
+                Step::Show(span, claim) => {
+                    if !claim.holds(input, returned)? { return Some(Verdict::Refuted(*span)); }
+                }
+                Step::Use { declaration, .. } => {
+                    if !cite(*declaration)? { return Some(Verdict::Blocked); }
+                }
+                Step::Split(condition, yes, no) =>
+                    pending.push(if condition.holds(input) { yes } else { no }),
+                Step::Match(arms) => {
+                    let (_, branch) = arms.iter().find(|(domain, _)| domain.contains(input))?;
+                    pending.push(branch);
                 }
             }
-            Some(Verdict::Established)
         }
-        check(&self.steps, input, returned, &cite)
+        Some(Verdict::Established)
     }
 
     pub(super) fn check_partitions<'body>(
@@ -167,30 +161,24 @@ impl<'a> CaseShows<'a> {
     }
 }
 
-// Only preceding, direct shows and authenticated uses are visible. A split
-// inherits these from its enclosing block but cannot export its own facts.
-struct VisibleShows<'scope, 'a> {
-    local: &'scope [Step<'a>],
-    outer: Option<&'scope Self>,
-}
-
-impl VisibleShows<'_, '_> {
-    fn establishes(&self, premise: rewrite::Premise<'_>, work: &mut usize) -> Result<bool, ProjectCheck> {
-        let mut visible = Some(self);
-        while let Some(scope) = visible {
+// A child sees only preceding direct shows and authenticated uses from
+// its own and enclosing blocks, never facts from a sibling branch.
+fn establishes<'step, 'a: 'step>(
+    scopes: impl Iterator<Item = &'step [Step<'a>]>,
+    premise: &rewrite::Premise<'_>, work: &mut usize,
+) -> Result<bool, ProjectCheck> {
+    for steps in scopes {
+        charge_call_work(work, 1).ok_or(ProjectCheck::Unsupported)?;
+        for step in steps.iter().rev() {
             charge_call_work(work, 1).ok_or(ProjectCheck::Unsupported)?;
-            for step in scope.local.iter().rev() {
-                charge_call_work(work, 1).ok_or(ProjectCheck::Unsupported)?;
-                if match step {
-                    Step::Show(_, claim) => claim.supplies(&premise),
-                    Step::Use { equality, .. } => matches!(&premise, rewrite::Premise::Literal(value) if value == equality),
-                    Step::Split(..) | Step::Match(..) => false,
-                } { return Ok(true); }
-            }
-            visible = scope.outer;
+            if match step {
+                Step::Show(_, claim) => claim.supplies(premise),
+                Step::Use { equality, .. } => matches!(premise, rewrite::Premise::Literal(value) if value == equality),
+                Step::Split(..) | Step::Match(..) => false,
+            } { return Ok(true); }
         }
-        Ok(false)
     }
+    Ok(false)
 }
 
 #[derive(Default)]
@@ -233,7 +221,7 @@ impl AuthoredMatch {
             let binding = ArmPayload::prepare(binders, facts, work)?;
             charge_call_work(&mut work.observation, domain.interval_count().checked_add(1)
                 .ok_or(ProjectCheck::Unsupported)?).ok_or(ProjectCheck::Unsupported)?;
-            arms.push((domain, compile(arm.body, plan, entry, catalog, goal.clone(), None, Some(&binding), 1, work)?));
+            arms.push((domain, compile(arm.body, plan, entry, catalog, goal.clone(), Some(&binding), work)?));
         }
         if !domains.is_empty() { return Err(ProjectCheck::InvalidProof); }
         Ok(Step::Match(arms))
@@ -455,39 +443,84 @@ fn arm_payload_claim(payload: &ArmPayload<'_>, expression: &ScalarExpression, ou
 
 fn compile<'a>(
     block: &'a ScalarBlock, plan: &'a PlannedModuleProof<'a>, entry: &ReferenceBindingId,
-    catalog: Option<&PublicProofCatalog<'a>>, mut current: rewrite::Goal<'a>,
-    outer: Option<&VisibleShows<'_, 'a>>, payload: Option<&ArmPayload<'_>>, depth: usize, work: &mut CompileWork,
+    catalog: Option<&PublicProofCatalog<'a>>, goal: rewrite::Goal<'a>,
+    payload: Option<&ArmPayload<'_>>, work: &mut CompileWork,
 ) -> Result<Vec<Step<'a>>, ProjectCheck> {
-    let typed = &plan.typed;
-    if depth == MAX_ACTUAL_CALL_DEPTH || block.terminated_items.len() != block.items.len() {
-        return Err(ProjectCheck::Unsupported);
+    enum Await<'a> {
+        Then { condition: Condition, alternative: Option<&'a ScalarBlock> },
+        Else { condition: Condition, yes: Vec<Step<'a>> },
     }
-    charge_call_work(&mut work.preparation, block.items.len().saturating_add(1))
-        .ok_or(ProjectCheck::Unsupported)?;
-    charge_call_work(&mut work.observation, 1).ok_or(ProjectCheck::Unsupported)?;
-    let mut steps = Vec::with_capacity(block.items.len());
-    for (item, &terminated) in block.items.iter().zip(&block.terminated_items) {
-        let visible = VisibleShows { local: &steps, outer };
+    struct Block<'a> {
+        source: &'a ScalarBlock,
+        next: usize,
+        goal: rewrite::Goal<'a>,
+        steps: Vec<Step<'a>>,
+        awaiting: Option<Await<'a>>,
+    }
+    impl<'a> Block<'a> {
+        fn prepare(source: &'a ScalarBlock, goal: rewrite::Goal<'a>, work: &mut CompileWork) -> Result<Self, ProjectCheck> {
+            if source.terminated_items.len() != source.items.len() { return Err(ProjectCheck::Unsupported); }
+            charge_call_work(&mut work.preparation, source.items.len().saturating_add(1)).ok_or(ProjectCheck::Unsupported)?;
+            charge_call_work(&mut work.observation, 1).ok_or(ProjectCheck::Unsupported)?;
+            Ok(Self { source, next: 0, goal, steps: Vec::with_capacity(source.items.len()), awaiting: None })
+        }
+        fn push(&mut self, step: Step<'a>, work: &mut CompileWork) -> Result<(), ProjectCheck> {
+            charge_call_work(&mut work.observation, 1).ok_or(ProjectCheck::Unsupported)?;
+            self.steps.push(step);
+            Ok(())
+        }
+    }
+
+    let typed = &plan.typed;
+    let mut frames = vec![Block::prepare(block, goal, work)?];
+    loop {
+        let active = frames.last().ok_or(ProjectCheck::Unsupported)?;
+        if active.next == active.source.items.len() {
+            let complete = frames.pop().ok_or(ProjectCheck::Unsupported)?.steps;
+            let Some(parent) = frames.last_mut() else { return Ok(complete); };
+            match parent.awaiting.take().ok_or(ProjectCheck::Unsupported)? {
+                Await::Then { condition, alternative: Some(alternative) } => {
+                    parent.awaiting = Some(Await::Else { condition, yes: complete });
+                    let alternative = Block::prepare(alternative, parent.goal.clone(), work)?;
+                    frames.push(alternative);
+                }
+                Await::Then { condition, alternative: None } =>
+                    parent.push(Step::Split(condition, complete, Vec::new()), work)?,
+                Await::Else { condition, yes } =>
+                    parent.push(Step::Split(condition, yes, complete), work)?,
+            }
+            continue;
+        }
+        let (active, enclosing) = frames.split_last_mut().ok_or(ProjectCheck::Unsupported)?;
+        let item = &active.source.items[active.next];
+        let terminated = active.source.terminated_items[active.next];
+        active.next += 1;
         if let Some((equation, context)) = rewrite::arguments(item) {
             if !terminated { return Err(ProjectCheck::Unsupported); }
             let [formal] = typed.input_names.as_slice() else { return Err(ProjectCheck::Unsupported); };
-            current.apply(equation, context, &typed.output, typed.result_type, Some(formal), |premise| {
-                visible.establishes(premise, &mut work.preparation)
+            let visible = || std::iter::once(active.steps.as_slice()).chain(enclosing.iter().rev().map(|scope| scope.steps.as_slice()));
+            active.goal.apply(equation, context, &typed.output, typed.result_type, Some(formal), |premise| {
+                establishes(visible(), &premise, &mut work.preparation)
             })?;
-            // The preceding show still gets verified on these returned
-            // states. Under it, both goal spellings are equivalent, so
-            // neither return observation nor terminal checking is replayed.
+            continue;
+        }
+
+        let children = match item {
+            ScalarBlockItem::Expression(ScalarExpression::If { condition, then_branch, else_branch, .. }) =>
+                Some((condition.as_ref(), then_branch, Some(else_branch))),
+            ScalarBlockItem::Expression(ScalarExpression::UnitIf { condition, then_branch, .. }) =>
+                Some((condition.as_ref(), then_branch, None)),
+            _ => None,
+        };
+        if let Some((predicate, then_branch, alternative)) = children {
+            let condition = compile_condition(predicate, plan, entry, work)?;
+            active.awaiting = Some(Await::Then { condition, alternative });
+            let child = Block::prepare(then_branch, active.goal.clone(), work)?;
+            frames.push(child);
             continue;
         }
         let cited = terminated.then(|| plan.peer_use_step(item)).flatten();
         let step = match item {
-            ScalarBlockItem::Expression(ScalarExpression::If { condition: predicate, then_branch, else_branch, .. }) =>
-                Step::Split(compile_condition(predicate, plan, entry, work)?,
-                    compile(then_branch, plan, entry, catalog, current.clone(), Some(&visible), payload, depth + 1, work)?,
-                    compile(else_branch, plan, entry, catalog, current.clone(), Some(&visible), payload, depth + 1, work)?),
-            ScalarBlockItem::Expression(ScalarExpression::UnitIf { condition: predicate, then_branch, .. }) =>
-                Step::Split(compile_condition(predicate, plan, entry, work)?,
-                    compile(then_branch, plan, entry, catalog, current.clone(), Some(&visible), payload, depth + 1, work)?, Vec::new()),
             _ if cited.is_some() => {
                 let name = cited.ok_or(ProjectCheck::Unsupported)?;
                 let peer = catalog.and_then(|catalog| catalog.resolve(plan.proof_source, name))
@@ -532,56 +565,75 @@ fn compile<'a>(
             }
             _ => return Err(ProjectCheck::Unsupported),
         };
-        charge_call_work(&mut work.observation, 1).ok_or(ProjectCheck::Unsupported)?;
-        steps.push(step);
+        active.push(step, work)?;
     }
-    Ok(steps)
 }
 
 fn check_partitions<'body>(
     steps: &[Step<'_>], producer: &'body FunctionCallSites, returned: &ActualCallResult,
     domain: &IntegerSet, work: &mut usize, cite: &mut impl FnMut(u32, &IntegerSet, &mut usize) -> Option<bool>,
 ) -> Option<Verdict<(SymbolicLiteralFailure<'body>, ByteSpan)>> {
-    if domain.is_empty() { return Some(Verdict::Established); }
-    for step in steps {
-        charge_call_work(work, 1)?;
-        let verdict = match step {
-            Step::Show(span, claim) => claim.verify(producer, returned, domain, work)?
-                .map_or(Verdict::Established, |failure| Verdict::Refuted((failure, *span))),
-            Step::Use { declaration, .. } => {
-                if cite(*declaration, domain, work)? { Verdict::Established } else { Verdict::Blocked }
+    #[derive(Clone)]
+    enum Domain<'a> {
+        Borrowed(&'a IntegerSet),
+        Owned(Rc<IntegerSet>),
+    }
+    impl Domain<'_> {
+        fn read(&self) -> &IntegerSet {
+            match self { Self::Borrowed(original) => original, Self::Owned(set) => set.as_ref() }
+        }
+    }
+    enum Frame<'plan, 'step, 'domain> {
+        Steps(&'step [Step<'plan>], Domain<'domain>),
+        Match(&'step [(IntegerSet, Vec<Step<'plan>>)], Domain<'domain>),
+        Region(&'step [Step<'plan>], &'step IntegerSet, Domain<'domain>),
+    }
+    let mut pending = vec![Frame::Steps(steps, Domain::Borrowed(domain))];
+    while let Some(frame) = pending.pop() {
+        match frame {
+            Frame::Match(arms, domain) => {
+                let Some(((region, steps), rest)) = arms.split_first() else { continue; };
+                if !rest.is_empty() { pending.push(Frame::Match(rest, domain.clone())); }
+                pending.push(Frame::Region(steps, region, domain));
             }
-            Step::Match(arms) => {
-                for (arm, steps) in arms {
-                    let cost = domain.interval_count().saturating_add(arm.interval_count()).saturating_add(1);
-                    charge_call_work(work, cost)?;
-                    let active = intersect(domain, arm);
-                    let verdict = check_partitions(steps, producer, returned, &active, work, cite)?;
-                    if !matches!(verdict, Verdict::Established) { return Some(verdict); }
-                }
-                Verdict::Established
-            }
-            Step::Split(Condition::Boolean(guard), yes, no) =>
-                check_partitions(if *guard { yes } else { no }, producer, returned, domain, work, cite)?,
-            Step::Split(Condition::Partition { yes: positive, no: negative }, yes, no) => {
-                let cost = domain.interval_count().saturating_mul(2)
-                    .saturating_add(positive.interval_count()).saturating_add(negative.interval_count());
+            Frame::Region(steps, region, domain) => {
+                let domain = domain.read();
+                let cost = domain.interval_count().saturating_add(region.interval_count()).saturating_add(1);
                 charge_call_work(work, cost)?;
-                let admitted = intersect(domain, positive);
-                let verdict = check_partitions(yes, producer, returned, &admitted, work, cite)?;
-                if !matches!(verdict, Verdict::Established) { return Some(verdict); }
-                let excluded = intersect(domain, negative);
-                check_partitions(no, producer, returned, &excluded, work, cite)?
+                let active = intersect(domain, region);
+                pending.push(Frame::Steps(steps, Domain::Owned(Rc::new(active))));
             }
-            Step::Split(Condition::Integer { operator, bound, .. }, yes, no) => {
-                charge_call_work(work, domain.interval_count())?;
-                let (admitted, excluded) = domain.split(operator, bound)?;
-                let verdict = check_partitions(yes, producer, returned, &admitted, work, cite)?;
-                if !matches!(verdict, Verdict::Established) { return Some(verdict); }
-                check_partitions(no, producer, returned, &excluded, work, cite)?
+            Frame::Steps(steps, domain) => {
+                if domain.read().is_empty() { continue; }
+                let Some((head, rest)) = steps.split_first() else { continue; };
+                if !rest.is_empty() { pending.push(Frame::Steps(rest, domain.clone())); }
+                charge_call_work(work, 1)?;
+                match head {
+                    Step::Show(span, claim) => {
+                        if let Some(failure) = claim.verify(producer, returned, domain.read(), work)? {
+                            return Some(Verdict::Refuted((failure, *span)));
+                        }
+                    }
+                    Step::Use { declaration, .. } => {
+                        if !cite(*declaration, domain.read(), work)? { return Some(Verdict::Blocked); }
+                    }
+                    Step::Match(arms) => pending.push(Frame::Match(arms, domain)),
+                    Step::Split(Condition::Boolean(guard), yes, no) =>
+                        pending.push(Frame::Steps(if *guard { yes } else { no }, domain)),
+                    Step::Split(Condition::Partition { yes: positive, no: negative }, yes, no) => {
+                        pending.push(Frame::Region(no, negative, domain.clone()));
+                        pending.push(Frame::Region(yes, positive, domain));
+                    }
+                    Step::Split(Condition::Integer { operator, bound, .. }, yes, no) => {
+                        let domain = domain.read();
+                        charge_call_work(work, domain.interval_count())?;
+                        let (admitted, excluded) = domain.split(operator, bound)?;
+                        pending.push(Frame::Steps(no, Domain::Owned(Rc::new(excluded))));
+                        pending.push(Frame::Steps(yes, Domain::Owned(Rc::new(admitted))));
+                    }
+                };
             }
-        };
-        if !matches!(verdict, Verdict::Established) { return Some(verdict); }
+        }
     }
     Some(Verdict::Established)
 }
