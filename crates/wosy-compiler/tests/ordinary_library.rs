@@ -4253,6 +4253,121 @@ i32(u64, bool) inspect_checked = fn(count, flag) {
 }
 
 #[test]
+fn distinct_checked_backings_cross_independent_forwarding_chains() {
+    let module_text = |suffix: &str, depth: usize| {
+        let tag = suffix.to_ascii_lowercase();
+        let mut text = format!(r#"
+struct Packet{suffix} {{ *?u8 data; u64 length; }}
+(*Packet{suffix}, bool)(u64, bool) make_{tag} = fn(count, flag) {{
+    u8[count] bytes;
+    if (flag) {{
+        *?u8 data = null; unsafe {{ data = &?bytes[0]; }};
+        Packet{suffix} packet = {{ .data = data; .length = count; }};
+        &packet, true
+    }} else {{
+        *?u8 data = null; unsafe {{ data = &?bytes[0]; }};
+        Packet{suffix} packet = {{ .data = data; .length = count; }};
+        &packet, false
+    }}
+}};
+"#);
+        let mut previous = format!("make_{tag}");
+        for index in 0..depth {
+            let next = format!("relay_{tag}_{index}");
+            text.push_str(&format!(r#"
+(*Packet{suffix}, bool)(u64, bool) {next} = fn(count, flag) {{
+    *Packet{suffix} value, bool status = {previous}(count, flag);
+    value, status
+}};
+"#));
+            previous = next;
+        }
+        text.push_str(&format!(r#"
+i32(u64, bool) inspect_{tag} = fn(count, flag) {{
+    *Packet{suffix} value = null; bool status = false;
+    value, status = {previous}(count, flag);
+    if (value != null && status) {{ 1 }} else {{ 0 }}
+}};
+"#));
+        text
+    };
+    let first = module_text("Alpha", 14);
+    let second = module_text("Beta", 2);
+    let src = source("checked_backing_cohorts", "src/main.w");
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        for escaped in [false, true] {
+            let alias = if escaped {
+                r#"*PacketAlpha leaked = null;
+                i32(u64, bool) observe_other = fn(count, flag) {
+                    *PacketAlpha value, bool status = relay_alpha_13(count, flag);
+                    leaked = value; status; 0
+                };"#
+            } else { "" };
+            let authored = format!("%%start
+{first}
+{second}
+{alias}
+%%end");
+            let candidate = prepare_scalar_project_with_access(
+                vec![(declarations(&src, &authored), Vec::new())], vec![src.clone()],
+                ScalarPreparationInputs { target_layout },
+                Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+            ).unwrap_or_else(|failure| panic!("{:?}", failure.diagnostics));
+            let build = analyze_scalar_build(&candidate);
+            assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+            let llvm = emit_scalar_build_project_llvm(&build)
+                .unwrap_or_else(|error| panic!("{target_layout:?}, escaped={escaped}: {error}")).to_text();
+            let context = Context::create();
+            let module = context.create_module_from_ir(
+                MemoryBuffer::create_from_memory_range_copy(llvm.as_bytes(), "independent checked backing cohorts"),
+            ).unwrap();
+            module.verify().unwrap();
+            use inkwell::{module::Linkage, values::AnyValue};
+            for (name, depth, admitted) in [("alpha", 14, !escaped), ("beta", 2, true)] {
+                let function = |symbol: String| module.get_function(&function_with_suffix(&module, &symbol)).unwrap();
+                let make = function(format!("make_{name}"));
+                let sink = function(format!("inspect_{name}"));
+                let sink_ir = sink.print_to_string().to_string();
+                assert_eq!(make.count_params(), if admitted { 3 } else { 2 });
+                assert_eq!(make.get_linkage() == Linkage::Internal, admitted);
+                assert_eq!(sink_ir.matches("call void @__wosy_core_free(ptr %checked_backing_base)").count(), usize::from(admitted));
+                for index in 0..depth {
+                    let relay = function(format!("relay_{name}_{index}"));
+                    let body = relay.print_to_string().to_string();
+                    assert_eq!(relay.get_linkage() == Linkage::Internal, admitted);
+                    assert_eq!(relay.count_params(), if admitted { 3 } else { 2 });
+                    assert_eq!(body.matches("checked_backing_call = call").count(), usize::from(admitted));
+                    assert!(!body.contains("call void @__wosy_core_free"));
+                }
+            }
+            if !escaped {
+                if let Some(output) = std::env::var_os("WOSY_DEV4_CHECKED_COHORTS_IR_DIR") {
+                    let alpha = function_with_suffix(&module, "inspect_alpha");
+                    let beta = function_with_suffix(&module, "inspect_beta");
+                    let adapter = format!(r#"
+define i32 @wosy_select_checked_backing(i32 %which, i64 %count, i32 %flag) {{
+    %predicate = icmp ne i32 %flag, 0
+    %first = icmp eq i32 %which, 0
+    br i1 %first, label %alpha, label %beta
+alpha:
+    %a = call i32 @{alpha}(i64 %count, i1 %predicate)
+    ret i32 %a
+beta:
+    %b = call i32 @{beta}(i64 %count, i1 %predicate)
+    ret i32 %b
+}}
+"#);
+                    let layout = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+                    let ir = llvm.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
+                    std::fs::write(std::path::PathBuf::from(output).join(format!("{layout}-checked-backing-cohorts.ll")),
+                        format!("{ir}{adapter}")).unwrap();
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn mixed_result_direct_cross_module_receive_preserves_qualified_owner_identity() {
     let owner_text = r#"%%start
 struct Packet { *?u8 data; u64 length; }

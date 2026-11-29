@@ -619,6 +619,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 runtime_array_child_sites: Vec::new(),
                 runtime_array_exclusive_sites: HashMap::new(),
                 runtime_array_field_sites: HashMap::new(),
+                raw_indexed_array_roots: Default::default(),
                 observed_runtime_allocations: None,
                 guarded_scalar_allocation: None,
                 facts: Vec::new(),
@@ -3106,6 +3107,17 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     }
                     _ => None,
                 };
+                // The raw result can escape, but the address is still
+                // formed by indexing a checked, typed local array. Authenticate
+                // its exact birth; this does not give unchecked deallocation
+                // or rebind permission and does not skip the original bounds guard.
+                if let Some(owner) = exposed.as_ref().filter(|owner| self.cfg.allocations.contains(*owner)
+                    && matches!(place, ScalarPlace::Index { base, .. } if matches!(base.as_ref(), ScalarPlace::Name { .. }))
+                    && matches!(calls.structure.checked_types.places.get(&root.ordinal),
+                        Some(ScalarType::RuntimeArray { .. })))
+                {
+                    self.cfg.raw_indexed_array_roots.insert(owner.clone());
+                }
                 if let Some(call) = exposed.as_ref().and_then(|owner| self.proof_points.ordinary_array_receivers.get(owner)) {
                     self.aggregate_result.ordinary_array_incompatible_uses.insert(*call);
                 }
@@ -3219,12 +3231,17 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         && self.module_names.contains(name)
                         && !self.names.contains_key(name))
                 {
-                    self.point(
+                    let scalar_effect = matches!(identity, Some(PlainNameIdentity::ModuleValue(_)))
+                        && calls.structure.checked_types.expressions.get(&ordinal).is_some_and(aggregate::ordinary_value);
+                    let read = self.point(
                         CfgPointKind::Evaluate(expression.clone()),
                         span,
                         scope,
                         BTreeSet::new(),
                     );
+                    if scalar_effect {
+                        self.aggregate_facts.array_independent_scalar_effects.insert(read);
+                    }
                     return Ok(ReferenceValue::Other);
                 }
                 let binding = match identity {
@@ -7364,6 +7381,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 ReferenceAssignmentDestination::PreparedName(DirectDestinationIdentity::Introduce { .. }));
             let position = slot.position;
             let target = &assignment.targets[position];
+            let independent_scalar_effect = matches!(&destination,
+                ReferenceAssignmentDestination::PreparedName(DirectDestinationIdentity::Module(_)))
+                && output_types.get(position).is_some_and(aggregate::ordinary_value);
             if matches!(&destination,
                     ReferenceAssignmentDestination::PreparedName(DirectDestinationIdentity::Module(_))
                     | ReferenceAssignmentDestination::EvaluationOnly
@@ -7421,6 +7441,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         scope,
                         BTreeSet::new(),
                     );
+                    if independent_scalar_effect {
+                        self.aggregate_facts.array_independent_scalar_effects.insert(install);
+                    }
                     self.record_frozen_install(slot.destination, FrozenInstall { rhs: rhs_point, install });
                     continue;
                 };
@@ -20379,12 +20402,23 @@ fn build_function_reference_cfg(
             if aggregate::array_roundtrip_signature(parameters, outputs))
         {
             builder.aggregate_facts.array_formal = Some(builder.names[name].clone());
-            builder.aggregate_result.array_neutral = matches!(&function.signature, ScalarType::Callable {
+            let authenticated = matches!(&function.signature, ScalarType::Callable {
                 parameters, outputs
             } if aggregate::neutral_array_signature(parameters, outputs))
                 && call_sites.allocation_length_call_targets.is_empty()
-                && call_sites.callable_escapes.is_empty()
-                && call_sites.structure.module_storage_uses.is_empty();
+                && call_sites.callable_escapes.is_empty();
+            let module_uses = &call_sites.structure.module_storage_uses;
+            builder.aggregate_result.array_neutral = authenticated && module_uses.is_empty();
+            // A read or replacement of an authenticated ordinary module
+            // scalar is observable, but cannot transfer or free this array.
+            // Preserve the effects while transporting the extent.
+            builder.aggregate_result.array_extent_flow_safe = authenticated
+                && module_uses.values().flatten().all(|(occurrence, role)| match role {
+                    ModuleStorageRole::Read => call_sites.structure.checked_types.expressions.get(occurrence),
+                    ModuleStorageRole::Replace => call_sites.structure.checked_types.places.get(occurrence),
+                    _ => None,
+                }.is_some_and(aggregate::ordinary_value));
+
         }
         if builder.aggregate_facts.array_formal.is_some() && aggregate::array_neutral_scalar(ty) {
             builder.aggregate_facts.neutral_array_scalars.insert(builder.names[name].clone());
@@ -21007,6 +21041,7 @@ u64(u64,u64) inspect = fn(first, second) {
             observed_runtime_allocations: None, primary_call_points: HashMap::new(),
             runtime_array_read_sites: HashMap::new(), runtime_array_child_sites: Vec::new(),
             runtime_array_exclusive_sites: HashMap::new(), runtime_array_field_sites: HashMap::new(),
+            raw_indexed_array_roots: Default::default(),
         };
         let mut facts = CallablePointFacts { scope_exit_bindings: Some(HashMap::new()), ..Default::default() };
         let old = GeneratedArrayExtent { evaluated_count: CfgPointId(1), ..old };

@@ -3397,6 +3397,25 @@ fn emit_project_unit_if<'ctx, 'module>(
     modules: &[&ScalarModule],
 ) -> Result<EmitValue<'ctx>, String> {
     let condition = take_basic(condition)?.into_int_value();
+    // The complete Unit arm is one discarded index observation. For an
+    // exactly false condition no allocation, call, selector or bounds
+    // check executes, including when its formal has no runtime descriptor.
+    // Leave prepared ownership cohorts on their ordinary receipt path.
+    let only_unreachable_index = condition.get_zero_extended_constant() == Some(0)
+        && state.projected_owner.is_none()
+        && then_branch.final_output_values.is_empty()
+        && matches!(then_branch.items.as_slice(),
+            [crate::ScalarBlockItem::Expression(ScalarExpression::IndexedRead { place, .. })]
+                if matches!(place, crate::ScalarPlace::Index { base, .. }
+                    if matches!(base.as_ref(), crate::ScalarPlace::Name { .. })))
+        && state.aggregate.as_ref().is_none_or(|aggregate| {
+            let plan = aggregate.plan();
+            plan.ordinary_indexed.is_none() && plan.terminal_indexed.is_none()
+                && plan.conditional_guard_count == 0
+                && plan.literal_array.is_none()
+                && plan.private_runtime_reads.is_empty()
+        });
+    if only_unreachable_index { return Ok(EmitValue::Unit); }
     let bypass = state
         .builder
         .get_insert_block()

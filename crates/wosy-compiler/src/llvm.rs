@@ -511,6 +511,10 @@ fn runtime_allocation_access<'ctx>(
             }
         }
     }
+    if checked_access {
+        indexed.extend(reference_cfg.raw_indexed_array_roots.iter().map(|owner| key(owner.declaration_span)));
+        not_portable.extend(reference_cfg.raw_indexed_array_roots.iter().map(|owner| key(owner.declaration_span)));
+    }
     // The grouped root plan keeps addressing in the proven prefix; a later
     // terminal release does not erase the checked constructor's extent.
     indexed.retain(|id| !unproved_writes.contains(id) || plan.is_some_and(|plan|

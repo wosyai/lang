@@ -714,6 +714,8 @@ pub struct ScalarReferenceCfg {
     pub(crate) runtime_array_exclusive_sites: HashMap<CfgPointId, RuntimeArrayExclusiveSite>,
     #[serde(skip)]
     pub(crate) runtime_array_field_sites: HashMap<CfgPointId, RuntimeArrayFieldSite>,
+    #[serde(skip)]
+    pub(crate) raw_indexed_array_roots: BTreeSet<ReferenceBindingId>,
 }
 
 impl PartialEq for ScalarReferenceCfg {
@@ -753,6 +755,7 @@ impl ScalarReferenceCfg {
             runtime_array_child_sites: Vec::new(),
             runtime_array_exclusive_sites: HashMap::new(),
             runtime_array_field_sites: HashMap::new(),
+            raw_indexed_array_roots: Default::default(),
         }
     }
 
@@ -4187,6 +4190,7 @@ fn derive_function(node: &CstNode) -> ScalarFunction {
             runtime_array_child_sites: Vec::new(),
             runtime_array_exclusive_sites: HashMap::new(),
             runtime_array_field_sites: HashMap::new(),
+            raw_indexed_array_roots: Default::default(),
             observed_runtime_allocations: None,
             guarded_scalar_allocation: None,
             facts: Vec::new(),
@@ -4295,6 +4299,7 @@ fn derive_overload(node: &CstNode) -> ScalarFunction {
                     runtime_array_child_sites: Vec::new(),
                     runtime_array_exclusive_sites: HashMap::new(),
                     runtime_array_field_sites: HashMap::new(),
+                    raw_indexed_array_roots: Default::default(),
                     observed_runtime_allocations: None,
                     guarded_scalar_allocation: None,
                     facts: Vec::new(),
@@ -4329,6 +4334,7 @@ fn derive_overload(node: &CstNode) -> ScalarFunction {
             runtime_array_child_sites: Vec::new(),
             runtime_array_exclusive_sites: HashMap::new(),
             runtime_array_field_sites: HashMap::new(),
+            raw_indexed_array_roots: Default::default(),
             observed_runtime_allocations: None,
             guarded_scalar_allocation: None,
             facts: Vec::new(),

@@ -72,6 +72,7 @@ pub(super) struct AggregateFlowFacts {
     pub(super) neutral_array_calls: BTreeSet<CfgPointId>,
     pub(super) neutral_array_projections: BTreeMap<CfgPointId, CfgPointId>,
     pub(super) neutral_array_scalars: BTreeSet<ReferenceBindingId>,
+    pub(super) array_independent_scalar_effects: BTreeSet<CfgPointId>,
     pub(super) local_array_copy_allocation: Option<CfgPointId>,
     pub(super) local_array_nulls: BTreeSet<CfgPointId>,
     pub(super) local_array_failure_arms: BTreeMap<CfgPointId, BlockOrdinal>,
@@ -1355,6 +1356,7 @@ pub(super) struct AggregateFlowResult {
     pub(super) checked_producer_authoritative: bool,
     pub(super) array_invalid: bool,
     pub(super) array_neutral: bool,
+    pub(super) array_extent_flow_safe: bool,
     pub(super) grouped_scratch_extent: bool,
     pub(super) widened_literal_factory: Option<(ByteSpan, OccurrenceOrdinal)>,
     pub(super) widened_join_arms: BTreeMap<usize, ByteSpan>,
@@ -2132,8 +2134,8 @@ impl AggregateFlowFacts {
                         .then_some(id);
                 }
             }
-            if result.array_neutral {
-                result.array_neutral = match &point.kind {
+            if result.array_neutral || result.array_extent_flow_safe {
+                let compatible = match &point.kind {
                     CfgPointKind::Entry | CfgPointKind::ScopeEnter | CfgPointKind::ScopeExit
                     | CfgPointKind::Read { .. } | CfgPointKind::Branch { .. } | CfgPointKind::Join
                     | CfgPointKind::ReturnOutput { checked: false, .. } | CfgPointKind::Return
@@ -2161,6 +2163,8 @@ impl AggregateFlowFacts {
                     CfgPointKind::Evaluate(value) => neutral_scalar_evaluation(value),
                     _ => false,
                 };
+                result.array_neutral &= compatible;
+                result.array_extent_flow_safe &= compatible || self.array_independent_scalar_effects.contains(&id);
             }
             // Conditional authority is limited to the existing effect-neutral
             // fragment; an unresolved alias, release or backing effect is unknown.
@@ -6761,7 +6765,7 @@ fn grouped_owning_formal(body: &Body<'_>) -> Option<ByteSpan> {
     let facts = body.facts?;
     let [first, ..] = body.sites.boundary.parameters.as_slice() else { return None };
     let [returned, _, ..] = body.sites.boundary.results.as_slice() else { return None };
-    if !body.is_monomorphic || !(facts.array_neutral || facts.grouped_scratch_extent)
+    if !body.is_monomorphic || !(facts.array_extent_flow_safe || facts.grouped_scratch_extent)
         || facts.array_invalid || facts.array_returns.is_empty()
         || !same_runtime_array_type(&first.ty, &returned.ty)
         || !matches!(&first.ty, ScalarType::RuntimeArray { element, .. } if **element == ScalarType::U8)
@@ -9189,7 +9193,7 @@ fn closed_aggregates<'a>(
         Ok(result)
     };
     if outgoing.is_empty() {
-        let mut producers = bodies.iter().filter_map(|(&key, body)| {
+        let producers = bodies.iter().filter_map(|(&key, body)| {
             if !body.is_monomorphic || key.2.is_some() {
                 return None;
             }
@@ -9241,31 +9245,43 @@ fn closed_aggregates<'a>(
             }
             Some((key, ClosedCheckedBacking { receipt, arms, failure }))
         });
-        if let Some((producer, plan)) = producers.next() {
-            if producers.next().is_none() {
-                let end = match closed_checked_backing_consumer(
-                    reservations, &module_at, &bodies, &declarations, initializers.clone(), producer,
-                )? {
-                    Some((consumer, CheckedBackingIncoming::Sink(install))) => Some((consumer, install, None)),
-                    Some((wrapper, CheckedBackingIncoming::Wrapper(ordinal))) => match closed_checked_backing_consumer(
-                        reservations, &module_at, &bodies, &declarations, initializers, wrapper,
-                    )? {
-                        Some((consumer, CheckedBackingIncoming::Sink(install))) if consumer != producer =>
-                            Some((consumer, install, Some((wrapper, ordinal)))),
-                        _ => None,
-                    },
-                    None => None,
-                };
-                if let Some((consumer, install, wrapper)) = end {
-                    result.bodies.entry(producer).or_default().checked_backing_producer = Some(plan);
-                    if let Some((wrapper, ordinal)) = wrapper {
-                        result.bodies.entry(wrapper).or_default().checked_backing_wrapper = Some(ordinal);
+        // A private checked backing route is an exact, source-censused
+        // producer, zero or more forwarders, and one validated sink.
+        // Independent routes have independent hidden result slots.
+        let mut routes = Vec::new();
+        let mut claims = BTreeMap::<BodyKey, usize>::new();
+        for (producer, plan) in producers {
+            let mut body = producer;
+            let mut seen = BTreeSet::from([producer]);
+            let mut forwarders = Vec::new();
+            let sink = loop {
+                let Some((next, incoming)) = closed_checked_backing_consumer(
+                    reservations, &module_at, &bodies, &declarations, initializers.clone(), body,
+                )? else { break None; };
+                if !seen.insert(next) { break None; }
+                match incoming {
+                    CheckedBackingIncoming::Sink(install) => break Some((next, install)),
+                    CheckedBackingIncoming::Wrapper(ordinal) => {
+                        forwarders.push((next, ordinal));
+                        body = next;
                     }
-                    let receiver = result.bodies.entry(consumer).or_default();
-                    receiver.checked_backing_consumer = Some(install);
-                    receiver.checked_backing_optional = plan.failure.is_some();
                 }
+            };
+            if let Some((consumer, install)) = sink {
+                for &body in &seen { *claims.entry(body).or_default() += 1; }
+                routes.push((producer, plan, forwarders, consumer, install, seen));
             }
+        }
+        for (producer, plan, forwarders, consumer, install, seen) in routes {
+            // Do not mutate any source in two private ABI cohorts.
+            if seen.iter().any(|body| claims.get(body) != Some(&1)) { continue; }
+            result.bodies.entry(producer).or_default().checked_backing_producer = Some(plan);
+            for (wrapper, ordinal) in forwarders {
+                result.bodies.entry(wrapper).or_default().checked_backing_wrapper = Some(ordinal);
+            }
+            let receiver = result.bodies.entry(consumer).or_default();
+            receiver.checked_backing_consumer = Some(install);
+            receiver.checked_backing_optional = plan.failure.is_some();
         }
         return finalize_cohorts(result);
     }
