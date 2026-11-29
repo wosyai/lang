@@ -3273,3 +3273,29 @@ fn finite_float_pairs_use_every_order_cell_and_original_branch_diagnostics() {
         }
     }
 }
+
+#[test]
+fn finite_float_pair_boolean_paths_preserve_negation_short_circuit_and_fallthrough() {
+    for layout in ["native","wasm-wasip1"] {
+        for ty in ["f32","f64"] {
+            let original=r#"%%start
+                unit(TYPE,TYPE) compare=fn(a,b){
+                    if (!(a==b) && (a<b || b<a)) {
+                        core.require((b>a && a!=b) || (b<a && !(a!=a) && a>b),
+                            {.stdout="D";.stderr="[distinct]";.code=94;.files=[];});
+                    };
+                    core.require(a<=b || b<=a,{.stdout="T";.stderr="[total]";.code=95;.files=[];});
+                };
+            %%end"#.replace("TYPE",ty);
+            for manifest in ["",OPAQUE_CHECK_BUILDER] {
+                let fixture=Fixture::new();
+                for flags in [&["--declared-package"][..],&["--declared-package","--all-errors"][..]] {
+                    fixture.package("",layout,"dev",manifest,&original);
+                    assert_terminal(&fixture.run(flags),0,b"",b"");
+                    fixture.package("",layout,"dev",manifest,&original.replace("!(a!=a)","(a!=a)"));
+                    assert_terminal(&fixture.run(flags),94,b"D",b"[distinct]");
+                }
+            }
+        }
+    }
+}

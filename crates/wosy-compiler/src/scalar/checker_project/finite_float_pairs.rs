@@ -33,7 +33,7 @@ impl Plan {
             || body.contextual_formal().is_some() || !body.call_occurrences.is_empty()
             || !body.callable_escapes.is_empty() || !st.module_storage_uses.is_empty()
             || st.checker_directives.is_empty() {return None;}
-        let predicate=|at| {
+        let atom=|at| {
             if st.checked_types.expressions.get(&at)!=Some(&ScalarType::Bool) {return None;}
             if let Some(&known)=st.observed_bool_literals.get(&at) {return Some(if known {ALL} else {0});}
             let (left,operator,right)=if *ty==ScalarType::F32 {
@@ -59,6 +59,34 @@ impl Plan {
                 };
                 if relation.accepts(observed) { mask | (1<<index) } else { mask }
             }))
+        };
+        let mut predicates=HashMap::new();
+        let mut predicate=|root| {
+            // Preserve the prepared short-circuit edges. The already
+            // checked frame is read-only, so truth masks are set operations.
+            let mut stack=vec![(root,false)];
+            while let Some((site,complete))=stack.pop() {
+                if predicates.contains_key(&site) {continue;}
+                if st.checked_types.expressions.get(&site)!=Some(&ScalarType::Bool) {return None;}
+                let value=if let Some(&operand)=st.observed_bool_negations.get(&site) {
+                    if !complete {
+                        stack.extend([(site,true),(operand,false)]);
+                        continue;
+                    }
+                    ALL ^ *predicates.get(&operand)?
+                } else if let Some(cut)=body.short_circuits.get(&site) {
+                    if cut.join!=site || cut.evaluate_right_when==cut.bypass {return None;}
+                    if !complete {
+                        stack.extend([(site,true),(cut.right,false),(cut.left,false)]);
+                        continue;
+                    }
+                    let left=*predicates.get(&cut.left)?;
+                    let right=*predicates.get(&cut.right)?;
+                    if cut.evaluate_right_when {left & right} else {left | right}
+                } else {atom(site)?};
+                predicates.insert(site,value);
+            }
+            predicates.get(&root).copied()
         };
         let mut collected=0usize;
         let blocks=st.blocks.iter().map(|block| {
