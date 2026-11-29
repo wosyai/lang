@@ -46,13 +46,24 @@ pub(super) fn plan(project:&ScalarProject,calls:&ProjectCallSiteResults,target:P
     let owner=&project.modules.get(target.0)?.source;
     let mut suitable=shared?.into_iter().filter_map(|condition|
         guard_atoms(body,condition,owner).map(|row|(condition,row))).collect::<Vec<_>>();
-    // Prefer the strongest common guard. A failed witness never permits
-    // importing the unchecked part of a weaker precondition.
-    suitable.sort_unstable_by_key(|(condition,row)|(std::cmp::Reverse(row.facts.len()),condition.0));
+    if suitable.is_empty() { return None; }
+    suitable.sort_unstable_by_key(|(condition,_)|condition.0);
+    let candidates = suitable.iter().flat_map(|(_,row)| row.facts.keys().cloned()).collect();
+    let touched = touched_by_predecessor_calls(project,calls,target,&candidates)?;
+    let mut facts = HashMap::new();
     for (_,row) in suitable {
-        if stable_for_all_predecessor_calls(project,calls,target,&row.facts) {return Some(row);}
+        // The other conjuncts are still real required preconditions. Only
+        // identities untouched by this activation can be seeded at entry.
+        for (source,value) in row.facts {
+            if touched.contains(&source) { continue; }
+            if let Some(prior) = facts.insert(source,value.clone()) {
+                // An impossible pair of branch premises does not by itself
+                // authorize returning a selected initialization snapshot.
+                if prior != value { return None; }
+            }
+        }
     }
-    None
+    (!facts.is_empty()).then_some(GuardRow { facts })
 }
 
 fn guard_atoms(body:&FunctionCallSites,root:OccurrenceOrdinal,owner:&SourceIdentity)->Option<GuardRow> {
@@ -117,13 +128,11 @@ fn guard_atoms(body:&FunctionCallSites,root:OccurrenceOrdinal,owner:&SourceIdent
     (!facts.is_empty()).then_some(GuardRow {facts})
 }
 
-fn stable_for_all_predecessor_calls(project:&ScalarProject,calls:&ProjectCallSiteResults,root:PreparedCallable,
-    guarded:&HashMap<SourceSpan,ObservedExactValue>)->bool {
-    stable(project,calls,root,guarded).is_some()
-}
-
-fn stable(project:&ScalarProject,calls:&ProjectCallSiteResults,root:PreparedCallable,
-    guarded:&HashMap<SourceSpan,ObservedExactValue>)->Option<()> {
+fn touched_by_predecessor_calls(
+    project:&ScalarProject,calls:&ProjectCallSiteResults,root:PreparedCallable,
+    candidates:&HashSet<SourceSpan>,
+)->Option<HashSet<SourceSpan>> {
+    let mut touched=HashSet::new();
     let mut visited=HashSet::new();
     let mut pending=vec![root];
     while let Some(target)=pending.pop() {
@@ -134,9 +143,12 @@ fn stable(project:&ScalarProject,calls:&ProjectCallSiteResults,root:PreparedCall
             || body.structure.blocks.iter().any(|block|block.unsafe_context)
         {return None;}
         for at in (0..body.occurrences.len()).map(OccurrenceOrdinal) {
-            if matches!(body.prepared_named_place_root(at),Some(NamedPlaceRootIdentity::ModuleValue(decl)) if guarded.contains_key(decl))
-                || matches!(body.prepared_direct_destination(at),Some(DirectDestinationIdentity::Module(decl)) if guarded.contains_key(decl))
-            {return None;}
+            if let Some(NamedPlaceRootIdentity::ModuleValue(decl))=body.prepared_named_place_root(at) {
+                if candidates.contains(decl) { touched.insert(decl.clone()); }
+            }
+            if let Some(DirectDestinationIdentity::Module(decl))=body.prepared_direct_destination(at) {
+                if candidates.contains(decl) { touched.insert(decl.clone()); }
+            }
         }
         for call in &body.call_occurrences {
             match body.resolved_call_site(call.ordinal)?.target {
@@ -149,7 +161,7 @@ fn stable(project:&ScalarProject,calls:&ProjectCallSiteResults,root:PreparedCall
             }
         }
     }
-    Some(())
+    Some(touched)
 }
 
 /// Values read from the *successfully completed* Wosy initialization,

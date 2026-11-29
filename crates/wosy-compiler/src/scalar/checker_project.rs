@@ -23303,6 +23303,50 @@ i32(i32) transform=fn(x) { x };
 
     #[cfg(feature = "internal-checker")]
     #[test]
+    fn independent_require_uses_conjunction_of_untouched_real_dominators() {
+        let app = source("src/main.w", "multiple-independent-guard-predecessors");
+        let program = r#"%%start
+            i32 left = 0;
+            i32 right = 0;
+            i32 observed = 0;
+            unit() inspect = fn {
+                if (left == 3) {
+                    if (right == 7) {
+                        observed = left + right;
+                        core.require(observed == 10, {.stdout="";.stderr="guarded total";.code=34;.files=[];});
+                    };
+                };
+            };
+        %%end"#;
+        for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            let coverage = |text: &str| {
+                let prepared = prepare_checker_project(
+                    vec![(declarations(&app, text), Vec::new())], vec![app.clone()],
+                    ScalarPreparationInputs { target_layout },
+                ).unwrap();
+                let (project, calls) = prepared.parts();
+                let item = project.modules[0].items.iter().position(|item|
+                    matches!(item, ScalarItem::Function(f) if f.name == "inspect")).unwrap();
+                let body = calls.function_body(0, item, None).unwrap();
+                prove_state_cleared_independent_requirements(project, calls, (0,item), body, &mut HashMap::new())
+            };
+            let ranges = coverage(program).expect("both unchanged dominant guards are required");
+            assert_eq!(ranges.len(), 1);
+            assert!(coverage(&program.replace("observed == 10", "observed == 11")).is_none());
+            assert!(coverage(&program.replace("observed = left + right;", "left = 4; observed = left + right;")).is_none());
+            let callee_writes = program.replace("unit() inspect", "unit() mutate = fn { left = 4; }; unit() inspect")
+                .replace("observed = left + right;", "mutate(); observed = left + right;");
+            assert!(coverage(&callee_writes).is_none(), "a real transitive write invalidates the entry premise");
+            let outside = program.replace("            };\n        %%end", "                core.require(observed == 10, {.stdout=\"\";.stderr=\"outside guard\";.code=35;.files=[];});\n            };\n        %%end");
+            assert!(coverage(&outside).is_none(), "do not import premises into an undominated requirement");
+            let unrelated = program.replace("if (right == 7)", "if (left == 4)")
+                .replace("observed = left + right;", "observed = 1;");
+            assert!(coverage(&unrelated).is_none(), "contradictory predicates are not an invented entry state");
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
     fn whole_observed_parcel_camera_write_keeps_old_rhs_and_preserves_field_order() {
         let app = source("src/main.w", "observed-flight-camera-literal-write");
         let program = r#"%%start
