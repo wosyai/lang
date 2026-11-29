@@ -1350,3 +1350,33 @@ fn stdlib_resolves_the_same_modules_in_selected_local_and_locked_packages() {
     assert_eq!(observations(&local_artifact, &stdlib), standalone);
     assert_eq!(observations(&consumer_artifact, &dependency_root), standalone);
 }
+
+#[test]
+fn locked_artifact_authority_uses_exact_pristine_dependency_manifest() {
+    use wosy_project::packages::{observe_locked_git_manifest, sync_dependencies};
+
+    let fixture = Fixture::new();
+    let package_path = "nested/pkg";
+    let (origin, revision) = fixture.origin(package_path, "remote_lib");
+    let original = fs::read(origin.join(package_path).join("wosy.toml")).unwrap();
+    fixture.local();
+    let root = fixture.project("artifact-authority", "remote_lib", package_path);
+    checked_in_lock(&root, "remote_lib", "remote_lib", &revision, package_path);
+    assert!(observe_locked_git_manifest(&root, "remote_lib").unwrap().is_none());
+    sync_dependencies(&root).unwrap();
+    assert!(observe_locked_git_manifest(&root, "local_lib").unwrap().is_none());
+
+    let (base, locked_bytes) = observe_locked_git_manifest(&root, "remote_lib").unwrap().unwrap();
+    assert_eq!(base.revision(), revision);
+    assert_eq!(base.package_path(), package_path);
+    assert_eq!(locked_bytes, original);
+
+    let manifest = base.checkout_path().join("wosy.toml");
+    let modified = [original.as_slice(), b"\n# editable signer override\n"].concat();
+    fs::write(&manifest, modified).unwrap();
+    assert!(observe_locked_git_manifest(&root, "remote_lib").is_err());
+    fs::write(&manifest, &original).unwrap();
+    let (restored, restored_bytes) = observe_locked_git_manifest(&root, "remote_lib").unwrap().unwrap();
+    assert_eq!(restored.locked(), base.locked());
+    assert_eq!(restored_bytes, original);
+}

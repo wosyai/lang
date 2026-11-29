@@ -939,6 +939,23 @@ pub fn observe_installed_git_base(root: &Path, name: &str) -> Result<Option<Inst
 pub fn match_installed_git_base_files<'a>(
     root: &Path, name: &str, expected: impl IntoIterator<Item = (&'a PackageRelativePath, &'a [u8; 32])>,
 ) -> Result<Option<InstalledGitBase>, String> {
+    let mut manifest_bytes = None;
+    observe_installed_git_base_inner(root, name, expected, false, &mut manifest_bytes)
+}
+
+/// Return the configuration bytes included in the verified locked Git source
+/// digest. Never take signer authority from an editable checkout or a patched
+/// manifest. Packages without this pristine locked observation stay source-first.
+pub fn observe_locked_git_manifest(root: &Path, name: &str) -> Result<Option<(InstalledGitBase, Vec<u8>)>, String> {
+    let mut manifest_bytes = None;
+    let base = observe_installed_git_base_inner(root, name, std::iter::empty(), true, &mut manifest_bytes)?;
+    Ok(base.zip(manifest_bytes))
+}
+
+fn observe_installed_git_base_inner<'a>(
+    root: &Path, name: &str, expected: impl IntoIterator<Item = (&'a PackageRelativePath, &'a [u8; 32])>,
+    retain_manifest: bool, manifest_bytes: &mut Option<Vec<u8>>,
+) -> Result<Option<InstalledGitBase>, String> {
     let snapshot = ProjectSnapshot::reader(root)?;
     let git = snapshot.git_project()?;
     let manifest = git.directory.read_text(Path::new(super::snapshot::MANIFEST))?
@@ -960,7 +977,19 @@ pub fn match_installed_git_base_files<'a>(
     installed.require_stack(name, patches)?;
     if !stack.is_empty() { return Ok(None) }
     let (Some(tree), Some(baseline)) = (installed.base_tree, installed.baseline) else { return Ok(None) };
-    let files = tree_file_digests(&installed.checkout)?;
+    let mut retained_manifest = None;
+    let files = tree_file_digests_observing(&installed.checkout, |path, file| {
+        if retain_manifest && path == super::snapshot::MANIFEST {
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(file, &mut bytes)
+                .map_err(|error| format!("cannot read locked Git configuration: {error}"))?;
+            let digest = blake3::hash(&bytes);
+            retained_manifest = Some(bytes);
+            Ok(Some(digest))
+        } else {
+            Ok(None)
+        }
+    })?;
     let actual = identity_from_files(&files);
     if actual.working != baseline || actual.original_v1 != pin.source_hash {
         return Err(dirty_checkout(&git, name));
@@ -973,6 +1002,7 @@ pub fn match_installed_git_base_files<'a>(
         }
         visited.insert(file.clone(), *revision);
     }
+    *manifest_bytes = retained_manifest;
     Ok(Some(InstalledGitBase {
         locked: pin.input_identity(), patches, project: git.root.clone(), package: name.to_owned(),
         checkout: git.root.join(DEPS).join(name), visited,
@@ -1345,12 +1375,24 @@ pub(super) struct TreeIdentity {
 }
 
 fn tree_file_digests(root: &GitDirectory) -> Result<BTreeMap<String, (blake3::Hash, bool)>, String> {
+    tree_file_digests_observing(root, |_, _| Ok(None))
+}
+
+fn tree_file_digests_observing(
+    root: &GitDirectory,
+    mut observe: impl FnMut(&str, &mut File) -> Result<Option<blake3::Hash>, String>,
+) -> Result<BTreeMap<String, (blake3::Hash, bool)>, String> {
     let mut files = BTreeMap::new();
-    collect_tree_files(root, |path, file, executable| {
-        let mut content = blake3::Hasher::new();
-        content.update_reader(file)
-            .map_err(|error| format!("cannot read Git dependency path {path}: {error}"))?;
-        files.insert(path.to_owned(), (content.finalize(), executable));
+    collect_tree_files(root, |path, mut file, executable| {
+        let digest = if let Some(digest) = observe(path, &mut file)? {
+            digest
+        } else {
+            let mut content = blake3::Hasher::new();
+            content.update_reader(file)
+                .map_err(|error| format!("cannot read Git dependency path {path}: {error}"))?;
+            content.finalize()
+        };
+        files.insert(path.to_owned(), (digest, executable));
         Ok(())
     })?;
     Ok(files)

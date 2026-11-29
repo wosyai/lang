@@ -41,7 +41,7 @@ pub use comptime_watches::{compiler_source_configuration_identity, observe_compt
 pub use init::init_project;
 pub use lifecycle::{snapshot_dependencies, update_dependencies};
 pub use patches::PatchStackId;
-pub use git_sync::{match_installed_git_base_files, observe_installed_git_base, sync_dependencies, InstalledGitBase};
+pub use git_sync::{match_installed_git_base_files, observe_installed_git_base, observe_locked_git_manifest, sync_dependencies, InstalledGitBase};
 
 const LOCKFILE: &str = "wosy.lock";
 const DEPS: &str = "deps";
