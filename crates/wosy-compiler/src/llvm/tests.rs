@@ -23599,6 +23599,68 @@ run(true,3,5,7,6);
 }
 
 #[test]
+fn projected_owner_indexed_storage_tree_retires_descendants_before_backing() {
+    let text = "%%start
+struct Bottom { u64 mark; u64[] payload; }
+struct Middle { u64 mark; Bottom[] lower; }
+struct Top { u64 mark; Middle[] lower; }
+u64(u64,u64,u64,u64) run = fn(rows,count,top,index) {
+    Bottom[rows] bottom;
+    u64[count] payload;
+    bottom[0].payload = payload;
+    *(u64[]) leaf = &bottom[0].payload;
+    u64 saved = (*leaf)[index];
+    Middle[top] middle;
+    middle[0].lower = bottom;
+    Top[top + 1] upper;
+    upper[0].lower = middle;
+    saved
+};
+run(3,5,7,4);
+%%end";
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let source = SourceIdentity::new("project".into(), "package".into(), "src/projected-indexed-storage-tree.w".into(), "r1".into());
+        let prepare = |text: &str| {
+            let parsed = parse_source(source.clone(), text.to_owned(), &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            crate::prepare_scalar_project_with_access(
+                vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+                vec![source.clone()], ScalarPreparationInputs { target_layout: layout },
+                Some(wosy_stdlib_source::CheckedAccessComponent::linked()))
+        };
+        let borrowed = text.replace("u64 saved = (*leaf)[index];", "")
+            .replace("    saved", "    (*leaf)[index]");
+        let diagnostics = match prepare(&borrowed) {
+            Ok(prepared) => analyze_scalar_build(&prepared).diagnostics().to_vec(),
+            Err(failure) => failure.into_ordered_diagnostics(),
+        };
+        assert!(diagnostics.iter().any(|error| error.code == "B0003"), "{diagnostics:?}");
+        let conditional = text.replace("    upper[0].lower = middle;",
+            "    if (rows == 3) { upper[0].lower = middle; } else { upper[0].lower = middle; };");
+        for (program, fixture) in [(text, "indexed-storage-tree"), (conditional.as_str(), "indexed-storage-tree-joined")] {
+            let prepared = prepare(program).unwrap_or_else(|failure| panic!("{:?}", failure.into_ordered_diagnostics()));
+            let build = analyze_scalar_build(&prepared);
+            assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+            let ir = emit_scalar_build_project_llvm(&build).unwrap_or_else(|error| panic!("{error}")).to_text();
+            let run = project_function_name(&source, "run");
+            let caller = self_tail_test_body(&ir, "i64", &run);
+            assert_eq!(caller.matches("call ptr @__wosy_core_alloc").count(), 4, "{caller}");
+            assert_eq!(caller.matches("call void @__wosy_core_free").count(), 4, "{caller}");
+            if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
+                let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+                let adapter = format!(r#"
+    define i64 @wosy_indexed_storage_tree(i64 %rows, i64 %count, i64 %top, i64 %i) {{
+        %value = call i64 @"{run}"(i64 %rows, i64 %count, i64 %top, i64 %i)
+        ret i64 %value
+    }}
+    "#);
+                write_projected_owner_qualification(out, target, fixture, &ir, &adapter);
+            }
+        }
+    }
+}
+
+#[test]
 fn projected_owner_indexed_child_accepts_a_generic_move_only_inline_row() {
     let text = "%%start
 struct Cell { u8 tag; u64 value; }

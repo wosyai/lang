@@ -173,6 +173,7 @@ pub(crate) struct EmittableIndexedOwnerInstall {
     pub(crate) owner: ReferenceBindingId,
     pub(crate) field: ScalarStructFieldId,
     pub(crate) child: ReferenceBindingId,
+    pub(crate) subtree: Option<ReferenceBindingId>,
     pub(crate) element: ScalarType,
     pub(crate) rhs: usize,
     pub(crate) selector: usize,
@@ -186,6 +187,7 @@ pub(crate) type ProjectedFieldLane = (ReferenceBindingId, ScalarStructFieldId);
 struct IndexedCarrierFlow {
     aliases: BTreeMap<ReferenceBindingId, ReferenceBindingId>,
     standalone: BTreeMap<ReferenceBindingId, ScalarStructFieldId>,
+    nested_installs: BTreeMap<CfgPointId, ReferenceBindingId>,
     terminal: BTreeMap<ProjectedFieldLane, ReferenceBindingId>,
     replacement: BTreeMap<CfgPointId, (ReferenceBindingId, BTreeMap<(IndexedOwnerRow, ScalarStructFieldId), IndexedChildPresence>)>,
 }
@@ -883,7 +885,9 @@ impl<'a> ProjectedExtents<'a> {
         let mut successor = BTreeMap::new();
         let mut terminal_cache = BTreeMap::new();
         let wrapped: BTreeSet<_> = self.facts.indexed_carrier_roots.values()
-            .chain(self.facts.indexed_carrier_installs.values().filter_map(|(_, root)| root.as_ref())).collect();
+            .chain(self.facts.indexed_carrier_installs.values().filter_map(|(_, root)| root.as_ref()))
+            .chain(self.facts.indexed_owner_installs.values().filter(|receipt| receipt.populated_child)
+                .map(|receipt| self.indexed_root(&receipt.child))).collect();
         for (destination, receipt) in &self.facts.indexed_owner_moves {
             successor.entry(&receipt.source).and_modify(|entry| *entry = None).or_insert(Some(destination));
         }
@@ -892,7 +896,7 @@ impl<'a> ProjectedExtents<'a> {
                 || !neutral.insert(point) || !assign.insert(point) || !transfers.insert(receipt.transfer)
                 || indexed_installs.insert(receipt.receiver.0, EmittableIndexedOwnerInstall {
                     owner: receipt.owner.clone(), field: receipt.child_field.clone(),
-                    child: receipt.child.clone(), element: receipt.element.clone(),
+                    child: receipt.child.clone(), subtree: None, element: receipt.element.clone(),
                     rhs: receipt.value.0, selector: receipt.selector.0, index: receipt.index.clone(), previous: IndexedChildPresence::Released,
                 }).is_some()
             { return None; }
@@ -988,7 +992,9 @@ impl<'a> ProjectedExtents<'a> {
             }
         }
         for (&point, receipt) in &self.facts.indexed_owner_installs {
-            indexed_installs.get_mut(&receipt.receiver.0)?.previous = *indexed_replacements.get(&point)?;
+            let install = indexed_installs.get_mut(&receipt.receiver.0)?;
+            install.previous = *indexed_replacements.get(&point)?;
+            install.subtree = carrier_flow.nested_installs.remove(&point);
         }
         let mut plain_types = HashMap::new();
         let mut indexed_move_roots = BTreeMap::new();
@@ -1187,6 +1193,30 @@ impl<'a> ProjectedExtents<'a> {
         use ProjectedOwnerTransition as T;
         type Owner<'a> = (&'a ReferenceBindingId, Option<&'a ScalarStructFieldId>);
         type ChildRows<'a> = BTreeMap<&'a ScalarStructFieldId, BTreeMap<&'a IndexedOwnerRow, IndexedChildPresence>>;
+        type NestedRoots<'a> = BTreeMap<&'a ReferenceBindingId, BTreeMap<(&'a IndexedOwnerRow, &'a ScalarStructFieldId), &'a ReferenceBindingId>>;
+
+        // Remove a tree of concrete typed owners. A root can be in only one
+        // incoming edge; a repeated or missing allocation cannot be retired.
+        fn drain<'a>(
+            root: &'a ReferenceBindingId, children: &mut BTreeMap<&'a ReferenceBindingId, ChildRows<'a>>,
+            nested: &mut NestedRoots<'a>, nested_owners: &mut BTreeSet<&'a ReferenceBindingId>,
+        ) -> Option<Vec<(&'a ReferenceBindingId, ChildRows<'a>)>> {
+            let mut result = Vec::new();
+            let mut pending = vec![root];
+            while let Some(owner) = pending.pop() {
+                nested_owners.remove(owner);
+                let owned = children.remove(owner)?;
+                if let Some(descendants) = nested.remove(owner) {
+                    for ((index, field), child) in descendants {
+                        if owned.get(field)?.get(index) != Some(&IndexedChildPresence::Live) { return None; }
+                        pending.push(child);
+                    }
+                }
+                result.push((owner, owned));
+            }
+            Some(result)
+        }
+
         #[derive(Default, Clone, PartialEq, Eq)]
         struct Live<'a> {
             owners: BTreeSet<Owner<'a>>,
@@ -1207,6 +1237,8 @@ impl<'a> ProjectedExtents<'a> {
             // No dynamic alias or implicit release is assumed for rows:
             // reaching paths must agree on exactly which children they own.
             children: BTreeMap<&'a ReferenceBindingId, ChildRows<'a>>,
+            nested: NestedRoots<'a>,
+            nested_owners: BTreeSet<&'a ReferenceBindingId>,
             indexed_loans: BTreeSet<CfgPointId>,
             root_retired: BTreeSet<&'a ReferenceBindingId>,
             maybe_root_retired: BTreeSet<&'a ReferenceBindingId>,
@@ -1263,7 +1295,8 @@ impl<'a> ProjectedExtents<'a> {
             row.push((from, key, detached));
         }
         for receipt in self.facts.indexed_owner_installs.values() {
-            if moves.insert(receipt.transfer, vec![((&receipt.child, None), None, Vacancy::Unchanged)]).is_some() {
+            if moves.insert(receipt.transfer, vec![((&receipt.child, None), None,
+                if receipt.populated_child { Vacancy::IndexedMove } else { Vacancy::Unchanged })]).is_some() {
                 return None;
             }
         }
@@ -1395,8 +1428,15 @@ impl<'a> ProjectedExtents<'a> {
                                     if Some(old) == incoming || live.indexed_loans.iter().any(|issue|
                                         root_of(&live.aliases, &indexed_loans.borrows[&indexed_loans.issuances[issue]].owner) == old)
                                     { return None; }
+                                    let mut prior = drain(old, &mut live.children, &mut live.nested, &mut live.nested_owners)?.into_iter();
+                                    let (_, old_children) = prior.next()?;
+                                    // Nested child drops at this early statement only use
+                                    // receipts proven present throughout this subtree.
+                                    if prior.any(|(_, rows)| rows.values().any(|items|
+                                        items.values().any(|presence| *presence != IndexedChildPresence::Live)))
+                                    { return None; }
                                     let mut inventory = BTreeMap::new();
-                                    for (field, rows) in live.children.remove(old)? {
+                                    for (field, rows) in old_children {
                                         for (row, presence) in rows { inventory.insert((row.clone(), field.clone()), presence); }
                                     }
                                     if carrier_flow.replacement.insert(point.id, (old.clone(), inventory)).is_some() { return None; }
@@ -1429,7 +1469,8 @@ impl<'a> ProjectedExtents<'a> {
                 let release = root_releases.1.get_mut(&call)?;
                 let owner = indexed_plain_releases.get_key_value(&release.owner)?.0;
                 let root = root_of(&live.aliases, owner);
-                if !live.pending.is_empty() || !live.owners.remove(&(owner, None))
+                if live.nested.contains_key(root)
+                    || !live.pending.is_empty() || !live.owners.remove(&(owner, None))
                     || !live.root_retired.insert(owner) || live.loans.contains_key(&(owner, None))
                     || live.indexed_loans.iter().any(|issue|
                         root_of(&live.aliases, &indexed_loans.borrows[&indexed_loans.issuances[issue]].owner) == root)
@@ -1445,7 +1486,11 @@ impl<'a> ProjectedExtents<'a> {
             }
             if let Some(&call) = indexed_releases.0.get(&point.id) {
                 let release = indexed_releases.1.get(&call)?;
-                let presence = live.children.get_mut(root_of(&live.aliases, &release.owner))?
+                let root = root_of(&live.aliases, &release.owner);
+                if live.nested.get(root).is_some_and(|nested| nested.contains_key(&(&release.row, &release.field))) {
+                    return None;
+                }
+                let presence = live.children.get_mut(root)?
                     .get_mut(&release.field)?.get_mut(&release.row)?;
                 if !live.pending.is_empty() || !live.owners.contains(&(&release.owner, None))
                     || live.indexed_loans.iter().any(|issue| {
@@ -1482,7 +1527,16 @@ impl<'a> ProjectedExtents<'a> {
                     })
                     || !live.pending.remove(&(receipt.transfer, None))
                 { return None; }
-                let rows = live.children.entry(root_of(&live.aliases, &receipt.owner)).or_default().entry(&receipt.child_field).or_default();
+                let owner = root_of(&live.aliases, &receipt.owner);
+                let child = root_of(&live.aliases, &receipt.child);
+                if receipt.populated_child {
+                    if child == owner || !live.children.contains_key(child)
+                        || !live.nested_owners.insert(child)
+                        || live.vacant.values().any(|alias| *alias == Some(&receipt.child))
+                    { return None; }
+                    if carrier_flow.nested_installs.insert(point.id, child.clone()).is_some() { return None; }
+                }
+                let rows = live.children.entry(owner).or_default().entry(&receipt.child_field).or_default();
                 // A second name can select the same physical row. Only
                 // distinct literal indexes guarantee disjointness today;
                 // repeated uses of the same stable value are one owner.
@@ -1506,6 +1560,16 @@ impl<'a> ProjectedExtents<'a> {
                 let previous = rows.insert(&receipt.index, IndexedChildPresence::Live)
                     .unwrap_or(IndexedChildPresence::Released);
                 indexed_replacements.insert(point.id, previous);
+                let key = (&receipt.index, &receipt.child_field);
+                let old = live.nested.get_mut(owner).and_then(|nested| nested.remove(&key));
+                if let Some(old) = old {
+                    if previous != IndexedChildPresence::Live
+                        || drain(old, &mut live.children, &mut live.nested, &mut live.nested_owners)?.into_iter()
+                            .any(|(_, rows)| rows.values().any(|items| items.values().any(|p| *p != IndexedChildPresence::Live)))
+                    { return None; }
+                    if live.nested.get(owner).is_some_and(|nested| nested.is_empty()) { live.nested.remove(owner); }
+                }
+                if receipt.populated_child && live.nested.entry(owner).or_default().insert(key, child).is_some() { return None; }
             }
             if let Some(access) = self.facts.projected_array_accesses.get(&point.id) {
                 let owner = (&access.owner, access.detached_from.is_none().then_some(&access.field));
@@ -1548,7 +1612,7 @@ impl<'a> ProjectedExtents<'a> {
                             return None;
                         }
                         let root = live.aliases.remove(owner)?;
-                        retirement(root, live.children.remove(root)?);
+                        for (root, rows) in drain(root, &mut live.children, &mut live.nested, &mut live.nested_owners)? { retirement(root, rows); }
                         if carrier_flow.standalone.insert(owner.clone(), former.clone()).is_some() {
                             return None;
                         }
@@ -1562,14 +1626,14 @@ impl<'a> ProjectedExtents<'a> {
                             continue;
                         }
                         if !live.owners.remove(&(owner, None)) && !live.maybe_root_retired.remove(owner) { return None; }
-                        retirement(root, live.children.remove(root)?);
+                        for (root, rows) in drain(root, &mut live.children, &mut live.nested, &mut live.nested_owners)? { retirement(root, rows); }
                     }
                     for (owner, field) in releases {
                         let lane = (owner, Some(field));
                         if live.owners.remove(&lane) {
                             if let Some(root) = live.carried.remove(&lane) {
                                 carrier_flow.terminal.insert((owner.clone(), field.clone()), root.clone());
-                                retirement(root, live.children.remove(root)?);
+                                for (root, rows) in drain(root, &mut live.children, &mut live.nested, &mut live.nested_owners)? { retirement(root, rows); }
                             }
                             continue;
                         }
@@ -1577,7 +1641,9 @@ impl<'a> ProjectedExtents<'a> {
                         if let Some(detached) = detached.filter(|owner| live.owners.remove(&(*owner, None))) {
                             if !leaving.contains(detached) { return None; }
                             let root = live.aliases.remove(detached).unwrap_or_else(|| self.indexed_root(detached));
-                            if let Some(children) = live.children.remove(root) { retirement(root, children); }
+                            if live.children.contains_key(root) {
+                                for (root, rows) in drain(root, &mut live.children, &mut live.nested, &mut live.nested_owners)? { retirement(root, rows); }
+                            }
                             detached_releases.insert((owner.clone(), field.clone()), detached.clone());
                         } else {
                             vacant_releases.insert((owner.clone(), field.clone()));
@@ -1589,7 +1655,7 @@ impl<'a> ProjectedExtents<'a> {
                 { return None; }
             }
             if point.successors.is_empty() && (!live.owners.is_empty() || !live.pending.is_empty()
-                || !live.vacant.is_empty() || !live.carried.is_empty() || !live.aliases.is_empty() || !live.standalone.is_empty() || !live.children.is_empty() || !live.root_retired.is_empty()
+                || !live.vacant.is_empty() || !live.carried.is_empty() || !live.aliases.is_empty() || !live.standalone.is_empty() || !live.children.is_empty() || !live.nested.is_empty() || !live.nested_owners.is_empty() || !live.root_retired.is_empty()
                 || !live.maybe_root_retired.is_empty()) {
                 return None;
             }

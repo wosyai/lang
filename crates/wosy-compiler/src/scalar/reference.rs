@@ -4200,8 +4200,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
             let index = self.typed_indexed_owner_row(index, selector)?;
             let types = &self.call_sites.structure.checked_types;
             let ScalarType::RuntimeArray { element, .. } = types.places.get(&destination)? else { return None; };
-            if !aggregate::ordinary_inline_row(element, &|id| self.structs.iter().find(|row| row.id == *id))
-                || !matches!(types.places.get(&prefix), Some(ScalarType::Struct(id)) if id == &child_field.structure)
+            let inline = aggregate::ordinary_inline_row(element, &|id| self.structs.iter().find(|row| row.id == *id));
+            if !matches!(types.places.get(&prefix), Some(ScalarType::Struct(id)) if id == &child_field.structure)
                 || !matches!(types.places.get(&root), Some(ScalarType::RuntimeArray { element, .. })
                     if matches!(element.as_ref(), ScalarType::Struct(id) if id == &child_field.structure))
             { return None; }
@@ -4213,9 +4213,16 @@ impl<'a> ReferenceFlowBuilder<'a> {
             if owner != child || &place.binding != child || !place.projections.is_empty()
                 || moved != element || !self.cfg.allocations.contains(child)
             { return None; }
+            let moves = &self.proof_points.indexed_owner_moves;
+            let root = moves.get(child).map_or(child, |receipt| &receipt.root);
+            let populated_child = matches!(element.as_ref(), ScalarType::Struct(_))
+                && self.proof_points.indexed_owner_installs.values().any(|known|
+                    moves.get(&known.owner).map_or(&known.owner, |moved| &moved.root) == root);
+            if !inline && !populated_child { return None; }
             Some(super::control::IndexedOwnerInstall {
                 owner: target.binding.clone(), carrier,
-                child_field: child_field.clone(), child: child.clone(), element: element.as_ref().clone(),
+                child_field: child_field.clone(), child: child.clone(), populated_child,
+                element: element.as_ref().clone(),
                 receiver: destination, selector, index, rhs, value: written, transfer: *transfer,
             })
         })();

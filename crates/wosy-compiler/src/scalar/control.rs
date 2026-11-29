@@ -361,6 +361,7 @@ pub(super) struct IndexedOwnerInstall {
     pub(super) carrier: Option<(super::ReferenceBindingId, ScalarStructFieldId)>,
     pub(super) child_field: ScalarStructFieldId,
     pub(super) child: super::ReferenceBindingId,
+    pub(super) populated_child: bool,
     pub(super) element: ScalarType,
     pub(super) receiver: OccurrenceOrdinal,
     pub(super) selector: OccurrenceOrdinal,
