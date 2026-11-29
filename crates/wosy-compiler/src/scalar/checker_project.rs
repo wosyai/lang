@@ -23397,8 +23397,23 @@ i32(i32) transform=fn(x) { x };
                 .run_private_authored_root(NonZeroUsize::MIN).unwrap();
             assert!(main.directives.is_empty());
             let broad = wrong.replace("route==-1 && leg==-3", "route<0");
-            assert!(matches!(prepare(&broad, layout, scope).run_private_authored_root(NonZeroUsize::MIN),
-                Err(ScalarOrderedCheckerOutcome::Unsupported)));
+            let (wide, _) = prepare(&broad, layout, scope).run_private_authored_root(NonZeroUsize::MIN).unwrap();
+            assert_eq!(wide.directives, prepare(&broad, layout, scope).run().unwrap().directives);
+            let [failing] = wide.directives.as_slice() else { panic!("the exact wide failing preimage survives"); };
+            let edge = BigInt::from(-19);
+            assert!(failing.witness.intervals_at(0, 0).unwrap().eq([(&edge, &edge)]));
+            let wide_valid = broad.replace("key!=-19", "key<0");
+            let (proved, _) = prepare(&wide_valid, layout, scope).run_private_authored_root(NonZeroUsize::MIN).unwrap();
+            assert!(proved.active && proved.directives.is_empty());
+            let sparse = broad.replace("if (route<0)", "if (route<0 && leg==-3)");
+            let impossible_hole = sparse.replace("key!=-19", "key!=-20");
+            let (hole, _) = prepare(&impossible_hole, layout, scope)
+                .run_private_authored_root(NonZeroUsize::MIN).unwrap();
+            assert!(hole.active && hole.directives.is_empty());
+            let (sparse, _) = prepare(&sparse, layout, scope)
+                .run_private_authored_root(NonZeroUsize::MIN).unwrap();
+            let [report] = sparse.directives.as_slice() else { panic!("key -19 belongs to the exact residue class"); };
+            assert!(report.witness.intervals_at(0, 0).unwrap().eq([(&edge, &edge)]));
             let both = wrong.replace("%%end", &format!("core.require(false, {OUTPUT}); %%end"));
             let (startup, _) = prepare(&both, layout, ScalarCheckerScope::MainFlowOnly)
                 .run_private_authored_root(NonZeroUsize::MIN).unwrap();

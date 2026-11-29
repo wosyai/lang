@@ -1375,3 +1375,34 @@ fn check_cap_process_finds_exact_wide_pair_boundary() {
         }
     }
 }
+
+#[test]
+fn check_cap_process_proves_sparse_radix_preimage_without_enumerating_the_interval() {
+    let guard = require("radix failure", 13, "radix.txt").replacen("false", "key != -20", 1);
+    let program = format!(r#"%%start
+        f32(i32, i32, i32) query = fn(key, row, column) {{
+            i32 route = key / 16;
+            i32 leg = key % 16;
+            if (row == -1 && column == 0) {{
+                if (route < 0 && leg == -3) {{ {guard} 1.0 }} else {{ 0.0 }}
+            }} else {{ 0.0 }}
+        }};
+    %%end"#);
+    for layout in ["native", "wasm-wasip1"] {
+        let project = Fixture::new();
+        project.package("", layout, "dev", "", &program);
+        let checks = [&["--declared-package"][..], &["--declared-package", "--all-errors"][..]];
+        for flags in checks {
+            assert_terminal(&project.run(flags), 0, b"", b"");
+            assert!(!project.output().exists());
+        }
+        fs::write(project.0.join("src/main.w"), program.replace("key != -20", "key != -19")).unwrap();
+        for flags in checks {
+            assert_terminal(&project.run(flags), 13, b"radix failure", b"[radix failure]");
+            assert_eq!(fs::read(project.output().join("radix.txt")).unwrap(), b"radix failure");
+            project.clear();
+        }
+        assert_terminal(&project.run(&["--main-flow-only"]), 0, b"", b"");
+        assert!(!project.output().exists());
+    }
+}

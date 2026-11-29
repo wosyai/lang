@@ -8958,6 +8958,42 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                     continue;
                 }
                 if let Some(directive) = structure.checker_directives.get(&expression) {
+                    #[cfg(feature = "internal-checker")]
+                    if COLLECT && authored_return.discards_closed_float_output()
+                        && directive.operation == CheckerOperation::Require
+                        && path.0.iter().any(IntegerRow::has_closed_radix)
+                        && matches!(directive.predicate,
+                            Some(CheckerPredicate::Boolean(_) | CheckerPredicate::Integer(_)))
+                    {
+                        let histories = roots.callable_history?;
+                        let predicate = directive.predicate.as_ref()?;
+                        roots.reached_obligation = true;
+                        for group in group_callable_rows(&path.0, |row| row.callable_history, path.0.len(), histories)? {
+                            let mut rejected = IntegerInputs::default();
+                            for row in group {
+                                histories.borrow().charge(row.len().saturating_add(1))?;
+                                for row in IntegerInputs(vec![row.clone()]).failing_witness(roots, predicate)?.0 {
+                                    let work = roots.ordinary_local_work.get_or_insert(0);
+                                    if let Some(exact) = realize_radix_requirement_witness(row, work)? {
+                                        rejected.0.push(exact);
+                                    }
+                                }
+                            }
+                            if !rejected.is_unreachable() {
+                                let tracker = histories.borrow();
+                                tracker.charge(roots.axes.len().saturating_add(1))?;
+                                let mut work = tracker.work.get();
+                                let equal_axes = rejected.common_equal_axes_bounded(&mut work)?;
+                                tracker.work.set(work);
+                                drop(tracker);
+                                (failures.as_deref_mut()?.sink)(IntegerCheckFailure {
+                                    directive: expression, equal_axes, state: rejected, axes: roots.axes.clone(),
+                                });
+                                roots.after_startup_candidate()?;
+                            }
+                        }
+                        continue;
+                    }
                     // Expand only after enclosing guards have narrowed the
                     // source. No witness may use independent marginals.
                     #[cfg(feature = "internal-checker")]
@@ -11769,6 +11805,30 @@ fn compute_row_integer_operation(
 enum FiniteIntegerInstall {
     Append,
     OverwriteSource,
+}
+
+// Select a feasible triple from the *already narrowed* rejecting row. The
+// projection's input hull alone is not sufficient when residue classes have
+// holes. Preserve all other typed axes and the original history identity.
+#[cfg(feature = "internal-checker")]
+fn realize_radix_requirement_witness(mut row: IntegerRow, work: &mut usize) -> Option<Option<IntegerRow>> {
+    let Some(relation) = row.closed_radix.take() else { return Some(Some(row)); };
+    let read = |axis: Option<usize>| match axis {
+        Some(axis) => row.get(axis).map(Rc::as_ref),
+        None => Some(relation.domain.as_ref()),
+    };
+    let Some(projected) = super::symbolic_integer::signed_radix_projection(
+        row.get(relation.input)?, read(relation.quotient)?, read(relation.remainder)?, &relation.radix, work,
+    )? else { return Some(None); };
+    for (axis, value) in [Some(relation.input), relation.quotient, relation.remainder].into_iter().zip(&projected.first) {
+        if let Some(axis) = axis {
+            let mut cost = row.equal_axes().len().saturating_add(1);
+            row.charge_affine_replacement(axis, 1, &mut cost)?;
+            charge_call_work(work, cost)?;
+            row.replace_domain(axis, Rc::new(IntegerSet::singleton(value)));
+        }
+    }
+    Some(Some(row))
 }
 
 #[cfg(feature = "internal-checker")]
