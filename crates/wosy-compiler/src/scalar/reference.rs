@@ -6367,16 +6367,19 @@ pub(super) enum CheckerOrdinaryBoolean {
 #[cfg(feature = "internal-checker")]
 impl CheckerOrdinaryBoolean {
     fn call_guard_shape(&self) -> (bool, usize) {
-        match self {
-            Self::Call(_) => (true, 1),
-            Self::Not(child) => { let (calls, nodes) = child.call_guard_shape(); (calls, nodes + 1) }
-            Self::And(children) | Self::Or(children) => {
-                let (left, lhs) = children[0].call_guard_shape();
-                let (right, rhs) = children[1].call_guard_shape();
-                (left || right, lhs + rhs + 1)
+        let mut calls = false;
+        let mut nodes = 0;
+        let mut pending = vec![self];
+        while let Some(node) = pending.pop() {
+            nodes += 1;
+            match node {
+                Self::Call(_) => calls = true,
+                Self::Not(child) => pending.push(child),
+                Self::And(children) | Self::Or(children) => pending.extend(children.iter()),
+                _ => {},
             }
-            _ => (false, 1),
         }
+        (calls, nodes)
     }
 }
 
@@ -8245,10 +8248,7 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
         {
             return None;
         }
-        // Bound discovery as well as metadata allocation. Keep the
-        // admitted prefix so dead oversized subtrees remain harmless.
-        let mut remaining = 32;
-        Some(self.prepare_ordinary_boolean(expression, names, occurrence, &mut remaining)
+        Some(self.prepare_ordinary_boolean(expression, names, occurrence)
             .unwrap_or(CheckerOrdinaryBoolean::Opaque))
     }
 
@@ -8298,45 +8298,69 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
     #[cfg(feature = "internal-checker")]
     fn prepare_ordinary_boolean(
         &self, expression: &ScalarExpression, names: &BTreeMap<String, WalkBinding>,
-        occurrence: Option<OccurrenceOrdinal>, remaining: &mut usize,
+        occurrence: Option<OccurrenceOrdinal>,
     ) -> Option<CheckerOrdinaryBoolean> {
         use CheckerOrdinaryBoolean as Boolean;
-        if *remaining == 0 { return Some(Boolean::Opaque); }
-        *remaining -= 1;
-        let child = |edge| -> Option<Option<OccurrenceOrdinal>> {
-            let Some(parent) = occurrence else { return Some(None); };
+        enum Work<'a> {
+            Visit(&'a ScalarExpression, Option<OccurrenceOrdinal>),
+            Binary(bool),
+            Not,
+        }
+        let child = |parent, edge| -> Option<Option<OccurrenceOrdinal>> {
+            let Some(parent) = parent else { return Some(None); };
             let OccurrenceNode::Expression(child) = self.structure.edges.get(&(OccurrenceParent::Expression(parent), edge))?
                 else { return None; };
             Some(Some(*child))
         };
-        Some(match expression {
-            ScalarExpression::Boolean { value, .. } => Boolean::Constant(*value),
-            ScalarExpression::Binary { operator: operator @ (BinaryOperator::And | BinaryOperator::Or), left, right, .. } => {
-                let lhs = self.prepare_ordinary_boolean(left, names, child(OccurrenceEdge::BinaryLeft)?, remaining)?;
-                let rhs = self.prepare_ordinary_boolean(right, names, child(OccurrenceEdge::BinaryRight)?, remaining)?;
-                let operands = Box::new([lhs, rhs]);
-                if *operator == BinaryOperator::And { Boolean::And(operands) } else { Boolean::Or(operands) }
-            }
-            ScalarExpression::Unary { operator: super::UnaryOperator::LogicalNot, operand, .. } =>
-                Boolean::Not(Box::new(self.prepare_ordinary_boolean(operand, names, child(OccurrenceEdge::UnaryOperand)?, remaining)?)),
-            _ => {
-                if let Some(binding) = self.ordinary_contextual_bool(expression, occurrence) {
-                    Boolean::ContextualBinding(binding)
-                } else if let Some(binding) = self.ordinary_bool_binding(expression, names, occurrence) {
-                    Boolean::Binding(binding)
-                } else if let Some(call) = occurrence.and_then(|call| self.ordinary_bool_call(expression, call)) {
-                    Boolean::Call(call)
-                } else if let Some(comparison) = self.ordinary_integer_comparison(expression, names, occurrence, false) {
-                    Boolean::Lexical(comparison)
-                } else if let Some(predicate) = self.ordinary_literal_predicate(expression, names, occurrence) {
-                    Boolean::Integer(predicate)
-                } else if let Some(comparison) = occurrence.and_then(|site| self.prepared_difference_comparison(expression, site)) {
-                    Boolean::Difference(Box::new(comparison))
-                } else {
-                    Boolean::Opaque
+        let mut pending = vec![Work::Visit(expression, occurrence)];
+        let mut values = Vec::new();
+        while let Some(work) = pending.pop() {
+            let value = match work {
+                Work::Visit(expression, occurrence) => match expression {
+                    ScalarExpression::Boolean { value, .. } => Boolean::Constant(*value),
+                    ScalarExpression::Binary {
+                        operator: operator @ (BinaryOperator::And | BinaryOperator::Or), left, right, ..
+                    } => {
+                        pending.extend([
+                            Work::Binary(*operator == BinaryOperator::And),
+                            Work::Visit(right, child(occurrence, OccurrenceEdge::BinaryRight)?),
+                            Work::Visit(left, child(occurrence, OccurrenceEdge::BinaryLeft)?),
+                        ]);
+                        continue;
+                    }
+                    ScalarExpression::Unary { operator: super::UnaryOperator::LogicalNot, operand, .. } => {
+                        pending.extend([Work::Not, Work::Visit(operand, child(occurrence, OccurrenceEdge::UnaryOperand)?)]);
+                        continue;
+                    }
+                    _ => {
+                        if let Some(binding) = self.ordinary_contextual_bool(expression, occurrence) {
+                            Boolean::ContextualBinding(binding)
+                        } else if let Some(binding) = self.ordinary_bool_binding(expression, names, occurrence) {
+                            Boolean::Binding(binding)
+                        } else if let Some(call) = occurrence.and_then(|call| self.ordinary_bool_call(expression, call)) {
+                            Boolean::Call(call)
+                        } else if let Some(comparison) = self.ordinary_integer_comparison(expression, names, occurrence, false) {
+                            Boolean::Lexical(comparison)
+                        } else if let Some(predicate) = self.ordinary_literal_predicate(expression, names, occurrence) {
+                            Boolean::Integer(predicate)
+                        } else if let Some(comparison) = occurrence.and_then(|site| self.prepared_difference_comparison(expression, site)) {
+                            Boolean::Difference(Box::new(comparison))
+                        } else {
+                            Boolean::Opaque
+                        }
+                    }
+                },
+                Work::Binary(and) => {
+                    let right = values.pop()?;
+                    let left = values.pop()?;
+                    let operands = Box::new([left, right]);
+                    if and { Boolean::And(operands) } else { Boolean::Or(operands) }
                 }
-            }
-        })
+                Work::Not => Boolean::Not(Box::new(values.pop()?)),
+            };
+            values.push(value);
+        }
+        (values.len() == 1).then(|| values.pop()).flatten()
     }
 
     #[cfg(feature = "internal-checker")]

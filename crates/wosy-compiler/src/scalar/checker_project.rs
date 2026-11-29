@@ -42735,6 +42735,38 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
 
     #[cfg(feature = "internal-checker")]
     #[test]
+    fn private_large_ordinary_guard_retains_the_decisive_symbolic_split() {
+        use super::super::checker_flow::{search_closed_callable_histories, CallableHistoryCompletion};
+        let app = source("src/main.w", "private-large-ordinary-guard");
+        let mut layer = vec!["true".to_owned(); 64];
+        while layer.len() > 1 {
+            layer = layer.chunks_exact(2).map(|pair| format!("({} && {})", pair[0], pair[1])).collect();
+        }
+        let program = format!(r#"%%start
+            unit(u8) report = fn(value) {{
+                if ({} && value == 0) {{
+                    core.require(false, {{ .stdout = "zero"; .stderr = ""; .code = 1; .files = []; }});
+                }} else {{
+                    core.require(false, {{ .stdout = "nonzero"; .stderr = ""; .code = 2; .files = []; }});
+                }};
+            }};
+        %%end"#, layer[0]);
+        for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            let prepared = prepare_checker_project(vec![(declarations(&app, &program), Vec::new())],
+                vec![app.clone()], ScalarPreparationInputs { target_layout: layout }).unwrap();
+            let (_, calls) = prepared.parts();
+            let body = calls.function_body(0, 0, None).unwrap();
+            let work = std::cell::Cell::new(0);
+            let mut reported = std::collections::HashSet::new();
+            let ended = search_closed_callable_histories(body, IntegerRequirementEntry::Arbitrary, &work,
+                None, |failure, _| { reported.insert(failure.directive); Some(false) }).unwrap();
+            assert!(matches!(ended, CallableHistoryCompletion::Exhausted(true)));
+            assert_eq!(reported.len(), 2);
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
     fn private_prepared_require_finishes_the_whole_same_history_before_cap() {
         let app = source("src/main.w", "private-complete-history");
         let program = r#"%%start
