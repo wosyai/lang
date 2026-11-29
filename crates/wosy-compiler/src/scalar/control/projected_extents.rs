@@ -1213,8 +1213,12 @@ impl<'a> ProjectedExtents<'a> {
                     ((*source, None), None, *transfer,
                         if carried.is_some() { Vacancy::IndexedMove } else { Vacancy::Unchanged })
                 }
-                T::FieldReplacement { source, transfer, source_field: None, .. } =>
-                    ((*source, None), None, *transfer, Vacancy::Unchanged),
+                T::FieldReplacement { owner, field, source, transfer, source_field: None, .. } => {
+                    let carried = self.facts.indexed_carrier_roots.get(&((*owner).clone(), (*field).clone()));
+                    if carried.is_some_and(|root| root != self.indexed_root(source)) { return None; }
+                    ((*source, None), None, *transfer,
+                        if carried.is_some() { Vacancy::IndexedMove } else { Vacancy::Unchanged })
+                }
                 T::FieldReplacement { source, transfer, source_field: Some(field), .. } =>
                     ((*source, Some(*field)), None, *transfer, Vacancy::Transferred),
                 T::WholeMove { source, field, transfer, .. } =>
@@ -1305,11 +1309,15 @@ impl<'a> ProjectedExtents<'a> {
                         if !live.pending.remove(&(*transfer, Some(field))) || !live.owners.insert((owner, None)) {
                             return None;
                         },
-                    T::FieldReplacement { owner, field, transfer, .. } => {
-                        if self.facts.indexed_carrier_roots.contains_key(&((*owner).clone(), (*field).clone())) { return None; }
+                    T::FieldReplacement { owner, field, source, source_field, transfer, .. } => {
                         let lane = (*owner, Some(*field));
                         if live.loans.contains_key(&lane) || !live.pending.remove(&(*transfer, None)) { return None; }
                         let retire = live.owners.contains(&lane);
+                        if let Some(root) = self.facts.indexed_carrier_roots.get(&((*owner).clone(), (*field).clone())) {
+                            if retire || source_field.is_some() || root != self.indexed_root(source)
+                                || live.vacant.get(&lane) != Some(&Some(*source))
+                            { return None; }
+                        }
                         if !retire && (live.vacant.remove(&lane).is_none() || !live.owners.insert(lane)) {
                             return None;
                         }

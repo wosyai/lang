@@ -23524,8 +23524,19 @@ run(true,3,5,7,6);
     *(u64[]) view = &restored[0].child;
     (*view)[index]",
                 "lifted.stamp = index; lifted.stamp");
+        let reattached = retained.replace("lifted.stamp = index;", "Row[] temporary = lifted.storage; lifted.storage = temporary; lifted.stamp = index;");
+        let borrowed = reattached.replace("lifted.storage = temporary;", "*(u64[]) held = &temporary[0].child; lifted.storage = temporary;")
+            .replace("lifted.stamp
+", "lifted.stamp ^ (*held)[index]
+");
+        let diagnostics = match prepare(&borrowed) {
+            Ok(prepared) => analyze_scalar_build(&prepared).diagnostics().to_vec(),
+            Err(failure) => failure.into_ordered_diagnostics(),
+        };
+        assert!(diagnostics.iter().any(|error| error.code == "B0003"), "{diagnostics:?}");
         for (candidate, fixture) in [(text, "indexed-carrier-move"),
-            (composed.as_str(), "indexed-carrier-composed"), (retained.as_str(), "indexed-carrier-retained")] {
+            (composed.as_str(), "indexed-carrier-composed"), (retained.as_str(), "indexed-carrier-retained"),
+            (reattached.as_str(), "indexed-carrier-reattached")] {
             let prepared = prepare(candidate).unwrap_or_else(|failure| panic!("{:?}", failure.into_ordered_diagnostics()));
             let build = analyze_scalar_build(&prepared);
             assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
