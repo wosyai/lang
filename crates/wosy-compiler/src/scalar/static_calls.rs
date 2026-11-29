@@ -702,7 +702,8 @@ impl<'a> ScalarBuildValidation<'a> {
         super::resolution::substitute_projected_body_types(&mut function.body, substitutions);
         let ScalarType::Callable { parameters, outputs } = &function.signature else { return Err(error()); };
         if !reference::aggregate::private_runtime_write_signature(parameters, &outputs.outputs)
-            && !reference::aggregate::private_runtime_copy_write_signature(parameters, &outputs.outputs) {
+            && !reference::aggregate::private_runtime_copy_write_signature(parameters, &outputs.outputs)
+            && !reference::aggregate::private_runtime_copy_return_signature(parameters, &outputs.outputs) {
             return Err(error());
         }
         let mut module = ScalarModule::new(source.source.clone(), vec![ScalarItem::Function(function)], Vec::new());
@@ -721,7 +722,8 @@ impl<'a> ScalarBuildValidation<'a> {
             &prepared.project.modules, &prepared.calls,
             reference::ReferenceCapture { call_points: true, private_runtime_reads: true, projected_owners: false },
         );
-        let plan = results.concrete_runtime_writer_plan().ok_or_else(error)?;
+        let ScalarItem::Function(function) = &prepared.project.modules[0].items[0] else { return Err(error()); };
+        let plan = results.concrete_runtime_writer_plan(function).ok_or_else(error)?;
         Ok(ConcreteRuntimeWriter { prepared, results, plan })
     }
 

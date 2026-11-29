@@ -78,6 +78,8 @@ pub(crate) struct EmittableProjectedBorrow {
     pub(crate) place: usize,
     pub(crate) issuance: CfgPointId,
     pub(crate) invocation: CfgPointId,
+    pub(crate) retirement: CfgPointId,
+    pub(crate) result_reads: Vec<CfgPointId>,
 }
 
 #[derive(Clone, Debug)]
@@ -493,6 +495,7 @@ impl<'a> ProjectedExtents<'a> {
         }
         for (&call, borrow) in &borrows {
             if call != borrow.call || !lanes.contains_key(&borrow.field) || borrow.issuance >= borrow.invocation
+                || borrow.invocation > borrow.retirement
                 || !matches!(&self.cfg.points.get(borrow.issuance.0)?.kind, K::Borrow { place, loan }
                     if place.binding == borrow.owner && loan.origin_place == *place
                         && matches!(place.projections.as_slice(),
@@ -503,6 +506,16 @@ impl<'a> ProjectedExtents<'a> {
                         if argument_points.first() == Some(&borrow.issuance))
                 || !typed_effects.insert(borrow.issuance) || !typed_effects.insert(borrow.invocation)
             { return None; }
+            if borrow.result_reads.last().copied().unwrap_or(borrow.invocation) != borrow.retirement {
+                return None;
+            }
+            // The bound shared child remains live until its last recorded
+            // read. The exact source-use certificate owns every load here.
+            for &read in &borrow.result_reads {
+                if read <= borrow.invocation || !matches!(self.cfg.points.get(read.0)?.kind, K::ReadPlace { .. })
+                    || !typed_effects.insert(read)
+                { return None; }
+            }
         }
         neutral.extend(&typed_effects);
         let mut bindings: HashMap<_, Vec<EmittableProjectedBindingEvent>> = HashMap::new();
@@ -670,6 +683,7 @@ impl<'a> ProjectedExtents<'a> {
                     },
                 K::ReadPlace { candidates, .. } if candidates.iter().any(|place| owners.contains(&place.binding)) =>
                     if !self.facts.projected_array_accesses.contains_key(&point.id)
+                        && !typed_effects.contains(&point.id)
                         && !point_of_exact_move(self.cfg, point.id).is_some_and(|moved| exact_detaches.contains(&moved))
                     { return None; },
                 K::ReturnOutput { .. } if returning.as_ref().is_some_and(|result| result.output == point.id) => {},
@@ -737,7 +751,7 @@ impl<'a> ProjectedExtents<'a> {
             row.push((from, key, detached));
         }
         let loan_starts: HashMap<_, _> = borrows.values().map(|loan| (loan.issuance, loan)).collect();
-        let loan_ends: HashMap<_, _> = borrows.values().map(|loan| (loan.invocation, loan)).collect();
+        let loan_ends: HashMap<_, _> = borrows.values().map(|loan| (loan.retirement, loan)).collect();
         if loan_starts.len() != borrows.len() || loan_ends.len() != borrows.len() { return None; }
         let mut entries = vec![None; self.cfg.points.len()];
         *entries.first_mut()? = Some(Live::default());
@@ -795,7 +809,7 @@ impl<'a> ProjectedExtents<'a> {
             if let Some(borrow) = loan_starts.get(&point.id) {
                 let owner = (&borrow.owner, Some(&borrow.field));
                 if !live.pending.is_empty() || !live.owners.contains(&owner)
-                    || live.loans.insert(owner, borrow.invocation).is_some()
+                    || live.loans.insert(owner, borrow.retirement).is_some()
                 { return None; }
             }
             if let Some(borrow) = loan_ends.get(&point.id) {

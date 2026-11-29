@@ -454,7 +454,10 @@ pub(super) fn emit_private_runtime_access_call<'ctx>(
     let ScalarType::RuntimeArray { element, .. } = inner.as_ref()
         else { return Err("private runtime array call changed its scalar element type".into()); };
     let (pointer, length) = if site.projected {
-        if portable || *mutability != crate::scalar::ScalarReferenceMutability::Mutable {
+        if portable || (*mutability == crate::scalar::ScalarReferenceMutability::Shared
+            && !state.signatures.get(symbol).is_some_and(|ty| matches!(ty, ScalarType::Callable { outputs, .. }
+                if crate::scalar::reference_copy_return_signature(parameters, &outputs.outputs))))
+        {
             return Err("projected checked loan changed its private access mode".into());
         }
         let pair = super::projected_owner::capture_borrow(context, state, occurrence, place, element, declaration)?;
@@ -523,6 +526,9 @@ pub(super) fn emit_private_runtime_access_call<'ctx>(
             function_type.get_param_types().as_slice()
                 == [descriptor.into(), context.i64_type().into(), basic_type(context, &parameters[2], state.target_layout)?.into()]
                 && function_type.get_return_type().is_none()
+        } else if !mutable && site.projected && crate::scalar::reference_copy_return_signature(parameters, &outputs.outputs) {
+            function_type.get_param_types().as_slice() == [descriptor.into(), context.i64_type().into()]
+                && function_type.get_return_type() == Some(basic_type(context, &outputs.outputs[0].ty, state.target_layout)?)
         } else if !mutable && (crate::scalar::private_runtime_read_signature(parameters, &outputs.outputs)
             || crate::scalar::private_runtime_copy_read_signature(parameters, &outputs.outputs)) {
             function_type.get_param_types().as_slice() == [descriptor.into(), context.i64_type().into()]
@@ -929,6 +935,14 @@ pub(super) fn definition_type<'ctx>(
         {
             return Ok(context.void_type().fn_type(&[borrowed_extent_type(context, layout).into(),
                 context.i64_type().into(), basic_type(context, &parameters[2], layout)?.into()], false));
+        }
+        if crate::scalar::reference_copy_return_signature(parameters, &outputs.outputs)
+            && plan.is_some_and(|body| body.private_runtime_copy_borrows.len() == 1
+                && body.private_runtime_writes.is_empty() && body.private_runtime_reads.is_empty()
+                && body.private_runtime_read_forward.is_none() && !body.private_runtime_portable_formal)
+        {
+            return Ok(basic_type(context, &outputs.outputs[0].ty, layout)?
+                .fn_type(&[borrowed_extent_type(context, layout).into(), context.i64_type().into()], false));
         }
         if !(crate::scalar::private_runtime_read_signature(parameters, &outputs.outputs)
             || (crate::scalar::private_runtime_copy_read_signature(parameters, &outputs.outputs)

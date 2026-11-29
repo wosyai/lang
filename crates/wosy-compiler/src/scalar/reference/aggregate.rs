@@ -10619,6 +10619,22 @@ pub(crate) fn private_runtime_copy_read_signature(parameters: &[ScalarType], out
         && matches!(outputs, [output] if ordinary_value(&output.ty))
 }
 
+pub(crate) fn private_runtime_copy_return_signature(parameters: &[ScalarType], outputs: &[ScalarOutput]) -> bool {
+    matches!(parameters, [ScalarType::CheckedReference {
+        mutability: ScalarReferenceMutability::Shared, inner,
+    }, ScalarType::U64] if matches!(inner.as_ref(), ScalarType::RuntimeArray { element, .. }
+        if matches!(element.as_ref(), ScalarType::Struct(_))))
+        && matches!(outputs, [ScalarOutput { ty: ScalarType::CheckedReference {
+            mutability: ScalarReferenceMutability::Shared, inner,
+        }, .. }] if ordinary_value(inner))
+}
+
+pub(in crate::scalar) fn projected_generic_copy_returner(function: &ScalarFunction) -> bool {
+    !function.generic_parameters.is_empty() && function.overload_arms.is_empty()
+        && matches!(&function.signature, ScalarType::Callable { parameters, outputs }
+            if private_runtime_copy_return_signature(parameters, &outputs.outputs))
+}
+
 pub(in crate::scalar) fn projected_generic_writer_element(
     function: &ScalarFunction,
 ) -> Option<&ScalarType> {
@@ -10873,6 +10889,106 @@ fn closed_private_copy_field_borrow(
         && singleton(parent, site.parent) && singleton(issuance, site.child)
         && singleton(read, site.child) && singleton(load, site.child))
         .then_some(*formal)
+}
+
+/// A published child loan is not the formal itself. Require the exact
+/// occurrence of its issuance and the one checked result that retains it.
+fn closed_private_copy_field_return(
+    function: &ScalarFunction, result: &FunctionReferenceResult,
+    site: &super::super::control::PrivateCopyFieldBorrow,
+) -> Option<ByteSpan> {
+    let [formal, selector] = function.parameter_spans.as_slice() else { return None; };
+    let [ScalarBlockItem::LocalBinding(holder),
+        ScalarBlockItem::Expression(tail @ ScalarExpression::Name { .. })] = function.body.items.as_slice()
+        else { return None; };
+    let [receiver] = holder.receivers.as_slice() else { return None; };
+    if function.body.unsafe_context || holder.is_allocation || holder.fallible_assignment.is_some()
+        || !matches!(&holder.value, ScalarExpression::CheckedAddress {
+            mutability: ScalarReferenceMutability::Shared, ..
+        }) { return None; }
+    let cfg = &result.cfg;
+    let point = |id: CfgPointId| cfg.points.get(id.0);
+    let next = |id| match point(id)?.successors.as_slice() { [id] => point(*id), _ => None };
+    let parent = point(site.parent_read)?;
+    let selector_read = next(parent.id)?;
+    let issue = next(selector_read.id)?;
+    let bind = next(issue.id)?;
+    let read = next(bind.id)?;
+    let output = next(read.id)?;
+    let [contract] = result.checked_contract_returns.as_slice() else { return None; };
+    let [(source_bind, source_issue)] = result.proof_points.checked_binding_initializers.as_slice()
+        else { return None; };
+    let CfgPointKind::Read { binding: parent_binding } = &parent.kind else { return None; };
+    let CfgPointKind::Borrow { place, loan } = &issue.kind else { return None; };
+    let CfgPointKind::Bind { binding: installed } = &bind.kind else { return None; };
+    let ReferenceOrigin::BorrowedFrom { parameter: 0, loan: original } = cfg.facts.get(site.parent.0)?
+        else { return None; };
+    let ReferenceOrigin::BorrowedFrom { parameter: 0, loan: child } = cfg.facts.get(site.child.0)?
+        else { return None; };
+    let [ReferencePlaceProjection::Dereference(through), ReferencePlaceProjection::Index(index),
+        ReferencePlaceProjection::Field(ScalarFieldReference::Resolved(field))] = place.projections.as_slice()
+        else { return None; };
+    let singleton = |point: &ReferenceFlowPoint, origin| point.possible_origins.as_ref()
+        .is_some_and(|origins| origins.len() == 1 && origins.contains(&origin));
+    (parent_binding.declaration_span == *formal
+        && matches!(&selector_read.kind, CfgPointKind::Read { binding } if binding.declaration_span == *selector)
+        && selector_read.source_span.range == expression_span(index)
+        && issue.id == site.issuance && issue.source_span.range == expression_span(&holder.value)
+        && *source_issue == issue.id && *source_bind == bind.id
+        && installed.declaration_span == receiver.name_span && read.source_span.range == expression_span(tail)
+        && matches!(&read.kind, CfgPointKind::Read { binding } if binding == installed)
+        && matches!(output.kind, CfgPointKind::ReturnOutput { output: 0, value_point, checked: true } if value_point == read.id)
+        && contract.point == output.id && contract.output == 0 && contract.value_point == read.id
+        && original.mode == ScalarReferenceMutability::Shared && original.parent.is_none()
+        && original.origin_place.binding == *parent_binding && original.origin_place.projections.is_empty()
+        && loan == child && child.mode == original.mode && child.origin_place == *place
+        && child.parent.as_deref() == Some(original) && through.as_ref() == original
+        && place.binding == *parent_binding && field == &site.field
+        && singleton(parent, site.parent) && singleton(issue, site.child)
+        && singleton(bind, site.child) && singleton(read, site.child) && singleton(output, site.child))
+        .then_some(*formal)
+}
+
+fn projected_child_result_reads(
+    cfg: &ScalarReferenceCfg, issuance: CfgPointId, invocation: CfgPointId,
+) -> Option<Vec<CfgPointId>> {
+    let point = |id: CfgPointId| cfg.points.get(id.0);
+    let next = |id| match point(id)?.successors.as_slice() { [successor] if *successor > id => point(*successor), _ => None };
+    let issue = point(issuance)?;
+    let call = point(invocation)?;
+    let bind = next(call.id)?;
+    let CfgPointKind::Borrow { place, loan } = &issue.kind else { return None; };
+    let CfgPointKind::Bind { binding: holder } = &bind.kind else { return None; };
+    let origins = issue.possible_origins.as_ref()?;
+    // Existing contract replay conservatively retains the owner loan.
+    // This receipt does not assert non-overlap of unknown child indices.
+    if loan.mode != ScalarReferenceMutability::Shared || origins.len() != 1
+        || call.possible_origins.as_ref() != Some(origins) || bind.scope != call.scope
+    { return None; }
+    let mut uses = HashSet::new();
+    let mut loads = Vec::new();
+    let mut previous = bind.id;
+    while let Some(read) = next(previous).filter(|read|
+        matches!(&read.kind, CfgPointKind::Read { binding } if binding == holder))
+    {
+        let load = next(read.id)?;
+        let CfgPointKind::ReadPlace { pointer_point: Some(pointer), candidates, reads_origin: false, .. } = &load.kind
+            else { return None; };
+        let [loaded] = candidates.as_slice() else { return None; };
+        if read.possible_origins.as_ref() != Some(origins) || load.possible_origins.as_ref() != Some(origins)
+            || loaded.binding != place.binding || *pointer != read.id
+            || !matches!(loaded.projections.strip_prefix(place.projections.as_slice()),
+                Some([ReferencePlaceProjection::Dereference(reaching)]) if reaching.as_ref() == loan)
+            || read.scope != call.scope || load.scope != call.scope
+        { return None; }
+        uses.insert(read.id);
+        loads.push(load.id);
+        previous = load.id;
+    }
+    // The caller cannot store, copy, return or forward the reference.
+    (!loads.is_empty() && !cfg.points.iter().any(|point| !uses.contains(&point.id) && matches!(&point.kind,
+        CfgPointKind::Read { binding } | CfgPointKind::Move { owner: binding, .. } if binding == holder)))
+        .then_some(loads)
 }
 
 fn private_shared_index_forward(
@@ -11311,9 +11427,17 @@ fn exact_exclusive_runtime_relay(
 }
 
 impl ProjectReferenceResults {
-    pub(in crate::scalar) fn concrete_runtime_writer_plan(&self) -> Option<ClosedBody> {
+    pub(in crate::scalar) fn concrete_runtime_writer_plan(&self, function: &ScalarFunction) -> Option<ClosedBody> {
         if !self.errors().is_empty() { return None; }
         let result = self.function_result(0, 0, None)?;
+        if let [site] = result.proof_points.private_runtime_formal_copy_borrows.as_slice() {
+            if !result.proof_points.raw_address_exposures.is_empty() { return None; }
+            let formal = closed_private_copy_field_return(function, result, site)?;
+            return Some(ClosedBody { private_runtime_access_formal: Some(formal),
+                private_runtime_copy_borrows: [(site.leaf.0, (site.prefix.0, site.field.clone()))].into(),
+                ..Default::default()
+            });
+        }
         let stores = &result.proof_points.private_runtime_formal_stores;
         if stores.is_empty() || !result.proof_points.raw_address_exposures.is_empty()
         { return None; }
@@ -11439,13 +11563,18 @@ impl ProjectReferenceResults {
                 let ScalarType::Callable { parameters, outputs } = &function.signature else { continue; };
                 let [site] = borrows.as_slice() else { continue; };
                 let child_store = private_runtime_copy_child_store_signature(parameters, &outputs.outputs);
-                if !normal(function) || function.body.unsafe_context
-                    || !crate::scalar::typecheck::is_module_private_name(&function.name)
-                    || !(child_store || (private_runtime_read_declaration(function)
+                let child_return = projected_owners && private_runtime_copy_return_signature(parameters, &outputs.outputs);
+                let generic_return = child_return && projected_generic_copy_returner(function);
+                if function.body.unsafe_context || routes.contains_key(&key)
+                    || !result.proof_points.raw_address_exposures.is_empty()
+                    || (!generic_return && !(normal(function)
+                        && crate::scalar::typecheck::is_module_private_name(&function.name)))
+                    || !(child_return || child_store || (private_runtime_read_declaration(function)
                         && private_runtime_copy_read_signature(parameters, &outputs.outputs)))
-                    || routes.contains_key(&key) || !result.proof_points.raw_address_exposures.is_empty()
                 { continue; }
-                let Some(formal) = closed_private_copy_field_borrow(function, result, site, child_store) else { continue; };
+                let proof = if child_return { closed_private_copy_field_return(function, result, site) }
+                    else { closed_private_copy_field_borrow(function, result, site, child_store) };
+                let Some(formal) = proof else { continue; };
                 routes.insert(key, if child_store { PrivateRuntimeAccessRoute::ChildStore(formal) }
                     else { PrivateRuntimeAccessRoute::Borrow(formal) });
                 census.transport_uses.insert(key, Some(Vec::new()));
@@ -11549,7 +11678,8 @@ impl ProjectReferenceResults {
             let Some(uses) = uses.as_ref().filter(|uses| !uses.is_empty()) else { continue };
             let Some(target_function) = function(target.0, target.1) else { continue; };
             let ScalarType::Callable { parameters: target_parameters, outputs: target_outputs } = &target_function.signature else { continue; };
-            let generic_writer = projected_generic_writer_candidate(target_function);
+            let generic_access = projected_generic_writer_candidate(target_function)
+                || projected_generic_copy_returner(target_function);
             let mut classify = |caller: BodyKey, occurrence: usize, owners: &mut HashMap<BodyKey, HashSet<ReferenceBindingId>>| {
                 let input = module_at(caller.0)?;
                 let cfg = self.reference_cfg(caller.0, caller.1, caller.2)?;
@@ -11559,15 +11689,19 @@ impl ProjectReferenceResults {
                 let child_store = matches!(routes[&target], PrivateRuntimeAccessRoute::ChildStore(_));
                 let exclusive_relay = matches!(routes[&target], PrivateRuntimeAccessRoute::ExclusiveRelay(_));
                 let mutable = child_store || exclusive_relay || matches!(routes[&target], PrivateRuntimeAccessRoute::Write(_));
+                let child_return = matches!(routes[&target], PrivateRuntimeAccessRoute::Borrow(_))
+                    && private_runtime_copy_return_signature(&signature.parameters, &signature.outputs.outputs);
                 let copy_fields = private_runtime_copy_read_signature(&signature.parameters, &signature.outputs.outputs)
                     || private_runtime_copy_write_signature(&signature.parameters, &signature.outputs.outputs)
-                    || child_store;
+                    || child_store || child_return;
                 // The callee's exact field receipt already authenticated Copy.
                 // The declaration, actual and formal must share the same
                 // authored module and exact type identity below.
                 if copy_fields && caller.0 != target.0 { return None; }
                 let mode = if mutable { ScalarReferenceMutability::Mutable } else { ScalarReferenceMutability::Shared };
-                let exact_signature = if child_store {
+                let exact_signature = if child_return {
+                    private_runtime_copy_return_signature(&signature.parameters, &signature.outputs.outputs)
+                } else if child_store {
                     private_runtime_copy_child_store_signature(&signature.parameters, &signature.outputs.outputs)
                 } else if exclusive_relay {
                     exclusive_runtime_relay_signature(&signature.parameters, &signature.outputs.outputs)
@@ -11579,7 +11713,7 @@ impl ProjectReferenceResults {
                         || private_runtime_copy_read_signature(&signature.parameters, &signature.outputs.outputs)
                 };
                 if !exact_signature
-                    || (!generic_writer && !signature.parameters.iter().map(scalar_type_identity).eq(target_parameters.iter().map(scalar_type_identity)))
+                    || (!generic_access && !signature.parameters.iter().map(scalar_type_identity).eq(target_parameters.iter().map(scalar_type_identity)))
                     || !signature.outputs.outputs.iter().map(|output| &output.ty).eq(target_outputs.outputs.iter().map(|output| &output.ty))
                 { return None; }
                 let call = cfg.primary_call_point(ordinal)?;
@@ -11588,7 +11722,7 @@ impl ProjectReferenceResults {
                 let CfgPointKind::Call { argument_points, expression, .. } = &call_site.kind else { return None };
                 if argument_points.len() != signature.parameters.len() { return None; }
                 let borrow = argument_points[0];
-                if mutable {
+                if mutable || child_return {
                     // Borrowing is the first actual. The remaining exact
                     // scalar actuals must neither touch a projected place
                     // nor run a call during the temporary exclusive loan.
@@ -11621,8 +11755,8 @@ impl ProjectReferenceResults {
                 let CfgPointKind::Borrow { place, loan } = &cfg.points.get(borrow.0)?.kind else { return None };
                 if projected_owners && ((caller.0 == target.0 && (exclusive_relay
                     || (matches!(routes[&target], PrivateRuntimeAccessRoute::Write(_)) && copy_fields)))
-                    || generic_writer)
-                    && loan.mode == mode && loan.parent.is_none() && mode == ScalarReferenceMutability::Mutable
+                    || generic_access || child_return)
+                    && loan.mode == mode && loan.parent.is_none() && (mutable || child_return)
                     && loan.origin_place == *place
                 {
                     if let [ReferencePlaceProjection::Field(ScalarFieldReference::Resolved(field))] = place.projections.as_slice() {
@@ -11634,8 +11768,8 @@ impl ProjectReferenceResults {
                         ))? else { return None; };
                         let ScalarExpression::Call { arguments, type_arguments, .. } = expression else { return None; };
                         if !matches!(arguments.first(), Some(ScalarExpression::CheckedAddress {
-                            mutability: ScalarReferenceMutability::Mutable, place: actual, ..
-                        }) if actual == &place.place)
+                            mutability, place: actual, ..
+                        }) if actual == &place.place && *mutability == mode)
                             || cfg.points.get(borrow.0)?.source_span.range != sites.occurrences.get(address.0)?.span
                         { return None; }
                         let declaration = function(caller.0, caller.1)?;
@@ -11653,7 +11787,9 @@ impl ProjectReferenceResults {
                                     if sites.structure.checked_types.places.get(&authored).is_some_and(|actual|
                                         scalar_type_identity(actual) == scalar_type_identity(inner.as_ref()))))
                         { return None; }
-                        if generic_writer {
+                        let result_reads = if child_return { projected_child_result_reads(cfg, borrow, call)? } else { Vec::new() };
+                        let retirement = result_reads.last().copied().unwrap_or(call);
+                        if generic_access {
                             if type_arguments.len() != target_function.generic_parameters.len() { return None; }
                             let arguments: Vec<_> = type_arguments.iter().map(|argument| argument.ty.clone()).collect();
                             let substitutions = target_function.generic_parameters.iter().zip(&arguments)
@@ -11673,11 +11809,11 @@ impl ProjectReferenceResults {
                             owner: place.binding.declaration_span, target, inherited: false,
                             projected: true, phase_root: false, portable_birth: None,
                         }, EmittableProjectedBorrow { owner: place.binding.clone(), field: field.clone(),
-                            call: occurrence, place: authored.0, issuance: borrow, invocation: call }));
+                            call: occurrence, place: authored.0, issuance: borrow, invocation: call, retirement, result_reads }));
                         return None;
                     }
                 }
-                if generic_writer || caller.2.is_some() || loan.mode != mode || loan.parent.is_some()
+                if generic_access || child_return || caller.2.is_some() || loan.mode != mode || loan.parent.is_some()
                     || &loan.origin_place.binding != &place.binding || !place.projections.is_empty()
                     || !matches!(place.place, ScalarPlace::Name { .. })
                 { return None; }
