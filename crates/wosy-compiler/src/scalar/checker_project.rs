@@ -26773,21 +26773,25 @@ unit(u8) parent = fn(a) {
 
     #[cfg(feature = "internal-checker")]
     #[test]
-    fn ordered_base_exact_call_continuations_bound_acyclic_return_frames() {
-        for (depth, admitted) in [(MAX_ACTUAL_CALL_DEPTH, true), (MAX_ACTUAL_CALL_DEPTH + 1, false)] {
-            let mut program = "%%start\nu8(u8) f0 = fn(n) { n };\n".to_owned();
+    fn ordered_base_exact_call_continuations_keep_acyclic_return_frames() {
+        for depth in [1, MAX_ACTUAL_CALL_DEPTH + 1, 256] {
+            let mut prefix = "%%start\nu8(u8) f0 = fn(n) { n };\n".to_owned();
             for index in 1..depth {
-                program.push_str(&format!("u8(u8) f{index} = fn(n) {{ u8 value{index} = f{}(n); value{index} }};\n", index - 1));
+                prefix.push_str(&format!("u8(u8) f{index} = fn(n) {{ u8 value{index} = f{}(n); value{index} }};\n", index - 1));
             }
-            program.push_str(&format!("u8 result = f{}(1);\ncore.require(result == 1, {OUTPUT});\n%%end", depth - 1));
-            let file = source("src/main.w", &format!("ordered-exact-return-depth-{depth}"));
-            let prepared = prepare_proof_target(&file, &program).unwrap();
-            let result = run_closed_without_named_proofs(&prepared, ScalarCheckerScope::MainFlowOnly, 1);
-            if admitted {
-                let result = result.unwrap();
-                assert!(result.active && result.directives.is_empty());
-            } else {
-                assert!(matches!(result, Err(ProjectCheck::Unsupported)));
+            for expected in [1, 2] {
+                let program = format!("{prefix}u8 result = f{}(1);\ncore.require(result == {expected}, {OUTPUT});\n%%end", depth - 1);
+                let file = source("src/main.w", &format!("ordered-exact-return-depth-{depth}-{expected}"));
+                let prepared = prepare_proof_target(&file, &program).unwrap();
+                let result = run_closed_without_named_proofs(&prepared, ScalarCheckerScope::MainFlowOnly, 1).unwrap();
+                assert!(result.active);
+                if expected == 1 {
+                    assert!(result.directives.is_empty());
+                } else {
+                    let [failure] = result.directives.as_slice() else { panic!("only the real terminal can fail"); };
+                    assert_eq!(&program[failure.condition.start as usize..failure.condition.end as usize], "result == 2");
+                    assert_eq!(failure.source, file);
+                }
             }
         }
     }
@@ -33221,23 +33225,32 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
 
     #[cfg(feature = "internal-checker")]
     #[test]
-    fn ordered_named_proof_calling_producer_obeys_logical_depth() {
-        for (depth, admitted) in [(MAX_ACTUAL_CALL_DEPTH, true), (MAX_ACTUAL_CALL_DEPTH + 1, false)] {
-            let mut text = "%%start\ni8(i8) f0 = fn(input) { if (input < 0) { -3 } else { 7 } };\n".to_owned();
-            for index in 1..depth {
-                text.push_str(&format!("i8(i8) f{index} = fn(input) {{ i8 bridge{index} = f{}(input); bridge{index} }};\n", index - 1));
-            }
-            text.push_str(&format!("proof guarded for f{}(entry) -> (out) where (entry >= 0) ensures (out == 7) {{}}\n%%end", depth - 1));
-            let app = source("src/main.w", &format!("named-proof-calling-depth-{depth}"));
-            let (_, proof) = crate::parse_proof_source(app.clone(), text, &[]).ok().unwrap();
-            let result = check_loaded_ordered_proof_diagnostics(
-                Vec::new(), vec![(proof, Vec::new())], vec![app], inputs(), ScalarCheckerScope::CurrentPackage,
-            );
-            if admitted {
-                let result = result.unwrap();
-                assert!(result.active && result.diagnostics.is_empty() && result.symbolic_diagnostic.is_none());
-            } else {
-                assert!(matches!(result, Err(ProjectCheck::Unsupported)));
+    fn ordered_named_proof_calling_producer_preserves_deep_actual_return_alternatives() {
+        for depth in [1, MAX_ACTUAL_CALL_DEPTH + 1, 256] {
+            for returned in [7, 6] {
+                let mut text = format!("%%start\ni8(i8) f0 = fn(input) {{ if (input < 0) {{ -3 }} else {{ {returned} }} }};\n");
+                for index in 1..depth {
+                    text.push_str(&format!("i8(i8) f{index} = fn(input) {{ i8 bridge{index} = f{}(input); bridge{index} }};\n", index - 1));
+                }
+                text.push_str(&format!("proof guarded for f{}(entry) -> (out) where (entry >= 0) ensures (out == 7) {{}}\n%%end", depth - 1));
+                let app = source("src/main.w", &format!("named-proof-calling-depth-{depth}-{returned}"));
+                let (_, proof) = crate::parse_proof_source(app.clone(), text.clone(), &[]).ok().unwrap();
+                let result = check_loaded_ordered_proof_diagnostics(
+                    Vec::new(), vec![(proof, Vec::new())], vec![app.clone()], inputs(), ScalarCheckerScope::CurrentPackage,
+                ).unwrap();
+                assert!(result.active && result.diagnostics.is_empty());
+                if returned == 7 {
+                    assert!(result.symbolic_diagnostic.is_none());
+                } else {
+                    let failure = result.symbolic_diagnostic.unwrap();
+                    assert_eq!(failure.returned, BigInt::from(6));
+                    assert_eq!(failure.proof.source, app);
+                    let span = failure.goal.range;
+                    assert_eq!(&text[span.start as usize..span.end as usize], "out == 7");
+                    assert!(failure.witness.intervals_at(0, 0).unwrap()
+                        .map(|(lo, hi)| (lo.to_string(), hi.to_string()))
+                        .eq([("0".into(), "127".into())]));
+                }
             }
         }
     }
