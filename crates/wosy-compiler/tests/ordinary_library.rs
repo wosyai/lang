@@ -4655,6 +4655,26 @@ fn received_tree_disjoins_competing_retirements_at_the_same_owned_slot() {
     verify_entire_indexed_tree_result(&child, "-alternative-child");
 }
 
+#[test]
+fn received_tree_retires_at_the_exact_nested_branch_scope_that_bound_it() {
+    let original = include_str!("fixtures/projected-owner-returned-indexed-tree.w");
+    let local = r#"    Branch[] incoming = _build(count);
+    *(u64[]) first = &incoming[0].tips[0].payload;
+    *(u64[]) second = &incoming[0].tips[1].payload;
+    (*first)[index] + (*second)[0]"#;
+    assert!(original.contains(local));
+    let one = original.replace(local, &format!("    if (index != 0) {{
+{local}
+    }} else {{ index + 20 }}"));
+    verify_entire_indexed_tree_result(&one, "-nested-scoped");
+    let two = original.replace(local, &format!("    if (index != 0) {{
+{local}
+    }} else {{
+{local}
+    }}"));
+    verify_entire_indexed_tree_result(&two, "-nested-paired");
+}
+
 fn verify_entire_indexed_tree_result(source_text: &str, qualifier: &str) {
     let src = source("projected_indexed_tree_return", "src/main.w");
     for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
@@ -4715,7 +4735,7 @@ fn verify_entire_indexed_tree_result(source_text: &str, qualifier: &str) {
                 assert_eq!(calls[0].get_operand(2).unwrap().value(), function.get_last_param(), "{ir}");
             }
         }
-        assert_eq!(caller.matches("call void @__wosy_core_free(").count(), match qualifier { "-multi" | "-early-conditional" | "-branch-root-live" => 8, "-early-child" | "-early-composed" | "-branch-child-live" => 5, "-early-subtree" => 7, "-alternative-root" => 12, "-alternative-child" => 6, _ => 4 }, "{caller}");
+        assert_eq!(caller.matches("call void @__wosy_core_free(").count(), match qualifier { "-multi" | "-early-conditional" | "-branch-root-live" | "-nested-paired" => 8, "-early-child" | "-early-composed" | "-branch-child-live" => 5, "-early-subtree" => 7, "-alternative-root" => 12, "-alternative-child" => 6, _ => 4 }, "{caller}");
         if let Some(dir) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
             let layout = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
             let llvm = llvm.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);

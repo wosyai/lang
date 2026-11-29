@@ -1444,11 +1444,17 @@ pub(super) fn capture_checked_return<'ctx>(
 pub(super) fn release_root<'ctx>(
     context: &'ctx Context, state: &mut EmitState<'ctx, '_>, block: &ScalarBlock,
 ) -> Result<(), String> {
-    if state.projected_owner.is_none()
-        || !state.body_call_nodes.is_some_and(|nodes| nodes.is_root_block(block))
-    { return Ok(()); }
+    let Some(frame) = state.projected_owner.as_ref() else { return Ok(()); };
+    let Some(nodes) = state.body_call_nodes else { return Ok(()); };
+    let root_block = nodes.is_root_block(block);
+    let received = !frame.plan.received_trees.is_empty();
+    if !root_block && !received { return Ok(()); }
+    let local = nodes.block_ordinal(block).and_then(|block| frame.plan.received_block_releases.get(&block));
+    if !root_block && local.is_none() { return Ok(()); }
+    let direct = if received { local.cloned().unwrap_or_default() } else {
+        frame.plan.indexed_plain_releases.iter().map(|(owner, element)| (owner.clone(), element.clone())).collect()
+    };
     let mut frame = state.projected_owner.take().expect("projected root cleanup");
-    let direct = frame.plan.indexed_plain_releases.clone();
     for (owner, element) in direct {
         let root = indexed_root(&frame.plan, &owner);
         let resume = if let Some(flag) = frame.live_roots.remove(root) {
@@ -1475,6 +1481,10 @@ pub(super) fn release_root<'ctx>(
             state.builder.build_unconditional_branch(resume).map_err(builder_error)?;
             state.builder.position_at_end(resume);
         }
+    }
+    if !root_block {
+        state.projected_owner = Some(frame);
+        return Ok(());
     }
     let releases = frame.plan.releases.clone();
     for release in releases {

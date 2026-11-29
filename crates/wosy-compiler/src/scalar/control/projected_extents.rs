@@ -274,6 +274,7 @@ pub(crate) struct ClosedProjectedOwner {
     pub(crate) returning_tree: Option<(ReferenceBindingId, usize, super::projected_tree::IndexedTreeShape)>,
     pub(crate) forwarded_tree: Option<(usize, super::projected_tree::IndexedTreeShape)>,
     pub(crate) received_trees: BTreeMap<usize, super::projected_tree::IndexedTreeInput>,
+    pub(crate) received_block_releases: BTreeMap<usize, Vec<(ReferenceBindingId, ScalarType)>>,
     pub(crate) recover_standard_origin: bool,
     pub(crate) indexed_plain_releases: BTreeMap<ReferenceBindingId, ScalarType>,
     pub(crate) detached_releases: BTreeMap<ProjectedFieldLane, ReferenceBindingId>,
@@ -820,6 +821,7 @@ impl<'a> ProjectedExtents<'a> {
             let input = received_trees.get(&occurrence)?;
             let &(block, item, lane, value) = positions.get(&receipt.bind)?;
             if input.owner != receipt.root || input.shape.root_element != receipt.element || lane != 0
+                || destination.block_span != receipt.source.block_span
                 || value != receipt.value || *owner_start.get(&receipt.source)? >= receipt.value
                 || self.facts.evaluations.get(&receipt.rhs) != Some(&receipt.value)
                 || point_of_exact_move(self.cfg, receipt.value) != Some(receipt.moved)
@@ -1102,9 +1104,26 @@ impl<'a> ProjectedExtents<'a> {
             _ => false,
         }) { return None; }
         let leaving = self.facts.scope_exit_bindings.as_ref()?;
-        if by_owner.keys().any(|owner| !leaving.values().any(|bindings| bindings.contains(*owner))) { return None; }
+        let mut owner_scopes = BTreeMap::new();
+        for (&exit, bindings) in leaving {
+            for owner in bindings.iter() {
+                let Some(&start) = owner_start.get(owner) else { continue; };
+                let boundary = self.cfg.points.get(exit.0)?;
+                let scope = self.cfg.points.get(start.0)?.scope;
+                let &(block, _, _, _) = positions.get(&start)?;
+                if boundary.scope != scope || !matches!(&boundary.kind, K::ScopeExit)
+                    || exit <= start || owner_scopes.insert(owner, block).is_some()
+                { return None; }
+            }
+        }
+        if owner_scopes.len() != by_owner.len() { return None; }
+        let mut received_block_releases = BTreeMap::<_, Vec<_>>::new();
+        for (owner, element) in indexed_plain_releases {
+            received_block_releases.entry(*owner_scopes.get(&owner)?).or_default().push((owner, element));
+        }
         Some(ClosedProjectedOwner {
-            bindings: events, received_trees, conditional_children, indexed_move_roots, indexed_plain_releases,
+            bindings: events, received_trees, conditional_children, indexed_move_roots,
+            received_block_releases,
             indexed_borrows: loans.borrows, indexed_accesses: loans.reads,
             indexed_root_releases, indexed_root_release_points: release_points, conditional_root_releases,
             indexed_releases, indexed_release_points,
@@ -1852,7 +1871,7 @@ impl<'a> ProjectedExtents<'a> {
             indexed_root_release_points: root_release_at.into_keys().collect(), conditional_root_releases, conditional_children, branch_children, initially_absent_children, absent_child_joins,
             indexed_release_points: index_release_at.into_keys().collect(), indexed_borrows: indexed_loans.borrows,
             indexed_accesses: indexed_loans.reads, replacements, accesses, borrows,
-            elements: lanes.clone(), releases, returning, returning_tree, forwarded_tree: None, received_trees: BTreeMap::new(), recover_standard_origin, indexed_plain_releases, detached_releases, vacant_releases })
+            elements: lanes.clone(), releases, returning, returning_tree, forwarded_tree: None, received_trees: BTreeMap::new(), received_block_releases: BTreeMap::new(), recover_standard_origin, indexed_plain_releases, detached_releases, vacant_releases })
     }
 
     fn verify_closed_owner_flow<'b>(

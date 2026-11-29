@@ -6782,7 +6782,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             kind: ReferenceBindingKind::Declared,
         };
         self.binding_types.record(id.clone(), receiver.ty.clone(), self.deferred_local_reborrow.then_some(scope));
-        if self.capture_projected_owners && scope == ReferenceScopeId(0)
+        if self.capture_projected_owners
             && !block.unsafe_context && !binding.is_allocation && binding.fallible_assignment.is_none()
             && binding_region.receivers().len() == 1 && outputs.secondary.is_empty()
             && matches!(&receiver.ty, ScalarType::RuntimeArray { element, .. } if matches!(element.as_ref(), ScalarType::Struct(_)))
