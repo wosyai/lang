@@ -12492,17 +12492,6 @@ impl PreparedScalarOrderedCheck {
             _ => false,
         };
         if proof_free { return self.into_startup_authored_owner()?.run_report(cap); }
-        // A pure result-pair catalog with no authored failure occurrence
-        // cannot spend the command's authored quota. Select its exact
-        // ordered proof walk before search, not after a bounded refusal.
-        // Mixed catalogs and any source requirement still need the bounded
-        // walker, which keeps source-order limits on actual paths.
-        if self.is_result_pair_only() && self.is_private_named_without_authored_paths()?
-        {
-            let report = self.run()?;
-            if !report.directives.is_empty() { return Err(ScalarOrderedCheckerOutcome::Unsupported); }
-            return Ok((report, Some(StartupAuthoredCompletion::Exhausted)));
-        }
         match self.owner {
             PreparedConfiguredCheck::Named { owner, startup_count }
                 if startup_count != 0 =>
@@ -12515,23 +12504,6 @@ impl PreparedScalarOrderedCheck {
                     .map(|(report, completion)| (report, Some(completion))).map_err(configured_ordered_error),
             _ => Err(ScalarOrderedCheckerOutcome::Unsupported),
         }
-    }
-
-    fn is_result_pair_only(&self) -> bool {
-        let PreparedConfiguredCheck::Named { owner, .. } = &self.owner else { return false; };
-        if owner.context.is_some() { return false; }
-        let mut any = false;
-        for catalog in owner.proofs.values() {
-            for (index, definition) in catalog.definitions.iter().enumerate() {
-                // This is just route selection. Leave a malformed declaration
-                // and its diagnostic order to the ordinary named planner.
-                let Ok(selected) = owner.resolve_selected_proof(definition, catalog.first_query + index)
-                    else { return false; };
-                if !pure_result_pair_proof(selected.body) { return false; }
-                any = true;
-            }
-        }
-        any
     }
 
     /// Use only the already supported bounded owner profiles. Detailed
@@ -14639,8 +14611,10 @@ fn run_private_named_after_startup(
             && selected.node.children().any(|header| header.kind() == SyntaxKind::ProofForall
                 || (header.kind() == SyntaxKind::ProofEnsures
                     && header.children().any(|goal| goal.kind() == SyntaxKind::ProofExists)));
+        let local_result_pair = !qualified && !has_dormant && expected.is_none()
+            && proof_source == root && pure_result_pair_proof(selected.body);
         let plan = owner.plan_resolved_module_proof_with_qualified_entry::<true, false, false>(
-            proof_source, name.text(), selected, *is_provider || local_quantifier,
+            proof_source, name.text(), selected, *is_provider || local_quantifier || local_result_pair,
         )?;
         let body = plan.typed.body;
         if project.modules.get(plan.target.0).map(|module| &module.source) != Some(proof_source)
@@ -14695,6 +14669,10 @@ fn run_private_named_after_startup(
                 && body.boundary.parameters.get(*slot).is_some_and(|parameter| &parameter.ty == plan.typed.result_type));
         if binary_entry { binary_bare.push(plan.target); }
         let (goal_supported, typed_witness) = match &plan.typed.goal {
+            // Independent pair theorems share the formal result observer
+            // with an ordinary bounded authored scan. They spend no authored
+            // path and do not synthesize an actual pair-return activation.
+            TypedProofGoal::ResultPair(_) => (ordinary_relations && !has_dormant && plan.proof_source == root, true),
             TypedProofGoal::Literal { operator: BinaryOperator::Equal, .. } => (true, false),
             TypedProofGoal::EntryComparison { slot: 0, .. } if plain_unary => (true, false),
             TypedProofGoal::EntryComparison { .. } => (binary_entry, false),
@@ -14722,7 +14700,8 @@ fn run_private_named_after_startup(
         // the same original body; it never issues a combined summary.
         // Keep specialized, imported and dormant-source catalog gates.
         let shareable = ordinary_relations && !has_dormant && plan.proof_source == root
-            && unary_bound && matches!(&plan.typed.goal, TypedProofGoal::Literal { .. });
+            && ((unary_bound && matches!(&plan.typed.goal, TypedProofGoal::Literal { .. }))
+                || plan.typed.is_result_pair());
         if let Some(prior) = targets.insert(plan.target, shareable) {
             if !prior || !shareable { return Err(ProjectCheck::Unsupported); }
             shared_bare_targets.insert(plan.target);
@@ -14776,6 +14755,9 @@ fn run_private_named_after_startup(
         if dormant_target == Some(plan.target) { continue; }
         let sites = incoming.get(&(plan.proof_source, plan.function.name_span)).ok_or(ProjectCheck::Unsupported)?;
         if sites.is_empty() { continue; }
+        // This trace currently records scalar returns. Do not let a
+        // dormant proof replace an actual pair-return call.
+        if plan.typed.is_result_pair() { return Err(ProjectCheck::Unsupported); }
         if !matches!(plan.typed.body.boundary.parameters.as_slice(), [entry] if is_integer_type(&entry.ty))
             && !binary_bare.contains(&plan.target) {
             return Err(ProjectCheck::Unsupported);

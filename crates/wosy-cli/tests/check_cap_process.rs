@@ -1350,12 +1350,28 @@ fn check_cap_process_finds_exact_wide_pair_boundary() {
                 "{layout}: {stderr}");
             assert!(result.stdout.is_empty() && !project.output().exists());
         }
-        let authored = text.replace("%%end", &format!("{}\n%%end", require("original", 13, "original.txt")));
-        fs::write(project.0.join("src/main.w"), authored).unwrap();
-        let capped = project.run(&["--declared-package"]);
-        // A real authored site may be diagnosed or conservatively refused;
-        // it cannot be silently classified as a proof-only program.
-        assert!(matches!(capped.status.code(), Some(2 | 13)),
-            "{layout}: {}", String::from_utf8_lossy(&capped.stderr));
+        let authored = text.replace("%%end", &format!("{}\n{}\n%%end",
+            require("original", 13, "original.txt"), require("later", 17, "later.txt")));
+        fs::write(project.0.join("src/main.w"), &authored).unwrap();
+        assert_terminal(&project.run(&["--declared-package"]), 13, b"original", b"[original]");
+        assert_eq!(fs::read(project.output().join("original.txt")).unwrap(), b"original");
+        assert!(!project.output().join("later.txt").exists());
+        project.clear();
+        assert_terminal(&project.run(&["--declared-package", "--max-errors", "2"]), 13,
+            b"originallater", b"[original][later]");
+        assert_eq!(fs::read(project.output().join("later.txt")).unwrap(), b"later");
+        project.clear();
+        fs::write(project.0.join("src/main.w"), authored.replace("first <= second", "first < second")).unwrap();
+        for flags in [&["--declared-package", "--max-errors", "3"][..],
+                      &["--declared-package", "--all-errors"][..]] {
+            let result = project.run(flags);
+            assert_eq!(result.status.code(), Some(13), "{result:?}");
+            assert_eq!(result.stdout, b"originallater");
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(stderr.starts_with("[original][later]")
+                && stderr.contains("a = 281474976710656, b = 281474976710656"), "{layout}: {stderr}");
+            assert_eq!(fs::read(project.output().join("later.txt")).unwrap(), b"later");
+            project.clear();
+        }
     }
 }
