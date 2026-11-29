@@ -10,6 +10,8 @@ use {crate::{artifact_inputs::PendingBuilderInputs, source_state::SourceReplay},
 mod owned_child;
 #[cfg(target_os = "linux")]
 pub use owned_child::{compare_owned_child, enter_if_requested, ComparedOrdinaryLlvm, SourceStoreCustody};
+#[cfg(target_os = "linux")]
+pub(crate) use owned_child::{authenticate_parent, parent_pid, same_image};
 use tokio::{task::JoinSet, time::{timeout_at, Instant}};
 use wosy_daemon::{BaseCstAdmissionLimits, SourceStorageWorker, SourceStore};
 
@@ -136,7 +138,7 @@ pub async fn prepare_local_builder_inputs(
 }
 
 #[cfg(target_os = "linux")]
-fn open_running_image() -> std::io::Result<File> {
+pub(crate) fn open_running_image() -> std::io::Result<File> {
     File::open("/proc/self/exe")
 }
 

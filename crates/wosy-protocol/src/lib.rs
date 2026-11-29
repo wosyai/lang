@@ -594,3 +594,5 @@ impl FileEntry {
         Ok(Self { metadata, file, authored, executable, annotation })
     }
 }
+
+pub mod main_flow_check;

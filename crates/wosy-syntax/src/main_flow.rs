@@ -61,3 +61,46 @@ pub fn verify_main_flow_source(
     let fresh = super::parse_with_snapshot(source.clone(), text.to_owned(), categories);
     (main_flow_semantic_shape(&fresh)? == expected).then_some(fresh)
 }
+
+/// Named graph role alphabet shared with explicitly linked evaluators.
+pub const LOCAL_MAIN_FLOW_ROLES: &str = "Wosy local MainFlow graph roles v1";
+
+/// Compare across parser builds without transferring parser-specific IDs.
+pub fn local_main_flow_role_stamp(root: &super::CstNode, authored: &str) -> Option<[u8; 32]> {
+    let mut roles=blake3::Hasher::new_derive_key(LOCAL_MAIN_FLOW_ROLES);
+    let mut cursor=0;
+    use rowan::WalkEvent::*;
+    for event in root.preorder_with_tokens(){
+        let (edge,element)=match event{
+            Enter(e)=>(0,e),Leave(e) if e.as_node().is_some()=>(1,e),Leave(_)=>continue,
+        };
+        // Compare named roles across versions, never raw discriminants.
+        let kind=match element.kind(){
+            Kind::Root=>"root", Kind::Item=>"item", Kind::TopLevelItem=>"top",
+            Kind::Call=>"call", Kind::QualifiedCall=>"qualified-call",
+            Kind::Expression=>"expr", Kind::Primary=>"primary",
+            Kind::StructLiteral=>"struct-literal", Kind::StructLiteralField=>"struct-field",
+            Kind::ArrayLiteral=>"array", Kind::BoundaryStart=>"start",Kind::BoundaryEnd=>"end",
+            Kind::TypedComment=>"typed-comment",Kind::LineEnding=>"newline",Kind::Whitespace=>"space",
+            Kind::Punctuation=>"punct",Kind::Identifier=>"identifier",Kind::String=>"string",
+            Kind::Integer=>"int",Kind::Boolean=>"bool",Kind::NamespaceDecl=>"namespace",
+            Kind::BindingDecl=>"binding",Kind::TypeSpec=>"type-spec",Kind::TypeName=>"type-name",
+            Kind::ReceiverList=>"receivers",Kind::Receiver=>"receiver",Kind::OutputList=>"outputs",
+            Kind::QualifiedMember=>"qualified-member",Kind::FieldAccess=>"field-access",
+            _=>return None,
+        };
+        let range=element.text_range();
+        let start=u32::from(range.start());
+        let end=u32::from(range.end());
+        if let Some(token)=element.as_token(){
+            if cursor!=start as usize || authored.get(cursor..end as usize)!=Some(token.text()){
+                return None
+            }
+            cursor=end as usize;
+        }
+        roles.update(&[edge, u8::from(element.as_node().is_some()),kind.len() as u8])
+            .update(kind.as_bytes()).update(&start.to_be_bytes()).update(&end.to_be_bytes());
+    }
+    if cursor!=authored.len(){return None}
+    Some(*roles.finalize().as_bytes())
+}

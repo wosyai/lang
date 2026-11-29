@@ -106,6 +106,7 @@ struct Saved<T> {
 struct Registry<T> {
     retired: bool,
     saved: HashMap<QueryIdentity, Saved<T>>,
+    retained_inputs: Option<Vec<NodeId>>,
 }
 
 enum Lookup<T> {
@@ -134,7 +135,16 @@ impl<C: EmbeddedMainFlowChecker> MainFlowCheckCoordinator<C> {
         let epoch = checker.semantic_epoch();
         let local_graphs = checker.accepts_local_graphs();
         Self { storage, checker, epoch, local_graphs, flights: Flights::default(),
-            registry: Mutex::new(Registry { retired: false, saved: HashMap::new() }) }
+            registry: Mutex::new(Registry { retired: false, saved: HashMap::new(), retained_inputs:None }) }
+    }
+
+    /// Admit a client-staged source to the exact store backing this checker.
+    /// This publishes only source nodes, not a Check verdict or its effects.
+    pub async fn publish_check_source(
+        &self, root: NodeId, delta: &wosy_protocol::Delta,
+    ) -> Result<()> {
+        self.storage.retained_store().publish(root, delta).await?;
+        Ok(())
     }
 
     pub fn epoch(&self) -> MainFlowSemanticEpoch { self.epoch }
@@ -147,7 +157,7 @@ impl<C: EmbeddedMainFlowChecker> MainFlowCheckCoordinator<C> {
     // linearized against retirement under this same mutex.
     fn with_current<R>(
         &self, epoch: MainFlowSemanticEpoch,
-        apply: impl FnOnce(&mut HashMap<QueryIdentity, Saved<C::Report>>) -> R,
+        apply: impl FnOnce(&mut Registry<C::Report>) -> R,
     ) -> Option<R> {
         if epoch != self.epoch { return None; }
         let mut registry = self.registry.lock().expect("MainFlow Check result registry");
@@ -159,13 +169,31 @@ impl<C: EmbeddedMainFlowChecker> MainFlowCheckCoordinator<C> {
             drop(old);
             return None;
         }
-        Some(apply(&mut registry.saved))
+        Some(apply(&mut registry))
     }
 
     /// A retired embedding cannot newly deliver even an already-rooted report.
     #[doc(hidden)]
     pub fn accepts_epoch(&self, epoch: MainFlowSemanticEpoch) -> bool {
         self.with_current(epoch, |_| ()).is_some()
+    }
+
+    /// A dedicated, sequential host can tie report retention to its live
+    /// client generations. This does not refuse analysis for other inputs;
+    /// they can finish, but cannot repopulate the cache after retirement.
+    /// Source graph retention is separate from this report registry.
+    #[doc(hidden)]
+    pub fn retain_check_reports_for(&self, inputs:Vec<NodeId>){
+        let evicted=self.with_current(self.epoch,|registry|{
+            let mut old=std::mem::take(&mut registry.saved);
+            for input in &inputs{
+                let key=QueryIdentity{input:*input,epoch:self.epoch};
+                if let Some(report)=old.remove(&key){registry.saved.insert(key,report);}
+            }
+            registry.retained_inputs=Some(inputs);
+            old
+        });
+        drop(evicted);
     }
 
     /// Prepare from the same storage worker that will own the Check query.
@@ -227,7 +255,7 @@ impl<C: EmbeddedMainFlowChecker> MainFlowCheckCoordinator<C> {
         let rooted = |origin, completion, report| RootedMainFlowCheck {
             input: key.input, root, epoch: key.epoch, origin, completion, report,
         };
-        let lookup = self.with_current(key.epoch, |saved| match saved.get(&key) {
+        let lookup = self.with_current(key.epoch, |registry| match registry.saved.get(&key) {
             Some(Saved { completion: MainFlowCheckCompletion::Complete, report }) =>
                 Lookup::Deliver(rooted(MainFlowCheckOrigin::Reused, MainFlowCheckCompletion::Complete, Arc::clone(report))),
             Some(prior) => Lookup::Evaluate(Some(Arc::clone(&prior.report))),
@@ -265,7 +293,9 @@ impl<C: EmbeddedMainFlowChecker> MainFlowCheckCoordinator<C> {
         };
         let report = Arc::new(report);
         let committed = self.with_current(key.epoch, |saved| {
-            let previous = saved.insert(key, Saved { completion, report: Arc::clone(&report) });
+            let previous = if saved.retained_inputs.as_ref().is_none_or(|inputs|inputs.contains(&key.input)){
+                saved.saved.insert(key, Saved { completion, report: Arc::clone(&report) })
+            }else{None};
             (rooted(origin, completion, report), previous)
         });
         // In particular, replacement of a partial report need not drop
@@ -320,7 +350,7 @@ mod tests {
             let active = std::thread::spawn(move || flight.with_current(epoch, |saved| {
                 entered.send(()).unwrap();
                 held.recv().unwrap();
-                saved.insert(key, Saved { completion: MainFlowCheckCompletion::Complete, report: Arc::new(vec![37]) });
+                saved.saved.insert(key, Saved { completion: MainFlowCheckCompletion::Complete, report: Arc::new(vec![37]) });
             }));
             in_registry.recv_timeout(Duration::from_secs(5)).unwrap();
             revision.store(5, Ordering::SeqCst);

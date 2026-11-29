@@ -27,6 +27,7 @@ impl From<LiveCaptureRefusal> for SelectedMainFlowPreparation {
 /// One observed delivery owner for immutable checker inputs. It is possible
 /// to reuse the exact prepared bytes with a new owner after A→B→A. A report
 /// from the original A must still fail its own delivery freshness check.
+#[derive(Clone)]
 pub struct SelectedMainFlowInput {
     source: AcknowledgedSourceGeneration,
     input: Arc<MainFlowSourceInput>,
@@ -37,6 +38,8 @@ pub struct SelectedMainFlowInput {
 impl SelectedMainFlowInput {
     pub fn source(&self) -> &AcknowledgedSourceGeneration { &self.source }
     pub fn input(&self) -> &MainFlowSourceInput { &self.input }
+    #[cfg(target_os="linux")]
+    pub(crate) fn shared_input(&self) -> Arc<MainFlowSourceInput> { Arc::clone(&self.input) }
 
     /// A consumer must check again after doing independent checker work and
     /// before handing anything back. This is a freshness observation, not

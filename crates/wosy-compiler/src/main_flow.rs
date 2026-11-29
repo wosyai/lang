@@ -64,7 +64,7 @@ impl NativeMainFlowSource {
     }
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DeferredCheckFile {
     pub path: String,
     pub bytes: Vec<u8>,
@@ -73,7 +73,7 @@ pub struct DeferredCheckFile {
 }
 
 /// Retained together and never executed by the Check evaluator.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DeferredCheckEffects {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
@@ -85,7 +85,7 @@ pub struct DeferredCheckEffects {
     pub files_span: Option<SourceSpan>,
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum NativeCheckEntry<E> {
     Diagnostic(Diagnostic),
     Evidence { origin: SourceSpan, owned: E },
@@ -97,7 +97,7 @@ pub enum NativeCheckEntry<E> {
 /// the boundary does not flatten them to a common subset. A backend owns
 /// any nested locations in E; only the explicit authored locations in the
 /// ordered entry wrapper can be projected by this boundary.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct NativeCheckReport<E>(Vec<NativeCheckEntry<E>>);
 
 impl<E> NativeCheckReport<E> {

@@ -1,0 +1,438 @@
+//! The explicitly paired in-process CLI entry. The standalone binary does not
+//! discover, register, or select a checker.
+use std::{collections::BTreeSet, io::{self,Write}, path::{Component,Path}, sync::Arc};
+use clap::{Parser,Subcommand};
+use codespan_reporting::term::termcolor::NoColor;
+use tokio::time::Instant;
+use wosy_compiler::{NativeCheckEntry,NativeCheckReport,DeferredCheckFile};
+use wosy_daemon::{EmbeddedMainFlowChecker,MainFlowCheckCompletion,MainFlowCheckCoordinator};
+
+use crate::{
+    diagnostic_output::emit_project_diagnostic,
+    source_recovery::ClientSourceLimits,
+    source_state::{CurrentMainFlowCheck,ReplaySource,SelectedMainFlowCheck,SelectedMainFlowInput,SelectedMainFlowPreparation,SqliteSourceState},
+};
+
+#[cfg(target_os="linux")]
+mod files;
+#[cfg(target_os="linux")]
+pub mod owned_process;
+#[cfg(target_os="linux")]
+pub mod retained_host;
+
+type Result<T>=std::result::Result<T,Box<dyn std::error::Error+Send+Sync>>;
+
+#[derive(Parser)]
+#[command(name="wosy")]
+struct PairedArgs {
+    #[command(subcommand)]
+    command: PairedCommand,
+}
+
+#[derive(Subcommand)]
+enum PairedCommand {
+    Check {
+        target: Option<String>,
+        #[arg(long,default_value="dev")]
+        profile:String,
+        /// Required: this embedding does not advertise CurrentPackage.
+        #[arg(long,required=true)]
+        main_flow_only:bool,
+        /// Required: the paired provider enumerates the full selected flow.
+        #[arg(long,required=true)]
+        all_errors:bool,
+    },
+}
+
+/// Runs a complete, explicitly injected MainFlowOnly invocation. It stages
+/// authored inputs through the ordinary client codec and acknowledges only
+/// an accepted store root. Check computation itself never publishes effects.
+pub async fn run_explicit_check<E,C>(
+    args:impl IntoIterator<Item=impl Into<std::ffi::OsString>+Clone>,
+    start:&Path, coordinator:&Arc<MainFlowCheckCoordinator<C>>,
+    limits:ClientSourceLimits, deadline:Instant,
+    stdout:&mut impl Write, stderr:&mut impl Write,
+)->Result<u8>
+where C:EmbeddedMainFlowChecker<Report=NativeCheckReport<E>>, E:Send+Sync+'static {
+    prepare_explicit_check(args,start,coordinator,limits,deadline,None).await?.publish(stdout,stderr)
+}
+
+/// Sequential opt-in command session for an explicitly injected checker.
+/// The previous selected input is an accelerator only; it carries no delivery authority.
+pub struct ExplicitCheckSession<E:Send+Sync+'static,C:EmbeddedMainFlowChecker<Report=NativeCheckReport<E>>> {
+    coordinator:Arc<MainFlowCheckCoordinator<C>>,
+    previous:Option<SelectedMainFlowInput>,
+}
+
+impl<E:Send+Sync+'static,C:EmbeddedMainFlowChecker<Report=NativeCheckReport<E>>> ExplicitCheckSession<E,C>{
+    pub fn new(coordinator:Arc<MainFlowCheckCoordinator<C>>)->Self {
+        Self{coordinator,previous:None}
+    }
+
+    pub async fn run(&mut self,
+        args:impl IntoIterator<Item=impl Into<std::ffi::OsString>+Clone>,
+        project:&Path, limits:ClientSourceLimits, deadline:Instant,
+        stdout:&mut impl Write,stderr:&mut impl Write,
+    )->Result<u8>{
+        self.prepare(args,project,limits,deadline).await?.publish(stdout,stderr)
+    }
+
+    /// Hold a command through the client delivery boundary. The existing
+    /// framed Build operations return diagnostics or LLVM, not the complete
+    /// ordered Check report; this is a local typed handoff, not a wire format.
+    pub async fn prepare(&mut self,
+        args:impl IntoIterator<Item=impl Into<std::ffi::OsString>+Clone>,
+        project:&Path, limits:ClientSourceLimits, deadline:Instant,
+    )->Result<SessionCheckDelivery<'_,E,C>>{
+        let command=prepare_explicit_check(args,project,&self.coordinator,limits,deadline,
+            self.previous.as_ref()).await?;
+        Ok(SessionCheckDelivery{command,previous:&mut self.previous,retention:None})
+    }
+}
+
+#[cfg(target_os="linux")]
+impl<E,C> ExplicitCheckSession<E,C>
+where E:Send+Sync+serde::Serialize+serde::de::DeserializeOwned+'static,
+      C:EmbeddedMainFlowChecker<Report=NativeCheckReport<E>> {
+    /// Explicit same-host socket pair. Neither endpoint is published; the
+    /// client creates both and binds the server to its exact selected input.
+    pub async fn prepare_via_socket(&mut self,
+        args:impl IntoIterator<Item=impl Into<std::ffi::OsString>+Clone>,
+        project:&Path, limits:ClientSourceLimits, deadline:Instant,
+    )->Result<SessionCheckDelivery<'_,E,C>>{
+        self.prepare_socket(args,project,limits,deadline,false).await
+    }
+
+    async fn prepare_socket(&mut self,
+        args:impl IntoIterator<Item=impl Into<std::ffi::OsString>+Clone>,
+        project:&Path, limits:ClientSourceLimits, deadline:Instant, scoped_retention:bool,
+    )->Result<SessionCheckDelivery<'_,E,C>>{
+        let captured=capture_check_input(args,project,&self.coordinator,limits,deadline,
+            self.previous.as_ref()).await?;
+        let epoch=self.coordinator.epoch();
+        let input=captured.owner.shared_input();
+        let retention=scoped_retention.then(||{
+            let previous=self.previous.as_ref().map(|old|old.input().identity());
+            self.coordinator.retain_check_reports_for(previous.into_iter().chain([input.identity()]).collect());
+            ReportRetention{coordinator:self.coordinator.clone(),previous}
+        });
+        let expected=wosy_protocol::main_flow_check::MainFlowCheckBinding{
+            root:input.selection().root,input:input.identity(),checker_image:epoch.checker_image,
+            semantic_policy:epoch.semantic_policy,result_schema:epoch.result_schema,
+        };
+        use wosy_protocol::{encode_session_frame,write_encoded_session_frame,
+            main_flow_check::{MainFlowCheckRequest,read_main_flow_report,MAIN_FLOW_CHECK_WIRE_VERSION}};
+        let (mut client,peer)=tokio::net::UnixStream::pair()?;
+        let serve=self.coordinator.serve_selected_main_flow(peer,input,deadline.into_std());
+        let receive=async move {
+            let frame=encode_session_frame(&MainFlowCheckRequest{version:MAIN_FLOW_CHECK_WIRE_VERSION})?;
+            if !tokio::time::timeout_at(deadline,write_encoded_session_frame(&mut client,&frame,
+                || Instant::now()<deadline)).await?? {
+                return Err::<NativeCheckReport<E>,_>("Check socket request deadline elapsed".into());
+            }
+            read_main_flow_report(client,expected,deadline).await?
+                .ok_or_else(||"no current complete Check verdict".into())
+        };
+        let (_,report)=tokio::try_join!(serve,receive)?;
+        let command=captured.preflight(&self.coordinator,ObservedReport::Socket{epoch,report})?;
+        Ok(SessionCheckDelivery{command,previous:&mut self.previous,retention})
+    }
+}
+
+struct ReportRetention<C:EmbeddedMainFlowChecker>{
+    coordinator:Arc<MainFlowCheckCoordinator<C>>,
+    previous:Option<wosy_protocol::NodeId>,
+}
+impl<C:EmbeddedMainFlowChecker> Drop for ReportRetention<C>{
+    fn drop(&mut self){
+        self.coordinator.retain_check_reports_for(self.previous.into_iter().collect());
+    }
+}
+
+/// One exclusive command awaiting client publication. Dropping it leaves the
+/// previous session selection unchanged. The selected source can still change
+/// outside the session, so publication always reobserves it.
+pub struct SessionCheckDelivery<'a,E:Send+Sync+'static,C:EmbeddedMainFlowChecker<Report=NativeCheckReport<E>>>{
+    command:PendingCheckDelivery<'a,E,C>,
+    previous:&'a mut Option<SelectedMainFlowInput>,
+    retention:Option<ReportRetention<C>>,
+}
+
+impl<E:Send+Sync+'static,C:EmbeddedMainFlowChecker<Report=NativeCheckReport<E>>> SessionCheckDelivery<'_,E,C>{
+    pub fn selected_input(&self)->&SelectedMainFlowInput { self.command.selected_input() }
+
+    pub fn publish(self,stdout:&mut impl Write,stderr:&mut impl Write)->Result<u8>{
+        let Self{command,previous,mut retention}=self;
+        let (status,selected)=command.publish_and_retain(stdout,stderr)?;
+        if let Some(guard)=retention.as_mut(){guard.previous=Some(selected.input().identity())}
+        *previous=Some(selected);
+        Ok(status)
+    }
+}
+
+/// A checked and preflighted request, not authority to bypass the final
+/// observation. Embeddings can cancel by dropping it without publishing.
+pub struct PendingCheckDelivery<'a,E:Send+Sync+'static,C:EmbeddedMainFlowChecker<Report=NativeCheckReport<E>>>{
+    coordinator:&'a Arc<MainFlowCheckCoordinator<C>>,
+    client:SqliteSourceState,
+    owner:SelectedMainFlowInput,
+    result:ObservedReport<E>,
+    plan:Plan,
+    deadline:Instant,
+    max_authored_source_bytes:usize,
+}
+
+pub async fn prepare_explicit_check<'a,E,C>(
+    args:impl IntoIterator<Item=impl Into<std::ffi::OsString>+Clone>,
+    start:&Path, coordinator:&'a Arc<MainFlowCheckCoordinator<C>>,
+    limits:ClientSourceLimits, deadline:Instant, prior:Option<&SelectedMainFlowInput>,
+)->Result<PendingCheckDelivery<'a,E,C>>
+where C:EmbeddedMainFlowChecker<Report=NativeCheckReport<E>>, E:Send+Sync+'static {
+    let mut captured=capture_check_input(args,start,coordinator,limits,deadline,prior).await?;
+    let SelectedMainFlowCheck::Evaluated(result)=captured.owner.check(
+        &mut captured.client,Some(coordinator),deadline,captured.max_authored_source_bytes,
+    ).await? else {return Err("no current complete Check verdict".into())};
+    if result.checked().completion()!=MainFlowCheckCompletion::Complete{
+        return Err("partial Check cannot publish effects".into())
+    }
+    captured.preflight(coordinator,ObservedReport::Local(result))
+}
+
+enum ObservedReport<E>{
+    Local(CurrentMainFlowCheck<NativeCheckReport<E>>),
+    #[cfg(target_os="linux")]
+    Socket{epoch:wosy_daemon::MainFlowSemanticEpoch,report:NativeCheckReport<E>},
+}
+impl<E> ObservedReport<E>{
+    fn epoch(&self)->wosy_daemon::MainFlowSemanticEpoch{
+        match self{
+            Self::Local(result)=>result.checked().epoch(),
+            #[cfg(target_os="linux")]
+            Self::Socket{epoch,..}=>*epoch,
+        }
+    }
+    fn report(&self)->&NativeCheckReport<E>{
+        match self{
+            Self::Local(result)=>result.checked().report(),
+            #[cfg(target_os="linux")]
+            Self::Socket{report,..}=>report,
+        }
+    }
+}
+
+struct CapturedCheck{
+    root:std::path::PathBuf,
+    client:SqliteSourceState,
+    owner:SelectedMainFlowInput,
+    deadline:Instant,
+    max_authored_source_bytes:usize,
+}
+impl CapturedCheck{
+    fn preflight<'a,E,C>(self,coordinator:&'a Arc<MainFlowCheckCoordinator<C>>,
+        result:ObservedReport<E>)->Result<PendingCheckDelivery<'a,E,C>>
+    where C:EmbeddedMainFlowChecker<Report=NativeCheckReport<E>>, E:Send+Sync+'static {
+        // The local route already reobserved this exact generation inside
+        // owner.check. A remote result has not yet received that check.
+        #[cfg(target_os="linux")]
+        let mut this=self;
+        #[cfg(not(target_os="linux"))]
+        let this=self;
+        #[cfg(target_os="linux")]
+        if matches!(&result,ObservedReport::Socket{..})
+            && (!this.owner.is_current_live(&mut this.client,this.deadline,this.max_authored_source_bytes)?
+                || !coordinator.accepts_epoch(result.epoch())){
+            return Err("Check response is no longer current".into());
+        }
+        let plan=Plan::prepare(&this.root,this.owner.input(),result.report())?;
+        let Self{client,owner,deadline,max_authored_source_bytes,..}=this;
+        Ok(PendingCheckDelivery{coordinator,client,owner,result,plan,deadline,max_authored_source_bytes})
+    }
+}
+
+async fn capture_check_input<C:EmbeddedMainFlowChecker>(
+    args:impl IntoIterator<Item=impl Into<std::ffi::OsString>+Clone>,
+    start:&Path, coordinator:&Arc<MainFlowCheckCoordinator<C>>, limits:ClientSourceLimits,
+    deadline:Instant, prior:Option<&SelectedMainFlowInput>,
+)->Result<CapturedCheck>{
+    let PairedCommand::Check{target,profile,..}=PairedArgs::try_parse_from(args)?.command;
+    if Instant::now()>=deadline{return Err("Check invocation deadline elapsed".into())}
+    let root=wosy_project::discover_root(start)?.canonicalize()?;
+    let config=wosy_project::ProjectConfiguration::load(&root)?;
+    let target=config.resolve_target(target.as_deref())?;
+    // Reject a nonselected profile without accepting an unrelated source.
+    config.artifact_profile(&target,&profile)?;
+    let max_authored_source_bytes=limits.encoded_bytes;
+    let mut client=SqliteSourceState::open(&root,limits)?;
+    let stage=client.stage(&target)?;
+    if let Some(attempt)=stage.pending{
+        let pending=client.replay(&target,ReplaySource::Pending)?.ok_or("missing pending source")?;
+        if pending.source.root!=stage.root || pending.attempt!=Some(attempt){
+            return Err("pending source changed".into())
+        }
+        if let Err(error)=coordinator.publish_check_source(stage.root,&pending.source.delta).await{
+            client.abandon(&target,attempt)?;
+            return Err(error)
+        }
+        if Instant::now()>=deadline{
+            client.abandon(&target,attempt)?;
+            return Err("Check invocation deadline elapsed".into())
+        }
+        if !client.acknowledge(&target,attempt)?{return Err("pending source lost delivery authority".into())}
+    }
+    let mut prepared=client.prepare_selected_embedded_main_flow(
+        coordinator,&target,&profile,deadline,max_authored_source_bytes,prior,
+    ).await?;
+    if matches!(prepared,SelectedMainFlowPreparation::Refused(wosy_daemon::MainFlowInputRefusal::SourceUnavailable)){
+        let selected=client.capture_acknowledged_source(&target)?.ok_or("missing retained Check selection")?;
+        let replay=client.replay_acknowledged_source(selected.selection())?.ok_or("stale retained Check selection")?;
+        coordinator.publish_check_source(replay.source.root,&replay.source.delta).await?;
+        prepared=client.prepare_selected_embedded_main_flow(
+            coordinator,&target,&profile,deadline,max_authored_source_bytes,prior,
+        ).await?;
+    }
+    let SelectedMainFlowPreparation::Ready(owner)=prepared
+        else {return Err("no current supported Check input".into())};
+    Ok(CapturedCheck{root,client,owner,deadline,max_authored_source_bytes})
+}
+
+impl<E:Send+Sync+'static,C:EmbeddedMainFlowChecker<Report=NativeCheckReport<E>>> PendingCheckDelivery<'_,E,C>{
+    /// Reusable authored preparation; no effect permission travels with it.
+    pub fn selected_input(&self)->&SelectedMainFlowInput { &self.owner }
+
+    /// Publish and return the selected input for a subsequent command. Failed
+    /// authority checks or output delivery never promote the selection.
+    pub fn publish_and_retain(self, stdout:&mut impl Write,stderr:&mut impl Write)
+        ->Result<(u8,SelectedMainFlowInput)> {
+        self.publish_current(stdout,stderr)
+    }
+
+    /// No named output precedes this final check. After publication starts a
+    /// late filesystem or stream error can leave earlier effects visible.
+    pub fn publish(self, stdout:&mut impl Write,stderr:&mut impl Write)->Result<u8>{
+        self.publish_current(stdout,stderr).map(|(status,_)|status)
+    }
+
+    fn publish_current(mut self, stdout:&mut impl Write,stderr:&mut impl Write)->Result<(u8,SelectedMainFlowInput)>{
+        if !self.owner.is_current_live(&mut self.client,self.deadline,self.max_authored_source_bytes)?
+            || !self.coordinator.accepts_epoch(self.result.epoch()){
+            return Err("Check delivery authority expired before publication".into())
+        }
+        let status=self.plan.publish(self.result.report(),self.owner.input(),stdout,stderr)?;
+        Ok((status,self.owner))
+    }
+}
+
+struct Plan{
+    status:u8,
+    #[cfg(target_os="linux")]
+    files:Option<files::FilePreflight>,
+}
+
+fn filename(request:&DeferredCheckFile)->Result<&Path>{
+    let path=Path::new(&request.path);
+    let mut parts=path.components();
+    match (parts.next(),parts.next()){
+        (Some(Component::Normal(name)),None)
+            if name==path.as_os_str() && !request.path.as_bytes().contains(&0)=>Ok(path),
+        _=>Err("Check output needs a single relative filename".into()),
+    }
+}
+
+fn captured<'a>(input:&'a wosy_daemon::MainFlowSourceInput,owner:&wosy_syntax::SourceIdentity)->Option<&'a str>{
+    if owner==input.source(){return Some(input.text())}
+    input.modules()?.iter().find(|m|m.source()==owner).map(|m|m.text())
+}
+
+impl Plan{
+    fn prepare<E>(root:&Path,input:&wosy_daemon::MainFlowSourceInput,report:&NativeCheckReport<E>)->Result<Self>{
+        let owns=|span:&wosy_syntax::SourceSpan| captured(input,&span.source).is_some_and(|text|{
+            text.get(span.range.start as usize..span.range.end as usize).is_some()
+        });
+        let mut first_nonzero=None;
+        let mut files=Vec::new();
+        let mut names=BTreeSet::new();
+        let mut diagnostics_failed=false;
+        let mut has_effects=false;
+        for entry in report.ordered(){
+            if let NativeCheckEntry::Diagnostic(d)=entry{
+                if d.labels.iter().any(|label|!owns(&label.span)){return Err("foreign Check diagnostic".into())}
+                diagnostics_failed|=matches!(d.severity,wosy_compiler::DiagnosticSeverity::Error);
+            }
+            if let NativeCheckEntry::Evidence{origin,..}=entry{
+                if !owns(origin){return Err("foreign Check evidence".into())}
+            }
+            if let NativeCheckEntry::Effects{origin,deferred}=entry{
+                has_effects=true;
+                if !owns(origin) || [&deferred.stdout_span,&deferred.stderr_span,&deferred.code_span,&deferred.files_span]
+                    .into_iter().flatten().any(|span|!owns(span)){
+                    return Err("foreign Check effect".into())
+                }
+                // Validate every report code prior to any visible output.
+                let code=u8::try_from(&deferred.code).map_err(|_|"Check status outside byte range")?;
+                if code!=0 && first_nonzero.is_none(){first_nonzero=Some(code);}
+                for file in &deferred.files{
+                    if [&file.path_span,&file.bytes_span].into_iter().flatten().any(|span|!owns(span)){
+                        return Err("foreign Check file".into())
+                    }
+                    let path=filename(file)?;
+                    if !names.insert(path){return Err("duplicate Check output".into())}
+                    files.push((path,file.bytes.as_slice()));
+                }
+            }
+        }
+        if diagnostics_failed && has_effects {return Err("invalid Check cannot publish effects".into())}
+        #[cfg(not(target_os="linux"))]
+        {
+            let _=root;
+            if !files.is_empty(){return Err("Check file publication unavailable on this platform".into());}
+        }
+        Ok(Self{status:first_nonzero.unwrap_or(0),
+            #[cfg(target_os="linux")]
+            files:if files.is_empty(){None}else{Some(files::FilePreflight::new(root,&files)?)},
+        })
+    }
+
+    fn publish<E>(self,report:&NativeCheckReport<E>,input:&wosy_daemon::MainFlowSourceInput,
+        stdout:&mut impl Write,stderr:&mut impl Write)->Result<u8>{
+        let mut status=self.status;
+        #[cfg(target_os="linux")]
+        let prepared = self.files.map(|preflight|{
+            let mut requests=Vec::new();
+            for entry in report.ordered(){
+                if let NativeCheckEntry::Effects{deferred,..}=entry{
+                    for file in &deferred.files{requests.push((filename(file)?,file.bytes.as_slice()));}
+                }
+            }
+            Ok::<_,Box<dyn std::error::Error+Send+Sync>>(preflight.begin(&requests)?)
+        }).transpose()?;
+        #[cfg(target_os="linux")]
+        let mut staged=prepared.as_ref().map(|f|f.payloads.iter());
+        for entry in report.ordered(){
+            match entry{
+                NativeCheckEntry::Diagnostic(d)=>{
+                    emit_project_diagnostic(&mut NoColor::new(&mut *stderr),d,|owner|captured(input,owner))?;
+                    if matches!(d.severity,wosy_compiler::DiagnosticSeverity::Error) && status==0 {status=1;}
+                }
+                NativeCheckEntry::Evidence{..}=>{}
+                NativeCheckEntry::Effects{deferred,..}=>{
+                    stdout.write_all(&deferred.stdout)?;
+                    stdout.flush()?;
+                    stderr.write_all(&deferred.stderr)?;
+                    stderr.flush()?;
+                    for file in &deferred.files{
+                        #[cfg(target_os="linux")]
+                        {
+                            let files=prepared.as_ref().ok_or_else(||io::Error::other("missing staged Check files"))?;
+                            let payload=staged.as_mut().and_then(Iterator::next)
+                                .ok_or_else(||io::Error::other("missing staged Check payload"))?;
+                            files.publish(payload,filename(file)?)?;
+                        }
+                        #[cfg(not(target_os="linux"))]
+                        let _=file;
+                    }
+                }
+            }
+        }
+        Ok(status)
+    }
+}

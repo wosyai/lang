@@ -14,7 +14,7 @@ blake3.workspace = true
 bytes = "1"
 serde.workspace = true
 serde_json.workspace = true
-tokio = { version = "1", features = ["io-util"] }
+tokio = { version = "1", features = ["io-util", "rt", "sync", "time"] }
 tokio-util = { version = "=0.7.20", default-features = false, features = ["codec"] }
 wosy-project.workspace = true
 wosy-syntax.workspace = true

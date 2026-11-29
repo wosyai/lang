@@ -29,6 +29,8 @@ pub struct MainFlowSourceInput {
     categories: Vec<String>,
     identity: NodeId,
     authored: AuthoredInput,
+    authored_policy: Option<(NodeId, NodeId)>,
+    graph_parses: usize,
 }
 
 enum AuthoredInput {
@@ -39,8 +41,10 @@ enum AuthoredInput {
 /// Immutable authored graph in entry-first, ordered namespace traversal.
 pub struct MainFlowAuthoredModule {
     source: SourceIdentity,
-    text: String,
+    text: Arc<str>,
+    file: NodeId,
     edges: Box<[MainFlowAuthoredEdge]>,
+    roles: NodeId,
 }
 
 pub struct MainFlowAuthoredEdge {
@@ -51,6 +55,7 @@ pub struct MainFlowAuthoredEdge {
 impl MainFlowAuthoredModule {
     pub fn source(&self) -> &SourceIdentity { &self.source }
     pub fn text(&self) -> &str { &self.text }
+    pub fn role_stamp(&self) -> NodeId { self.roles }
     pub fn edges(&self) -> &[MainFlowAuthoredEdge] { &self.edges }
 }
 
@@ -81,6 +86,10 @@ impl MainFlowSourceInput {
             AuthoredInput::LocalGraph(modules) => Some(modules),
         }
     }
+    /// Number of actual parser calls that produced a newly allocated graph
+    /// packet. Reusing the whole packet preserves this receipt, not the work.
+    #[doc(hidden)]
+    pub fn graph_preparation_parses(&self) -> usize { self.graph_parses }
     pub fn categories(&self) -> &[String] { &self.categories }
     /// Grammar stamp for the root-only contract. For local graphs this
     /// returns the authenticated aggregate root, not an entry grammar stamp.
@@ -141,20 +150,39 @@ impl SourceStore {
                 pending.extend(edges.iter().rev());
             }
             if ordered.len() != view.files.len() { return Ok(Refused(UnverifiedGrammar)); }
+            let policy = (config.inputs, config.parser.id());
+            let previously_verified = prior
+                .filter(|p| p.authored_policy == Some(policy)
+                    && p.selection.project == selected.project && p.selection.target == selected.target)
+                .and_then(|p| p.modules())
+                .into_iter().flatten().map(|m| (m.file, m)).collect::<BTreeMap<_, _>>();
+            let mut graph_parses = 0;
             let mut modules = Vec::<MainFlowAuthoredModule>::with_capacity(ordered.len());
             for key in ordered {
-                let authored = view.authored(key)?;
-                let text = authored.cst.root.text().to_string();
-                let fresh = wosy_syntax::parse_with_snapshot(authored.cst.source.clone(), text, &config.parser.categories);
-                let parsed = fresh.result();
-                let roles = same_cst(&authored.cst.root, &parsed.canonical_root.root);
-                if !parsed.is_valid() || parsed.comments != authored.comments || roles.is_none()
-                    || blake3::hash(parsed.text.as_bytes()).to_hex().as_str() != authored.cst.source.revision
-                {
-                    return Ok(Refused(UnverifiedGrammar));
-                }
-                // This authored packet has no client ComptimeResultRoot.
-                if roles == Some(true) { return Ok(Refused(OutsideCommonScope)); }
+                let file = view.files[key].file;
+                // The admitted file digest binds authored roles, annotations,
+                // source identity, revision and parser policy. Reuse only
+                // that per-file receipt; all edges come from the new root.
+                let (source, text, stamp) = if let Some(saved) = previously_verified.get(&file) {
+                    (saved.source.clone(), Arc::clone(&saved.text), saved.roles)
+                } else {
+                    let authored = view.authored(key)?;
+                    let text = authored.cst.root.text().to_string();
+                    graph_parses += 1;
+                    let fresh = wosy_syntax::parse_with_snapshot(authored.cst.source.clone(), text, &config.parser.categories);
+                    let parsed = fresh.result();
+                    let roles = same_cst(&authored.cst.root, &parsed.canonical_root.root);
+                    if !parsed.is_valid() || parsed.comments != authored.comments || roles.is_none()
+                        || blake3::hash(parsed.text.as_bytes()).to_hex().as_str() != authored.cst.source.revision
+                    {
+                        return Ok(Refused(UnverifiedGrammar));
+                    }
+                    // This authored packet has no client ComptimeResultRoot.
+                    if roles == Some(true) { return Ok(Refused(OutsideCommonScope)); }
+                    let Some(stamp) = wosy_syntax::local_main_flow_role_stamp(&parsed.canonical_root.root, &parsed.text)
+                    else { return Ok(Refused(OutsideCommonScope)); };
+                    (authored.cst.source, Arc::<str>::from(fresh.into_result().text), NodeId(stamp))
+                };
                 let imports = &view.files[key].metadata.imports;
                 let dependencies = &view.module_edges[key];
                 if imports.len() != dependencies.len() { return Ok(Refused(UnverifiedGrammar)); }
@@ -162,19 +190,20 @@ impl SourceStore {
                     ordinals.get(id).map(|&target| MainFlowAuthoredEdge { import: import.clone(), target })
                         .ok_or("dependency outside selected graph")
                 }).collect::<std::result::Result<Box<[_]>,_>>()?;
-                modules.push(MainFlowAuthoredModule { source: authored.cst.source, text: fresh.into_result().text, edges });
+                modules.push(MainFlowAuthoredModule { source, text, file, edges, roles: stamp });
             }
             // The retained root already binds all authored bytes, ordered
             // imports, config and parser policy. Separate this key domain from
             // the root-only grammar and bind layout/profile explicitly.
             let mut identity = blake3::Hasher::new_derive_key("Wosy selected local MainFlow graph v1");
-            identity.update(&selected.root.0).update(&config.parser.id().0)
+            identity.update(wosy_syntax::LOCAL_MAIN_FLOW_ROLES.as_bytes()).update(&selected.root.0).update(&config.parser.id().0)
                 .update(&layout.pointer_size.to_be_bytes()).update(&layout.pointer_alignment.to_be_bytes())
                 .update(profile.as_bytes());
             return Ok(Ready(Arc::new(MainFlowSourceInput {
                 selection: selected.clone(), profile: profile.to_owned(), layout,
                 categories: config.parser.categories, identity: NodeId(*identity.finalize().as_bytes()),
                 authored: AuthoredInput::LocalGraph(modules.into_boxed_slice()),
+                authored_policy: Some(policy), graph_parses,
             })));
         }
         let authored = view.authored(&config.entry)?;
@@ -197,6 +226,7 @@ impl SourceStore {
             selection: selected.clone(), profile: profile.to_owned(), layout,
             categories: config.parser.categories, identity: NodeId(*identity.finalize().as_bytes()),
             authored: AuthoredInput::Root { source: authored.cst.source, text: fresh.into_result().text, shape },
+            authored_policy: None, graph_parses: 0,
         })))
     }
 }

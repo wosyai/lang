@@ -84,7 +84,7 @@ impl Drop for OwnedChild {
     }
 }
 
-fn same_image(left: &Metadata, right: &Metadata) -> bool {
+pub(crate) fn same_image(left: &Metadata, right: &Metadata) -> bool {
     left.is_file() && right.is_file() && (left.dev(), left.ino()) == (right.dev(), right.ino())
 }
 
@@ -97,6 +97,13 @@ pub struct SourceStoreCustody {
 }
 
 impl SourceStoreCustody {
+    pub(crate) fn descriptor(&self) -> &File { &self.owner }
+    pub(crate) fn verify_owned_path(&self) -> Result<()> { self.verify_path() }
+    pub(crate) fn inherited(project: PathBuf, owner: File) -> Result<Self> {
+        let custody=Self{project,owner};
+        custody.verify_path()?;
+        Ok(custody)
+    }
     pub fn try_acquire(project: &Path) -> Result<Option<Self>> {
         let project = project.canonicalize()?;
         let directory = project.join(".wosy");
@@ -263,11 +270,11 @@ pub async fn compare_owned_child(
     }).await?
 }
 
-fn parent_pid() -> Option<u32> {
+pub(crate) fn parent_pid() -> Option<u32> {
     rustix::process::getppid().and_then(|pid| u32::try_from(pid.as_raw_pid()).ok())
 }
 
-fn authenticate_parent(stream: &UnixStream, parent: u32) -> Result<()> {
+pub(crate) fn authenticate_parent(stream: &UnixStream, parent: u32) -> Result<()> {
     let peer = stream.peer_cred()?;
     if parent_pid() != Some(parent) || peer.pid().and_then(|pid| u32::try_from(pid).ok()) != Some(parent)
         || peer.uid() != rustix::process::geteuid().as_raw()
