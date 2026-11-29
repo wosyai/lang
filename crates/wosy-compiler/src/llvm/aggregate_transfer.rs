@@ -118,6 +118,7 @@ pub(super) struct AggregateEmitter<'ctx, 'plan> {
     scalar_descriptor_enrolled: bool,
     projected_tree_output: Option<PointerValue<'ctx>>,
     projected_tree_forwarded: BTreeMap<usize, PointerValue<'ctx>>,
+    projected_tree_forwarded_bindings: BTreeSet<usize>,
     checked_backing_output: Option<PointerValue<'ctx>>,
     checked_backing_base: Option<(PointerValue<'ctx>, String)>,
     checked_backing_arms: u8,
@@ -275,6 +276,7 @@ impl<'ctx, 'plan> AggregateEmitter<'ctx, 'plan> {
             checked_backing_output,
             projected_tree_output,
             projected_tree_forwarded: BTreeMap::new(),
+            projected_tree_forwarded_bindings: Default::default(),
             checked_backing_base: None,
             checked_backing_arms: 0,
             checked_backing_pending: None,
@@ -2855,6 +2857,43 @@ pub(super) fn commit_mixed_branch_arm<'ctx>(
     Ok(EmitValue::Aggregate { value: pair, outputs })
 }
 
+// Every alias on this corridor is a certified whole move through one
+// authored binding. Keep that identical SSA backing: an unrelated pointer
+// loaded from arbitrary local storage is never accepted as its provenance.
+pub(super) fn bind_tree_forward<'ctx>(
+    state: &mut EmitState<'ctx, '_>,
+    binding: &crate::ScalarBinding,
+    value: &EmitValue<'ctx>,
+) -> Result<bool, String> {
+    let Some(frame) = state.aggregate.as_ref() else { return Ok(false); };
+    let Some(forward) = frame.plan.projected_tree.as_ref().and_then(|tree| tree.forwarded_tree.as_ref()) else {
+        return Ok(false);
+    };
+    let Some(ordinal) = state.body_call_nodes.and_then(|nodes| nodes.expression_ordinal(&binding.value)) else {
+        return Ok(false);
+    };
+    let Some((expected, producer)) = forward.bindings.get(&ordinal) else { return Ok(false); };
+    let [receiver] = binding.receivers.as_slice() else { return Err("indexed tree relay binding lost its receiver".into()); };
+    let EmitValue::Basic(BasicValueEnum::PointerValue(pointer)) = value else {
+        return Err("indexed tree relay binding lost its pointer".into());
+    };
+    if binding.is_allocation || receiver.name_span != *expected
+        || !matches!(&receiver.ty, ScalarType::RuntimeArray { element, .. } if element.as_ref() == &forward.shape.root_element)
+        || frame.projected_tree_forwarded.get(producer) != Some(pointer)
+    {
+        return Err("indexed tree relay binding no longer matches its exact provenance".into());
+    }
+    if !state.aggregate.as_mut().expect("indexed tree relay")
+        .projected_tree_forwarded_bindings.insert(ordinal)
+    {
+        return Err("indexed tree relay emitted an alias twice".into());
+    }
+    state.storage.insert(receiver.name.clone(), (*pointer, receiver.ty.clone()));
+    // The destination sidecar owns the tree throughout this closed relay.
+    super::install_runtime_array_binding_owner(state, &receiver.name, false, true, None);
+    Ok(true)
+}
+
 pub(super) fn commit_return<'ctx>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, '_>,
@@ -2873,6 +2912,7 @@ pub(super) fn commit_return<'ctx>(
                 || authored.next().and_then(|(value, _)| nodes.expression_ordinal(value)) != Some(forward.result)
                 || authored.next().is_some()
                 || !frame.projected_tree_forwarded.keys().eq(forward.calls.iter())
+                || !frame.projected_tree_forwarded_bindings.iter().eq(forward.bindings.keys())
                 || !super::projected_tree_transfer::exact_forwarded_roots(*backing, frame.projected_tree_forwarded.values().copied())
             {
                 return Err("indexed tree relay returned a different root".into());

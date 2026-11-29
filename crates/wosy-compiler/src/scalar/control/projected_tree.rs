@@ -36,6 +36,8 @@ impl IndexedTreeShape {
 pub(crate) struct IndexedTreeForward {
     pub(crate) result: usize,
     pub(crate) calls: BTreeSet<usize>,
+    // Authored initializer -> (exact destination declaration, original call).
+    pub(crate) bindings: BTreeMap<usize, (crate::ByteSpan, usize)>,
     pub(crate) shape: IndexedTreeShape,
 }
 

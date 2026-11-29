@@ -11908,7 +11908,7 @@ impl ProjectReferenceResults {
                     let Some(query) = self.projected_array_extents(module, item, arm) else { continue; };
                     if let Some(plan) = query.closed_indexed_tree_return(&BTreeMap::new(), output.expression, element) {
                         producers.insert(key, plan);
-                    } else if matches!(block.items.as_slice(), [item] if matches!(item.kind, BlockItemKind::FinalOutput(_))) {
+                    } else if block.items.iter().all(|item| matches!(item.kind, BlockItemKind::Binding(_) | BlockItemKind::FinalOutput(_))) {
                         if let Some(points) = query.indexed_tree_forward_points(output.expression) {
                             let Some(cfg) = self.reference_cfg(module, item, arm) else { continue; };
                             let calls: BTreeMap<_, _> = sites.call_occurrences.iter().filter_map(|row|

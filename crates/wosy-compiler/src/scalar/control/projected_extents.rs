@@ -685,9 +685,9 @@ impl<'a> ProjectedExtents<'a> {
         }), None, &BTreeSet::new())
     }
 
-    pub(in crate::scalar) fn indexed_tree_forward_points(
+    fn indexed_tree_forward_path(
         &self, occurrence: OccurrenceOrdinal,
-    ) -> Option<BTreeSet<CfgPointId>> {
+    ) -> Option<(BTreeSet<CfgPointId>, BTreeMap<usize, (crate::ByteSpan, usize)>)> {
         use CfgPointKind as K;
         let mut root = self.cfg.points.iter().filter_map(|point|
             match point.kind {
@@ -701,15 +701,61 @@ impl<'a> ProjectedExtents<'a> {
         // If an evaluation is present, its identity still has to agree.
         if root.next().is_some() || self.facts.evaluations.get(&occurrence).is_some_and(|evaluated| *evaluated != value)
             || (self.cfg.primary_call_point(occurrence).is_none()
-                && !matches!(self.cfg.points.get(value.0)?.kind, K::ConditionalOutput { .. }))
+                && !matches!(self.cfg.points.get(value.0)?.kind, K::ConditionalOutput { .. } | K::Read { .. }))
         { return None; }
         let mut calls = BTreeSet::new();
+        let mut aliases = BTreeMap::new();
+        let mut reads = BTreeSet::new();
+        let mut moves = BTreeSet::new();
+        let mut binds = BTreeSet::new();
+        let mut owners = BTreeSet::new();
         let mut pending = vec![value];
         let mut seen = BTreeSet::new();
         while let Some(point) = pending.pop() {
             if !seen.insert(point) { return None; }
             match &self.cfg.points.get(point.0)?.kind {
                 K::Call { output: 0, .. } => { calls.insert(point); }
+                K::Read { binding } => {
+                    let mut owner = binding;
+                    let returned = point_of_exact_move(self.cfg, point)?;
+                    let [next] = self.cfg.points.get(returned.0)?.successors.as_slice() else { return None; };
+                    let tail = self.cfg.points.get(next.0)?;
+                    let source = self.cfg.points.get(point.0)?;
+                    let exact_tail = if point == value {
+                        matches!(tail.kind, K::ReturnOutput { output: 0, value_point, checked: false }
+                            if value_point == point)
+                    } else {
+                        source.scope != crate::scalar::ReferenceScopeId(0)
+                            && tail.scope == source.scope && matches!(tail.kind, K::ScopeExit)
+                    };
+                    if !exact_tail || !moves.insert(returned) || !reads.insert(point)
+                    { return None; }
+                    let mut lexical = Vec::new();
+                    loop {
+                        if !owners.insert(owner.clone()) { return None; }
+                        if let Some(receipt) = self.facts.indexed_owner_moves.get(owner) {
+                            if receipt.bind >= point || self.initialized.get(&receipt.bind).copied().flatten() != Some(receipt.value)
+                                || point_of_exact_move(self.cfg, receipt.value) != Some(receipt.moved)
+                                || !binds.insert(receipt.bind) || !reads.insert(receipt.value) || !moves.insert(receipt.moved)
+                            { return None; }
+                            lexical.push((receipt.rhs.0, owner.declaration_span));
+                            owner = &receipt.source;
+                            continue;
+                        }
+                        let (call, ordinal, _) = self.facts.indexed_tree_call_receivers.get(owner)?;
+                        let [bind] = self.cfg.points.get(call.0)?.successors.as_slice() else { return None; };
+                        if *bind >= point || !matches!(&self.cfg.points.get(bind.0)?.kind, K::Bind { binding } if binding == owner)
+                            || self.initialized.get(bind).copied().flatten() != Some(*call)
+                            || !binds.insert(*bind)
+                        { return None; }
+                        lexical.push((ordinal.0, owner.declaration_span));
+                        for (rhs, span) in lexical {
+                            if aliases.insert(rhs, (span, ordinal.0)).is_some() { return None; }
+                        }
+                        pending.push(*call);
+                        break;
+                    }
+                }
                 K::ConditionalOutput { then_point, else_point } => {
                     if *then_point >= point || *else_point >= point { return None; }
                     pending.extend([*then_point, *else_point]);
@@ -720,21 +766,71 @@ impl<'a> ProjectedExtents<'a> {
         }
         if calls.is_empty() || self.cfg.points.iter().any(|point| match &point.kind {
             K::Call { .. } => !calls.contains(&point.id),
-            K::Borrow { .. } | K::Assign { .. } | K::AssignThrough { .. } | K::Move { .. }
+            K::Bind { binding } if !aliases.is_empty() && self.cfg.allocations.contains(binding) => true,
+            K::Bind { binding } if owners.contains(binding) => !binds.contains(&point.id),
+            K::Read { binding } if owners.contains(binding) => !reads.contains(&point.id),
+            K::ReadPlace { candidates, .. } if candidates.iter().any(|candidate| owners.contains(&candidate.binding)) => true,
+            K::Move { .. } => !moves.contains(&point.id),
+            K::Borrow { .. } | K::Assign { .. } | K::AssignThrough { .. }
             | K::MoveThrough { .. } | K::DeferredMove { .. } | K::DeferredMoveThrough { .. }
             | K::DeferredArrayElement { .. } | K::Release { .. } | K::Invalidate { .. } | K::ReborrowThrough { .. }
             | K::Evaluate(ScalarExpression::RawAddress { .. } | ScalarExpression::GeneratedArray { .. }
                 | ScalarExpression::IndexedInvoke { .. } | ScalarExpression::AnonymousCallable { .. }) => true,
             _ => false,
         }) { return None; }
-        Some(calls)
+        // The selected calls all write one caller-owned sidecar. Merely
+        // visiting each return arm is not enough: earlier lexical
+        // definitions could have executed both producers. Count their
+        // occurrences over the actual CFG with a finite, saturating lattice.
+        if !aliases.is_empty() && !self.every_return_has_one_tree_producer(&calls) { return None; }
+        Some((calls, aliases))
+    }
+
+    fn every_return_has_one_tree_producer(&self, calls: &BTreeSet<CfgPointId>) -> bool {
+        use CfgPointKind as K;
+        const NONE: u8 = 1;
+        const ONE: u8 = 2;
+        const MULTIPLE: u8 = 4;
+        let Some(entry) = self.cfg.points.first().filter(|entry| matches!(entry.kind, K::Entry))
+            else { return false; };
+        let mut incoming = vec![0_u8; self.cfg.points.len()];
+        let mut pending = vec![entry.id];
+        incoming[entry.id.0] = NONE;
+        let mut normal_return = false;
+        while let Some(at) = pending.pop() {
+            let point = &self.cfg.points[at.0];
+            let before = incoming[at.0];
+            let after = if calls.contains(&at) {
+                ((before & NONE) << 1) | if before & (ONE | MULTIPLE) != 0 { MULTIPLE } else { 0 }
+            } else {
+                before
+            };
+            if matches!(point.kind, K::Return) {
+                normal_return = true;
+                if after != ONE { return false; }
+            }
+            for &next in &point.successors {
+                let known = &mut incoming[next.0];
+                if after & !*known != 0 {
+                    *known |= after;
+                    pending.push(next);
+                }
+            }
+        }
+        normal_return
+    }
+
+    pub(in crate::scalar) fn indexed_tree_forward_points(
+        &self, occurrence: OccurrenceOrdinal,
+    ) -> Option<BTreeSet<CfgPointId>> {
+        Some(self.indexed_tree_forward_path(occurrence)?.0)
     }
 
     pub(in crate::scalar) fn indexed_tree_forward(
         &self, result: OccurrenceOrdinal, target_element: &ScalarType,
         upstreams: &BTreeMap<usize, &super::projected_tree::IndexedTreeShape>,
     ) -> Option<ClosedProjectedOwner> {
-        let points = self.indexed_tree_forward_points(result)?;
+        let (points, bindings) = self.indexed_tree_forward_path(result)?;
         if upstreams.len() != points.len() || upstreams.keys().any(|occurrence|
             self.cfg.primary_call_point(OccurrenceOrdinal(*occurrence)).is_none_or(|call| !points.contains(&call)))
         { return None; }
@@ -746,7 +842,7 @@ impl<'a> ProjectedExtents<'a> {
             common = Some(shape);
         }
         Some(ClosedProjectedOwner { forwarded_tree: Some(super::projected_tree::IndexedTreeForward {
-            result: result.0, calls: upstreams.keys().copied().collect(), shape: common?,
+            result: result.0, calls: upstreams.keys().copied().collect(), bindings, shape: common?,
         }), ..Default::default() })
     }
 

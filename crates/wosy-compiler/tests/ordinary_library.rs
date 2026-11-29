@@ -4577,6 +4577,21 @@ fn indexed_tree_private_relays_forward_the_same_sidecar_without_intermediate_own
 }
 
 #[test]
+fn indexed_tree_lexical_relay_keeps_the_same_sidecar_and_backing() {
+    let source_text = include_str!("fixtures/projected-owner-returned-indexed-tree.w")
+        .replace("u64(u64,u64) observe", r#"
+Branch[](u64) _lexical = fn(count) {
+    Branch[] initial = _build(count);
+    Branch[] second = initial;
+    Branch[] third = second;
+    third
+};
+u64(u64,u64) observe"#)
+        .replace("Branch[] incoming = _build(count);", "Branch[] incoming = _lexical(count);");
+    verify_entire_indexed_tree_result(&source_text, "-lexical-forward");
+}
+
+#[test]
 fn received_indexed_tree_allows_exclusive_mutation_of_an_independent_owned_child() {
     let source_text = include_str!("fixtures/projected-owner-returned-indexed-tree.w")
         .replace("*(u64[]) first = &incoming", "*!(u64[]) first = &!incoming")
@@ -4736,6 +4751,37 @@ Branch[](u64,bool) _route = fn(count,choose) {
 };
 u64(u64,u64) observe"#).replace("incoming = _build(count);", "incoming = _route(count,index != 0);");
     verify_entire_indexed_tree_result(&source_text, "-branch-forward");
+}
+
+#[test]
+fn indexed_tree_branch_scoped_lexical_relays_only_publish_one_tree() {
+    let original = include_str!("fixtures/projected-owner-returned-indexed-tree.w");
+    let start = original.find("Branch[](u64) _build").unwrap();
+    let end = original.find("u64(u64,u64) observe").unwrap();
+    let other = original[start..end].replace("_build", "_other")
+        .replace("[factory; count]", "[other_factory; count]")
+        .replace("[factory; sibling_count]", "[other_factory; sibling_count]");
+    let source_text = format!("{}u64(u64) other_factory = fn(index) {{ index + 30 }};
+{other}{}",
+        &original[..end], &original[end..]).replace("u64(u64,u64) observe", r#"
+Branch[](u64,bool) _route = fn(count,choose) {
+    if (choose) {
+        Branch[] selected = _other(count);
+        Branch[] moved = selected;
+        moved
+    } else {
+        if (count == 1) {
+            Branch[] single = _build(count);
+            single
+        } else {
+            Branch[] many = _build(count);
+            Branch[] moved = many;
+            moved
+        }
+    }
+};
+u64(u64,u64) observe"#).replace("incoming = _build(count);", "incoming = _route(count,index != 0);");
+    verify_entire_indexed_tree_result(&source_text, "-branch-lexical-forward");
 }
 
 #[test]
@@ -5064,7 +5110,22 @@ fn verify_entire_indexed_tree_result(source_text: &str, qualifier: &str) {
         };
         assert_eq!(producer.matches("call ptr @__wosy_core_alloc(").count(), 4, "{producer}");
         assert!(!producer.contains("call void @__wosy_core_free("), "{producer}");
-        if qualifier == "-branch-forward" {
+        if qualifier == "-lexical-forward" {
+            let relay = module.get_function(&function_with_suffix(&module, "_lexical")).unwrap();
+            assert_eq!(relay.get_linkage(), inkwell::module::Linkage::Internal);
+            assert_eq!(relay.count_params(), 2);
+            let ir = relay.print_to_string().to_string();
+            assert!(!ir.contains("alloca ptr") && !ir.contains("load ptr") && !ir.contains("__wosy_core_free"), "{ir}");
+            let instructions: Vec<_> = relay.get_basic_blocks().into_iter()
+                .flat_map(|block| block.get_instructions()).collect();
+            let call = instructions.iter().find(|i| i.get_opcode() == InstructionOpcode::Call).unwrap();
+            assert_eq!(call.get_operand(1).unwrap().value(), relay.get_last_param(), "{ir}");
+            let returned = instructions.iter().find(|i| i.get_opcode() == InstructionOpcode::Return).unwrap();
+            assert_eq!(returned.get_operand(0).unwrap().value(),
+                CallSiteValue::try_from(*call)
+                    .unwrap().try_as_basic_value().basic(), "{ir}");
+        }
+        if matches!(qualifier, "-branch-forward" | "-branch-lexical-forward") {
             let relay = module.get_function(&function_with_suffix(&module, "_route")).unwrap();
             assert_eq!(relay.get_linkage(), inkwell::module::Linkage::Internal);
             assert_eq!(relay.count_params(), 3);
@@ -5105,11 +5166,24 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %index) {{
         }
         for invalid in [
             match qualifier {
+                "-branch-lexical-forward" => {
+                    let start = source_text.find("Branch[](u64,bool) _route").unwrap();
+                    let end = source_text.find("u64(u64,u64) observe").unwrap();
+                    format!("{}{}{}", &source_text[..start], r#"Branch[](u64,bool) _route = fn(count,choose) {
+    Branch[] a = _build(count);
+    Branch[] b = _other(count);
+    if (choose) { a } else { b }
+};
+"#, &source_text[end..])
+                }
                 "-branch-forward" => source_text.replacen("    leaves[1].payload = sibling;
 ", "", 1)
                     .replacen("    u64 sibling_count = count + 3;
     u64[] sibling = [factory; sibling_count];
 ", "", 1),
+                "-lexical-forward" => source_text.replace("    third
+", "    if (count == 0) { third } else { initial }
+"),
                 "-optional" => source_text.replace("tips[0].payload", "tips[1].payload"),
                 "-stable" | "-forward" => source_text.replace("incoming[index]", "incoming[count]"),
                 "-literal" => source_text.replace("_build(count,1)", "_build(count,0)"),

@@ -7096,9 +7096,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 }
             }
         }
-        if self.capture_call_points && self.capture_projected_owners
-            && scope == ReferenceScopeId(0) && outputs.secondary.is_empty()
-        {
+        if self.capture_call_points && self.capture_projected_owners && outputs.secondary.is_empty() {
             let moved_owner = (|| {
                 let ScalarType::RuntimeArray { element, .. } = &receiver.ty else { return None; };
                 if !matches!(element.as_ref(), ScalarType::Struct(_)) || binding.is_allocation { return None; }
@@ -7120,6 +7118,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     .or_else(|| self.proof_points.indexed_detached_roots.get(source).cloned())
                     .or_else(|| (self.cfg.allocations.contains(source)
                         || self.proof_points.indexed_tree_call_receivers.contains_key(source)).then(|| source.clone()))?;
+                if scope != ReferenceScopeId(0)
+                    && (source.block_span != block.span || !self.proof_points.indexed_tree_call_receivers.contains_key(&root))
+                { return None; }
                 Some((destination.clone(), super::control::IndexedOwnerMove {
                     source: source.clone(), root, bind, value, moved: *moved, rhs: primary_ordinal,
                     element: element.as_ref().clone(),
