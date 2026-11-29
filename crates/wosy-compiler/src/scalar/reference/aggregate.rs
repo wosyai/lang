@@ -6992,7 +6992,10 @@ pub(in crate::scalar) fn private_mutable_projected_return_candidate(function: &S
     let nominal_scalar = |ty: &ScalarType| ordinary_value(ty) || matches!(ty,
         ScalarType::Named { name, .. } if function.generic_parameters.iter().any(|formal| formal.name == *name));
     matches!(&function.signature, ScalarType::Callable { parameters, outputs }
-        if parameters.iter().all(nominal_scalar) && matches!(outputs.outputs.as_slice(), [output]
+        if parameters.iter().all(|parameter| nominal_scalar(parameter) || matches!(parameter,
+            ScalarType::RuntimeArray { element, .. }
+                if matches!(element.as_ref(), ScalarType::Struct(_) | ScalarType::Named { .. })))
+            && matches!(outputs.outputs.as_slice(), [output]
             if matches!(&output.ty, ScalarType::CheckedReference { mutability: ScalarReferenceMutability::Mutable, inner }
                 if nominal_scalar(inner))))
 }
@@ -7036,10 +7039,11 @@ pub(in crate::scalar) struct CheckedProjectedGenericCohort {
 fn checked_projected_receiver_uses(
     caller: &Body<'_>, occurrence: OccurrenceOrdinal,
     producer: BodyKey, declarations: &HashMap<(&SourceIdentity, ByteSpan), (usize, usize)>,
+    mode: ScalarReferenceMutability,
 ) -> Option<(((usize, usize), bool), BTreeSet<CfgPointId>)> {
     let call = caller.cfg.primary_call_point(occurrence)?;
     if target_body(declarations, caller.cfg, call)? != producer { return None; }
-    exact_checked_projected_receiver_uses(caller, occurrence, call, None, None, false, ScalarReferenceMutability::Shared)
+    exact_checked_projected_receiver_uses(caller, occurrence, call, None, None, false, mode)
 }
 
 // Store the exact caller action once. Moving/copying its checked scalar
@@ -10356,7 +10360,7 @@ fn closed_aggregates<'a>(
                             && found.is_some_and(|point| target_body(&declarations, caller.cfg, point) == Some(current))
                             && (current != site.body && (
                                     closed_checked_projected_forward(&caller, site.occurrence, current, &declarations, mode, None).is_some()
-                                    || mode == ScalarReferenceMutability::Shared && composed_indexed.get(&site.body).is_some_and(|plan|
+                                    || composed_indexed.get(&site.body).is_some_and(|plan|
                                         plan.forwarded_checked.contains(&site.occurrence.0)))
                                 // A recursive leaf is reached only after a real
                                 // producer has entered this relay. It must be
@@ -13737,16 +13741,17 @@ impl ProjectReferenceResults {
                 let sites = input.calls.function_body(item, arm)?;
                 if !sites.declared_unsafe_calls.is_empty() || !sites.structure.module_storage_uses.is_empty() { return None; }
                 let [output] = sites.boundary.root_outputs.as_slice() else { return None; };
-                let checked_scalar = |ty: &ScalarType| matches!(ty, ScalarType::CheckedReference {
-                    mutability: ScalarReferenceMutability::Shared, inner,
-                } if ordinary_value(inner));
-                let checked_output = if checked_scalar(&output.ty) {
+                let checked_mode = |ty: &ScalarType| match ty {
+                    ScalarType::CheckedReference { mutability, inner } if ordinary_value(inner) => Some(*mutability),
+                    _ => None,
+                };
+                let checked_output = if let Some(mode) = checked_mode(&output.ty) {
                     let root = sites.structure.blocks.get(sites.structure.root.0)?;
                     let mut outputs = root.final_outputs();
                     let slot = outputs.next().filter(|output| output.output == 0)?;
                     if outputs.next().is_some() { return None; }
                     let ScalarType::CheckedReference { inner, .. } = &output.ty else { return None; };
-                    Some((slot.expression, inner.as_ref()))
+                    Some((slot.expression, inner.as_ref(), mode))
                 } else if ordinary_value(&output.ty) { None }
                 else { return None; };
                 let selected: BTreeMap<_, _> = reverse.get(&site).into_iter().flat_map(|calls| calls.iter()).map(|(&call, options)| {
@@ -13762,9 +13767,11 @@ impl ProjectReferenceResults {
                 let mut checked_targets = BTreeMap::new();
                 for (&call, &(target, point)) in handoff_uses.get(&site).into_iter().flat_map(|calls| calls.iter()) {
                     let target_sites = module_at(target.0)?.calls.function_body(target.1, target.2)?;
-                    if matches!(target_sites.boundary.root_outputs.as_slice(), [output] if checked_scalar(&output.ty)) {
-                        if checked_handoffs.insert(point, call).is_some() || checked_targets.insert(call, target).is_some()
-                        { return None; }
+                    if let [output] = target_sites.boundary.root_outputs.as_slice() {
+                        if let Some(mode) = checked_mode(&output.ty) {
+                            if checked_handoffs.insert(point, call).is_some() || checked_targets.insert(call, (target, mode)).is_some()
+                            { return None; }
+                        }
                     }
                     handoffs.insert(call, point);
                 }
@@ -13783,10 +13790,12 @@ impl ProjectReferenceResults {
                     }
                 }
                 let mut selected_inline = BTreeSet::new();
-                let checked_forward = checked_output.and_then(|(ordinal, _)| {
-                    if inline_handoffs.is_empty() { return query.checked_forward_leaves(ordinal, &checked_handoffs); }
+                let checked_forward = checked_output.and_then(|(ordinal, _, mode)| {
+                    if inline_handoffs.is_empty() {
+                        return query.checked_forward_leaves_for_mode(ordinal, &checked_handoffs, mode);
+                    }
                     let (mut calls, absent, output) = query.checked_forward_leaves_with_absence(
-                        ordinal, &checked_handoffs, ScalarReferenceMutability::Shared, true)?;
+                        ordinal, &checked_handoffs, mode, true)?;
                     calls.retain(|call| {
                         if let Some(&point) = inline_handoffs.get(call) { selected_inline.insert(point); false } else { true }
                     });
@@ -13796,9 +13805,9 @@ impl ProjectReferenceResults {
                     let caller = self.function_result(module, item, arm)?;
                     let body = Body { facts: Some(&caller.aggregate), cfg: &caller.cfg, sites, source: input.source,
                         is_monomorphic: true, supports_input_result: false };
-                    for (call, target) in checked_targets {
+                    for (call, (target, mode)) in checked_targets {
                         if checked_forward.as_ref().is_some_and(|(forwarding, _)| forwarding.contains(&call)) { continue; }
-                        let (_, reads) = checked_projected_receiver_uses(&body, OccurrenceOrdinal(call), target, &declarations)?;
+                        let (_, reads) = checked_projected_receiver_uses(&body, OccurrenceOrdinal(call), target, &declarations, mode)?;
                         checked_uses.extend(reads);
                     }
                 }

@@ -2264,7 +2264,7 @@ fn emit_checked_backing_call<'ctx, 'module>(
         let nodes = state.body_call_nodes.ok_or("checked projected handoff lacks typed occurrences")?;
         if forwards == projected.is_some() || !flags.is_empty() || function.get_linkage() != Linkage::Internal
             || !matches!(outputs.outputs.as_slice(), [output] if matches!(output.ty,
-                ScalarType::CheckedReference { mutability: crate::scalar::ScalarReferenceMutability::Shared, .. }))
+                ScalarType::CheckedReference { .. }))
             || tree.lanes.iter().any(|(&slot, lane)|
                 !matches!(parameters.get(slot), Some(ScalarType::RuntimeArray { element, .. })
                     if element.as_ref() == &lane.input.shape.root_element)

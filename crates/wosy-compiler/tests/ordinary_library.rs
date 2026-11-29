@@ -5496,11 +5496,23 @@ u64(u64,u64) observe = fn(count,selector) { *u64 result = _choose(count,selector
         .replace("_owned_extract(source)\n    }", "_owned_extract(source)\n    } }")
         .replace("; *result };", "; if (result == null) { 0 } else { *result } };");
     assert_ne!(nullable, text);
+    let exclusive = |text: &str| text.replace("*u64(", "*!u64(").replace("*u64 result", "*!u64 result")
+        .replace("&root[0].tips[0].payload[0]", "&!root[0].tips[0].payload[0]")
+        .replace("&incoming[0].tips[0].payload[0]", "&!incoming[0].tips[0].payload[0]")
+        .replace("; *result };", "; *result = 37; *result };")
+        .replace("else { *result }", "else { *result = 37; *result }");
+    let exclusive_required = exclusive(&text);
+    let exclusive_nullable = exclusive(&nullable);
+    let shared_child = "u64 before = 0; if (count != 0) { *u64 view = &*result; before = *view; }; *result = 37; *result + before - before";
+    let exclusive_reborrow = exclusive_required.replace("*result = 37; *result", shared_child);
+    let exclusive_reborrow_nullable = exclusive_nullable.replace("*result = 37; *result", shared_child);
     let source = source("checked-anonymous-result-mixed-owning-input", "src/main.w");
     for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         let prepare = |text: &str| prepare_scalar_project_with_access(vec![(declarations(&source, text), Vec::new())],
             vec![source.clone()], ScalarPreparationInputs { target_layout }, Some(wosy_stdlib_source::CheckedAccessComponent::linked()));
-        for (optional, text) in [(false, &text), (true, &nullable)] {
+        for (optional, mode, text) in [(false, "", &text), (true, "", &nullable),
+            (false, "-exclusive", &exclusive_required), (true, "-exclusive", &exclusive_nullable),
+            (false, "-exclusive-reborrow", &exclusive_reborrow), (true, "-exclusive-reborrow", &exclusive_reborrow_nullable)] {
             let prepared = prepare(text).unwrap_or_else(|failure| panic!("{target_layout:?} prepare: {:?}", failure.diagnostics));
             let build = analyze_scalar_build(&prepared);
             assert!(build.diagnostics().is_empty(), "{target_layout:?} analysis: {:?}", build.diagnostics());
@@ -5532,10 +5544,16 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %selector) {{
     ret i64 %result
 }}
 "#);
-                std::fs::write(std::path::PathBuf::from(dir).join(format!("{layout}-checked-anonymous-result-mixed-owning-input{null}.ll")),
+                std::fs::write(std::path::PathBuf::from(dir).join(format!("{layout}-checked-anonymous-result-mixed-owning-input{mode}{null}.ll")),
                     format!("{ir}{adapter}")).unwrap();
             }
         }
+        let conflict = exclusive_required.replace("*result = 37; *result", "*u64 view = &*result; *result = 37; *view");
+        let prepared = prepare(&conflict).unwrap_or_else(|failure| panic!("expected actual overlapping loan: {:?}", failure.diagnostics));
+        let blocked = analyze_scalar_build(&prepared);
+        assert!(blocked.diagnostics().iter().any(|diagnostic| diagnostic.message.contains("unavailable place")
+            && diagnostic.labels.iter().any(|label| &conflict[label.span.range.start as usize..label.span.range.end as usize] == "&*result")),
+            "{target_layout:?} lost shared-child conflict: {:?}", blocked.diagnostics());
         for invalid in [
             text.replace("_owned_extract", "owned_extract"),
             text.replace("        _owned_extract(source)", "        *u64 first = _owned_extract(source); if (first == null) { first } else { _owned_extract(source) }"),

@@ -847,12 +847,6 @@ impl<'a> ProjectedExtents<'a> {
         Some((calls, aliases))
     }
 
-    pub(in crate::scalar) fn checked_forward_leaves(
-        &self, ordinal: OccurrenceOrdinal, allowed: &BTreeMap<CfgPointId, usize>,
-    ) -> Option<(BTreeSet<usize>, CfgPointId)> {
-        self.checked_forward_leaves_for_mode(ordinal, allowed, crate::scalar::ScalarReferenceMutability::Shared)
-    }
-
     pub(in crate::scalar) fn checked_forward_leaves_for_mode(
         &self, ordinal: OccurrenceOrdinal, allowed: &BTreeMap<CfgPointId, usize>,
         mode: crate::scalar::ScalarReferenceMutability,
@@ -1193,7 +1187,7 @@ impl<'a> ProjectedExtents<'a> {
         formals: &BTreeMap<usize, super::projected_tree::IndexedTreeShape>,
         root_block: usize, handoffs: &BTreeMap<usize, CfgPointId>,
         table_operations: impl IntoIterator<Item = &'table usize>,
-        checked_output: Option<(OccurrenceOrdinal, &ScalarType)>, checked_forward: Option<(BTreeSet<usize>, CfgPointId)>,
+        checked_output: Option<(OccurrenceOrdinal, &ScalarType, crate::scalar::ScalarReferenceMutability)>, checked_forward: Option<(BTreeSet<usize>, CfgPointId)>,
         checked_uses: &BTreeSet<CfgPointId>, inline_checked_calls: &BTreeSet<CfgPointId>,
     ) -> Option<ClosedProjectedOwner> {
         use CfgPointKind as K;
@@ -1720,10 +1714,11 @@ impl<'a> ProjectedExtents<'a> {
             Some((holder, node.row.clone(), node.field.clone()))
         };
         let mut checked_indexed_alternatives = None;
-        let returning = if let Some((ordinal, pointee)) = checked_output.filter(|_| checked_forward.is_none()) {
+        let returning = if let Some((ordinal, pointee, mode)) = checked_output.filter(|_| checked_forward.is_none()) {
             if let Some((issue, output, source, field)) = self.checked_returned_backing(ordinal) {
                 let indexed = self.indexed_checked_result(issue)?;
-                if &indexed.backing.owner != source || &indexed.backing.field != field || &indexed.pointee != pointee {
+                if &indexed.backing.owner != source || &indexed.backing.field != field || &indexed.pointee != pointee
+                    || indexed.backing.mode != mode {
                     return None;
                 }
                 validate_backing(issue, &indexed)?;
@@ -1732,7 +1727,7 @@ impl<'a> ProjectedExtents<'a> {
                     ordinal: ordinal.0, checked_reference: true, indexed: Some(indexed), read: issue, moved: output, output,
                 })
             } else {
-                let choice = self.indexed_checked_alternatives(ordinal, pointee, crate::scalar::ScalarReferenceMutability::Shared)?;
+                let choice = self.indexed_checked_alternatives(ordinal, pointee, mode)?;
                 for (&issue, indexed) in &choice.arms {
                     let key = validate_backing(issue, indexed)?;
                     conditional_children.insert(key, IndexedChildPresence::Conditional);
