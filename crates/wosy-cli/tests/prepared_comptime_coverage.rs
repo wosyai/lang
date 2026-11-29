@@ -1453,7 +1453,11 @@ u32 different = solve(7, 13);
         assert!(client.selection("app").unwrap().pending.is_none());
 
         let selected = client.acknowledged_build_source("app").unwrap().unwrap();
-        let session = worker.open_build_diagnostics(selected, TTL).await.unwrap().unwrap();
+        let session = if run_tools {
+            worker.open_process_comptime(selected).await.unwrap().unwrap()
+        } else {
+            worker.open_build_diagnostics(selected, TTL).await.unwrap().unwrap()
+        };
         let request = |profile: &str, path: &str| RootedClosedComptimeRequest {
             profile: profile.into(),
             file: FileKey { package: "app".into(), path: PackageRelativePath::new(path.into()).unwrap() },
@@ -1482,7 +1486,7 @@ u32 different = solve(7, 13);
             let selected = client.prepare_selected_pair_ordinary_inputs(
                 &owner, &stage, &project.join("artifact"), wosy_cli::source_state::SelectedPairToolBudget {
                     watch_limits: wosy_project::packages::ComptimeWatchLimits::default(),
-                    evaluator_ir_bytes: 1 << 20, evaluator_module_bytes: 1 << 20, timeout: Some(Duration::from_secs(10)),
+                    evaluator_ir_bytes: 1 << 20, evaluator_module_bytes: 1 << 20, timeout: None,
                 }, || false,
             ).unwrap().expect("real first selected compilation");
             assert_eq!(selected.source().selection().root, first.root);

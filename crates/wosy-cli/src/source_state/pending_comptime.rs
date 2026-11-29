@@ -180,7 +180,7 @@ impl SqliteSourceState {
         if configuration.inputs != snapshot.configuration_inputs() { return Ok(false); }
         let files = std::collections::BTreeMap::from([(configuration.entry, file)]);
         let selected = verify_live_source(&self.project, &binding.selected.target, &files,
-            binding.proposed, LiveSourceReader::new(usize::MAX, deadline.into()), false)?;
+            binding.proposed, LiveSourceReader::new(usize::MAX, tokio::time::Instant::from_std(deadline)), false)?;
         if selected.is_none() { return Ok(false); }
         let observed = observe_owned_local_comptime_inputs(&self.project, LocalComptimeInputScope {
             target: &binding.selected.target, profile: snapshot.profile(), site: snapshot.site(), watch_limits,
