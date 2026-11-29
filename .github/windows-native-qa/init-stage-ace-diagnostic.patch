@@ -1,0 +1,43 @@
+diff --git a/crates/wosy-project/src/packages/init_windows.rs b/crates/wosy-project/src/packages/init_windows.rs
+index 9eb0c9621108c1d7f071a93b0fdb952f94e76c38..9b3ea72cb026eabd01a47b25f930741bfa5d3676 100644
+--- a/crates/wosy-project/src/packages/init_windows.rs
++++ b/crates/wosy-project/src/packages/init_windows.rs
+@@ -426,11 +426,34 @@ mod tests {
+         for (index, ace) in aces.iter().enumerate() {
+             // Struct: ACE header + access mask + exact SID. Do not admit
+             // object/callback/conditional ACE kinds or other principals.
+-            let sid = ace.get(8..).filter(|sid| sid.len() >= 8 && sid[0] == 1 &&
+-                sid[1] <= 15 && sid.len() == 8 + 4 * sid[1] as usize);
+-            if ace[0] != 0 || !sid.is_some_and(|sid|
++            // An exact SID is still mandatory. Reading only the canonical
++            // prefix here is to diagnose failure, never to admit padding.
++            let tail = ace.get(8..).unwrap_or(&[]);
++            let sid_len = if tail.len() >= 8 && tail[0] == 1 && tail[1] <= 15 {
++                Some(8 + 4 * tail[1] as usize)
++            } else { None };
++            let sid = sid_len.and_then(|len| tail.get(..len));
++            let exact = sid_len == Some(tail.len());
++            if ace[0] != 0 || !exact || !sid.is_some_and(|sid|
+                 sid == expected_owner || sid == OWNER_RIGHTS || sid == SYSTEM) {
+-                return Err(io::Error::other(format!("private ACL has unsupported ACE {index} kind {}", ace[0])));
++                let qualifier = match sid {
++                    None => "invalid-or-truncated",
++                    Some(sid) if sid == expected_owner => "object-owner",
++                    Some(sid) if sid == OWNER_RIGHTS => "owner-rights",
++                    Some(sid) if sid == SYSTEM => "local-system",
++                    Some(sid) if sid == policy.group.as_slice() => "object-group",
++                    Some(&[1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]) => "everyone",
++                    Some(&[1, 1, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0]) => "creator-owner",
++                    Some(&[1, 1, 0, 0, 0, 0, 0, 3, 1, 0, 0, 0]) => "creator-group",
++                    Some(&[1, 1, 0, 0, 0, 0, 0, 5, 11, 0, 0, 0]) => "authenticated-users",
++                    Some(&[1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 32, 2, 0, 0]) => "builtin-administrators",
++                    Some(&[1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 33, 2, 0, 0]) => "builtin-users",
++                    Some(_) => "other-concrete",
++                };
++                let mask = ace.get(4..8).map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()));
++                return Err(io::Error::other(format!(
++                    "private ACL unsupported ACE {index}: kind={} flags={:#04x} mask={mask:?} qualifier={qualifier} sid_len={sid_len:?} payload_len={} exact={exact}",
++                    ace[0], ace[1], tail.len())));
+             }
+         }
+         Ok(())
