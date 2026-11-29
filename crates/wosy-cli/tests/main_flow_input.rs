@@ -1169,3 +1169,72 @@ fn durable_common_semantic_snapshot_requires_two_exact_owned_projections_and_reo
         assert!(!root.join(".wosy/artifacts").exists());
     });
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn authored_root_artifacts_select_distinct_exact_partitions_in_one_profile() {
+    use wosy_daemon::{BaseCstAdmissionLimits, RootedLlvmProjection, RootedLlvmUnsupported,
+        RootedNamedArtifact, RootedNamedArtifactProjection};
+    let scratch = project();
+    let root = &scratch.0;
+    fs::write(root.join("main.w"), "%%start\nu32() draw = fn { 7 };\n%%end\n").unwrap();
+    let variant = format!("{MANIFEST}{}", r#"
+[targets.app.artifacts.panel]
+artifact = "Panel"
+[targets.app.artifacts.panel.profiles.dev]
+backend = "llvm"
+output = "wasm-wasip1"
+builder = "nominal"
+run_runner = "nominal"
+[targets.app.artifacts.panel.profiles.dev.exports]
+panel_draw = "draw"
+"#);
+    fs::write(root.join("wosy.toml"), &variant).unwrap();
+    let limits = BaseCstAdmissionLimits { records: usize::MAX, record_bytes: usize::MAX,
+        graph_edges: usize::MAX, expanded_record_bytes: usize::MAX, cst_occurrences: usize::MAX,
+        cst_depth: usize::MAX, authored_bytes: usize::MAX };
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    rt.block_on(async {
+        let store = Arc::new(SourceStore::open(&root.join("store"), 8 << 20).unwrap());
+        let worker = storage(&store);
+        let mut client = client(root);
+        select(&mut client, &store).await;
+        let first = client.acknowledged_build_source("app").unwrap().unwrap();
+        let observe = |selected, alias: &'static str, check_ordinary| {
+            let worker = Arc::clone(&worker);
+            async move {
+                let session = worker.open_build_diagnostics(selected, Duration::from_secs(10)).await.unwrap().unwrap();
+                let pick = |id: &'static str| session.project_named_root_artifact("dev".into(), id.into(), limits, usize::MAX);
+                let RootedNamedArtifactProjection::Emitted(main) = pick("main").await.unwrap() else { panic!("native root variant") };
+                let RootedNamedArtifactProjection::Emitted(panel) = pick("panel").await.unwrap() else { panic!("WASI root variant") };
+                assert_eq!((&*main.manifest_key, &*main.artifact_identity, &*main.output), ("main", "Main", "native"));
+                assert_eq!((&*panel.manifest_key, &*panel.artifact_identity, &*panel.output), ("panel", "Panel", "wasm-wasip1"));
+                assert_eq!(main.partition.source_root, panel.partition.source_root);
+                let bytes = std::str::from_utf8(&panel.partition.bytes).unwrap();
+                assert!(bytes.contains(&format!("@{alias}(")), "{bytes}");
+                assert!(matches!(pick("other").await.unwrap(),
+                    RootedNamedArtifactProjection::Unsupported(RootedLlvmUnsupported::ArtifactNotSelected)));
+                if check_ordinary {
+                    let RootedLlvmProjection::Emitted(default) = session.project_ordinary_llvm(
+                        "dev".into(), limits, usize::MAX).await.unwrap() else { panic!("ordinary native projection"); };
+                    assert_eq!(default.digest, main.partition.digest);
+                }
+                let main: RootedNamedArtifact = main;
+                (main.partition.digest, panel.partition.digest)
+            }
+        };
+        let old = observe(first.clone(), "panel_draw", true).await;
+        assert_ne!(old.0, old.1);
+
+        fs::write(root.join("wosy.toml"), variant.replace("panel_draw =", "panel_render =")).unwrap();
+        select(&mut client, &store).await;
+        let second = client.acknowledged_build_source("app").unwrap().unwrap();
+        assert_ne!(first.root, second.root);
+        let new = observe(second, "panel_render", false).await;
+        assert_eq!(old.0, new.0, "one artifact's export change cannot change its sibling LLVM");
+        assert_ne!(old.1, new.1);
+        assert!(!root.join(".wosy/artifacts").exists(), "opaque builders never launched by this projection");
+        drop(worker);
+        Arc::into_inner(store).unwrap().close().await.unwrap();
+    });
+}

@@ -48,6 +48,7 @@ pub(super) async fn run(
         }
         RootedLlvmProjection::Unsupported(unsupported) => match unsupported {
             RootedLlvmUnsupported::ProfileNotSelected => serde_json::json!({ "kind": "profile-not-selected" }),
+            RootedLlvmUnsupported::ArtifactNotSelected => serde_json::json!({ "kind": "artifact-not-selected" }),
             RootedLlvmUnsupported::ProfileNotSupported(reason) =>
                 serde_json::json!({ "kind": "profile-not-supported", "reason": reason }),
             RootedLlvmUnsupported::LegacySourcePath => serde_json::json!({ "kind": "legacy-source-path" }),

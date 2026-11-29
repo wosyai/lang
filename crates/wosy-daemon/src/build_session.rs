@@ -557,6 +557,19 @@ impl BuildDiagnosticSession<'_> {
         self.dispatch_analysis(request, Some(cancellation)).await
     }
 
+    /// Project one exact additional authored root artifact. Its scope is
+    /// the selected published target/profile, not another package or any
+    /// caller-supplied builder. No external builder runs here.
+    pub async fn project_named_root_artifact(
+        &self, profile: String, artifact: String, limits: BaseCstAdmissionLimits, output_bytes: usize,
+    ) -> Result<super::RootedNamedArtifactProjection> {
+        let slot = self.worker.try_slot()?;
+        let lease = Arc::clone(&self.lease);
+        self.worker.spawn_reserved(slot, move |store| {
+            store.project_named_ll_for_lease(&lease, profile, artifact, limits, output_bytes)
+        }).await?
+    }
+
     /// Explicit local projection through a separate fresh ordinary Build
     /// analysis. The diagnostic-only framed command cannot request this.
     pub async fn project_ordinary_llvm(

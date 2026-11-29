@@ -448,6 +448,15 @@ pub struct InstalledGitSelection {
     pub patches: PatchStackId,
 }
 
+/// Exact author-declared variant of a root target, distinct from its
+/// profile's main artifact selection.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NamedSourceArtifact {
+    pub identity: String,
+    pub profile: ArtifactProfile,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceConfig {
@@ -458,6 +467,10 @@ pub struct SourceConfig {
     pub parser: ParserPolicy,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub profiles: BTreeMap<String, ArtifactProfile>,
+    /// Optional opt-in named inventory. Keep singleton legacy source
+    /// encodings and the incumbent profile routes byte-for-byte unchanged.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub artifact_variants: BTreeMap<String, BTreeMap<String, NamedSourceArtifact>>,
 }
 
 impl SourceConfig {
@@ -490,6 +503,7 @@ mod source_envelope_tests {
             inputs: NodeId([2; 32]),
             parser: ParserPolicy { schema: NodeId(*parser), categories: vec!["WHY".into()] },
             profiles: BTreeMap::new(),
+            artifact_variants: BTreeMap::new(),
         }
     }
 

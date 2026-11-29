@@ -66,10 +66,28 @@ pub enum RootedLlvmProjection {
 #[derive(Debug, Eq, PartialEq)]
 pub enum RootedLlvmUnsupported {
     ProfileNotSelected,
+    ArtifactNotSelected,
     ProfileNotSupported(String),
     LegacySourcePath,
     CompilerImageUnavailable,
     AuthoredGrammarNotVerified,
+}
+
+#[derive(Debug)]
+pub enum RootedNamedArtifactProjection {
+    Unsupported(RootedLlvmUnsupported),
+    Rejected(RootedLlvmRejection),
+    Emitted(RootedNamedArtifact),
+}
+
+/// One explicit declared root artifact variant. These are LLVM bytes,
+/// not evidence of a completed external builder or sufficient cache key.
+#[derive(Debug)]
+pub struct RootedNamedArtifact {
+    pub manifest_key: String,
+    pub artifact_identity: String,
+    pub output: String,
+    pub partition: RootedLlvmPartition,
 }
 
 #[derive(Debug)]
@@ -116,6 +134,7 @@ pub(super) enum ScalarPlanning {
 }
 
 pub(super) struct ScalarPlan {
+    named_artifact: Option<(String, String)>,
     root: NodeId,
     profile: String,
     exports: Option<BTreeMap<String, String>>,
@@ -310,6 +329,34 @@ impl SourceStore {
         Ok(admitted.and_then(|(receipt, retired)| { drop(retired); receipt }))
     }
 
+    pub(super) fn project_named_ll_for_lease(
+        &self, lease: &SourceLease, profile: String, requested: String,
+        limits: BaseCstAdmissionLimits, output_bytes: usize,
+    ) -> Result<RootedNamedArtifactProjection> {
+        use RootedNamedArtifactProjection as Projection;
+        let (tx, _read) = self.begin_leased_source(lease.grant(), Mode::ReadOnly)?
+            .ok_or(BuildRequestRejection::Expired)?;
+        let version = RootedLlvmIdentity::Authored;
+        let plan = match self.plan_scalar_variant(
+            &tx, lease.grant().root, profile, Some(&requested), limits, version,
+            ExecutableReceiptPolicy::Derivation,
+        )? {
+            ScalarPlanning::Ready(plan) => plan,
+            ScalarPlanning::Unsupported(reason) => return Ok(Projection::Unsupported(reason)),
+        };
+        let (manifest_key, artifact_identity) = plan.named_artifact.clone().expect("named artifact plan");
+        let output = plan.output.clone();
+        let mut evidence = ProjectionEvidence::default();
+        let result = self.project_planned_ll(&tx, plan, limits, output_bytes, None, &mut evidence)?;
+        drop(self.finish_ll(lease, &result, evidence)?);
+        Ok(match result {
+            RootedLlvmProjection::Emitted(partition) =>
+                Projection::Emitted(RootedNamedArtifact { manifest_key, artifact_identity, output, partition }),
+            RootedLlvmProjection::Unsupported(reason) => Projection::Unsupported(reason),
+            RootedLlvmProjection::Rejected(reason) => Projection::Rejected(reason),
+        })
+    }
+
     fn project_ll(
         &self, tx: &surrealkv::Transaction, root: NodeId, profile: String,
         limits: BaseCstAdmissionLimits, output_bytes: usize, identity: RootedLlvmIdentity,
@@ -335,6 +382,13 @@ impl SourceStore {
         &self, tx: &surrealkv::Transaction, root: NodeId, profile: String,
         limits: BaseCstAdmissionLimits, identity: RootedLlvmIdentity, receipts: ExecutableReceiptPolicy,
     ) -> Result<ScalarPlanning> {
+        self.plan_scalar_variant(tx, root, profile, None, limits, identity, receipts)
+    }
+
+    fn plan_scalar_variant(
+        &self, tx: &surrealkv::Transaction, root: NodeId, profile: String, named: Option<&str>,
+        limits: BaseCstAdmissionLimits, identity: RootedLlvmIdentity, receipts: ExecutableReceiptPolicy,
+    ) -> Result<ScalarPlanning> {
         use RootedLlvmUnsupported as Unsupported;
 
         let mut imports = limits.graph_edges;
@@ -343,8 +397,17 @@ impl SourceStore {
         let parts = source_preparation_parts(&top).expect("checked header");
         let (config_id, executable, dependencies) = (parts.config, parts.executable, parts.dependencies);
         let workspace = super::pins::workspace_of_source_config(&config)?.to_owned();
-        let Some(artifact) = config.profiles.remove(&profile) else {
+        if !config.profiles.contains_key(&profile) {
             return Ok(ScalarPlanning::Unsupported(Unsupported::ProfileNotSelected));
+        }
+        let (artifact, named_artifact) = if let Some(key) = named {
+            let Some(variant) = config.artifact_variants.remove(&profile)
+                .and_then(|mut variants| variants.remove(key)) else {
+                return Ok(ScalarPlanning::Unsupported(Unsupported::ArtifactNotSelected));
+            };
+            (variant.profile, Some((key.to_owned(), variant.identity)))
+        } else {
+            (config.profiles.remove(&profile).expect("selected main profile"), None)
         };
         let layout = match artifact.target_layout() {
             Ok(layout) => layout,
@@ -359,12 +422,13 @@ impl SourceStore {
         // The admitted index fixes the same first-discovery order and
         // ordered destinations as the ordinary project source loader.
         let order = RootedOrder::from_parts(&config.entry, index.modules, index.files, index.module_edges);
-        let receipt_key = (identity == RootedLlvmIdentity::Executable && receipts == ExecutableReceiptPolicy::Derivation).then(|| {
+        let receipt_key = (named_artifact.is_none()
+            && identity == RootedLlvmIdentity::Executable && receipts == ExecutableReceiptPolicy::Derivation).then(|| {
             ExecutableLlvmKey::new(image, config_id, executable, dependencies, &profile, &order)
         });
         let layout = ScalarTargetLayout { pointer_size: layout.pointer_size, pointer_alignment: layout.pointer_alignment };
         Ok(ScalarPlanning::Ready(ScalarPlan {
-            root, profile, exports: artifact.exports, backend: artifact.backend, output: artifact.output, layout,
+            named_artifact, root, profile, exports: artifact.exports, backend: artifact.backend, output: artifact.output, layout,
             parser: config.parser, identity, image, workspace, order, receipt_key, stable_symbols: false,
         }))
     }

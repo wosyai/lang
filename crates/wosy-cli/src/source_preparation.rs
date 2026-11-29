@@ -518,8 +518,15 @@ fn prepare_from_observation(
             (profile.clone(), artifact.clone())
         })
     }).collect();
+    let artifact_variants = cfg.targets[&target].profiles.keys().filter_map(|profile| {
+        let variants: BTreeMap<_, _> = cfg.targets[&target].artifacts.iter().filter_map(|(key, artifact)| {
+            artifact.profiles.get(profile).map(|selected| (key.clone(),
+                wosy_protocol::NamedSourceArtifact { identity: artifact.artifact.clone(), profile: selected.clone() }))
+        }).collect();
+        (variants.len() > 1).then(|| (profile.clone(), variants))
+    }).collect();
     let config = SourceConfig {
-        entry: FileKey::from(&graph.nodes[0].source), namespaces, target, inputs, parser, profiles,
+        entry: FileKey::from(&graph.nodes[0].source), namespaces, target, inputs, parser, profiles, artifact_variants,
     };
     let schema = config.schema();
     let config = delta.add(Kind::Config, json(&config), vec![]);
