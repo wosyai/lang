@@ -371,7 +371,7 @@ enum ReadLineStatus { line; eof; }
     #[test]
     fn archived_decomposed_read_line_snapshot_deserializes_and_reaches_project_validation() {
         use super::{
-            analyze_scalar_build, derive_scalar_declarations_from_cst, prepare_scalar_project,
+            analyze_scalar_build, derive_scalar_declarations_from_cst, prepare_scalar_project_with_access,
             ScalarPreparationInputs, ScalarTargetLayout,
         };
 
@@ -416,7 +416,9 @@ enum ReadLineStatus { line; eof; }
         assert!(preview.diagnostics.is_empty(), "{:?}", preview.diagnostics);
         let preview_declarations =
             derive_scalar_declarations_from_cst(preview.result.canonical_cst());
-        let prepared = prepare_scalar_project(
+        // Validate the decoded snapshot with the same linked checked-access
+        // component a production Build uses for the real bootstrap.
+        let prepared = prepare_scalar_project_with_access(
             vec![
                 (
                     bootstrap_declarations,
@@ -432,6 +434,7 @@ enum ReadLineStatus { line; eof; }
             ScalarPreparationInputs {
                 target_layout: ScalarTargetLayout::WASM32,
             },
+            Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
         )
         .unwrap_or_else(|error| panic!("prepare archived project: {:?}", error.diagnostics));
         let validation = analyze_scalar_build(&prepared);
