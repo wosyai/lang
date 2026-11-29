@@ -43955,15 +43955,17 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
         let phone=piece("f32 phone_x = 3.80;","f32 phone_z = -1.60;").to_owned()+"f32 phone_z = -1.60;";
         let authored=engine.lines().find(|line|line.contains("Ferry initial street route must end at the phone objective")).unwrap();
         let output=&authored[authored.find("{.stdout").unwrap()..];
+        let count=engine.lines().find(|line|line.contains("Ferry initial street route must publish 2 to 96 points")).unwrap();
         let a=SourceIdentity::new("pinned".into(),"ferry".into(),"src/main.w".into(),"actual-ferry-route-tail".into());
         let int=|n:i32| ObservedExactValue::Integer(ScalarType::I32,n.into());
         let bool_value=ObservedExactValue::Boolean;
         for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
-            for variant in ["phone","adjacent","no_progress"] {
+            for variant in ["phone","adjacent","demand_four","no_progress"] {
                 let selected_trace=if variant=="adjacent" {
                     trace.replacen("nav_add(nav_x(end),nav_z(end)); true",
                         "nav_add(nav_x(end+1),nav_z(end+1)); true",1)
                 } else {trace.to_owned()};
+                let count=if variant=="demand_four" {count.replacen("nav_count>=2","nav_count>=4",1)} else {count.to_owned()};
                 let selected_append=if variant=="no_progress" {
                     append.replacen("nav_count=nav_count+1","nav_count=nav_count",1)
                 } else {append.to_owned()};
@@ -43981,12 +43983,15 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
                     core.system_panic(); draw && before==after
                   }};
                   {selected_trace}
-                  unit() finish=fn{{
+                  i32() finish=fn{{
                     bool traced=nav_trace(82,false);
+                    if(!traced) {{nav_count=0;}};
+                    {count}
                     u64 last=ix(nav_count-1);
                     f32 dx=nav_points[last][0]-phone_x; f32 dz=nav_points[last][1]-phone_z;
                     core.require(traced && nav_count>=2 && nav_count<=96 && dx*dx+dz*dz<0.0004,
                       {output}
+                    nav_count
                   }};
                 %%end"#);
                 let configured=prepare_checker_project(vec![(declarations(&a,&code),Vec::new())],
@@ -44055,7 +44060,7 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
                     let Some((Some(result),_,_,_))=result else { panic!("actual walking route returns a result"); };
                     assert_eq!(result,bool_value(true));
                     assert_eq!(state.observed_atom(&decl("nav_count")),Some(int(3)));
-                    for (index,expected) in [nodes[32],if variant=="phone" {nodes[31]} else {nodes[32]}].into_iter().enumerate() {
+                    for (index,expected) in [nodes[32],if variant=="adjacent" {nodes[32]} else {nodes[31]}].into_iter().enumerate() {
                         for (component,coordinate) in expected.into_iter().enumerate() {
                             assert_eq!(state.observed_f32_array_element(&cell("nav_points",&[index as u64+1,component as u64])),
                                 Some(ExactF32(coordinate.to_bits())));
@@ -44065,21 +44070,31 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
                 let start=code.find("core.require(traced").unwrap();
                 let end=start+code[start..].find(");").unwrap()+1;
                 let site=SourceSpan::new(a.clone(),ByteSpan::new(start as u32,end as u32));
+                let count_start=code.find("core.require(nav_count>=").unwrap();
+                let count_end=count_start+code[count_start..].find(");").unwrap()+1;
+                let count_site=SourceSpan::new(a.clone(),ByteSpan::new(count_start as u32,count_end as u32));
                 take_requirement_results();
                 let mut state=row(Some(84));
                 let unchanged=state.clone();
                 let (result,stop)=run("finish",&mut state,Vec::new());
                 match variant {
                     "phone"=>{
-                        let (_,trace,_,_)=result.expect("known carry through endpoint requirement");
+                        let (returned,trace,_,_)=result.expect("known carry through endpoint requirement");
                         assert!(stop.is_none());
-                        assert_eq!(trace.unwrap().verified_requirements.unwrap().spans().collect::<Vec<_>>(),[site.clone()]);
-                        assert_eq!(take_requirement_results(),[(site,true)]);
+                        assert_eq!(returned,Some(int(3)));
+                        assert_eq!(trace.unwrap().verified_requirements.unwrap().spans().collect::<Vec<_>>(),[count_site.clone(),site.clone()]);
+                        assert_eq!(take_requirement_results(),[(count_site.clone(),true),(site,true)]);
                     }
                     "adjacent"=>{
                         assert!(result.is_none());
                         assert!(matches!(stop,Some(ProviderStop::RefutedRow{directive,..}) if directive==site));
-                        assert_eq!(take_requirement_results(),[(site,false)]);
+                        assert_eq!(take_requirement_results(),[(count_site.clone(),true),(site,false)]);
+                        assert_eq!(state,unchanged);
+                    }
+                    "demand_four"=>{
+                        assert!(result.is_none());
+                        assert!(matches!(stop,Some(ProviderStop::RefutedRow{directive,..}) if directive==count_site));
+                        assert_eq!(take_requirement_results(),[(count_site,false)]);
                         assert_eq!(state,unchanged);
                     }
                     _=>{

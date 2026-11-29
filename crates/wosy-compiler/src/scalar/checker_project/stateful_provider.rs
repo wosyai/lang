@@ -136,7 +136,7 @@ fn direct_symbol<'a>(project:&'a ScalarProject,calls:&'a ProjectCallSiteResults,
         || body.contextual_formal().is_some() || !body.allocation_length_calls.is_empty()
         || (has_callable_obligations(body) && !(supports_observed_requirements(body,|_,_|true)
             || (matches!(body.boundary.results.as_slice(), [result] if result.ty==ScalarType::I32)
-                && has_supported_observed_requirements(body,|indexed,_|indexed))))
+                && has_supported_observed_requirements(body,|indexed,module_state|indexed||module_state))))
     { return None; }
     let [return_slot]=body.boundary.results.as_slice() else { return None; };
     Some((function,body,return_slot.ty.clone()))
