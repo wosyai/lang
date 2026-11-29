@@ -1,8 +1,8 @@
 diff --git a/crates/wosy-project/src/packages/init_windows.rs b/crates/wosy-project/src/packages/init_windows.rs
-index 1195a90d0a76a19d2475e5071e4cca9bf725b942..8070cf59e461f89a313b249109ecadb792fa517c 100644
+index 1195a90d0a76a19d2475e5071e4cca9bf725b942..c120cd3ae6be1bb4f7984794542a3d41ecaeb6bf 100644
 --- a/crates/wosy-project/src/packages/init_windows.rs
 +++ b/crates/wosy-project/src/packages/init_windows.rs
-@@ -722,6 +722,141 @@ mod tests {
+@@ -722,6 +722,170 @@ mod tests {
          assert!(restored_dir.is_ok() && restored_file.is_ok() && final_dir.is_ok() && final_file.is_ok(), "explicit protected stage did not restore exact final inheritance");
      }
  
@@ -91,20 +91,49 @@ index 1195a90d0a76a19d2475e5071e4cca9bf725b942..8070cf59e461f89a313b249109ecadb7
 +                }
 +            }
 +            if scenario == "commit" {
-+                drop(manifest);
-+                for (_, handle, empty, _, child_id) in moved.drain(..) {
++                let mut released = Vec::new();
++                for (target, handle, empty, original, child_id) in moved.drain(..) {
 +                    drop(empty);
-+                    let reader = leaf(&handle, "empty.w", FILE_OPEN);
++                    drop(handle);
++                    released.push((target, original, child_id));
++                }
++                // All final non-manifest placement guards are gone, but an
++                // ordinary reader must still be denied the commit marker.
++                denied(&root, "wosy.toml");
++                for &(target, original, child_id) in &released {
++                    let directory = child(&root, target, GENERIC_READ,
++                        FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN, FILE_DIRECTORY_FILE).unwrap();
++                    assert_eq!(identity(&directory).unwrap(), original);
++                    exact(&directory, &expected_dir).unwrap();
++                    let reader = child(&directory, "empty.w", GENERIC_READ,
++                        FILE_SHARE_READ, FILE_OPEN, FILE_NON_DIRECTORY_FILE).unwrap();
 +                    assert_eq!(identity(&reader).unwrap(), child_id);
 +                    exact(&reader, &expected_leaf).unwrap();
-+                    remove_owned(&reader).unwrap();
-+                    drop(reader);
-+                    remove_owned(&handle).unwrap();
++                    assert_eq!(reader.metadata().unwrap().len(), 0);
 +                }
-+                let reader = leaf(&root, "wosy.toml", FILE_OPEN);
++                denied(&root, "wosy.toml");
++                println!("empty init acceptance non-manifest readers open; manifest still denied");
++                drop(manifest);
++                let reader = child(&root, "wosy.toml", GENERIC_READ,
++                    FILE_SHARE_READ, FILE_OPEN, FILE_NON_DIRECTORY_FILE).unwrap();
 +                assert_eq!(identity(&reader).unwrap(), mid);
 +                exact(&reader, &expected_manifest).unwrap();
-+                remove_owned(&reader).unwrap();
++                assert_eq!(reader.metadata().unwrap().len(), 0);
++                drop(reader);
++                // Test-only cleanup after verifying the released protocol.
++                let cleanup_manifest = leaf(&root, "wosy.toml", FILE_OPEN);
++                assert_eq!(identity(&cleanup_manifest).unwrap(), mid);
++                remove_owned(&cleanup_manifest).unwrap();
++                for (target, original, child_id) in released {
++                    let directory = child(&root, target, access,
++                        0, FILE_OPEN, FILE_DIRECTORY_FILE).unwrap();
++                    assert_eq!(identity(&directory).unwrap(), original);
++                    let cleanup_leaf = leaf(&directory, "empty.w", FILE_OPEN);
++                    assert_eq!(identity(&cleanup_leaf).unwrap(), child_id);
++                    remove_owned(&cleanup_leaf).unwrap();
++                    drop(cleanup_leaf);
++                    remove_owned(&directory).unwrap();
++                }
 +            } else {
 +                remove_owned(&manifest).unwrap();
 +                drop(manifest);
