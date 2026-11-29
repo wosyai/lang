@@ -2133,8 +2133,8 @@ pub(super) fn emit_call<'ctx, 'module>(
 }
 
 fn forwards_checked_backing(plan: &ClosedBody, ordinal: usize) -> bool {
-    plan.checked_backing_wrapper.is_some() && if !plan.checked_backing_generic_forwards.is_empty() {
-        plan.checked_backing_generic_forwards.contains(&ordinal)
+    plan.checked_backing_wrapper.is_some() && if !plan.checked_backing_return_leaves.is_empty() {
+        plan.checked_backing_return_leaves.contains(&ordinal)
     } else {
         plan.projected_tree.as_ref().filter(|tree| !tree.forwarded_checked.is_empty())
             .map_or(plan.checked_backing_wrapper == Some(ordinal), |tree| tree.forwarded_checked.contains(&ordinal))
@@ -3438,8 +3438,8 @@ pub(super) fn finish_return<'ctx>(
         return Err("incomplete checked projected return transfer or release".into());
     }
     if let Some(call) = aggregate.plan.checked_backing_wrapper {
-        let exact = if !aggregate.plan.checked_backing_generic_forwards.is_empty() {
-            aggregate.checked_backing_forwarded == aggregate.plan.checked_backing_generic_forwards
+        let exact = if !aggregate.plan.checked_backing_return_leaves.is_empty() {
+            aggregate.checked_backing_forwarded == aggregate.plan.checked_backing_return_leaves
         } else {
             aggregate.plan.projected_tree.as_ref().filter(|tree| !tree.forwarded_checked.is_empty())
                 .map_or_else(|| aggregate.checked_backing_forwarded.len() == 1

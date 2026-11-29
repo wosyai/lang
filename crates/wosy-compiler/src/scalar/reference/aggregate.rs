@@ -3511,7 +3511,7 @@ pub(crate) struct ClosedBody {
     pub(crate) scalar_descriptor_assignment: Option<(usize, usize, usize)>,
     pub(crate) checked_backing_producer: Option<ClosedCheckedBacking>,
     pub(crate) checked_backing_wrapper: Option<usize>,
-    pub(crate) checked_backing_generic_forwards: BTreeSet<usize>,
+    pub(crate) checked_backing_return_leaves: BTreeSet<usize>,
     pub(crate) checked_backing_consumer: Option<(usize, usize)>,
     pub(crate) checked_backing_optional: bool,
     pub(crate) returning: Option<ClosedReturn>,
@@ -3688,10 +3688,10 @@ impl ClosedAggregates {
             }
             let plan = self.bodies.entry(body).or_default();
             if plan.checked_backing_wrapper.replace(representative).is_some()
-                || !plan.checked_backing_generic_forwards.is_empty()
+                || !plan.checked_backing_return_leaves.is_empty()
                 || plan.projected_checked_return.is_some()
             { return Err("generic checked result overlaps another forwarding authority".into()); }
-            plan.checked_backing_generic_forwards = leaves.clone();
+            plan.checked_backing_return_leaves = leaves.clone();
         }
         for &(body, ordinal, use_, root, mode) in receipts {
             if reservations.bodies.get(&body) != Some(&true) {
@@ -6607,6 +6607,29 @@ fn closed_checked_projected_forward(
     fresh.then_some(())
 }
 
+fn exact_conditional_checked_relay_leaves(
+    caller: &Body<'_>, mode: ScalarReferenceMutability,
+    query: impl FnOnce(OccurrenceOrdinal, &BTreeMap<CfgPointId, usize>) -> Option<BTreeSet<usize>>,
+) -> Option<BTreeSet<usize>> {
+    if !wholly_checked_receiver_body(caller) || !caller.sites.structure.module_storage_uses.is_empty()
+        || !caller.sites.boundary.parameters.iter().all(|formal| ordinary_value(&formal.ty))
+        || !matches!(caller.sites.boundary.root_outputs.as_slice(), [RootOutputType {
+            output: 0, ty: ScalarType::CheckedReference { inner, mutability },
+        }] if *mutability == mode && ordinary_value(inner))
+    { return None; }
+    let root = caller.sites.structure.blocks.get(caller.sites.structure.root.0)?;
+    let [item] = root.items.as_slice() else { return None; };
+    let BlockItemKind::FinalOutput(slot) = &item.kind else { return None; };
+    if slot.output != 0 { return None; }
+    let allowed = caller.sites.call_occurrences.iter().filter_map(|entry| {
+        let point = caller.cfg.primary_call_point(entry.ordinal)?;
+        matches!(&caller.cfg.points.get(point.0)?.kind,
+            CfgPointKind::Call { target: ResolvedCallTarget::ModuleCallable { .. }, output: 0, .. })
+            .then_some((point, entry.ordinal.0))
+    }).collect();
+    query(slot.expression, &allowed)
+}
+
 // This is only a typing nomination. Named producers cannot change
 // their private ABI until the complete typed consumer census is closed.
 pub(in crate::scalar) fn private_mutable_projected_return_candidate(function: &ScalarFunction) -> bool {
@@ -8488,6 +8511,7 @@ fn closed_aggregates<'a>(
     projected_returns: &BTreeMap<BodyKey, crate::scalar::control::ClosedProjectedOwner>,
     projected_checked_returns: &BTreeMap<BodyKey, crate::scalar::control::ClosedProjectedOwner>,
     composed_indexed: &BTreeMap<BodyKey, crate::scalar::control::ClosedProjectedOwner>,
+    checked_relay_leaves: impl Fn(BodyKey, &Body<'a>, ScalarReferenceMutability) -> Option<BTreeSet<usize>>,
 ) -> Result<ClosedAggregates, String> {
     let mut ordinary = OrdinaryCohorts::default();
     let mut bodies = BTreeMap::new();
@@ -9775,6 +9799,7 @@ fn closed_aggregates<'a>(
             let mut dependent_routes = BTreeMap::<BodyKey, Vec<usize>>::new();
             let mut receiver_indices = BTreeMap::new();
             let mut receiver_aliases = BTreeMap::new();
+            let mut relay_leaves = BTreeMap::new();
             'projected: for (&producer, plan) in projected_checked_returns {
                 if result.bodies.contains_key(&producer) { continue; }
                 let Some(declaration) = module_at(producer.0).and_then(|row| row.calls.function_body(producer.1, producer.2))
@@ -9798,6 +9823,11 @@ fn closed_aggregates<'a>(
                         let Some(input) = module_at(site.body.0) else { continue 'projected; };
                         let Some(ScalarItem::Function(function)) = input.items.get(site.body.1)
                             else { continue 'projected; };
+                        let authored = match site.body.2 {
+                            Some(arm) => function.overload_arms.get(arm),
+                            None => Some(function),
+                        };
+                        let Some(authored) = authored else { continue 'projected; };
                         let Some(body_sites) = input.calls.function_body(site.body.1, site.body.2)
                             else { continue 'projected; };
                         let Some((facts, cfg)) = result_at(site.body, function) else { continue 'projected; };
@@ -9817,12 +9847,15 @@ fn closed_aggregates<'a>(
                                 && !receive.optional()
                             { continue 'projected; }
                             receivers.push((site.body, site.occurrence.0, receive, body_sites.structure.root.0));
-                        } else if crate::scalar::typecheck::is_module_private_name(&function.name) && !function.body.unsafe_context
+                        } else if crate::scalar::typecheck::is_module_private_name(&function.name) && !authored.body.unsafe_context
                             && !result.bodies.contains_key(&site.body)
                             && current != site.body
+                            && found.is_some_and(|point| target_body(&declarations, caller.cfg, point) == Some(current))
                             && (closed_checked_projected_forward(&caller, site.occurrence, current, &declarations, mode).is_some()
                                 || mode == ScalarReferenceMutability::Shared && composed_indexed.get(&site.body).is_some_and(|plan|
-                                    plan.forwarded_checked.contains(&site.occurrence.0)))
+                                    plan.forwarded_checked.contains(&site.occurrence.0))
+                                || relay_leaves.entry(site.body).or_insert_with(|| checked_relay_leaves(site.body, &caller, mode))
+                                    .as_ref().is_some_and(|calls| calls.contains(&site.occurrence.0)))
                         {
                             wrappers.entry(site.body).or_default().insert(site.occurrence.0);
                             if visited.insert(site.body) { pending.push(site.body); }
@@ -9851,9 +9884,9 @@ fn closed_aggregates<'a>(
             // final alternatives are sealed. Removing a partially known
             // route can invalidate dependent wrappers, not unrelated ones.
             let complete = |wrapper: &BodyKey, claims: &BTreeMap<usize, usize>| {
-                composed_indexed.get(wrapper).filter(|plan| !plan.forwarded_checked.is_empty())
-                    .map_or_else(|| claims.len() == 1,
-                        |plan| claims.keys().eq(plan.forwarded_checked.iter()))
+                composed_indexed.get(wrapper).map(|plan| &plan.forwarded_checked).filter(|calls| !calls.is_empty())
+                    .or_else(|| relay_leaves.get(wrapper).and_then(Option::as_ref))
+                    .map_or_else(|| claims.len() == 1, |expected| claims.keys().eq(expected.iter()))
             };
             let mut unsealed: Vec<_> = wrapper_claims.iter()
                 .filter_map(|(wrapper, claims)| (!complete(wrapper, claims)).then_some(*wrapper)).collect();
@@ -9876,8 +9909,13 @@ fn closed_aggregates<'a>(
                 for (wrapper, _) in wrappers {
                     // One representative reserves the private output slot;
                     // the tree records every independently sealed use.
-                    result.bodies.entry(wrapper).or_default().checked_backing_wrapper =
-                        wrapper_claims[&wrapper].first_key_value().map(|(&call, _)| call);
+                    let body = result.bodies.entry(wrapper).or_default();
+                    body.checked_backing_wrapper = wrapper_claims[&wrapper].first_key_value().map(|(&call, _)| call);
+                    if let Some(leaves) = relay_leaves.get(&wrapper).and_then(Option::as_ref) {
+                        if composed_indexed.get(&wrapper).is_none_or(|plan| plan.forwarded_checked.is_empty()) {
+                            body.checked_backing_return_leaves.clone_from(leaves);
+                        }
+                    }
                 }
                 for (caller, call, receive, root) in receivers {
                     let body = result.bodies.entry(caller).or_default();
@@ -12661,23 +12699,9 @@ impl ProjectReferenceResults {
                         let leaves = if closed_checked_projected_forward(&caller, call.occurrence, target, &declarations, mode).is_some() {
                             BTreeSet::from([call.occurrence.0])
                         } else {
-                            if !wholly_checked_receiver_body(&caller) || !sites.structure.module_storage_uses.is_empty()
-                                || !sites.boundary.parameters.iter().all(|formal| ordinary_value(&formal.ty))
-                                || !matches!(sites.boundary.root_outputs.as_slice(), [RootOutputType {
-                                    output: 0, ty: ScalarType::CheckedReference { inner, mutability },
-                                }] if *mutability == mode && ordinary_value(inner))
-                            { return None; }
-                            let root = sites.structure.blocks.get(sites.structure.root.0)?;
-                            let [item] = root.items.as_slice() else { return None; };
-                            let BlockItemKind::FinalOutput(slot) = &item.kind else { return None; };
-                            if slot.output != 0 { return None; }
-                            let allowed = sites.call_occurrences.iter().filter_map(|entry| {
-                                let point = caller.cfg.primary_call_point(entry.ordinal)?;
-                                target_body(&declarations, caller.cfg, point)?;
-                                Some((point, entry.ordinal.0))
-                            }).collect();
-                            self.projected_array_extents(call.body.0, call.body.1, call.body.2)?
-                                .checked_forward_leaves_for_mode(slot.expression, &allowed, mode)?.0
+                            let exact = self.projected_array_extents(call.body.0, call.body.1, call.body.2)?;
+                            exact_conditional_checked_relay_leaves(&caller, mode, |output, allowed|
+                                exact.checked_forward_leaves_for_mode(output, allowed, mode).map(|(leaves, _)| leaves))?
                         };
                         entry.insert(Relay { mode, leaves, reached: BTreeMap::new() })
                     }
@@ -14002,7 +14026,7 @@ pub(in crate::scalar) fn close_installed(
         |module| (module == 0).then_some(ModuleInput { source: &program.source, items: &program.items, structs: &program.structs, calls }),
         |(_, item, arm), function| Some((facts.0.get(&(item, arm)), &function.reference_cfg)),
         std::iter::once(&calls.initialization),
-        &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(),
+        &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), |_, _, _| None,
     )
 }
 
@@ -14080,6 +14104,11 @@ impl ProjectReferenceResults {
             |(module, item, arm), _| self.function_result(module, item, arm).map(|result| (Some(&result.aggregate), &result.cfg)),
             reservations.modules.iter().filter_map(|module| calls.modules.get(*module)?.as_ref().ok().map(|module| &module.initialization)),
             &projected_returns, &projected_checked_returns, composed_indexed,
+            |(module, item, arm), caller, mode| {
+                let exact = self.projected_array_extents(module, item, arm)?;
+                exact_conditional_checked_relay_leaves(caller, mode, |output, allowed|
+                    exact.checked_forward_leaves_for_mode(output, allowed, mode).map(|(leaves, _)| leaves))
+            },
         )
     }
 }
