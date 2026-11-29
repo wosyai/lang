@@ -5306,7 +5306,7 @@ fn checked_projected_reference_moves_the_exclusive_local_holder_without_releasin
         .replace("&root[0].tips[0].payload[index]", "&!root[0].tips[0].payload[index]")
         .replace("*u64 result = _make", "*!u64 result = _make");
     let text = base.replace("if (result == null) { 0 } else { *result }",
-        "*!u64 moved = result; *moved = 37; *moved");
+        "*!u64 moved = result; u64 before = 0; if (count != 0) { *u64 view = &*moved; before = *view; }; *!u64 last = moved; *last = 37; *last + before");
     let conflict = base.replace("if (result == null) { 0 } else { *result }",
         "*!u64 moved = result; *moved = 37; *result + *moved");
     let source = source("named-exclusive-holder-move", "src/main.w");

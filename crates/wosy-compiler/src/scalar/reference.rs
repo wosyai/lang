@@ -6941,12 +6941,25 @@ impl<'a> ReferenceFlowBuilder<'a> {
         if !block.unsafe_context && !binding.is_allocation && binding.fallible_assignment.is_none()
             && binding_region.receivers().len() == 1 && outputs.secondary.is_empty()
             && matches!(&receiver.ty, ScalarType::CheckedReference { inner, mutability: ScalarReferenceMutability::Mutable } if aggregate::ordinary_value(inner))
-            && self.exact_prepared_checked_read(primary, primary_ordinal)
         {
-            if let Some(point) = self.cfg.primary_call_points.get(&primary_ordinal) {
-                if Some(*point) == initializer {
-                    self.projected_result_exclusive_holders.get_or_insert_with(HashMap::new).insert(id.clone(), *point);
-                }
+            let call = self.cfg.primary_call_points.get(&primary_ordinal).copied()
+                .filter(|point| Some(*point) == initializer
+                    && self.exact_prepared_checked_read(primary, primary_ordinal))
+                .or_else(|| {
+                    let holders = self.projected_result_exclusive_holders.as_ref()?;
+                    let ScalarExpression::Name { .. } = primary else { return None; };
+                    let PlainNameIdentity::Lexical(source) = calls.prepared_plain_name(primary_ordinal)? else { return None; };
+                    let read = self.cfg.points.get(initializer?.0)?;
+                    if !matches!(&read.kind, CfgPointKind::Read { binding } if binding == source) { return None; }
+                    let transferred = self.cursor?;
+                    if read.successors.as_slice() != [transferred] || !matches!(&self.cfg.points[transferred.0].kind,
+                        CfgPointKind::Move { place, owner, ty } if owner == source && place.binding == *source
+                            && place.projections.is_empty() && ty == &receiver.ty)
+                    { return None; }
+                    holders.get(source).copied()
+                });
+            if let Some(call) = call {
+                self.projected_result_exclusive_holders.get_or_insert_with(HashMap::new).insert(id.clone(), call);
             }
         }
         if (self.capture_projected_owners || self.capture_generic_tree_candidates)
