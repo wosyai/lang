@@ -53,19 +53,8 @@ pub(super) fn requirements_from_completed_readonly_calls(
         if callee.0!=target.0 {return None;}
         let proven=*readonly.entry(callee).or_insert_with(||
             ordered_float_prefix::plan_readonly_value_call(p,calls,callee)
-                .is_some_and(|plan|{
-                    use ordered_float_prefix::Effect;
-                    plan.reads.is_empty() && plan.certificate.effects.iter().all(|record| {
-                        let at=match &record.operation {
-                            Effect::Sequence{at,..}|Effect::LocalRead{at,..}|Effect::Branch{at,..}
-                            |Effect::ShortCircuit{at,..}|Effect::Call{at,..}=>*at,
-                            Effect::Read{..}|Effect::Field{..}=>return false,
-                        };
-                        calls.function_body(record.owner.0,record.owner.1,None)
-                            .and_then(|callee|callee.structure.checked_types.expressions.get(&at))
-                            .is_some_and(|ty|is_integer_type(ty)||*ty==ScalarType::Bool)
-                    })
-                }));
+                .is_some_and(|plan|plan.reads.is_empty()
+                    && ordered_float_prefix::readonly_integer_boolean_effects(&plan,calls)));
         if !proven {return None;}
         let args=sig.parameters.iter().enumerate().map(|(index,ty)|{
             if !is_integer_type(ty) {return None;}

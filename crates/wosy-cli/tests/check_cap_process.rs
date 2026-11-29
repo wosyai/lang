@@ -3528,3 +3528,44 @@ fn completed_readonly_return_proves_hypothetical_repetition_without_live_effect_
         }
     }
 }
+
+#[test]
+fn a_closed_source_cache_proves_initial_cells_and_authenticated_arrivals() {
+    let original=r#"%%start
+        i32 seed=7;
+        i32[2] blank=[0,0];
+        i32[2] key=blank;
+        i32[2] seed_key=blank;
+        i32[2] values=blank;
+        unit(i32) change_seed=fn(next){seed=next;};
+        i32(i32) data=fn(x){x+seed};
+        i32(i32,u64) lookup=fn(x,cell){
+            if (key[cell]!=x || seed_key[cell]!=seed) {
+                key[cell]=x;
+                seed_key[cell]=seed;
+                values[cell]=data(x);
+            };
+            core.require(values[cell]==data(x),{.stdout="";.stderr="typed cache invariant";.code=93;.files=[];});
+            values[cell]
+        };
+        i32(i32) driver=fn(x){lookup(x,1)};
+    %%end"#;
+    for target in ["native","wasm-wasip1"] {
+        let fixture=Fixture::new();
+        for flags in [&["--declared-package"][..],&["--declared-package","--all-errors"][..]] {
+            fixture.package("",target,"dev","",original);
+            assert_terminal(&fixture.run(flags),0,b"",b"");
+            for changed in [
+                original.replace("values=blank","values=[0,1]"),
+                original.replace("lookup(x,1)","lookup(x,2)"),
+                original.replace("seed_key[cell]!=seed","seed_key[cell]!=0"),
+                original.replace("lookup(x,1)","if(x<x){lookup(x,1)}else{0}"),
+            ] {
+                fixture.package("",target,"dev","",&changed);
+                assert!(!fixture.run(flags).status.success());
+            }
+            fixture.package("",target,"dev",OPAQUE_CHECK_BUILDER,original);
+            assert!(!fixture.run(flags).status.success(),"unknown artifact entries are not the source closure");
+        }
+    }
+}

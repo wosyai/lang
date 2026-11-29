@@ -1,0 +1,687 @@
+use super::*;
+use crate::scalar::checker_flow::observed_f32_array::typed_provider_place;
+use crate::scalar::reference::{BlockOrdinal, NamedPlaceRootIdentity, OccurrenceEdge, OccurrenceNode, OccurrenceParent, PlainNameIdentity};
+use wosy_syntax::SourceSpan;
+
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum AccessKind {
+    Read,
+    Write { block: BlockOrdinal, item: usize, destination: usize },
+    // A non-value use, whole-root transfer, uncertain alias or unsupported
+    // projection is never inferred to be the same typed primitive cell.
+    Opaque,
+}
+
+#[derive(Debug)]
+pub(super) struct Access {
+    pub(super) owner: PreparedCallable,
+    pub(super) arms: Vec<usize>,
+    pub(super) root: SourceSpan,
+    pub(super) place: OccurrenceOrdinal,
+    pub(super) indices: Vec<(OccurrenceOrdinal,u64)>,
+    pub(super) kind: AccessKind,
+}
+
+/// Describes exact source accesses in prepared *function* bodies. This
+/// inventory is not a statement about the selected artifact's imports,
+/// initialization, or what an opaque boundary can do to storage.
+pub(super) fn authored_function_uses(
+    project: &ScalarProject,
+    calls: &ProjectCallSiteResults,
+    selected: &HashSet<SourceSpan>,
+) -> Option<Vec<Access>> {
+    let mut uses=Vec::new();
+    for (module,source) in project.modules.iter().enumerate() {
+        for (item,declaration) in source.items.iter().enumerate() {
+            if !matches!(declaration,ScalarItem::Function(_)) {continue;}
+            let owner=(module,item);
+            let body=calls.function_body(module,item,None)?;
+            let mut stack=vec![(body,Vec::new())];
+            while let Some((body,arms))=stack.pop() {
+                stack.extend(body.arms.iter().enumerate().rev().map(|(n,arm)|{
+                    let mut identity=arms.clone();
+                    identity.push(n);
+                    (arm,identity)
+                }));
+                let mut parents=None;
+                for n in 0..body.occurrences.len() {
+                    let at=OccurrenceOrdinal(n);
+                    if let Some(NamedPlaceRootIdentity::ModuleValue(root))=body.prepared_named_place_root(at) {
+                        if selected.contains(root) {
+                            let parents=match &parents {
+                                Some(known)=>known,
+                                None=>{
+                                    parents=Some(super::range_envelopes::occurrence_parents(body)?);
+                                    parents.as_ref()?
+                                }
+                            };
+                            let mut place=at;
+                            let mut terminal=parents.get(&OccurrenceParent::Place(place))?;
+                            while let (OccurrenceParent::Place(parent),OccurrenceEdge::PlaceBase)=*terminal {
+                                place=parent;
+                                terminal=parents.get(&OccurrenceParent::Place(place))?;
+                            }
+                            let ty=body.structure.checked_types.places.get(&place)?;
+                            let typed=if is_integer_type(ty)||matches!(ty,ScalarType::F32|ScalarType::F64) {
+                                typed_provider_place(body,place,ty).filter(|place|place.declaration==root &&
+                                    !place.selectors.is_empty())
+                            } else { None };
+                            let (kind,indices)=match (typed,*terminal) {
+                                (Some(typed),(OccurrenceParent::Expression(expression),OccurrenceEdge::ExpressionPlace))
+                                    if body.structure.checked_types.expressions.get(&expression)==Some(ty) =>
+                                    (AccessKind::Read,typed.selectors),
+                                (Some(typed),(OccurrenceParent::Block(block),OccurrenceEdge::AssignmentDestination {item,destination}))
+                                    if body.assignments.get(&(block,item)).is_some_and(|group|
+                                        group.destinations().as_slice().get(destination).is_some_and(|selected|
+                                            selected.destination==place && matches!(&selected.replacement,
+                                                super::super::control::AssignmentReplacement::Resolved(actual) if actual==ty))) =>
+                                    (AccessKind::Write {block,item,destination},typed.selectors),
+                                _=>(AccessKind::Opaque,Vec::new()),
+                            };
+                            uses.push(Access {owner,arms:arms.clone(),root:root.clone(),place,indices,kind});
+                        }
+                    }
+                    let read_root=match body.prepared_plain_name(at) {
+                        Some(PlainNameIdentity::ModuleValue(root))=>Some(root),
+                        _=>None,
+                    };
+                    let assigned_root=match body.prepared_direct_destination(at) {
+                        Some(DirectDestinationIdentity::Module(root))=>Some(root),
+                        _=>None,
+                    };
+                    for root in read_root.into_iter().chain(assigned_root) {
+                        if selected.contains(root) {
+                            uses.push(Access {owner, arms:arms.clone(), root:root.clone(), place:at,
+                                indices:Vec::new(),kind:AccessKind::Opaque});
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some(uses)
+}
+
+/// Comparing bare source argument names is insufficient; require each
+/// selector to be an immutable by-value formal of the exact prepared
+/// owner. This returns terms, never a claim that any index is in bounds.
+pub(super) fn immutable_selector_formals(
+    body:&FunctionCallSites, indices:&[(OccurrenceOrdinal,u64)],
+) -> Option<Vec<(usize,u64)>> {
+    let ids=body.boundary.checker_parameter_bindings.as_deref()?;
+    let used=indices.iter().map(|(at,extent)| {
+        if body.structure.checked_types.expressions.get(at)!=Some(&ScalarType::U64) {
+            return None;
+        }
+        let PlainNameIdentity::Lexical(formal)=body.prepared_plain_name(*at)? else {
+            return None;
+        };
+        Some((ids.iter().position(|id|id==formal)?,*extent))
+    }).collect::<Option<Vec<_>>>()?;
+    if body.structure.blocks.iter().any(|block|block.unsafe_context) {return None;}
+    for at in (0..body.occurrences.len()).map(OccurrenceOrdinal) {
+        let altered=match body.prepared_direct_destination(at) {
+            Some(DirectDestinationIdentity::Existing(binding))=>Some(binding),
+            _=>match body.prepared_named_place_root(at) {
+                Some(NamedPlaceRootIdentity::Lexical(binding))=>Some(binding),
+                _=>None,
+            }
+        };
+        if altered.is_some_and(|binding|used.iter().any(|(axis,_)|&ids[*axis]==binding)) {
+            return None;
+        }
+    }
+    Some(used)
+}
+
+pub(super) fn single_cell_store_value(
+    body:&FunctionCallSites, access:&Access,
+) -> Option<(BlockOrdinal,usize,OccurrenceOrdinal)> {
+    use super::super::control::AssignmentReplacement;
+    let AccessKind::Write {block,item,destination:0}=access.kind else {return None;};
+    let group=body.assignments.get(&(block,item))?;
+    let [dst]=group.destinations().as_slice() else {return None;};
+    let [rhs]=group.rhs_evaluations().as_slice() else {return None;};
+    let AssignmentReplacement::Resolved(ty)=&dst.replacement else {return None;};
+    let st=&body.structure;
+    if dst.destination!=access.place
+        || group.projected_outputs().len()!=0 || !is_integer_type(ty)
+        || st.checked_types.places.get(&dst.destination)!=Some(ty)
+        || st.checked_types.expressions.get(&rhs.expression)!=Some(ty)
+        || st.edges.get(&(OccurrenceParent::Block(block),OccurrenceEdge::AssignmentRhs {item,output:0}))
+            !=Some(&OccurrenceNode::Expression(rhs.expression))
+    {return None;}
+    Some((block,item,rhs.expression))
+}
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub(super) enum CacheKeyTerm {
+    Formal(usize),
+    DirectStorage(SourceSpan),
+    IntegerLiteral(BigInt),
+}
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub(super) struct CacheMissKey {
+    pub(super) storage:SourceSpan,
+    pub(super) indices:Vec<(usize,u64)>,
+    pub(super) ty:ScalarType,
+    pub(super) expected:CacheKeyTerm,
+}
+
+/// Extract the true source guard of a cache store, without assuming the
+/// cache is valid. A false disjunction yields equality of every listed
+/// checked key to its original typed term. Normal/readonly evaluation and
+/// stable storage between that branch decision and the use are additional
+/// separate premises for deriving a hit predicate.
+pub(super) fn cache_miss_guard_keys(
+    body:&FunctionCallSites, then_block:BlockOrdinal,
+) -> Option<Vec<CacheMissKey>> {
+    let mut candidates=body.conditionals.iter().filter_map(|(site,region)| match region {
+        ConditionalRegion::Unit{condition,then_block:actual,..} if *actual==then_block=>Some((*site,*condition)),
+        _=>None,
+    });
+    let (site,root)=candidates.next()?;
+    if candidates.next().is_some() {return None;}
+    let st=&body.structure;
+    if st.checked_types.expressions.get(&root)!=Some(&ScalarType::Bool)
+        || st.edges.get(&(OccurrenceParent::Expression(site),OccurrenceEdge::Condition))
+            !=Some(&OccurrenceNode::Expression(root))
+        || st.edges.get(&(OccurrenceParent::Expression(site),OccurrenceEdge::ThenBranch))
+            !=Some(&OccurrenceNode::Block(then_block))
+    {return None;}
+    let formal_ids=body.boundary.checker_parameter_bindings.as_deref()?;
+    let mut stable=formal_ids.iter().enumerate().map(|(axis,id)|(id,axis)).collect::<HashMap<_,_>>();
+    if st.blocks.iter().any(|block|block.unsafe_context) {return None;}
+    for at in (0..body.occurrences.len()).map(OccurrenceOrdinal) {
+        if let Some(DirectDestinationIdentity::Existing(binding))=body.prepared_direct_destination(at) {
+            stable.remove(binding);
+        }
+        if let Some(NamedPlaceRootIdentity::Lexical(binding))=body.prepared_named_place_root(at) {
+            stable.remove(binding);
+        }
+    }
+    let parse_cell=|at,ty:&ScalarType|{
+        let OccurrenceNode::Place(place)=st.edges.get(&(OccurrenceParent::Expression(at),OccurrenceEdge::ExpressionPlace))?
+            else {return None;};
+        let place=typed_provider_place(body,*place,ty)?;
+        let indices=immutable_selector_formals(body,&place.selectors)?;
+        Some((place.declaration.clone(),indices))
+    };
+    let term=|at,ty:&ScalarType| {
+        if st.checked_types.expressions.get(&at)!=Some(ty) {return None;}
+        if let Some(value)=st.prepared_range_literals.get(&at) {
+            return Some(CacheKeyTerm::IntegerLiteral(value.clone()));
+        }
+        match body.prepared_plain_name(at)? {
+            PlainNameIdentity::Lexical(binding)=>Some(CacheKeyTerm::Formal(*stable.get(binding)?)),
+            PlainNameIdentity::ModuleValue(source)=>Some(CacheKeyTerm::DirectStorage(source.clone())),
+            _=>None,
+        }
+    };
+    let mut got=Vec::new();
+    let mut pending=vec![root];
+    while let Some(condition)=pending.pop() {
+        if let Some(cut)=body.short_circuits.get(&condition) {
+            if cut.evaluate_right_when || !cut.bypass || cut.join!=condition {return None;}
+            pending.extend([cut.right,cut.left]);
+            continue;
+        }
+        let (left,operator,right)=st.prepared_range_binary.get(&condition)?;
+        if *operator!=BinaryOperator::NotEqual {return None;}
+        let ty=st.checked_types.expressions.get(left)?;
+        if !is_integer_type(ty) || st.checked_types.expressions.get(right)!=Some(ty) {return None;}
+        let (storage,indices,expected)=if let Some((storage,indices))=parse_cell(*left,ty) {
+            (storage,indices,term(*right,ty)?)
+        } else {
+            let (storage,indices)=parse_cell(*right,ty)?;
+            (storage,indices,term(*left,ty)?)
+        };
+        got.push(CacheMissKey {storage,indices,ty:ty.clone(),expected});
+    }
+    (!got.is_empty()).then_some(got)
+}
+
+/// A normal-completion theorem for one actual store group. It is not a
+/// closure or startup receipt. In particular the caller must separately
+/// authenticate all relevant writer/alias paths, every incoming index
+/// bound, and a stable live dependency row when applying it.
+pub(super) struct NormalCacheStoreRelation {
+    pub(super) owner: PreparedCallable,
+    pub(super) branch: BlockOrdinal,
+    pub(super) value_return_site: OccurrenceOrdinal,
+    pub(super) target: PreparedCallable,
+    pub(super) indices: Vec<(usize,u64)>,
+    readonly:ordered_float_prefix::ReadonlyValuePlan,
+    argument_key_count:usize,
+    dependency_keys:Vec<usize>,
+    pub(super) keys: Vec<CacheMissKey>,
+}
+
+pub(super) fn seal_normal_cache_store_relation(
+    project:&ScalarProject,calls:&ProjectCallSiteResults,
+    value:&Access, selected_key_writes:&[&Access],
+)->Option<NormalCacheStoreRelation> {
+    let body=calls.function_body(value.owner.0,value.owner.1,None)?;
+    if !value.arms.is_empty(){return None;}
+    let (branch,value_position,rhs)=single_cell_store_value(body,value)?;
+    let st=&body.structure;
+    let indices=immutable_selector_formals(body,&value.indices)?;
+    let keys=cache_miss_guard_keys(body,branch)?;
+    if selected_key_writes.len()!=keys.len(){return None;}
+    let declarations=keys.iter().map(|key|(&key.storage,key)).collect::<HashMap<_,_>>();
+    if declarations.len()!=keys.len() || declarations.contains_key(&value.root){return None;}
+    let signature=body.checked_call_signatures.get(&rhs)?;
+    let target=authenticate_prepared_direct_edge(project,calls,value.owner.0,body,rhs,signature)?;
+    let readonly=ordered_float_prefix::plan_readonly_value_call(project,calls,target)?;
+    if !ordered_float_prefix::readonly_integer_boolean_effects(&readonly,calls){return None;}
+
+    let outputs=signature.outputs.outputs.as_slice();
+    let [output]=outputs else {return None;};
+    if !is_integer_type(&output.ty){return None;}
+    let ids=body.boundary.checker_parameter_bindings.as_deref()?;
+    let mut byvalue=ids.iter().enumerate().map(|(axis,id)|(id,axis)).collect::<HashMap<_,_>>();
+    // Do not infer a stable formal from only the name in the guard.
+    for at in (0..body.occurrences.len()).map(OccurrenceOrdinal){
+        if let Some(DirectDestinationIdentity::Existing(id))=body.prepared_direct_destination(at){
+            byvalue.remove(id);
+        }
+        if let Some(NamedPlaceRootIdentity::Lexical(id))=body.prepared_named_place_root(at){
+            byvalue.remove(id);
+        }
+    }
+    let original=|at,ty:&ScalarType|->Option<CacheKeyTerm>{
+        if !is_integer_type(ty) || st.checked_types.expressions.get(&at)!=Some(ty){return None;}
+        if let Some(literal)=st.prepared_range_literals.get(&at){
+            return Some(CacheKeyTerm::IntegerLiteral(literal.clone()));
+        }
+        match body.prepared_plain_name(at)?{
+            PlainNameIdentity::Lexical(id)=>Some(CacheKeyTerm::Formal(*byvalue.get(id)?)),
+            PlainNameIdentity::ModuleValue(source)=>Some(CacheKeyTerm::DirectStorage(source.clone())),
+            _=>None,
+        }
+    };
+    let mut dependencies=signature.parameters.iter().enumerate().map(|(slot,ty)|{
+        let OccurrenceNode::Expression(arg)=*st.edges.get(&(
+            OccurrenceParent::Expression(rhs),OccurrenceEdge::CallArgument(slot)))? else {return None;};
+        Some((original(arg,ty)?,ty.clone()))
+    }).collect::<Option<Vec<_>>>()?;
+    dependencies.extend(readonly.reads.iter().map(|(source,ty)|(CacheKeyTerm::DirectStorage(source.clone()),ty.clone())));
+    // Cache key uniqueness is a property of the typed table, not a
+    // heuristic width cap. Repeated source terms are harmless if each
+    // actually supplied dependency is represented by a guard key.
+    let dependency_keys=dependencies.iter().map(|(term,ty)|
+        keys.iter().position(|key|&key.expected==term && &key.ty==ty)
+    ).collect::<Option<Vec<_>>>()?;
+    let argument_key_count=signature.parameters.len();
+    let mut replaced=HashSet::new();
+    let mut established=HashSet::from([value_position]);
+    for write in selected_key_writes{
+        if write.owner!=value.owner || !write.arms.is_empty()
+            || immutable_selector_formals(body,&write.indices)?!=indices
+            || !replaced.insert(&write.root)
+        {return None;}
+        let key=*declarations.get(&write.root)?;
+        if key.indices!=indices{return None;}
+        let (actual,at,value)=single_cell_store_value(body,write)?;
+        if actual!=branch || at>=value_position || original(value,&key.ty)?!=key.expected
+            || !established.insert(at) {
+            return None;
+        }
+    }
+    // Every other authored evaluation in this update region must be
+    // accounted for. A known literal write to a disjoint named typed
+    // array cannot change either the selected tables or a captured
+    // scalar. A general call, pointer destination, or effect is not an
+    // inert token, including a raw store after the value assignment.
+    let scope=st.blocks.get(branch.0)?;
+    if scope.unsafe_context{return None;}
+    for item in &scope.items {
+        let position=item.position;
+        if established.contains(&position){continue;}
+        let BlockItemKind::Assignment{group}=item.kind else {return None;};
+        if group.block!=branch || group.item!=position{return None;}
+        let group=body.assignments.get(&(branch,position))?;
+        let [dst]=group.destinations().as_slice() else {return None;};
+        let [rhs]=group.rhs_evaluations().as_slice() else {return None;};
+        if group.projected_outputs().len()!=0{return None;}
+        let super::super::control::AssignmentReplacement::Resolved(ty)=&dst.replacement else {return None;};
+        if !is_integer_type(ty) || st.checked_types.expressions.get(&rhs.expression)!=Some(ty)
+            || st.prepared_range_literals.get(&rhs.expression)
+                .is_none_or(|literal|!integer_literal_fits_type(literal,ty))
+        {return None;}
+        let dst=typed_provider_place(body,dst.destination,ty)?;
+        if dst.declaration==&value.root || declarations.contains_key(dst.declaration)
+            || readonly.reads.iter().any(|(source,_)|source==dst.declaration)
+        {return None;}
+        // Address-taking and dimension knowledge are still explicit
+        // caller premises; canonical selector identity is not a bound.
+        let other=immutable_selector_formals(body,&dst.selectors)?;
+        if other.len()!=indices.len() || !other.iter().zip(&indices).all(|((other_axis,other_extent),(axis,extent))|
+            other_axis==axis && other_extent>=extent)
+        {return None;}
+    }
+    Some(NormalCacheStoreRelation {owner:value.owner,branch,value_return_site:rhs,target,indices,
+        readonly,argument_key_count,dependency_keys,keys})
+}
+
+/// Match an original requirement at the join directly after this actual
+/// checked store branch. This does not prove the hit invariants: it
+/// authenticates the demand to which an independently sealed argument
+/// would apply. The call in the requirement is hypothetical, not a
+/// new runtime edge or caller.
+pub(super) fn original_cache_relation_demand(
+    project:&ScalarProject,calls:&ProjectCallSiteResults,value:&Access,
+    plan:&NormalCacheStoreRelation,
+)->Option<ByteSpan> {
+    if value.owner!=plan.owner{return None;}
+    let body=calls.function_body(plan.owner.0,plan.owner.1,None)?;
+    let st=&body.structure;
+    let mut sites=st.checker_directives.iter();
+    let (&site,directive)=sites.next()?;
+    if sites.next().is_some() || directive.operation!=CheckerOperation::Require{return None;}
+    let root=st.blocks.get(st.root.0)?;
+    let index=root.items.iter().position(|item|
+        matches!(item.kind,BlockItemKind::Evaluation{expression} if expression==site))?;
+    let previous=root.items.get(index.checked_sub(1)?)?;
+    let BlockItemKind::Evaluation{expression:guard}=previous.kind else {return None;};
+    let ConditionalRegion::Unit{then_block,..}=body.conditionals.get(&guard)? else {return None;};
+    if *then_block!=plan.branch{return None;}
+    let OccurrenceNode::Expression(condition)=*st.edges.get(&(
+        OccurrenceParent::Expression(site),OccurrenceEdge::CallArgument(0)))? else {return None;};
+    if body.occurrences.get(condition.0)?.span!=directive.condition
+        || st.checked_types.expressions.get(&condition)!=Some(&ScalarType::Bool){return None;}
+    let (left,operator,right)=st.prepared_range_binary.get(&condition)?;
+    if *operator!=BinaryOperator::Equal {return None;}
+    let output_ty=st.checked_types.expressions.get(&plan.value_return_site)?;
+    let actual_cell=|at|{
+        if st.checked_types.expressions.get(&at)!=Some(output_ty){return None;}
+        let OccurrenceNode::Place(place)=*st.edges.get(&(
+            OccurrenceParent::Expression(at),OccurrenceEdge::ExpressionPlace))? else {return None;};
+        let site=typed_provider_place(body,place,output_ty)?;
+        (site.declaration==&value.root && immutable_selector_formals(body,&site.selectors)?==plan.indices)
+            .then_some(())
+    };
+    let hypothetical=if actual_cell(*left).is_some(){*right}
+        else {actual_cell(*right)?; *left};
+    let signature=body.checked_call_signatures.get(&hypothetical)?;
+    if authenticate_prepared_direct_edge(project,calls,plan.owner.0,body,hypothetical,signature)?!=plan.target
+        || st.checked_types.expressions.get(&hypothetical)!=Some(output_ty)
+    {return None;}
+    for (index,ty) in signature.parameters.iter().enumerate() {
+        let argument=|at| {
+            let OccurrenceNode::Expression(argument)=*st.edges.get(&(
+                OccurrenceParent::Expression(at),OccurrenceEdge::CallArgument(index)))? else {return None;};
+            (st.checked_types.expressions.get(&argument)==Some(ty)).then_some(argument)
+        };
+        let actual=argument(plan.value_return_site)?;
+        let imagined=argument(hypothetical)?;
+        match (body.prepared_plain_name(actual),body.prepared_plain_name(imagined)) {
+            (Some(PlainNameIdentity::Lexical(a)),Some(PlainNameIdentity::Lexical(b))) if a==b=>{},
+            (Some(PlainNameIdentity::ModuleValue(a)),Some(PlainNameIdentity::ModuleValue(b))) if a==b=>{},
+            _ if st.prepared_range_literals.get(&actual)
+                .zip(st.prepared_range_literals.get(&imagined)).is_some_and(|(a,b)|a==b)=>{},
+            _=>return None,
+        }
+    }
+    Some(body.occurrences.get(site.0)?.span)
+}
+
+/// Close a source cache only after proving its cold state, the complete
+/// authored writer inventory, every possible source arrival, and the
+/// actual requirement at the join. Unknown/unsafe host authority is not
+/// a source-side assertion about these tables.
+pub(super) fn prove_closed_integer_cache(
+    owner:&PreparedCheckerProject,target:PreparedCallable,body:&FunctionCallSites,
+)->Option<Vec<ByteSpan>> {
+    use source_call_census::{SourceCallCensus,SourceOwner,SourceUseKind};
+    let (project,calls)=owner.parts();
+    if owner.has_opaque_artifact() || owner.may_enter_independently(target)
+        || !body.arms.is_empty() || body.contextual_formal().is_some()
+    {return None;}
+    let st=&body.structure;
+    let root=st.blocks.get(st.root.0)?;
+    let [guard,demand,output]=root.items.as_slice() else {return None;};
+    let BlockItemKind::Evaluation{expression:guard}=guard.kind else {return None;};
+    let BlockItemKind::Evaluation{expression:demand}=demand.kind else {return None;};
+    let BlockItemKind::FinalOutput(output)=output.kind else {return None;};
+    if output.output!=0 || !st.checker_directives.contains_key(&demand){return None;}
+    let ConditionalRegion::Unit{then_block,..}=body.conditionals.get(&guard)? else {return None;};
+    let ty=st.checked_types.expressions.get(&output.expression)?;
+    if !is_integer_type(ty){return None;}
+    let OccurrenceNode::Place(output_place)=*st.edges.get(&(
+        OccurrenceParent::Expression(output.expression),OccurrenceEdge::ExpressionPlace))?
+        else {return None;};
+    let output_place=typed_provider_place(body,output_place,ty)?;
+    let value_root=output_place.declaration;
+    let miss_keys=cache_miss_guard_keys(body,*then_block)?;
+    let roots=miss_keys.iter().map(|term|term.storage.clone())
+        .chain([value_root.clone()]).collect::<HashSet<_>>();
+    if roots.len()!=miss_keys.len()+1{return None;}
+    let output_indices=immutable_selector_formals(body,&output_place.selectors)?;
+    if !closed_cell_effects(project,calls){return None;}
+    let uses=authored_function_uses(project,calls,&roots)?;
+    // This exact rule reasons over one authenticated family owner. A
+    // different writer/read route or escaped whole value needs its own
+    // proof and cannot be silently treated as the original route.
+    if uses.iter().any(|access|access.owner!=target || !access.arms.is_empty()
+        || access.kind==AccessKind::Opaque
+        || immutable_selector_formals(body,&access.indices).as_ref()!=Some(&output_indices))
+    {return None;}
+    let mut values=uses.iter().filter(|a|&a.root==value_root && matches!(a.kind,AccessKind::Write{..}));
+    let value=values.next()?;
+    if values.next().is_some(){return None;}
+    let key_writes=uses.iter().filter(|a|&a.root!=value_root && matches!(a.kind,AccessKind::Write{..}))
+        .collect::<Vec<_>>();
+    let plan=seal_normal_cache_store_relation(project,calls,value,&key_writes)?;
+    // On this closed-source route there is no partially published
+    // transaction after a trapping arithmetic path. Extending this
+    // certificate to partial primitives needs a separate totality proof.
+    if !total_ordinary_integer_plan(&plan.readonly) {return None;}
+    let actual=original_cache_relation_demand(project,calls,value,&plan)?;
+    let source=SourceCallCensus::build(project,calls,[target])?;
+    let incoming=source.uses.get(&target)?;
+    if !incoming.escapes.is_empty() || incoming.sites.is_empty(){return None;}
+    let mut by_caller=HashMap::<PreparedCallable,HashSet<OccurrenceOrdinal>>::new();
+    for call in &incoming.sites {
+        let SourceOwner::Function{declaration,arms}=&call.owner else {return None;};
+        if !arms.is_empty() || call.kind!=SourceUseKind::Direct
+            || !by_caller.entry(*declaration).or_default().insert(call.site?)
+        {return None;}
+    }
+    let callers=SourceCallCensus::build(project,calls,by_caller.keys().copied())?;
+    // A source occurrence that is unreachable is not actual-use
+    // evidence. For this certificate demand an independently analyzed
+    // source root with a direct unconditional seed before suppressing
+    // the cache body's unused-root case.
+    if !by_caller.iter().any(|(caller,sites)| {
+        if caller.0!=target.0 || owner.may_enter_independently(*caller)
+            || !callers.uses.get(caller).is_some_and(|u| u.sites.is_empty() && u.escapes.is_empty())
+        {return false;}
+        has_unconditional_cache_arrival(calls,*caller,sites)
+    }) {return None;}
+    let mut ranges=range_envelopes::PreparedEnvelopes::new(project,calls);
+    for (caller,mut required) in by_caller {
+        for edge in ranges.all_symbolic_arrival_edges(caller,target)? {
+            if !required.remove(&edge.site){return None;}
+            if let Some(inputs)=edge.inputs {
+                for (axis,extent) in &plan.indices {
+                    let range=inputs.get(*axis)?.as_ref()?;
+                    if range.low<BigInt::from(0) || range.high>=BigInt::from(*extent){return None;}
+                }
+            }
+        }
+        if !required.is_empty(){return None;}
+    }
+    verify_cold_cell_relation(project,calls,value,&plan,ty)?;
+    Some(vec![actual])
+}
+
+fn has_unconditional_cache_arrival(
+    calls:&ProjectCallSiteResults,caller:PreparedCallable,sites:&HashSet<OccurrenceOrdinal>,
+)->bool {
+    let Some(body)=calls.function_body(caller.0,caller.1,None) else {return false;};
+    let st=&body.structure;
+    let Some(root)=st.blocks.get(st.root.0) else {return false;};
+    let [item]=root.items.as_slice() else {return false;};
+    let BlockItemKind::FinalOutput(output)=item.kind else {return false;};
+    let site=output.expression;
+    if output.output!=0 || !sites.contains(&site){return false;}
+    let Some(signature)=body.checked_call_signatures.get(&site) else {return false;};
+    let Some(formals)=body.boundary.checker_parameter_bindings.as_deref() else {return false;};
+    signature.parameters.iter().enumerate().all(|(index,ty)| {
+        let Some(OccurrenceNode::Expression(arg))=st.edges.get(&(
+            OccurrenceParent::Expression(site),OccurrenceEdge::CallArgument(index))) else {return false;};
+        st.checked_types.expressions.get(arg)==Some(ty)
+            && is_integer_type(ty)
+            && (st.prepared_range_literals.contains_key(arg)
+                || matches!(body.prepared_plain_name(*arg),Some(PlainNameIdentity::Lexical(id)) if formals.contains(id)))
+    })
+}
+
+fn total_ordinary_integer_plan(plan:&ordered_float_prefix::ReadonlyValuePlan)->bool {
+    use ordered_float_prefix::{Effect,SequenceKind};
+    // The store certificate already authenticated all operand/output
+    // types and rejects floating effects. Refuse integer operations
+    // that may fail before the value slot is installed.
+    plan.certificate.effects.iter().all(|entry| !matches!(&entry.operation,
+        Effect::Sequence {kind:SequenceKind::Binary(BinaryOperator::Divide|BinaryOperator::Remainder
+            |BinaryOperator::ShiftLeft|BinaryOperator::ShiftRight),..}
+        | Effect::Sequence {kind:SequenceKind::Unary(UnaryOperator::Negate),..}))
+}
+
+// This scope has only ordinary typed source steps. No raw pointer, host
+// or externally supplied callback may establish or alter a protected
+// cell/lifetime. Explicitly typed unknown effects need a separate proof,
+// not this certificate's affirmative result.
+fn closed_cell_effects(project:&ScalarProject,calls:&ProjectCallSiteResults)->bool {
+    use super::super::CoreOperationId::*;
+    for (ordinal,module) in project.modules.iter().enumerate() {
+        let Some(region)=calls.initialization_region(ordinal) else {return false;};
+        let ModuleInitializationDetail::Occurrences(topology)=&region.detail else {return false;};
+        if !topology.call_targets.is_empty() || !topology.callable_escapes.is_empty()
+            || !topology.identities.roots.is_empty()
+            || topology.identities.destinations.values().any(|dst| matches!(dst,
+                super::super::control::InitializationDestination::Existing(_)))
+            || topology.structure.blocks.iter().any(|block|block.unsafe_context)
+        {return false;}
+        for (item,declaration) in module.items.iter().enumerate() {
+            match declaration {
+                ScalarItem::Extern(_) | ScalarItem::Executable(_) => return false,
+                ScalarItem::Function(_) => {
+                    let Some(body)=calls.function_body(ordinal,item,None) else {return false;};
+                    let mut pending=vec![body];
+                    while let Some(body)=pending.pop(){
+                        if !body.callable_escapes.is_empty() || !body.allocation_length_calls.is_empty()
+                            || body.contextual_formal().is_some()
+                            || !body.structure.checker_contextual_occurrences.is_empty()
+                            || !body.structure.prepared_callable_value_uses.is_empty()
+                            || body.structure.blocks.iter().any(|block|block.unsafe_context)
+                        {return false;}
+                        for call in &body.call_occurrences {
+                            let Some(resolved)=body.resolved_call_site(call.ordinal) else {return false;};
+                            match resolved.target {
+                                ResolvedCallTarget::Core(IntExtend|IntTrunc|SintToFloat|UintToFloat
+                                    |FloatExtend|FloatTrunc|FloatToSintTrunc|FloatToUintTrunc)=>{}
+                                ResolvedCallTarget::ModuleCallable {concrete:ConcreteCallSelection::Declaration,..} => {
+                                    let Some(signature)=body.checked_call_signatures.get(&call.ordinal) else {return false;};
+                                    if authenticate_prepared_direct_edge(project,calls,ordinal,body,call.ordinal,signature).is_none(){
+                                        return false;
+                                    }
+                                }
+                                _=>return false,
+                            }
+                        }
+                        pending.extend(body.arms.iter());
+                    }
+                }
+                _=>{}
+            }
+        }
+    }
+    true
+}
+
+fn verify_cold_cell_relation(
+    project:&ScalarProject,calls:&ProjectCallSiteResults,value:&Access,plan:&NormalCacheStoreRelation,ty:&ScalarType,
+)->Option<()> {
+    let module=project.modules.get(value.owner.0)?;
+    let region=calls.initialization_region(value.owner.0)?;
+    let ModuleInitializationDetail::Occurrences(topology)=&region.detail else {return None;};
+    let ordinals=project.modules.iter().enumerate().map(|(i,m)|(&m.source,i)).collect::<HashMap<_,_>>();
+    let root=topology.structure.blocks.get(topology.structure.root.0)?;
+    let positions=root.items.iter().map(|item|(item.position,item)).collect::<HashMap<_,_>>();
+    if positions.len()!=root.items.len(){return None;}
+    let mut known=HashMap::new();
+    let mut work=0;
+    for step in &region.steps {
+        let Some(ScalarItem::Binding(source))=module.items.get(step.item) else {continue;};
+        if !matches!(source.declared_type,ScalarType::Array {..}){continue;}
+        let checked=positions.get(&step.item)?;
+        let BlockItemKind::Binding(binding)=&checked.kind else {return None;};
+        let BindingInitialization::Outputs(outputs)=&binding.initialization else {return None;};
+        let [slot]=binding.receivers() else {return None;};
+        if slot.span!=source.name_span || slot.ty!=source.declared_type
+            || source.is_allocation || slot.contextual_storage.is_some() || !outputs.secondary.is_empty()
+        {return None;}
+        let mut preparation=PassiveLiteralPreparation{
+            occurrences:&topology.occurrences,structure:&topology.structure,project,ordinals:&ordinals,
+            copies:Some(PassiveCopySource::Current {topology,storage:&known,generation:0}),
+            work:&mut work,maximum_depth:0,
+        };
+        let value=Rc::new(preparation.node(outputs.primary,&slot.ty,&source.value,0)?);
+        let depth=preparation.maximum_depth;
+        if known.insert(slot.span,InitializerValue::PassiveAggregate {ty:&slot.ty,generation:0,depth,value}).is_some(){
+            return None;
+        }
+    }
+    let planned=&plan.readonly;
+    if planned.function.formals.len()!=plan.argument_key_count
+        || planned.reads.len().checked_add(plan.argument_key_count)?!=plan.dependency_keys.len()
+    {return None;}
+    let sources=plan.keys.iter().map(|key|(&key.storage,&key.ty)).chain([(&value.root,ty)])
+        .map(|(root,ty)| (&root.source==&module.source).then(||Some((known.get(&root.range)?,ty)))?)
+        .collect::<Option<Vec<_>>>()?;
+    let dimensions=plan.indices.iter().rev().map(|(_,extent)|*extent).collect::<Vec<_>>();
+    if dimensions.is_empty() || dimensions.contains(&0){return None;}
+    let mut cursor=vec![0;dimensions.len()];
+    let mut memo=HashMap::<Vec<BigInt>,ObservedExactValue>::new();
+    loop {
+        let actual=sources.iter().map(|(source,ty)|
+            observed_passive_array_element(source,&cursor,ty,None).map(|(atom,_)|atom)
+        ).collect::<Option<Vec<_>>>()?;
+        let dependencies=plan.dependency_keys.iter().map(|index|match actual.get(*index)? {
+            ObservedExactValue::Integer(_,value)=>Some(value.clone()),_=>None,
+        }).collect::<Option<Vec<_>>>()?;
+        let expected=memo.entry(dependencies);
+        let answer=match expected {
+            std::collections::hash_map::Entry::Occupied(owner)=>owner.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry)=>{
+                let locals=planned.function.formals.iter().zip(&plan.dependency_keys)
+                    .map(|((id,_),key)|(id.clone(),actual[*key].clone())).collect();
+                let captured=&plan.dependency_keys[plan.argument_key_count..];
+                let (returned,_)=ordered_float_prefix::evaluate_observed_prefix(
+                    &planned.certificate,Some(&planned.function),locals,|source,index,field|{
+                        if index.is_some() || field.is_some(){return None;}
+                        let at=planned.reads.iter().position(|(known,_)|known==source)?;
+                        Some(actual[*captured.get(at)?].clone())
+                    },false,&mut work,|f,at|{
+                        let body=calls.function_body(f.0,f.1,None)?;
+                        Some(SourceSpan::new(project.modules.get(f.0)?.source.clone(),body.occurrences.get(at.0)?.span))
+                    })?;
+                let mut returned=returned.into_iter();
+                let expected=returned.next()?;
+                if returned.next().is_some(){return None;}
+                entry.insert(expected)
+            }
+        };
+        if Some(&*answer)!=actual.last(){return None;}
+        let mut advance=false;
+        for (index,extent) in cursor.iter_mut().zip(&dimensions).rev(){
+            if *index+1<*extent{*index+=1;advance=true;break;}
+            *index=0;
+        }
+        if !advance{break;}
+    }
+    Some(())
+}

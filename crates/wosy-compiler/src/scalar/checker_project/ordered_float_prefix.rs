@@ -716,6 +716,19 @@ pub(super) struct ReadonlyValuePlan {
     pub(super) reads: Vec<(SourceSpan,ScalarType)>,
 }
 
+pub(super) fn readonly_integer_boolean_effects(plan:&ReadonlyValuePlan,calls:&ProjectCallSiteResults)->bool {
+    plan.certificate.effects.iter().all(|record| {
+        let at=match &record.operation {
+            Effect::Sequence{at,..}|Effect::LocalRead{at,..}|Effect::Branch{at,..}
+            |Effect::ShortCircuit{at,..}|Effect::Call{at,..}|Effect::Read{at,..}=>*at,
+            Effect::Field{..}=>return false,
+        };
+        calls.function_body(record.owner.0,record.owner.1,None)
+            .and_then(|callee|callee.structure.checked_types.expressions.get(&at))
+            .is_some_and(|ty|is_integer_type(ty)||*ty==ScalarType::Bool)
+    })
+}
+
 pub(super) fn plan_readonly_value_call(project: &ScalarProject, calls: &ProjectCallSiteResults, target: PreparedCallable)
     -> Option<ReadonlyValuePlan> {
     plan_readonly_value_call_mode(project,calls,target,true)

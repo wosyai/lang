@@ -31,6 +31,8 @@ mod return_congruence;
 #[cfg(feature = "internal-checker")]
 mod source_call_census;
 #[cfg(feature = "internal-checker")]
+mod source_cell_census;
+#[cfg(feature = "internal-checker")]
 #[cfg_attr(not(test), allow(dead_code))]
 mod ordered_float_prefix;
 #[cfg(feature = "internal-checker")]
@@ -13084,6 +13086,7 @@ fn prove_typed_local_roots(
                 .or_else(|| envelopes.close_guarded_formals((module,item)))
                 .or_else(|| return_congruence::requirements_from_completed_readonly_calls(
                     project,calls,(module,item),body))
+                .or_else(|| source_cell_census::prove_closed_integer_cache(owner,(module,item),body))
                 // A proof that starts with arbitrary typed state is
                 // sufficient for a source root too. This supplies no
                 // startup facts and never selects a failed trial as proof.
@@ -22917,6 +22920,251 @@ i32(i32) transform=fn(x) { x };
                 vec![(wosy_syntax::SourceSpan::new(source.clone(),ByteSpan::new(41777,41933)),true)]);
             assert_eq!(current,before);
             eprintln!("Pocket active edit {target_layout:?}: actual mesh reread the edit and reached the authored requirement; host and external return unresolved");
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    fn closed_source_cache_reuses_the_actual_cold_relation_across_all_authored_arrivals() {
+        let id=source("src/main.w","closed-actual-cache-induction");
+        let canonical=r#"%%start
+            i32 seed=7;
+            i32[2] blank=[0,0];
+            i32[2] key=blank;
+            i32[2] seed_key=blank;
+            i32[2] values=blank;
+            unit(i32) change_seed=fn(next){seed=next;};
+            i32(i32) data=fn(x){x+seed};
+            i32(i32,u64) lookup=fn(x,cell){
+                if (key[cell]!=x || seed_key[cell]!=seed) {
+                    key[cell]=x;
+                    seed_key[cell]=seed;
+                    values[cell]=data(x);
+                };
+                core.require(values[cell]==data(x),{.stdout="";.stderr="typed cache invariant";.code=93;.files=[];});
+                values[cell]
+            };
+            i32(i32) driver=fn(x){lookup(x,1)};
+        %%end"#;
+        let cases=[
+            (canonical.to_owned(),true),
+            (canonical.replace("values=blank","values=[0,1]"),false),
+            (canonical.replace("lookup(x,1)","lookup(x,2)"),false),
+            (canonical.replace("lookup(x,1)","if(x<x){lookup(x,1)}else{0}"),false),
+            (canonical.replace("%%end","i32(i32,u64) other=fn(x,cell){lookup(x,cell)}; %%end"),false),
+            (canonical.replace("seed_key[cell]!=seed","seed_key[cell]!=0"),false),
+            (canonical.replace("values[cell]=data(x);","values[cell]=data(x); seed=seed+1;"),false),
+            (canonical.replace("i32 seed=7;","i32 seed=7; i32[1] sentinel=[0];")
+                .replace("values[cell]=data(x);","values[cell]=data(x); sentinel[cell]=0;"),false),
+        ];
+        for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+            for (text,expected) in &cases {
+                let prepared=prepare_checker_project(vec![(declarations(&id,text),Vec::new())],
+                    vec![id.clone()],ScalarPreparationInputs {target_layout}).unwrap();
+                let (p,calls)=prepared.parts();
+                let target=(0,p.modules[0].items.iter().position(|item|
+                    matches!(item,ScalarItem::Function(f) if f.name=="lookup")).unwrap());
+                let body=calls.function_body(0,target.1,None).unwrap();
+                let result=source_cell_census::prove_closed_integer_cache(&prepared,target,body);
+                assert_eq!(result.is_some(),*expected,"{text}");
+            }
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    #[ignore = "requires pinned full Pocket engine and typed startup data"]
+    fn pinned_pocket_only_has_the_checked_paired_cache_writers_on_original_cells() {
+        use source_cell_census::{authored_function_uses,cache_miss_guard_keys,immutable_selector_formals,
+            single_cell_store_value,seal_normal_cache_store_relation,original_cache_relation_demand,
+            AccessKind,CacheKeyTerm,CacheMissKey};
+        use super::super::reference::{OccurrenceEdge,OccurrenceNode,OccurrenceParent,PlainNameIdentity};
+        use wosy_syntax::SourceSpan;
+        let filename=std::env::var_os("WOSY_TEST_PINNED_POCKET_ENGINE").unwrap();
+        let canonical=std::fs::read_to_string(filename).unwrap();
+        let needle="cache_height[iz][ix] = archipelago_height(x, z);";
+        let swapped=canonical.replacen(needle,"cache_height[ix][iz] = archipelago_height(x, z);",1);
+        let broad=canonical.replacen(needle,"cache_height = cache_x;",1);
+        assert_ne!(canonical,swapped);
+        assert_ne!(canonical,broad);
+        let stale_guard=canonical.replacen("cache_seed[iz][ix] != world_seed","cache_seed[iz][ix] != 0",1);
+        let wrong_key=canonical.replacen("cache_x[iz][ix] = x;","cache_x[iz][ix] = z;",1);
+        let extra_effect=canonical.replacen(needle,
+            &format!("{needle}\n world_seed=world_seed+1;"),1);
+        let wrong_demand=canonical.replacen("core.require(cache_height[iz][ix]==archipelago_height(x, z),",
+            "core.require(cache_height[iz][ix]==archipelago_height(z, x),",1);
+        for text in [&stale_guard,&wrong_key,&extra_effect,&wrong_demand] {assert_ne!(canonical,*text);}
+
+        let identity=source("src/engine.w","pinned-pocket-checked-cache-writers");
+        for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+            for (text,control) in [(&canonical,0),(&swapped,1),(&broad,2),
+                (&stale_guard,3),(&wrong_key,4),(&extra_effect,5),(&wrong_demand,6)] {
+                let prepared=prepare_checker_project(vec![(declarations(&identity,text),Vec::new())],
+                    vec![identity.clone()],ScalarPreparationInputs {target_layout}).unwrap();
+                let (project,calls)=prepared.parts();
+                let module=&project.modules[0];
+                let f=|name| (0,module.items.iter().position(|item|
+                    matches!(item,ScalarItem::Function(f) if f.name==name)).unwrap());
+                let names=["cache_x","cache_z","cache_seed","cache_height"];
+                let roots=names.map(|name| SourceSpan::new(module.source.clone(),
+                    module.items.iter().find_map(|item|match item{
+                        ScalarItem::Binding(binding) if binding.name==name=>Some(binding.name_span),
+                        _=>None,
+                    }).unwrap()));
+                let uses=authored_function_uses(project,calls,&roots.iter().cloned().collect()).unwrap();
+                let mut ordered_writes=Vec::new();
+                let mut key_writes=Vec::new();
+                let mut value_write=None;
+                let seed_decl=SourceSpan::new(module.source.clone(),module.items.iter().find_map(|item|match item {
+                    ScalarItem::Binding(binding) if binding.name=="world_seed"=>Some(binding.name_span),
+                    _=>None,
+                }).unwrap());
+                for (name,root) in names.into_iter().zip(&roots) {
+                    let writes=uses.iter().filter(|a|a.root==*root && matches!(a.kind,AccessKind::Write{..}))
+                        .collect::<Vec<_>>();
+                    let opaque=uses.iter().filter(|a|a.root==*root && a.kind==AccessKind::Opaque).count();
+                    if control==2 && name=="cache_height" {
+                        assert!(opaque>0,"whole value replacement is no cell theorem");
+                        assert!(writes.is_empty());
+                        continue;
+                    }
+                    if control==2 && name=="cache_x" {assert!(opaque>0,"whole-value key read is not a cell");}
+                    else {assert_eq!(opaque,0);}
+                    let [write]=writes.as_slice() else {panic!("one typed writer of {name}");};
+                    if name=="cache_height" {value_write=Some(*write);}
+                    else {key_writes.push(*write);}
+                    assert_eq!(write.owner,f("sampled_height"));
+                    assert!(write.arms.is_empty());
+                    let body=calls.function_body(write.owner.0,write.owner.1,None).unwrap();
+                    let terms=immutable_selector_formals(body,&write.indices).unwrap();
+                    let expected=if control==1 && name=="cache_height" {[(3,16),(2,8)]}
+                        else {[(2,16),(3,8)]};
+                    assert_eq!(terms,expected);
+                    let (block,position,rhs)=single_cell_store_value(body,write).unwrap();
+                    ordered_writes.push((block,position));
+                    let formals=body.boundary.checker_parameter_bindings.as_ref().unwrap();
+                    match name {
+                        "cache_x"|"cache_z" => {
+                            let axis=usize::from(name=="cache_z" || control==4);
+                            assert_eq!(body.prepared_plain_name(rhs),Some(&PlainNameIdentity::Lexical(formals[axis].clone())));
+                        }
+                        "cache_seed"=>assert_eq!(body.prepared_plain_name(rhs),Some(&PlainNameIdentity::ModuleValue(seed_decl.clone()))),
+                        "cache_height"=>{
+                            let signature=body.checked_call_signatures.get(&rhs).unwrap();
+                            let callee=authenticate_prepared_direct_edge(project,calls,write.owner.0,body,rhs,signature).unwrap();
+                            assert_eq!(callee,f("archipelago_height"));
+                            let plan=ordered_float_prefix::plan_readonly_value_call(project,calls,callee).unwrap();
+                            assert_eq!(plan.reads,vec![(seed_decl.clone(),ScalarType::I32)]);
+                            for (axis,formal) in formals.iter().take(2).enumerate() {
+                                let OccurrenceNode::Expression(arg)=body.structure.edges[&(
+                                    OccurrenceParent::Expression(rhs),OccurrenceEdge::CallArgument(axis))] else {
+                                    panic!("checked authored return operand");
+                                };
+                                assert_eq!(body.prepared_plain_name(arg),Some(&PlainNameIdentity::Lexical(formal.clone())));
+                            }
+                        }
+                        _=>unreachable!(),
+                    }
+                }
+                let body=calls.function_body(0,f("sampled_height").1,None).unwrap();
+                let first=ordered_writes.first().unwrap().0;
+                assert!(ordered_writes.iter().all(|(block,_)|*block==first));
+                assert!(ordered_writes.windows(2).all(|pair|pair[0].1<pair[1].1));
+                let checked=cache_miss_guard_keys(body,first).unwrap();
+                assert_eq!(checked,vec![
+                    CacheMissKey{storage:roots[0].clone(),indices:vec![(2,16),(3,8)],ty:ScalarType::I32,
+                        expected:CacheKeyTerm::Formal(0)},
+                    CacheMissKey{storage:roots[1].clone(),indices:vec![(2,16),(3,8)],ty:ScalarType::I32,
+                        expected:CacheKeyTerm::Formal(1)},
+                    CacheMissKey{storage:roots[2].clone(),indices:vec![(2,16),(3,8)],ty:ScalarType::I32,
+                        expected:if control==3 {CacheKeyTerm::IntegerLiteral(0.into())}
+                            else {CacheKeyTerm::DirectStorage(seed_decl.clone())}},
+                ]);
+                let relation=value_write.and_then(|write|
+                    seal_normal_cache_store_relation(project,calls,write,&key_writes));
+                if control==0 || control==6 {
+                    let proof=relation.expect("all actual normal transitions store the same typed key/value relation");
+                    assert_eq!(proof.owner,f("sampled_height"));
+                    assert_eq!(proof.target,f("archipelago_height"));
+                    assert_eq!(proof.branch,first);
+                    assert_eq!(proof.indices,vec![(2,16),(3,8)]);
+                    assert_eq!(proof.keys,checked);
+                    assert_eq!(body.structure.checked_types.expressions.get(&proof.value_return_site),Some(&ScalarType::I32));
+                    let demand=original_cache_relation_demand(project,calls,value_write.unwrap(),&proof);
+                    if control==6 {
+                        assert!(demand.is_none(),"unchanged store is insufficient for a different demanded call");
+                    } else {
+                        let at=demand.expect("original requirement uses this stored value and same checked call");
+                        assert!(text[at.start as usize..at.end as usize].contains(
+                            "Pocket cached terrain height must match this seed and coordinate"));
+                    }
+                } else {
+                    assert!(relation.is_none(),"altered case {control} cannot establish original cache relation");
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    #[ignore = "requires independently pinned actual Flying Low engine"]
+    fn pinned_flight_score_and_gate_progress_share_the_typed_lane_of_every_writer() {
+        use source_cell_census::{authored_function_uses,immutable_selector_formals,single_cell_store_value,AccessKind};
+        use wosy_syntax::SourceSpan;
+        let root=std::path::PathBuf::from(std::env::var_os("WOSY_TEST_AUTHORED_GAME_PAIRS").unwrap()).join("authored/flight/src");
+        let sid=|path:&str|SourceIdentity::new("pinned".into(),"flight".into(),path.into(),"flight-typed-progress-writers".into());
+        let app=sid("engine.w");
+        let layout=sid("maps/layout.w");
+        let wright=sid("maps/wright.w");
+        let paris=sid("maps/paris.w");
+        let namespace=|alias:&str,target:&SourceIdentity|ScalarNamespaceBinding{
+            binding:alias.into(),target:target.clone(),span:ByteSpan::new(0,0)};
+        let component=|id:&SourceIdentity,deps:Vec<_>|{
+            let bytes=std::fs::read_to_string(root.join(&id.path)).unwrap();
+            (declarations(id,&bytes),deps)
+        };
+        for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+            let prepared=prepare_checker_project(vec![
+                component(&app,vec![namespace("layout",&layout),namespace("wright",&wright),namespace("paris",&paris)]),
+                component(&layout,vec![]),component(&wright,vec![namespace("layout",&layout)]),
+                component(&paris,vec![namespace("layout",&layout)]),
+            ],vec![layout.clone(),wright.clone(),paris.clone(),app.clone()],
+                ScalarPreparationInputs {target_layout}).unwrap();
+            let (project,calls)=prepared.parts();
+            let owner=project.modules.iter().position(|module|module.source==app).unwrap();
+            let module=&project.modules[owner];
+            let f=|name| (owner,module.items.iter().position(|item|
+                matches!(item,ScalarItem::Function(f) if f.name==name)).unwrap());
+            let names=["ring_score","next_gate"];
+            let roots=names.map(|name| SourceSpan::new(module.source.clone(),
+                module.items.iter().find_map(|item|match item{
+                    ScalarItem::Binding(binding) if binding.name==name=>Some(binding.name_span),_=>None,
+                }).unwrap()));
+            let uses=authored_function_uses(project,calls,&roots.iter().cloned().collect()).unwrap();
+            let score=f("score_gate");
+            let timeout=f("step_course");
+            let reset=f("reset_mission");
+            let mut paired=Vec::new();
+            for (name,root) in names.into_iter().zip(&roots) {
+                let mut writers=HashSet::new();
+                for access in uses.iter().filter(|a|a.root==*root) {
+                    assert_ne!(access.kind,AccessKind::Opaque);
+                    if !matches!(access.kind,AccessKind::Write{..}) {continue;}
+                    let owner=access.owner;
+                    assert!(access.arms.is_empty());
+                    let body=calls.function_body(owner.0,owner.1,None).unwrap();
+                    assert_eq!(immutable_selector_formals(body,&access.indices).unwrap(),vec![(usize::from(owner!=reset),3)]);
+                    let (block,item,rhs)=single_cell_store_value(body,access).unwrap();
+                    if owner==reset {assert_eq!(body.structure.prepared_range_literals.get(&rhs),Some(&BigInt::from(0)));}
+                    if owner==score {paired.push((block,item));}
+                    assert!(writers.insert(owner),"one write per source transition");
+                }
+                assert_eq!(writers,if name=="ring_score" {HashSet::from([score,reset])}
+                    else {HashSet::from([score,timeout,reset])});
+            }
+            let [score,next]=paired.as_slice() else {panic!("known source's paired score and progress update");};
+            assert_eq!(score.0,next.0);
+            assert_eq!(score.1+1,next.1,"no intervening source evaluation in this block");
         }
     }
 

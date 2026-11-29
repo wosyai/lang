@@ -764,6 +764,13 @@ impl<'a> PreparedEnvelopes<'a> {
         self.direct_edge_envelopes_with_unknown_places(owner,callee,input,false)
     }
 
+    pub(super) fn all_symbolic_arrival_edges(
+        &mut self,caller:PreparedCallable,callee:PreparedCallable,
+    )->Option<Vec<IncomingRangeEdge>> {
+        let body=self.calls.function_body(caller.0,caller.1,None)?;
+        self.direct_arrival_edge_envelopes(caller,callee,&initial_inputs(body)?)
+    }
+
     pub(super) fn direct_arrival_edge_envelopes(
         &mut self, owner: PreparedCallable, callee: PreparedCallable, input: &Inputs,
     ) -> Option<Vec<IncomingRangeEdge>> {
