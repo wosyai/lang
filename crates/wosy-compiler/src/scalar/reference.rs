@@ -1959,77 +1959,35 @@ impl<'a> ReferenceFlowBuilder<'a> {
             unreachable!("only binary expressions use the binary evaluator");
         };
         let span = expression_span(expression);
-        let parent = OccurrenceParent::Expression(ordinal);
-        let calls = self.call_sites;
-        let mut checked_comparison = None;
-        let mut guarded_short_circuit = None;
-        if matches!(operator, BinaryOperator::And | BinaryOperator::Or) {
-            let region = &calls.short_circuits[&ordinal];
-            if let Some((owner, present_on_true)) = self.guarded_fallible_binding(left, region.left)? {
-                self.local_borrow = None;
-                let left_end = self.point(CfgPointKind::Evaluate(left.as_ref().clone()),
-                    expression_span(left), scope, BTreeSet::new());
-                self.aggregate_result.conditional_input_barriers.insert(left_end);
-                let branch = self.point(CfgPointKind::Branch { condition: left.as_ref().clone() },
-                    expression_span(left), scope, BTreeSet::new());
-                let incoming_checked = self.checked.clone();
-                self.expression(right, scope, region.right)?;
-                self.checked.extend(incoming_checked);
-                // Both paths meet at Boolean evaluation; provisional origins
-                // from the evaluated operand cannot stand for the bypass.
-                self.origins.clear();
-                guarded_short_circuit = Some((branch, region.left, owner, present_on_true));
-            } else {
-                self.expression(left, scope, region.left)?;
-                // Keep other historical scalar short circuits out of the
-                // exact aggregate branch/producer proof.
-                if let Some(left_end) = self.cursor {
-                    self.aggregate_result.conditional_input_barriers.insert(left_end);
-                }
-                self.expression(right, scope, region.right)?;
-            }
-        } else {
-            let left_ordinal = self.expression_ordinal(parent, OccurrenceEdge::BinaryLeft);
-            let right_ordinal = self.expression_ordinal(parent, OccurrenceEdge::BinaryRight);
-            self.expression(left, scope, left_ordinal)?;
-            let left_point = self.cursor.expect("evaluated left scalar operand");
-            self.expression(right, scope, right_ordinal)?;
-            if self.aggregate_facts.tracks_read_sources()
-                && matches!(operator, BinaryOperator::Equal | BinaryOperator::NotEqual)
-            {
-                let right_point = self.cursor.expect("evaluated right scalar operand");
-                for (view, ordinal, null) in [(left_point, left_ordinal, right_point), (right_point, right_ordinal, left_point)] {
-                    if self.aggregate_facts.raw_nulls.contains(&null)
-                        && matches!(calls.structure.checked_types.expressions.get(&ordinal), Some(ScalarType::RawPointer(_)))
-                    {
-                        self.aggregate_facts.read_consumers.insert(view);
-                    }
-                }
-            }
-            if calls.call_occurrences.len() == 2
-                && self.aggregate_facts.passive_checked_comparisons.len() < 3
-                && matches!(self.proof_points.backing_descriptor_install, ScalarDescriptorCandidates::One(..))
-                && matches!(operator, BinaryOperator::Equal | BinaryOperator::NotEqual)
-            {
-                let right_point = self.cursor.expect("evaluated right scalar operand");
-                for (view, view_ordinal, null_expression, null_ordinal) in [
-                    (left_point, left_ordinal, right.as_ref(), right_ordinal),
-                    (right_point, right_ordinal, left.as_ref(), left_ordinal),
-                ] {
-                    if matches!(&self.cfg.points[view.0].kind, CfgPointKind::Read { .. })
-                        && matches!(calls.structure.checked_types.expressions.get(&view_ordinal),
-                            Some(ScalarType::CheckedReference { mutability: ScalarReferenceMutability::Shared, inner })
-                                if aggregate::ordinary_value(inner))
-                    {
-                        if let ScalarExpression::Name { span, .. } = null_expression {
-                            if matches!(self.prepared_name_identity(null_ordinal, *span)?, Some(PlainNameIdentity::Null)) {
-                                checked_comparison = Some((view, *operator == BinaryOperator::NotEqual));
-                            }
-                        }
-                    }
-                }
-            }
+        if !matches!(operator, BinaryOperator::And | BinaryOperator::Or) {
+            return self.evaluate_eager_binary_tree(expression, scope, ordinal);
         }
+        let calls = self.call_sites;
+        let region = &calls.short_circuits[&ordinal];
+        let guarded_short_circuit = if let Some((owner, present_on_true)) = self.guarded_fallible_binding(left, region.left)? {
+            self.local_borrow = None;
+            let left_end = self.point(CfgPointKind::Evaluate(left.as_ref().clone()),
+                expression_span(left), scope, BTreeSet::new());
+            self.aggregate_result.conditional_input_barriers.insert(left_end);
+            let branch = self.point(CfgPointKind::Branch { condition: left.as_ref().clone() },
+                expression_span(left), scope, BTreeSet::new());
+            let incoming_checked = self.checked.clone();
+            self.expression(right, scope, region.right)?;
+            self.checked.extend(incoming_checked);
+            // Both paths meet at Boolean evaluation; provisional origins
+            // from the evaluated operand cannot stand for the bypass.
+            self.origins.clear();
+            Some((branch, region.left, owner, present_on_true))
+        } else {
+            self.expression(left, scope, region.left)?;
+            // Keep other historical scalar short circuits out of the
+            // exact aggregate branch/producer proof.
+            if let Some(left_end) = self.cursor {
+                self.aggregate_result.conditional_input_barriers.insert(left_end);
+            }
+            self.expression(right, scope, region.right)?;
+            None
+        };
         let point = self.point(
             CfgPointKind::Evaluate(expression.clone()),
             span,
@@ -2052,10 +2010,103 @@ impl<'a> ReferenceFlowBuilder<'a> {
             }
             self.proof_points.record_guarded_allocation(branch, condition, binding, entries, present_on_true);
         }
+        Ok(ReferenceValue::Other)
+    }
+
+    fn evaluate_eager_binary_tree(
+        &mut self,
+        expression: &ScalarExpression,
+        scope: ReferenceScopeId,
+        root: OccurrenceOrdinal,
+    ) -> Result<ReferenceValue, ReferenceAnalysisError> {
+        enum Task<'a> {
+            Visit(&'a ScalarExpression, OccurrenceOrdinal),
+            ReadRight(&'a ScalarExpression, OccurrenceOrdinal),
+            Finish(&'a ScalarExpression, OccurrenceOrdinal, CfgPointId),
+        }
+        let mut work = vec![Task::Visit(expression, root)];
+        while let Some(next) = work.pop() {
+            match next {
+                Task::Visit(expression, ordinal) => {
+                    if let ScalarExpression::Binary { operator, left, .. } = expression {
+                        if !matches!(operator, BinaryOperator::And | BinaryOperator::Or) {
+                            let lhs = self.expression_ordinal(OccurrenceParent::Expression(ordinal), OccurrenceEdge::BinaryLeft);
+                            work.push(Task::ReadRight(expression, ordinal));
+                            work.push(Task::Visit(left, lhs));
+                            continue;
+                        }
+                    }
+                    self.expression(expression, scope, ordinal)?;
+                }
+                Task::ReadRight(expression, ordinal) => {
+                    let ScalarExpression::Binary { right, .. } = expression else { unreachable!() };
+                    let rhs = self.expression_ordinal(OccurrenceParent::Expression(ordinal), OccurrenceEdge::BinaryRight);
+                    work.push(Task::Finish(expression, ordinal, self.cursor.expect("evaluated left scalar operand")));
+                    work.push(Task::Visit(right, rhs));
+                }
+                Task::Finish(expression, ordinal, left_point) => {
+                    let point = self.finish_eager_binary(expression, scope, ordinal, left_point)?;
+                    // The outer expression wrapper will record the root;
+                    // each internal node replaces exactly one old wrapper.
+                    if self.capture_call_points && ordinal != root {
+                        self.proof_points.evaluations.insert(ordinal, point);
+                    }
+                }
+            }
+        }
+        Ok(ReferenceValue::Other)
+    }
+
+    fn finish_eager_binary(
+        &mut self, expression: &ScalarExpression, scope: ReferenceScopeId,
+        ordinal: OccurrenceOrdinal, left_point: CfgPointId,
+    ) -> Result<CfgPointId, ReferenceAnalysisError> {
+        let ScalarExpression::Binary { operator, left, right, .. } = expression else { unreachable!() };
+        let calls = self.call_sites;
+        let parent = OccurrenceParent::Expression(ordinal);
+        let left_ordinal = self.expression_ordinal(parent, OccurrenceEdge::BinaryLeft);
+        let right_ordinal = self.expression_ordinal(parent, OccurrenceEdge::BinaryRight);
+        let mut checked_comparison = None;
+        if self.aggregate_facts.tracks_read_sources()
+            && matches!(operator, BinaryOperator::Equal | BinaryOperator::NotEqual)
+        {
+            let right_point = self.cursor.expect("evaluated right scalar operand");
+            for (view, ordinal, null) in [(left_point, left_ordinal, right_point), (right_point, right_ordinal, left_point)] {
+                if self.aggregate_facts.raw_nulls.contains(&null)
+                    && matches!(calls.structure.checked_types.expressions.get(&ordinal), Some(ScalarType::RawPointer(_)))
+                {
+                    self.aggregate_facts.read_consumers.insert(view);
+                }
+            }
+        }
+        if calls.call_occurrences.len() == 2
+            && self.aggregate_facts.passive_checked_comparisons.len() < 3
+            && matches!(self.proof_points.backing_descriptor_install, ScalarDescriptorCandidates::One(..))
+            && matches!(operator, BinaryOperator::Equal | BinaryOperator::NotEqual)
+        {
+            let right_point = self.cursor.expect("evaluated right scalar operand");
+            for (view, view_ordinal, null_expression, null_ordinal) in [
+                (left_point, left_ordinal, right.as_ref(), right_ordinal),
+                (right_point, right_ordinal, left.as_ref(), left_ordinal),
+            ] {
+                if matches!(&self.cfg.points[view.0].kind, CfgPointKind::Read { .. })
+                    && matches!(calls.structure.checked_types.expressions.get(&view_ordinal),
+                        Some(ScalarType::CheckedReference { mutability: ScalarReferenceMutability::Shared, inner })
+                            if aggregate::ordinary_value(inner))
+                {
+                    if let ScalarExpression::Name { span, .. } = null_expression {
+                        if matches!(self.prepared_name_identity(null_ordinal, *span)?, Some(PlainNameIdentity::Null)) {
+                            checked_comparison = Some((view, *operator == BinaryOperator::NotEqual));
+                        }
+                    }
+                }
+            }
+        }
+        let point = self.point(CfgPointKind::Evaluate(expression.clone()), expression_span(expression), scope, BTreeSet::new());
         if let Some(comparison) = checked_comparison {
             self.aggregate_facts.passive_checked_comparisons.insert(point, comparison);
         }
-        Ok(ReferenceValue::Other)
+        Ok(point)
     }
 
     fn evaluate_expression(
@@ -16066,15 +16117,9 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
         self.expression_at_with_initializer_statement(expression, names, types, parent, edge, false)
     }
 
-    fn expression_at_with_initializer_statement(
-        &mut self,
-        expression: &ScalarExpression,
-        names: &BTreeMap<String, WalkBinding>,
-        types: &BTreeMap<String, ScalarType>,
-        parent: OccurrenceParent,
-        edge: OccurrenceEdge,
-        initializer_statement: bool,
-    ) -> Result<OccurrenceOrdinal, ReferenceAnalysisError> {
+    fn enroll_expression(
+        &mut self, expression: &ScalarExpression, parent: OccurrenceParent, edge: OccurrenceEdge,
+    ) -> (OccurrenceOrdinal, bool) {
         let ordinal = self.record_occurrence(
             OccurrenceRole::Expression,
             expression_span(expression),
@@ -16107,6 +16152,70 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
             debug_assert_eq!(edge, OccurrenceEdge::UnaryOperand);
             self.structure.folded_expressions.insert(ordinal, folded);
         }
+        (ordinal, typed_callable)
+    }
+
+    fn binary_occurrences(
+        &mut self,
+        expression: &ScalarExpression,
+        names: &BTreeMap<String, WalkBinding>,
+        types: &BTreeMap<String, ScalarType>,
+        parent: OccurrenceParent,
+        edge: OccurrenceEdge,
+    ) -> Result<OccurrenceOrdinal, ReferenceAnalysisError> {
+        enum Task<'a> {
+            Visit(&'a ScalarExpression, OccurrenceParent, OccurrenceEdge),
+            Lazy(OccurrenceOrdinal, ByteSpan, bool),
+        }
+        let mut pending = vec![Task::Visit(expression, parent, edge)];
+        let mut root = None;
+        while let Some(task) = pending.pop() {
+            match task {
+                Task::Visit(expression, parent, edge) => {
+                    if let ScalarExpression::Binary { operator, left, right, .. } = expression {
+                        let (ordinal, _) = self.enroll_expression(expression, parent, edge);
+                        root.get_or_insert(ordinal);
+                        let parent = OccurrenceParent::Expression(ordinal);
+                        if matches!(operator, BinaryOperator::And | BinaryOperator::Or) {
+                            pending.push(Task::Lazy(ordinal, expression_span(expression), *operator == BinaryOperator::And));
+                        }
+                        pending.push(Task::Visit(right, parent, OccurrenceEdge::BinaryRight));
+                        pending.push(Task::Visit(left, parent, OccurrenceEdge::BinaryLeft));
+                    } else {
+                        self.expression_at(expression, names, types, parent, edge)?;
+                    }
+                }
+                Task::Lazy(ordinal, span, evaluate_right_when) => {
+                    let parent = OccurrenceParent::Expression(ordinal);
+                    let occurrence = |edge| match self.structure.edges.get(&(parent, edge)) {
+                        Some(OccurrenceNode::Expression(node)) => *node,
+                        _ => unreachable!("enrolled binary operand"),
+                    };
+                    let left = occurrence(OccurrenceEdge::BinaryLeft);
+                    let right = occurrence(OccurrenceEdge::BinaryRight);
+                    assert!(self.short_circuits.insert(ordinal, ShortCircuitRegion {
+                        span, left, right, evaluate_right_when,
+                        bypass: !evaluate_right_when, join: ordinal,
+                    }).is_none());
+                }
+            }
+        }
+        Ok(root.expect("binary occurrence traversal root"))
+    }
+
+    fn expression_at_with_initializer_statement(
+        &mut self,
+        expression: &ScalarExpression,
+        names: &BTreeMap<String, WalkBinding>,
+        types: &BTreeMap<String, ScalarType>,
+        parent: OccurrenceParent,
+        edge: OccurrenceEdge,
+        initializer_statement: bool,
+    ) -> Result<OccurrenceOrdinal, ReferenceAnalysisError> {
+        if matches!(expression, ScalarExpression::Binary { .. }) {
+            return self.binary_occurrences(expression, names, types, parent, edge);
+        }
+        let (ordinal, typed_callable) = self.enroll_expression(expression, parent, edge);
         if let (ScalarExpression::Name { name, .. }, PlainNameFacts::Prepared(identities)) =
             (expression, &mut self.plain_names)
         {
@@ -16675,34 +16784,8 @@ impl StructuralWalker<'_, '_> {
                     }
                 }
             }
-            ScalarExpression::Binary {
-                operator,
-                left,
-                right,
-                ..
-            } => {
-                let left =
-                    self.expression_at(left, names, types, parent, OccurrenceEdge::BinaryLeft)?;
-                let right =
-                    self.expression_at(right, names, types, parent, OccurrenceEdge::BinaryRight)?;
-                if matches!(operator, BinaryOperator::And | BinaryOperator::Or) {
-                    let evaluate_right_when = matches!(operator, BinaryOperator::And);
-                    assert!(self
-                        .short_circuits
-                        .insert(
-                            ordinal,
-                            ShortCircuitRegion {
-                                span: expression_span(expression),
-                                left,
-                                right,
-                                evaluate_right_when,
-                                bypass: !evaluate_right_when,
-                                join: ordinal,
-                            }
-                        )
-                        .is_none());
-                }
-            }
+            ScalarExpression::Binary { .. } =>
+                unreachable!("binary occurrences are enrolled before general expression children"),
             ScalarExpression::Unary { operand, .. } => {
                 self.expression(operand, names, types, parent, OccurrenceEdge::UnaryOperand)?
             }

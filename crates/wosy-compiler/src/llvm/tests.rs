@@ -22844,7 +22844,7 @@ define i64 @wosy_indexed_child_dynamic(i64 %rows, i64 %a, i64 %b, i64 %row, i64 
 
 #[test]
 fn projected_owner_proves_closed_typed_row_arithmetic_without_a_node_budget() {
-    let long_zero = format!("0{}", " + 0".repeat(40));
+    let long_zero = format!("0{}", " + 0".repeat(96));
     let text = format!("%%start
 struct Row {{ u64 marker; u64[] child; }}
 u64(u64,u64,u64,u64) run = fn(count,extent,sibling_len,index) {{
