@@ -1986,7 +1986,7 @@ fn emit_project_llvm<'a>(
         let projected = match (project_build, nodes.as_ref()) {
             (Some(build), Some(nodes)) if original && build.projected_owner_lowering_enabled()
                 && projected_owner::uses_ordinary_cleanup(aggregate) =>
-                aggregate.and_then(|body| body.projected_array_return.clone())
+                aggregate.and_then(|body| body.projected_array_return.as_ref().or(body.projected_checked_return.as_ref()).cloned())
                     .or_else(|| build.closed_projected_owner(ordinal, item, arm, nodes))
                     .filter(|plan| plan.elements.values().all(|element| {
                         memory::ordinary_scalar_storage(element) || matches!(element, ScalarType::Struct(id)
@@ -1995,7 +1995,7 @@ fn emit_project_llvm<'a>(
                     })),
             _ => None,
         };
-        if projected.is_none() && (aggregate.is_some_and(|body| body.projected_array_return.is_some())
+        if projected.is_none() && (aggregate.is_some_and(|body| body.projected_array_return.is_some() || body.projected_checked_return.is_some())
             || (original && project_build.is_some_and(|build| build.needs_projected_borrow_caller(ordinal, item, arm))))
         {
             return Err("prepared projected ownership cannot share an incompatible lowering route".into());
@@ -2647,13 +2647,11 @@ fn store_binding_outputs<'ctx, 'module>(
         };
         state.storage.insert(name.clone(), (slot, ty.clone()));
         transition_runtime_array_binding_initialization(state, name, ty, &binding.value)?;
-        transition_automatic_return_result_binding_initialization(
-            state,
-            name,
-            ty,
-            &binding.value,
-            position,
-        )?;
+        if !aggregate_transfer::capture_projected_checked_receiver(state, binding, position)? {
+            transition_automatic_return_result_binding_initialization(
+                state, name, ty, &binding.value, position,
+            )?;
+        }
     }
     projected_owner::finish_binding(context, state, binding)
 }

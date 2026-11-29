@@ -1172,6 +1172,36 @@ pub(super) fn capture_return<'ctx>(
     Ok(pair)
 }
 
+pub(super) fn capture_checked_return<'ctx>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, '_>, block: &ScalarBlock,
+    result: &EmitValue<'ctx>, outputs: &crate::ScalarOutputSequence,
+) -> Result<PointerValue<'ctx>, String> {
+    let nodes = state.body_call_nodes.ok_or("checked projected result lacks authored occurrences")?;
+    let mut frame = state.projected_owner.take().ok_or("checked projected result has no owner plan")?;
+    let returned = frame.plan.returning.as_ref().filter(|result| result.checked_reference)
+        .ok_or("missing checked projected result receipt")?;
+    let mut expressions = block.final_expressions();
+    let Some((expression @ ScalarExpression::CheckedAddress { place, .. }, _)) = expressions.next()
+        else { return Err("missing checked projected result expression".into()); };
+    let place = nodes.place_ordinal(place).ok_or("checked projected result lacks its typed place")?;
+    let access = frame.plan.accesses.get(&place).ok_or("checked projected result did not retain its extent")?;
+    let element = frame.plan.elements.get(&returned.field).ok_or("checked projected result lacks its type")?;
+    if frame.returned || expressions.next().is_some() || !nodes.is_root_block(block)
+        || nodes.expression_ordinal(expression) != Some(returned.ordinal)
+        || !frame.accesses.contains(&place) || access.owner != returned.owner || access.field != returned.field
+        || !matches!(outputs.outputs.as_slice(), [output] if matches!(&output.ty,
+            ScalarType::CheckedReference { inner, mutability: crate::scalar::ScalarReferenceMutability::Shared }
+                if inner.as_ref() == element))
+        || !matches!(result, EmitValue::Basic(BasicValueEnum::IntValue(_)))
+    { return Err("checked projected result changed its exact origin or output".into()); }
+    let pair = frame.fields.remove(&(returned.source.clone(), returned.field.clone()))
+        .ok_or("checked projected result lost its original backing slot")?.current(context, state)?;
+    if !pair.matches(state.target_layout, element) { return Err("checked projected result changed its storage domain".into()); }
+    frame.returned = true;
+    state.projected_owner = Some(frame);
+    Ok(pair.backing())
+}
+
 pub(super) fn release_root<'ctx>(
     context: &'ctx Context, state: &mut EmitState<'ctx, '_>, block: &ScalarBlock,
 ) -> Result<(), String> {

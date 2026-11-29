@@ -120,6 +120,10 @@ pub(super) struct AggregateEmitter<'ctx, 'plan> {
     checked_backing_base: Option<(PointerValue<'ctx>, String)>,
     checked_backing_arms: u8,
     checked_backing_pending: Option<PointerValue<'ctx>>,
+    projected_checked_pending: BTreeMap<usize, PointerValue<'ctx>>,
+    projected_checked_live: BTreeMap<usize, PointerValue<'ctx>>,
+    projected_checked_consumed: usize,
+    projected_checked_sent: bool,
     checked_backing_receiver: Option<PointerValue<'ctx>>,
     checked_backing_released: bool,
     checked_backing_forwarded: bool,
@@ -214,8 +218,8 @@ impl<'ctx, 'plan> AggregateEmitter<'ctx, 'plan> {
                 .ok_or_else(|| "missing aggregate formal input base".to_owned())?;
             Ok((slot, base.into_pointer_value()))
         }).collect::<Result<BTreeMap<_, _>, String>>()?;
-        let checked_backing_output = (plan.checked_backing_producer.is_some() || plan.checked_backing_wrapper.is_some())
-            .then(|| definition.get_nth_param(definition.count_params() - 1)
+        let checked_backing_output = (plan.checked_backing_producer.is_some() || plan.checked_backing_wrapper.is_some()
+            || plan.projected_checked_return.is_some()).then(|| definition.get_nth_param(definition.count_params() - 1)
             .ok_or_else(|| "missing private checked backing output".to_owned())
             .map(|value| value.into_pointer_value())).transpose()?;
         let failure_site = plan.local_array_failure.filter(|_| {
@@ -267,6 +271,10 @@ impl<'ctx, 'plan> AggregateEmitter<'ctx, 'plan> {
             checked_backing_base: None,
             checked_backing_arms: 0,
             checked_backing_pending: None,
+            projected_checked_pending: BTreeMap::new(),
+            projected_checked_live: BTreeMap::new(),
+            projected_checked_consumed: 0,
+            projected_checked_sent: false,
             checked_backing_receiver: None,
             checked_backing_released: false,
             checked_backing_forwarded: false,
@@ -292,7 +300,8 @@ pub(super) fn fixed_view_result_destination<'ctx>(state: &EmitState<'ctx, '_>) -
 
 pub(super) fn linkage(plan: Option<&ClosedBody>) -> Option<Linkage> {
     plan.filter(|body| body.fixed_view_backing.is_some() || body.fallible_allocation_leaf || body.fallible_allocation_relay || body.returning.is_some() || !body.inputs.is_empty() || body.checked_backing_producer.is_some()
-        || body.checked_backing_wrapper.is_some() || body.ordinary_result || body.array_descriptor_return || body.array_descriptor_identity || body.grouped_owning_extent.is_some() || body.borrowed_extent_observer.is_some() || body.borrowed_extent_forward.is_some() || body.private_runtime_access_formal.is_some())
+        || body.checked_backing_wrapper.is_some() || body.projected_checked_return.is_some()
+        || body.ordinary_result || body.array_descriptor_return || body.array_descriptor_identity || body.grouped_owning_extent.is_some() || body.borrowed_extent_observer.is_some() || body.borrowed_extent_forward.is_some() || body.private_runtime_access_formal.is_some())
         .map(|_| Linkage::Internal)
 }
 
@@ -1049,7 +1058,7 @@ pub(super) fn definition_type<'ctx>(
     }
     if plan.and_then(|body| body.returning).is_none() {
         if !plan.is_some_and(|body| !body.inputs.is_empty() || body.checked_backing_producer.is_some()
-            || body.checked_backing_wrapper.is_some()) {
+            || body.checked_backing_wrapper.is_some() || body.projected_checked_return.is_some()) {
             return definition_function_type(context, function, cfg, layout, inline_results, layouts);
         }
         let original = legacy_definition_function_type(context, function, cfg, layout)?;
@@ -1057,7 +1066,7 @@ pub(super) fn definition_type<'ctx>(
             .collect::<Vec<BasicMetadataTypeEnum<'ctx>>>();
         let sidecars = plan.map_or(0, |body| body.inputs.len())
             + usize::from(plan.is_some_and(|body| body.checked_backing_producer.is_some()
-                || body.checked_backing_wrapper.is_some()));
+                || body.checked_backing_wrapper.is_some() || body.projected_checked_return.is_some()));
         let sidecar = BasicMetadataTypeEnum::from(context.ptr_type(AddressSpace::default()));
         parameters.extend(std::iter::repeat_n(sidecar, sidecars));
         return Ok(match original.get_return_type() {
@@ -2013,8 +2022,9 @@ pub(super) fn emit_call<'ctx, 'module>(
         return emit_multiple_owner_call(context, state, expression, arguments, project, ordinal).map(Some);
     }
     let forwards = aggregate.plan.checked_backing_wrapper == Some(ordinal);
-    if forwards || aggregate.plan.checked_backing_consumer.is_some_and(|(_, call)| ordinal == call) {
-        return emit_checked_backing_call(context, state, expression, arguments, project, forwards).map(Some);
+    let projected = aggregate.plan.projected_checked_receivers.contains_key(&ordinal).then_some(ordinal);
+    if forwards || projected.is_some() || aggregate.plan.checked_backing_consumer.is_some_and(|(_, call)| ordinal == call) {
+        return emit_checked_backing_call(context, state, expression, arguments, project, forwards, projected).map(Some);
     }
     if let Some(value) = try_emit_witnessed_ordinary_call(context, state, expression, arguments, project, ordinal)? {
         return Ok(Some(value));
@@ -2057,6 +2067,7 @@ fn emit_checked_backing_call<'ctx, 'module>(
     arguments: &[ScalarExpression],
     project: Option<(&ScalarModule, &[&ScalarModule])>,
     forwards: bool,
+    projected: Option<usize>,
 ) -> Result<EmitValue<'ctx>, String> {
     let symbol = state.direct_aggregate_symbol(expression, None)?;
     let function = *state.functions.get(symbol).ok_or_else(|| "missing checked backing definition".to_owned())?;
@@ -2093,7 +2104,11 @@ fn emit_checked_backing_call<'ctx, 'module>(
         }
     } else {
         let base = state.builder.build_load(pointer, slot, "checked_backing_base").map_err(builder_error)?.into_pointer_value();
-        if aggregate.checked_backing_pending.replace(base).is_some() {
+        if let Some(call) = projected {
+            if aggregate.projected_checked_pending.insert(call, base).is_some() {
+                return Err("duplicate pending checked projected backing".into());
+            }
+        } else if aggregate.checked_backing_pending.replace(base).is_some() {
             return Err("overlapping private checked backing receipts".into());
         }
     }
@@ -2131,11 +2146,37 @@ pub(super) fn publish_checked_backing_arm<'ctx>(
     Ok(())
 }
 
+pub(super) fn capture_projected_checked_receiver(
+    state: &mut EmitState<'_, '_>, binding: &ScalarBinding, position: usize,
+) -> Result<bool, String> {
+    let Some(aggregate) = &mut state.aggregate else { return Ok(false); };
+    let Some(nodes) = state.body_call_nodes else { return Ok(false); };
+    let Some(call) = nodes.expression_ordinal(&binding.value) else { return Ok(false); };
+    let Some(expected) = aggregate.plan.projected_checked_receivers.get(&call) else { return Ok(false); };
+    if position != 0 || binding.receivers.len() != 1 || nodes.binding_position(binding).as_ref() != Some(expected)
+        || !matches!(binding.value, ScalarExpression::Call { .. })
+        || !matches!(binding.declared_type, ScalarType::CheckedReference { mutability: crate::scalar::ScalarReferenceMutability::Shared, .. })
+    { return Err("checked projected backing receiver changed its lexical binding".into()); }
+    let backing = aggregate.projected_checked_pending.remove(&call).ok_or("missing checked projected backing")?;
+    if aggregate.projected_checked_live.insert(call, backing).is_some() {
+        return Err("duplicate checked projected backing receiver".into());
+    }
+    Ok(true)
+}
+
 pub(super) fn release_checked_backing<'ctx>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, '_>,
 ) -> Result<(), String> {
     let Some(aggregate) = &mut state.aggregate else { return Ok(()) };
+    if !aggregate.projected_checked_live.is_empty() {
+        declare_core_runtime(context, state.module);
+        let free = state.module.get_function(CORE_FREE_SYMBOL).ok_or("missing checked projected backing runtime free")?;
+        for (_, base) in std::mem::take(&mut aggregate.projected_checked_live).into_iter().rev() {
+            state.builder.build_call(free, &[base.into()], "checked_projected_release").map_err(builder_error)?;
+            aggregate.projected_checked_consumed += 1;
+        }
+    }
     if aggregate.plan.checked_backing_consumer.is_none() {
         return Ok(());
     }
@@ -2791,6 +2832,16 @@ pub(super) fn commit_return<'ctx>(
     result: &EmitValue<'ctx>,
     outputs: &crate::ScalarOutputSequence,
 ) -> Result<(), String> {
+    if state.aggregate.as_ref().is_some_and(|frame| frame.plan.projected_checked_return.is_some()) {
+        let backing = super::projected_owner::capture_checked_return(context, state, block, result, outputs)?;
+        let frame = state.aggregate.as_mut().expect("checked projected return");
+        let output = frame.checked_backing_output.ok_or("missing checked projected return ABI slot")?;
+        if std::mem::replace(&mut frame.projected_checked_sent, true) {
+            return Err("duplicate checked projected return".into());
+        }
+        state.builder.build_store(output, backing).map_err(builder_error)?;
+        return Ok(());
+    }
     if state.aggregate.as_ref().is_some_and(|frame| frame.plan.projected_array_return.is_some()) {
         let pair = super::projected_owner::capture_return(context, state, block, result, outputs)?;
         let descriptor = array_descriptor_type(context);
@@ -3079,6 +3130,12 @@ pub(super) fn finish_return<'ctx>(
         && (!aggregate.failure_arm_visited || aggregate.failure_allocation.is_some())
     {
         return Err("unconsumed local array failure allocation".into());
+    }
+    if aggregate.plan.projected_checked_return.is_some() != aggregate.projected_checked_sent
+        || !aggregate.projected_checked_pending.is_empty() || !aggregate.projected_checked_live.is_empty()
+        || aggregate.projected_checked_consumed != aggregate.plan.projected_checked_receivers.len()
+    {
+        return Err("incomplete checked projected return transfer or release".into());
     }
     if aggregate.plan.checked_backing_wrapper.is_some() && !aggregate.checked_backing_forwarded {
         return Err("missing private checked backing forwarding".into());

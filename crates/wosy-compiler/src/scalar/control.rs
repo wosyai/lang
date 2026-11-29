@@ -71,6 +71,8 @@ pub(crate) struct CallablePointFacts {
     pub(super) projected_array_inputs: HashMap<super::CfgPointId, Vec<ProjectedArrayInput>>,
     pub(super) detached_projected_arrays: HashMap<super::ReferenceBindingId, (super::ReferenceBindingId, ScalarStructFieldId)>,
     pub(super) projected_array_accesses: HashMap<super::CfgPointId, ProjectedArrayAccess>,
+    pub(super) projected_checked_result_addresses:
+        HashMap<super::CfgPointId, (OccurrenceOrdinal, super::ReferenceOriginId)>,
     pub(super) indexed_owner_releases: HashMap<super::CfgPointId, IndexedOwnerRelease>,
     pub(super) indexed_owner_root_releases: HashMap<super::CfgPointId, IndexedOwnerRootRelease>,
     pub(super) deferred_indexed_owner_releases: Vec<(super::CfgPointId, bool)>,

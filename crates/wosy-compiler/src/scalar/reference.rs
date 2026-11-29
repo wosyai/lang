@@ -3722,6 +3722,19 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         scope,
                         BTreeSet::from([id]),
                     );
+                    if parent_id.is_none() && *mutability == ScalarReferenceMutability::Shared
+                        && self.call_sites.structure.blocks.get(self.call_sites.structure.root.0)
+                            .is_some_and(|root| {
+                                let mut outputs = root.final_outputs();
+                                outputs.next().is_some_and(|output| output.output == 0 && output.expression == ordinal)
+                                    && outputs.next().is_none()
+                            })
+                    {
+                        self.record_projected_array_access(borrow, place_ordinal, None);
+                        if self.proof_points.projected_array_accesses.contains_key(&borrow) {
+                            self.proof_points.projected_checked_result_addresses.insert(borrow, (ordinal, id));
+                        }
+                    }
                     let mut indexed_field = proof_place.as_ref();
                     let named_indexed_field = loop {
                         let ScalarPlace::Field { base, .. } = indexed_field else { break false; };
@@ -4322,6 +4335,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
         // only after entering capture; no second projection tree is built.
         let place = match (&self.cfg.points[point.0].kind, store_rhs) {
             (CfgPointKind::ReadPlace { place, pointer_point: None, .. }, None) => place,
+            (CfgPointKind::Borrow { place, loan }, None) if loan.origin_place == *place && loan.parent.is_none()
+                && matches!(place.place, ScalarPlace::Index { .. }) => &place.place,
             (CfgPointKind::Assign { target, rhs_point, .. }, Some(rhs)) if *rhs_point == rhs => &target.place,
             _ => return,
         };
@@ -21184,6 +21199,37 @@ unit(bool,u64,u64) inspect = fn(replace, first, second) {
             }, index: field.index };
             assert!(query.incoming(join.id, owner, &[foreign]).is_none());
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn returning_checked_element_has_a_closed_projected_backing_owner() {
+    let source = SourceIdentity::new("project".into(), "package".into(), "src/projected-return-reference.w".into(), "r1".into());
+    let text = include_str!("../../tests/fixtures/projected-owner-returned-reference.w");
+    for target_layout in [super::ScalarTargetLayout::NATIVE64, super::ScalarTargetLayout::WASM32] {
+        let parsed = crate::parse_source(source.clone(), text.to_owned(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = crate::prepare_scalar_project_with_access(
+            vec![(super::derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
+            vec![source.clone()], super::ScalarPreparationInputs { target_layout },
+            Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+        ).unwrap_or_else(|failure| panic!("{:?}", failure.diagnostics));
+        let checked = super::analyze_scalar_build(&prepared);
+        assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
+        let item = prepared.project().modules[0].items.iter().position(|item|
+            matches!(item, ScalarItem::Function(function) if function.name == "_make")).unwrap();
+        let ScalarItem::Function(function) = &prepared.project().modules[0].items[item] else { unreachable!(); };
+        let nodes = checked.bind_original_project_body(0, item, function).unwrap();
+        let ordinal = nodes.expression_ordinal(function.body.final_expressions().next().unwrap().0).unwrap();
+        let results = checked.into_reference_results();
+        let query = results.projected_array_extents(0, item, None).unwrap();
+        let (issue, output, _, field) = query.checked_returned_backing(OccurrenceOrdinal(ordinal))
+            .expect("the exact fresh output points at the prepared interior checked address");
+        assert!(issue < output);
+        let lanes = crate::scalar::static_calls::projected_fields(prepared.project(), field).unwrap();
+        let plan = query.closed_checked_returned_owner(&lanes, OccurrenceOrdinal(ordinal)).expect("the original backing has a closed transfer");
+        assert!(plan.returning.unwrap().checked_reference && plan.releases.is_empty());
     }
 }
 

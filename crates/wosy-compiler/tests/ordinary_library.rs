@@ -4389,6 +4389,59 @@ beta_other:
 }
 
 #[test]
+fn checked_reference_return_keeps_the_original_projected_backing() {
+    let source_text = include_str!("fixtures/projected-owner-returned-reference.w");
+    let src = source("checked_projected_return", "src/main.w");
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_scalar_project_with_access(
+            vec![(declarations(&src, source_text), Vec::new())], vec![src.clone()],
+            ScalarPreparationInputs { target_layout },
+            Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+        ).unwrap_or_else(|failure| panic!("{:?}", failure.diagnostics));
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        let ir = emit_scalar_build_project_llvm(&build).unwrap_or_else(|error| panic!("{target_layout:?}: {error}"));
+        let context = Context::create();
+        let buffer = MemoryBuffer::create_from_memory_range_copy(ir.to_text().as_bytes(), "returned checked field backing");
+        let module = context.create_module_from_ir(buffer).unwrap();
+        module.verify().unwrap();
+        use inkwell::values::AnyValue;
+        let producer_name = function_with_suffix(&module, "_make");
+        let caller_name = function_with_suffix(&module, "observe");
+        let definition = module.get_function(&producer_name).unwrap();
+        assert_eq!(definition.get_linkage(), inkwell::module::Linkage::Internal);
+        let producer = definition.print_to_string().to_string();
+        let caller = module.get_function(&caller_name).unwrap().print_to_string().to_string();
+        assert_eq!(producer.matches("call ptr @__wosy_core_alloc(").count(), 1, "{producer}");
+        assert!(!producer.contains("call void @__wosy_core_free"), "{producer}");
+        assert_eq!(caller.matches("call void @__wosy_core_free").count(), 1, "{caller}");
+        assert!(caller.contains("call void @__wosy_core_free(ptr %checked_backing_base)"), "{caller}");
+        let layout = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+        if let Some(dir) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
+            let text = ir.to_text().replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
+            let adapter = format!(r#"
+define i64 @wosy_checked_projected_observe(i64 %count, i64 %index) {{
+    %value = call i64 @{caller_name}(i64 %count, i64 %index)
+    ret i64 %value
+}}
+"#);
+            std::fs::write(std::path::PathBuf::from(dir).join(format!("{layout}-projected-checked-return.ll")),
+                format!("{text}{adapter}")).unwrap();
+        }
+        let escaped = source_text.replace("u64(u64,u64) observe", "*u64(u64,u64) observe")
+            .replace("if (result == null) { 0 } else { *result }", "result");
+        let prepared = prepare_scalar_project_with_access(
+            vec![(declarations(&src, &escaped), Vec::new())], vec![src.clone()],
+            ScalarPreparationInputs { target_layout },
+            Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+        ).unwrap();
+        let rejected = analyze_scalar_build(&prepared);
+        assert!(emit_scalar_build_project_llvm(&rejected).is_err(),
+            "the closed read-only receiver must not be used for an unsealed escaping result");
+    }
+}
+
+#[test]
 fn mixed_result_direct_cross_module_receive_preserves_qualified_owner_identity() {
     let owner_text = r#"%%start
 struct Packet { *?u8 data; u64 length; }

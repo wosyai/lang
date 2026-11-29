@@ -96,6 +96,7 @@ pub(crate) struct EmittableProjectedReturn {
     pub(crate) source: ReferenceBindingId,
     pub(crate) field: ScalarStructFieldId,
     pub(crate) ordinal: usize,
+    pub(crate) checked_reference: bool,
     read: CfgPointId,
     moved: CfgPointId,
     output: CfgPointId,
@@ -425,6 +426,9 @@ impl<'a> ProjectedExtents<'a> {
         let target = match (&event.kind, authored.store_rhs) {
             (K::ReadPlace { candidates, pointer_point: None, reads_origin: false, .. }, None) =>
                 match candidates.as_slice() { [place] => place, _ => return None },
+            (K::Borrow { place, loan }, None)
+                if self.facts.projected_checked_result_addresses.contains_key(&point)
+                    && loan.origin_place == *place && loan.parent.is_none() => place,
             (K::Assign { target, rhs_point, .. }, Some(rhs)) if *rhs_point == rhs
                 && self.facts.installs.get(&authored.place) == Some(&FrozenInstall { rhs, install: point })
                 && self.installed.get(&point).copied().flatten().map(|(_, rhs)| rhs) == Some(rhs)
@@ -566,6 +570,33 @@ impl<'a> ProjectedExtents<'a> {
         self.closed_owners_with_return(lanes, borrows, None, None, &BTreeSet::new())
     }
 
+    // A reference returned into a projected array does not own the
+    // address as a standalone allocation. Identify the carrier and
+    // originating checked borrow before choosing any return ABI.
+    pub(in crate::scalar) fn checked_returned_backing(
+        &self, ordinal: OccurrenceOrdinal,
+    ) -> Option<(CfgPointId, CfgPointId, &ReferenceBindingId, &ScalarStructFieldId)> {
+        use CfgPointKind as K;
+        let &issue = self.facts.evaluations.get(&ordinal)?;
+        let &(expression, origin) = self.facts.projected_checked_result_addresses.get(&issue)?;
+        if expression != ordinal { return None; }
+        let access = self.checked_access_shape(issue)?;
+        let source = access.detached_from.as_ref().unwrap_or(&access.owner);
+        let issued = self.cfg.points.get(issue.0)?;
+        let [output] = issued.successors.as_slice() else { return None; };
+        let output = self.cfg.points.get(output.0)?;
+        if !matches!(output.kind, K::ReturnOutput { output: 0, value_point, checked: true } if value_point == issue)
+            || ![issued, output].iter().all(|point| point.possible_origins.as_ref()
+                .is_some_and(|origins| origins.len() == 1 && origins.contains(&origin)))
+        { return None; }
+        let K::Borrow { place, loan } = &issued.kind else { return None; };
+        if !matches!(self.cfg.facts.get(origin.0), Some(crate::scalar::ReferenceOrigin::Fresh { allocation, loan: recorded })
+            if loan == recorded && allocation.declaration_span == place.binding.declaration_span
+                && allocation.function_span == place.binding.function_span && allocation.source == place.binding.source)
+        { return None; }
+        Some((issue, output.id, source, &access.field))
+    }
+
     pub(in crate::scalar) fn detached_return_field(&self, ordinal: OccurrenceOrdinal) -> Option<&ScalarStructFieldId> {
         let &read = self.facts.evaluations.get(&ordinal)?;
         let CfgPointKind::Read { binding } = &self.cfg.points.get(read.0)?.kind else { return None; };
@@ -587,7 +618,20 @@ impl<'a> ProjectedExtents<'a> {
         { return None; }
         self.closed_owners_with_return(lanes, HashMap::new(), Some(EmittableProjectedReturn {
             owner: binding.clone(), source: source.clone(), field: field.clone(),
-            ordinal: ordinal.0, read, moved, output: *output,
+            ordinal: ordinal.0, checked_reference: false, read, moved, output: *output,
+        }), None, &BTreeSet::new())
+    }
+
+    pub(in crate::scalar) fn closed_checked_returned_owner(
+        &self, lanes: &BTreeMap<ScalarStructFieldId, ScalarType>, ordinal: OccurrenceOrdinal,
+    ) -> Option<ClosedProjectedOwner> {
+        let (read, output, owner, field) = self.checked_returned_backing(ordinal)?;
+        if !lanes.contains_key(field) || self.facts.projected_array_accesses.get(&read)?.detached_from.is_some() {
+            return None;
+        }
+        self.closed_owners_with_return(lanes, HashMap::new(), Some(EmittableProjectedReturn {
+            owner: owner.clone(), source: owner.clone(), field: field.clone(),
+            ordinal: ordinal.0, checked_reference: true, read, moved: output, output,
         }), None, &BTreeSet::new())
     }
 
@@ -795,6 +839,10 @@ impl<'a> ProjectedExtents<'a> {
             let access = self.checked_access_shape(point)?;
             if !lanes.contains_key(&access.field) { return None; }
             if access.store_rhs.is_some() { neutral.insert(point); }
+            if self.facts.projected_checked_result_addresses.contains_key(&point)
+                && (!returning.as_ref().is_some_and(|output| output.checked_reference && output.read == point)
+                    || !typed_effects.insert(point))
+            { return None; }
             if accesses.insert(access.place.0, EmittableProjectedAccess {
                 owner: access.owner.clone(), selector: access.index.0, field: access.field.clone(),
                 detached: access.detached_from.is_some(),
@@ -996,20 +1044,22 @@ impl<'a> ProjectedExtents<'a> {
             for &field in groups.get(structure)? {
                 let path = std::slice::from_ref(field);
                 if let Some(output) = returning.as_ref().filter(|output| &output.field == field && terminal == &output.source) {
-                    roots.push(Probe::Before(output.read, &output.owner, &[]));
-                    transfers.insert(output.moved);
+                    if !output.checked_reference {
+                        roots.push(Probe::Before(output.read, &output.owner, &[]));
+                        transfers.insert(output.moved);
+                    }
                 } else {
                     roots.push(Probe::Before(exit, terminal, path));
                     releases.push((terminal.clone(), field.clone()));
                 }
             }
         }
-        if returning.as_ref().is_some_and(|output| !transfers.contains(&output.moved)) { return None; }
+        if returning.as_ref().is_some_and(|output| !output.checked_reference && !transfers.contains(&output.moved)) { return None; }
         roots.sort_unstable();
         // Recovery belongs only to a standard birth that is itself
         // the unique backing feeding the outgoing pair. Other allocations
         // in this frame keep ordinary allocation and failure semantics.
-        let recovery_birth = returning.as_ref().and_then(|output| {
+        let recovery_birth = returning.as_ref().filter(|output| !output.checked_reference).and_then(|output| {
             let lineage = self.closed_lineage(vec![Probe::Before(output.read, &output.owner, &[])],
                 &neutral, &mut BTreeSet::new(), &mut BTreeSet::new())?;
             let mut births = lineage.values().flatten().filter(|transition|
@@ -1474,9 +1524,13 @@ impl<'a> ProjectedExtents<'a> {
                 // tree attached to the result needs its own return inventory.
                 let root = root_of(&live.aliases, &result.owner);
                 if !live.loans.is_empty() || !live.pending.is_empty() || live.transferred_result
-                    || live.children.contains_key(root) || live.nested_owners.contains(root)
-                    || !live.owners.remove(&(&result.owner, None))
-                    || live.vacant.remove(&(&result.source, Some(&result.field))) != Some(Some(&result.owner))
+                    || !live.indexed_loans.is_empty() || live.children.contains_key(root) || live.nested_owners.contains(root)
+                { return None; }
+                let lane = (&result.source, Some(&result.field));
+                if result.checked_reference {
+                    if live.carried.contains_key(&lane) || !live.owners.remove(&lane) { return None; }
+                } else if !live.owners.remove(&(&result.owner, None))
+                    || live.vacant.remove(&lane) != Some(Some(&result.owner))
                 { return None; }
                 live.transferred_result = true;
             }
