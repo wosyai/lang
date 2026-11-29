@@ -4638,6 +4638,23 @@ fn received_tree_can_read_on_the_branch_that_did_not_retire_its_backing() {
     verify_entire_indexed_tree_result(&child, "-branch-child-live");
 }
 
+#[test]
+fn received_tree_disjoins_competing_retirements_at_the_same_owned_slot() {
+    let original = include_str!("fixtures/projected-owner-returned-indexed-tree.w");
+    let root = original.replace("(*first)[index] + (*second)[0]", r#"
+    u64 result = (*first)[index] + (*second)[0];
+    if (index != 0) {
+        unsafe { core.free(&incoming); };
+    } else {
+        unsafe { core.free(&incoming); };
+    };
+    result
+"#);
+    verify_entire_indexed_tree_result(&root, "-alternative-root");
+    let child = root.replace("core.free(&incoming)", "core.free(&incoming[0].tips[1].payload)");
+    verify_entire_indexed_tree_result(&child, "-alternative-child");
+}
+
 fn verify_entire_indexed_tree_result(source_text: &str, qualifier: &str) {
     let src = source("projected_indexed_tree_return", "src/main.w");
     for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
@@ -4698,7 +4715,7 @@ fn verify_entire_indexed_tree_result(source_text: &str, qualifier: &str) {
                 assert_eq!(calls[0].get_operand(2).unwrap().value(), function.get_last_param(), "{ir}");
             }
         }
-        assert_eq!(caller.matches("call void @__wosy_core_free(").count(), match qualifier { "-multi" | "-early-conditional" | "-branch-root-live" => 8, "-early-child" | "-early-composed" | "-branch-child-live" => 5, "-early-subtree" => 7, _ => 4 }, "{caller}");
+        assert_eq!(caller.matches("call void @__wosy_core_free(").count(), match qualifier { "-multi" | "-early-conditional" | "-branch-root-live" => 8, "-early-child" | "-early-composed" | "-branch-child-live" => 5, "-early-subtree" => 7, "-alternative-root" => 12, "-alternative-child" => 6, _ => 4 }, "{caller}");
         if let Some(dir) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
             let layout = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
             let llvm = llvm.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
@@ -4722,6 +4739,11 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %index) {{
                 "-move" => source_text.replacen("first = &final_owner", "first = &incoming", 1),
                 "-early" | "-early-unread" => source_text.replace("unsafe { core.free(&incoming); };",
                     "unsafe { core.free(&incoming); core.free(&incoming); };"),
+                "-alternative-root" | "-alternative-child" => {
+                    let target = if qualifier == "-alternative-root" { "&incoming" } else { "&incoming[0].tips[1].payload" };
+                    source_text.replace("    result", &format!("    unsafe {{ core.free({target}); }};
+    result"))
+                },
                 "-branch-root-live" | "-branch-child-live" =>
                     source_text.replace("index + 20", "(*first)[index] + (*second)[0]"),
                 "-early-child" => source_text.replace("+ kept", "+ kept + (*second)[0]"),

@@ -836,21 +836,37 @@ impl<'a> ProjectedExtents<'a> {
                 }]).is_some()
             { return None; }
         }
+        let forward_graph = self.cfg.points.iter().all(|point| point.successors.iter().all(|next| *next > point.id));
         let mut mandatory = BTreeSet::new();
         if !self.facts.indexed_owner_root_releases.is_empty() || !self.facts.indexed_owner_releases.is_empty() {
             // In the forward authored graph, an edge skipping a point
             // witnesses an execution not taking that retirement.
+            if !forward_graph { return None; }
             let mut farthest = CfgPointId(0);
             for point in &self.cfg.points {
-                if point.successors.iter().any(|next| *next <= point.id)
-                    || (point.successors.is_empty() && point.id != self.cfg.points.last()?.id)
-                { return None; }
+                if point.successors.is_empty() && point.id != self.cfg.points.last()?.id { return None; }
                 if farthest <= point.id { mandatory.insert(point.id); }
                 if let Some(next) = point.successors.iter().max() { farthest = farthest.max(*next); }
             }
         }
+        // Reuse one traversal workspace. Retaining every retirement's
+        // full suffix would need quadratic memory on a long CFG.
+        let mut seen = std::collections::HashSet::new();
+        let mut pending = Vec::new();
+        let mut has_reachable = |start, last, finds: &mut dyn FnMut(CfgPointId) -> bool| -> bool {
+            seen.clear();
+            pending.clear();
+            pending.push(start);
+            while let Some(next) = pending.pop() {
+                if (forward_graph && next > last) || !seen.insert(next) { continue; }
+                if finds(next) { return true; }
+                pending.extend(self.cfg.points[next.0].successors.iter().copied());
+            }
+            false
+        };
         let mut indexed_root_releases = HashMap::new();
         let mut conditional_root_releases = BTreeSet::new();
+        let mut root_retirements = BTreeMap::<_, BTreeSet<_>>::new();
         let mut release_points = BTreeSet::new();
         let mut release_addresses = BTreeSet::new();
         for (&invocation, event) in &self.facts.indexed_owner_root_releases {
@@ -879,13 +895,14 @@ impl<'a> ProjectedExtents<'a> {
                 || !call_points.insert(invocation) || !release_addresses.insert(event.address)
                 || !release_points.insert(event.release) || !indexed_plain_releases.contains_key(&event.owner)
                 || *owner_start.get(&event.owner)? >= event.address
-                || owner_end.insert(&event.owner, event.address).is_some()
+                || owner_end.contains_key(&event.owner)
             { return None; }
             if mandatory.contains(&event.release) {
                 indexed_plain_releases.remove(&event.owner)?;
-            } else if !conditional_root_releases.insert(input.owner.clone()) {
-                return None;
+            } else {
+                conditional_root_releases.insert(input.owner.clone());
             }
+            root_retirements.entry(&event.owner).or_default().insert(event.address);
             let mut children = BTreeMap::new();
             for (slot, node) in input.shape.nodes.iter().enumerate() {
                 let parent = match node.parent {
@@ -902,6 +919,13 @@ impl<'a> ProjectedExtents<'a> {
                 place: event.place.0, mode: event.mode, children,
             }).is_some() { return None; }
         }
+        for retirements in root_retirements.values() {
+            for &start in retirements {
+                let &last = retirements.last()?;
+                if last > start && has_reachable(start, last, &mut |next| next != start && retirements.contains(&next))
+                { return None; }
+            }
+        }
         let mut routes = BTreeMap::new();
         for (&occurrence, input) in &received_trees {
             let mut paths = BTreeMap::new();
@@ -913,9 +937,9 @@ impl<'a> ProjectedExtents<'a> {
         let mut consumed = BTreeSet::new();
         let mut indexed_releases = HashMap::new();
         let mut indexed_release_points = BTreeSet::new();
-        let mut child_events = BTreeMap::new();
+        let mut child_events = BTreeMap::<_, BTreeSet<_>>::new();
         let mut child_effect_points = BTreeMap::new();
-        let mut retired_at = BTreeMap::new();
+        let mut retired_at = BTreeMap::<_, BTreeSet<_>>::new();
         for (&invocation, event) in &self.facts.indexed_owner_releases {
             let receipt = self.facts.indexed_owner_borrows.get(&event.address)?;
             let occurrence = *by_owner.get(&receipt.owner)?;
@@ -949,9 +973,12 @@ impl<'a> ProjectedExtents<'a> {
                 || owner_end.get(&receipt.owner).is_some_and(|end| *end <= event.address)
                 || !call_points.insert(invocation) || !release_addresses.insert(event.address)
                 || !consumed.insert(event.address) || !indexed_release_points.insert(event.release)
-                || child_events.insert((occurrence, slot), event.address).is_some()
                 || child_effect_points.insert(event.call.0, event.release).is_some()
             { return None; }
+            if root_retirements.get(&receipt.owner).is_some_and(|earlier| earlier.range(..event.address)
+                .any(|&start| has_reachable(start, event.address, &mut |next| next == event.address)))
+            { return None; }
+            child_events.entry((occurrence, slot)).or_default().insert(event.address);
             let identity = match parent {
                 Some(parent) => input.subtree_identity(parent)?,
                 None => input.owner.clone(),
@@ -965,9 +992,9 @@ impl<'a> ProjectedExtents<'a> {
                 descendants.insert((input.subtree_identity(parent)?, child.row.clone(), child.field.clone()), child.presence);
             }
             let key = (identity, node.row.clone(), node.field.clone());
-            if retired_at.insert(key.clone(), event.release).is_some()
-                || conditional_children.insert(key, IndexedChildPresence::Conditional).is_some()
-                || indexed_releases.insert(event.call.0, EmittableIndexedOwnerRelease {
+            retired_at.entry(key.clone()).or_default().insert(event.release);
+            conditional_children.insert(key, IndexedChildPresence::Conditional);
+            if indexed_releases.insert(event.call.0, EmittableIndexedOwnerRelease {
                     owner: receipt.owner.clone(), prefix: receipt.prefix.clone(), field: receipt.field.clone(),
                     element: receipt.element.clone(), row: receipt.row.clone(), address: receipt.address.0,
                     place: receipt.issuance.0, selector: receipt.selector.0, mode: receipt.mode, descendants,
@@ -982,12 +1009,16 @@ impl<'a> ProjectedExtents<'a> {
                 first = parent;
             }
         };
-        for (&(occurrence, slot), &address) in &child_events {
+        for (&(occurrence, slot), addresses) in &child_events {
             let input = received_trees.get(&occurrence)?;
-            let mut cursor = input.shape.nodes.get(slot)?.parent;
-            while let Some(parent) = cursor {
-                if child_events.get(&(occurrence, parent)).is_some_and(|earlier| *earlier <= address) { return None; }
-                cursor = input.shape.nodes.get(parent)?.parent;
+            for &address in addresses {
+                let mut cursor = Some(slot);
+                while let Some(ancestor) = cursor {
+                    if child_events.get(&(occurrence, ancestor)).is_some_and(|earlier| earlier.range(..address)
+                        .any(|&start| has_reachable(start, address, &mut |next| next == address)))
+                    { return None; }
+                    cursor = input.shape.nodes.get(ancestor)?.parent;
+                }
             }
         }
         // Explicit retirement of a descendant may precede retirement of
@@ -995,8 +1026,10 @@ impl<'a> ProjectedExtents<'a> {
         // but the previous event's exact flag now governs its custody.
         let presence_at = |inventory: &mut BTreeMap<IndexedChildKey, IndexedChildPresence>, at| {
             for (key, presence) in inventory {
-                let Some(&retired) = retired_at.get(key).filter(|point| **point < at) else { continue; };
-                *presence = if mandatory.contains(&retired) { IndexedChildPresence::Released }
+                let Some(retired) = retired_at.get(key) else { continue; };
+                let mut earlier = retired.range(..at).peekable();
+                if earlier.peek().is_none() { continue; }
+                *presence = if earlier.any(|point| mandatory.contains(point)) { IndexedChildPresence::Released }
                 else { IndexedChildPresence::Conditional };
             }
         };
@@ -1007,19 +1040,9 @@ impl<'a> ProjectedExtents<'a> {
             presence_at(&mut indexed_root_releases.get_mut(&event.call.0)?.children, event.release);
         }
         let loans = self.indexed_loans(&consumed, &HashMap::new())?;
-        let mut reached_by_end = HashMap::<CfgPointId, BTreeSet<CfgPointId>>::new();
         let mut crosses_end = |end, region: &BTreeSet<CfgPointId>| -> bool {
-            if region.last().is_none_or(|last| *last < end) { return false; }
-            let reached = reached_by_end.entry(end).or_insert_with(|| {
-                let mut seen = BTreeSet::new();
-                let mut pending = vec![end];
-                while let Some(next) = pending.pop() {
-                    if !seen.insert(next) { continue; }
-                    pending.extend(self.cfg.points[next.0].successors.iter().copied());
-                }
-                seen
-            });
-            !region.is_disjoint(reached)
+            region.last().is_some_and(|&last| (!forward_graph || last >= end)
+                && has_reachable(end, last, &mut |point| region.contains(&point)))
         };
         for (&issue, region) in &loans.region {
             let loan = loans.borrows.get(loans.issuances.get(&issue)?)?;
@@ -1033,9 +1056,9 @@ impl<'a> ProjectedExtents<'a> {
             }
             let &(slot, node) = paths.get(&(parent, &loan.row, &loan.field))?;
             if node.element != loan.element || node.presence != IndexedChildPresence::Live { return None; }
-            for (&(root, child), &retired) in &child_events {
+            for (&(root, child), retirements) in &child_events {
                 if root == occurrence && (overlaps(root, slot, child)? || overlaps(root, child, slot)?)
-                    && crosses_end(retired, region)
+                    && retirements.iter().any(|&retired| crosses_end(retired, region))
                 { return None; }
             }
         }
@@ -1046,6 +1069,7 @@ impl<'a> ProjectedExtents<'a> {
             let loan = loans.borrows.get(loans.issuances.get(&issue)?)?;
             if *owner_start.get(&loan.owner)? >= issue
                 || owner_end.get(&loan.owner).is_some_and(|end| crosses_end(*end, region))
+                || root_retirements.get(&loan.owner).is_some_and(|ends| ends.iter().any(|&end| crosses_end(end, region)))
             { return None; }
             for &point in region {
                 if point == issue { continue; }
