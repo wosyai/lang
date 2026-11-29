@@ -401,10 +401,6 @@ enum ExpressionReadMode {
     FixedCopyOwningArgument(ByteSpan, u64),
 }
 
-const MAX_JOINED_REBORROW_PARENTS: usize = 4;
-const MAX_JOINED_REBORROW_DESCENDANTS: usize = 4;
-const MAX_JOINED_REBORROW_ALIASES: usize = 8;
-
 pub(super) struct ReferenceFlowBuilder<'a> {
     capture_call_points: bool,
     capture_private_runtime_reads: bool,
@@ -3382,20 +3378,14 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                     }
                                 }
                             }
-                            let joined_mode = if !self.has_joined_root_reborrow {
-                                Some(ScalarReferenceMutability::Mutable)
-                            } else if self.proof_points.joined_reborrow_descendants.len() < MAX_JOINED_REBORROW_DESCENDANTS {
-                                Some(if self.joined_mutable_child.as_ref() == Some(&binding) {
-                                    ScalarReferenceMutability::Mutable
-                                } else {
-                                    ScalarReferenceMutability::Shared
-                                })
+                            let joined_mode = if !self.has_joined_root_reborrow || self.joined_mutable_child.as_ref() == Some(&binding) {
+                                ScalarReferenceMutability::Mutable
                             } else {
-                                None
+                                ScalarReferenceMutability::Shared
                             };
                             let joined_source = self.binding_types.get(&binding).is_some_and(|ty| {
                                 let ScalarType::CheckedReference { mutability: parent_mode, inner } = ty else { return false };
-                                if Some(*parent_mode) != joined_mode { return false; }
+                                if *parent_mode != joined_mode { return false; }
                                 if matches!(place, ScalarPlace::Dereference { .. }) {
                                     return aggregate::ordinary_value(inner);
                                 }
@@ -10724,7 +10714,6 @@ fn joined_root_reborrow_binding<'a>(
     let mut holders = HashMap::from([(child_binding, point.id)]);
     let mut descendants = BTreeMap::new();
     let mut returned_aliases = BTreeMap::new();
-    let mut alias_count = 0;
     let mut exclusive_descendant = false;
     let nested = point.scope != ReferenceScopeId(0);
     let mut nested_exit = None;
@@ -10781,12 +10770,11 @@ fn joined_root_reborrow_binding<'a>(
                 }
                 if let CfgPointKind::Bind { binding: alias } = &deref.kind {
                     if rest.scope != child.scope || writable || aliases.binary_search(&(deref.id, rest.id)).is_err()
-                        || alias == binding || holders.contains_key(alias) || alias_count == MAX_JOINED_REBORROW_ALIASES
+                        || alias == binding || holders.contains_key(alias)
                     {
                         return None;
                     }
                     holders.insert(alias, birth);
-                    alias_count += 1;
                     continue;
                 }
                 if !writable && return_calls.binary_search(&(deref.id, rest.id)).is_ok() {
@@ -10797,13 +10785,12 @@ fn joined_root_reborrow_binding<'a>(
                     if argument_points.as_slice() != [rest.id] || bound.scope != deref.scope
                         || !contains_loan_site(alias, bound) || alias == binding || holders.contains_key(alias)
                         || initializers.binary_search(&(*bind, deref.id)).is_err()
-                        || alias_count == MAX_JOINED_REBORROW_ALIASES
+
                     {
                         return None;
                     }
                     returned_aliases.insert(deref.id, (holder, rest.id));
                     holders.insert(alias, birth);
-                    alias_count += 1;
                     continue;
                 }
                 if writable
@@ -10863,7 +10850,8 @@ fn joined_root_reborrow_binding<'a>(
 struct JoinedLoanFamily<'a> {
     shape: JoinedReborrowShape<'a>,
     first_issuance: CfgPointId,
-    selected_parents: Vec<ReferenceOriginId>,
+    selected_parents: HashSet<ReferenceOriginId>,
+    parents_by_site: HashMap<ByteSpan, Vec<ReferenceOriginId>>,
 }
 
 impl JoinedLoanFamily<'_> {
@@ -10879,7 +10867,7 @@ impl JoinedLoanFamily<'_> {
         let mut current = loan;
         // Compare the current edge's exact loan chain with the authored
         // issuance chain; neither selected root's observation authorizes the other edge.
-        for _ in 0..=MAX_JOINED_REBORROW_DESCENDANTS {
+        loop {
             let site = points.get(issuance.0)?;
             let CfgPointKind::ReborrowThrough { mode, .. } = site.kind else { return None };
             if current.mode != mode || current.creation_span != site.source_span.range {
@@ -10888,16 +10876,17 @@ impl JoinedLoanFamily<'_> {
             let parent = current.parent.as_deref()?;
             if issuance == self.first_issuance {
                 let owner = &parent.origin_place;
-                return (self.selected_parents.iter().any(|id| matches!(facts.get(id.0),
+                return (self.parents_by_site.get(&parent.creation_span)?.iter().any(|id| matches!(facts.get(id.0),
                     Some(ReferenceOrigin::Fresh { loan, .. }) if loan == parent))
                     && !state.released.contains(&owner.binding) && !state.invalidated.contains(&owner.binding)
                     && !state.uninitialized.contains(&owner.binding) && !unavailable_place(state, owner))
                     .then_some(origin);
             }
-            issuance = self.shape.descendants.get(&issuance)?.0;
+            let previous = self.shape.descendants.get(&issuance)?.0;
+            if previous >= issuance { return None; }
+            issuance = previous;
             current = parent;
         }
-        None
     }
 }
 
@@ -10970,21 +10959,22 @@ fn checked_joined_reborrow_parents(
     binding: &ReferenceBindingId,
     requires_owned: bool,
     nested_exit: Option<&super::control::ScopeExitBindings>,
-) -> Option<Vec<ReferenceOriginId>> {
+) -> Option<HashSet<ReferenceOriginId>> {
     let minimum = if states.len() == 1 && matches!(&site.kind,
         CfgPointKind::ReborrowThrough { place: ScalarPlace::Index { base, .. }, .. }
             if direct_checked_field_base(base).is_some())
     { 1 } else { 2 };
-    if !(minimum..=MAX_JOINED_REBORROW_PARENTS).contains(&states.len()) {
+    if states.len() < minimum {
         return None;
     }
-    let mut selected = Vec::with_capacity(states.len());
-    let mut owners: Vec<&ReferencePlaceId> = Vec::with_capacity(states.len());
+    let mut selected = HashSet::new();
+    let mut owners: HashMap<&ReferenceBindingId, Vec<&ReferencePlaceId>> = HashMap::new();
+    let mut allocation_class = None;
     for state in states {
         let id = checked_joined_reborrow_parent(site, facts, allocations, pointer, state, binding)?;
         // Unrelated branches may keep exactly the same issued loan. This is
         // not equivalent to separate overlapping issuances from the same place.
-        if selected.contains(&id) {
+        if !selected.insert(id) {
             continue;
         }
         let ReferenceOrigin::Fresh { loan, .. } = &facts[id.0] else { return None };
@@ -10992,22 +10982,19 @@ fn checked_joined_reborrow_parents(
         let allocated = allocations.contains(&owner.binding);
         if (requires_owned || nested_exit.is_some()) && !allocated { return None; }
         if nested_exit.is_some_and(|exit| !exit.contains(&owner.binding)) { return None; }
-        if owners.iter().any(|prior| {
-            allocated != allocations.contains(&prior.binding)
-                || (allocated && prior.binding == owner.binding)
-                || reference_places_overlap(prior, owner)
-        }) {
+        if allocation_class.replace(allocated).is_some_and(|previous| previous != allocated) { return None; }
+        let same_binding = owners.entry(&owner.binding).or_default();
+        if (allocated && !same_binding.is_empty()) || same_binding.iter().any(|prior| reference_places_overlap(prior, owner)) {
             return None;
         }
-        selected.push(id);
-        owners.push(owner);
+        same_binding.push(owner);
     }
     if selected.len() < minimum {
         return None;
     }
     // Check exact same-scope lexical declarations with one shared prefix pass,
     // even if several disjoint alternatives belong to the same aggregate.
-    let mut undeclared: BTreeSet<_> = owners.iter().map(|owner| &owner.binding).collect();
+    let mut undeclared: BTreeSet<_> = owners.keys().copied().collect();
     for point in points.get(..pointer.0)? {
         if point.scope != site.scope {
             continue;
@@ -12254,7 +12241,7 @@ fn transfer_reference_facts(
                 reason: ReferenceAnalysisErrorReason::MissingRequiredDereferenceOrigin,
             });
         }
-        let joined_cardinality = (2..=MAX_JOINED_REBORROW_PARENTS).contains(&incoming_count)
+        let joined_cardinality = incoming_count >= 2
             || (incoming_count == 1 && matches!(&initial_point.kind,
                 CfgPointKind::ReborrowThrough { place: ScalarPlace::Index { base, .. }, .. }
                     if direct_checked_field_base(base).is_some()));
@@ -12285,7 +12272,14 @@ fn transfer_reference_facts(
                     if *mode == ScalarReferenceMutability::Shared
                         || direct_checked_field_base(joined_projection_field(place).0).is_some())
             {
-                joined_family = Some(JoinedLoanFamily { shape, first_issuance: id, selected_parents: parents.clone() });
+                let mut parents_by_site = HashMap::<_, Vec<_>>::new();
+                for &parent in parents {
+                    if let ReferenceOrigin::Fresh { loan, .. } = &cfg.facts[parent.0] {
+                        parents_by_site.entry(loan.creation_span).or_default().push(parent);
+                    }
+                }
+                joined_family = Some(JoinedLoanFamily { shape, first_issuance: id,
+                    selected_parents: parents.clone(), parents_by_site });
             }
         }
         let joined_call = joined_family.as_ref().and_then(|family| {
@@ -14527,11 +14521,9 @@ fn exact_joined_conditional_reader(
     ordinary_formal: Option<&ParameterSlot>,
     inner: &ScalarType,
     formal_name: &impl Fn(OccurrenceOrdinal, ByteSpan) -> bool,
-    mut remaining: usize,
 ) -> Option<()> {
     let mut pending = vec![(expression, ordinal)];
     while let Some((expression, ordinal)) = pending.pop() {
-        remaining = remaining.checked_sub(1)?;
         let ty = structure.checked_types.expressions.get(&ordinal)?;
         if ty != inner && *ty != ScalarType::Bool { return None; }
         let parent = OccurrenceParent::Expression(ordinal);
@@ -14654,7 +14646,7 @@ fn exact_ranked_scalar_reader_edge(
         return None;
     }
     exact_joined_conditional_reader(base, branch_output(OccurrenceEdge::ElseBranch)?,
-        structure, parameter, None, inner, formal_name, 2)?;
+        structure, parameter, None, inner, formal_name)?;
     Some(*declaration_span)
 }
 
@@ -14714,9 +14706,8 @@ impl SharedScalarReadEffect {
             && !descriptor && matches!(expression, ScalarExpression::If { .. })
             && calls.call_occurrences.is_empty()
         {
-            const MAX_CONDITIONAL_READER_NODES: usize = 32;
             exact_joined_conditional_reader(expression, output, structure, parameter, scalar,
-                inner, &formal_name, MAX_CONDITIONAL_READER_NODES)?;
+                inner, &formal_name)?;
             return Some(Self { parameter: parameter.ordinal, descriptor: false,
                 joined_only: true, bool_prefix: scalar.is_some(), returns_formal: false, staged_local_forward: false });
         }

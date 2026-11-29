@@ -661,8 +661,8 @@ impl Refinement {
     fn excludes_owner(&self, reaching: Reaching, conflicts: impl Fn(Loan) -> bool) -> bool {
         let Self::Branching { unions, .. } = self else { return false };
         let mut pending = vec![reaching];
-        // A chain of unions is represented once. Limit work per disputed
-        // candidate; an incomplete proof must not clear a conflict.
+        // Unions are appended after both arms. Visit a shared suffix once, and
+        // reject malformed edges rather than assuming they contain no conflict.
         let mut seen = HashSet::new();
         while let Some(reaching) = pending.pop() {
             match reaching {
@@ -671,8 +671,10 @@ impl Refinement {
                 Reaching::One(_) => {}
                 Reaching::Diverse(index) => {
                     if seen.insert(index) {
-                        if seen.len() > 64 { return false; }
                         let Some(arms) = unions.get(index) else { return false };
+                        if arms.iter().any(|arm| matches!(arm, Reaching::Diverse(child) if *child >= index)) {
+                            return false;
+                        }
                         pending.extend(arms);
                     }
                 }
@@ -1132,6 +1134,20 @@ impl Sealed {
 
 #[cfg(test)]
 pub(super) mod tests {
+    #[test]
+    fn branched_owner_exclusion_visits_all_unique_unions() {
+        use super::{CfgPointId, Loan, Reaching, Refinement};
+        let leaf = Loan { owner: 7, issued: CfgPointId(0), mutable: false };
+        let mut unions = vec![[Reaching::One(leaf), Reaching::Absent]];
+        for previous in 0..256 { unions.push([Reaching::Diverse(previous); 2]); }
+        let root = Reaching::Diverse(unions.len() - 1);
+        let facts = Refinement::Branching { events: vec![], unions };
+        assert!(facts.excludes_owner(root, |loan| loan.owner == 8));
+        assert!(!facts.excludes_owner(root, |loan| loan.owner == 7));
+        let malformed = Refinement::Branching { events: vec![], unions: vec![[Reaching::Diverse(0); 2]] };
+        assert!(!malformed.excludes_owner(Reaching::Diverse(0), |_| false));
+    }
+
     use super::*;
 
     thread_local! {

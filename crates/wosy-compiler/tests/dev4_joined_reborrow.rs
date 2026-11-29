@@ -471,7 +471,9 @@ if (inspect(true) != 7 || inspect(false) != 9) { core.system_panic(); };
         .replace("select_value(false, false) == 10",
             "select_value(false, false, true) == 10 && select_value(false, false, false) == 11");
     assert_ne!(above_cap, program);
-    check(&above_cap, Expected::NullParent);
+    check(&above_cap, Expected::Valid);
+    let absent_fifth = above_cap.replace("parent = &!fifth;", "fifth;");
+    check(&absent_fifth, Expected::NullParent);
 }
 
 #[test]
@@ -777,8 +779,8 @@ fn joined_child_alias_retains_its_origin_through_a_certified_reader() {
 }
 
 #[test]
-fn joined_child_alias_chain_is_bounded_with_no_fallback_authority() {
-    for (size, expected) in [(8, Expected::Valid), (9, Expected::Declined)] {
+fn joined_child_alias_chain_retains_its_exact_authority() {
+    for (size, expected) in [(8, Expected::Valid), (9, Expected::Valid), (18, Expected::Valid)] {
         let mut body = String::new();
         let mut from = "child".to_owned();
         for i in 0..size {
@@ -830,8 +832,8 @@ fn joined_loan_family_preserves_sibling_and_nested_alias_authority() {
 }
 
 #[test]
-fn joined_descendant_family_has_a_fixed_issuance_bound() {
-    for (size, expected) in [(4, Expected::Valid), (5, Expected::Declined)] {
+fn joined_descendant_family_follows_all_issuances() {
+    for (size, expected) in [(4, Expected::Valid), (5, Expected::Valid), (12, Expected::Valid)] {
         let mut body = String::new();
         let mut from = "child".to_owned();
         for i in 0..size {
@@ -1106,7 +1108,7 @@ fn joined_child_crosses_grounded_forward_reader_chain() {
 }
 
 #[test]
-fn joined_child_is_read_by_bounded_pure_conditional_callee() {
+fn joined_child_is_read_by_pure_conditional_callee() {
     let body = "if (*value == 7) { *value + 1 } else { *value + 2 }";
     let program = joined_with_pointer_read("u8 observed = pointer(child); first = 3;", body)
         .replace("    seen\n", "    if (first == 3) { if (choose) { if (observed == 8) { seen } else { 0 } } else { if (observed == 11) { seen } else { 0 } } } else { 0 }\n");
@@ -1119,14 +1121,13 @@ fn joined_child_is_read_by_bounded_pure_conditional_callee() {
     let opaque = program.replace("{ *value + 2 }", "{ u8 local = *value; local + 2 }");
     assert_ne!(opaque, program);
     check(&opaque, Expected::NullParent);
-    // 31 shallow arithmetic nodes plus the condition and other arm exceed
-    // the reader budget without producing a long linear expression.
-    let pair = "(1 + 1)";
+    // The larger expression preserves the value and all typed read effects.
+    let pair = "(0 + 0)";
     let four = format!("({pair} + {pair})");
     let eight = format!("({four} + {four})");
-    let above_cap = program.replace("*value + 2", &format!("({eight} + {eight})"));
+    let above_cap = program.replace("*value + 2", &format!("(*value + 2) + ({eight} + {eight})"));
     assert_ne!(above_cap, program);
-    check(&above_cap, Expected::NullParent);
+    check(&above_cap, Expected::Valid);
 }
 
 #[test]
