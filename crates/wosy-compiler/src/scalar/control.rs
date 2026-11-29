@@ -79,6 +79,7 @@ pub(crate) struct CallablePointFacts {
     pub(super) indexed_owner_origins: HashSet<super::ReferenceOriginId>,
     pub(super) indexed_owner_borrows: HashMap<super::CfgPointId, IndexedOwnerBorrow>,
     pub(super) indexed_owner_installs: HashMap<super::CfgPointId, IndexedOwnerInstall>,
+    pub(super) indexed_populated_roots: HashSet<super::ReferenceBindingId>,
     pub(super) indexed_owner_moves: BTreeMap<super::ReferenceBindingId, IndexedOwnerMove>,
     pub(super) indexed_carrier_roots: BTreeMap<(super::ReferenceBindingId, ScalarStructFieldId), super::ReferenceBindingId>,
     // Assignment candidates from typed moves, not a claim that every

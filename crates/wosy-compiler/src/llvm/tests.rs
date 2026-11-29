@@ -23618,6 +23618,28 @@ u64(u64,u64,u64,u64) run = fn(rows,count,top,index) {
 };
 run(3,5,7,4);
 %%end";
+    use std::fmt::Write as _;
+    let mut deep = String::from("%%start
+struct Bottom { u64 mark; u64[] payload; }
+");
+    let mut previous_type = "Bottom".to_string();
+    for level in 0..40 {
+        writeln!(deep, "struct Level{level} {{ u64 mark; {previous_type}[] lower; }}").unwrap();
+        previous_type = format!("Level{level}");
+    }
+    deep.push_str("u64(u64,u64,u64,u64) run = fn(rows,count,top,index) {
+        Bottom[rows] bottom; u64[count] payload; bottom[0].payload = payload;
+        *(u64[]) leaf = &bottom[0].payload; u64 saved = (*leaf)[index]; Bottom[] transferred = bottom;
+");
+    let mut previous = "transferred".to_owned();
+    for level in 0..40 {
+        writeln!(deep, "Level{level}[top + {level}] group{level}; group{level}[0].lower = {previous};").unwrap();
+        previous = format!("group{level}");
+    }
+    deep.push_str("saved
+};
+run(3,5,7,4);
+%%end");
     for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         let source = SourceIdentity::new("project".into(), "package".into(), "src/projected-indexed-storage-tree.w".into(), "r1".into());
         let prepare = |text: &str| {
@@ -23637,15 +23659,16 @@ run(3,5,7,4);
         assert!(diagnostics.iter().any(|error| error.code == "B0003"), "{diagnostics:?}");
         let conditional = text.replace("    upper[0].lower = middle;",
             "    if (rows == 3) { upper[0].lower = middle; } else { upper[0].lower = middle; };");
-        for (program, fixture) in [(text, "indexed-storage-tree"), (conditional.as_str(), "indexed-storage-tree-joined")] {
+        for (program, fixture, allocations) in [(text, "indexed-storage-tree", 4),
+            (conditional.as_str(), "indexed-storage-tree-joined", 4), (deep.as_str(), "indexed-storage-tree-deep", 42)] {
             let prepared = prepare(program).unwrap_or_else(|failure| panic!("{:?}", failure.into_ordered_diagnostics()));
             let build = analyze_scalar_build(&prepared);
             assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
             let ir = emit_scalar_build_project_llvm(&build).unwrap_or_else(|error| panic!("{error}")).to_text();
             let run = project_function_name(&source, "run");
             let caller = self_tail_test_body(&ir, "i64", &run);
-            assert_eq!(caller.matches("call ptr @__wosy_core_alloc").count(), 4, "{caller}");
-            assert_eq!(caller.matches("call void @__wosy_core_free").count(), 4, "{caller}");
+            assert_eq!(caller.matches("call ptr @__wosy_core_alloc").count(), allocations, "{caller}");
+            assert_eq!(caller.matches("call void @__wosy_core_free").count(), allocations, "{caller}");
             if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
                 let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
                 let adapter = format!(r#"

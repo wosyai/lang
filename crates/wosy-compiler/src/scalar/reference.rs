@@ -4103,8 +4103,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
         { return None; }
         let moves = &self.proof_points.indexed_owner_moves;
         let original = moves.get(&place.binding).map_or(&place.binding, |receipt| &receipt.root);
-        if !self.proof_points.indexed_owner_installs.values().any(|install| install.carrier.is_none()
-            && moves.get(&install.owner).map_or(&install.owner, |receipt| &receipt.root) == original) { return None; }
+        if !self.proof_points.indexed_populated_roots.contains(original) { return None; }
         let address_ordinal = self.expression_ordinal(OccurrenceParent::Expression(call), OccurrenceEdge::CallArgument(0));
         let checked = self.place_ordinal(OccurrenceParent::Expression(address_ordinal), OccurrenceEdge::ExpressionPlace);
         let ScalarType::RuntimeArray { element, .. } = self.call_sites.structure.checked_types.places.get(&checked)?
@@ -4171,8 +4170,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             let moves = &self.proof_points.indexed_owner_moves;
             let root = moves.get(source).map(|receipt| &receipt.root)
                 .or_else(|| self.proof_points.indexed_detached_roots.get(source)).unwrap_or(source);
-            let populated = self.proof_points.indexed_owner_installs.values().any(|receipt| receipt.carrier.is_none()
-                && moves.get(&receipt.owner).map_or(&receipt.owner, |moved| &moved.root) == root);
+            let populated = self.proof_points.indexed_populated_roots.contains(root);
             (populated || was_indexed).then(|| (lane, populated.then(|| root.clone())))
         })();
         if let Some(candidate) = candidate { self.proof_points.indexed_carrier_installs.insert(install, candidate); }
@@ -4211,13 +4209,13 @@ impl<'a> ReferenceFlowBuilder<'a> {
             let CfgPointKind::Move { owner, place, ty: ScalarType::RuntimeArray { element: moved, .. } } =
                 &self.cfg.points.get(transfer.0)?.kind else { return None; };
             if owner != child || &place.binding != child || !place.projections.is_empty()
-                || moved != element || !self.cfg.allocations.contains(child)
+                || moved != element
             { return None; }
             let moves = &self.proof_points.indexed_owner_moves;
+            if !self.cfg.allocations.contains(child) && !moves.contains_key(child) { return None; }
             let root = moves.get(child).map_or(child, |receipt| &receipt.root);
             let populated_child = matches!(element.as_ref(), ScalarType::Struct(_))
-                && self.proof_points.indexed_owner_installs.values().any(|known|
-                    moves.get(&known.owner).map_or(&known.owner, |moved| &moved.root) == root);
+                && self.proof_points.indexed_populated_roots.contains(root);
             if !inline && !populated_child { return None; }
             Some(super::control::IndexedOwnerInstall {
                 owner: target.binding.clone(), carrier,
@@ -4226,7 +4224,14 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 receiver: destination, selector, index, rhs, value: written, transfer: *transfer,
             })
         })();
-        if let Some(receipt) = installed { self.proof_points.indexed_owner_installs.insert(point, receipt); }
+        if let Some(receipt) = installed {
+            if receipt.carrier.is_none() {
+                let root = self.proof_points.indexed_owner_moves.get(&receipt.owner)
+                    .map_or(&receipt.owner, |moved| &moved.root);
+                self.proof_points.indexed_populated_roots.insert(root.clone());
+            }
+            self.proof_points.indexed_owner_installs.insert(point, receipt);
+        }
     }
 
     fn record_runtime_array_field_site(
@@ -6943,9 +6948,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             let Some(CfgPointKind::Read { binding: source }) =
                                 self.cfg.points.get(input.value.0).map(|point| &point.kind) else { continue; };
                             let root = moves.get(source).map_or(source, |receipt| &receipt.root);
-                            if self.proof_points.indexed_owner_installs.values().any(|install| install.carrier.is_none()
-                                && moves.get(&install.owner).map_or(&install.owner, |receipt| &receipt.root) == root)
-                            {
+                            if self.proof_points.indexed_populated_roots.contains(root) {
                                 roots.push((input.field.clone(), root.clone()));
                             }
                         }
