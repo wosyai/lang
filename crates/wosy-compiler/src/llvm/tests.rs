@@ -19887,6 +19887,7 @@ u8 observed = observe();
         let checked = analyze_scalar_build(&prepared);
         assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
         let mut reservations = crate::scalar::AggregateReservations {
+            generic_runtime_writers: Default::default(),
             snapshot_struct: None, bodies: BTreeMap::new(), checked_access: true,
             target_layout: Some(target), modules: Vec::new(),
         };
@@ -21741,5 +21742,88 @@ define i64 @wosy_generic_recursion(i64 %count, i64 %index, i64 %depth) {{
         }
         let growing = text.replace("    owner.storage[index]\n};", "    owner.storage[index] + second<U[2]>(count,index)\n};");
         assert!(matches!(emit(&growing), Err(error) if error.contains("expands its own generic type")));
+    }
+}
+
+#[test]
+fn qualified_generic_projected_field_loan_carries_exact_instance_extent() {
+    let text = "%%start
+peer = namespace package \"peer.w\";
+struct Envelope { u64[] storage; }
+u64(u64) factory = fn(i) { i };
+unit(bool,u64,u64,u64) inspect = fn(take,first,second,index) {
+    u64[] backing = [factory; first];
+    Envelope initial = { .storage = backing; };
+    if (take) {
+        u64[] replacement = [factory; second];
+        initial.storage = replacement;
+    };
+    Envelope live = initial;
+    if (take) { peer.write<u8>(&!live.storage,index,17); }
+        else { peer.write<bool>(&!live.storage,index,29); };
+    live.storage[index];
+};
+inspect(true,4,9,3);
+inspect(false,4,9,3);
+%%end";
+    let lib = "%%start\ngeneric T;\nunit(*!(u64[]),u64,u64) write = fn(view,index,value) { (*view)[index] = value; };\n%%end";
+    let root = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
+    let peer = SourceIdentity::new("project".into(), "package".into(), "peer.w".into(), "r1".into());
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let declarations = |source, text: &str| {
+            let parsed = parse_source(source, text.to_owned(), &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            derive_scalar_declarations_from_cst(parsed.result.canonical_cst())
+        };
+        let prepare = |authored: &str| {
+            let main = declarations(root.clone(), authored);
+            let ns = main.namespaces().map(|ns| ScalarNamespaceBinding {
+                binding: ns.binding.clone(), target: peer.clone(), span: ns.binding_span,
+            }).collect();
+            crate::prepare_scalar_project_with_access(
+                vec![(main, ns), (declarations(peer.clone(), lib), vec![])],
+                vec![peer.clone(), root.clone()], ScalarPreparationInputs { target_layout: layout },
+                Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+            )
+        };
+        let prepared = prepare(text).unwrap_or_else(|failure| panic!("{:?}", failure.into_ordered_diagnostics()));
+        let checked = analyze_scalar_build(&prepared);
+        assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
+        let ir = emit_scalar_build_project_llvm(&checked).unwrap().to_text();
+        let entrant = project_function_name(&root, "inspect");
+        let caller = self_tail_test_body(&ir, "void", &entrant);
+        assert!(caller.contains("projected_array_pair"), "{caller}");
+        assert_eq!(caller.matches(super::CORE_FREE_SYMBOL).count(), 2, "{caller}");
+        let access = prepared.checked_access().unwrap();
+        let helper = project_function_name(&access.source, &access.in_extent);
+        for ty in [ScalarType::U8, ScalarType::Bool] {
+            let writer = super::generic_specialization_name(&project_function_name(&peer, "write"), &[ty]);
+            assert!(caller.contains(&format!("call void @{writer}")), "{caller}");
+            assert!(ir.contains(&format!("define internal void @{writer}")));
+            assert!(ir.split(&format!("define internal void @{writer}")).nth(1).unwrap()
+                .split_once("\n}").unwrap().0.contains(&helper));
+        }
+
+        let wrong_origin = text.replace("peer.write<u8>(&!live.storage", "peer.write<u8>(&!initial.storage");
+        let unproved_user = text.replace("inspect(true,4,9,3);", "unit(u64) other = fn(n) { u64[n] a; peer.write<bool>(&!a,0,1); }; other(4); inspect(true,4,9,3);");
+        for invalid in [wrong_origin, unproved_user] {
+            let errors = match prepare(&invalid) {
+                Err(failure) => failure.into_ordered_diagnostics(),
+                Ok(prepared) => analyze_scalar_build(&prepared).diagnostics().to_vec(),
+            };
+            assert!(errors.iter().any(|d| d.message.contains("mov")
+                || d.message.contains("extent of the dereferenced backing")), "{errors:?}");
+        }
+        if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
+            let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+            let adapter = format!(r#"
+define void @wosy_qualified_loan(i64 %take, i64 %first, i64 %second, i64 %index) {{
+    %condition = icmp ne i64 %take, 0
+    call void @{entrant}(i1 %condition, i64 %first, i64 %second, i64 %index)
+    ret void
+}}
+"#);
+            write_projected_owner_qualification(out, target, "qualified-generic-loan", &ir, &adapter);
+        }
     }
 }

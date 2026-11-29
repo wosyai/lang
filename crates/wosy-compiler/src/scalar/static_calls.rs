@@ -636,6 +636,22 @@ impl<'a> ScalarBuildValidation<'a> {
             .bind_body_with_proof(module, item, None, &function.body, proof)
     }
 
+    pub(crate) fn requires_generic_runtime_writer(
+        &self, key: crate::scalar::reference::aggregate::BodyKey, substitutions: &BTreeMap<String, ScalarType>,
+    ) -> Result<bool, String> {
+        let Some(instances) = self.private_runtime_reads.generic_writers.get(&key) else { return Ok(false); };
+        let ScalarItem::Function(function) = &self.prepared.project.modules[key.0].items[key.1] else {
+            return Err("generic runtime writer lost its typed declaration".into());
+        };
+        let concrete = function.generic_parameters.iter().map(|p| substitutions.get(&p.name).map(scalar_type_identity))
+            .collect::<Option<Vec<_>>>().ok_or("generic runtime writer lost its exact specialization arguments")?;
+        if instances.iter().any(|arguments| arguments.iter().map(scalar_type_identity).eq(concrete.iter().cloned())) {
+            Ok(true)
+        } else {
+            Err("generic runtime writer specialization is outside the sealed call census".into())
+        }
+    }
+
     pub(crate) fn projected_owner_lowering_enabled(&self) -> bool {
         self.projected_owner_lowering
     }

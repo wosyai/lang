@@ -542,7 +542,8 @@ impl<'a> ScalarInferenceBuilder<'a> {
                 if function.overload_arms.is_empty() && function.generic_parameters.is_empty());
         self.private_runtime_write_formal = match item {
             ScalarItem::Function(function) if !self.suppress_checked_occurrences && function.overload_arms.is_empty()
-                && function.generic_parameters.is_empty() && super::typecheck::is_module_private_name(&function.name) =>
+                && ((function.generic_parameters.is_empty() && super::typecheck::is_module_private_name(&function.name))
+                    || super::reference::aggregate::projected_generic_writer_candidate(function)) =>
             {
                 match &function.signature {
                     ScalarType::Callable { parameters, outputs }

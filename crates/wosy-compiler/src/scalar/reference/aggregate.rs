@@ -3672,6 +3672,7 @@ impl ClosedAggregates {
 pub(crate) struct AggregateReservations<'a> {
     pub(crate) snapshot_struct: Option<&'a dyn Fn(&ScalarStructId) -> Option<&'a ScalarStruct>>,
     pub(crate) bodies: BTreeMap<BodyKey, bool>,
+    pub(crate) generic_runtime_writers: BTreeSet<BodyKey>,
     pub(crate) checked_access: bool,
     pub(crate) target_layout: Option<ScalarTargetLayout>,
     pub(crate) modules: Vec<usize>,
@@ -10370,6 +10371,7 @@ fn closed_aggregates<'a>(
 pub(in crate::scalar) struct PrivateRuntimeReadPlans {
     bodies: BTreeMap<BodyKey, PrivateRuntimeReadPlan>,
     pub(in crate::scalar) projected: BTreeMap<BodyKey, crate::scalar::control::ClosedProjectedOwner>,
+    pub(in crate::scalar) generic_writers: BTreeMap<BodyKey, Vec<Vec<ScalarType>>>,
 }
 
 #[derive(Default)]
@@ -10559,7 +10561,9 @@ impl ClosedAggregates {
         &mut self, plans: &PrivateRuntimeReadPlans, reservations: &AggregateReservations,
     ) -> Result<(), String> {
         for (&key, plan) in &plans.bodies {
-            if reservations.bodies.get(&key) != Some(&true) {
+            if reservations.bodies.get(&key) != Some(&true)
+                && !(plans.generic_writers.contains_key(&key) && reservations.generic_runtime_writers.contains(&key))
+            {
                 return Err("private runtime array access lost its exact reserved declaration".into());
             }
             let body = self.bodies.entry(key).or_default();
@@ -10613,6 +10617,25 @@ pub(crate) fn private_runtime_copy_read_signature(parameters: &[ScalarType], out
     }, ScalarType::U64] if matches!(inner.as_ref(), ScalarType::RuntimeArray { element, .. }
         if matches!(element.as_ref(), ScalarType::Struct(_))))
         && matches!(outputs, [output] if ordinary_value(&output.ty))
+}
+
+/// A generic declaration whose reference contract is invariant under
+/// specialization: every parameter and the single authored store are
+/// concrete. The type parameter cannot alter any operand or control edge.
+/// This only nominates the body; a closed call census seals each instance.
+pub(in crate::scalar) fn projected_generic_writer_candidate(function: &ScalarFunction) -> bool {
+    if function.generic_parameters.is_empty() || !function.overload_arms.is_empty()
+        || function.body.unsafe_context || !matches!(&function.signature, ScalarType::Callable { parameters, outputs }
+            if private_runtime_write_signature(parameters, &outputs.outputs))
+    { return false; }
+    let [parameter, index, value] = function.parameters.as_slice() else { return false; };
+    let [ScalarBlockItem::Assignment(assignment)] = function.body.items.as_slice() else { return false; };
+    let ([target], [ScalarExpression::Name { name: rhs, .. }]) =
+        (assignment.targets.as_slice(), assignment.values.as_slice()) else { return false; };
+    let ScalarPlace::Index { base, index: selector, .. } = &target.place else { return false; };
+    let ScalarPlace::Dereference { pointer, .. } = base.as_ref() else { return false; };
+    matches!(pointer.as_ref(), ScalarExpression::Name { name, .. } if name == parameter)
+        && matches!(selector.as_ref(), ScalarExpression::Name { name, .. } if name == index) && rhs == value
 }
 
 pub(crate) fn private_runtime_write_signature(parameters: &[ScalarType], outputs: &[ScalarOutput]) -> bool {
@@ -11355,7 +11378,9 @@ impl ProjectReferenceResults {
             for (&key @ (module, item, arm), stores) in &pending_writes {
                 let Some(function) = function(module, item) else { continue };
                 let ScalarType::Callable { parameters, outputs } = &function.signature else { continue };
-                if arm.is_some() || !normal(function) || !crate::scalar::typecheck::is_module_private_name(&function.name)
+                let sealed_generic = projected_owners && projected_generic_writer_candidate(function);
+                if arm.is_some() || !(sealed_generic || (normal(function)
+                    && crate::scalar::typecheck::is_module_private_name(&function.name)))
                     || !(private_runtime_write_signature(parameters, &outputs.outputs)
                         || private_runtime_copy_write_signature(parameters, &outputs.outputs))
                 { continue; }
@@ -11437,10 +11462,12 @@ impl ProjectReferenceResults {
         use crate::scalar::control::EmittableProjectedBorrow;
         let mut projected_candidates: BTreeMap<BodyKey, HashMap<usize, (PrivateRuntimePairCall, EmittableProjectedBorrow)>> =
             BTreeMap::new();
+        let mut generic_instances: BTreeMap<BodyKey, Vec<Vec<ScalarType>>> = BTreeMap::new();
         for (&target, uses) in &census.transport_uses {
             let Some(uses) = uses.as_ref().filter(|uses| !uses.is_empty()) else { continue };
-            let Some(ScalarType::Callable { parameters: target_parameters, outputs: target_outputs }) =
-                function(target.0, target.1).map(|function| &function.signature) else { continue };
+            let Some(target_function) = function(target.0, target.1) else { continue; };
+            let ScalarType::Callable { parameters: target_parameters, outputs: target_outputs } = &target_function.signature else { continue; };
+            let generic_writer = projected_generic_writer_candidate(target_function);
             let mut classify = |caller: BodyKey, occurrence: usize, owners: &mut HashMap<BodyKey, HashSet<ReferenceBindingId>>| {
                 let input = module_at(caller.0)?;
                 let cfg = self.reference_cfg(caller.0, caller.1, caller.2)?;
@@ -11510,7 +11537,7 @@ impl ProjectReferenceResults {
                     }
                 }
                 let CfgPointKind::Borrow { place, loan } = &cfg.points.get(borrow.0)?.kind else { return None };
-                if projected_owners && exclusive_relay && caller.0 == target.0
+                if projected_owners && ((exclusive_relay && caller.0 == target.0) || generic_writer)
                     && loan.mode == mode && loan.parent.is_none() && mode == ScalarReferenceMutability::Mutable
                     && loan.origin_place == *place
                 {
@@ -11521,7 +11548,7 @@ impl ProjectReferenceResults {
                         let OccurrenceNode::Place(authored) = *sites.structure.edges.get(&(
                             OccurrenceParent::Expression(address), OccurrenceEdge::ExpressionPlace,
                         ))? else { return None; };
-                        let ScalarExpression::Call { arguments, .. } = expression else { return None; };
+                        let ScalarExpression::Call { arguments, type_arguments, .. } = expression else { return None; };
                         if !matches!(arguments.first(), Some(ScalarExpression::CheckedAddress {
                             mutability: ScalarReferenceMutability::Mutable, place: actual, ..
                         }) if actual == &place.place)
@@ -11542,6 +11569,16 @@ impl ProjectReferenceResults {
                                     if sites.structure.checked_types.places.get(&authored).is_some_and(|actual|
                                         scalar_type_identity(actual) == scalar_type_identity(inner.as_ref()))))
                         { return None; }
+                        if generic_writer {
+                            if type_arguments.len() != target_function.generic_parameters.len() { return None; }
+                            let arguments: Vec<_> = type_arguments.iter().map(|argument| argument.ty.clone()).collect();
+                            let variants = generic_instances.entry(target).or_default();
+                            if !variants.iter().any(|existing|
+                                existing.iter().map(scalar_type_identity).eq(arguments.iter().map(scalar_type_identity)))
+                            {
+                                variants.push(arguments);
+                            }
+                        }
                         projected_candidates.entry(caller).or_default().insert(occurrence, (PrivateRuntimePairCall {
                             owner: place.binding.declaration_span, target, inherited: false,
                             projected: true, phase_root: false, portable_birth: None,
@@ -11550,7 +11587,7 @@ impl ProjectReferenceResults {
                         return None;
                     }
                 }
-                if caller.2.is_some() || loan.mode != mode || loan.parent.is_some()
+                if generic_writer || caller.2.is_some() || loan.mode != mode || loan.parent.is_some()
                     || &loan.origin_place.binding != &place.binding || !place.projections.is_empty()
                     || !matches!(place.place, ScalarPlace::Name { .. })
                 { return None; }
@@ -11704,6 +11741,9 @@ impl ProjectReferenceResults {
         plans.projected.extend(certified_projected.into_iter()
             .filter_map(|(caller, (target, owner))| sealed.contains(&target).then_some((caller, owner))));
         for target in sealed {
+            if let Some(instances) = generic_instances.remove(&target) {
+                plans.generic_writers.insert(target, instances);
+            }
             let plan = plans.bodies.entry(target).or_default();
             match routes[&target] {
                 PrivateRuntimeAccessRoute::Read(formal) => {
@@ -12396,6 +12436,7 @@ Parcel(Parcel) relay = fn(input) {{ input }};
         let build = analyze_scalar_build(&prepared);
         assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
         let reservations = AggregateReservations {
+            generic_runtime_writers: Default::default(),
             bodies: lookup.values().copied().map(|key| (key, true)).collect(),
             modules: vec![0],
             snapshot_struct: None,
@@ -13372,6 +13413,7 @@ Reading(u64) make_reading = fn(length) {
                 assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
                 let module = &prepared.project().modules[0];
                 let reservations = AggregateReservations {
+                    generic_runtime_writers: Default::default(),
                     bodies: module.items.iter().enumerate().filter_map(|(item, declaration)| {
                         matches!(declaration, ScalarItem::Function(_)).then_some(((0, item, None), true))
                     }).collect(),

@@ -1552,7 +1552,13 @@ fn emit_project_llvm<'a>(
     }
     for (&ordinal, rows) in prepared_specializations.iter().chain(&overload_reservations) {
         for specialization in rows.values() {
-            reservations.bodies.insert((ordinal, specialization.item_ordinal, specialization.arm_index), matches!(specialization.function, Cow::Borrowed(_)));
+            let key = (ordinal, specialization.item_ordinal, specialization.arm_index);
+            reservations.bodies.insert(key, matches!(specialization.function, Cow::Borrowed(_)));
+            if project_build.map_or(Ok(false), |build|
+                build.requires_generic_runtime_writer(key, &specialization.substitutions))?
+            {
+                reservations.generic_runtime_writers.insert(key);
+            }
         }
     }
     let snapshot_struct = |id: &crate::scalar::ScalarStructId| {
@@ -1652,10 +1658,11 @@ fn emit_project_llvm<'a>(
             } = specialization;
             if !substitutions.is_empty() { concrete_types.insert(name.clone(), substitutions); }
             let cfg = require_cfg(module_ordinal, item_ordinal, arm_index, template)?;
+            let plan = aggregates.body(module_ordinal, item_ordinal, arm_index);
             let value = module.add_function(
                 &name,
-                definition_function_type(&context, &function, cfg, target_layout, &inline_results, &layouts)?,
-                None,
+                aggregate_transfer::definition_type(&context, &function, cfg, target_layout, &inline_results, &layouts, plan)?,
+                aggregate_transfer::linkage(plan),
             );
             for (index, parameter) in function.parameters.iter().enumerate() {
                 if let Some(argument) = value.get_nth_param(index as u32) {
