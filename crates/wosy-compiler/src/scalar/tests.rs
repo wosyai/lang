@@ -10122,6 +10122,35 @@ fn derives_checked_alternating_projected_fields_in_source_order() {
 }
 
 #[test]
+fn derives_terminal_index_inside_checked_address() {
+    for operator in ["&", "&!"] {
+        for suffix in ["[3]", "[3][4]"] {
+            let source = format!("%%start\n*u8 ref_value = {operator}rows[1].inner[2].payload{suffix};\n%%end");
+            let program = module_from_text(module_source("src/main.w"), &source);
+            let ScalarItem::Binding(binding) = &program.items[0] else { panic!("reference binding"); };
+            let ScalarExpression::CheckedAddress { place, .. } = &binding.value else {
+                panic!("whole indexed operand must stay inside the checked address");
+            };
+            let mut projection = place;
+            for _ in 0..suffix.matches('[').count() {
+                let ScalarPlace::Index { base, .. } = projection else { panic!("terminal index"); };
+                projection = base;
+            }
+            for expected in ["payload", "inner"] {
+                let ScalarPlace::Field { base, field: ScalarFieldReference::Unresolved { name, .. }, .. } = projection else {
+                    panic!("field projection");
+                };
+                assert_eq!(name, expected);
+                let ScalarPlace::Index { base, .. } = base.as_ref() else { panic!("index projection"); };
+                projection = base;
+            }
+            let ScalarPlace::Name { name, .. } = projection else { panic!("root"); };
+            assert_eq!(name, "rows");
+        }
+    }
+}
+
+#[test]
 fn types_imported_struct_field_checked_addresses_in_projects() {
     let child_source = module_source("src/child.w");
     let child_program = module_from_text(
