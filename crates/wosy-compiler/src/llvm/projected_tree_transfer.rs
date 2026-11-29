@@ -7,6 +7,24 @@ fn record_type(context: &Context, conditional: bool) -> inkwell::types::StructTy
     context.struct_type(&fields[..2 + usize::from(conditional)], false)
 }
 
+fn record_storage_type<'ctx>(
+    context: &'ctx Context, target: ScalarTargetLayout, conditional: bool, count: usize,
+) -> Result<inkwell::types::ArrayType<'ctx>, String> {
+    let count = u64::try_from(count).map_err(|_| "indexed tree descriptor count is unrepresentable")?;
+    // On both supported targets the i64 aligns to 8. The pointer plus
+    // padding occupies the first 8 bytes; an optional presence bit adds
+    // one byte and tail padding to the same alignment.
+    let record_bytes = match target {
+        ScalarTargetLayout::NATIVE64 | ScalarTargetLayout::WASM32 => if conditional { 24 } else { 16 },
+        _ => return Err("unknown indexed tree descriptor target layout".into()),
+    };
+    let bytes = count.checked_mul(record_bytes).ok_or("indexed tree descriptor byte size overflows")?;
+    if bytes > super::memory::signed_array_max_bytes(target.pointer_size)
+        .ok_or("unknown indexed tree descriptor address width")?
+    { return Err("indexed tree descriptor exceeds the target signed address range".into()); }
+    super::memory::llvm_array_storage(record_type(context, conditional).into(), count, bytes)
+}
+
 fn slot<'ctx>(
     context: &'ctx Context, state: &EmitState<'ctx, '_>, storage: PointerValue<'ctx>,
     record: inkwell::types::StructType<'ctx>, index: usize,
@@ -156,11 +174,10 @@ pub(super) fn emit_call<'ctx, 'module>(
         };
         operands.push(BasicMetadataValueEnum::from(take_basic(value)?));
     }
-    let width = u32::try_from(input.shape.nodes.len().checked_add(1).ok_or("indexed tree descriptor length overflow")?)
-        .map_err(|_| "indexed tree descriptor cannot be represented in this LLVM stack object")?;
+    let width = input.shape.nodes.len().checked_add(1).ok_or("indexed tree descriptor length overflow")?;
     let conditional = input.shape.has_conditional_children();
-    let record_ty = record_type(context, conditional);
-    let storage = entry_alloca(state, record_ty.array_type(width).into(), "tree_result_receipts")?;
+    let storage = entry_alloca(state, record_storage_type(context, state.target_layout, conditional, width)?.into(),
+        "tree_result_receipts")?;
     operands.push(storage.into());
     match callee {
         Target::Direct(callee) => state.builder.build_call(callee, &operands, "tree_owner_result"),
@@ -238,8 +255,8 @@ pub(super) fn repack_retired_children<'ctx>(
         }
     }
     let width = lane.cohort_projection.as_ref().map_or(records.len(), |plan| plan.slots.len());
-    let width = u32::try_from(width).map_err(|_| "indexed tree handoff cannot be represented on the stack")?;
-    let storage = entry_alloca(state, record_type(context, conditional).array_type(width).into(), "tree_handoff_liveness")?;
+    let storage = entry_alloca(state, record_storage_type(context, state.target_layout, conditional, width)?.into(),
+        "tree_handoff_liveness")?;
     if let Some(projection) = &lane.cohort_projection {
         write_mapped_tree_records(context, state, storage, output.has_conditional_children(), projection, &records)?;
     } else {
@@ -305,4 +322,23 @@ pub(super) fn exact_forwarded_roots<'ctx>(
         }
     }
     expected.is_empty()
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+    use inkwell::types::AnyType;
+
+    #[test]
+    fn indexed_tree_sidecars_use_the_actual_target_domain_not_u32_count() {
+        let Ok(wide) = usize::try_from(u64::from(u32::MAX) + 1) else { return; };
+        let context = Context::create();
+        let ty = record_storage_type(&context, ScalarTargetLayout::NATIVE64, false, wide).unwrap();
+        assert!(ty.print_to_string().to_string().starts_with("[4294967296 x "));
+        assert!(record_storage_type(&context, ScalarTargetLayout::WASM32, false, wide)
+            .unwrap_err().contains("target signed address range"));
+        let last = i32::MAX as usize / 24;
+        assert!(record_storage_type(&context, ScalarTargetLayout::WASM32, true, last).is_ok());
+        assert!(record_storage_type(&context, ScalarTargetLayout::WASM32, true, last + 1).is_err());
+    }
 }

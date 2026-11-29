@@ -4501,6 +4501,38 @@ fn checked_projected_reference_returns_an_interior_copy_row_field() {
 }
 
 #[test]
+fn checked_projected_reference_accepts_authored_native_rows_above_u32_without_allocating() {
+    let mut rows = "struct copy Whole0 { u64 leaf; }\n".to_owned();
+    for depth in 1..=29 {
+        let child = depth - 1;
+        rows.push_str(&format!("struct copy Whole{depth} {{ Whole{child} left; Whole{child} right; }}\n"));
+    }
+    rows.push_str("struct copy WideSample { Whole29 prefix; u64 value; }\nstruct Leaf { WideSample[] payload; }");
+    let text = include_str!("fixtures/projected-owner-returned-indexed-reference.w")
+        .replace("struct Leaf { u64[] payload; }", &rows)
+        .replace("u64[] selected = [factory; count];", "WideSample[count] selected;\n    selected[count-1].value = 41;")
+        .replace("u64[] sibling = [factory; sibling_count];", "WideSample[sibling_count] sibling;")
+        .replace("tips[0].payload[index]", "tips[0].payload[index].value");
+    let src = source("wide_native_projected_reference", "src/main.w");
+    let compile = |target_layout| {
+        let prepared = prepare_scalar_project_with_access(
+            vec![(declarations(&src, &text), Vec::new())], vec![src.clone()],
+            ScalarPreparationInputs { target_layout }, Some(wosy_stdlib_source::CheckedAccessComponent::linked()))
+            .map_err(|failure| format!("{:?}", failure.diagnostics))?;
+        let build = analyze_scalar_build(&prepared);
+        if !build.diagnostics().is_empty() { return Err(format!("{:?}", build.diagnostics())); }
+        emit_scalar_build_project_llvm(&build).map(|module| module.to_text())
+    };
+    let llvm = compile(ScalarTargetLayout::NATIVE64).expect("Valid Native64 row, no runtime allocation in this test");
+    assert!(llvm.contains("[4294967304 x i8]"), "exact Native64 physical stride");
+    assert!(llvm.contains("i64 4294967296"), "member beyond the old u32 narrowing");
+    let context = Context::create();
+    let buffer = MemoryBuffer::create_from_memory_range_copy(llvm.as_bytes(), "wide Native64 projected reference");
+    context.create_module_from_ir(buffer).unwrap().verify().unwrap();
+    assert!(compile(ScalarTargetLayout::WASM32).is_err(), "unrepresentable Wasm32 physical row");
+}
+
+#[test]
 fn checked_projected_reference_preserves_a_consumed_formals_original_member_backing() {
     let fixture = include_str!("fixtures/projected-owner-returned-indexed-reference.w")
         .replace("struct Leaf { u64[] payload; }",

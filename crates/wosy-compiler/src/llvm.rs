@@ -2032,7 +2032,7 @@ fn emit_project_llvm<'a>(
                     .filter(|plan| plan.elements.values().all(|element| {
                         memory::ordinary_scalar_storage(element) || matches!(element, ScalarType::Struct(id)
                             if layouts.aggregate(id).is_some_and(|row| row.target == target_layout
-                                && row.layout.as_ref().is_some_and(|layout| layout.size != 0 && u32::try_from(layout.size).is_ok())))
+                                && row.layout.as_ref().is_some_and(|layout| memory::runtime_row_size_encodable(target_layout, layout.size))))
                     })),
             _ => None,
         };

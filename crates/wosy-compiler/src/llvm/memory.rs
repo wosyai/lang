@@ -85,7 +85,7 @@ pub(super) fn storage_type<'ctx>(
     storage_type_and_alignment(context, ty, layouts, target_layout).map(|(ty, _)| ty)
 }
 
-fn native_array_storage<'ctx>(
+pub(super) fn llvm_array_storage<'ctx>(
     element: BasicTypeEnum<'ctx>, length: u64, byte_size: u64,
 ) -> Result<ArrayType<'ctx>, String> {
     // LLVM DataLayout represents type allocation size in bits as u64.
@@ -127,7 +127,7 @@ fn storage_representation<'ctx>(
                 .ok_or_else(|| format!("LLVM struct {} has no valid layout", id.index))?;
             let byte = context.i8_type();
             let storage = if native {
-                native_array_storage(byte.into(), layout.size, layout.size)?
+                llvm_array_storage(byte.into(), layout.size, layout.size)?
             } else {
                 let size = u32::try_from(layout.size).map_err(|_| "struct layout exceeds LLVM array size")?;
                 byte.array_type(size)
@@ -151,7 +151,7 @@ fn storage_representation<'ctx>(
         (storage, bytes), |(element, element_bytes), length| -> Result<_, String> {
             if let Some(element_bytes) = element_bytes {
                 let bytes = element_bytes.checked_mul(length).ok_or("aggregate byte size overflows u64")?;
-                let storage = native_array_storage(element, length, bytes)?;
+                let storage = llvm_array_storage(element, length, bytes)?;
                 Ok((storage.into(), Some(bytes)))
             } else {
                 let length = u32::try_from(length).map_err(|_| "fixed array length exceeds LLVM array size")?;
@@ -794,10 +794,21 @@ fn require_runtime_field_extent(
     require_runtime_copy_field_geometry(state, field)
 }
 
+pub(super) fn runtime_row_size_encodable(target: ScalarTargetLayout, size: u64) -> bool {
+    // Follow the actual byte-array representation, not the old narrow
+    // Inkwell convenience constructor on Native64. The allocation/index
+    // path still enforces the signed target address domain independently.
+    size != 0 && if target == ScalarTargetLayout::NATIVE64 {
+        size.checked_mul(8).is_some()
+    } else {
+        u32::try_from(size).is_ok()
+    }
+}
+
 pub(super) fn private_runtime_row_geometry(state: &EmitState<'_, '_>, id: &crate::ScalarStructId) -> Result<(), String> {
     let row = state.layouts.aggregate(id).ok_or("private runtime array lacks its registered row")?;
     if row.target != state.target_layout
-        || row.layout.as_ref().is_none_or(|layout| layout.size == 0 || u32::try_from(layout.size).is_err())
+        || row.layout.as_ref().is_none_or(|layout| !runtime_row_size_encodable(state.target_layout, layout.size))
     { return Err("private runtime array lost its exact signed row geometry".into()); }
     Ok(())
 }
@@ -812,7 +823,7 @@ fn require_runtime_copy_field_geometry(state: &EmitState<'_, '_>, field: &crate:
     if layout.target != state.target_layout || row.size == 0 || row.alignment == 0 || member.alignment == 0
         || row.alignment % member.alignment != 0 || row.size % row.alignment != 0
         || offset % member.alignment != 0 || offset.checked_add(member.size).is_none_or(|end| end > row.size)
-        || u32::try_from(row.size).is_err()
+        || !runtime_row_size_encodable(state.target_layout, row.size)
     { return Err("runtime field geometry differs from the registered stride".into()); }
     Ok(())
 }
@@ -888,7 +899,7 @@ pub(super) struct SignedRuntimeAddressDomain {
     scalar_element: Option<std::mem::Discriminant<ScalarType>>,
 }
 
-fn signed_array_max_bytes(pointer_bytes: u64) -> Option<u64> {
+pub(super) fn signed_array_max_bytes(pointer_bytes: u64) -> Option<u64> {
     match pointer_bytes {
         4 => Some(i32::MAX as u64),
         8 => Some(i64::MAX as u64),
