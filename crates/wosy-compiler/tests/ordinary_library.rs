@@ -6201,3 +6201,28 @@ u64() drive = fn {"#).replace("front, Packet back = pair(2, 5)", "front, Packet 
             "{case}: {error}");
     }
 }
+
+#[test]
+fn literal_left_float_comparison_uses_typed_operand_in_unit_condition() {
+    for ty in ["f32", "f64"] {
+        for comparison in ["b <= 1.0", "1.0 >= b"] {
+            let authored = format!(
+                "%%start\nu64 seen = 0;\nunit({ty},{ty}) probe = fn(a,b) {{ \
+                    if (a >= 1.0 && {comparison}) {{ seen = 1; }}; }};\n\
+                    probe(2.0,0.5);\nu64 copy = seen;\n%%end"
+            );
+            for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+                let identity = source("app", "src/main.w");
+                let prepared = prepare_scalar_project(
+                    vec![(declarations(&identity, &authored), Vec::new())],
+                    vec![identity],
+                    ScalarPreparationInputs { target_layout },
+                )
+                .unwrap_or_else(|failure| panic!("{ty} {comparison}: {:?}", failure.diagnostics));
+                let build = analyze_scalar_build(&prepared);
+                assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+                emit_scalar_build_project_llvm(&build).expect("conditional IR must verify");
+            }
+        }
+    }
+}
