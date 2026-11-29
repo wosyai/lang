@@ -1831,6 +1831,24 @@ impl<'a> ProjectedExtents<'a> {
             roots.push(Probe::Before(point, &receipt.owner, &[]));
             roots.push(Probe::Before(receipt.rhs, &receipt.child, &[]));
         }
+        let installed_children = self.facts.indexed_owner_installs.values()
+            .map(|receipt| &receipt.child).collect::<BTreeSet<_>>();
+        let mut local_stores = BTreeMap::new();
+        for (&point, store) in &self.facts.local_indexed_scalar_stores {
+            if !installed_children.contains(&store.owner) { continue; }
+            let K::Assign { target, rhs_point, .. } = &self.cfg.points.get(point.0)?.kind else { return None; };
+            if target.binding != store.owner || *rhs_point != store.rhs
+                || !matches!(target.projections.as_slice(), [ReferencePlaceProjection::Index(_)])
+                || self.facts.installs.get(&store.place) != Some(&FrozenInstall { rhs: store.rhs, install: point })
+                || self.installed.get(&point).copied().flatten().map(|(_, rhs)| rhs) != Some(store.rhs)
+                || self.facts.evaluations.get(&store.index) != Some(&store.evaluated_index)
+                || !neutral.insert(point) || !assign.insert(point)
+            { return None; }
+            self.install_corridor(store.rhs, store.evaluated_index, &[])?;
+            self.install_corridor(store.evaluated_index, point, &[])?;
+            roots.push(Probe::Before(point, &store.owner, &[]));
+            local_stores.insert(point, &store.owner);
+        }
         for owner in indexed_plain_releases.keys() {
             if let Some(output) = tree_output.as_ref().filter(|output| &output.owner == owner) {
                 roots.push(Probe::Before(output.read, owner, &[]));
@@ -1881,7 +1899,7 @@ impl<'a> ProjectedExtents<'a> {
         let mut carrier_flow = IndexedCarrierFlow::default();
         let (retirements, indexed_replacements, detached_releases, vacant_releases, conditional_children, branch_children,
             absent_join_points, explicit_roots, conditional_root_releases) = self.verify_closed_owner_flow(&transitions, exit, &releases, &indexed_plain_releases, &borrows, &indexed_loans, (&index_release_at, &indexed_releases),
-                (&root_release_at, &mut indexed_root_releases), returning.as_ref(), tree_output.as_ref(), &mut carrier_flow)?;
+                (&root_release_at, &mut indexed_root_releases), returning.as_ref(), tree_output.as_ref(), &local_stores, &mut carrier_flow)?;
         // These are compile-time inventory keys for mutually exclusive
         // physical roots, never an authority to use a second lexical owner.
         let mut subtree_choices = BTreeMap::<ReferenceBindingId, ReferenceBindingId>::new();
@@ -2163,6 +2181,7 @@ impl<'a> ProjectedExtents<'a> {
         root_releases: (&BTreeMap<CfgPointId, usize>, &mut HashMap<usize, EmittableIndexedRootRelease>),
         returning: Option<&'b EmittableProjectedReturn>,
         tree_output: Option<&'b IndexedTreeOutput>,
+        local_stores: &BTreeMap<CfgPointId, &'b ReferenceBindingId>,
         carrier_flow: &mut IndexedCarrierFlow,
     ) -> Option<(BTreeMap<CfgPointId, bool>, BTreeMap<CfgPointId, IndexedChildPresence>, BTreeMap<ProjectedFieldLane, ReferenceBindingId>,
         BTreeSet<ProjectedFieldLane>, BTreeMap<IndexedChildKey, IndexedChildPresence>,
@@ -2332,6 +2351,15 @@ impl<'a> ProjectedExtents<'a> {
         *entries.first_mut()? = Some(Live::default());
         for point in &self.cfg.points {
             let mut live = entries.get_mut(point.id.0)?.take()?;
+            if let Some(&owner) = local_stores.get(&point.id) {
+                let lane = (owner, None);
+                if !live.owners.contains(&lane) || live.loans.contains_key(&lane)
+                    || live.indexed_loans.iter().any(|issue| {
+                        let loan = &indexed_loans.borrows[&indexed_loans.issuances[issue]];
+                        loan.owner == *owner
+                    })
+                { return None; }
+            }
             if let Some(result) = tree_output.filter(|result| result.output == point.id) {
                 let owner = &result.owner;
                 let root = root_of(&live.aliases, owner);

@@ -5187,6 +5187,28 @@ fn received_indexed_tree_allows_exclusive_mutation_of_an_independent_owned_child
 }
 
 #[test]
+fn indexed_tree_local_descendants_keep_authored_stores_through_handoff() {
+    let fixture = include_str!("fixtures/projected-owner-returned-indexed-tree.w")
+        .replace("u64[] selected = [factory; count];", "u64[count] selected;\n    selected[count - 1] = 41;")
+        .replace("u64[] sibling = [factory; sibling_count];", "u64[sibling_count] sibling;\n    sibling[0] = 17;");
+    verify_entire_indexed_tree_result(&fixture, "-local-stores");
+    let after_move = fixture.replace("leaves[0].payload = selected;",
+        "leaves[0].payload = selected;\n    selected[count - 1] = 43;");
+    let src = source("projected_indexed_tree_write_after_move", "src/main.w");
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let diagnostics = match prepare_scalar_project_with_access(
+            vec![(declarations(&src, &after_move), Vec::new())], vec![src.clone()],
+            ScalarPreparationInputs { target_layout },
+            Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+        ) {
+            Ok(prepared) => analyze_scalar_build(&prepared).diagnostics().to_vec(),
+            Err(failure) => failure.diagnostics.clone(),
+        };
+        assert!(!diagnostics.is_empty(), "{target_layout:?} accepted a write through a transferred local");
+    }
+}
+
+#[test]
 fn received_indexed_tree_keeps_original_descendants_across_lexical_moves() {
     let source_text = include_str!("fixtures/projected-owner-returned-indexed-tree.w")
         .replace("incoming[0].tips", "final_owner[0].tips")

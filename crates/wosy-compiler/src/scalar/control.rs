@@ -97,6 +97,9 @@ pub(crate) struct CallablePointFacts {
     pub(super) indexed_carrier_installs: BTreeMap<super::CfgPointId, ((super::ReferenceBindingId, ScalarStructFieldId), Option<super::ReferenceBindingId>)>,
     pub(super) indexed_detached_roots: BTreeMap<super::ReferenceBindingId, super::ReferenceBindingId>,
     pub(super) carrier_scalar_members: BTreeMap<super::CfgPointId, (super::ReferenceBindingId, ScalarStructFieldId, OccurrenceOrdinal)>,
+    // Direct primitive writes before the original runtime allocation is
+    // handed into an indexed child. No ownership moves through this slot.
+    pub(super) local_indexed_scalar_stores: BTreeMap<super::CfgPointId, LocalIndexedScalarStore>,
     pub(super) definitions: HashMap<(BlockOrdinal, usize, usize), BindingDefinition>,
     // None is the explicit detached/unprepared transfer mode.
     pub(super) scope_exit_bindings: Option<HashMap<super::CfgPointId, ScopeExitBindings>>,
@@ -266,6 +269,15 @@ pub(crate) struct ScalarDescriptorInstall {
     pub(crate) call: OccurrenceOrdinal,
     pub(crate) output: usize,
     pub(crate) structure: super::ScalarStructId,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct LocalIndexedScalarStore {
+    pub(super) owner: super::ReferenceBindingId,
+    pub(super) place: OccurrenceOrdinal,
+    pub(super) index: OccurrenceOrdinal,
+    pub(super) evaluated_index: super::CfgPointId,
+    pub(super) rhs: super::CfgPointId,
 }
 
 #[derive(Debug)]
