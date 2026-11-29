@@ -194,7 +194,7 @@ try {
     $ps51=Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe'
     $base=Invoke-Stage VerifyBase $git @('rev-parse','HEAD') 15 -WorkingDirectory $source
     $tree=Invoke-Stage VerifyTree $git @('write-tree') 15 -WorkingDirectory $source
-    if ($base -cne '7dc91bd4cd637c8a3798239d9e2481ccf47d56a4' -or $tree -cne '1cea541916b461f08b3b5a383be76b1fed2455d9') {
+    if ($base -cne '7dc91bd4cd637c8a3798239d9e2481ccf47d56a4' -or $tree -cne 'a30b3e355f80cb22decf19c8c3b04e3aba6aa9e3') {
         throw 'Wrong frozen Wosy base or index'
     }
     [void](Invoke-Stage VerifyWorkingFiles $git @('diff','--exit-code') 15 -WorkingDirectory $source)
@@ -216,6 +216,9 @@ try {
         $env:PSModulePath=$ps51Modules
         [void](Invoke-Stage VerifyNativePowerShellUtility $ps51 @('-NoProfile','-NonInteractive','-Command','Import-Module Microsoft.PowerShell.Utility -ErrorAction Stop; Get-Command Get-FileHash, Start-Process -ErrorAction Stop | Out-Null') 30)
         [Environment]::SetEnvironmentVariable('PSModulePath',$previous['PSModulePath'],'Process')
+        $initTests=Invoke-Stage WindowsInitHandleCanary $cargo @('test','--release','--offline','--locked','-p','wosy-project','--lib','--jobs','2','packages::init::windows::tests::','--','--nocapture','--test-threads=1') 480 -WorkingDirectory $source
+        Mark $initTests
+        if (!$initTests.Contains('3 passed; 0 failed') -or !$initTests.Contains('legacy destination')) { throw 'Native init tests did not report all three exact cases' }
         $buildArgs=@('build','--release','--offline','--locked','-p','wosy-cli','--jobs','2')
         $builtCli=Join-Path $env:CARGO_TARGET_DIR 'release/wosy.exe'
         $defaultCli=Join-Path $root 'wosy-default.exe'

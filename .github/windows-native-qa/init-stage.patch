@@ -1,0 +1,239 @@
+diff --git a/crates/wosy-project/src/packages/init_windows.rs b/crates/wosy-project/src/packages/init_windows.rs
+index ff687228efdce3900839944a05e6ac5b0124cfde..3ce1e7b62f5776f0d0458c78a9327c34efaa65ca 100644
+--- a/crates/wosy-project/src/packages/init_windows.rs
++++ b/crates/wosy-project/src/packages/init_windows.rs
+@@ -1,7 +1,8 @@
+ use super::{ROOT_ENTRIES, ScaffoldHost, scaffold_files, valid_package_name};
+ use crate::packages::{
+     GitDirectory, snapshot::windows::identity,
+-    windows_fs::{child, open_root_with_access, remove_owned, rename_owned_no_replace, security},
++    windows_fs::{OwnedDescriptor, child, child_with_security, open_root_with_access, remove_owned,
++        rename_owned_no_replace, security},
+ };
+ use std::{fs::File, io::{self, Read, Write}, path::Path};
+ use windows_sys::{
+@@ -9,10 +10,52 @@ use windows_sys::{
+     Win32::{
+         Foundation::{GENERIC_READ, GENERIC_WRITE},
+         Storage::FileSystem::{DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_LIST_DIRECTORY,
+-            FILE_READ_ATTRIBUTES, FILE_SHARE_READ},
++            FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, READ_CONTROL},
+     },
+ };
+ 
++// On Windows Server 2022 and earlier the legacy kernel rename reopens its
++// destination with read/write sharing only (MS-FSA product note 185). Keep an
++// anchored, non-replaceable working directory handle, but do not ask for
++// DELETE on it until all renames are over.
++struct InitStage {
++    guard: File,
++    identity: Vec<u8>,
++    acl: Vec<u8>,
++}
++
++impl InitStage {
++    const SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
++
++    fn create(root: &File, label: &str) -> io::Result<Self> {
++        let descriptor = OwnedDescriptor::from_sddl("D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)")?;
++        let guard = child_with_security(root, label, GENERIC_READ | READ_CONTROL | FILE_TRAVERSE
++            | FILE_ADD_SUBDIRECTORY | FILE_ADD_FILE | FILE_READ_ATTRIBUTES,
++            Self::SHARE, FILE_CREATE, FILE_DIRECTORY_FILE, Some(&descriptor))?;
++        Ok(Self { identity: Self::directory_id(&guard)?, acl: security(&guard)?, guard })
++    }
++
++    fn directory_id(file: &File) -> io::Result<Vec<u8>> {
++        GitDirectory::new_detached_windows(file.try_clone()?)
++            .map(|directory| directory.identity().to_vec()).map_err(io::Error::other)
++    }
++
++    fn file(&self) -> &File { &self.guard }
++
++    fn remove_empty(self, root: &File, label: &str) -> io::Result<()> {
++        let Self { guard, identity, acl } = self;
++        // DELETE cannot coexist with the no-share-delete working handle.
++        // Reopen relative to the held project; never delete a replacement.
++        drop(guard);
++        let cleanup = child(root, label, GENERIC_READ | READ_CONTROL | DELETE,
++            0, FILE_OPEN, FILE_DIRECTORY_FILE)?;
++        if Self::directory_id(&cleanup)? != identity || security(&cleanup)? != acl {
++            return Err(io::Error::other("init stage identity or ACL changed; preserved"));
++        }
++        remove_owned(&cleanup) // empty-only, evaluated by the OS
++    }
++}
++
+ struct Entry {
+     name: &'static str,
+     handle: File,
+@@ -38,9 +81,11 @@ impl Entry {
+         let file = child(root, &scratch, access, 0, FILE_CREATE, kind)
+             .map_err(|error| format!("cannot create inherited {name}: {error}"))?;
+         let stage_empty = || -> io::Result<()> {
+-            let inherited = security(&file)?;
+-            rename_owned_no_replace(&file, stage, name)?;
+-            if security(&file)? != inherited {
++            let step = |label, error| io::Error::other(format!("{label}: {error}"));
++            let inherited = security(&file).map_err(|error| step("ACL before rename", error))?;
++            rename_owned_no_replace(&file, stage, name)
++                .map_err(|error| step("handle-relative no-replace rename", error))?;
++            if security(&file).map_err(|error| step("ACL after rename", error))? != inherited {
+                 return Err(io::Error::other("staged entry did not retain the destination ACL"));
+             }
+             Ok(())
+@@ -103,15 +148,24 @@ pub(super) fn init_windows(root: &Path) -> Result<(), String> {
+             Err(error) => return Err(format!("cannot inspect {entry}: {error}")),
+         }
+     }
+-    let project_root = held.try_clone().map_err(|error| error.to_string())?;
+-    let project = GitDirectory::new_detached_windows(held)?;
++    let project_root = held;
+     let label = format!(".wosy-init-{}", uuid::Uuid::now_v7());
+-    let stage = project.detached_private_stage(Path::new(&label)).map_err(|error| error.to_string())?;
++    let stage = InitStage::create(&project_root, &label)
++        .map_err(|error| format!("cannot create protected init stage {label}: {error}"))?;
+     // A stage that contains an unexpected entry is never removed recursively.
+     let entries = write_scaffold(&project_root, stage.file(), name)
+         .map_err(|error| format!("cannot stage project: {error}; recovery under {label}"))?;
++    publish_scaffold(&project_root, &stage, &label, &entries, |_| {})?;
++    drop(entries);
++    stage.remove_empty(&project_root, &label)
++        .map_err(|error| format!("project initialized; cannot remove empty stage {label}: {error}"))
++}
++
++fn publish_scaffold(project_root: &File, stage: &InitStage, label: &str, entries: &[Entry],
++    mut before: impl FnMut(&str)) -> Result<(), String> {
+     for (index, entry) in entries.iter().enumerate() {
+-        if let Err(cause) = rename_owned_no_replace(&entry.handle, &project_root, entry.name) {
++        before(entry.name);
++        if let Err(cause) = rename_owned_no_replace(&entry.handle, project_root, entry.name) {
+             // The exact file/directory handles deny replacement and writes to
+             // their entries. Never recursively remove formerly live data.
+             let mut notes = Vec::new();
+@@ -121,7 +175,7 @@ pub(super) fn init_windows(root: &Path) -> Result<(), String> {
+                 } else if let Err(error) = rename_owned_no_replace(&prior.handle, stage.file(), prior.name) {
+                     notes.push(format!("{} was not moved: {error}", prior.name));
+                 } else if !prior.still_owned().unwrap_or(false) {
+-                    match rename_owned_no_replace(&prior.handle, &project_root, prior.name) {
++                    match rename_owned_no_replace(&prior.handle, project_root, prior.name) {
+                         Ok(()) => notes.push(format!("{} changed; restored in place", prior.name)),
+                         Err(error) => notes.push(format!("{} could not be restored: {error}", prior.name)),
+                     }
+@@ -131,8 +185,7 @@ pub(super) fn init_windows(root: &Path) -> Result<(), String> {
+                 entry.name, notes.into_iter().map(|note| format!("; {note}")).collect::<String>()));
+         }
+     }
+-    drop(entries);
+-    stage.remove_empty().map_err(|error| format!("project initialized; cannot remove empty stage {label}: {error}"))
++    Ok(())
+ }
+ 
+ fn write_scaffold(root: &File, stage: &File, name: &str) -> Result<Vec<Entry>, String> {
+@@ -154,3 +207,107 @@ fn write_scaffold(root: &File, stage: &File, name: &str) -> Result<Vec<Entry>, S
+     }
+     Ok(entries)
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    const ACCESS: u32 = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY;
++
++    struct Scratch(std::path::PathBuf);
++    impl Scratch {
++        fn new() -> Self {
++            let root = std::env::temp_dir().join(format!("wosy_init_{}", uuid::Uuid::now_v7().simple()));
++            std::fs::create_dir(&root).unwrap();
++            Self(root)
++        }
++        fn path(&self) -> &Path { &self.0 }
++    }
++    impl Drop for Scratch {
++        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
++    }
++
++    #[test]
++    fn init_rolls_back_published_entries_after_late_incumbent_windows() {
++        let scratch = Scratch::new();
++        let held = open_root_with_access(scratch.path(), ACCESS).unwrap();
++        let stage = InitStage::create(&held, "owned_stage").unwrap();
++        let entries = write_scaffold(&held, stage.file(), "example").unwrap();
++        let error = publish_scaffold(&held, &stage, "owned_stage", &entries, |name| {
++            if name == "wosy.toml" {
++                std::fs::write(scratch.path().join(name), b"incumbent").unwrap();
++            }
++        }).unwrap_err();
++        assert!(error.contains("cannot publish wosy.toml"), "{error}");
++        assert_eq!(std::fs::read(scratch.path().join("wosy.toml")).unwrap(), b"incumbent");
++        assert!(ROOT_ENTRIES.iter().all(|name| scratch.path().join("owned_stage").join(name).exists()));
++        assert!(ROOT_ENTRIES[..ROOT_ENTRIES.len()-1].iter().all(|name| !scratch.path().join(name).exists()));
++    }
++
++    // Compare old/new target handles on the native OS. A newer kernel may
++    // accept legacy; it must never overwrite, and the new case must pass.
++    #[test]
++    fn init_named_destination_guard_windows() {
++        let scratch = Scratch::new();
++        let held = open_root_with_access(scratch.path(), ACCESS).unwrap();
++        let legacy_owner = GitDirectory::new_detached_windows(held.try_clone().unwrap()).unwrap();
++        let legacy = legacy_owner.detached_private_stage(Path::new("legacy")).unwrap();
++        let source = child(&held, "legacy_input", GENERIC_READ | DELETE,
++            0, FILE_CREATE, FILE_DIRECTORY_FILE).unwrap();
++        match rename_owned_no_replace(&source, legacy.file(), "src") {
++            Ok(()) => println!("legacy destination accepted by this Windows kernel"),
++            Err(error) => {
++                assert_eq!(error.raw_os_error(), Some(32), "{error}");
++                assert!(!scratch.path().join("legacy/src").exists());
++                println!("legacy destination sharing conflict: {error}");
++            }
++        }
++        remove_owned(&source).unwrap();
++        drop(source);
++        legacy.remove_empty().unwrap();
++
++        let stage = InitStage::create(&held, "qualified").unwrap();
++        let known_acl = stage.acl.clone();
++        let known_id = stage.identity.clone();
++        let denied = child(&held, "qualified", DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE,
++            FILE_OPEN, FILE_DIRECTORY_FILE).unwrap_err();
++        assert_eq!(denied.raw_os_error(), Some(32));
++        let source = Entry::stage_inherited(&held, stage.file(), "src", GENERIC_READ | DELETE,
++            FILE_DIRECTORY_FILE).unwrap();
++        let source_id = InitStage::directory_id(&source).unwrap();
++        let incumbent = child(&held, "src", GENERIC_READ | DELETE, 0, FILE_CREATE,
++            FILE_DIRECTORY_FILE).unwrap();
++        let incumbent_id = InitStage::directory_id(&incumbent).unwrap();
++        assert!(rename_owned_no_replace(&source, &held, "src").is_err());
++        assert_eq!(InitStage::directory_id(&incumbent).unwrap(), incumbent_id);
++        assert_eq!(InitStage::directory_id(&source).unwrap(), source_id);
++        assert_eq!(InitStage::directory_id(stage.file()).unwrap(), known_id);
++        assert_eq!(security(stage.file()).unwrap(), known_acl);
++        rename_owned_no_replace(&source, &held, "published").unwrap();
++        rename_owned_no_replace(&source, stage.file(), "src").unwrap();
++        assert!(!scratch.path().join("published").exists());
++        assert_eq!(InitStage::directory_id(&source).unwrap(), source_id);
++        remove_owned(&source).unwrap();
++        drop(source);
++        stage.remove_empty(&held, "qualified").unwrap();
++        assert!(!scratch.path().join("qualified").exists());
++        remove_owned(&incumbent).unwrap();
++    }
++
++    #[test]
++    fn init_cleanup_refuses_misdirected_and_nonempty_windows() {
++        let scratch = Scratch::new();
++        let held = open_root_with_access(scratch.path(), ACCESS).unwrap();
++        let stage = InitStage::create(&held, "original").unwrap();
++        let bystander = InitStage::create(&held, "bystander").unwrap();
++        drop(bystander);
++        assert!(stage.remove_empty(&held, "bystander").unwrap_err().to_string().contains("identity or ACL changed"));
++        assert!(scratch.path().join("original").is_dir());
++        assert!(scratch.path().join("bystander").is_dir());
++
++        let stage = InitStage::create(&held, "nonempty").unwrap();
++        let entry = Entry::file(stage.file(), "kept", b"keep").unwrap();
++        drop(entry);
++        assert!(stage.remove_empty(&held, "nonempty").is_err());
++        assert_eq!(std::fs::read(scratch.path().join("nonempty/kept")).unwrap(), b"keep");
++    }
++}

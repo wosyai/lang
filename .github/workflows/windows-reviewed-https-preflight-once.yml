@@ -27,8 +27,9 @@ jobs:
           $sealed = Join-Path $env:GITHUB_WORKSPACE 'qualification/.github/windows-native-qa'
           $source = Join-Path $env:GITHUB_WORKSPACE 'exact-source'
           $records = @{
-            'qualify.ps1' = '18089e0e415e5c1524af48a55a2c0cbb3c7db99cf3ad33a04c6bb60752aa410c'
+            'qualify.ps1' = '7334fff451d9749c617bfaf8047e1c46d1833094701161a35166c1b4de05d9df'
             'private-source.patch' = '2f026dcf13b1d86c87d086511af6dc2e35b1249547505f07deb69deb78322cb4'
+            'init-stage.patch' = 'e2b7163a815e5133ab967e86440647fb4db9144564f7cc0cac6e35e8607401c4'
             'private-qualification.ps1' = '71e6cab1db30d214333198839537aea2e39a3628536dd102f235ae2cafcac406'
           }
           foreach ($item in $records.GetEnumerator()) {
@@ -49,6 +50,12 @@ jobs:
           if ($LASTEXITCODE) { throw 'Exact isolated source patch did not apply' }
           $tree = & $git -C $source write-tree
           if ($LASTEXITCODE -or $tree -cne '1cea541916b461f08b3b5a383be76b1fed2455d9') { throw "Unexpected source tree: $tree" }
+          Write-Host "PASS exact predecessor tree $tree"
+          $initPatch = Join-Path $sealed 'init-stage.patch'
+          & $git -C $source apply --index $initPatch
+          if ($LASTEXITCODE) { throw 'Exact init-stage patch did not apply' }
+          $tree = & $git -C $source write-tree
+          if ($LASTEXITCODE -or $tree -cne 'a30b3e355f80cb22decf19c8c3b04e3aba6aa9e3') { throw "Unexpected init qualification source tree: $tree" }
           Write-Host "PASS exact source tree $tree"
           # The fresh qualification runner has no sccache. Override only this process.
           $env:RUSTC_WRAPPER = ''
