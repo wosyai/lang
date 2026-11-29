@@ -3777,7 +3777,7 @@ impl ClosedAggregates {
                         return Err("inline checked result changed its immediate read receipt".into());
                     }
                 } else {
-                    let output = inline_checked_terminal(&caller, occurrence, point, mode, optional);
+                    let output = lexical_checked_forward_terminal(&caller, occurrence, point, mode, optional);
                     let Some(ScalarItem::Function(declaration)) = project.modules[module].items.get(item)
                         else { return Err("missing declared enclosing inline callable".into()); };
                     let authored = match arm {
@@ -6682,7 +6682,12 @@ fn closed_checked_projected_forward(
         || !caller.sites.structure.module_storage_uses.is_empty()
     { return None; }
     let root = caller.sites.structure.blocks.get(caller.sites.structure.root.0)?;
-    let [item] = root.items.as_slice() else { return None; };
+    let [item] = root.items.as_slice() else {
+        let call = caller.cfg.primary_call_point(occurrence)?;
+        if target_body(declarations, caller.cfg, call)? != producer { return None; }
+        let (_, optional) = checked_projected_call_origins(caller, call, mode)?;
+        return lexical_checked_forward_terminal(caller, occurrence, call, mode, optional);
+    };
     if !matches!(&item.kind, BlockItemKind::FinalOutput(slot) if slot.output == 0 && slot.expression == occurrence) {
         return None;
     }
@@ -7038,7 +7043,7 @@ fn checked_projected_call_origins<'a>(
     Some((origins, optional))
 }
 
-fn inline_checked_terminal(
+fn lexical_checked_forward_terminal(
     caller: &Body<'_>, occurrence: OccurrenceOrdinal, call: CfgPointId,
     mode: ScalarReferenceMutability, optional: bool,
 ) -> Option<()> {

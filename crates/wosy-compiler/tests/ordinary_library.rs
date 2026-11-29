@@ -5650,7 +5650,7 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %selector) {{
     }
 }
 
-fn check_named_exclusive_projected_receiver(relays: usize, artifact: &str) {
+fn check_named_exclusive_projected_receiver(relays: usize, lexical: bool, artifact: &str) {
     let text = include_str!("fixtures/projected-owner-returned-indexed-reference.w")
         .replace("*u64(u64,u64) _make", "*!u64(u64,u64) _make")
         .replace("&root[0].tips[0].payload[index]", "&!root[0].tips[0].payload[index]")
@@ -5660,7 +5660,12 @@ fn check_named_exclusive_projected_receiver(relays: usize, artifact: &str) {
     let mut producer = "_make".to_owned();
     for relay in 0..relays {
         let name = format!("_relay{relay}");
-        receivers.push_str(&format!("*!u64(u64,u64) {name} = fn(count,index) {{ {producer}(count,index) }};\n"));
+        let body = if lexical {
+            format!("*!u64 first = {producer}(count,index); *!u64 next = first; *!u64 last = next; last")
+        } else {
+            format!("{producer}(count,index)")
+        };
+        receivers.push_str(&format!("*!u64(u64,u64) {name} = fn(count,index) {{ {body} }};\n"));
         producer = name;
     }
     let text = text.replace("u64(u64,u64) observe", &format!("{receivers}u64(u64,u64) observe"))
@@ -5710,12 +5715,27 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %index) {{
 
 #[test]
 fn checked_projected_reference_preserves_exclusive_backing_of_exact_named_producer() {
-    check_named_exclusive_projected_receiver(0, "named-checked-exclusive");
+    check_named_exclusive_projected_receiver(0, false, "named-checked-exclusive");
 }
 
 #[test]
 fn checked_projected_reference_preserves_exclusive_backing_of_exact_named_relay() {
-    check_named_exclusive_projected_receiver(3, "named-relay-checked-exclusive");
+    check_named_exclusive_projected_receiver(3, false, "named-relay-checked-exclusive");
+}
+
+#[test]
+fn checked_projected_reference_preserves_original_through_named_lexical_relays() {
+    check_named_exclusive_projected_receiver(3, true, "named-lexical-relay-checked-exclusive");
+    let text = include_str!("fixtures/projected-owner-returned-indexed-reference.w")
+        .replace("*u64 result = _make(count,index);", "*u64 result = _lexical(count,index);")
+        .replace("%%end", r#"*u64(u64,u64) _lexical = fn(count,index) {
+    *u64 first = _make(count,index);
+    *u64 copy = first;
+    *u64 last = copy;
+    last
+};
+%%end"#);
+    verify_indexed_checked_result_artifact(&text, false, "named-lexical-relay-checked-shared-");
 }
 
 #[test]
