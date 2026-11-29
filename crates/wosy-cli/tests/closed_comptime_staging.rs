@@ -682,7 +682,10 @@ fn real_wasip1_stdout_applies_budget_to_actual_bytes_and_never_delivers_partial_
     let select = |budget| prepare_project_comptime_wasip1_stdout_evaluator(
         &project, "app", "override", "prepare", 1 << 20, budget,
     );
-    assert!(select(1).err().expect("mandatory digit and LF").to_string().contains("byte budget"));
+    assert!(matches!(select(1),
+        Err(wosy_cli::comptime_fragment::ClosedComptimePlanError::Fragment(
+            wosy_compiler::ClosedComptimeRejection::Emitter(message)))
+        if message.contains("comptime stdout shape exceeds the selected byte budget")));
     let run = |budget| {
         let staged = select(budget).expect("tight budget is legal for some u32 values");
         let output = project.join(format!("output-{budget}"));
