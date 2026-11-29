@@ -22918,6 +22918,75 @@ i32(i32) transform=fn(x) { x };
 
     #[cfg(feature = "internal-checker")]
     #[test]
+    #[ignore = "requires independently pinned full Pocket Island engine source"]
+    fn pinned_pocket_cache_selectors_are_bounded_on_the_actual_typed_arrival() {
+        use range_envelopes::{Envelope,PreparedEnvelopes};
+        let filename=std::env::var_os("WOSY_TEST_PINNED_POCKET_ENGINE").unwrap();
+        let canonical=std::fs::read_to_string(filename).unwrap();
+        let shadowed=canonical.replacen(
+            "if (local < 0) { local + span } else { local }",
+            "if (local < 0) { i32 selected = local + span; selected } else { i32 selected = span; selected }",1);
+        let crossed=canonical.replacen("if (local < 0) { local + span } else { local }",
+            "if (local <= 0) { local + span } else { local }",1);
+        assert_ne!(canonical,shadowed);
+        assert_ne!(canonical,crossed);
+        let identity=source("src/engine.w","pinned-pocket-cache-selector-arrivals");
+        let bound=|low:i32,high:i32| Some(Envelope {low:low.into(),high:high.into()});
+        for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+            for (source,min,max_x,max_z) in [(&canonical,0,15,7),(&crossed,1,16,8),(&shadowed,1,16,8)] {
+                let prepared=prepare_checker_project(vec![(declarations(&identity,source),Vec::new())],
+                    vec![identity.clone()],ScalarPreparationInputs {target_layout}).unwrap();
+                let (project,calls)=prepared.parts();
+                let function=|name| (0,project.modules[0].items.iter().position(|item|
+                    matches!(item,ScalarItem::Function(f) if f.name==name)).unwrap());
+                let mut solver=PreparedEnvelopes::new(project,calls);
+                let actual=solver.direct_arrival_edge_envelopes(function("seeded_material"),
+                    function("sampled_height"),&vec![bound(i32::MIN,i32::MAX);3]).unwrap();
+                let [at]=actual.as_slice() else { panic!("single prepared cache call"); };
+                assert_eq!(&at.inputs.as_ref().unwrap()[2..], &[bound(min,max_x),bound(min,max_z)]);
+            }
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    fn typed_integer_arrivals_preserve_only_nonwrapping_conversion_segments() {
+        use range_envelopes::{Envelope, PreparedEnvelopes};
+        let identity=source("src/main.w","typed-index-conversion-arrivals");
+        let program=r#"%%start
+            unit(u64) widen_sink=fn(value) { value; };
+            unit(u8) truncate_sink=fn(value) { value; };
+            unit(i32) widen=fn(x) { widen_sink(core.int_extend<u64>(x)); };
+            unit(i32) truncate=fn(x) { truncate_sink(core.int_trunc<u8>(x)); };
+        %%end"#;
+        let bound=|low:i128,high:i128| Some(Envelope {low:low.into(),high:high.into()});
+        for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+            let prepared=prepare_checker_project(vec![(declarations(&identity,program),Vec::new())],
+                vec![identity.clone()],ScalarPreparationInputs {target_layout}).unwrap();
+            let (project,calls)=prepared.parts();
+            let function=|name| (0,project.modules[0].items.iter().position(|item|
+                matches!(item,ScalarItem::Function(f) if f.name==name)).unwrap());
+            let mut solver=PreparedEnvelopes::new(project,calls);
+            let wide=i128::from(u64::MAX);
+            for (caller,callee,input,expected) in [
+                ("widen","widen_sink",bound(0,15),bound(0,15)),
+                ("widen","widen_sink",bound(-8,-1),bound(wide-7,wide)),
+                ("widen","widen_sink",bound(-1,15),bound(0,wide)),
+                ("truncate","truncate_sink",bound(256,270),bound(0,14)),
+                ("truncate","truncate_sink",bound(254,260),bound(0,255)),
+                // Endpoints themselves look ordered (44,45), but the
+                // interval crosses two modular boundaries.
+                ("truncate","truncate_sink",bound(300,813),bound(0,255)),
+            ] {
+                let edges=solver.direct_arrival_edge_envelopes(function(caller),function(callee),&vec![input]).unwrap();
+                let [edge]=edges.as_slice() else { panic!("one typed conversion call"); };
+                assert_eq!(edge.inputs.as_deref(),Some([expected].as_slice()),"{caller}");
+            }
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
     fn arrival_bounds_use_the_type_of_unknown_cells_without_adopting_initial_values() {
         use range_envelopes::{Envelope, PreparedEnvelopes};
         let identity = source("src/main.w","unknown-current-arrivals");
