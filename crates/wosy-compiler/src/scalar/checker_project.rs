@@ -22842,6 +22842,19 @@ i32(i32) transform=fn(x) { x };
             let retire_row = function("retire_terrain_row");
             let enter = function("enter_terrain");
             let enter_row = function("enter_terrain_row");
+            let after_step = range(-31, 40);
+            for (target, input) in [
+                (retire_row, vec![west.clone(),world.clone(),east.clone(),any.clone(),any.clone(),None]),
+                (enter_row, vec![west.clone(),world.clone(),east.clone(),None,any.clone(),any.clone()]),
+            ] {
+                let next = solver.direct_edge_envelopes(target,target,&input).unwrap();
+                let [next] = next.as_slice() else { panic!("one authored x + 1 self edge"); };
+                let next = next.inputs.as_ref().unwrap();
+                assert_eq!(next[0],after_step);
+                assert_eq!(next[1],world);
+                // A recursive step also proves x <= east, so east >= -32.
+                assert_eq!(next[2],world);
+            }
             let mut retire_seeds = solver.unconstrained_arrival_edges(sync,retire).unwrap();
             retire_seeds.extend(solver.unconstrained_arrival_edges(rebuild,retire).unwrap());
             assert_eq!(retire_seeds.len(),3);
@@ -22887,7 +22900,15 @@ i32(i32) transform=fn(x) { x };
     fn pinned_pocket_edit_preserves_chunk_bounds_on_normal_arrival_after_rebuild_effects() {
         use range_envelopes::{Envelope, PreparedEnvelopes};
         let path = std::path::PathBuf::from(std::env::var_os("WOSY_TEST_PINNED_POCKET_ENGINE").unwrap());
-        let text = std::fs::read_to_string(path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let package=path.parent().unwrap().parent().unwrap();
+        let manifest=std::fs::read_to_string(package.join("wosy.toml")).unwrap();
+        assert!(manifest.contains(r#"command = ["python3", "../tools/build-wasm.py"]"#));
+        assert!(manifest.contains(r#"builder = "web""#));
+        let builder=std::fs::read_to_string(package.join("../tools/build-wasm.py")).unwrap();
+        let names=builder.split("names = (").nth(1).unwrap().split("sources = ").next().unwrap();
+        assert!(names.contains(r#""edit""#) && !names.contains(r#""publish_chunk""#));
+        assert!(builder.contains(r#""--export-memory""#));
         let identity = source("src/engine.w","pinned-pocket-edit");
         let range = |low,high| Some(Envelope { low: BigInt::from(low), high: BigInt::from(high) });
         let top = range(i32::MIN,i32::MAX);
@@ -22916,7 +22937,24 @@ i32(i32) transform=fn(x) { x };
                 assert_eq!(publication.inputs.as_ref().unwrap()[1..],[world.clone(),world.clone()]);
                 assert_eq!(solver.incoming_entry_requirement(publication),Some(ByteSpan::new(41777,41933)));
             }
-            assert!(solver.close_guarded_formals(function("publish_chunk")).is_none());
+            let publish=function("publish_chunk");
+            assert!(solver.close_guarded_formals(publish).is_none());
+            // The positive source edges above do not universally prove a
+            // separate entry with no predecessor receipt. This is a modeled
+            // independent input, not a discovered browser-exported call.
+            let mut row=super::super::checker_flow::ProjectedStorage::default();
+            let mut dispatch=stateful_provider::Dispatch::default();
+            let args=[0,40,0].map(|value|ObservedExactValue::Integer(ScalarType::I32,value.into())).to_vec();
+            stateful_provider::take_requirement_results();
+            assert!(stateful_provider::run(project,calls,publish,args,&mut row,false,&mut dispatch,&HashMap::new(),
+                &[InitializationVisit::Completed],false,&std::cell::Cell::new(false),|_,_,_|None,|_,_,_|None).is_none());
+            let Some(stateful_provider::ProviderStop::RefutedRow { directive, verified_prefix,.. })=dispatch.take_stop()
+                else {panic!("the unchanged published bound has a modeled independent counterexample");};
+            let expected=wosy_syntax::SourceSpan::new(identity.clone(),ByteSpan::new(41777,41933));
+            assert_eq!(directive,expected);
+            assert_eq!(verified_prefix.spans().count(),0);
+            assert_eq!(stateful_provider::take_requirement_results(),[(expected,false)]);
+            assert_eq!(row,super::super::checker_flow::ProjectedStorage::default());
         }
     }
 
