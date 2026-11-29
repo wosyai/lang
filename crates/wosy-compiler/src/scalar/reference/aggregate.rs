@@ -6622,6 +6622,7 @@ struct CheckedReceiverUseIndex {
     exact_exits: HashMap<(usize, ByteSpan), bool>,
     discarded: HashSet<OccurrenceOrdinal>,
     immediate_places: HashMap<OccurrenceOrdinal, Option<OccurrenceOrdinal>>,
+    shared_descendants: HashMap<CfgPointId, Vec<ReferenceOriginId>>,
 }
 
 fn exact_checked_receiver_item(item: &crate::scalar::control::BlockItem)
@@ -6659,10 +6660,25 @@ impl CheckedReceiverUseIndex {
             }
         }
         let mut origin_uses = HashMap::new();
+        let mut shared_descendants = HashMap::new();
         for &occurrence in &selected {
             let point = caller.cfg.primary_call_point(occurrence)?;
             for &origin in caller.cfg.points.get(point.0)?.possible_origins.as_ref()? {
+                if matches!(caller.cfg.facts.get(origin.0), Some(ReferenceOrigin::Fresh { loan, .. }) if loan.mode == ScalarReferenceMutability::Mutable) {
+                    shared_descendants.entry(point).or_insert_with(Vec::new);
+                }
                 origin_uses.entry(origin).or_insert_with(Vec::new);
+            }
+        }
+        if !shared_descendants.is_empty() {
+            for (offset, origin) in caller.cfg.facts.iter().enumerate() {
+                if let Some((call, _, _)) = inline_shared_child_parent(origin) {
+                    if let Some(descendants) = shared_descendants.get_mut(&call) {
+                        let child = ReferenceOriginId(offset);
+                        descendants.push(child);
+                        origin_uses.entry(child).or_insert_with(Vec::new);
+                    }
+                }
             }
         }
         let mut exact_exits = HashMap::new();
@@ -6683,8 +6699,18 @@ impl CheckedReceiverUseIndex {
                 immediate_places.entry(operand).and_modify(|found| *found = None).or_insert(Some(place));
             }
         }
-        Some(Self { receiver_positions, origin_uses, exact_exits, discarded, immediate_places })
+        Some(Self { receiver_positions, origin_uses, exact_exits, discarded, immediate_places, shared_descendants })
     }
+}
+
+fn inline_shared_child_parent(fact: &ReferenceOrigin) -> Option<(CfgPointId, &ReturnedAllocationId, &ReferenceLoanId)> {
+    let ReferenceOrigin::Fresh { allocation, loan } = fact else { return None; };
+    if loan.mode != ScalarReferenceMutability::Shared { return None; }
+    let parent = loan.parent.as_deref()?;
+    if parent.parent.is_some() || parent.mode != ScalarReferenceMutability::Mutable
+        || loan.origin_place.binding != parent.origin_place.binding { return None; }
+    let ReferenceBindingKind::CallOutput { point, output: 0 } = parent.origin_place.binding.kind else { return None; };
+    Some((point, allocation, parent))
 }
 
 fn exact_checked_projected_receiver_uses<'a>(
@@ -6733,8 +6759,31 @@ fn exact_checked_projected_receiver_uses<'a>(
         }
         Some(span)
     };
-    let (origins, optional) = checked_projected_call_origins(caller, call, mode)?;
-    if bound.possible_origins.as_ref() != Some(origins) { return None; }
+    let (originals, optional) = checked_projected_call_origins(caller, call, mode)?;
+    if bound.possible_origins.as_ref() != Some(originals) { return None; }
+    let owned_descendants = if mode != ScalarReferenceMutability::Mutable {
+        std::borrow::Cow::Borrowed(&[][..])
+    } else if let Some(index) = uses {
+        std::borrow::Cow::Borrowed(index.shared_descendants.get(&call)?.as_slice())
+    } else {
+        std::borrow::Cow::Owned(caller.cfg.facts.iter().enumerate().filter_map(|(offset, fact)|
+            inline_shared_child_parent(fact).filter(|(owner, _, _)| *owner == call).map(|_| ReferenceOriginId(offset))).collect())
+    };
+    let mut joined = None;
+    if !owned_descendants.is_empty() {
+        let mut parent_by_allocation = HashMap::<_, Vec<_>>::new();
+        for id in originals {
+            if let ReferenceOrigin::Fresh { allocation, loan } = caller.cfg.facts.get(id.0)? {
+                parent_by_allocation.entry(allocation).or_default().push(loan);
+            }
+        }
+        for &candidate in owned_descendants.iter() {
+            let (_, allocation, parent) = inline_shared_child_parent(caller.cfg.facts.get(candidate.0)?)?;
+            if !parent_by_allocation.get(allocation).is_some_and(|loans| loans.contains(&parent)) { return None; }
+            joined.get_or_insert_with(|| originals.clone()).insert(candidate);
+        }
+    }
+    let origins = joined.as_ref().unwrap_or(originals);
     // Include every use of the authenticated fresh result. An escaped
     // interior address needs a more general owner transport, never a
     // cleanup lowered as though the address itself were the allocation.
@@ -6745,9 +6794,9 @@ fn exact_checked_projected_receiver_uses<'a>(
         }
         points.sort_unstable();
         points.dedup();
-        validate_checked_receiver_uses(caller, points.into_iter().map(|id| &caller.cfg.points[id.0]), origins, binding, call, *bind, enclosing, aliases, mode)?
+        validate_checked_receiver_uses(caller, points.into_iter().map(|id| &caller.cfg.points[id.0]), origins, originals, binding, call, *bind, enclosing, aliases, mode)?
     } else {
-        validate_checked_receiver_uses(caller, caller.cfg.points.iter(), origins, binding, call, *bind, enclosing, aliases, mode)?
+        validate_checked_receiver_uses(caller, caller.cfg.points.iter(), origins, originals, binding, call, *bind, enclosing, aliases, mode)?
     };
     Some((((block, item), optional), observed))
 }
@@ -6867,7 +6916,7 @@ fn exact_receiver_alias_rows<'a>(caller: &'a Body<'_>) -> CheckedReceiverAliasRo
 
 fn validate_checked_receiver_uses<'a, 'b>(
     caller: &'b Body<'_>, points: impl Iterator<Item = &'a ReferenceFlowPoint>,
-    origins: &BTreeSet<ReferenceOriginId>, binding: &ReferenceBindingId, call: CfgPointId, bind: CfgPointId,
+    origins: &BTreeSet<ReferenceOriginId>, originals: &BTreeSet<ReferenceOriginId>, binding: &ReferenceBindingId, call: CfgPointId, bind: CfgPointId,
     enclosing: Option<ByteSpan>, alias_rows: Option<&std::cell::OnceCell<CheckedReceiverAliasRows<'b>>>,
     mode: ScalarReferenceMutability,
 ) -> Option<BTreeSet<CfgPointId>> {
@@ -6884,6 +6933,24 @@ fn validate_checked_receiver_uses<'a, 'b>(
             || matches!(point.kind, CfgPointKind::ReturnOutput { .. } | CfgPointKind::Return)) { return None; }
         if let CfgPointKind::Bind { binding: alias } = &point.kind {
             if !alias_binds.remove(&point.id) || !aliases.contains(alias) { return None; }
+            continue;
+        }
+        if let CfgPointKind::ReborrowThrough { mode: ScalarReferenceMutability::Shared,
+            place: ScalarPlace::Dereference { .. }, pointer_point } = &point.kind {
+            if mode != ScalarReferenceMutability::Mutable || !actual_origins.is_disjoint(originals)
+                || !actual_origins.iter().all(|id| caller.cfg.facts.get(id.0).and_then(inline_shared_child_parent)
+                    .is_some_and(|(parent, _, _)| parent == call)) { return None; }
+            let read = caller.cfg.points.get(pointer_point.0)?;
+            if !matches!(&read.kind, CfgPointKind::Read { binding: actual } if actual == binding)
+                || read.successors.as_slice() != [point.id] || read.scope != point.scope { return None; }
+            let [next] = point.successors.as_slice() else { return None; };
+            let next = caller.cfg.points.get(next.0)?;
+            let CfgPointKind::Bind { binding: child } = &next.kind else { return None; };
+            if child.kind != ReferenceBindingKind::Declared || child.source != binding.source
+                || child.function_span != binding.function_span
+                || child.block_span.start < binding.block_span.start || child.block_span.end > binding.block_span.end
+                || next.scope != point.scope || next.possible_origins.as_ref() != Some(actual_origins)
+                || !aliases.insert(child) || !alias_binds.insert(next.id) { return None; }
             continue;
         }
         if let CfgPointKind::ReturnOutput { output, value_point, checked: false } = point.kind {
@@ -6933,7 +7000,7 @@ fn validate_checked_receiver_uses<'a, 'b>(
         let next = caller.cfg.points.get(next.0)?;
         if let CfgPointKind::Bind { binding: alias } = &next.kind {
             let rows = alias_rows?.get_or_init(|| exact_receiver_alias_rows(caller));
-            if mode != ScalarReferenceMutability::Shared || alias.kind != ReferenceBindingKind::Declared
+            if (mode == ScalarReferenceMutability::Mutable && actual == binding) || alias.kind != ReferenceBindingKind::Declared
                 || alias.source != binding.source || alias.function_span != binding.function_span
                 || alias.block_span.start < binding.block_span.start || alias.block_span.end > binding.block_span.end
                 || next.possible_origins.as_ref() != Some(actual_origins)
@@ -6944,7 +7011,8 @@ fn validate_checked_receiver_uses<'a, 'b>(
         }
         if matches!(&next.kind, CfgPointKind::ReadPlace { pointer_point: Some(pointer), reads_origin: false, .. } if *pointer == point.id)
             || mode == ScalarReferenceMutability::Mutable
-                && matches!(&next.kind, CfgPointKind::AssignThrough { pointer_point, .. } if *pointer_point == point.id)
+                && (matches!(&next.kind, CfgPointKind::AssignThrough { pointer_point, .. } if *pointer_point == point.id)
+                    || matches!(&next.kind, CfgPointKind::ReborrowThrough { pointer_point, .. } if *pointer_point == point.id))
         {
             continue;
         }

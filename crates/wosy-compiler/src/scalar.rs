@@ -371,7 +371,7 @@ pub struct ReferenceLoanId {
     pub parent: Option<Box<ReferenceLoanId>>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub struct ReturnedAllocationId {
     pub source: SourceIdentity,
     pub function_span: ByteSpan,

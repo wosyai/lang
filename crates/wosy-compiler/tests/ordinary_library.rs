@@ -5026,6 +5026,61 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %selector) {{
 }
 
 #[test]
+fn checked_projected_reference_resumes_exclusive_anonymous_holder_after_shared_reborrow() {
+    let sequence = "u64 before = 0; if (count != 0) { *u64 shared = &*chosen; before = *shared; }; *chosen = 37; *chosen + before";
+    let text = authored_inline_checked_table().replace("    *u64(u64) selected = slots[selector];\n", "")
+        .replace("*u64(u64)[2]", "*!u64(u64)[2]")
+        .replace("&root[0].tips[0].payload[0]", "&!root[0].tips[0].payload[0]")
+        .replace("*u64 chosen = selected(count);", "*!u64 chosen = slots[selector](count);")
+        .replace("if (chosen == null) { 0 } else { *chosen }",
+            sequence);
+    let optional = nullable_inline_checked_table(&text).replace(sequence, &format!("if (chosen == null) {{ 0 }} else {{ {sequence} }}"));
+    for (nullable, text) in [(false, text.as_str()), (true, optional.as_str())] {
+        let source = source("checked_projected_exclusive_inline_reborrow", "src/main.w");
+        for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            let prepared = prepare_scalar_project_with_access(vec![(declarations(&source, &text), Vec::new())],
+                vec![source.clone()], ScalarPreparationInputs { target_layout },
+                Some(wosy_stdlib_source::CheckedAccessComponent::linked()))
+                .unwrap_or_else(|failure| panic!("{target_layout:?}: {:?}", failure.diagnostics));
+            let build = analyze_scalar_build(&prepared);
+            assert!(build.diagnostics().is_empty(), "{target_layout:?}: {:?}", build.diagnostics());
+            let ir = emit_scalar_build_project_llvm(&build).unwrap_or_else(|failure| panic!("{target_layout:?}: {failure}")).to_text();
+            assert_eq!(ir.lines().filter(|line| line.contains("call void @__wosy_core_free(ptr %inline_checked_backing_base")).count(), 1);
+            let context = Context::create();
+            let module = context.create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
+                ir.as_bytes(), "shared reborrow then exclusive write from exact anonymous origin")).unwrap();
+            module.verify().unwrap();
+            let observer = function_with_suffix(&module, "observe");
+            if let Some(dir) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
+                let layout = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+                let ir = ir.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
+                let adapter = format!(r#"
+define i64 @wosy_checked_projected_observe(i64 %count, i64 %selector) {{
+    %result = call i64 @{observer}(i64 %count, i64 %selector)
+    ret i64 %result
+}}
+"#);
+                std::fs::write(std::path::PathBuf::from(dir).join(format!("{layout}-inline-checked-exclusive-reborrow{}.ll",
+                    if nullable { "-null" } else { "" })), format!("{ir}{adapter}")).unwrap();
+            }
+        }
+    }
+    let overlap = text.replace(sequence,
+        "*u64 shared = &*chosen; *chosen = 37; *shared");
+    let source = source("checked_projected_exclusive_inline_reborrow_conflict", "src/main.w");
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_scalar_project_with_access(vec![(declarations(&source, &overlap), Vec::new())],
+            vec![source.clone()], ScalarPreparationInputs { target_layout },
+            Some(wosy_stdlib_source::CheckedAccessComponent::linked()))
+            .unwrap_or_else(|failure| panic!("negative must reach reference analysis: {target_layout:?}: {:?}", failure.diagnostics));
+        let built = analyze_scalar_build(&prepared);
+        assert!(built.diagnostics().iter().any(|diagnostic| diagnostic.message.contains("unavailable place")
+            && diagnostic.labels.iter().any(|label| &overlap[label.span.range.start as usize..label.span.range.end as usize] == "&*chosen")),
+            "{target_layout:?}: {:?}", built.diagnostics());
+    }
+}
+
+#[test]
 fn checked_projected_reference_returns_an_interior_copy_row_field() {
     let source_text = include_str!("fixtures/projected-owner-returned-indexed-reference.w")
         .replace("struct Leaf { u64[] payload; }",
