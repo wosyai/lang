@@ -50,9 +50,9 @@ impl Drop for OwnedChild {
     }
 }
 
-fn check_tool_budget(deadline: Instant, cancelled: &impl Fn() -> bool) -> io::Result<()> {
+fn check_tool_budget(deadline: Option<Instant>, cancelled: &impl Fn() -> bool) -> io::Result<()> {
     if cancelled() { return Err(io::Error::new(io::ErrorKind::Interrupted, "selected comptime tools were cancelled")); }
-    if Instant::now() >= deadline {
+    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
         return Err(io::Error::new(io::ErrorKind::TimedOut, "selected comptime tool deadline expired"));
     }
     Ok(())
@@ -60,7 +60,7 @@ fn check_tool_budget(deadline: Instant, cancelled: &impl Fn() -> bool) -> io::Re
 
 pub fn execute_selected_comptime_tool(
     invocation: ComptimeToolInvocation<'_>, max_stdout: Option<usize>,
-    deadline: Instant, cancelled: &impl Fn() -> bool,
+    deadline: Option<Instant>, cancelled: &impl Fn() -> bool,
 ) -> io::Result<OwnedComptimeToolResult> {
     check_tool_budget(deadline, cancelled)?;
     let mut configured = command(&invocation);
@@ -109,7 +109,8 @@ pub fn execute_selected_comptime_tool(
                 });
             }
         }
-        sleep(deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(5)));
+        let poll = Duration::from_millis(5);
+        sleep(deadline.map_or(poll, |deadline| deadline.saturating_duration_since(Instant::now()).min(poll)));
     }
 }
 
@@ -179,7 +180,7 @@ impl super::ComptimeScratch {
     /// The client owns execution; this is not a daemon request handler.
     pub fn execute_staged_comptime_pair(
         &self, input: StagedComptimePairInputs, builder: ComptimeToolInvocation<'_>,
-        runner: ComptimeToolInvocation<'_>, deadline: Instant, cancelled: &impl Fn() -> bool,
+        runner: ComptimeToolInvocation<'_>, deadline: Option<Instant>, cancelled: &impl Fn() -> bool,
     ) -> io::Result<OwnedStagedComptimePair> {
         let ir = self.ir_path();
         let manifest = self.manifest_path();
@@ -266,7 +267,7 @@ pub fn execute_observed_comptime_set(
     project: &Path, scope: super::LocalComptimeInputScope<'_>, expected_config: [u8; 32],
     attempt: ComptimeExecutionAttempt, staged_watches: &[super::WatchedComptimeFile],
     stages: &[ComptimeEvaluatorStage<'_>],
-    deadline: Instant, cancelled: &impl Fn() -> bool,
+    deadline: Option<Instant>, cancelled: &impl Fn() -> bool,
 ) -> io::Result<OwnedLocalComptimeExecution> {
     execute_owned_comptime_sequence(project, scope, expected_config, attempt, staged_watches,
         deadline, cancelled, |run| {
@@ -288,7 +289,7 @@ pub fn execute_streamed_comptime_set<'ir>(
     project: &Path, scope: super::LocalComptimeInputScope<'_>, expected_config: [u8; 32],
     attempt: ComptimeExecutionAttempt, staged_watches: &[super::WatchedComptimeFile],
     irs: impl Iterator<Item = &'ir [u8]> + Clone, limits: StreamedComptimeStageLimits<'_>,
-    deadline: Instant, cancelled: &impl Fn() -> bool,
+    deadline: Option<Instant>, cancelled: &impl Fn() -> bool,
 ) -> io::Result<OwnedLocalComptimeExecution> {
     // As with full staging, reject an impossible explicit IR budget
     // before any external process. No added limit on evaluator count.
@@ -317,7 +318,7 @@ pub fn execute_streamed_comptime_set<'ir>(
 fn execute_owned_comptime_sequence(
     project: &Path, scope: super::LocalComptimeInputScope<'_>, expected_config: [u8; 32],
     attempt: ComptimeExecutionAttempt, staged_watches: &[super::WatchedComptimeFile],
-    deadline: Instant, cancelled: &impl Fn() -> bool,
+    deadline: Option<Instant>, cancelled: &impl Fn() -> bool,
     visit: impl FnOnce(&mut dyn FnMut(ComptimeEvaluatorStage<'_>) -> io::Result<()>) -> io::Result<()>,
 ) -> io::Result<OwnedLocalComptimeExecution> {
     fn invoke<'a, const N: usize>(

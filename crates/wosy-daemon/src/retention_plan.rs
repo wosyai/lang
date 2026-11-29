@@ -31,7 +31,7 @@ pub(super) struct SourceReads(Arc<Mutex<ReadRegistry>>);
 #[derive(Default)]
 struct ReadRegistry {
     active: BTreeMap<NodeId, usize>,
-    sessions: BTreeMap<u64, (NodeId, Instant)>,
+    sessions: BTreeMap<u64, (NodeId, Option<Instant>)>,
     next_session: u64,
     prepared: usize,
     prepared_bytes: usize,
@@ -83,7 +83,7 @@ pub(super) struct LeaseGrant {
 pub(super) struct SourceLease {
     reads: Arc<Mutex<ReadRegistry>>,
     grant: LeaseGrant,
-    lifetime: Duration,
+    lifetime: Option<Duration>,
     hard_deadline: Option<Instant>,
 }
 
@@ -101,7 +101,7 @@ impl SourceLease {
 
     pub fn deadline(&self) -> Option<Instant> {
         let reads = self.reads.lock().expect("source reader registry");
-        reads.sessions.get(&self.grant.id).map(|(_, expires)| *expires)
+        reads.sessions.get(&self.grant.id).and_then(|(_, expires)| *expires)
     }
 
     /// Linearize a short, already staged update against this exact live
@@ -109,7 +109,7 @@ impl SourceLease {
     pub(super) fn finish_current<T>(&self, apply: impl FnOnce() -> T) -> Option<T> {
         let reads = self.reads.lock().expect("source reader registry");
         let &(root, expires) = reads.sessions.get(&self.grant.id)?;
-        if root != self.grant.root || Instant::now() >= expires { return None; }
+        if root != self.grant.root || expires.is_some_and(|deadline| Instant::now() >= deadline) { return None; }
         let result = apply();
         drop(reads);
         Some(result)
@@ -119,12 +119,13 @@ impl SourceLease {
         let mut reads = self.reads.lock().expect("source reader registry");
         let now = Instant::now();
         let Some((_, expires)) = reads.sessions.get_mut(&self.grant.id) else { return false; };
-        if now >= *expires {
+        if expires.is_some_and(|deadline| now >= deadline) {
             reads.sessions.remove(&self.grant.id);
             return false;
         }
-        let Some(next) = now.checked_add(self.lifetime) else { return false; };
-        *expires = self.hard_deadline.map_or(next, |cutoff| cutoff.min(next));
+        let Some(lifetime) = self.lifetime else { return true; };
+        let Some(next) = now.checked_add(lifetime) else { return false; };
+        *expires = Some(self.hard_deadline.map_or(next, |cutoff| cutoff.min(next)));
         true
     }
 }
@@ -577,7 +578,20 @@ impl SourceStore {
         &self, selection: BuildSourceSelection, lifetime: Duration, start_deadline: Option<Instant>,
         hard_deadline: Option<Instant>, inspect: impl FnOnce(&Transaction, &Node, &SourceConfig) -> Result<()>,
     ) -> Result<Option<SourceLease>> {
-        if lifetime.is_zero() { return Err("a Build diagnostic lease must have a positive lifetime".into()); }
+        self.lease_build_source_policy(selection, Some(lifetime), start_deadline, hard_deadline, inspect)
+    }
+
+    /// This adapter owns the store and drops its session on return. It is not
+    /// a grant for a socket peer or a way to extend existing timed sessions.
+    pub(super) fn lease_process_build_source(&self, selection: BuildSourceSelection) -> Result<Option<SourceLease>> {
+        self.lease_build_source_policy(selection, None, None, None, |_, _, _| Ok(()))
+    }
+
+    fn lease_build_source_policy(
+        &self, selection: BuildSourceSelection, lifetime: Option<Duration>, start_deadline: Option<Instant>,
+        hard_deadline: Option<Instant>, inspect: impl FnOnce(&Transaction, &Node, &SourceConfig) -> Result<()>,
+    ) -> Result<Option<SourceLease>> {
+        if lifetime.is_some_and(|duration| duration.is_zero()) { return Err("a Build diagnostic lease must have a positive lifetime".into()); }
         let start_deadline = start_deadline.into_iter().chain(hard_deadline).min();
         if start_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Err(BuildRequestRejection::Expired.into());
@@ -599,13 +613,14 @@ impl SourceStore {
             if start_deadline.is_some_and(|deadline| now >= deadline) {
                 return Err(BuildRequestRejection::Expired.into());
             }
-            let expires = now.checked_add(lifetime).ok_or("Build diagnostic lease expiry is out of range")?;
-            reads.sessions.retain(|_, (_, expires)| *expires > now);
+            let expires = lifetime.map(|duration| now.checked_add(duration)
+                .ok_or("Build diagnostic lease expiry is out of range")).transpose()?;
+            reads.sessions.retain(|_, (_, expires)| expires.is_none_or(|deadline| deadline > now));
             if reads.sessions.len() == MAX_BUILD_SESSIONS { return Err("Build diagnostic session quota exceeded".into()); }
             let id = reads.next_session.checked_add(1).ok_or("Build diagnostic lease IDs exhausted")?;
             reads.next_session = id;
             let grant = LeaseGrant { id, root };
-            let expires = hard_deadline.map_or(expires, |cutoff| cutoff.min(expires));
+            let expires = expires.into_iter().chain(hard_deadline).min();
             reads.sessions.insert(id, (root, expires));
             SourceLease { reads: Arc::clone(&self.source_reads.0), grant, lifetime, hard_deadline }
         };
@@ -625,7 +640,7 @@ impl SourceStore {
     ) -> Result<Option<(Transaction, SourceRead)>> {
         let mut reads = self.source_reads.0.lock().expect("source reader registry");
         let Some(&(root, expires)) = reads.sessions.get(&grant.id) else { return Ok(None); };
-        if Instant::now() >= expires {
+        if expires.is_some_and(|deadline| Instant::now() >= deadline) {
             reads.sessions.remove(&grant.id);
             return Ok(None);
         }
@@ -716,7 +731,7 @@ impl SourceStore {
             if reads.active.len() > limit { return Err("source retention plan exceeded reader root budget".into()); }
             let tx = self.tree.begin_with_mode(Mode::ReadOnly)?;
             let now = Instant::now();
-            reads.sessions.retain(|_, (_, expires)| *expires > now);
+            reads.sessions.retain(|_, (_, expires)| expires.is_none_or(|deadline| deadline > now));
             let mut active: BTreeSet<_> = reads.active.keys().copied().collect();
             for &(root, _) in reads.sessions.values() {
                 active.insert(root);
@@ -856,16 +871,33 @@ mod lease_tests {
         let grant = LeaseGrant { root, id: 1 };
         let now = Instant::now();
         let cutoff = now + Duration::from_secs(10);
-        reads.lock().unwrap().sessions.insert(grant.id, (root, cutoff));
-        let mut lease = SourceLease { reads, grant, lifetime: Duration::from_secs(30), hard_deadline: Some(cutoff) };
+        reads.lock().unwrap().sessions.insert(grant.id, (root, Some(cutoff)));
+        let mut lease = SourceLease { reads, grant, lifetime: Some(Duration::from_secs(30)), hard_deadline: Some(cutoff) };
         assert!(lease.renew());
         assert_eq!(lease.deadline(), Some(cutoff));
         // Model the same non-renewable authority just after its cutoff,
         // without a real socket, timer sleep or mutable user store.
         lease.hard_deadline = Some(now);
-        lease.reads.lock().unwrap().sessions.insert(grant.id, (root, now));
+        lease.reads.lock().unwrap().sessions.insert(grant.id, (root, Some(now)));
         assert!(!lease.renew());
         assert_eq!(lease.deadline(), None);
+    }
+
+    #[test]
+    fn process_comptime_lease_has_no_clock_expiry_and_releases_its_exact_root() {
+        let reads = Arc::new(Mutex::new(ReadRegistry::default()));
+        let root = NodeId([3; 32]);
+        let grant = LeaseGrant { root, id: 1 };
+        reads.lock().unwrap().sessions.insert(grant.id, (root, None));
+        let lease = SourceLease { reads: Arc::clone(&reads), grant, lifetime: None, hard_deadline: None };
+        assert_eq!(lease.finish_current(|| grant.root), Some(root));
+        assert!(lease.renew());
+        assert_eq!(lease.deadline(), None);
+        lease.release();
+        assert!(lease.finish_current(|| panic!("released authority executed")).is_none());
+        assert!(!lease.renew());
+        assert!(reads.lock().unwrap().sessions.is_empty());
+        drop(lease);
     }
 
     #[test]
@@ -916,7 +948,7 @@ mod lease_tests {
             let grant = lease.grant();
             {
                 let mut reads = store.source_reads.0.lock().unwrap();
-                reads.sessions.get_mut(&grant.id).unwrap().1 = Instant::now();
+                reads.sessions.get_mut(&grant.id).unwrap().1 = Some(Instant::now());
             }
             assert!(store.leased_source_snapshot(grant).unwrap().is_none());
             assert!(!lease.renew());
@@ -938,7 +970,7 @@ mod lease_tests {
             quota();
             {
                 let mut reads = store.source_reads.0.lock().unwrap();
-                reads.sessions.get_mut(&slots[0].grant().id).unwrap().1 = Instant::now();
+                reads.sessions.get_mut(&slots[0].grant().id).unwrap().1 = Some(Instant::now());
             }
             let replacement = open().unwrap().unwrap();
             assert!(!slots[0].renew());

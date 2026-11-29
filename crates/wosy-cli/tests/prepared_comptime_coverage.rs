@@ -1482,7 +1482,7 @@ u32 different = solve(7, 13);
             let selected = client.prepare_selected_pair_ordinary_inputs(
                 &owner, &stage, &project.join("artifact"), wosy_cli::source_state::SelectedPairToolBudget {
                     watch_limits: wosy_project::packages::ComptimeWatchLimits::default(),
-                    evaluator_ir_bytes: 1 << 20, evaluator_module_bytes: 1 << 20, timeout: Duration::from_secs(10),
+                    evaluator_ir_bytes: 1 << 20, evaluator_module_bytes: 1 << 20, timeout: Some(Duration::from_secs(10)),
                 }, || false,
             ).unwrap().expect("real first selected compilation");
             assert_eq!(selected.source().selection().root, first.root);
@@ -1685,7 +1685,7 @@ u32 tied = first ^ second;
         assert!(actual.prepare_selected_ordered_ordinary_inputs(
             &owner, &receipts.0, &root.join("must-not-publish"), SelectedPairToolBudget {
                 watch_limits: wosy_project::packages::ComptimeWatchLimits::default(),
-                evaluator_ir_bytes: usize::MAX, evaluator_module_bytes: u64::MAX, timeout: TTL,
+                evaluator_ir_bytes: usize::MAX, evaluator_module_bytes: u64::MAX, timeout: Some(TTL),
             }, || false,
         ).unwrap().is_none());
         assert!(!order.exists());

@@ -48,8 +48,8 @@ pub(super) fn diagnostic_deadline(timeout: Duration) -> Result<Instant> {
     Instant::now().checked_add(timeout).ok_or("invalid diagnostic session deadline".into())
 }
 
-pub(super) fn require_diagnostic_time(deadline: Instant) -> Result<()> {
-    if Instant::now() < deadline { Ok(()) }
+pub(super) fn require_diagnostic_time(deadline: impl Into<Option<Instant>>) -> Result<()> {
+    if deadline.into().is_none_or(|deadline| Instant::now() < deadline) { Ok(()) }
     else { Err(diagnostic_timeout()) }
 }
 

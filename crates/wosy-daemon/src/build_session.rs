@@ -245,6 +245,16 @@ impl SourceStorageWorker {
         self.open_build_diagnostics_before(selected, lifetime, None).await
     }
 
+    /// Open a process-owned selected comptime session. The only current caller
+    /// holds the local store custody; no wire operation opens this session.
+    pub async fn open_process_comptime(
+        &self, selected: BuildSourceSelection,
+    ) -> Result<Option<BuildDiagnosticSession<'_>>> {
+        let slot = self.try_slot()?;
+        let lease = self.spawn_reserved(slot, move |store| store.lease_process_build_source(selected)).await??;
+        Ok(lease.map(|lease| BuildDiagnosticSession { worker: self, lease: Arc::new(lease) }))
+    }
+
     /// Accept the normal selected-source lease only after verifying the
     /// witnessed subset of one direct installed Git base. This is a local
     /// adapter operation, not a wire action or whole-workspace claim.

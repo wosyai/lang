@@ -103,7 +103,7 @@ pub(crate) fn execute_selected_pair_wasip1(
     scope: wosy_project::packages::LocalComptimeInputScope<'_>,
     expected_config: [u8; 32], attempt: wosy_project::packages::ComptimeExecutionAttempt,
     private_parent: &Path, max_ir_bytes: usize, max_module_bytes: u64,
-    deadline: std::time::Instant, cancelled: &impl Fn() -> bool,
+    deadline: Option<std::time::Instant>, cancelled: &impl Fn() -> bool,
 ) -> io::Result<wosy_project::packages::OwnedLocalComptimeExecution> {
     execute_selected_concrete_wasip1(plan.evaluators(), project, scope, expected_config, attempt,
         private_parent, max_ir_bytes, max_module_bytes, plan.max_stdout(), deadline, cancelled)
@@ -114,7 +114,7 @@ pub(crate) fn execute_selected_concrete_wasip1(
     scope: wosy_project::packages::LocalComptimeInputScope<'_>,
     expected_config: [u8; 32], attempt: wosy_project::packages::ComptimeExecutionAttempt,
     private_parent: &Path, max_ir_bytes: usize, max_module_bytes: u64, max_stdout: usize,
-    deadline: std::time::Instant, cancelled: &impl Fn() -> bool,
+    deadline: Option<std::time::Instant>, cancelled: &impl Fn() -> bool,
 ) -> io::Result<wosy_project::packages::OwnedLocalComptimeExecution> {
     use wosy_project::packages::{execute_observed_comptime_set, execute_streamed_comptime_set,
         observe_owned_comptime_inputs_with_scratch, LocalComptimeInputScope, StreamedComptimeStageLimits};
@@ -143,7 +143,7 @@ pub(crate) fn execute_selected_closed_wasip1(
     expected_config: [u8; 32], attempt: wosy_project::packages::ComptimeExecutionAttempt,
     watches: &[wosy_project::packages::WatchedComptimeFile],
     private_parent: &Path, max_module_bytes: u64,
-    deadline: std::time::Instant, cancelled: &impl Fn() -> bool,
+    deadline: Option<std::time::Instant>, cancelled: &impl Fn() -> bool,
 ) -> io::Result<wosy_project::packages::OwnedLocalComptimeExecution> {
     let ir = evaluator.ir();
     let file = EvaluatorFiles::create(private_parent, |file| {
@@ -308,7 +308,7 @@ mod process_tests {
         invocation: ClosedComptimeInvocation<'_>, max_stdout: Option<usize>,
         deadline: Instant, cancelled: &impl Fn() -> bool,
     ) -> io::Result<wosy_project::packages::OwnedComptimeToolResult> {
-        wosy_project::packages::execute_selected_comptime_tool(tool_invocation(invocation), max_stdout, deadline, cancelled)
+        wosy_project::packages::execute_selected_comptime_tool(tool_invocation(invocation), max_stdout, Some(deadline), cancelled)
     }
 
     fn shell(code: &str) -> ClosedComptimeInvocation<'_> {
@@ -328,6 +328,20 @@ mod process_tests {
             .err().unwrap().to_string().contains("stdout bound"));
         let ordinary = owned_process(shell("exit 7"), None, deadline(), &|| false).unwrap();
         assert_eq!(ordinary.status().code(), Some(7));
+    }
+
+    #[test]
+    fn process_owned_tool_without_a_clock_cutoff_remains_cancellable() {
+        use wosy_project::packages::execute_selected_comptime_tool as execute;
+        let run = execute(tool_invocation(shell("printf '42\\n'")), Some(3), None, &|| false).unwrap();
+        assert_eq!(run.stdout(), b"42\n");
+        // A controllable polling budget, independent of time and without
+        // suppressing any configured deadline on the other path.
+        let polls = std::cell::Cell::new(0usize);
+        let cancel = || { polls.set(polls.get() + 1); polls.get() > 5 };
+        let stop = execute(tool_invocation(shell("while :; do :; done")), None, None, &cancel)
+            .err().expect("owner cancellation should stop the child");
+        assert_eq!(stop.kind(), io::ErrorKind::Interrupted);
     }
 
     #[test]

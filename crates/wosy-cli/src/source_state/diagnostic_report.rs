@@ -193,7 +193,7 @@ pub struct SelectedPairToolBudget {
     pub watch_limits: wosy_project::packages::ComptimeWatchLimits,
     pub evaluator_ir_bytes: usize,
     pub evaluator_module_bytes: u64,
-    pub timeout: Duration,
+    pub timeout: Option<Duration>,
 }
 
 struct LiveCapture {
@@ -560,7 +560,7 @@ impl SqliteSourceState {
     }
 
     fn capture_live(
-        &mut self, target: &str, profile: &str, deadline: Instant, max_authored_source_bytes: usize,
+        &mut self, target: &str, profile: &str, deadline: impl Into<Option<Instant>> + Copy, max_authored_source_bytes: usize,
         observe_builder: bool,
     ) -> Result<std::result::Result<LiveCapture, LiveCaptureRefusal>> {
         use LiveCaptureRefusal as Outcome;
@@ -716,7 +716,7 @@ fn bind_builder_inputs(
 fn prepare_comptime_builder_inputs(
     source: AcknowledgedSourceGeneration, observed: Option<ObservedBuilderBasis>, target: &str, profile: &str,
     output: &Path, observation: wosy_project::ArtifactComptimeObservation,
-    mut ready: wosy_daemon::SelectedComptimeContinuation<'_>, deadline: Instant, tool_elapsed: Duration,
+    mut ready: wosy_daemon::SelectedComptimeContinuation<'_>, deadline: Option<Instant>, tool_elapsed: Duration,
 ) -> Result<Option<SelectedPairOrdinaryInputs>> {
     require_diagnostic_time(deadline)?;
     let observed = observed.ok_or("selected comptime artifact has no live builder inputs")?;
@@ -814,7 +814,7 @@ impl SqliteSourceState {
         use wosy_project::packages::{observe_owned_local_comptime_inputs, ComptimeExecutionAttempt, LocalComptimeInputScope};
         let Some(plan) = owner.plan() else { return Ok(None); };
         let Some(evaluators) = plan.wasip1_output() else { return Ok(None); };
-        let deadline = llvm_deadline(plan.profile(), budget.timeout)?;
+        let deadline = budget.timeout.map(|timeout| llvm_deadline(plan.profile(), timeout)).transpose()?;
         let Ok(initial) = self.capture_live(plan.target(), plan.profile(), deadline, usize::MAX, true)? else { return Ok(None); };
         let source = initial.captured.source;
         if source.selection().root != plan.source_root()
@@ -832,7 +832,7 @@ impl SqliteSourceState {
             ComptimeExecutionAttempt {
                 seal: owner.execution_seal().clone(), root: plan.source_root().0,
                 generation: source.generation(), authored_cst: plan.authored_cst().0,
-            }, private_parent, budget.evaluator_ir_bytes, budget.evaluator_module_bytes, deadline.into_std(), &cancelled,
+            }, private_parent, budget.evaluator_ir_bytes, budget.evaluator_module_bytes, deadline.map(Instant::into_std), &cancelled,
         )?;
         let tool_elapsed = tool_started.elapsed();
         let Some(ready) = owner.prepare_owned_result(source.generation(), &execution)? else { return Ok(None); };
@@ -866,7 +866,7 @@ impl SqliteSourceState {
     ) -> Result<Option<SelectedPairOrdinaryInputs>> {
         use wosy_project::{packages::{ComptimeExecutionAttempt, LocalComptimeInputScope}, ArtifactComptimeObservation};
         let Some(plan) = owner.plan() else { return Ok(None); };
-        let deadline = llvm_deadline(plan.profile(), budget.timeout)?;
+        let deadline = budget.timeout.map(|timeout| llvm_deadline(plan.profile(), timeout)).transpose()?;
         let Ok(initial) = self.capture_live(plan.target(), plan.profile(), deadline, usize::MAX, true)? else { return Ok(None); };
         let source = initial.captured.source;
         if source.selection().root != plan.source_root() || source.selection().project != plan.project()
@@ -883,7 +883,7 @@ impl SqliteSourceState {
                 seal: owner.execution_seal().clone(), root: plan.source_root().0,
                 generation: source.generation(), authored_cst: plan.authored_cst().0,
             }, private_parent, budget.evaluator_ir_bytes, budget.evaluator_module_bytes,
-            wosy_compiler::OrderedClosedWasip1::MAX_STDOUT, deadline.into_std(), &cancelled,
+            wosy_compiler::OrderedClosedWasip1::MAX_STDOUT, deadline.map(Instant::into_std), &cancelled,
         )?;
         let tool_elapsed = tool_started.elapsed();
         let Some(ready) = owner.prepare_owned_results(source.generation(), &execution)? else { return Ok(None); };
@@ -916,7 +916,7 @@ impl SqliteSourceState {
         use wosy_project::{ArtifactComptimeObservation, ArtifactComptimeSiteObservation};
         use wosy_project::packages::{observe_owned_local_comptime_watch_batch, ComptimeExecutionAttempt, LocalComptimeInputScope};
         let Some(plan) = owner.plan() else { return Ok(None); };
-        let deadline = llvm_deadline(plan.profile(), budget.timeout)?;
+        let deadline = budget.timeout.map(|timeout| llvm_deadline(plan.profile(), timeout)).transpose()?;
         let Ok(initial) = self.capture_live(plan.target(), plan.profile(), deadline, usize::MAX, true)? else {
             return Ok(None);
         };
@@ -956,7 +956,7 @@ impl SqliteSourceState {
                 ComptimeExecutionAttempt {
                     seal: owner.execution_seal().clone(), root: plan.source_root().0,
                     generation: source.generation(), authored_cst: plan.authored_cst().0,
-                }, &before.watches, private_parent, budget.evaluator_module_bytes, deadline.into_std(), &cancelled,
+                }, &before.watches, private_parent, budget.evaluator_module_bytes, deadline.map(Instant::into_std), &cancelled,
             )?);
         }
         let tool_elapsed = tool_started.elapsed();

@@ -112,11 +112,11 @@ fn revision(hash: blake3::Hash) -> ContentRevision {
 /// The aggregate cap is shared by the root and all reachable source files.
 pub(crate) struct LiveSourceReader {
     remaining: usize,
-    deadline: Instant,
+    deadline: Option<Instant>,
 }
 
 impl LiveSourceReader {
-    pub(crate) fn new(bytes: usize, deadline: Instant) -> Self { Self { remaining: bytes, deadline } }
+    pub(crate) fn new(bytes: usize, deadline: impl Into<Option<Instant>>) -> Self { Self { remaining: bytes, deadline: deadline.into() } }
 
     pub(crate) fn check_time(&self) -> io::Result<()> {
         require_live_time(self.deadline)
@@ -135,8 +135,8 @@ impl LiveSourceReader {
     }
 }
 
-fn require_live_time(deadline: Instant) -> io::Result<()> {
-    if Instant::now() < deadline { Ok(()) }
+fn require_live_time(deadline: impl Into<Option<Instant>>) -> io::Result<()> {
+    if deadline.into().is_none_or(|deadline| Instant::now() < deadline) { Ok(()) }
     else { Err(io::Error::new(io::ErrorKind::TimedOut, "diagnostic session deadline elapsed")) }
 }
 

@@ -141,7 +141,7 @@ impl SqliteSourceState {
             wosy_project::packages::ComptimeExecutionAttempt {
                 seal: staging.execution_seal().clone(),
                 root: binding.proposed.0, generation: binding.attempt, authored_cst: original.authored_cst().0,
-            }, &original.watches().files, &staging.execution_stages(max_module_bytes), deadline, &cancelled,
+            }, &original.watches().files, &staging.execution_stages(max_module_bytes), Some(deadline), &cancelled,
         )?;
         let terminals = execution.pairs().iter().map(|pair| (pair.runner().status(), pair.runner().stdout())).collect::<Vec<_>>();
         if cancelled() || !self.pending_base_is_current(binding)? { return Ok(None); }

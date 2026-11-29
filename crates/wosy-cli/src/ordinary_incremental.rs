@@ -103,7 +103,6 @@ pub(super) fn try_selected_comptime(
     use wosy_cli::source_state::SelectedPairToolBudget;
     use wosy_daemon::{SelectedComptimePreparation, SourceStorageWorker};
     type BoxError = Box<dyn std::error::Error + Send + Sync>;
-    const LIFETIME: Duration = Duration::from_secs(120);
 
     if wosy_project::SelectedComptimeTools::load(root, target, profile)?.is_none() {
         return Ok(false);
@@ -130,7 +129,7 @@ pub(super) fn try_selected_comptime(
         let Some(selected) = state.acknowledged_build_source(target)? else { return Ok(None); };
         let one = NonZeroUsize::MIN;
         let worker = SourceStorageWorker::new(Arc::clone(&store), tokio::runtime::Handle::current(), one, one, one)?;
-        let Some(session) = worker.open_build_diagnostics(selected, LIFETIME).await? else { return Ok(None); };
+        let Some(session) = worker.open_process_comptime(selected).await? else { return Ok(None); };
         let limits = BaseCstAdmissionLimits {
             records: usize::MAX, record_bytes: usize::MAX, graph_edges: usize::MAX,
             expanded_record_bytes: usize::MAX, cst_occurrences: usize::MAX, cst_depth: usize::MAX,
@@ -140,7 +139,7 @@ pub(super) fn try_selected_comptime(
             watch_limits: wosy_project::packages::ComptimeWatchLimits {
                 entries: usize::MAX, files: usize::MAX, content_bytes: u64::MAX,
             },
-            evaluator_ir_bytes: usize::MAX, evaluator_module_bytes: u64::MAX, timeout: LIFETIME,
+            evaluator_ir_bytes: usize::MAX, evaluator_module_bytes: u64::MAX, timeout: None,
         };
         let result = match session.prepare_selected_wasip1_comptime(profile.to_owned(), limits, usize::MAX).await? {
             SelectedComptimePreparation::Pair(owner) => {
