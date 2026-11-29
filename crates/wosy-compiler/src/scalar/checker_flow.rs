@@ -7706,7 +7706,10 @@ pub(super) fn exact_integer_return_at_entry(
     expected: &ScalarType,
     arguments: &[&BigInt],
 ) -> Option<BigInt> {
-    exact_integer_return_at_entry_mode(calls, expected, arguments, ())
+    let value=exact_integer_return_at_entry_mode(calls, expected, arguments, ());
+    #[cfg(feature = "internal-checker")]
+    let value=value.or_else(|| exact_pure_integer_tree_return(calls,expected,arguments).map(|(value,_)|value));
+    value
 }
 
 #[cfg(feature = "internal-checker")]
@@ -12946,19 +12949,8 @@ impl IntegerInputs {
         let mut stack=Vec::<BigInt>::new();
         let mut values=Vec::with_capacity(self.0.len());
         for row in &self.0 {
-            for step in program {
-                match *step {
-                    ExactIntegerTreeStep::Literal(value)=>stack.push(value.clone()),
-                    ExactIntegerTreeStep::Axis(axis)=>stack.push(row.get(axis)?.singleton_value()?.clone()),
-                    ExactIntegerTreeStep::Operation(operation)=>{
-                        let right=stack.pop()?;
-                        let left=stack.pop()?;
-                        stack.push(apply_observed_integer_operator_with_bounds(operation,left,right,&min,&max)?);
-                    }
-                }
-            }
-            if stack.len()!=1 { return None; }
-            values.push(Rc::new(IntegerSet::singleton(&stack.pop()?)));
+            let value=run_exact_integer_tree(program,row,&min,&max,&mut stack)?;
+            values.push(Rc::new(IntegerSet::singleton(&value)));
         }
         for (row,value) in self.0.iter_mut().zip(values) { row.push(value); }
         Some(())
@@ -13045,6 +13037,52 @@ fn exact_integer_tree<'a>(
         }
     }
     Some(tape)
+}
+
+#[cfg(feature = "internal-checker")]
+fn run_exact_integer_tree(
+    tape:&[ExactIntegerTreeStep<'_>], row:&IntegerRow, min:&BigInt, max:&BigInt, stack:&mut Vec<BigInt>,
+)->Option<BigInt> {
+    for step in tape {
+        match *step {
+            ExactIntegerTreeStep::Literal(value)=>stack.push(value.clone()),
+            ExactIntegerTreeStep::Axis(axis)=>stack.push(row.get(axis)?.singleton_value()?.clone()),
+            ExactIntegerTreeStep::Operation(operation)=>{
+                let right=stack.pop()?;
+                let left=stack.pop()?;
+                stack.push(apply_observed_integer_operator_with_bounds(operation,left,right,min,max)?);
+            }
+        }
+    }
+    if stack.len()!=1 { return None; }
+    stack.pop()
+}
+
+#[cfg(feature = "internal-checker")]
+pub(super) fn exact_pure_integer_tree_return(
+    calls:&FunctionCallSites, expected:&ScalarType, arguments:&[&BigInt],
+)->Option<(BigInt,super::ByteSpan)> {
+    let structure=&calls.structure;
+    if integer_tail_type(calls)?!=expected || !calls.checker_pure_calling_frame()
+        || !calls.call_occurrences.is_empty() || !calls.callable_escapes.is_empty()
+        || !structure.module_storage_uses.is_empty()
+    { return None; }
+    let [block] = structure.blocks.as_slice() else { return None; };
+    let [item]=block.items.as_slice() else { return None; };
+    let BlockItemKind::FinalOutput(slot)=item.kind else { return None; };
+    if block.unsafe_context || structure.root.0!=0 || slot.output!=0 { return None; }
+    structure.prepared_exact_integer_binary(slot.expression)?;
+    let formals=calls.boundary.checker_parameter_bindings.as_deref()?;
+    let parameters=&calls.boundary.parameters;
+    if arguments.len()!=parameters.len() || formals.len()!=parameters.len() { return None; }
+    let mut roots=IntegerRoots::default();
+    for ((formal,parameter),argument) in formals.iter().zip(parameters).zip(arguments) {
+        if !super::typecheck::integer_literal_fits_type(argument,&parameter.ty) { return None; }
+        roots.add(formal,&parameter.ty);
+    }
+    let tape=exact_integer_tree(calls,&roots,slot.expression,expected)?;
+    let (min,max)=super::typecheck::integer_bounds(expected)?;
+    Some((run_exact_integer_tree(&tape,&exact_integer_entry_row(arguments),&min,&max,&mut Vec::new())?,slot.span))
 }
 
 #[cfg(feature = "internal-checker")]

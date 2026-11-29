@@ -3044,3 +3044,21 @@ fn exact_nested_wide_startup_distinguishes_rank_arithmetic_and_bitwise_controls(
         }
     }
 }
+
+#[test]
+fn exact_plain_startup_return_carries_the_original_pure_nested_expression() {
+    for layout in ["native","wasm-wasip1"] {
+        let fixture=Fixture::new();
+        let source=r#"%%start
+            i32(i32,i32,i32,i32,i32) calc=fn(a,b,c,d,e){ (((a*b)+c)/d)%e };
+            i32 answer=calc(9,5,7,4,5);
+            core.require(answer==3,{.stdout="";.stderr="actual pure tail";.code=79;.files=[];});
+        %%end"#;
+        fixture.package("",layout,"dev","",source);
+        assert_terminal(&fixture.run(&["--main-flow-only"]),0,b"",b"");
+        fixture.package("",layout,"dev","",&source.replace("calc(9,5,7,4,5)","calc(9,5,3,4,5)"));
+        assert_terminal(&fixture.run(&["--main-flow-only"]),79,b"",b"actual pure tail");
+        fixture.package("",layout,"dev","",&source.replace("calc(9,5,7,4,5)","calc(9,5,7,0,5)"));
+        assert!(!fixture.run(&["--main-flow-only"]).status.success());
+    }
+}

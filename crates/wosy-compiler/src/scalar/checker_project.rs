@@ -5052,6 +5052,39 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
         named_root: Option<NamedStackRoot>, forwarded: &[ByteSpan],
     ) -> Result<ActualCallResult, ProjectCheck> {
         #[cfg(feature = "internal-checker")]
+        if !NAMED && !Observer::ENABLED && is_integer_type(expected) && forwarded.is_empty() {
+            let ordered_trace=collection.and_then(|ordered|
+                ordered.failures.borrow().startup_search.clone().map(|trace|(ordered,trace)));
+            let plain=ordered_trace.as_ref().is_none_or(|(ordered,trace)| ACTUAL_STARTUP
+                && ordered.startup_site.is_some() && ordered.startup_site_source.is_some()
+                && trace.borrow().proof_free_scalar_initializers);
+            if plain {
+                // One typed pure output has no internal branch, requirement
+                // or effect. Preserve the original ordered source events
+                // and return the value at the actual typed argument tuple.
+                if let Some((value,output))=super::checker_flow::exact_pure_integer_tree_return(body,expected,exact) {
+                    if let Some((ordered,trace))=ordered_trace {
+                        use failure_search::PathStep;
+                        let site=ordered.startup_site.ok_or(ProjectCheck::Unsupported)?;
+                        let at=site.topology.occurrences.get(site.occurrence.0)
+                            .ok_or(ProjectCheck::MissingRootOccurrences)?.span;
+                        let owner=ordered.startup_site_source.ok_or(ProjectCheck::Unsupported)?;
+                        let site=wosy_syntax::SourceSpan::new(owner.clone(),at);
+                        let mut trace=trace.borrow_mut();
+                        trace.append(PathStep::Call(site.clone())).ok_or(ProjectCheck::Unsupported)?;
+                        trace.append(PathStep::Output(wosy_syntax::SourceSpan::new(source.clone(),output)))
+                            .ok_or(ProjectCheck::Unsupported)?;
+                        if trace.invalid() { return Err(ProjectCheck::Unsupported); }
+                        if trace.remaining()==0 && trace.cannot_continue() {
+                            return Err(ProjectCheck::StartupAuthoredLimitReached);
+                        }
+                        trace.append(PathStep::Return(site)).ok_or(ProjectCheck::Unsupported)?;
+                    }
+                    return Ok(ActualCallResult::Integer(value));
+                }
+            }
+        }
+        #[cfg(feature = "internal-checker")]
         let traced_rank = self.traces_original_startup_rank(body, collection);
         #[cfg(not(feature = "internal-checker"))]
         let traced_rank = false;
@@ -39968,6 +40001,52 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
         }
         let missing = false_proof.replace("%%end", "unchanged(); %%end");
         assert!(matches!(run(&missing, ScalarCheckerScope::CurrentPackage), Err(ScalarOrderedCheckerOutcome::Unsupported)));
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    fn pure_exact_startup_expression_reports_original_ordered_output_span() {
+        use failure_search::PathStep;
+        let app=source("src/main.w","actual-pure-integer-tail-source-trace");
+        let program=r#"%%start
+            i32(i32,i32,i32,i32,i32) calc=fn(a,b,c,d,e){ (((a*b)+c)/d)%e };
+            i32 answer=calc(9,5,7,4,5);
+            core.require(answer==999,{.stdout="";.stderr="same call path";.code=79;.files=[];});
+        %%end"#;
+        let at=|text:&str| {
+            let start=program.find(text).unwrap() as u32;
+            wosy_syntax::SourceSpan::new(app.clone(),ByteSpan::new(start,start+text.len() as u32))
+        };
+        for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+            let owner=prepare_checker_project(
+                vec![(declarations(&app,program),Vec::new())],vec![app.clone()],
+                ScalarPreparationInputs {target_layout},
+            ).unwrap();
+            let (project,calls)=owner.parts();
+            let item=project.modules[0].items.iter().position(|item|
+                matches!(item,ScalarItem::Function(f) if f.name=="calc")).unwrap();
+            let body=calls.function_body(0,item,None).unwrap();
+            let root=&body.structure.blocks[body.structure.root.0];
+            let [leaf]=root.items.as_slice() else { panic!("one typed leaf"); };
+            let BlockItemKind::FinalOutput(output)=leaf.kind else { panic!("one typed output"); };
+            let output=wosy_syntax::SourceSpan::new(app.clone(),output.span);
+            let prepare=prepare_loaded_scalar_ordered_local_proof_contexts(
+                vec![(declarations(&app,program),Vec::new())],[],vec![app.clone()],
+                ScalarPreparationInputs {target_layout},ScalarCheckerScope::MainFlowOnly,Vec::new(),
+            ).unwrap();
+            let (records,_,trace,active)=prepare
+                .search_startup_authored_path(std::num::NonZeroUsize::MIN).unwrap();
+            assert!(active);
+            assert_eq!(records.len(),1);
+            let recorded=trace.selected_steps().next().unwrap().iter()
+                .filter(|step| matches!(step,PathStep::Call(_)|PathStep::Output(_)|PathStep::Return(_)))
+                .cloned().collect::<Vec<_>>();
+            assert_eq!(recorded,[
+                PathStep::Call(at("calc(9,5,7,4,5)")),
+                PathStep::Output(output),
+                PathStep::Return(at("calc(9,5,7,4,5)")),
+            ]);
+        }
     }
 
     #[cfg(feature = "internal-checker")]
