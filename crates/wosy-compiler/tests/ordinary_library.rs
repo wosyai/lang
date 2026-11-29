@@ -4710,11 +4710,13 @@ fn checked_projected_reference_joins_actual_generic_variants_at_private_return()
 u64(u64,u64) observe"#)
         .replace("*u64 result = _make(count,index);\n    if (result == null) { 0 } else { *result }",
             "*!u64 result = _relay(count,index); *result = 37; *result");
-    let optional = text.replace("&!root[0].tips[0].payload[index]",
-        "if (index == count) { null } else { &!root[0].tips[0].payload[index] }")
-        .replace("*result = 37; *result", "if (result == null) { 0 } else { *result = 37; *result }");
+    let trapping = text.replace("&!root[0].tips[0].payload[index]",
+        "if (index == count) { null } else { &!root[0].tips[0].payload[index] }");
+    let optional = trapping.replace("*result = 37; *result", "if (result == null) { 0 } else { *result = 37; *result }");
     let source = source("checked-generic-joined-return", "src/main.w");
-    for (nullable, text) in [(false, text.as_str()), (true, optional.as_str())] {
+    for (suffix, source_text) in [("", &text), ("-null", &optional), ("-trap", &trapping)] {
+        let nullable = !suffix.is_empty();
+        let text = source_text.as_str();
         for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
             let prepare = |text: &str| prepare_scalar_project_with_access(vec![(declarations(&source, text), Vec::new())],
                 vec![source.clone()], ScalarPreparationInputs { target_layout },
@@ -4736,6 +4738,13 @@ u64(u64,u64) observe"#)
             assert_eq!(ir.lines().filter(|line| line.contains("call void @__wosy_core_free(ptr %checked_backing_base")).count(), 1);
             assert_eq!(ir.contains("checked_projected_present"), nullable);
             let observer = function_with_suffix(&module, "observe");
+            if suffix == "-trap" {
+                let checked = function_with_suffix(&module, "check_non_null_address");
+                let caller = module.get_function(&observer).unwrap().print_to_string().to_string();
+                let guard = caller.find(&format!("call void @{checked}(")).expect("linked D-0033 null guard");
+                let write = caller.find(", ptr %deref").expect("actual checked scalar store");
+                assert!(guard < write);
+            }
             if let Some(dir) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
                 let layout = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
                 let ir = ir.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
@@ -4745,7 +4754,7 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %index) {{
     ret i64 %result
 }}
     "#);
-                std::fs::write(std::path::PathBuf::from(dir).join(format!("{layout}-checked-generic-joined-return{}.ll", if nullable { "-null" } else { "" })),
+                std::fs::write(std::path::PathBuf::from(dir).join(format!("{layout}-checked-generic-joined-return{suffix}.ll")),
                     format!("{ir}{adapter}")).unwrap();
             }
             let escaped = prepare(&text.replace("_relay", "relay"))
