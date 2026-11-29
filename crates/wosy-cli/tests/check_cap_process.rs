@@ -194,9 +194,9 @@ fn check_cap_process_keeps_late_formal_analysis_and_never_falls_back() {
             assert!(diagnostic.contains("proof obligation failed") && diagnostic.contains("explicit call entry: cost = 1")
                 && diagnostic.contains("contextual value at entry: 3; at exit: 3") && !diagnostic.contains("[first]"), "{diagnostic}");
 
-            // This legitimate Bool-returning initializer composes a call
-            // result with OR, which the bounded startup corridor refuses.
-            let unsupported = format!(r#"%%start
+            // The completed call's exact Boolean selects only the reached
+            // branch, and has not executed a call visitor for the RHS.
+            let composed = format!(r#"%%start
                 bool(bool, i8) choose = fn(flag, entry) {{
                     core.require(entry != 3, {{ .stdout = "producer"; .stderr = ""; .code = 0; .files = []; }});
                     if (flag) {{ true }} else {{ false }}
@@ -210,7 +210,13 @@ fn check_cap_process_keeps_late_formal_analysis_and_never_falls_back() {
                 }};
                 core.require(status < 7, {{ .stdout = "after"; .stderr = ""; .code = status; .files = []; }});
             %%end"#);
-            fs::write(project.0.join("src/main.w"), unsupported).unwrap();
+            fs::write(project.0.join("src/main.w"), &composed).unwrap();
+            assert_terminal(&project.run(&[scope, "--max-errors", "8"]), 5, b"produceryesafter", b"");
+            let opposite = composed.replace("bool initialized = true", "bool initialized = false");
+            fs::write(project.0.join("src/main.w"), &opposite).unwrap();
+            assert_terminal(&project.run(&[scope, "--max-errors", "8"]), 6, b"producernoafter", b"");
+            let live = opposite.replace("ready || false", "ready || choose(false, 3)");
+            fs::write(project.0.join("src/main.w"), live).unwrap();
             assert_terminal(&project.run(&[scope, "--max-errors", "8"]), 2, b"",
                 b"wosy: check: unsupported analysis; no result published\n");
             assert!(!project.output().exists());
@@ -1092,6 +1098,46 @@ fn check_cap_process_proves_and_refutes_projected_startup_float_values() {
                         assert_terminal(&result, 13, b"float", b"[float]");
                         assert_eq!(fs::read(project.output().join("float.txt")).unwrap(), b"float");
                         project.clear();
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn check_cap_process_uses_the_reached_atoms_of_large_startup_predicates() {
+    let mut layer = vec!["seed".to_owned(); 64];
+    while layer.len() > 1 {
+        layer = layer.chunks_exact(2).map(|pair| format!("({} && {})", pair[0], pair[1])).collect();
+    }
+    let failure = require("logic", 13, "logic.txt");
+    for layout in ["native", "wasm-wasip1"] {
+        let project = Fixture::new();
+        let program = |last: &str| format!(
+            "%%start bool seed = true; bool(bool) identity = fn(value) {{ value }}; {} %%end",
+            failure.replacen("false", &format!("{} && ({last})", layer[0]), 1)
+        );
+        project.package("", layout, "dev", "", &program("true || identity(seed)"));
+        for (last, expected) in [
+            ("true || identity(seed)", 0),
+            ("false && identity(seed)", 13),
+            ("false || identity(seed)", 2),
+        ] {
+            fs::write(project.0.join("src/main.w"), program(last)).unwrap();
+            for scope in ["--main-flow-only", "--declared-package"] {
+                for mode in [&[][..], &["--all-errors"][..]] {
+                    let mut flags = vec![scope];
+                    flags.extend(mode);
+                    let result = project.run(&flags);
+                    assert_eq!(result.status.code(), Some(expected),
+                        "{layout} {scope} {last}: {}", String::from_utf8_lossy(&result.stderr));
+                    if expected == 13 {
+                        assert_terminal(&result, 13, b"logic", b"[logic]");
+                        assert_eq!(fs::read(project.output().join("logic.txt")).unwrap(), b"logic");
+                        project.clear();
+                    } else {
+                        assert!(!project.output().exists());
                     }
                 }
             }

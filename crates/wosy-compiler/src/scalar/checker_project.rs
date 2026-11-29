@@ -2863,12 +2863,20 @@ fn check_initializer_step<const COLLECT: bool, const PRIVATE_NESTED_SCALAR: bool
             .is_some_and(|trace| trace.borrow().proof_only_continuation());
         let predicate = directive.initializer_predicate.as_ref().ok_or(ProjectCheck::Unsupported)?;
         #[cfg(feature = "internal-checker")]
-        if startup_trace_requested(failures) && !startup_trace_atomic(predicate) { return Err(ProjectCheck::Unsupported); }
-        #[cfg(feature = "internal-checker")]
-        if proof_only && directive.operation == CheckerOperation::Require { return Ok(InitializerStep::Continue); }
+        if proof_only && directive.operation == CheckerOperation::Require
+            && !matches!(predicate, InitializerPredicate::Logic(_))
+        {
+            return Ok(InitializerStep::Continue);
+        }
         let value = evaluate_initializer_predicate(predicate, storage, allow_authored_startup).ok_or(ProjectCheck::Unsupported)?;
         #[cfg(feature = "internal-checker")]
-        if proof_only { return Ok(if value { InitializerStep::Continue } else { InitializerStep::Empty }); }
+        if proof_only {
+            return Ok(if directive.operation == CheckerOperation::Require || value {
+                InitializerStep::Continue
+            } else {
+                InitializerStep::Empty
+            });
+        }
         actual.had_obligations = true;
         if directive.operation.rejects(value, !value) {
             let span = topology.occurrences.get(expression.0).ok_or(ProjectCheck::MissingRootOccurrences)?.span;
@@ -3017,12 +3025,6 @@ fn check_initializer_sequence<const COLLECT: bool, const PRIVATE_NESTED_SCALAR: 
 
 // None is a reached call that pruned the startup lane, not an opaque condition.
 #[cfg(feature = "internal-checker")]
-fn startup_trace_atomic(predicate: &InitializerPredicate) -> bool {
-    matches!(predicate, InitializerPredicate::Boolean(_) | InitializerPredicate::BooleanStorage(_)
-        | InitializerPredicate::IntegerComparison { .. } | InitializerPredicate::FloatComparison { .. })
-}
-
-#[cfg(feature = "internal-checker")]
 fn startup_trace_requested(failures: &Option<&mut OrderedFailures>) -> bool {
     failures.as_ref().is_some_and(|effects| effects.startup_search.is_some())
 }
@@ -3044,8 +3046,8 @@ fn reached_startup_condition(
     allow_authored_startup: bool,
 ) -> Result<Option<bool>, ProjectCheck> {
     #[cfg(feature = "internal-checker")]
-    if startup_trace_requested(failures) && !topology.initializer_predicates.get(&condition).is_some_and(startup_trace_atomic)
-        && !(startup_ordinary_scalars_requested(failures) && !topology.initializer_predicates.contains_key(&condition)
+    if startup_trace_requested(failures) && !topology.initializer_predicates.contains_key(&condition)
+        && !(startup_ordinary_scalars_requested(failures)
             && topology.structure.checked_types.expressions.get(&condition) == Some(&ScalarType::Bool)
             && topology.call_targets.contains_key(&condition))
     {
