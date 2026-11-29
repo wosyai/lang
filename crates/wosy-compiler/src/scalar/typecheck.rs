@@ -136,7 +136,7 @@ pub(super) fn validate_module_generic_type(
         ScalarType::RawPointer(inner) | ScalarType::CheckedReference { inner, .. } => {
             validate_module_generic_type(module, inner, span, generic_parameters, diagnostics)
         }
-        ScalarType::Array { element, .. } => {
+        ScalarType::Array { element, .. } | ScalarType::RuntimeArray { element, .. } => {
             validate_module_generic_type(module, element, span, generic_parameters, diagnostics)
         }
         ScalarType::Callable {
@@ -7846,7 +7846,7 @@ fn validate_generic_type(
         ScalarType::RawPointer(inner) | ScalarType::CheckedReference { inner, .. } => {
             validate_generic_type(program, inner, span, generic_parameters, diagnostics)
         }
-        ScalarType::Array { element, .. } => {
+        ScalarType::Array { element, .. } | ScalarType::RuntimeArray { element, .. } => {
             validate_generic_type(program, element, span, generic_parameters, diagnostics)
         }
         ScalarType::Callable {
