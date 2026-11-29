@@ -455,6 +455,7 @@ pub(super) fn emit_private_runtime_access_call<'ctx>(
         else { return Err("private runtime array call changed its scalar element type".into()); };
     let (pointer, length) = if site.projected {
         if portable || (*mutability == crate::scalar::ScalarReferenceMutability::Shared
+            && !super::projected_owner::is_indexed_call(state, occurrence)
             && !state.signatures.get(symbol).is_some_and(|ty| matches!(ty, ScalarType::Callable { outputs, .. }
                 if crate::scalar::reference_copy_return_signature(parameters, &outputs.outputs))))
         {

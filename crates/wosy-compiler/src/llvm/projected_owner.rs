@@ -868,6 +868,11 @@ pub(super) fn capture_index<'ctx>(
     Ok(Some(pair))
 }
 
+pub(super) fn is_indexed_call(state: &EmitState<'_, '_>, call: usize) -> bool {
+    state.projected_owner.as_ref().and_then(|frame| frame.plan.borrows.get(&call))
+        .is_some_and(|borrow| borrow.indexed.is_some())
+}
+
 pub(super) fn capture_borrow<'ctx>(
     context: &'ctx Context, state: &mut EmitState<'ctx, '_>, call: usize,
     place: &crate::ScalarPlace, element: &ScalarType, declaration: wosy_syntax::ByteSpan,
@@ -878,18 +883,31 @@ pub(super) fn capture_borrow<'ctx>(
     let mut frame = state.projected_owner.take().ok_or("projected loan lacks closed owner")?;
     let loan = frame.plan.borrows.get(&call).ok_or("unplanned projected loan")?;
     if loan.call != call || loan.field != *field || loan.owner.declaration_span != declaration
-        || frame.plan.elements.get(field) != Some(element)
         || nodes.place_ordinal(place) != Some(loan.place)
-        || !matches!(nodes.named_place_root(base), Some(crate::scalar::control::NamedPlaceRootIdentity::Lexical(owner)) if owner == &loan.owner)
         || !matches!(nodes.checked_place_type(place), Some(ScalarType::RuntimeArray { element: actual, .. })
             if actual.as_ref() == element)
         || !frame.borrows.insert(call)
     { return Err("projected loan differs from the approved checked occurrence".into()); }
-    let key = (loan.owner.clone(), field.clone());
-    if frame.vacant.contains(&key) { return Err("projected loan observed a moved field".into()); }
-    let slot = frame.fields.get(&key)
-        .ok_or("projected loan lacks a live owner pair")?;
-    let pair = slot.current(context, state)?;
+    let pair = if let Some(indexed) = &loan.indexed {
+        let crate::ScalarPlace::Index { base, index, .. } = base.as_ref()
+            else { return Err("projected loan lost its exact indexed row".into()); };
+        if indexed.place != loan.place || &indexed.element != element
+            || nodes.expression_ordinal(index) != Some(indexed.selector)
+            || !matches_indexed_row(nodes, index, &indexed.row)
+            || !matches!(nodes.named_place_root(base), Some(crate::scalar::control::NamedPlaceRootIdentity::Lexical(owner)) if owner == &loan.owner)
+            || !frame.indexed_borrows.insert(indexed.address)
+        { return Err("projected loan changed its exact indexed owner".into()); }
+        frame.children.get(&loan.owner).and_then(|children| children.get(&(indexed.row.clone(), field.clone())))
+            .ok_or("projected indexed loan lacks a live child pair")?.current(context, state)?
+    } else {
+        if frame.plan.elements.get(field) != Some(element)
+            || !matches!(nodes.named_place_root(base), Some(crate::scalar::control::NamedPlaceRootIdentity::Lexical(owner)) if owner == &loan.owner)
+        { return Err("projected loan changed its exact field owner".into()); }
+        let key = (loan.owner.clone(), field.clone());
+        if frame.vacant.contains(&key) { return Err("projected loan observed a moved field".into()); }
+        let slot = frame.fields.get(&key).ok_or("projected loan lacks a live owner pair")?;
+        slot.current(context, state)?
+    };
     if !pair.matches(state.target_layout, element) { return Err("projected loan changed signed extent domain".into()); }
     state.projected_owner = Some(frame);
     Ok(pair)

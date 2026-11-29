@@ -11719,7 +11719,7 @@ impl ProjectReferenceResults {
         // reached. No separate birth map for unrelated ordinary allocators.
         let mut ordinary_births = HashMap::<BodyKey, HashSet<ReferenceBindingId>>::new();
         let mut local_sites = HashMap::new();
-        use crate::scalar::control::EmittableProjectedBorrow;
+        use crate::scalar::control::{EmittableIndexedOwnerBorrow, EmittableProjectedBorrow};
         let mut projected_candidates: BTreeMap<BodyKey, HashMap<usize, (PrivateRuntimePairCall, EmittableProjectedBorrow)>> =
             BTreeMap::new();
         let mut generic_instances: BTreeMap<BodyKey, Vec<Vec<ScalarType>>> = BTreeMap::new();
@@ -11779,7 +11779,11 @@ impl ProjectReferenceResults {
                 let CfgPointKind::Call { argument_points, expression, .. } = &call_site.kind else { return None };
                 if argument_points.len() != signature.parameters.len() { return None; }
                 let borrow = argument_points[0];
-                if mutable || child_return {
+                let indexed_call = projected_owners && !child_return && !exclusive_relay
+                    && matches!(routes[&target], PrivateRuntimeAccessRoute::Read(_) | PrivateRuntimeAccessRoute::Write(_));
+                let indexed = indexed_call.then(|| self.callable_point_facts(caller.0, caller.1, caller.2)
+                    .and_then(|facts| facts.indexed_owner_borrows.get(&borrow))).flatten();
+                if mutable || child_return || indexed.is_some() {
                     // Borrowing is the first actual. The remaining exact
                     // scalar actuals must neither touch a projected place
                     // nor run a call during the temporary exclusive loan.
@@ -11815,13 +11819,19 @@ impl ProjectReferenceResults {
                     }
                 }
                 let CfgPointKind::Borrow { place, loan } = &cfg.points.get(borrow.0)?.kind else { return None };
-                if projected_owners && ((caller.0 == target.0 && (exclusive_relay
+                if projected_owners && (indexed.is_some() || (caller.0 == target.0 && (exclusive_relay
                     || (matches!(routes[&target], PrivateRuntimeAccessRoute::Write(_)) && copy_fields)))
                     || generic_access || child_return)
-                    && loan.mode == mode && loan.parent.is_none() && (mutable || child_return)
+                    && loan.mode == mode && loan.parent.is_none() && (mutable || child_return || indexed.is_some())
                     && loan.origin_place == *place
                 {
-                    if let [ReferencePlaceProjection::Field(ScalarFieldReference::Resolved(field))] = place.projections.as_slice() {
+                    let field = match place.projections.as_slice() {
+                        [ReferencePlaceProjection::Field(ScalarFieldReference::Resolved(field))] if indexed.is_none() => Some(field),
+                        [ReferencePlaceProjection::Index(_), ReferencePlaceProjection::Field(ScalarFieldReference::Resolved(field))]
+                            if indexed.is_some_and(|receipt| receipt.owner == place.binding && receipt.field == *field && receipt.mode == mode) => Some(field),
+                        _ => None,
+                    };
+                    if let Some(field) = field {
                         let OccurrenceNode::Expression(address) = *sites.structure.edges.get(&(
                             OccurrenceParent::Expression(ordinal), OccurrenceEdge::CallArgument(0),
                         ))? else { return None; };
@@ -11843,12 +11853,21 @@ impl ProjectReferenceResults {
                         if !normal(callee) || callee.body.unsafe_context
                             || !matches!(outputs.outputs.as_slice(), [output] if output.ty == ScalarType::Unit)
                             || !matches!(place.place, ScalarPlace::Field { ref base, .. }
-                                if matches!(base.as_ref(), ScalarPlace::Name { .. }))
+                                if match base.as_ref() {
+                                    ScalarPlace::Name { .. } => indexed.is_none(),
+                                    ScalarPlace::Index { base, .. } => indexed.is_some() && matches!(base.as_ref(), ScalarPlace::Name { .. }),
+                                    _ => false,
+                                })
                             || !signature.parameters.first().is_some_and(|parameter|
                                 matches!(parameter, ScalarType::CheckedReference { inner, .. }
                                     if sites.structure.checked_types.places.get(&authored).is_some_and(|actual|
                                         scalar_type_identity(actual) == scalar_type_identity(inner.as_ref()))))
                         { return None; }
+                        let indexed = indexed.map(|receipt| EmittableIndexedOwnerBorrow {
+                            owner: receipt.owner.clone(), row: receipt.row.clone(), field: receipt.field.clone(),
+                            element: receipt.element.clone(), address: receipt.address.0, place: receipt.issuance.0,
+                            selector: receipt.selector.0, mode: receipt.mode,
+                        });
                         let result_reads = if child_return { projected_child_result_reads(cfg, borrow, call)? } else { Vec::new() };
                         let retirement = result_reads.last().copied().unwrap_or(call);
                         if generic_access {
@@ -11871,7 +11890,7 @@ impl ProjectReferenceResults {
                             owner: place.binding.declaration_span, target, inherited: false,
                             projected: true, phase_root: false, portable_birth: None,
                         }, EmittableProjectedBorrow { owner: place.binding.clone(), field: field.clone(),
-                            call: occurrence, place: authored.0, issuance: borrow, invocation: call, retirement, result_reads }));
+                            call: occurrence, place: authored.0, issuance: borrow, invocation: call, retirement, result_reads, indexed }));
                         return None;
                     }
                 }
@@ -11955,9 +11974,14 @@ impl ProjectReferenceResults {
         let mut certified_projected = BTreeMap::new();
         for (caller, candidates) in projected_candidates {
             let targets: BTreeSet<_> = candidates.values().map(|(site, _)| site.target).collect();
-            let Some(lanes) = crate::scalar::static_calls::projected_field_lanes(project,
-                candidates.values().map(|(_, origin)| &origin.field))
-                else { continue; };
+            let mut fields = candidates.values().filter(|(_, origin)| origin.indexed.is_none())
+                .map(|(_, origin)| &origin.field).peekable();
+            let lanes = if fields.peek().is_none() { BTreeMap::new() }
+                else {
+                    let Some(lanes) = crate::scalar::static_calls::projected_field_lanes(project, fields)
+                        else { continue; };
+                    lanes
+                };
             let Some(query) = self.projected_array_extents(caller.0, caller.1, caller.2) else { continue; };
             let borrows = candidates.iter().map(|(&call, (_, borrow))| (call, borrow.clone())).collect();
             let Some(closed) = query.closed_owners(&lanes, borrows) else { continue; };

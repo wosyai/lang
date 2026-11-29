@@ -80,6 +80,7 @@ pub(crate) struct EmittableProjectedBorrow {
     pub(crate) invocation: CfgPointId,
     pub(crate) retirement: CfgPointId,
     pub(crate) result_reads: Vec<CfgPointId>,
+    pub(crate) indexed: Option<EmittableIndexedOwnerBorrow>,
 }
 
 #[derive(Clone, Debug)]
@@ -111,6 +112,7 @@ pub(crate) struct EmittableIndexedOwnerBorrow {
     pub(crate) field: ScalarStructFieldId,
     pub(crate) element: ScalarType,
     pub(crate) row: IndexedOwnerRow,
+    pub(crate) address: usize,
     pub(crate) place: usize,
     pub(crate) selector: usize,
     pub(crate) mode: crate::scalar::ScalarReferenceMutability,
@@ -540,13 +542,39 @@ impl<'a> ProjectedExtents<'a> {
         self.closed_owners_with_return(lanes, HashMap::new(), None, Some((output.id, exit.id)), scalar_calls)
     }
 
-    fn indexed_loans(&self, consumed: &BTreeSet<CfgPointId>) -> Option<IndexedLoans> {
+    fn indexed_loans(
+        &self, consumed: &BTreeSet<CfgPointId>, transient: &HashMap<usize, EmittableProjectedBorrow>,
+    ) -> Option<IndexedLoans> {
         use CfgPointKind as K;
         let mut loans = IndexedLoans::default();
         let mut origins = HashMap::new();
         let mut handles = BTreeMap::new();
         let mut used_holders = BTreeSet::new();
+        let direct: BTreeMap<_, _> = transient.values().filter_map(|borrow|
+            borrow.indexed.as_ref().map(|indexed| (borrow.issuance, (borrow, indexed)))).collect();
         for (&issue, receipt) in &self.facts.indexed_owner_borrows {
+            if let Some(&(borrow, indexed)) = direct.get(&issue) {
+                if consumed.contains(&issue) || !borrow.result_reads.is_empty() || borrow.retirement != borrow.invocation
+                    || indexed.owner != receipt.owner || indexed.field != receipt.field
+                    || indexed.element != receipt.element || indexed.row != receipt.row || indexed.mode != receipt.mode
+                    || indexed.address != receipt.address.0 || indexed.place != receipt.issuance.0 || indexed.selector != receipt.selector.0
+                    || loans.issuances.insert(issue, receipt.address.0).is_some()
+                    || loans.borrows.insert(receipt.address.0, indexed.clone()).is_some()
+                    || loans.uses.insert(borrow.invocation, issue).is_some()
+                { return None; }
+                let region = loans.region.entry(issue).or_default();
+                // The checked call enrollment ensures each remaining
+                // argument is a neutral scalar on this unique forward path.
+                let mut cursor = issue;
+                while cursor < borrow.invocation {
+                    if !region.insert(cursor) { return None; }
+                    let [next] = self.cfg.points.get(cursor.0)?.successors.as_slice() else { return None; };
+                    if *next <= cursor { return None; }
+                    cursor = *next;
+                }
+                if cursor != borrow.invocation || !region.insert(cursor) { return None; }
+                continue;
+            }
             if consumed.contains(&issue) { continue; }
             let point = self.cfg.points.get(issue.0)?;
             let [bind] = point.successors.as_slice() else { return None; };
@@ -559,10 +587,12 @@ impl<'a> ProjectedExtents<'a> {
                 || loans.issuances.insert(issue, receipt.address.0).is_some()
                 || loans.borrows.insert(receipt.address.0, EmittableIndexedOwnerBorrow {
                     owner: receipt.owner.clone(), field: receipt.field.clone(), element: receipt.element.clone(),
-                    row: receipt.row.clone(), place: receipt.issuance.0, selector: receipt.selector.0, mode: receipt.mode,
+                    row: receipt.row.clone(), address: receipt.address.0,
+                    place: receipt.issuance.0, selector: receipt.selector.0, mode: receipt.mode,
                 }).is_some()
             { return None; }
         }
+        if direct.keys().any(|issue| !loans.issuances.contains_key(issue)) { return None; }
         // A copy can extend a shared loan, not create one. Only the
         // ordinary checked direct-copy receipt identifies eligible binds.
         for &bind in &self.facts.checked_shared_copy_installs {
@@ -656,6 +686,12 @@ impl<'a> ProjectedExtents<'a> {
             }).is_some() { return None; }
         }
         for (&call, borrow) in &borrows {
+            if borrow.indexed.is_some() {
+                if call != borrow.call || !matches!(&self.cfg.points.get(borrow.invocation.0)?.kind,
+                    K::Call { output: 0, argument_points, .. } if argument_points.first() == Some(&borrow.issuance))
+                { return None; }
+                continue;
+            }
             if call != borrow.call || !lanes.contains_key(&borrow.field) || borrow.issuance >= borrow.invocation
                 || borrow.invocation > borrow.retirement
                 || !matches!(&self.cfg.points.get(borrow.issuance.0)?.kind, K::Borrow { place, loan }
@@ -719,7 +755,7 @@ impl<'a> ProjectedExtents<'a> {
                 }).is_some()
             { return None; }
         }
-        let indexed_loans = self.indexed_loans(&consumed)?;
+        let indexed_loans = self.indexed_loans(&consumed, &borrows)?;
         for &issue in indexed_loans.issuances.keys() {
             if !typed_effects.insert(issue) { return None; }
         }
@@ -758,7 +794,8 @@ impl<'a> ProjectedExtents<'a> {
         }
         let anchors = self.facts.projected_array_accesses.values()
             .map(|access| (&access.field.structure, access.detached_from.as_ref().unwrap_or(&access.owner)))
-            .chain(borrows.values().map(|loan| (&loan.field.structure, &loan.owner)))
+            .chain(borrows.values().filter(|loan| loan.indexed.is_none())
+                .map(|loan| (&loan.field.structure, &loan.owner)))
             .chain(self.facts.indexed_owner_installs.values().filter_map(|receipt|
                 receipt.carrier.as_ref().map(|(owner, field)| (&field.structure, owner))))
             .chain(returning.as_ref().map(|output| (&output.field.structure, &output.source)))
@@ -780,7 +817,7 @@ impl<'a> ProjectedExtents<'a> {
             roots.push(Probe::Before(point, &receipt.owner, &[]));
             roots.push(Probe::Before(receipt.rhs, &receipt.child, &[]));
         }
-        for loan in borrows.values() {
+        for loan in borrows.values().filter(|loan| loan.indexed.is_none()) {
             roots.push(Probe::Before(loan.issuance, &loan.owner, std::slice::from_ref(&loan.field)));
         }
         for (structure, terminal) in terminals {
@@ -1039,11 +1076,12 @@ impl<'a> ProjectedExtents<'a> {
                 return None;
             }
         }
-        let loan_starts: HashMap<_, _> = borrows.values().map(|loan| (loan.issuance, loan)).collect();
-        if loan_starts.len() != borrows.len() { return None; }
+        let field_borrows = || borrows.values().filter(|loan| loan.indexed.is_none());
+        let loan_starts: HashMap<_, _> = field_borrows().map(|loan| (loan.issuance, loan)).collect();
+        if loan_starts.len() != field_borrows().count() { return None; }
         let mut loan_uses = HashMap::new();
         let mut loan_regions = HashMap::new();
-        for loan in borrows.values() {
+        for loan in field_borrows() {
             let mut needed = BTreeSet::new();
             let mut work = loan.result_reads.clone();
             work.push(loan.invocation);
