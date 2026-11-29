@@ -2379,7 +2379,21 @@ pub(super) fn capture_projected_checked_receiver(
     let Some(aggregate) = &mut state.aggregate else { return Ok(false); };
     let Some(nodes) = state.body_call_nodes else { return Ok(false); };
     let Some(call) = nodes.expression_ordinal(&binding.value) else { return Ok(false); };
-    let Some((expected, optional)) = aggregate.plan.projected_checked_receivers.get(&call) else { return Ok(false); };
+    let Some((expected, optional)) = aggregate.plan.projected_checked_receivers.get(&call) else {
+        if aggregate.plan.checked_backing_borrows_caller && forwards_checked_backing(&aggregate.plan, call) {
+            // Lexical relay names only carry the checked value. The
+            // selected call already wrote the real output companion,
+            // so no legacy local result owner may be enrolled here.
+            if position != 0 || binding.receivers.len() != 1
+                || !matches!(&binding.value, ScalarExpression::Call { .. })
+                || !matches!(binding.declared_type, ScalarType::CheckedReference {
+                    mutability: crate::scalar::ScalarReferenceMutability::Shared, ..
+                }) || !aggregate.checked_backing_forwarded.contains(&call)
+            { return Err("mixed caller-loan forwarding changed its lexical receipt".into()); }
+            return Ok(true);
+        }
+        return Ok(false);
+    };
     if position != 0 || binding.receivers.len() != 1 || nodes.binding_position(binding).as_ref() != Some(expected)
         || !(matches!(binding.value, ScalarExpression::Call { .. })
             || matches!(binding.value, ScalarExpression::IndexedInvoke { .. }) && aggregate.plan.inline_checked_uses.contains(&call))

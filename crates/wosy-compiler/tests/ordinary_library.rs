@@ -5773,11 +5773,35 @@ u64(u64,u64) observe = fn(count,selector) {
     let null = nullable_inline_checked_table(&text).replace("    *result\n};",
         "    if (result == null) { 0 } else { *result }\n};");
     assert_ne!(text, null);
+    let relays = |text: &str| text.replace("_choose(&original,count,selector)", "_second(count,selector,&original)")
+        .replace("%%end", r#"
+*u64(u64,*u64,u64) _first = fn(count,input,selector) {
+    *u64 held = _choose(input,count,selector);
+    *u64 alias = held;
+    alias
+};
+*u64(u64,u64,*u64) _second = fn(count,selector,input) { _first(count,input,selector) };
+%%end"#);
+    let peer = relays(&text);
+    let peer_null = relays(&null);
+    let multi = |text: &str| text.replace("*u64(*u64,u64,u64) _choose = fn(input,count,selector)",
+            "*u64(*u64,*u64,u64,u64) _choose = fn(input,other,count,selector)")
+        .replace("else { input }", "else { if (selector == 1) { input } else { other } }")
+        .replace("    *u64 result = _second(count,selector,&original);",
+            "    u64 second = 83; *u64 result = _second(count,selector,&second,&original);")
+        .replace("*u64(u64,*u64,u64) _first = fn(count,input,selector)",
+            "*u64(u64,*u64,*u64,u64) _first = fn(count,input,other,selector)")
+        .replace("_choose(input,count,selector)", "_choose(input,other,count,selector)")
+        .replace("*u64(u64,u64,*u64) _second = fn(count,selector,input) { _first(count,input,selector) }",
+            "*u64(u64,u64,*u64,*u64) _second = fn(count,selector,other,input) { _first(count,input,other,selector) }");
+    let peer_multi = multi(&peer);
+    let peer_multi_null = multi(&peer_null);
     let source = source("checked-anonymous-result-mixed-caller-loan", "src/main.w");
     for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         let prepare = |text: &str| prepare_scalar_project_with_access(vec![(declarations(&source, text), Vec::new())],
             vec![source.clone()], ScalarPreparationInputs { target_layout }, Some(wosy_stdlib_source::CheckedAccessComponent::linked()));
-        for (suffix, text) in [("", &text), ("-null", &null)] {
+        for (suffix, text) in [("", &text), ("-null", &null), ("-relays", &peer), ("-relays-null", &peer_null),
+            ("-relays-multi", &peer_multi), ("-relays-multi-null", &peer_multi_null)] {
             let prepared = prepare(text).unwrap_or_else(|failure| panic!("{target_layout:?}/{suffix}: {:?}", failure.diagnostics));
             let build = analyze_scalar_build(&prepared);
             assert!(build.diagnostics().is_empty(), "{target_layout:?}/{suffix}: {:?}", build.diagnostics());
@@ -5788,8 +5812,19 @@ u64(u64,u64) observe = fn(count,selector) {
             module.verify().unwrap();
             use inkwell::values::AnyValue;
             let wrapper = module.get_function(&function_with_suffix(&module, "_choose")).unwrap();
-            assert_eq!(wrapper.count_params(), 4, "one physical companion, no legacy dynamic owner slot");
-            assert_eq!(wrapper.print_to_string().to_string().lines().filter(|line| line.contains("store ptr null, ptr %0")).count(), 1);
+            let multiple = suffix.contains("-multi");
+            assert_eq!(wrapper.count_params(), if multiple { 5 } else { 4 }, "one physical companion, no legacy dynamic owner slot");
+            assert_eq!(wrapper.print_to_string().to_string().lines().filter(|line| line.contains("store ptr null, ptr %0")).count(),
+                if multiple { 2 } else { 1 });
+            if suffix.starts_with("-relays") {
+                for name in ["_first", "_second"] {
+                    let relay = module.get_function(&function_with_suffix(&module, name)).unwrap();
+                    assert_eq!(relay.count_params(), if multiple { 5 } else { 4 });
+                    let body = relay.print_to_string().to_string();
+                    assert!(body.contains("checked_backing_call") && !body.contains("alloca ptr")
+                        && !body.contains("@__wosy_core_free") && !body.contains("checked_return_owner_"), "{body}");
+                }
+            }
             let observer = function_with_suffix(&module, "observe");
             let observed = module.get_function(&observer).unwrap().print_to_string().to_string();
             assert!(observed.contains("checked_projected_present") && !observed.contains("checked_return_owner_"));
@@ -5806,6 +5841,11 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %selector) {{
                     format!("{ir}{adapter}")).unwrap();
             }
         }
+        let escaped = peer_multi.replace("_first", "first_relay");
+        let prepared = prepare(&escaped).unwrap_or_else(|failure| panic!("public relay must reach typed flow: {:?}", failure.diagnostics));
+        let build = analyze_scalar_build(&prepared);
+        assert!(!build.diagnostics().is_empty() || emit_scalar_build_project_llvm(&build).is_err(),
+            "the exact closed original protocol cannot change a public caller's ABI");
         let conflict = text.replace("    *result\n};", "    original = 73; *result\n};");
         assert_ne!(text, conflict);
         let prepared = prepare(&conflict).unwrap_or_else(|failure| panic!("actual caller loan conflict: {:?}", failure.diagnostics));

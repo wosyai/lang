@@ -3785,6 +3785,7 @@ impl ClosedAggregates {
         let mut forward_uses = None;
         let mut receivers = Vec::new();
         let mut named_relays = BTreeMap::new();
+        let mut caller_loan_relays = BTreeMap::<BodyKey, BTreeSet<usize>>::new();
         let mut named_sources = BTreeMap::new();
         let composed_sources: BTreeSet<_> = self.bodies.iter().filter_map(|(&body, plan)|
             (plan.projected_checked_return.is_some() && plan.projected_tree.as_ref().is_some_and(|tree|
@@ -4041,6 +4042,9 @@ impl ClosedAggregates {
                     let mut pending = vec![body];
                     let mut visited = BTreeSet::from([body]);
                     while let Some(target) = pending.pop() {
+                        let actual_borrows = if target == body {
+                            borrowed.clone()
+                        } else { caller_loan_relays.get(&target).cloned().unwrap_or_default() };
                         if census.opaque || census.excluded.contains(&(target.0, target.1)) || census.exact_external_uses.contains(&target) {
                             return Err("inline checked result would escape an unclosed callable boundary".into());
                         }
@@ -4063,9 +4067,9 @@ impl ClosedAggregates {
                                 receiver_indices.entry(user).or_insert_with(|| selected_receiver_index(&caller)).as_ref()
                             } else { None };
                             let aliases = receiver_aliases.entry(user).or_insert_with(std::cell::OnceCell::new);
-                            let use_ = if !borrowed.is_empty() && target == body {
+                            let use_ = if !actual_borrows.is_empty() {
                                 exact_checked_projected_receiver_uses_with_caller_loans(&caller, occurrence, point,
-                                    index, Some(aliases), true, mode, &borrowed).map(|(receipt, _)| ProjectedCheckedUse::Binding(receipt))
+                                    index, Some(aliases), true, mode, &actual_borrows).map(|(receipt, _)| ProjectedCheckedUse::Binding(receipt))
                             } else {
                                 classify_closed_projected_use(&caller, occurrence, point, index, aliases, mode)
                             };
@@ -4078,9 +4082,19 @@ impl ClosedAggregates {
                                 else { return Err("missing declared relay of returned inline allocation".into()); };
                             let authored = match user.2 { Some(arm) => wrapper.overload_arms.get(arm), None => Some(wrapper) }
                                 .ok_or("missing exact relay arm of returned inline allocation")?;
-                            if !crate::scalar::typecheck::is_module_private_name(&wrapper.name) || authored.body.unsafe_context
-                                || closed_checked_projected_forward(&caller, occurrence, target, declarations, mode, Some(project)).is_none()
-                            { return Err("unsealed caller use of a returned inline allocation".into()); }
+                            if !crate::scalar::typecheck::is_module_private_name(&wrapper.name) || authored.body.unsafe_context {
+                                return Err("unsealed caller use of a returned inline allocation".into());
+                            }
+                            if actual_borrows.is_empty() {
+                                closed_checked_projected_forward(&caller, occurrence, target, declarations, mode, Some(project))
+                                    .ok_or("unsealed named forwarding of a returned inline allocation")?;
+                            } else {
+                                let reexports = exact_caller_loan_forward(&caller, occurrence, point, mode, project, &actual_borrows)
+                                    .ok_or("forwarding changed the caller-owned portion of its exact checked result")?;
+                                if caller_loan_relays.insert(user, reexports.clone()).is_some_and(|prior| prior != reexports) {
+                                    return Err("forwarding of a mixed allocation would switch its caller loan".into());
+                                }
+                            }
                             if named_relays.insert(user, occurrence.0).is_some_and(|prior| prior != occurrence.0) {
                                 return Err("conflicting lexical forwarding for a returned inline allocation".into());
                             }
@@ -4140,6 +4154,7 @@ impl ClosedAggregates {
                 return Err("called relay already has another checked backing protocol".into());
             }
             plan.checked_backing_wrapper = Some(ordinal);
+            plan.checked_backing_borrows_caller = caller_loan_relays.contains_key(&body);
         }
         for (body, ordinal, use_, root, mode) in receivers {
             let plan = self.bodies.entry(body).or_default();
@@ -7462,8 +7477,42 @@ fn lexical_checked_forward_terminal(
     caller: &Body<'_>, occurrence: OccurrenceOrdinal, call: CfgPointId,
     mode: ScalarReferenceMutability, optional: bool, project: Option<&ScalarProject>,
 ) -> Option<()> {
+    lexical_checked_forward_terminal_with_caller_loans(caller, occurrence, call, mode, optional, project, &BTreeSet::new())
+}
+
+fn exact_caller_loan_forward(
+    caller: &Body<'_>, occurrence: OccurrenceOrdinal, call: CfgPointId,
+    mode: ScalarReferenceMutability, project: &ScalarProject, borrowed: &BTreeSet<usize>,
+) -> Option<BTreeSet<usize>> {
+    let (origins, optional) = checked_projected_call_origins_with_caller_loans(caller, call, mode, borrowed)?;
+    lexical_checked_forward_terminal_with_caller_loans(caller, occurrence, call, mode, optional, Some(project), borrowed)?;
+    let mut forwards = BTreeSet::new();
+    for &origin in origins {
+        match caller.cfg.facts.get(origin.0)? {
+            ReferenceOrigin::Null { .. } => {},
+            ReferenceOrigin::Fresh { loan, .. } if matches!(loan.origin_place.binding.kind,
+                ReferenceBindingKind::CallOutput { point, output: 0 } if point == call) => {},
+            ReferenceOrigin::BorrowedFrom { parameter, loan } => {
+                let formal = caller.sites.boundary.parameters.get(*parameter)?;
+                if formal.ordinal != *parameter || formal.span != loan.origin_place.binding.declaration_span
+                    || &loan.origin_place.binding.source != caller.source || loan.mode != mode || loan.parent.is_some() || !loan.origin_place.projections.is_empty()
+                { return None; }
+                forwards.insert(*parameter);
+            }
+            _ => return None,
+        }
+    }
+    (!forwards.is_empty()).then_some(forwards)
+}
+
+fn lexical_checked_forward_terminal_with_caller_loans(
+    caller: &Body<'_>, occurrence: OccurrenceOrdinal, call: CfgPointId,
+    mode: ScalarReferenceMutability, optional: bool, project: Option<&ScalarProject>, borrowed: &BTreeSet<usize>,
+) -> Option<()> {
     if !wholly_checked_receiver_body(caller)
-        || !caller.sites.boundary.parameters.iter().all(|formal| project.map_or_else(|| ordinary_value(&formal.ty), |project| passive_checked_relay_argument(project, &formal.ty)))
+        || !caller.sites.boundary.parameters.iter().all(|formal| project.map_or_else(|| ordinary_value(&formal.ty), |project| passive_checked_relay_argument(project, &formal.ty))
+            || !borrowed.is_empty() && matches!(&formal.ty, ScalarType::CheckedReference { mutability: ScalarReferenceMutability::Shared, inner }
+                if mode == ScalarReferenceMutability::Shared && ordinary_value(inner)))
         || !matches!(caller.sites.boundary.root_outputs.as_slice(), [RootOutputType {
             output: 0, ty: ScalarType::CheckedReference { inner, mutability },
         }] if *mutability == mode && ordinary_value(inner))
@@ -7472,7 +7521,7 @@ fn lexical_checked_forward_terminal(
     let mut slots = root.final_outputs();
     let slot = slots.next()?;
     if slot.output != 0 || slots.next().is_some() { return None; }
-    let (origins, may_be_null) = checked_projected_call_origins(caller, call, mode)?;
+    let (origins, may_be_null) = checked_projected_call_origins_with_caller_loans(caller, call, mode, borrowed)?;
     if may_be_null != optional { return None; }
     let at = caller.cfg.points.get(call.0)?;
     let successor = |point: &ReferenceFlowPoint| {
