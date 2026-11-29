@@ -23109,7 +23109,8 @@ i32(i32) transform=fn(x) { x };
     #[test]
     #[ignore = "requires independently pinned actual Flying Low engine"]
     fn pinned_flight_score_and_gate_progress_share_the_typed_lane_of_every_writer() {
-        use source_cell_census::{authored_function_uses,immutable_selector_formals,single_cell_store_value,AccessKind};
+        use source_cell_census::{authored_function_uses,checked_cell_increment,checked_strict_upper_on_store_path,
+            immutable_selector_formals,single_cell_store_value,AccessKind};
         use wosy_syntax::SourceSpan;
         let root=std::path::PathBuf::from(std::env::var_os("WOSY_TEST_AUTHORED_GAME_PAIRS").unwrap()).join("authored/flight/src");
         let sid=|path:&str|SourceIdentity::new("pinned".into(),"flight".into(),path.into(),"flight-typed-progress-writers".into());
@@ -23145,6 +23146,7 @@ i32(i32) transform=fn(x) { x };
             let timeout=f("step_course");
             let reset=f("reset_mission");
             let mut paired=Vec::new();
+            let mut arithmetic=HashMap::new();
             for (name,root) in names.into_iter().zip(&roots) {
                 let mut writers=HashSet::new();
                 for access in uses.iter().filter(|a|a.root==*root) {
@@ -23155,16 +23157,94 @@ i32(i32) transform=fn(x) { x };
                     let body=calls.function_body(owner.0,owner.1,None).unwrap();
                     assert_eq!(immutable_selector_formals(body,&access.indices).unwrap(),vec![(usize::from(owner!=reset),3)]);
                     let (block,item,rhs)=single_cell_store_value(body,access).unwrap();
-                    if owner==reset {assert_eq!(body.structure.prepared_range_literals.get(&rhs),Some(&BigInt::from(0)));}
+                    if owner==reset {
+                        assert_eq!(body.structure.prepared_range_literals.get(&rhs),Some(&BigInt::from(0)));
+                    } else {
+                        let step=checked_cell_increment(body,access).expect("authored typed read of the same pre-write cell");
+                        assert_eq!(step.amount,BigInt::from(1));
+                        assert_eq!(body.structure.checked_types.expressions.get(&step.value_read),Some(&ScalarType::I32));
+                        let limit=if name=="next_gate"{
+                            let old=step.snapshot.as_ref().expect("typed by-value original gate snapshot");
+                            let limit=checked_strict_upper_on_store_path(body,access,old)
+                                .expect("the authored strict gate bound dominates the actual write");
+                            assert_eq!(limit,BigInt::from(3));
+                            Some(limit)
+                        } else {
+                            assert!(step.snapshot.is_none());
+                            None
+                        };
+                        assert!(arithmetic.insert((name,owner),(step.amount,limit)).is_none());
+                    }
                     if owner==score {paired.push((block,item));}
                     assert!(writers.insert(owner),"one write per source transition");
                 }
                 assert_eq!(writers,if name=="ring_score" {HashSet::from([score,reset])}
                     else {HashSet::from([score,timeout,reset])});
             }
-            let [score,next]=paired.as_slice() else {panic!("known source's paired score and progress update");};
-            assert_eq!(score.0,next.0);
-            assert_eq!(score.1+1,next.1,"no intervening source evaluation in this block");
+            let [score_write,next_write]=paired.as_slice() else {panic!("known source's paired score and progress update");};
+            assert_eq!(score_write.0,next_write.0);
+            assert_eq!(score_write.1+1,next_write.1,"no intervening source evaluation in this block");
+            // Arithmetic of the real scoped transitions, conditional on
+            // no other mutable effect invalidating their pre-state.
+            let (score_step,_)=&arithmetic[&("ring_score",score)];
+            let (gate_step,score_limit)=&arithmetic[&("next_gate",score)];
+            let (timeout_step,timeout_limit)=&arithmetic[&("next_gate",timeout)];
+            let cap=score_limit.as_ref().unwrap();
+            assert_eq!(Some(cap),timeout_limit.as_ref());
+            let plus=|old:i32,increment:&BigInt| super::super::checker_flow::apply_observed_integer_operator(
+                &ScalarType::I32,&BinaryOperator::Add,old.into(),increment.clone()).unwrap();
+            for gate in 0..=i32::try_from(cap).unwrap() {
+                for score in 0..=gate {
+                    let (old_score,old_gate)=(BigInt::from(score),BigInt::from(gate));
+                    if &old_gate<cap {
+                        let (new_score,new_gate)=(plus(score,score_step),plus(gate,gate_step));
+                        assert!(new_score>BigInt::from(0) && new_score<=new_gate && &new_gate<=cap);
+                        let next=plus(gate,timeout_step);
+                        assert!(old_score<=next && &next<=cap);
+                    }
+                }
+            }
+            use source_call_census::{SourceCallCensus,SourceOwner,SourceUseKind};
+            let census=SourceCallCensus::build(project,calls,[score,timeout,reset]).unwrap();
+            let mut solver=range_envelopes::PreparedEnvelopes::new(project,calls);
+            let mut exact_lanes=HashMap::<PreparedCallable,Vec<range_envelopes::IncomingRangeEdge>>::new();
+            for (callee,expected_sites,axis) in [(timeout,3,1),(reset,4,0)] {
+                let uses=&census.uses[&callee];
+                assert!(uses.escapes.is_empty());
+                assert_eq!(uses.sites.len(),expected_sites);
+                let mut by_caller=HashMap::<PreparedCallable,HashSet<OccurrenceOrdinal>>::new();
+                for call in &uses.sites {
+                    let SourceOwner::Function{declaration,arms}=&call.owner else {panic!("actual source function site");};
+                    assert!(arms.is_empty());
+                    assert_eq!(call.kind,SourceUseKind::Direct);
+                    assert!(by_caller.entry(*declaration).or_default().insert(call.site.unwrap()));
+                }
+                for (caller,mut selected) in by_caller {
+                    for edge in solver.all_symbolic_arrival_edges(caller,callee).unwrap() {
+                        assert!(selected.remove(&edge.site));
+                        let inputs=edge.inputs.as_ref().expect("actual candidate edge");
+                        let bound=inputs[axis].as_ref().unwrap();
+                        assert_eq!(bound.low,bound.high);
+                        assert!(bound.low>=BigInt::from(0)&&bound.high<BigInt::from(3));
+                        exact_lanes.entry(callee).or_default().push(edge);
+                    }
+                    assert!(selected.is_empty());
+                }
+            }
+            let uses=&census.uses[&score];
+            assert!(uses.escapes.is_empty());
+            let [forwarded]=uses.sites.as_slice() else {panic!("one actual scoring-site source");};
+            assert_eq!(forwarded.owner,SourceOwner::Function{declaration:timeout,arms:Vec::new()});
+            assert_eq!(forwarded.kind,SourceUseKind::Direct);
+            for reached in &exact_lanes[&timeout] {
+                let arrivals=solver.forward_arrival_integer_axes(reached,score,&[1]).unwrap();
+                let [arrived]=arrivals.as_slice() else {panic!("one actual scoring arrival");};
+                assert_eq!(arrived.site,forwarded.site.unwrap());
+                let axis=arrived.ranges.as_ref().unwrap().as_slice();
+                assert_eq!(axis,[reached.inputs.as_ref().unwrap()[1].as_ref().unwrap().clone()]);
+                assert!(solver.forward_arrival_integer_axes(reached,score,&[2]).is_none(),
+                    "the integer projection owns no floating argument");
+            }
         }
     }
 

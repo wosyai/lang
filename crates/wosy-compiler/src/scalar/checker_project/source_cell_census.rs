@@ -501,12 +501,13 @@ pub(super) fn prove_closed_integer_cache(
         has_unconditional_cache_arrival(calls,*caller,sites)
     }) {return None;}
     let mut ranges=range_envelopes::PreparedEnvelopes::new(project,calls);
+    let axes=plan.indices.iter().map(|(axis,_)|*axis).collect::<Vec<_>>();
     for (caller,mut required) in by_caller {
-        for edge in ranges.all_symbolic_arrival_edges(caller,target)? {
+        for edge in ranges.all_symbolic_arrival_integer_axes(caller,target,&axes)? {
             if !required.remove(&edge.site){return None;}
-            if let Some(inputs)=edge.inputs {
-                for (axis,extent) in &plan.indices {
-                    let range=inputs.get(*axis)?.as_ref()?;
+            if let Some(inputs)=edge.ranges {
+                if inputs.len()!=plan.indices.len(){return None;}
+                for (range,(_,extent)) in inputs.iter().zip(&plan.indices) {
                     if range.low<BigInt::from(0) || range.high>=BigInt::from(*extent){return None;}
                 }
             }
@@ -684,4 +685,109 @@ fn verify_cold_cell_relation(
         if !advance{break;}
     }
     Some(())
+}
+
+#[cfg(test)]
+pub(super) struct SourceCellIncrement {
+    pub(super) amount:BigInt,
+    pub(super) snapshot:Option<ReferenceBindingId>,
+    pub(super) value_read:OccurrenceOrdinal,
+}
+
+/// Return the actual by-value snapshot source, without manufacturing a
+/// cell from an unverified lexical alias. Its observation is still at the
+/// initializer, not at the later read of the local.
+#[cfg(test)]
+fn immutable_integer_local_source(
+    body:&FunctionCallSites,read:OccurrenceOrdinal,ty:&ScalarType,
+)->Option<(ReferenceBindingId,OccurrenceOrdinal)> {
+    let st=&body.structure;
+    let PlainNameIdentity::Lexical(id)=body.prepared_plain_name(read)? else {return None;};
+    if st.checked_types.expressions.get(&read)!=Some(ty){return None;}
+    for at in (0..body.occurrences.len()).map(OccurrenceOrdinal) {
+        if matches!(body.prepared_direct_destination(at),Some(DirectDestinationIdentity::Existing(other)) if other==id)
+            || matches!(body.prepared_named_place_root(at),Some(NamedPlaceRootIdentity::Lexical(other)) if other==id)
+        {return None;}
+    }
+    let mut producers=st.projected_integer_locals.iter().filter(|(_,known)|*known==id);
+    let (&(block,item),_)=producers.next()?;
+    if producers.next().is_some(){return None;}
+    let region=st.blocks.get(block.0)?;
+    let binding=region.items.iter().find(|info|info.position==item)?;
+    let BlockItemKind::Binding(info)=&binding.kind else {return None;};
+    let BindingInitialization::Outputs(outputs)=&info.initialization else {return None;};
+    if outputs.primary.0>=read.0 || !outputs.secondary.is_empty()
+        || st.checked_types.expressions.get(&outputs.primary)!=Some(ty)
+        || st.edges.get(&(OccurrenceParent::Block(block),OccurrenceEdge::BindingRoot{item,output:0}))
+            !=Some(&OccurrenceNode::Expression(outputs.primary))
+    {return None;}
+    Some((id.clone(),outputs.primary))
+}
+
+/// Authenticate this source store as a displacement of the same typed
+/// cell. This is per-write evaluation evidence, not a global state fact.
+#[cfg(test)]
+pub(super) fn checked_cell_increment(
+    body:&FunctionCallSites,store:&Access,
+)->Option<SourceCellIncrement> {
+    let (_,_,rhs)=single_cell_store_value(body,store)?;
+    let st=&body.structure;
+    let ty=st.checked_types.expressions.get(&rhs)?;
+    let (first,operation,last)=st.prepared_range_binary.get(&rhs)?;
+    if *operation!=BinaryOperator::Add{return None;}
+    let (prior,amount)=if let Some(amount)=st.prepared_range_literals.get(last) {
+        (*first,amount.clone())
+    } else {(*last,st.prepared_range_literals.get(first)?.clone())};
+    if !integer_literal_fits_type(&amount,ty){return None;}
+    let (snapshot,source)=if let Some((binding,known))=immutable_integer_local_source(body,prior,ty) {
+        (Some(binding),known)
+    } else {(None,prior)};
+    let OccurrenceNode::Place(place)=*st.edges.get(&(
+        OccurrenceParent::Expression(source),OccurrenceEdge::ExpressionPlace))? else {return None;};
+    let read=typed_provider_place(body,place,ty)?;
+    if read.declaration!=&store.root
+        || immutable_selector_formals(body,&read.selectors)?!=immutable_selector_formals(body,&store.indices)?
+    {return None;}
+    Some(SourceCellIncrement {amount,snapshot,value_read:source})
+}
+
+/// An original snapshot < constant must be one required premise of
+/// the dominating branch. A disjunction, else decision or later check
+/// cannot supply evidence merely because it contains the comparison.
+#[cfg(test)]
+pub(super) fn checked_strict_upper_on_store_path(
+    body:&FunctionCallSites,store:&Access,snapshot:&ReferenceBindingId
+)->Option<BigInt> {
+    let AccessKind::Write{block,..}=store.kind else {return None;};
+    let st=&body.structure;
+    let parents=super::range_envelopes::occurrence_parents(body)?;
+    let mut here=OccurrenceParent::Block(block);
+    let mut bound:Option<BigInt>=None;
+    while let Some(&(parent,edge))=parents.get(&here) {
+        if let (OccurrenceParent::Expression(at),OccurrenceEdge::ThenBranch)=(parent,edge) {
+            let region=body.conditionals.get(&at)?;
+            let (ConditionalRegion::Unit{condition,..}|ConditionalRegion::Value{condition,..})=region;
+            let mut pending=vec![*condition];
+            while let Some(candidate)=pending.pop(){
+                if let Some(cut)=body.short_circuits.get(&candidate) {
+                    if cut.evaluate_right_when && !cut.bypass && cut.join==candidate{
+                        pending.extend([cut.right,cut.left]);
+                    }
+                    continue;
+                }
+                let Some((left,operator,right))=st.prepared_range_binary.get(&candidate) else {continue;};
+                let (stored,limit)=match operator {
+                    BinaryOperator::Less=>(*left,*right),
+                    BinaryOperator::Greater=>(*right,*left),
+                    _=>continue,
+                };
+                if matches!(body.prepared_plain_name(stored),Some(PlainNameIdentity::Lexical(id)) if id==snapshot) {
+                    let limit=st.prepared_range_literals.get(&limit)?.clone();
+                    bound=Some(bound.map_or_else(||limit.clone(),|prior|prior.min(limit.clone())));
+                }
+            }
+        }
+        here=parent;
+    }
+    bound
 }

@@ -112,6 +112,14 @@ pub(super) struct IncomingRangeEdge {
     pub(super) inputs: Option<Inputs>,
 }
 
+/// Bounds only on the ordered integer slots explicitly requested on a
+/// prepared source edge. None denotes a genuinely eliminated arrival;
+/// these facts never stand in for a complete mixed-type input frame.
+pub(super) struct ProjectedIncomingIntegers {
+    pub(super) site:OccurrenceOrdinal,
+    pub(super) ranges:Option<Vec<Envelope>>,
+}
+
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 enum Need { Int, Bool(bool) }
 
@@ -764,6 +772,57 @@ impl<'a> PreparedEnvelopes<'a> {
         self.direct_edge_envelopes_with_unknown_places(owner,callee,input,false)
     }
 
+    pub(super) fn all_symbolic_arrival_integer_axes(
+        &mut self,caller:PreparedCallable,callee:PreparedCallable,axes:&[usize],
+    )->Option<Vec<ProjectedIncomingIntegers>> {
+        let body=self.calls.function_body(caller.0,caller.1,None)?;
+        self.arrival_integer_projection(caller,callee,&initial_inputs(body)?,axes)
+    }
+
+    #[cfg(test)]
+    pub(super) fn forward_arrival_integer_axes(
+        &mut self,incoming:&IncomingRangeEdge,callee:PreparedCallable,axes:&[usize],
+    )->Option<Vec<ProjectedIncomingIntegers>> {
+        self.arrival_integer_projection(incoming.callee,callee,incoming.inputs.as_ref()?,axes)
+    }
+
+    fn arrival_integer_projection(
+        &mut self,caller:PreparedCallable,callee:PreparedCallable,input:&Inputs,axes:&[usize],
+    )->Option<Vec<ProjectedIncomingIntegers>> {
+        let mut frame=self.frame_without_formal_mutation(caller)?;
+        frame.arrival=true;
+        if !contained(&initial_inputs(frame.body)?,input){return None;}
+        let parents=occurrence_parents(frame.body)?;
+        let structure=&frame.body.structure;
+        let mut known=HashMap::from([(
+            OccurrenceParent::Block(structure.root),Some(Rc::new(input.clone().into())))]);
+        let mut edges=Vec::new();
+        for at in &frame.body.call_occurrences {
+            let site=at.ordinal;
+            if structure.checker_direct_targets.get(&site)!=Some(&callee){continue;}
+            let signature=frame.body.checked_call_signatures.get(&site)?;
+            if super::authenticate_prepared_direct_edge(self.project,self.calls,caller.0,frame.body,site,signature)?!=callee{
+                return None;
+            }
+            let operands=axes.iter().map(|index|{
+                let ty=signature.parameters.get(*index)?;
+                let whole=Envelope::whole(ty)?;
+                let OccurrenceNode::Expression(operand)=*structure.edges.get(&(
+                    OccurrenceParent::Expression(site),OccurrenceEdge::CallArgument(*index)))? else {return None;};
+                (structure.checked_types.expressions.get(&operand)==Some(ty)).then_some((operand,whole))
+            }).collect::<Option<Vec<_>>>()?;
+            let ranges=self.refine_at_site(frame,site,&parents,&mut known)?.map(|row|{
+                operands.into_iter().map(|(operand,whole)|
+                    self.evaluate(frame,operand,Need::Int,Rc::clone(&row))
+                        .and_then(Answer::bound).unwrap_or(whole)
+                ).collect()
+            });
+            edges.push(ProjectedIncomingIntegers {site,ranges});
+        }
+        (!edges.is_empty()).then_some(edges)
+    }
+
+    #[cfg(test)]
     pub(super) fn all_symbolic_arrival_edges(
         &mut self,caller:PreparedCallable,callee:PreparedCallable,
     )->Option<Vec<IncomingRangeEdge>> {
