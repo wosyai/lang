@@ -68,19 +68,21 @@ try {
     $original['RUSTC_WRAPPER'] = $env:RUSTC_WRAPPER
     # The preflight must already provide the exact LLVM development inputs and
     # fetch locked crates; no Cargo network or tool setup in this overlay.
-    $env:RUSTC_WRAPPER = ''
+    Remove-Item Env:RUSTC_WRAPPER -ErrorAction SilentlyContinue
+    $cargoConfig = Join-Path $root 'qualification-cargo.toml'
+    Put $cargoConfig ("[build]" + [Environment]::NewLine + 'rustc-wrapper = ""' + [Environment]::NewLine)
     $built = Join-Path $target 'release\wosy.exe'
     $default = Join-Path $root 'default.exe'
     Push-Location -LiteralPath $Source
     try {
         Remove-Item Env:WOSY_PRIVATE_WINDOWS_INIT_ROOT -ErrorAction SilentlyContinue
         Write-Host 'BUILD default baseline (offline)'
-        & cargo build --release --locked --offline --target-dir $target -p wosy-cli --bin wosy
+        & cargo --config $cargoConfig build --release --locked --offline --target-dir $target -p wosy-cli --bin wosy
         if ($LASTEXITCODE) { throw 'Default build failed' }
         [IO.File]::Copy($built, $default)
         $env:WOSY_PRIVATE_WINDOWS_INIT_ROOT = $project
         Write-Host 'BUILD exact-root qualified binary (offline)'
-        & cargo build --release --locked --offline --target-dir $target -p wosy-cli --bin wosy
+        & cargo --config $cargoConfig build --release --locked --offline --target-dir $target -p wosy-cli --bin wosy
         if ($LASTEXITCODE) { throw 'Qualified build failed' }
     } finally { Pop-Location }
     $ReleaseExe = $built
