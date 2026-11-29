@@ -1694,6 +1694,7 @@ fn check_unused_module<const COLLECT: bool, const ENTRY_EVIDENCE: bool, Proof: S
             let mut symbolic = CheckedCalls::<ProofFreeSymbolic<true>, false> {
                 project, calls, active: HashSet::from([(ordinal, item)]), legacy_native_depth: 0, reached: HashSet::new(),
             #[cfg(feature = "internal-checker")] mixed_reached: None,
+            #[cfg(feature = "internal-checker")] actual_callback_routes: HashMap::new(),
             #[cfg(feature = "internal-checker")] nominal_store_routes: HashMap::new(),
                 had_obligations: false, observer: ProofFreeSymbolic { ordinary_projected_effects: !Proof::ENABLED, citation_only: false, named_pair: false, named_mixed_pair: false, named_pair_work: 0 }, symbolic_module: ordinal,
             };
@@ -1739,6 +1740,7 @@ fn check_unused_module<const COLLECT: bool, const ENTRY_EVIDENCE: bool, Proof: S
             let mut symbolic = CheckedCalls::<(), false> {
                 project, calls, active: HashSet::from([(ordinal, item)]), legacy_native_depth: 0, reached: HashSet::new(),
             #[cfg(feature = "internal-checker")] mixed_reached: None,
+            #[cfg(feature = "internal-checker")] actual_callback_routes: HashMap::new(),
             #[cfg(feature = "internal-checker")] nominal_store_routes: HashMap::new(),
                 had_obligations: false, observer: (), symbolic_module: ordinal,
             };
@@ -1851,6 +1853,7 @@ fn walk_prepared_initialization<'a, Observer: ActualIntegerObserver, const COLLE
     let mut actual = CheckedCalls {
         project, calls, active: HashSet::new(), legacy_native_depth: 0, reached: HashSet::new(),
             #[cfg(feature = "internal-checker")] mixed_reached: None,
+            #[cfg(feature = "internal-checker")] actual_callback_routes: HashMap::new(),
             #[cfg(feature = "internal-checker")] nominal_store_routes: HashMap::new(),
         had_obligations: false, observer, symbolic_module: 0,
     };
@@ -4218,7 +4221,7 @@ struct ExactCallActivation<'a> {
     entry: Option<BigInt>,
     followed_self_edge: bool,
     #[cfg(feature = "internal-checker")]
-    callback_route: Option<PreparedCallbackRoute>,
+    callback_route: Option<Rc<PreparedCallbackRoute>>,
     #[cfg(feature = "internal-checker")]
     named_site: Option<NamedStackSite<'a>>,
     #[cfg(feature = "internal-checker")]
@@ -4246,6 +4249,8 @@ struct CheckedCalls<'a, Observer, const ACTUAL_STARTUP: bool = true> {
     mixed_reached: Option<HashMap<PreparedCallable, usize>>,
     #[cfg(feature = "internal-checker")]
     nominal_store_routes: HashMap<usize, Option<HashSet<PreparedCallable>>>,
+    #[cfg(feature = "internal-checker")]
+    actual_callback_routes: HashMap<(*const FunctionCallSites, OccurrenceOrdinal), Option<Rc<PreparedCallbackRoute>>>,
     had_obligations: bool,
     observer: Observer,
     symbolic_module: usize,
@@ -5828,14 +5833,22 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
         let caller = parent.body;
         let Some(signature) = caller.checked_call_signatures.get(&site) else { return Ok(None); };
         let [ScalarType::Callable { .. }, input] = signature.parameters.as_slice() else { return Ok(None); };
-        let Some(&wrapper) = caller.structure.checker_direct_targets.get(&site) else { return Ok(None); };
-        if self.project.modules.get(wrapper.0).map(|module| &module.source) != Some(parent.source)
-            || authenticate_prepared_direct_edge(self.project,self.calls,wrapper.0,caller,site,signature) != Some(wrapper)
-            || caller.contextual_formal().is_some()
-        {return Ok(None);}
-        let Some(route) = prepare_callback_route(self.project,self.calls,wrapper,&caller.structure,site,signature)
-            else {return Ok(None);};
-        let (&source, callback) = (&parent.source, route.callback);
+        // The checker-owned original body and occurrence are immutable
+        // throughout this run. Cache only the typed route, never arguments,
+        // active frames, or the result of executing it on an observed row.
+        let key = (std::ptr::from_ref(caller), site);
+        let (project, calls) = (self.project, self.calls);
+        let source = parent.source;
+        let route = self.actual_callback_routes.entry(key).or_insert_with(|| {
+            let &wrapper = caller.structure.checker_direct_targets.get(&site)?;
+            if project.modules.get(wrapper.0).map(|module| &module.source) != Some(source)
+                || authenticate_prepared_direct_edge(project,calls,wrapper.0,caller,site,signature) != Some(wrapper)
+                || caller.contextual_formal().is_some()
+            {return None;}
+            prepare_callback_route(project,calls,wrapper,&caller.structure,site,signature).map(Rc::new)
+        });
+        let Some(route) = route.as_ref().map(Rc::clone) else {return Ok(None);};
+        let callback = route.callback;
         if self.active.contains(&callback) || route.relays.iter().any(|relay| self.active.contains(relay)) {
             return Err(ProjectCheck::Unsupported);
         }
@@ -8976,6 +8989,7 @@ fn run_named_partition_cursor<'a, const ORDINARY_LOCALS: bool>(
         project: runtime.project, calls: runtime.calls, active: HashSet::from([target]),
         legacy_native_depth: 0, reached: HashSet::new(),
             #[cfg(feature = "internal-checker")] mixed_reached: None,
+            #[cfg(feature = "internal-checker")] actual_callback_routes: HashMap::new(),
             #[cfg(feature = "internal-checker")] nominal_store_routes: HashMap::new(), had_obligations: false,
         observer: ProofFreeSymbolic { ordinary_projected_effects: false, citation_only, named_pair, named_mixed_pair, named_pair_work: 0 }, symbolic_module: target.0,
     };
@@ -30802,6 +30816,7 @@ unit(u8) parent = fn(a) {
         let mut actual = CheckedCalls {
             project, calls, active: HashSet::new(), legacy_native_depth: 0, reached: HashSet::new(),
             #[cfg(feature = "internal-checker")] mixed_reached: None,
+            #[cfg(feature = "internal-checker")] actual_callback_routes: HashMap::new(),
             #[cfg(feature = "internal-checker")] nominal_store_routes: HashMap::new(),
             had_obligations: false, observer: ProofFreeOrderedEvidence, symbolic_module: 0,
         };
@@ -36994,6 +37009,7 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
         let mut actual = CheckedCalls::<_, true> {
             project, calls, active: HashSet::new(), legacy_native_depth: 0, reached: HashSet::new(),
             #[cfg(feature = "internal-checker")] mixed_reached: None,
+            #[cfg(feature = "internal-checker")] actual_callback_routes: HashMap::new(),
             #[cfg(feature = "internal-checker")] nominal_store_routes: HashMap::new(),
             had_obligations: false, observer, symbolic_module: 0,
         };
@@ -40289,6 +40305,7 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
             let mut actual = CheckedCalls {
                 project, calls, active: HashSet::new(), legacy_native_depth: 0, reached: HashSet::new(),
             #[cfg(feature = "internal-checker")] mixed_reached: None,
+            #[cfg(feature = "internal-checker")] actual_callback_routes: HashMap::new(),
             #[cfg(feature = "internal-checker")] nominal_store_routes: HashMap::new(),
                 had_obligations: false, observer: (), symbolic_module: 0,
             };
@@ -42398,6 +42415,7 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
             let mut actual = CheckedCalls {
                 project, calls, active: HashSet::new(), legacy_native_depth: 0, reached: HashSet::new(),
             #[cfg(feature = "internal-checker")] mixed_reached: None,
+            #[cfg(feature = "internal-checker")] actual_callback_routes: HashMap::new(),
             #[cfg(feature = "internal-checker")] nominal_store_routes: HashMap::new(),
                 had_obligations: false, observer: ProofFreeOrderedEvidence, symbolic_module: 0,
             };
@@ -42482,6 +42500,7 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
             let mut actual = CheckedCalls {
                 project, calls, active: HashSet::new(), legacy_native_depth: 0, reached: HashSet::new(),
             #[cfg(feature = "internal-checker")] mixed_reached: None,
+            #[cfg(feature = "internal-checker")] actual_callback_routes: HashMap::new(),
             #[cfg(feature = "internal-checker")] nominal_store_routes: HashMap::new(),
                 had_obligations: false, observer: ProofFreeOrderedEvidence, symbolic_module: 0,
             };
