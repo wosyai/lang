@@ -469,6 +469,37 @@ fn check_isolated_arm_with_declarations(
             runtime_array_field_sites: HashMap::new(),
         },
     };
+    check_isolated_definition(source, arm, target, structs, access, false)
+}
+
+// The LLVM reservation supplies an exact resolved declaration and selected
+// concrete signature. Definitions using module callables or unresolved local
+// generic types must not receive evidence from this isolated reconstruction.
+pub(crate) fn prepare_projected_specialization(
+    module: &ScalarModule, specialized: &ScalarFunction, access: &static_calls::CheckedAccessDeclarations,
+) -> Option<PreparedAnonymousCallable> {
+    if !specialized.generic_parameters.is_empty() || !specialized.overload_arms.is_empty()
+        || !closed_scalar_signature(&specialized.signature)
+        || !specialized.body.items.iter().any(|item| matches!(item,
+            ScalarBlockItem::LocalBinding(binding) if binding.is_allocation
+                && matches!(binding.declared_type, ScalarType::RuntimeArray { .. })))
+    { return None; }
+    let mut definition = specialized.clone();
+    definition.name.clear();
+    definition.name_span = definition.span;
+    let ScalarType::Callable { outputs, .. } = &definition.signature else { return None; };
+    for (value, output) in definition.body.final_output_values.iter_mut().zip(&outputs.outputs) {
+        value.ty = output.ty.clone();
+    }
+    check_isolated_definition(&module.source, definition, module.target_layout,
+        &module.structs, Some(access), true).ok()
+}
+
+fn check_isolated_definition(
+    source: &SourceIdentity, arm: ScalarFunction, target: ScalarTargetLayout,
+    structs: &[ScalarStruct], access: Option<&static_calls::CheckedAccessDeclarations>, require_projection: bool,
+) -> Result<PreparedAnonymousCallable, Vec<Diagnostic>> {
+    let span = arm.span;
     // An anonymous slot has no module member or initialization entry.
     let mut module = ScalarModule::new(source.clone(), Vec::new(), Vec::new());
     module.items.push(ScalarItem::Function(arm));
@@ -488,7 +519,8 @@ fn check_isolated_arm_with_declarations(
             && outer.in_extent == inner.in_extent => checked.closed_projected_owner(0, 0, None, &nodes),
         _ => None,
     };
-    if projected.is_none() && !crate::llvm::closed_scalar_target(arm, cfg) && !closed_anonymous_scalar_locals(arm, cfg) {
+    if projected.is_none() && (require_projection
+        || (!crate::llvm::closed_scalar_target(arm, cfg) && !closed_anonymous_scalar_locals(arm, cfg))) {
         return Err(vec![arm_diagnostic(source, span, "inline callable pool admits only closed scalar computation")]);
     }
     let results = checked.into_reference_results();

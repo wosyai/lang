@@ -1872,6 +1872,23 @@ fn emit_project_llvm<'a>(
                 }),
         )
     {
+        if !original {
+            if let Some(concrete) = project_build.and_then(|build| build.prepared().checked_access())
+                .and_then(|access| crate::scalar::anonymous_callable::prepare_projected_specialization(
+                    source_module, function, access,
+                ))
+            {
+                let nodes = concrete.typed_nodes()?;
+                emit_project_function(
+                    true, None, concrete.projected(), &context, &builder, &functions,
+                    &call_targets, &signatures, &runtime_array_results, &dynamic_owner_outputs,
+                    concrete.function(), concrete.cfg(), Some(&nodes), &initializer_symbols,
+                    source_module, &modules, &globals, &names, &names.scopes[ordered_positions[ordinal]],
+                    name, &module, &all_structs, &layouts, target_layout, Default::default(),
+                )?;
+                continue;
+            }
+        }
         let nodes = match project_build {
             Some(build) if original && arm.is_none() => {
                 Some(build.bind_original_project_body(ordinal, item, function)?)
