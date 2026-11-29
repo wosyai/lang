@@ -5111,6 +5111,65 @@ fn nullable_inline_checked_table(text: &str) -> String {
 }
 
 #[test]
+fn checked_projected_reference_forwards_a_selected_anonymous_original_to_its_caller() {
+    let text = authored_inline_checked_table()
+        .replace("u64(u64,u64) observe = fn(count,selector)", "*u64(u64,u64) _choose = fn(count,selector)")
+        .replace("    *u64(u64) selected = slots[selector];\n    *u64 chosen = selected(count);\n    if (chosen == null) { 0 } else { *chosen }",
+            "    slots[selector](count)")
+        .replace("%%end", "u64(u64,u64) observe = fn(count,selector) { *u64 result = _choose(count,selector); *result };\n%%end");
+    let relayed = text.replace("*u64 result = _choose(count,selector);", "*u64 result = _later(count,selector);")
+        .replace("u64(u64,u64) observe",
+            "*u64(u64,u64) _later = fn(count,selector) { _choose(count,selector) };\nu64(u64,u64) observe");
+    let optional = nullable_inline_checked_table(&relayed).replace("; *result };", "; if (result == null) { 0 } else { *result } };");
+    let exclusive = relayed.replace("*u64(", "*!u64(").replace("*u64 result", "*!u64 result")
+        .replace("&root[0].tips[0].payload[0]", "&!root[0].tips[0].payload[0]")
+        .replace("; *result };", "; *result = 37; *result };");
+    let source = source("checked-anonymous-result-forward", "src/main.w");
+    for (suffix, text) in [("", &text), ("-relayed", &relayed), ("-null", &optional), ("-exclusive", &exclusive)] {
+        for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            let prepared = prepare_scalar_project_with_access(vec![(declarations(&source, &text), Vec::new())],
+                vec![source.clone()], ScalarPreparationInputs { target_layout }, Some(wosy_stdlib_source::CheckedAccessComponent::linked()))
+                .unwrap_or_else(|failure| panic!("{target_layout:?}: {:?}", failure.diagnostics));
+            let build = analyze_scalar_build(&prepared);
+            assert!(build.diagnostics().is_empty(), "{target_layout:?}: {:?}", build.diagnostics());
+            let ir = emit_scalar_build_project_llvm(&build).unwrap_or_else(|failure| panic!("{target_layout:?}: {failure}")).to_text();
+            let context = Context::create();
+            let module = context.create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
+                ir.as_bytes(), "exact selected anonymous result forwarding")).unwrap();
+            module.verify().unwrap();
+            use inkwell::values::AnyValue;
+            let relay = module.get_function(&function_with_suffix(&module, "_choose")).unwrap();
+            assert_eq!(relay.count_params(), 3);
+            let body = relay.print_to_string().to_string();
+            assert_eq!(body.lines().filter(|line| line.contains("inline_checked_backing_call") && line.contains(" = call ")).count(), 1);
+            assert!(!body.contains("@__wosy_core_alloc") && !body.contains("@__wosy_core_free"));
+            assert_eq!(ir.lines().filter(|line| line.contains("call void @__wosy_core_free(ptr %checked_backing_base")).count(), 1);
+            let observer = function_with_suffix(&module, "observe");
+            if let Some(dir) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
+                let layout = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+                let ir = ir.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
+                let adapter = format!(r#"
+define i64 @wosy_checked_projected_observe(i64 %count, i64 %selector) {{
+    %result = call i64 @{observer}(i64 %count, i64 %selector)
+    ret i64 %result
+}}
+    "#);
+                std::fs::write(std::path::PathBuf::from(dir).join(format!("{layout}-checked-anonymous-result-forward{suffix}.ll")),
+                    format!("{ir}{adapter}")).unwrap();
+            }
+            let public = text.replace("_choose", "choose");
+            if let Ok(prepared) = prepare_scalar_project_with_access(vec![(declarations(&source, &public), Vec::new())],
+                vec![source.clone()], ScalarPreparationInputs { target_layout }, Some(wosy_stdlib_source::CheckedAccessComponent::linked()))
+            {
+                let build = analyze_scalar_build(&prepared);
+                assert!(!build.diagnostics().is_empty() || emit_scalar_build_project_llvm(&build).is_err(),
+                    "a returned local allocation cannot change an unclosed callable ABI");
+            }
+        }
+    }
+}
+
+#[test]
 fn checked_projected_reference_from_selected_anonymous_callable_keeps_its_actual_backing() {
     let text = authored_inline_checked_table();
     let nullable = nullable_inline_checked_table(&text);

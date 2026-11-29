@@ -2196,13 +2196,26 @@ fn emit_inline_checked_backing<'ctx, 'module>(
         operands.push(BasicMetadataValueEnum::from(take_basic(value)?));
     }
     let pointer = context.ptr_type(AddressSpace::default());
-    let slot = entry_alloca(state, pointer.into(), "inline_checked_backing_out")?;
+    let frame = state.aggregate.as_ref().ok_or("missing selected inline checked frame")?;
+    let forwards = forwards_checked_backing(&frame.plan, ordinal);
+    let slot = if forwards {
+        frame.checked_backing_output.ok_or("missing caller output for the returned inline original")?
+    } else {
+        entry_alloca(state, pointer.into(), "inline_checked_backing_out")?
+    };
     operands.push(slot.into());
     let abi = super::local_callable::checked_owner_abi(context, state.target_layout, &parameters, &outputs)?;
     let value = state.builder.build_indirect_call(abi, callee, &operands, "inline_checked_backing_call")
         .map_err(builder_error)?;
-    let base = state.builder.build_load(pointer, slot, "inline_checked_backing_base").map_err(builder_error)?.into_pointer_value();
-    record_projected_checked_base(context, state, ordinal, base)?;
+    if forwards {
+        let frame = state.aggregate.as_mut().ok_or("missing exact selected result forwarding frame")?;
+        if !frame.checked_backing_forwarded.insert(ordinal) {
+            return Err("duplicate forwarding of returned inline original".into());
+        }
+    } else {
+        let base = state.builder.build_load(pointer, slot, "inline_checked_backing_base").map_err(builder_error)?.into_pointer_value();
+        record_projected_checked_base(context, state, ordinal, base)?;
+    }
     super::expression::ordinary_call_result(value.try_as_basic_value(), &outputs)
 }
 

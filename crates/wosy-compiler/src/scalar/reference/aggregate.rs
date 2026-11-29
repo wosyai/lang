@@ -3722,6 +3722,16 @@ impl ClosedAggregates {
         tables: &crate::scalar::anonymous_callable::InlineCheckedCalls,
         references: &ProjectReferenceResults, reservations: &AggregateReservations,
     ) -> Result<(), String> {
+        let module_at = |module: usize| {
+            let row = project.modules.get(module)?;
+            let calls = calls.modules.get(module)?.as_ref().ok()?;
+            Some(ModuleInput { source: &row.source, items: &row.items, structs: &row.structs, calls })
+        };
+        let mut forward_uses = None;
+        let mut receivers = Vec::new();
+        let mut named_relays = BTreeMap::new();
+        let mut receiver_indices = BTreeMap::new();
+        let mut receiver_aliases = BTreeMap::new();
         for (&(module, item, arm), uses) in tables {
             let body = (module, item, arm);
             if reservations.bodies.get(&body) != Some(&true) { continue; }
@@ -3767,10 +3777,91 @@ impl ClosedAggregates {
                         return Err("inline checked result changed its immediate read receipt".into());
                     }
                 } else {
-                    return Err("inline checked result lacks a sealed exact receiver or immediate use".into());
+                    let output = inline_checked_terminal(&caller, occurrence, point, mode, optional);
+                    let Some(ScalarItem::Function(declaration)) = project.modules[module].items.get(item)
+                        else { return Err("missing declared enclosing inline callable".into()); };
+                    let authored = match arm {
+                        Some(arm) => declaration.overload_arms.get(arm),
+                        None => Some(declaration),
+                    }.ok_or("missing exact enclosing inline callable arm")?;
+                    if output.is_none() || authored.body.unsafe_context
+                        || !crate::scalar::typecheck::is_module_private_name(&declaration.name)
+                        || plan.checked_backing_wrapper.is_some() || plan.projected_checked_return.is_some()
+                        || plan.checked_backing_producer.is_some()
+                    { return Err("inline checked result lacks a sealed exact receiver or return".into()); }
+                    if forward_uses.is_none() {
+                        let declarations: HashMap<_, _> = project.modules.iter().enumerate().flat_map(|(module, row)|
+                            row.items.iter().enumerate().filter_map(move |(item, entry)| match entry {
+                                ScalarItem::Function(function) => Some(((&row.source, function.name_span), (module, item))),
+                                _ => None,
+                            })).collect();
+                        let census = CheckedBackingUseCensus::collect(reservations, &module_at, &declarations,
+                            reservations.modules.iter().filter_map(|&module| calls.modules.get(module)?.as_ref().ok().map(|row| &row.initialization)))?;
+                        forward_uses = Some((declarations, census));
+                    }
+                    let (declarations, census) = forward_uses.as_ref().expect("authored inline forwarding census");
+                    let mut pending = vec![body];
+                    let mut visited = BTreeSet::from([body]);
+                    while let Some(target) = pending.pop() {
+                        if census.opaque || census.excluded.contains(&(target.0, target.1)) || census.exact_external_uses.contains(&target) {
+                            return Err("inline checked result would escape an unclosed callable boundary".into());
+                        }
+                        let users = census.consumers.get(&target).filter(|users| !users.is_empty())
+                            .ok_or("inline checked forwarding has no exact caller receipts")?;
+                        for &CheckedBackingUse { body: user, occurrence, closed } in users {
+                            if !closed || user == body || user == target {
+                                return Err("unsealed caller of a returned inline allocation".into());
+                            }
+                            let input = module_at(user.0).ok_or("missing caller module for returned inline allocation")?;
+                            let sites = input.calls.function_body(user.1, user.2).ok_or("missing typed caller of returned inline allocation")?;
+                            let exact = references.function_result(user.0, user.1, user.2)
+                                .ok_or("missing caller reference flow for returned inline allocation")?;
+                            let caller = Body { facts: Some(&exact.aggregate), cfg: &exact.cfg, sites,
+                                source: input.source, is_monomorphic: true, supports_input_result: false };
+                            let point = caller.cfg.primary_call_point(occurrence)
+                                .filter(|&point| target_body(declarations, caller.cfg, point) == Some(target))
+                                .ok_or("caller no longer targets the exact returned inline allocation")?;
+                            let index = if sites.call_occurrences.len() > 1 {
+                                receiver_indices.entry(user).or_insert_with(|| selected_receiver_index(&caller)).as_ref()
+                            } else { None };
+                            let aliases = receiver_aliases.entry(user).or_insert_with(std::cell::OnceCell::new);
+                            if let Some(use_) = classify_closed_projected_use(&caller, occurrence, point, index, aliases, mode) {
+                                if optional && !use_.optional() { return Err("caller lost its actual optional inline allocation".into()); }
+                                receivers.push((user, occurrence.0, use_.with_optional(optional), sites.structure.root.0, mode));
+                                continue;
+                            }
+                            let Some(ScalarItem::Function(wrapper)) = input.items.get(user.1)
+                                else { return Err("missing declared relay of returned inline allocation".into()); };
+                            let authored = match user.2 { Some(arm) => wrapper.overload_arms.get(arm), None => Some(wrapper) }
+                                .ok_or("missing exact relay arm of returned inline allocation")?;
+                            if !crate::scalar::typecheck::is_module_private_name(&wrapper.name) || authored.body.unsafe_context
+                                || closed_checked_projected_forward(&caller, occurrence, target, declarations, mode).is_none()
+                            { return Err("unsealed caller use of a returned inline allocation".into()); }
+                            if named_relays.insert(user, occurrence.0).is_some_and(|prior| prior != occurrence.0) {
+                                return Err("conflicting lexical forwarding for a returned inline allocation".into());
+                            }
+                            if visited.insert(user) { pending.push(user); }
+                        }
+                    }
+                    plan.checked_backing_wrapper = Some(ordinal);
                 }
                 if !plan.inline_checked_uses.insert(ordinal) { return Err("duplicate inline checked call occurrence".into()); }
             }
+        }
+        for (body, ordinal) in named_relays {
+            let plan = self.bodies.entry(body).or_default();
+            if plan.checked_backing_wrapper.is_some() || plan.projected_checked_return.is_some() || plan.checked_backing_producer.is_some() {
+                return Err("called relay already has another checked backing protocol".into());
+            }
+            plan.checked_backing_wrapper = Some(ordinal);
+        }
+        for (body, ordinal, use_, root, mode) in receivers {
+            let plan = self.bodies.entry(body).or_default();
+            if plan.projected_checked_receivers.contains_key(&ordinal)
+                || plan.projected_checked_discards.contains_key(&ordinal)
+                || plan.projected_checked_immediate_reads.contains_key(&ordinal)
+            { return Err("duplicate ordinary receiver for returned inline allocation".into()); }
+            install_closed_projected_use(plan, ordinal, use_, root, mode);
         }
         Ok(())
     }
@@ -6945,6 +7036,28 @@ fn checked_projected_call_origins<'a>(
     }
     if !fresh { return None; }
     Some((origins, optional))
+}
+
+fn inline_checked_terminal(
+    caller: &Body<'_>, occurrence: OccurrenceOrdinal, call: CfgPointId,
+    mode: ScalarReferenceMutability, optional: bool,
+) -> Option<()> {
+    if !wholly_checked_receiver_body(caller)
+        || !caller.sites.boundary.parameters.iter().all(|formal| ordinary_value(&formal.ty))
+        || !matches!(caller.sites.boundary.root_outputs.as_slice(), [RootOutputType {
+            output: 0, ty: ScalarType::CheckedReference { inner, mutability },
+        }] if *mutability == mode && ordinary_value(inner))
+    { return None; }
+    let root = caller.sites.structure.blocks.get(caller.sites.structure.root.0)?;
+    let mut slots = root.final_outputs();
+    let slot = slots.next()?;
+    if slot.output != 0 || slot.expression != occurrence || slots.next().is_some() { return None; }
+    let (origins, may_be_null) = checked_projected_call_origins(caller, call, mode)?;
+    let [returned] = caller.cfg.points.get(call.0)?.successors.as_slice() else { return None; };
+    let returned = caller.cfg.points.get(returned.0)?;
+    (may_be_null == optional && returned.possible_origins.as_ref() == Some(origins)
+        && matches!(returned.kind, CfgPointKind::ReturnOutput { output: 0, value_point, checked: true } if value_point == call))
+        .then_some(())
 }
 
 fn checked_projected_result_discard(
