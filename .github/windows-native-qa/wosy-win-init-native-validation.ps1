@@ -55,6 +55,20 @@ function Wosy-Checked {
     & $wosy @args
     if ($LASTEXITCODE) { throw "Installed Wosy failed: $($args -join ' ')" }
 }
+function Test-ExactGitPin([string]$ManifestPath,[string]$LockPath,[string]$Revision) {
+    if ($Revision -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Expected exact fixture Git SHA-1' }
+    $manifest=[IO.File]::ReadAllText($ManifestPath)
+    $lockText=[IO.File]::ReadAllText($LockPath)
+    $declaration=[regex]::Match($manifest,'(?m)^\[dependencies\.outer\][ \t]*\r?\n(?<fields>[^\[]*)').Groups['fields'].Value
+    $pin=[regex]::Match($lockText,'(?m)^\[packages\.outer\][ \t]*\r?\n(?<fields>[^\[]*)').Groups['fields'].Value
+    if ($declaration -cnotmatch '(?m)^git[ \t]*=[ \t]*"\./vendor"[ \t]*\r?$' -or
+        $pin -cnotmatch '(?m)^git[ \t]*=[ \t]*"\./vendor"[ \t]*\r?$' -or
+        $pin -cnotmatch '(?m)^path[ \t]*=[ \t]*"\."[ \t]*\r?$' -or
+        $pin -cnotmatch ('(?m)^rev[ \t]*=[ \t]*"' + [regex]::Escape($Revision) + '"[ \t]*\r?$') -or
+        $pin -cnotmatch '(?m)^source_hash[ \t]*=[ \t]*"[0-9a-f]{64}"[ \t]*\r?$') {
+        throw 'Expected exact outer Git declaration and lock pin'
+    }
+}
 function Hash($path) { (Get-FileHash -LiteralPath $path).Hash }
 function Put($path,$body) { [IO.File]::WriteAllText($path,$body,[Text.UTF8Encoding]::new($false)) }
 try {
@@ -211,9 +225,9 @@ try {
         Git-Checked -C $repo -c core.autocrlf=false add -- wosy.toml src/library.w
         Git-Checked -C $repo -c commit.gpgsign=false commit --quiet -m 'Fixture one'
         $first = Git-Checked -C $repo rev-parse HEAD
-        Wosy-Checked dep add ./vendor
+        Wosy-Checked dep add ./vendor --path .
         $lock = Join-Path $project 'wosy.lock'
-        if (![IO.File]::ReadAllText($lock).Contains($first)) { throw 'Missing exact first Git pin' }
+        Test-ExactGitPin (Join-Path $project 'wosy.toml') $lock $first
         Wosy-Checked dep sync
         $live = Join-Path $project 'deps\outer\src\library.w'
         if ((Hash $live) -ne (Hash (Join-Path $repo 'src\library.w'))) { throw 'First installed body mismatch' }
@@ -226,7 +240,8 @@ try {
         $second = Git-Checked -C $repo rev-parse HEAD
         Wosy-Checked dep update
         Wosy-Checked dep sync
-        if ($first -eq $second -or ![IO.File]::ReadAllText($lock).Contains($second) -or
+        Test-ExactGitPin (Join-Path $project 'wosy.toml') $lock $second
+        if ($first -eq $second -or
             (Hash $live) -ne (Hash (Join-Path $repo 'src\library.w'))) { throw 'Exact successor did not install' }
         Put (Join-Path $project 'src\main.w') "%%start`nlib = namespace outer `"library.w`";`ni32 answer = lib.answer(40);`n%%end`n"
         Wosy-Checked build
