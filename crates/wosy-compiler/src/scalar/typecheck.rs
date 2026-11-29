@@ -4343,6 +4343,117 @@ pub(super) fn expression_type_in_module_expected(
     ty
 }
 
+// The result of an ordinary aggregate literal is its contextual type.
+// Child checks still run in authored order, with their original spans,
+// contextual inference and (for modules) checked field occurrence facts.
+fn contextual_aggregate<'tree, 'ty, State>(
+    root: &'tree ScalarExpression,
+    expected: Option<&'ty ScalarType>,
+    state: &mut State,
+    support: impl Fn(&ScalarStructId) -> Option<&'ty ScalarStruct>,
+    mut emit: impl FnMut(&mut State, &str, &str, ByteSpan),
+    mut expect: impl FnMut(&mut State, &ScalarType, &ScalarType, ByteSpan),
+    mut leaf: impl FnMut(&mut State, &ScalarExpression, &ScalarType) -> ScalarType,
+    mut record: impl FnMut(&mut State, &ScalarExpression, &ScalarType),
+    mut field_check: impl FnMut(&mut State, &ScalarExpression, &ScalarStructFieldId, &ScalarType, &ScalarType, bool),
+    diagnostic_len: impl Fn(&State) -> usize,
+) -> ScalarType {
+    enum Task<'tree, 'ty> {
+        Expression(&'tree ScalarExpression, Option<&'ty ScalarType>, bool),
+        Finish(&'tree ScalarExpression, &'ty ScalarType, bool),
+        ArrayChild(&'tree ScalarExpression, &'ty ScalarType),
+        ArrayCheck(&'tree ScalarExpression, &'ty ScalarType),
+        NextField {
+            fields: std::slice::Iter<'tree, super::ScalarStructLiteralField>,
+            declared: &'ty ScalarStruct,
+            seen: BTreeSet<&'tree str>,
+            initialized: usize,
+            span: ByteSpan,
+        },
+        FieldCheck(&'tree super::ScalarStructLiteralField, &'ty super::ScalarStructField, usize),
+    }
+    use Task::*;
+    let mut tasks = vec![Expression(root, expected, true)];
+    let mut result = ScalarType::Error;
+    while let Some(task) = tasks.pop() {
+        match task {
+            Expression(node, Some(ty), is_root) if is_error_type(ty) => {
+                result = ScalarType::Error;
+                if !is_root { record(state, node, &result); }
+            }
+            Expression(node @ ScalarExpression::ArrayLiteral { elements, span }, resolved, is_root) => {
+                let Some(ty @ ScalarType::Array { element, length, .. }) = resolved else {
+                    emit(state, "B0003", "array literal requires a fixed array context", *span);
+                    result = ScalarType::Error;
+                    if !is_root { record(state, node, &result); }
+                    continue;
+                };
+                if elements.len() as u64 != *length {
+                    emit(state, "B0003", "array literal element count does not match fixed array length", *span);
+                }
+                tasks.push(Finish(node, ty, is_root));
+                tasks.extend(elements.iter().rev().map(|item| ArrayChild(item, element)));
+            }
+            Expression(node @ ScalarExpression::StructLiteral { fields, span }, resolved, is_root) => {
+                let Some(ty @ ScalarType::Struct(id)) = resolved else {
+                    emit(state, "B0003", "struct literal requires a struct context", *span);
+                    result = ScalarType::Error;
+                    if !is_root { record(state, node, &result); }
+                    continue;
+                };
+                let Some(declared) = support(id) else {
+                    emit(state, "B0003", "invalid struct type", *span);
+                    result = ScalarType::Error;
+                    if !is_root { record(state, node, &result); }
+                    continue;
+                };
+                tasks.push(Finish(node, ty, is_root));
+                tasks.push(NextField { fields: fields.iter(), declared, seen: BTreeSet::new(), initialized: 0, span: *span });
+            }
+            Expression(node, Some(ty), false) => result = leaf(state, node, ty),
+            Expression(..) => unreachable!("aggregate context is entered for literals only"),
+            Finish(node, ty, is_root) => {
+                result = ty.clone();
+                if !is_root { record(state, node, &result); }
+            }
+            ArrayChild(node, ty) => {
+                tasks.push(ArrayCheck(node, ty));
+                tasks.push(Expression(node, Some(ty), false));
+            }
+            ArrayCheck(node, ty) => expect(state, ty, &result, expression_span(node)),
+            NextField { mut fields, declared, mut seen, mut initialized, span } => {
+                loop {
+                    let Some(field) = fields.next() else {
+                        if initialized != declared.fields.len() {
+                            emit(state, "B0003", "struct literal must initialize every field", span);
+                        }
+                        break;
+                    };
+                    if !seen.insert(field.name.as_ref()) {
+                        emit(state, "B0002", "duplicate struct literal field", field.name_span);
+                        continue;
+                    }
+                    let Some(decl) = declared.fields.iter().find(|item| item.name == field.name.as_ref()) else {
+                        emit(state, "M0002", "unknown struct field", field.name_span);
+                        continue;
+                    };
+                    initialized += 1;
+                    tasks.push(NextField { fields, declared, seen, initialized, span });
+                    tasks.push(FieldCheck(field, decl, diagnostic_len(state)));
+                    tasks.push(Expression(&field.value, Some(&decl.ty), false));
+                    break;
+                }
+            }
+            FieldCheck(field, decl, before) => {
+                expect(state, &decl.ty, &result, field.span);
+                let unchanged = diagnostic_len(state) == before;
+                field_check(state, &field.value, &decl.id, &decl.ty, &result, unchanged);
+            }
+        }
+    }
+    result
+}
+
 fn check_expression_type_in_module_expected(
     expression: &ScalarExpression,
     expected: Option<&ScalarType>,
@@ -4600,125 +4711,24 @@ fn check_expression_type_in_module_expected(
         expect_module_type(module, &utf8, expected, *span, diagnostics);
         return ScalarType::Error;
     }
-    if let ScalarExpression::ArrayLiteral { elements, span } = expression {
-        let Some(ScalarType::Array {
-            element, length, ..
-        }) = expected
-        else {
-            diagnostics.push(module_diagnostic(
-                module,
-                "B0003",
-                "array literal requires a fixed array context",
-                *span,
-            ));
-            return ScalarType::Error;
-        };
-        if elements.len() as u64 != *length {
-            diagnostics.push(module_diagnostic(
-                module,
-                "B0003",
-                "array literal element count does not match fixed array length",
-                *span,
-            ));
-        }
-        for value in elements {
-            let actual = expression_type_in_module_expected(
-                value,
-                Some(element),
-                scope,
-                visible_names,
-                folded_names,
-                module,
-                modules,
-                diagnostics,
-                unsafe_context,
-                overloads,
-                inference,
-            );
-            expect_module_type(
-                module,
-                element,
-                &actual,
-                expression_span(value),
-                diagnostics,
-            );
-        }
-        return expected.cloned().expect("array context");
-    }
-    if let ScalarExpression::StructLiteral { fields, span } = expression {
-        let Some(ScalarType::Struct(id)) = expected else {
-            diagnostics.push(module_diagnostic(
-                module,
-                "B0003",
-                "struct literal requires a struct context",
-                *span,
-            ));
-            return ScalarType::Error;
-        };
-        let Some(structure) = modules
-            .iter()
-            .flat_map(|module| module.structs.iter())
-            .find(|structure| structure.id == *id)
-        else {
-            diagnostics.push(module_diagnostic(
-                module,
-                "B0003",
-                "invalid struct type",
-                *span,
-            ));
-            return ScalarType::Error;
-        };
-        let mut seen = BTreeSet::new();
-        let mut initialized = BTreeSet::new();
-        for field in fields {
-            if !seen.insert(field.name.clone()) {
-                diagnostics.push(module_diagnostic(
-                    module,
-                    "B0002",
-                    "duplicate struct literal field",
-                    field.name_span,
-                ));
-                continue;
-            }
-            let Some(declared) = structure.fields.iter().find(|item| item.name == field.name.as_ref())
-            else {
-                diagnostics.push(module_diagnostic(
-                    module,
-                    "M0002",
-                    "unknown struct field",
-                    field.name_span,
-                ));
-                continue;
-            };
-            initialized.insert(field.name.clone());
-            let prior_diagnostics = diagnostics.len();
-            let actual = expression_type_in_module_expected(
-                &field.value,
-                Some(&declared.ty),
-                scope,
-                visible_names,
-                folded_names,
-                module,
-                modules,
-                diagnostics,
-                unsafe_context,
-                overloads,
-                inference,
-            );
-            expect_module_type(module, &declared.ty, &actual, field.span, diagnostics);
-            if diagnostics.len() == prior_diagnostics && scalar_type_equal(&declared.ty, &actual) {
-                inference.record_literal_field(&field.value, &declared.id);
-            }
-        }
-        if initialized.len() != structure.fields.len() {
-            diagnostics.push(module_diagnostic(
-                module,
-                "B0003",
-                "struct literal must initialize every field",
-                *span,
-            ));
-        }
-        return ScalarType::Struct(id.clone());
+    if matches!(expression, ScalarExpression::ArrayLiteral { .. } | ScalarExpression::StructLiteral { .. }) {
+        return contextual_aggregate(
+            expression, expected, &mut (diagnostics, inference),
+            |id| modules.iter().flat_map(|module| module.structs).find(|item| item.id == *id),
+            |state, code, message, span| state.0.push(module_diagnostic(module, code, message, span)),
+            |state, wanted, declared, span| expect_module_type(module, wanted, declared, span, state.0),
+            |state, value, wanted| expression_type_in_module_expected(
+                value, Some(wanted), scope, visible_names, folded_names, module, modules,
+                state.0, unsafe_context, overloads, state.1,
+            ),
+            |state, value, ty| state.1.record_expression_type(value, ty, true),
+            |state, value, field, wanted, declared, unchanged| {
+                if unchanged && scalar_type_equal(wanted, declared) {
+                    state.1.record_literal_field(value, field);
+                }
+            },
+            |state| state.0.len(),
+        );
     }
     if let ScalarExpression::Integer { value, span } = expression {
         if let Some(
@@ -9413,114 +9423,20 @@ fn check_expression_type_expected(
             }
             return ScalarType::I32;
         }
-        if let ScalarExpression::ArrayLiteral { elements, span } = expression {
-            let ScalarType::Array {
-                element, length, ..
-            } = expected
-            else {
-                diagnostics.push(diagnostic(
-                    program,
-                    "B0003",
-                    "array literal requires a fixed array context",
-                    *span,
-                ));
-                return ScalarType::Error;
-            };
-            if elements.len() as u64 != *length {
-                diagnostics.push(diagnostic(
-                    program,
-                    "B0003",
-                    "array literal element count does not match fixed array length",
-                    *span,
-                ));
-            }
-            for value in elements {
-                let actual = expression_type_expected(
-                    value,
-                    element,
-                    scope,
-                    visible_names,
-                    folded_names,
-                    program,
-                    diagnostics,
-                    unsafe_context,
-                    overloads,
-                    inference,
-                );
-                expect_type(
-                    program,
-                    element,
-                    &actual,
-                    expression_span(value),
-                    diagnostics,
-                );
-            }
-            return expected.clone();
-        }
-        if let ScalarExpression::StructLiteral { fields, span } = expression {
-            let ScalarType::Struct(id) = expected else {
-                diagnostics.push(diagnostic(
-                    program,
-                    "B0003",
-                    "struct literal requires a struct context",
-                    *span,
-                ));
-                return ScalarType::Error;
-            };
-            let Some(structure) = program
-                .structs
-                .get(id.index)
-                .filter(|structure| structure.id == *id)
-            else {
-                diagnostics.push(diagnostic(program, "B0003", "invalid struct type", *span));
-                return ScalarType::Error;
-            };
-            let mut seen = BTreeSet::new();
-            let mut initialized = BTreeSet::new();
-            for field in fields {
-                if !seen.insert(field.name.clone()) {
-                    diagnostics.push(diagnostic(
-                        program,
-                        "B0002",
-                        "duplicate struct literal field",
-                        field.name_span,
-                    ));
-                    continue;
-                }
-                let Some(declared) = structure.fields.iter().find(|item| item.name == field.name.as_ref())
-                else {
-                    diagnostics.push(diagnostic(
-                        program,
-                        "M0002",
-                        "unknown struct field",
-                        field.name_span,
-                    ));
-                    continue;
-                };
-                initialized.insert(field.name.clone());
-                let actual = expression_type_expected(
-                    &field.value,
-                    &declared.ty,
-                    scope,
-                    visible_names,
-                    folded_names,
-                    program,
-                    diagnostics,
-                    unsafe_context,
-                    overloads,
-                    inference,
-                );
-                expect_type(program, &declared.ty, &actual, field.span, diagnostics);
-            }
-            if initialized.len() != structure.fields.len() {
-                diagnostics.push(diagnostic(
-                    program,
-                    "B0003",
-                    "struct literal must initialize every field",
-                    *span,
-                ));
-            }
-            return expected.clone();
+        if matches!(expression, ScalarExpression::ArrayLiteral { .. } | ScalarExpression::StructLiteral { .. }) {
+            return contextual_aggregate(
+                expression, Some(expected), &mut (diagnostics, inference),
+                |id| program.structs.get(id.index).filter(|item| item.id == *id),
+                |state, code, message, span| state.0.push(diagnostic(program, code, message, span)),
+                |state, wanted, declared, span| expect_type(program, wanted, declared, span, state.0),
+                |state, value, wanted| expression_type_expected(
+                    value, wanted, scope, visible_names, folded_names, program,
+                    state.0, unsafe_context, overloads, state.1,
+                ),
+                |state, value, ty| state.1.record_expression_type(value, ty, true),
+                |_, _, _, _, _, _| {},
+                |state| state.0.len(),
+            );
         }
         expression_type(
             expression,

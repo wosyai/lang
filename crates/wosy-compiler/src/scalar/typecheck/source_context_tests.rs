@@ -579,3 +579,64 @@ fn deeply_nested_aggregate_unit_if_reports_authored_order_without_recursing() {
         }
     }
 }
+
+#[test]
+fn deeply_nested_nominal_context_checks_exact_types_in_both_engines() {
+    let source = source();
+    let span = ByteSpan::new(0, 1);
+    let count = 512;
+    let id = |index| ScalarStructId { source: source.clone(), index };
+    let name = "next";
+    let layouts = (0..count).map(|index| ScalarStruct {
+        id: id(index), name: format!("Nested{index}"), name_span: span, span,
+        fields: vec![ScalarStructField {
+            id: ScalarStructFieldId { structure: id(index), index: 0 },
+            name: name.into(), name_span: span, declaration_index: 0,
+            ty: index.checked_sub(1).map_or(ScalarType::U32, |parent| ScalarType::Struct(id(parent))),
+        }],
+        copy_policy: CopyPolicy::Copy, copy_modifier_span: None,
+    }).collect::<Vec<_>>();
+    let structure = |value| ScalarExpression::StructLiteral {
+        fields: vec![ScalarStructLiteralField { name: name.into(), name_span: span, span, value }], span,
+    };
+    for valid in [true, false] {
+        let mut nested = if valid {
+            ScalarExpression::Integer { value: 7u32.into(), span }
+        } else {
+            ScalarExpression::Boolean { value: true, span }
+        };
+        for _ in 0..count { nested = structure(nested); }
+        let wanted = ScalarType::Struct(id(count - 1));
+        for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            let single = ScalarProgramTyping { source: &source, structs: &layouts, enums: &[], target_layout: layout };
+            let empty = BTreeMap::new();
+            let multiple = [ScalarModuleTyping { source: &source, members: &empty, namespace_bindings: &[],
+                structs: &layouts, enums: &[], target_layout: layout }];
+            let folded = BTreeMap::new();
+            let visible = BTreeSet::new();
+            let env = ScalarOverloadEnvironment::single(&source, &[]);
+            let overloads = env.typing(0);
+            let owners = ScalarAssignmentOwners::new(&[]);
+            let mut local_inference = ScalarInferenceBuilder::new(&owners);
+            let mut projects_inference = ScalarInferenceBuilder::for_validation(&owners);
+            let mut local = Vec::new();
+            let mut project = Vec::new();
+            assert_eq!(expression_type_expected(&nested, &wanted, &empty, &visible, &folded, &single,
+                &mut local, false, &overloads, &mut local_inference), wanted);
+            assert_eq!(expression_type_in_module_expected(&nested, Some(&wanted), &empty, &visible, &folded,
+                &multiple[0], &multiple, &mut project, false, &overloads, &mut projects_inference), wanted);
+            if valid {
+                assert!(local.is_empty() && project.is_empty(), "{local:?} / {project:?}");
+            } else {
+                assert_eq!(local.len(), 1, "{local:?}");
+                assert_eq!(project, local);
+            }
+        }
+        let mut pending = vec![nested];
+        while let Some(node) = pending.pop() {
+            if let ScalarExpression::StructLiteral { fields, .. } = node {
+                pending.extend(fields.into_iter().map(|field| field.value));
+            }
+        }
+    }
+}
