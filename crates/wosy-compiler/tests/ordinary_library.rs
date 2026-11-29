@@ -4666,6 +4666,15 @@ u64(u64,u64,T) _inspect = fn(count,index,tag) {
 
 #[test]
 fn indexed_tree_generic_producers_publish_exact_instance_receipts() {
+    verify_indexed_tree_generic_producers(false);
+}
+
+#[test]
+fn indexed_tree_generic_producers_forward_only_selected_real_receipts() {
+    verify_indexed_tree_generic_producers(true);
+}
+
+fn verify_indexed_tree_generic_producers(forward: bool) {
     let fixture = r#"%%start
 struct Leaf { u64[] payload; }
 struct Branch { Leaf[] tips; }
@@ -4698,6 +4707,17 @@ u64(u64,u64) observe_bool = fn(count,index) {
 };
 %%end
 "#;
+    let fixture = if forward {
+        fixture.replace("u64(u64,u64) observe =", r#"Branch[](u64,bool) _relay = fn(count,choose) {
+    if (choose) { _build<u8>(count,7) } else {
+        Branch[] actual = _build<bool>(count,true);
+        actual
+    }
+};
+u64(u64,u64) observe ="#)
+            .replace("Branch[] incoming = _build<u8>(count,7);", "Branch[] incoming = _relay(count,index == 0);")
+            .replace("Branch[] incoming = _build<bool>(count,true);", "Branch[] incoming = _relay(count,false);")
+    } else { fixture.to_owned() };
     let src = source("projected_indexed_tree_generic_producer", "src/main.w");
     for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         let prepare = |fixture| prepare_scalar_project_with_access(
@@ -4705,7 +4725,7 @@ u64(u64,u64) observe_bool = fn(count,index) {
             ScalarPreparationInputs { target_layout },
             Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
         ).unwrap_or_else(|failure| panic!("{:?}", failure.diagnostics));
-        let actual = prepare(fixture);
+        let actual = prepare(&fixture);
         let build = analyze_scalar_build(&actual);
         assert!(build.diagnostics().is_empty(), "{target_layout:?}: {:?}", build.diagnostics());
         let llvm = emit_scalar_build_project_llvm(&build)
@@ -4717,6 +4737,7 @@ u64(u64,u64) observe_bool = fn(count,index) {
         use inkwell::values::AnyValue;
         let mut selected = Vec::new();
         for (name, width) in [("observe", 8), ("observe_bool", 1)] {
+            if forward { break; }
             let receiver = module.get_function(&function_with_suffix(&module, name)).unwrap();
             let calls = receiver.get_basic_blocks().into_iter().flat_map(|block| block.get_instructions())
                 .filter(|instruction| instruction.get_opcode() == InstructionOpcode::Call)
@@ -4736,10 +4757,35 @@ u64(u64,u64) observe_bool = fn(count,index) {
             assert!(!ir.contains("@__wosy_core_alloc("), "{ir}");
             selected.push(producer.get_name().to_str().unwrap().to_owned());
         }
-        assert_ne!(selected[0], selected[1]);
+        if forward {
+            let relay = module.get_function(&function_with_suffix(&module, "_relay")).unwrap();
+            assert_eq!(relay.get_linkage(), inkwell::module::Linkage::Internal);
+            assert_eq!(relay.count_params(), 3);
+            let ir = relay.print_to_string().to_string();
+            assert!(!ir.contains("@__wosy_core_alloc") && !ir.contains("@__wosy_core_free"), "{ir}");
+            let calls: Vec<_> = relay.get_basic_blocks().into_iter().flat_map(|block| block.get_instructions())
+                .filter(|i| i.get_opcode() == InstructionOpcode::Call).collect();
+            assert_eq!(calls.len(), 2, "{ir}");
+            let mut widths = Vec::new();
+            for call in calls {
+                assert_eq!(call.get_operand(2).unwrap().value(), relay.get_last_param());
+                let callee = CallSiteValue::try_from(call).unwrap().get_called_fn_value().unwrap();
+                assert_eq!(callee.get_linkage(), inkwell::module::Linkage::Internal);
+                assert_eq!(callee.count_params(), 3);
+                widths.push(callee.get_nth_param(1).unwrap().into_int_value().get_type().get_bit_width());
+            }
+            widths.sort_unstable();
+            assert_eq!(widths, [1, 8]);
+            for name in ["observe", "observe_bool"] {
+                let receiver = module.get_function(&function_with_suffix(&module, name)).unwrap();
+                assert_eq!(receiver.print_to_string().to_string().matches("call void @__wosy_core_free(").count(), 4);
+            }
+        } else {
+            assert_ne!(selected[0], selected[1]);
+        }
         if let Some(path) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
             let layout = if target_layout == ScalarTargetLayout::NATIVE64 { "native64" } else { "wasm32" };
-            std::fs::write(std::path::Path::new(&path).join(format!("indexed-tree-generic-producers-{layout}.ll")), llvm).unwrap();
+            std::fs::write(std::path::Path::new(&path).join(format!("indexed-tree-generic-producers{}-{layout}.ll", if forward { "-relay" } else { "" })), llvm).unwrap();
         }
 
         // The other typed instance remains unchanged; it supplies no receipt for this child.

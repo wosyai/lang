@@ -11878,6 +11878,39 @@ impl ProjectReferenceResults {
         }
     }
 
+    fn is_indexed_tree_producer_edge(
+        &self, project: &ScalarProject, input: &ModuleInput<'_>, body: BodyKey,
+        caller: &super::FunctionReferenceResult, call: CfgPointId, occurrence: OccurrenceOrdinal,
+    ) -> bool {
+        if caller.proof_points.indexed_tree_call_receivers.values().any(|(point, ordinal, _)|
+            *point == call && *ordinal == occurrence)
+        { return true; }
+        let (module, item, arm) = body;
+        let Some(ScalarItem::Function(declaration)) = project.modules.get(module).and_then(|row| row.items.get(item))
+            else { return false; };
+        if !crate::scalar::typecheck::is_module_private_name(&declaration.name) { return false; }
+        let function = if let Some(arm) = arm {
+            let Some(function) = declaration.overload_arms.get(arm) else { return false; };
+            function
+        } else { declaration };
+        let ScalarType::Callable { parameters, outputs } = &function.signature else { return false; };
+        if function.body.unsafe_context || !parameters.iter().all(ordinary_value)
+            || !matches!(outputs.outputs.as_slice(), [output] if matches!(&output.ty,
+                ScalarType::RuntimeArray { element, .. } if matches!(element.as_ref(), ScalarType::Struct(_))))
+        { return false; }
+        let Some(sites) = input.calls.function_body(item, arm) else { return false; };
+        let Some(block) = sites.structure.blocks.get(sites.structure.root.0) else { return false; };
+        if !sites.declared_unsafe_calls.is_empty()
+            || !block.items.iter().all(|item| matches!(item.kind, BlockItemKind::Binding(_) | BlockItemKind::FinalOutput(_)))
+        { return false; }
+        let mut outputs = block.final_outputs();
+        let Some(output) = outputs.next().filter(|output| output.output == 0) else { return false; };
+        outputs.next().is_none()
+            && self.projected_array_extents(module, item, arm)
+                .and_then(|query| query.indexed_tree_forward_points(output.expression))
+                .is_some_and(|calls| calls.contains(&call))
+    }
+
     pub(in crate::scalar) fn indexed_tree_producer_requests(
         &self, project: &ScalarProject, calls: &ProjectCallSiteResults,
     ) -> Option<BTreeMap<BodyKey, Vec<Vec<ScalarType>>>> {
@@ -11926,9 +11959,9 @@ impl ProjectReferenceResults {
                 let caller = self.function_result(consumer.body.0, consumer.body.1, consumer.body.2)?;
                 let occurrence = consumer.occurrence;
                 let point = caller.cfg.primary_call_point(occurrence)?;
+                let input = module_at(consumer.body.0)?;
                 if target_body(&declarations, &caller.cfg, point)? != key
-                    || !caller.proof_points.indexed_tree_call_receivers.values().any(|(call, ordinal, _)|
-                        *call == point && *ordinal == occurrence)
+                    || !self.is_indexed_tree_producer_edge(project, &input, consumer.body, caller, point, occurrence)
                 { return None; }
                 let CfgPointKind::Call { expression: ScalarExpression::Call { type_arguments, .. }, output: 0, .. } =
                     &caller.cfg.points.get(point.0)?.kind else { return None; };
