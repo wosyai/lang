@@ -84,10 +84,22 @@ pub(super) struct PreparationOccurrenceTyping {
     expressions: HashMap<*const ScalarExpression, CheckedExpressionType>,
     members: HashMap<*const ScalarExpression, CheckedMember>,
     literal_fields: HashMap<*const ScalarExpression, ScalarStructFieldId>,
+    copy_struct_literals: HashSet<*const ScalarExpression>,
     value_fields: HashMap<*const ScalarExpression, ScalarStructFieldId>,
     folded_expressions: HashMap<*const ScalarExpression, FoldedOccurrence>,
+    needs_checked_access: bool,
+    anonymous_element_count: usize,
+    generated_callable_count: usize,
     places: HashMap<*const ScalarPlace, ScalarType>,
     resolved_namespace_places: HashMap<*const ScalarPlace, SourceIdentity>,
+    #[cfg(any(test, feature = "internal-checker"))]
+    checker_directives: HashMap<*const ScalarExpression, super::checker_directive::CheckedDirectiveMarker>,
+    #[cfg(any(test, feature = "internal-checker"))]
+    checker_enabled: bool,
+    #[cfg(feature = "internal-checker")]
+    snapshot_types: std::collections::BTreeSet<std::rc::Rc<super::ScalarStructId>>,
+    #[cfg(feature = "internal-checker")]
+    snapshot_array_demand: bool,
 }
 
 struct CheckedExpressionType {
@@ -103,6 +115,61 @@ pub(super) enum CheckedMember {
 }
 
 impl PreparationOccurrenceTyping {
+    pub(super) fn generated_callable_count(&self) -> usize {
+        self.generated_callable_count
+    }
+
+    pub(super) fn anonymous_element_count(&self) -> usize {
+        self.anonymous_element_count
+    }
+
+    pub(super) fn take_copy_struct_literal(&mut self, value: &ScalarExpression) -> bool {
+        self.copy_struct_literals.remove(&std::ptr::from_ref(value))
+    }
+
+    #[cfg(any(test, feature = "internal-checker"))]
+    pub(super) fn checker_directives_enabled(&self) -> bool {
+        self.checker_enabled
+    }
+
+    #[cfg(feature = "internal-checker")]
+    pub(super) fn checker_demands_snapshot(&self, ty: &ScalarType) -> bool {
+        match ty {
+            ScalarType::Struct(id) => self.snapshot_types.contains(id),
+            ScalarType::Array { .. } => self.snapshot_array_demand,
+            _ => false,
+        }
+    }
+
+    #[cfg(any(test, feature = "internal-checker"))]
+    pub(super) fn take_checker_directive(
+        &mut self,
+        expression: &ScalarExpression,
+    ) -> Option<super::checker_directive::CheckedDirectiveMarker> {
+        if !self.checker_enabled {
+            return None;
+        }
+        self.checker_directives.remove(&std::ptr::from_ref(expression))
+    }
+
+    #[cfg(any(test, feature = "internal-checker"))]
+    pub(super) fn checked_expression_type(
+        &self,
+        expression: &ScalarExpression,
+    ) -> Option<&ScalarType> {
+        self.expressions
+            .get(&std::ptr::from_ref(expression))
+            .map(|checked| &checked.ty)
+    }
+
+    #[cfg(test)]
+    pub(super) fn checked_call_signature(
+        &self,
+        expression: &ScalarExpression,
+    ) -> Option<&CheckedCallSignature> {
+        self.calls.get(&std::ptr::from_ref(expression))
+    }
+
     pub(super) fn take_literal_field(
         &mut self,
         value: &ScalarExpression,
@@ -160,6 +227,10 @@ impl PreparationOccurrenceTyping {
             .remove(&std::ptr::from_ref(expression))
     }
 
+    pub(super) fn needs_checked_access(&self) -> bool {
+        self.needs_checked_access
+    }
+
     pub(super) fn take_place_type(&mut self, place: &ScalarPlace) -> Option<ScalarType> {
         self.places.remove(&std::ptr::from_ref(place))
     }
@@ -200,7 +271,13 @@ pub(super) struct ScalarInferenceBuilder<'a> {
     occurrences: PreparationOccurrenceTyping,
     float_literal_shapes: HashMap<*const ScalarExpression, bool>,
     in_module_initialization: bool,
+    private_runtime_write_formal: Option<String>,
+    nominate_local_runtime_write: bool,
     suppress_checked_occurrences: bool,
+    anonymous_element_sites: HashSet<*const ScalarExpression>,
+    // Only populated by Build proof typing. These never affect runtime preparation.
+    pub(super) proof_entry_scope: Option<&'a BTreeMap<String, ScalarType>>,
+    pub(super) proof_rewrite_hole: Option<(&'a ScalarType, Option<ByteSpan>, bool)>,
 }
 
 impl<'a> ScalarInferenceBuilder<'a> {
@@ -211,7 +288,12 @@ impl<'a> ScalarInferenceBuilder<'a> {
             occurrences: PreparationOccurrenceTyping::default(),
             float_literal_shapes: HashMap::new(),
             in_module_initialization: false,
+            private_runtime_write_formal: None,
+            nominate_local_runtime_write: false,
             suppress_checked_occurrences: true,
+            anonymous_element_sites: HashSet::new(),
+            proof_entry_scope: None,
+            proof_rewrite_hole: None,
         }
     }
 
@@ -234,6 +316,25 @@ impl<'a> ScalarInferenceBuilder<'a> {
             },
             self.occurrences,
         )
+    }
+
+    pub(super) fn nominate_generated_callable(&mut self) -> bool {
+        if self.in_module_initialization || self.suppress_checked_occurrences { return false; }
+        self.occurrences.generated_callable_count += 1;
+        true
+    }
+
+    pub(super) fn nominate_inline_elements(&mut self, binding: &ScalarBinding) {
+        if self.in_module_initialization || self.suppress_checked_occurrences { return; }
+        let Some(elements) = super::anonymous_callable::candidate_fixed_elements(binding) else { return; };
+        self.anonymous_element_sites.extend(elements.iter()
+            .filter(|item| matches!(item, ScalarExpression::AnonymousCallable { .. }))
+            .map(std::ptr::from_ref));
+        self.occurrences.anonymous_element_count = self.anonymous_element_sites.len();
+    }
+
+    pub(super) fn is_nominated_inline_element(&self, expression: &ScalarExpression) -> bool {
+        self.anonymous_element_sites.contains(&std::ptr::from_ref(expression))
     }
 
     pub(super) fn memoized_float_literal_shape(
@@ -270,6 +371,89 @@ impl<'a> ScalarInferenceBuilder<'a> {
         let is_raw = matches!(check_pointer(self), ScalarType::RawPointer(_));
         self.suppress_checked_occurrences = previous;
         is_raw
+    }
+
+    #[cfg(any(test, feature = "internal-checker"))]
+    pub(super) fn enable_checker_directives(&mut self, enabled: bool) {
+        self.occurrences.checker_enabled = enabled;
+    }
+
+    #[cfg(any(test, feature = "internal-checker"))]
+    pub(super) fn checker_directives_enabled(&self) -> bool {
+        self.occurrences.checker_enabled
+    }
+
+    #[cfg(feature = "internal-checker")]
+    pub(super) fn shared_snapshot_type(&self, id: super::ScalarStructId) -> std::rc::Rc<super::ScalarStructId> {
+        self.occurrences.snapshot_types.get(&id).cloned().unwrap_or_else(|| std::rc::Rc::new(id))
+    }
+
+    #[cfg(any(test, feature = "internal-checker"))]
+    pub(super) fn record_checker_directive(
+        &mut self,
+        expression: &ScalarExpression,
+        #[allow(unused_mut)] mut marker: super::checker_directive::CheckedDirectiveMarker,
+    ) {
+        if !self.suppress_checked_occurrences {
+            #[cfg(feature = "internal-checker")]
+            {
+                use super::checker_directive::CheckerCode;
+                if let CheckerCode::Projection(selection, ..) = &mut marker.output.code_value {
+                    self.record_snapshot_demand(selection, None);
+                }
+                for file in marker.output.state_files.iter_mut() {
+                    self.record_snapshot_demand(&mut file.selection, Some(&mut file.ty));
+                }
+            }
+            self.occurrences
+                .checker_directives
+                .insert(std::ptr::from_ref(expression), marker);
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    pub(super) fn note_ordinary_snapshot_read(
+        &mut self, expression: &ScalarExpression, scope: &BTreeMap<String, ScalarType>,
+    ) {
+        if !self.occurrences.checker_enabled || self.suppress_checked_occurrences { return; }
+        if let Some((name, _)) = super::checker_directive::array_index_chain(expression) {
+            if matches!(scope.get(name), Some(ScalarType::Array { length: 1..=64, .. })) {
+                self.occurrences.snapshot_array_demand = true;
+            }
+            return;
+        }
+        if !matches!(expression, ScalarExpression::Member { .. }) { return; }
+        let Some(CheckedMember::DirectField(field)) =
+            self.occurrences.members.get(&std::ptr::from_ref(expression)) else { return; };
+        if !self.occurrences.snapshot_types.contains(&field.structure) {
+            self.occurrences.snapshot_types.insert(std::rc::Rc::new(field.structure.clone()));
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    fn record_snapshot_demand(
+        &mut self,
+        selection: &mut super::checker_directive::CheckerStateSelection,
+        ty: Option<&mut super::checker_directive::CheckerStateType>,
+    ) {
+        use super::checker_directive::{CheckerAggregateProjection, CheckerStateSelection, CheckerStateType};
+        let nominal = match (selection, ty) {
+            (CheckerStateSelection::LexicalProjection {
+                component: CheckerAggregateProjection::Nominal { owner, .. }, ..
+            }, _) | (_, Some(CheckerStateType::Nominal(owner))) => owner,
+            (CheckerStateSelection::LexicalProjection {
+                component: CheckerAggregateProjection::FixedArray { .. }, ..
+            }, _) | (_, Some(CheckerStateType::FixedArray)) => {
+                self.occurrences.snapshot_array_demand = true;
+                return;
+            }
+            _ => return,
+        };
+        if let Some(shared) = self.occurrences.snapshot_types.get(nominal.as_ref()) {
+            if !std::rc::Rc::ptr_eq(nominal, shared) { *nominal = shared.clone(); }
+        } else {
+            self.occurrences.snapshot_types.insert(nominal.clone());
+        }
     }
 
     pub(super) fn record_expression_type(
@@ -313,6 +497,12 @@ impl<'a> ScalarInferenceBuilder<'a> {
         }
     }
 
+    pub(super) fn record_copy_struct_literal(&mut self, value: &ScalarExpression) {
+        if !self.suppress_checked_occurrences {
+            self.occurrences.copy_struct_literals.insert(std::ptr::from_ref(value));
+        }
+    }
+
     pub(super) fn record_literal_field(
         &mut self,
         value: &ScalarExpression,
@@ -334,8 +524,39 @@ impl<'a> ScalarInferenceBuilder<'a> {
         }
     }
 
+    fn index_root_is_raw(&self, mut place: &ScalarPlace) -> bool {
+        loop {
+            match place {
+                ScalarPlace::Field { base, .. } | ScalarPlace::Index { base, .. } => place = base,
+                ScalarPlace::Dereference { pointer, .. } => return self.occurrences.expressions
+                    .get(&std::ptr::from_ref(pointer.as_ref()))
+                    .is_some_and(|entry| matches!(entry.ty, ScalarType::RawPointer(_))),
+                ScalarPlace::Name { .. } | ScalarPlace::Contextual { .. } => return false,
+            }
+        }
+    }
+
     pub(super) fn record_place_type(&mut self, place: &ScalarPlace, ty: &ScalarType) {
         if !self.suppress_checked_occurrences && !contains_error_type(ty) {
+            if !self.occurrences.needs_checked_access {
+                self.occurrences.needs_checked_access = match place {
+                    ScalarPlace::Index { base, index, .. } => match self.occurrences
+                        .places.get(&std::ptr::from_ref(base.as_ref()))
+                    {
+                        Some(ScalarType::Array { length, .. }) =>
+                            !self.index_root_is_raw(base)
+                                && !matches!(index.as_ref(), ScalarExpression::Integer { value, .. }
+                                    if value >= &0.into() && value < &(*length).into()),
+                        Some(ScalarType::RuntimeArray { .. }) =>
+                            matches!(base.as_ref(), ScalarPlace::Name { .. }),
+                        _ => false,
+                    },
+                    ScalarPlace::Dereference { pointer, .. } => self.occurrences.expressions
+                        .get(&std::ptr::from_ref(pointer.as_ref()))
+                        .is_some_and(|entry| matches!(entry.ty, ScalarType::CheckedReference { .. })),
+                    _ => false,
+                };
+            }
             self.occurrences
                 .places
                 .insert(std::ptr::from_ref(place), ty.clone());
@@ -447,6 +668,52 @@ impl<'a> ScalarInferenceBuilder<'a> {
     pub(super) fn set_validation_root(&mut self, item: &ScalarItem) {
         self.in_module_initialization =
             matches!(item, ScalarItem::Binding(_) | ScalarItem::Executable(_));
+        self.nominate_local_runtime_write = !self.suppress_checked_occurrences
+            && matches!(item, ScalarItem::Function(function)
+                if function.overload_arms.is_empty() && function.generic_parameters.is_empty());
+        self.private_runtime_write_formal = match item {
+            ScalarItem::Function(function) if !self.suppress_checked_occurrences && function.overload_arms.is_empty()
+                && function.generic_parameters.is_empty() && super::typecheck::is_module_private_name(&function.name) =>
+            {
+                match &function.signature {
+                    ScalarType::Callable { parameters, outputs }
+                        if super::private_runtime_write_signature(parameters, &outputs.outputs)
+                            || (!function.body.unsafe_context && super::private_runtime_copy_write_signature(parameters, &outputs.outputs)) =>
+                            function.parameters.first().cloned(),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+    }
+
+    pub(super) fn allows_private_runtime_write_candidate(&self, base: &ScalarPlace) -> bool {
+        matches!((self.private_runtime_write_formal.as_deref(), base),
+            (Some(formal), ScalarPlace::Dereference { pointer, .. }) if matches!(pointer.as_ref(),
+                ScalarExpression::Name { name, .. } if name == formal))
+    }
+
+    // Type nomination only: scope types do not distinguish otherwise
+    // identical local, formal, or imported owners. The exact reference
+    // author requires a lexical holder with a Fresh local allocation,
+    // and a solved unchanged extent receipt on every incoming edge.
+    pub(super) fn nominates_local_runtime_write(
+        &self, base: &ScalarPlace, index: &ScalarExpression, index_ty: &ScalarType,
+        element: &ScalarType, scope: &BTreeMap<String, ScalarType>,
+    ) -> bool {
+        if !self.nominate_local_runtime_write || self.suppress_checked_occurrences
+            || *index_ty != ScalarType::U64 || !super::reference::aggregate::ordinary_value(element)
+        { return false; }
+        let ScalarPlace::Dereference { pointer, .. } = base else { return false; };
+        let ScalarExpression::Name { name, .. } = pointer.as_ref() else { return false; };
+        matches!(scope.get(name), Some(ScalarType::CheckedReference {
+            mutability: ScalarReferenceMutability::Mutable, inner,
+        }) if matches!(inner.as_ref(), ScalarType::RuntimeArray { element: actual, .. } if actual.as_ref() == element))
+            && match index {
+                ScalarExpression::Integer { .. } => true,
+                ScalarExpression::Name { name, .. } => scope.get(name) == Some(&ScalarType::U64),
+                _ => false,
+            }
     }
 
     pub(super) fn record_assignment_outputs(

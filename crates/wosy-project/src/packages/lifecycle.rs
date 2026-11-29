@@ -4,6 +4,7 @@ use super::snapshot::MANIFEST;
 use super::{graph, load_git, load_local_declarations, GitDirectory, GitProject, LockedPackage, PackageLock, ProjectSnapshot, DEPS, LOCKFILE};
 use crate::{project_dependencies, scalar_string};
 use std::collections::BTreeMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 use toml_edit::Item;
 
@@ -108,14 +109,15 @@ fn stage_patch(
 ) -> Result<PatchDraft, String> {
     let patch_dir = Path::new("new-patches").join(&name);
     let receipt_dir = Path::new("new-patch-receipts");
-    let patch_stage = stage.ensure_directory(&patch_dir)
-        .map_err(|error| format!("cannot stage patch outputs: {error}"))?;
-    let receipt_stage = stage.ensure_directory(receipt_dir)
-        .map_err(|error| format!("cannot stage patch receipts: {error}"))?;
-    stage.write_new(&patch_dir.join(id.filename()), delta)
+    for directory in [&patch_dir, receipt_dir] {
+        fs::create_dir_all(stage.path.join(directory)).map_err(|error| format!("cannot stage patch outputs: {error}"))?;
+    }
+    fs::write(stage.path.join(&patch_dir).join(id.filename()), delta)
         .map_err(|error| format!("cannot stage patch for {name}: {error}"))?;
-    stage.write_new(&receipt_dir.join(&name), receipt.as_bytes())
+    fs::write(stage.path.join(receipt_dir).join(&name), receipt)
         .map_err(|error| format!("cannot stage patch provenance for {name}: {error}"))?;
+    let patch_stage = stage.handle.directory(&patch_dir)?.expect("created patch stage");
+    let receipt_stage = stage.handle.directory(receipt_dir)?.expect("created patch receipt stage");
     Ok(PatchDraft { name, id, checkout, old_stack, patch_stage, receipt_stage, published: false, receipt_changed: false })
 }
 
@@ -364,7 +366,7 @@ pub(super) fn update_dependencies_from(
                 Some(PreviousCheckout { checkout: incumbent.checkout, baseline }), &routes)?;
         }
         let stage = new.workspace(git)?;
-        stage.write_new(Path::new("updated-lock"), pins.render().as_bytes())
+        fs::write(stage.path.join("updated-lock"), pins.render())
             .map_err(|error| format!("cannot stage {LOCKFILE}: {error}"))?;
     }
     publish(git, PlannedUpdate {

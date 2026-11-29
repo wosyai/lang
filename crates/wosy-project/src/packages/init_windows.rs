@@ -1,6 +1,6 @@
-use super::{ROOT_ENTRIES, valid_package_name};
+use super::{ROOT_ENTRIES, ScaffoldHost, scaffold_files, valid_package_name};
 use crate::packages::{
-    GitDirectory, LOCKFILE, PackageLock, snapshot::{MANIFEST, windows::identity},
+    GitDirectory, snapshot::windows::identity,
     windows_fs::{child, open_root_with_access, remove_owned, rename_owned_no_replace, security},
 };
 use std::{fs::File, io::{self, Read, Write}, path::Path};
@@ -91,6 +91,7 @@ impl Entry {
 }
 
 pub(super) fn init_windows(root: &Path) -> Result<(), String> {
+
     let name = root.file_name().and_then(|name| name.to_str()).filter(|name| valid_package_name(name))
         .ok_or("init needs a snake_case project directory name starting with a letter")?;
     let held = open_root_with_access(root, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY)
@@ -135,31 +136,20 @@ pub(super) fn init_windows(root: &Path) -> Result<(), String> {
 }
 
 fn write_scaffold(root: &File, stage: &File, name: &str) -> Result<Vec<Entry>, String> {
+    let files = scaffold_files(name, ScaffoldHost::Windows);
+    let get = |path| files.iter().find(|(entry, _)| *entry == path)
+        .expect("stock Windows scaffold entry").1.as_bytes();
     let mut entries = vec![
-        Entry::directory(root, stage, "src", &["main.w"], &[include_bytes!("init_templates/main.w")])?,
+        Entry::directory(root, stage, "src", &["main.w"], &[get("src/main.w")])?,
         Entry::directory(root, stage, "scripts",
-            &["build-native.ps1", "run-native.ps1", "build-wasm.ps1", "run-wasmtime.ps1", "start.ll"],
-            &[include_bytes!("init_templates/build-native.ps1"), include_bytes!("init_templates/run-native.ps1"),
-                include_bytes!("init_templates/build-wasm.ps1"), include_bytes!("init_templates/run-wasmtime.ps1"),
-                include_bytes!("init_templates/start.ll")])?,
+            &["build-native.ps1", "run-native.ps1", "build-wasm.ps1", "run-wasmtime.ps1", "run-program.ps1", "start.ll"],
+            &[get("scripts/build-native.ps1"), get("scripts/run-native.ps1"), get("scripts/build-wasm.ps1"),
+                get("scripts/run-wasmtime.ps1"), get("scripts/run-program.ps1"), get("scripts/start.ll")])?,
     ];
-    let manifest = ["build-native", "run-native", "build-wasm", "run-wasmtime"].into_iter().fold(
-        include_str!("init_templates/project.toml").replace("@package@", name),
-        |manifest, script| {
-            let template = format!(r#"["python3", "scripts/{script}"]"#);
-            let command = format!(r#"["powershell.exe", "-NoProfile", "-NonInteractive", "-File", "scripts/{script}.ps1"]"#);
-            manifest.replace(&template, &command)
-        },
-    );
-    for (name, bytes) in [
-        (".gitignore", b"/deps/\n/.wosy/\n/references/wosy/\n".as_slice()),
-        (LOCKFILE, PackageLock::default().render().as_bytes()),
-        ("wosy.meta.json", b"{}\n"),
-        (MANIFEST, manifest.as_bytes()),
-    ] {
+    for &name in &ROOT_ENTRIES[2..] {
         let mut handle = Entry::stage_inherited(root, stage, name, GENERIC_READ | GENERIC_WRITE | DELETE,
             FILE_NON_DIRECTORY_FILE)?;
-        handle.write_all(bytes).map_err(|error| format!("cannot write {name}: {error}"))?;
+        handle.write_all(get(name)).map_err(|error| format!("cannot write {name}: {error}"))?;
         entries.push(Entry { name, handle, children: Vec::new() });
     }
     Ok(entries)

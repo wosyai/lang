@@ -2,20 +2,11 @@
 
 Wosy compiles statically typed `.w` programs to native and WebAssembly targets.
 
-## Prerequisites
-
-- The `wosy` binary on `PATH`.
-- LLVM 18.1.x reachable through the builder scripts.
-- Python 3 when using the reference `scripts/build-*` and `scripts/run-*` helpers.
+See the [installation requirements by workflow](installation.md).
 
 ## Create a project
 
-On Linux:
-
-```sh
-mkdir my_app && cd my_app
-wosy init
-```
+Create an empty directory named `my_app`, enter it, and run `wosy init`. On Windows, use PowerShell; on Linux or macOS, use your shell. See [host requirements](cli.md#wosy-init).
 
 Use `--profile wasm` on both build and run for WASI Preview 1.
 
@@ -39,11 +30,13 @@ wosy build app --profile dev
 wosy run app --profile dev -- <program-args>
 ```
 
+To verify proofs or checker directives, see [`wosy check`](cli.md#wosy-check).
+
 `build` type-checks every reachable module, emits `partition.ll` plus `runtime.ll`, invokes the configured builder, and writes `artifact-manifest.json`. `run` verifies the manifest is fresh and invokes the configured runner. Any source or `wosy.toml` change requires a rebuild; otherwise `run` reports `artifact manifest is stale`.
 
 ## Example
 
-Reads one line from stdin, parses it as `u64`, and prints `even`, `odd`, or `invalid`:
+Use this in a project where `std` is already available. Reads one line from stdin, parses it as `u64`, and prints `even`, `odd`, or `invalid`:
 
 ```wosy
 %%start

@@ -68,7 +68,7 @@ fn windows_public_dependency_dispatch_pins_syncs_updates_and_retains_open_reader
         _ => panic!("not a package acceptance case: {argv:?}"),
     };
     let prior = fs::read(root.0.join(MANIFEST)).unwrap();
-    assert!(dispatch(&["wosy", "add", "http://example.invalid/no-network", "--path", "."])
+    assert!(dispatch(&["wosy", "add", "https://example.invalid/no-network", "--path", "."])
         .unwrap_err().contains("owned project-relative"));
     assert_eq!(fs::read(root.0.join(MANIFEST)).unwrap(), prior);
     assert!(!root.0.join(LOCKFILE).exists());

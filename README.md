@@ -42,7 +42,7 @@ std.utf8 line = { .data = content; .length = size; };
 
 ## Getting started
 
-[Create, build, and run a Wosy package](.agents/skills/wosy/references/getting-started.md).
+[Install the toolchain you need](.agents/skills/wosy/references/installation.md), then [create, build, and run a package](.agents/skills/wosy/references/getting-started.md).
 
 ## Documentation
 

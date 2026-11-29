@@ -3,11 +3,7 @@ use super::patches::{GitOverlay, PatchStack, PatchStackId};
 use crate::{dependency_diagnostic, project_dependencies, scalar_string, DependencyDeclaration, DependencySource, GitSource};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
-#[cfg(any(test, not(any(target_os = "linux", target_os = "macos"))))]
-use std::fs;
-use std::fs::File;
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-use std::fs::OpenOptions;
+use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -155,33 +151,9 @@ pub(super) struct Staging {
     retirements: Vec<Retirement>,
     #[cfg(windows)]
     fixture_modes: BTreeMap<String, BTreeSet<String>>,
-    tips: BTreeMap<String, (StagedRepository, GitOid)>,
-    exact: BTreeMap<(String, GitOid), StagedRepository>,
+    tips: BTreeMap<String, (PathBuf, GitOid)>,
+    exact: BTreeMap<(String, GitOid), PathBuf>,
     ancestry: BTreeSet<(String, GitOid, GitOid)>,
-}
-
-/// A bare object repository beneath one private stage, never a caller-provided
-/// path. Object-only commands can enter the held stage and use this name
-/// without looking up its display path again.
-#[derive(Clone)]
-pub(super) struct StagedRepository(PathBuf);
-
-impl StagedRepository {
-    fn for_slot(slot: &str) -> Result<Self, String> {
-        let name = Path::new(slot);
-        if !matches!(name.components().next(), Some(std::path::Component::Normal(component))
-            if component == name.as_os_str())
-        {
-            return Err("invalid private Git repository slot".into());
-        }
-        Ok(Self(Path::new("repositories").join(name)))
-    }
-
-    fn legacy_path(&self, stage: &GitDirectory) -> Result<PathBuf, String> {
-        let path = stage.descriptor_path()
-            .map_err(|error| format!("cannot address held Git stage for transport: {error}"))?;
-        Ok(path.join(&self.0))
-    }
 }
 
 /// Exact fetched Git object tree and the identities recorded while extracting
@@ -191,7 +163,7 @@ pub(super) struct PristinePackage {
     pub(super) checkout: GitDirectory,
     pub(super) identity: TreeIdentity,
     pub(super) tree: GitTreeOid,
-    pub(super) repository: StagedRepository,
+    pub(super) repository: PathBuf,
 }
 
 /// One observed working generation. Native Git reads only these frozen files,
@@ -215,40 +187,21 @@ impl PristinePackage {
 }
 
 #[cfg(windows)]
-#[path = "windows_git_https.rs"]
-mod windows_git_https;
-
-#[cfg(target_os = "macos")]
-#[path = "darwin_git_local.rs"]
-mod darwin_git_local;
-
-struct AuthorizedSource<'a> {
-    origin: &'a str,
-    #[cfg(target_os = "macos")]
-    local: darwin_git_local::LocalOrigin,
-    #[cfg(windows)]
-    transport: windows_git_https::Transport,
-}
-
-impl<'a> AuthorizedSource<'a> {
-    fn open(project: &GitProject, source: &'a GitSource) -> Result<Self, String> {
-        #[cfg(not(windows))]
-        let _ = project;
-        Ok(Self {
-            origin: &source.origin,
-            #[cfg(target_os = "macos")]
-            local: darwin_git_local::LocalOrigin::open(&project.directory, &source.origin)?,
-            #[cfg(windows)]
-            transport: windows_git_https::Transport::open(&project.directory, &source.origin)?,
-        })
+fn hold_private_origin(git: &GitProject, source: &GitSource) -> Result<Option<(GitDirectory, GitDirectory)>, String> {
+    if !git.directory.is_detached_windows() { return Ok(None); }
+    let path = source.origin.strip_prefix("./")
+        .ok_or("native Windows Git accepts only an owned project-relative repository")?;
+    let relative = Path::new(path);
+    let mut components = relative.components();
+    if !matches!(components.next(), Some(std::path::Component::Normal(component)) if component == relative.as_os_str())
+        || components.next().is_some() {
+        return Err("native Windows Git accepts only an owned project-relative repository".into());
     }
-
-    fn command(&self, project: &GitDirectory, stage: &GitDirectory, repo: Option<&Path>) -> Result<Command, String> {
-        let command = git_command(project, stage, repo)?;
-        #[cfg(windows)]
-        let command = self.transport.configure(command, stage)?;
-        Ok(command)
-    }
+    validate_windows_blob_path(relative)?;
+    let origin = git.directory.directory(relative)?.ok_or("native Git repository is not an owned directory")?;
+    let metadata = origin.directory(Path::new(".git"))?
+        .ok_or("native Windows Git requires an ordinary local repository with a held .git directory")?;
+    Ok(Some((origin, metadata)))
 }
 
 impl Staging {
@@ -260,19 +213,22 @@ impl Staging {
     ) -> Result<FrozenTree, String> {
         let stage = self.workspace(git)?;
         let slot = Path::new("snapshots").join(name);
-        let frozen = stage.ensure_directory(&slot)
-            .map_err(|error| format!("cannot stage snapshot for {name}: {error}"))?;
+        let frozen = stage.path.join(&slot);
+        fs::create_dir_all(&frozen).map_err(|error| format!("cannot stage snapshot for {name}: {error}"))?;
         let mut files = BTreeMap::new();
         collect_tree_files(live, |path, contents, executable| {
-            let output = create_stage_file(&frozen, Path::new(path))
-                .map_err(|error| format!("cannot stage {name} file {path}: {error}"))?;
-            let snapshot = copy_hashed(contents, output)
-                .map_err(|error| format!("cannot capture {name} file {path}: {error}"))?;
+            let destination = frozen.join(path);
+            let snapshot = (|| -> std::io::Result<blake3::Hash> {
+                fs::create_dir_all(destination.parent().expect("snapshot file parent"))?;
+                let output = OpenOptions::new().write(true).create_new(true).open(destination)?;
+                copy_hashed(contents, output)
+            })().map_err(|error| format!("cannot capture {name} file {path}: {error}"))?;
             files.insert(path.to_owned(), (snapshot, executable));
             Ok(())
         })?;
         let working = identity_from_files(&files).working;
-        Ok(FrozenTree { directory: frozen, files, working })
+        let directory = stage.handle.directory(&slot)?.ok_or_else(|| format!("staged snapshot for {name} disappeared"))?;
+        Ok(FrozenTree { directory, files, working })
     }
 
     pub(super) fn prepare_install(
@@ -315,9 +271,11 @@ impl Staging {
         receipt_only: bool,
     ) -> Result<(), String> {
         let staging = self.workspace(git)?;
-        let receipt = Path::new(DEPS).join(PINS).join(name);
+        let receipt = staging.path.join(DEPS).join(PINS).join(name);
+        fs::create_dir_all(receipt.parent().expect("receipt staging parent"))
+            .map_err(|error| format!("cannot create provenance staging directory: {error}"))?;
         let expected_receipt = overlay_receipt(&git.directory, &checkout, name, pin, stack.identity(), working, routes)?;
-        staging.write_new(&receipt, expected_receipt.as_bytes())
+        fs::write(&receipt, &expected_receipt)
             .map_err(|error| format!("cannot stage provenance for {name}: {error}"))?;
         self.pending.push(PendingInstall {
             name: name.to_owned(),
@@ -369,10 +327,10 @@ impl Staging {
         let staging = self.workspace(git)?;
         let overlay = GitOverlay::for_pristine(git, staging, pristine);
         let applied = overlay.apply(slot, &pristine.tree, stack)?;
-        let destination = Path::new(DEPS).join(slot);
+        let destination = staging.path.join(DEPS).join(slot);
         // The pristine objects and digest remain available in the private
         // repository; only the effective source tree needs to stay on disk.
-        staging.remove_checkout(slot)
+        fs::remove_dir_all(&destination)
             .map_err(|error| format!("cannot replace private pristine stage for {slot}: {error}"))?;
         let identity = overlay.materialize(&applied, &destination)?;
         Ok((staging.checkout(slot)?, identity.working))
@@ -389,8 +347,8 @@ impl Staging {
         source: &GitSource,
         revision: &GitOid,
     ) -> Result<PristinePackage, String> {
-        #[cfg(not(target_os = "macos"))]
-        let authority = AuthorizedSource::open(git, source)?;
+        #[cfg(windows)]
+        let _owned_origin = hold_private_origin(git, source)?;
         let (checkout, unused_repository, stage) = {
             let staging = self.workspace(git)?;
             let (checkout, repository) = staging.git_paths(slot)?;
@@ -400,9 +358,7 @@ impl Staging {
         let repository = if let Some(repository) = self.exact.get(&key) {
             repository.clone()
         } else {
-            #[cfg(target_os = "macos")]
-            let authority = AuthorizedSource::open(git, source)?;
-            fetch_exact(&git.directory, &stage, &unused_repository, &authority, revision)?;
+            fetch_exact(&git.directory, &stage, &unused_repository, source, revision)?;
             self.exact.insert(key, unused_repository.clone());
             unused_repository
         };
@@ -443,8 +399,8 @@ impl Staging {
         source: &GitSource,
         history: bool,
     ) -> Result<(PristinePackage, GitOid), String> {
-        #[cfg(not(target_os = "macos"))]
-        let authority = AuthorizedSource::open(git, source)?;
+        #[cfg(windows)]
+        let _owned_origin = hold_private_origin(git, source)?;
         let (checkout, unused_repository, stage) = {
             let staging = self.workspace(git)?;
             let (checkout, repository) = staging.git_paths(slot)?;
@@ -453,24 +409,13 @@ impl Staging {
         let (repository, revision) = if let Some(existing) = self.tips.get(&source.origin) {
             existing.clone()
         } else {
-            #[cfg(target_os = "macos")]
-            let revision = {
-                // Local Darwin acquisition imports a complete object store,
-                // so both ordinary selection and update have ancestry.
-                let _ = history;
-                let authority = AuthorizedSource::open(git, source)?;
-                authority.local.import(&stage, &unused_repository, None)?
-            };
-            #[cfg(not(target_os = "macos"))]
-            let revision = {
-                let mut command = authority.command(&git.directory, &stage, None)?;
-                command.args(["clone", "--quiet", "--bare", "--single-branch", "--no-tags", "--no-local", "--template="]);
-                if !history {
-                    command.arg("--depth=1");
-                }
-                checked_output(command.arg("--").arg(authority.origin).arg(unused_repository.legacy_path(&stage)?), "clone")?;
-                read_oid(&git.directory, &stage, &unused_repository, "HEAD^{commit}")?
-            };
+            let mut command = git_command(&git.directory, &stage, None)?;
+            command.args(["clone", "--quiet", "--bare", "--single-branch", "--no-tags", "--no-local", "--template="]);
+            if !history {
+                command.arg("--depth=1");
+            }
+            checked_output(command.arg("--").arg(&source.origin).arg(&unused_repository), "clone")?;
+            let revision = read_oid(&git.directory, &stage, &unused_repository, "HEAD^{commit}")?;
             let resolved = (unused_repository, revision);
             self.exact.insert((source.origin.clone(), resolved.1.clone()), resolved.0.clone());
             self.tips.insert(source.origin.clone(), resolved.clone());
@@ -499,7 +444,7 @@ impl Staging {
             return Ok(());
         }
         let staging = self.stage.as_ref().expect("prepared candidate staging");
-        let output = staged_git_command(&git.directory, &staging.handle, &pristine.repository)?
+        let output = git_command(&git.directory, &staging.handle, Some(&pristine.repository))?
             .args(["merge-base", "--is-ancestor", old.as_str(), new.as_str()])
             .output().map_err(|error| format!("cannot check revision ancestry: {error}"))?;
         match output.status.code() {
@@ -1140,7 +1085,6 @@ pub(super) struct Stage {
     parent: GitDirectory,
     pub(super) handle: GitDirectory,
     name: PathBuf,
-    #[cfg(any(all(test, target_os = "linux"), not(any(target_os = "linux", target_os = "macos"))))]
     pub(super) path: PathBuf,
     pub(super) display: PathBuf,
     pub(super) preserve: Cell<bool>,
@@ -1148,106 +1092,13 @@ pub(super) struct Stage {
     windows_owner: Option<std::sync::Arc<super::anchored::WindowsStageLease>>,
 }
 
-/// Follow only the generated package-relative names inside one held private
-/// stage. Each open is against the previously held directory, not its name
-/// in a nominal host pathname. An already opened directory can be moved but
-/// never switches its target to a replacement directory.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn held_stage_dir(stage: &GitDirectory, relative: &Path, create: bool) -> Result<GitDirectory, String> {
-    if relative.as_os_str().is_empty() { return Ok(stage.clone()); }
-    crate::PackageRelativePath::new(relative.to_path_buf())?;
-    let mut current = stage.clone();
-    for part in relative.components() {
-        let std::path::Component::Normal(name) = part else {
-            return Err("stage path must consist of relative names".into());
-        };
-        let name = Path::new(name);
-        current = match current.directory(name)? {
-            Some(next) => next,
-            None => {
-                if create {
-                    match current.mkdir(name) {
-                        Ok(()) => (),
-                        Err(error) if error.kind() == ErrorKind::AlreadyExists => (),
-                        Err(error) => return Err(error.to_string()),
-                    }
-                }
-                current.directory(name)?.ok_or_else(|| {
-                    format!("private Git stage child {} disappeared", name.display())
-                })?
-            }
-        };
-    }
-    Ok(current)
-}
-
-fn ensure_stage_dir(stage: &GitDirectory, relative: &Path) -> Result<GitDirectory, String> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    { held_stage_dir(stage, relative, true) }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        crate::PackageRelativePath::new(relative.to_path_buf())?;
-        fs::create_dir_all(stage.descriptor_path().map_err(|error| error.to_string())?.join(relative))
-            .map_err(|error| error.to_string())?;
-        stage.directory(relative)?.ok_or_else(|| format!("private Git stage {} disappeared", relative.display()))
-    }
-}
-
-fn create_stage_file(stage: &GitDirectory, relative: &Path) -> Result<File, String> {
-    crate::PackageRelativePath::new(relative.to_path_buf())?;
-    let parent = relative.parent().ok_or("private Git stage root is not a file")?;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        let name = relative.file_name().ok_or("private Git stage item has no file name")?;
-        ensure_stage_dir(stage, parent)?.create_private_file(Path::new(name))
-            .map_err(|error| error.to_string())
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let path = stage.descriptor_path().map_err(|error| error.to_string())?;
-        fs::create_dir_all(path.join(parent)).map_err(|error| error.to_string())?;
-        OpenOptions::new().write(true).create_new(true).open(path.join(relative))
-            .map_err(|error| error.to_string())
-    }
-}
-
 impl Stage {
-    pub(super) fn ensure_directory(&self, relative: &Path) -> Result<GitDirectory, String> {
-        ensure_stage_dir(&self.handle, relative)
-    }
-
-    pub(super) fn create_new(&self, relative: &Path) -> Result<File, String> {
-        create_stage_file(&self.handle, relative)
-    }
-
-    pub(super) fn write_new(&self, relative: &Path, bytes: &[u8]) -> Result<(), String> {
-        self.create_new(relative)?.write_all(bytes).map_err(|error| error.to_string())
-    }
-
-    fn remove_checkout(&self, slot: &str) -> Result<(), String> {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        {
-            let deps = held_stage_dir(&self.handle, Path::new(DEPS), false)?;
-            let name = Path::new(slot);
-            let child = deps.directory(name)?.ok_or("private checkout disappeared")?;
-            clear_owned_stage_dir(&child)?;
-            if deps.directory(name)?.as_ref() != Some(&child) {
-                return Err("private checkout was replaced before retirement".into());
-            }
-            deps.remove_empty_directory(name).map_err(|error| error.to_string())
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        {
-            fs::remove_dir_all(self.path.join(DEPS).join(slot)).map_err(|error| error.to_string())
-        }
-    }
-
-    fn git_paths(&self, slot: &str) -> Result<(PathBuf, StagedRepository), String> {
+    fn git_paths(&self, slot: &str) -> Result<(PathBuf, PathBuf), String> {
         #[cfg(windows)]
         validate_windows_blob_path(Path::new(slot))?;
-        let checkout = Path::new(DEPS).join(slot);
-        let repository = StagedRepository::for_slot(slot)?;
-        self.ensure_directory(Path::new("repositories"))
+        let checkout = self.path.join(DEPS).join(slot);
+        let repository = self.path.join("repositories").join(slot);
+        fs::create_dir_all(repository.parent().expect("stage repository parent"))
             .map_err(|error| format!("cannot create Git staging directory: {error}"))?;
         Ok((checkout, repository))
     }
@@ -1256,7 +1107,7 @@ impl Stage {
         &self,
         git: &GitProject,
         slot: &str,
-        repository: StagedRepository,
+        repository: PathBuf,
         checkout: &Path,
         source: &GitSource,
         revision: &GitOid,
@@ -1267,15 +1118,15 @@ impl Stage {
         } else {
             let path = Path::new(&source.package_path);
             let selected = checked_output(
-                staged_git_command(&git.directory, &self.handle, &repository)?
+                git_command(&git.directory, &self.handle, Some(&repository))?
                     .args(["--literal-pathspecs", "ls-tree", "-z", "--full-tree", revision.as_str(), "--"])
-                    .arg(path),
+                    .arg(&source.package_path),
                 "ls-tree",
             )?;
             git_wire::selected_tree(&selected.stdout, path)?
         };
         let object_type = checked_output(
-            staged_git_command(&git.directory, &self.handle, &repository)?
+            git_command(&git.directory, &self.handle, Some(&repository))?
                 .args(["cat-file", "-t", selected_oid.as_str()]),
             "cat-file",
         )?;
@@ -1285,55 +1136,9 @@ impl Stage {
     }
 
     fn checkout(&self, slot: &str) -> Result<GitDirectory, String> {
-        let location = Path::new(DEPS).join(slot);
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        return held_stage_dir(&self.handle, &location, false);
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        self.handle.directory(&location)?
+        self.handle.directory(&Path::new(DEPS).join(slot))?
             .ok_or_else(|| format!("staged dependency {slot} disappeared"))
     }
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn clear_owned_stage_dir(root: &GitDirectory) -> Result<(), String> {
-    struct Scan {
-        dir: GitDirectory,
-        names: std::vec::IntoIter<std::ffi::OsString>,
-        parent_entry: Option<PathBuf>,
-    }
-    impl Scan {
-        fn new(dir: GitDirectory, parent_entry: Option<PathBuf>) -> Result<Self, String> {
-            let names = dir.entries().map_err(|error| error.to_string())?.into_iter();
-            Ok(Self { dir, names, parent_entry })
-        }
-    }
-    // Depth-first enumeration retains handles only for the current ancestor
-    // chain, not every sibling in a potentially wide staged Git tree.
-    let mut chain = vec![Scan::new(root.clone(), None)?];
-    while let Some(current) = chain.last_mut() {
-        if let Some(name) = current.names.next() {
-            let name = PathBuf::from(name);
-            let file = current.dir.open(&name)?.ok_or("private stage entry disappeared")?;
-            let metadata = file.metadata().map_err(|error| error.to_string())?;
-            if metadata.is_dir() {
-                let child = current.dir.with_opened_child(file)?;
-                chain.push(Scan::new(child, Some(name))?);
-            } else if metadata.is_file() {
-                current.dir.unlink_private_file(&name).map_err(|error| error.to_string())?;
-            } else {
-                return Err("cannot clear a non-regular private stage item".into());
-            }
-            continue;
-        }
-        let finished = chain.pop().expect("active private stage scan");
-        if let (Some(parent), Some(name)) = (chain.last(), finished.parent_entry) {
-            if parent.dir.directory(&name)?.as_ref() != Some(&finished.dir) {
-                return Err("private stage directory changed during cleanup".into());
-            }
-            parent.dir.remove_empty_directory(&name).map_err(|error| error.to_string())?;
-        }
-    }
-    Ok(())
 }
 
 impl Drop for Stage {
@@ -1350,9 +1155,6 @@ impl Drop for Stage {
         }
         // Recursive deletion is confined to the originally opened private
         // stage even if the project path has been moved or reused.
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if clear_owned_stage_dir(&self.handle).is_err() { return; }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         if let Ok(entries) = self.handle.entries() {
             for entry in entries {
                 let path = self.path.join(entry);
@@ -1393,13 +1195,11 @@ fn get_stage<'a>(
                 Ok(()) => {
                     let handle = project.directory(&name)?
                         .ok_or_else(|| "dep sync staging directory disappeared".to_owned())?;
-                    #[cfg(any(all(test, target_os = "linux"), not(any(target_os = "linux", target_os = "macos"))))]
                     let path = handle.descriptor_path()
                         .map_err(|error| format!("cannot access dep sync staging descriptor: {error}"))?;
                     *stage = Some(Stage {
                         parent: project.clone(),
                         handle,
-                        #[cfg(any(all(test, target_os = "linux"), not(any(target_os = "linux", target_os = "macos"))))]
                         path,
                         display: root.join(&name),
                         name,
@@ -1417,75 +1217,10 @@ fn get_stage<'a>(
     Ok(stage.as_ref().expect("staging directory exists"))
 }
 
-/// Launch an operation confined to an already fetched bare repository. The
-/// transport that acquires the repository is separate and may have different
-/// platform prerequisites.
-pub(super) fn staged_git_command(
-    project: &GitDirectory, stage: &GitDirectory, repo: &StagedRepository,
-) -> Result<Command, String> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        let _ = project;
-        let held_repository = held_stage_dir(stage, &repo.0, false)?;
-        let mut command = isolated_git_in(&held_repository);
-        command.arg("--git-dir").arg(".");
-        Ok(command)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let path = repo.legacy_path(stage)?;
-        git_command(project, stage, Some(&path))
-    }
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn isolated_git_in(directory: &GitDirectory) -> Command {
-    let mut command = Command::new("git");
-    directory.enter_in(&mut command);
-    // The repository is an explicitly selected private stage. Git commands
-    // here may not discover caller configuration, attributes or transports.
-    scrub_git_environment(&mut command);
-    command.env("GIT_ALLOW_PROTOCOL", "")
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_ATTR_NOSYSTEM", "1");
-    for key in ["GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_SYSTEM",
-        "GIT_CONFIG", "GIT_TEMPLATE_DIR", "GIT_EXEC_PATH", "GIT_ATTR_SOURCE",
-        "GIT_DEFAULT_HASH", "GIT_DEFAULT_REF_FORMAT", "GIT_TEST_DEFAULT_HASH",
-        "GIT_TEST_DEFAULT_REF_FORMAT", "GIT_TRACE", "GIT_TRACE2", "GIT_TRACE2_EVENT",
-        "GIT_TRACE2_PERF", "GIT_TRACE_PACKET", "GIT_TRACE_PACK_ACCESS"] {
-        command.env_remove(key);
-    }
-    for (key, _) in std::env::vars_os() {
-        if key.to_str().is_some_and(|name| name.starts_with("GIT_CONFIG_KEY_")
-            || name.starts_with("GIT_CONFIG_VALUE_")) {
-            command.env_remove(key);
-        }
-    }
-    command
-}
-
-fn scrub_git_environment(command: &mut Command) {
-    command.env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_NO_REPLACE_OBJECTS", "1")
-        .stdin(Stdio::null());
-    for key in [
-        "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
-        "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE",
-        "GIT_QUARANTINE_PATH",
-    ] {
-        command.env_remove(key);
-    }
-}
-
 pub(super) fn git_command(project: &GitDirectory, stage: &GitDirectory, repository: Option<&Path>) -> Result<Command, String> {
     let mut command = Command::new("git");
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    project.enter_in(&mut command);
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    command.current_dir(project.descriptor_path()
-        .map_err(|error| format!("cannot access Git project descriptor: {error}"))?);
+    let cwd = project.descriptor_path()
+        .map_err(|error| format!("cannot access Git project descriptor: {error}"))?;
     #[cfg(windows)]
     if stage.is_detached_windows() {
         let held = stage.descriptor_path()
@@ -1497,8 +1232,20 @@ pub(super) fn git_command(project: &GitDirectory, stage: &GitDirectory, reposito
     }
     stage.inherit_in(&mut command)
         .map_err(|error| format!("cannot pass Git staging descriptor: {error}"))?;
-    scrub_git_environment(&mut command);
-    command.env("GIT_ALLOW_PROTOCOL", "file:https:http:ssh:git");
+    command
+        .current_dir(cwd)
+        .env("GIT_ALLOW_PROTOCOL", "file:https:http:ssh:git")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .stdin(Stdio::null());
+    // These variables can redirect Git away from the temporary repository.
+    for key in [
+        "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE",
+        "GIT_QUARANTINE_PATH",
+    ] {
+        command.env_remove(key);
+    }
     if let Some(repository) = repository {
         command.arg("--git-dir").arg(repository);
     }
@@ -1539,45 +1286,32 @@ fn checked_output(command: &mut Command, stage: &str) -> Result<Output, String> 
     Ok(output)
 }
 
-fn read_oid(project: &GitDirectory, stage: &GitDirectory, repository: &StagedRepository, reference: &str) -> Result<GitOid, String> {
+fn read_oid(project: &GitDirectory, stage: &GitDirectory, repository: &Path, reference: &str) -> Result<GitOid, String> {
     let output = checked_output(
-        staged_git_command(project, stage, repository)?.args(["rev-parse", "--verify", reference]),
+        git_command(project, stage, Some(repository))?.args(["rev-parse", "--verify", reference]),
         "rev-parse",
     )?;
     GitOid::from_rev_parse(&output.stdout)
 }
 
-#[cfg(target_os = "macos")]
-fn fetch_exact(
-    _: &GitDirectory,
-    stage: &GitDirectory,
-    repository: &StagedRepository,
-    source: &AuthorizedSource<'_>,
-    revision: &GitOid,
-) -> Result<(), String> {
-    source.local.import(stage, repository, Some(revision)).map(|_| ())
-}
-
-#[cfg(not(target_os = "macos"))]
 fn fetch_exact(
     project: &GitDirectory,
     stage: &GitDirectory,
-    repository: &StagedRepository,
-    source: &AuthorizedSource<'_>,
+    repository: &Path,
+    source: &GitSource,
     revision: &GitOid,
 ) -> Result<(), String> {
-    let legacy_path = repository.legacy_path(stage)?;
     let object_format = if revision.as_str().len() == 64 { "--object-format=sha256" } else { "--object-format=sha1" };
     checked_output(
-        source.command(project, stage, None)?
+        git_command(project, stage, None)?
             .args(["init", "--quiet", "--bare", "--template=", object_format, "--"])
-            .arg(&legacy_path),
+            .arg(repository),
         "init",
     )?;
     checked_output(
-        source.command(project, stage, Some(&legacy_path))?
+        git_command(project, stage, Some(repository))?
             .args(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--depth=1", "--"])
-            .arg(source.origin)
+            .arg(&source.origin)
             .arg(revision.as_str()),
         "fetch",
     )?;
@@ -1590,14 +1324,14 @@ fn fetch_exact(
 pub(super) fn materialize_tree(
     project: &GitDirectory,
     stage: &GitDirectory,
-    repository: &StagedRepository,
+    repository: &Path,
     checkout: &Path,
     tree: &GitTreeOid,
 ) -> Result<TreeIdentity, String> {
-    let mut command = staged_git_command(project, stage, repository)?;
+    let mut command = git_command(project, stage, Some(repository))?;
     command.args(["ls-tree", "-r", "-z", "--full-tree"]).arg(tree.as_str()).arg("--");
     let indexed = checked_output(&mut command, "ls-tree")?;
-    let checkout = ensure_stage_dir(stage, checkout)
+    fs::create_dir_all(checkout)
         .map_err(|error| format!("cannot create package staging directory: {error}"))?;
     let mut digests = BTreeMap::new();
     // Exact blobs are written and hashed together. No checkout filters, archive
@@ -1607,22 +1341,25 @@ pub(super) fn materialize_tree(
         let path = entry.path.as_path();
         #[cfg(windows)]
         validate_windows_blob_path(path)?;
-        let mut file = create_stage_file(&checkout, path)
+        let destination = checkout.join(path);
+        fs::create_dir_all(destination.parent().expect("checkout file parent"))
+            .map_err(|error| format!("cannot create parent for {}: {error}", path.display()))?;
+        let mut file = OpenOptions::new().write(true).create_new(true).open(&destination)
             .map_err(|error| format!("cannot create {}: {error}", path.display()))?;
-        let mut command = staged_git_command(project, stage, repository)?;
+        let mut command = git_command(project, stage, Some(repository))?;
         command.args(["cat-file", "blob", entry.oid.as_str()]);
         let contents = stream_blob(command, &mut file)
             .map_err(|error| format!("cannot extract {}: {error}", path.display()))?;
-        restore_mode(&file, entry.executable)
+        restore_mode(&destination, entry.executable)
             .map_err(|error| format!("cannot set permissions for {}: {error}", path.display()))?;
-        let path = path.to_str().expect("Git adapter requires UTF-8 paths");
-        digests.insert(path.to_owned(), (contents, entry.executable));
+        let path = super::git_path_text(path)?;
+        digests.insert(path, (contents, entry.executable));
     }
     Ok(identity_from_files(&digests))
 }
 
 #[cfg(windows)]
-pub(super) fn validate_windows_blob_path(path: &Path) -> Result<(), String> {
+fn validate_windows_blob_path(path: &Path) -> Result<(), String> {
     for part in path.components() {
         let std::path::Component::Normal(name) = part else {
             return Err("invalid rooted Windows Git path".into());
@@ -1631,7 +1368,7 @@ pub(super) fn validate_windows_blob_path(path: &Path) -> Result<(), String> {
         let stem = name.split('.').next().unwrap_or("").trim_end_matches(' ').to_ascii_uppercase();
         let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
             || ["COM", "LPT"].iter().any(|prefix| stem.strip_prefix(prefix)
-                .is_some_and(|suffix| matches!(suffix, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")));
+                .is_some_and(|suffix| matches!(suffix, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "Ôö¼Ôòú" | "Ôö¼Ôûô" | "Ôö¼Ôöé")));
         if reserved || name.ends_with(['.', ' ']) || name.encode_utf16().count() > 255
             || name.chars().any(|c| c < ' ' || matches!(c, ':' | '/' | '\\' | '<' | '>' | '"' | '|' | '?' | '*')) {
             return Err(format!("invalid Windows Git file component {name:?}"));
@@ -1676,19 +1413,19 @@ fn stream_blob(mut command: Command, file: &mut File) -> Result<blake3::Hash, St
 }
 
 #[cfg(unix)]
-fn restore_mode(file: &File, executable: bool) -> std::io::Result<()> {
+fn restore_mode(path: &Path, executable: bool) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     if executable {
-        let mut permissions = file.metadata()?.permissions();
+        let mut permissions = fs::metadata(path)?.permissions();
         let bits = permissions.mode();
         permissions.set_mode(bits | ((bits >> 2) & 0o111));
-        file.set_permissions(permissions)?;
+        fs::set_permissions(path, permissions)?;
     }
     Ok(())
 }
 
 #[cfg(not(unix))]
-fn restore_mode(_file: &File, _executable: bool) -> std::io::Result<()> {
+fn restore_mode(_path: &Path, _executable: bool) -> std::io::Result<()> {
     Ok(())
 }
 
@@ -1719,16 +1456,8 @@ fn collect_tree_files(
                 };
                 #[cfg(not(unix))]
                 let executable = false;
-                #[cfg(windows)]
-                let portable = path.components()
-                    .map(|component| component.as_os_str().to_str()
-                        .ok_or_else(|| "non-UTF-8 Git dependency path".to_owned()))
-                    .collect::<Result<Vec<_>, _>>()?.join("/");
-                #[cfg(windows)]
-                let path = portable.as_str();
-                #[cfg(not(windows))]
-                let path = path.to_str().ok_or_else(|| "non-UTF-8 Git dependency path".to_owned())?;
-                visit(path, file, executable)?;
+                let path = super::git_path_text(&path)?;
+                visit(&path, file, executable)?;
             } else {
                 return Err(format!("{} is not a regular dependency file", path.display()));
             }

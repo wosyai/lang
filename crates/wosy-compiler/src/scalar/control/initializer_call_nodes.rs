@@ -4,10 +4,11 @@ use super::super::reference::{
     BlockOrdinal, FunctionCallSites, OccurrenceEdge as Edge, OccurrenceNode as Node, OccurrenceParent as Parent,
     OccurrenceRole,
 };
+use super::super::reference::aggregate::ordinary_value;
 use super::super::typecheck::expression_span;
 use super::super::{
     CoreOperationId, ResolvedCallTarget, ScalarBindingOutput, ScalarBindingOutputOrigin, ScalarBlock,
-    ScalarBlockItem, ScalarBlockItemRole, ScalarExpression, ScalarPlace,
+    ScalarAssignment, ScalarBlockItem, ScalarBlockItemRole, ScalarExpression, ScalarPlace,
 };
 use super::*;
 
@@ -21,6 +22,9 @@ pub(crate) struct InitializerCallNodes<'a> {
     float_types: HashMap<*const ScalarExpression, &'a ScalarType>,
     integer_conversion_sources: HashMap<*const ScalarExpression, &'a ScalarType>,
     ordered_comparison_operands: HashMap<*const ScalarExpression, &'a ScalarType>,
+    checked_local_arrays: HashSet<*const ScalarBinding>,
+    checked_local_indexes: HashMap<*const ScalarPlace, (*const ScalarPlace, ByteSpan)>,
+    checked_immediate_element_addresses: HashMap<*const ScalarExpression, &'a ScalarType>,
     items: PhantomData<&'a [ScalarItem]>,
 }
 
@@ -28,6 +32,53 @@ pub(crate) struct InitializerCallNodes<'a> {
 pub(crate) struct BoundInitializerMember<'a> {
     pub(crate) identity: &'a InitializationMember,
     pub(crate) ty: &'a ScalarType,
+}
+
+#[derive(Default)]
+struct InitializerLexicalSites {
+    occurrences: HashMap<OccurrenceOrdinal, (Parent, Edge)>,
+    blocks: HashMap<BlockOrdinal, (Parent, Edge)>,
+}
+
+impl InitializerLexicalSites {
+    fn containing_item(&self, mut site: (Parent, Edge)) -> Option<BlockPosition> {
+        loop {
+            let (parent, edge) = site;
+            match parent {
+                Parent::Block(block) => {
+                    let item = match edge {
+                        Edge::BindingRoot { item, .. } | Edge::BindingAllocationLength { item, .. }
+                        | Edge::QueryAllocationPlaceholder { item, .. } | Edge::ExpressionItem { item }
+                        | Edge::FinalOutput { item, .. } | Edge::AssignmentRhs { item, .. }
+                        | Edge::AssignmentDestination { item, .. } => item,
+                        _ => return None,
+                    };
+                    return Some(BlockPosition { block, item });
+                }
+                Parent::Expression(ordinal) | Parent::Place(ordinal) => {
+                    let next = *self.occurrences.get(&ordinal)?;
+                    if matches!(next.0, Parent::Expression(other) | Parent::Place(other)
+                        if other.0 >= ordinal.0)
+                    { return None; }
+                    site = next;
+                }
+            }
+        }
+    }
+
+    fn project_to_block(&self, block: BlockOrdinal, mut use_site: BlockPosition) -> Option<BlockPosition> {
+        while use_site.block != block {
+            let Some(ancestor) = self.blocks.get(&use_site.block)
+                .and_then(|&entry| self.containing_item(entry)) else { return None; };
+            if ancestor.block.0 >= use_site.block.0 { return None; }
+            use_site = ancestor;
+        }
+        Some(use_site)
+    }
+
+    fn follows_allocation(&self, owner: BlockPosition, use_site: BlockPosition) -> bool {
+        self.project_to_block(owner.block, use_site).is_some_and(|site| owner.item < site.item)
+    }
 }
 
 impl<'a> InitializerCallNodes<'a> {
@@ -48,6 +99,9 @@ impl<'a> InitializerCallNodes<'a> {
             float_types: HashMap::new(),
             integer_conversion_sources: HashMap::new(),
             ordered_comparison_operands: HashMap::new(),
+            checked_local_arrays: HashSet::new(),
+            checked_local_indexes: HashMap::new(),
+            checked_immediate_element_addresses: HashMap::new(),
             items: PhantomData,
         };
         let mut bind_call = |ordinal: OccurrenceOrdinal, expression: &'a ScalarExpression| {
@@ -100,6 +154,14 @@ impl<'a> InitializerCallNodes<'a> {
             nodes.targets.insert(std::ptr::from_ref(expression), (ordinal.0, target));
             Ok(())
         };
+        let record_initializer_places = topology.identities.roots.iter().any(|(place, root)| {
+            matches!(root, InitializationStorage::Lexical(_))
+                && matches!(topology.structure.checked_types.places.get(place),
+                    Some(ScalarType::RuntimeArray { element, .. }) if ordinary_value(element))
+        });
+        let mut indexed_reads = HashSet::new();
+        let mut immediate_shared_reads = HashMap::new();
+        let mut named_shared_reads = HashMap::new();
         let mut bind_type = |ordinal, expression: &'a ScalarExpression| {
             use super::super::BinaryOperator;
             if let ScalarExpression::Binary { operator, left, .. } = expression {
@@ -115,6 +177,39 @@ impl<'a> InitializerCallNodes<'a> {
                     }
                 }
             }
+            if record_initializer_places {
+                match expression {
+                    ScalarExpression::IndexedRead { place: ScalarPlace::Index { base, .. }, .. }
+                        if matches!(base.as_ref(), ScalarPlace::Name { .. }) =>
+                    {
+                        indexed_reads.insert(ordinal);
+                    }
+                    ScalarExpression::Dereference { place: ScalarPlace::Dereference { pointer, .. }, .. }
+                        if matches!(pointer.as_ref(), ScalarExpression::CheckedAddress {
+                            mutability: crate::scalar::ScalarReferenceMutability::Shared,
+                            place: ScalarPlace::Index { base, .. }, ..
+                        } if matches!(base.as_ref(), ScalarPlace::Name { .. })) =>
+                    {
+                        let edges = &topology.structure.edges;
+                        if let Some(Node::Place(deref)) = edges.get(&(Parent::Expression(ordinal), Edge::ExpressionPlace)) {
+                            if let Some(Node::Expression(address)) = edges.get(&(Parent::Place(*deref), Edge::DereferencePointer)) {
+                                immediate_shared_reads.insert(*address, (*deref, ordinal, std::ptr::from_ref(pointer.as_ref())));
+                            }
+                        }
+                    }
+                    ScalarExpression::Dereference { place: ScalarPlace::Dereference { pointer, .. }, .. }
+                        if matches!(pointer.as_ref(), ScalarExpression::Name { .. }) =>
+                    {
+                        let edges = &topology.structure.edges;
+                        if let Some(Node::Place(deref)) = edges.get(&(Parent::Expression(ordinal), Edge::ExpressionPlace)) {
+                            if let Some(Node::Expression(name)) = edges.get(&(Parent::Place(*deref), Edge::DereferencePointer)) {
+                                named_shared_reads.insert(*name, (*deref, ordinal));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
             if matches!(expression, ScalarExpression::Float { .. }) {
                 if let Some(ty @ (ScalarType::F32 | ScalarType::F64)) =
                     topology.structure.checked_types.expressions.get(&ordinal)
@@ -123,6 +218,8 @@ impl<'a> InitializerCallNodes<'a> {
                 }
             }
         };
+        let mut initializer_places = record_initializer_places
+            .then(|| CallableProofNodes { initializer_bindings: true, ..Default::default() });
         Binder {
             structure: &topology.structure,
             source: &region.source,
@@ -130,9 +227,12 @@ impl<'a> InitializerCallNodes<'a> {
             bind_call: &mut bind_call,
             bind_type: Some(&mut bind_type),
             bind_named_place: None,
-            proof_nodes: None,
+            proof_nodes: initializer_places.as_mut(),
         }
         .initializer_items(region, items)?;
+        if let Some(initializer_places) = initializer_places {
+            nodes.collect_local_array_indexes(topology, initializer_places, &indexed_reads, &immediate_shared_reads, &named_shared_reads);
+        }
         if nodes.targets.len() != topology.calls.len() {
             return Err(format!(
                 "internal error: initializer call topology does not match canonical items in {:?}",
@@ -140,6 +240,241 @@ impl<'a> InitializerCallNodes<'a> {
             ));
         }
         Ok(nodes)
+    }
+
+    fn collect_local_array_indexes(
+        &mut self,
+        topology: &'a ModuleInitializationTopology,
+        nodes: CallableProofNodes<'a>,
+        indexed_reads: &HashSet<OccurrenceOrdinal>,
+        immediate_shared_reads: &HashMap<OccurrenceOrdinal, (OccurrenceOrdinal, OccurrenceOrdinal, *const ScalarExpression)>,
+        named_shared_reads: &HashMap<OccurrenceOrdinal, (OccurrenceOrdinal, OccurrenceOrdinal)>,
+    ) {
+        let structure = &topology.structure;
+        let mut rejected = HashSet::new();
+        let mut holder_uses = HashMap::<ByteSpan, Vec<_>>::new();
+        for (&ordinal, identity) in &topology.identities.names {
+            if let InitializationName::Storage(InitializationStorage::Lexical(local)) = identity {
+                rejected.insert(local.declaration_span);
+                if !nodes.initializer_shared_holders.is_empty() {
+                    holder_uses.entry(local.declaration_span).or_default().push((ordinal, *local));
+                }
+            }
+        }
+        let mut non_read_holders = HashSet::new();
+        for destination in topology.identities.destinations.values() {
+            if let InitializationDestination::Existing(InitializationStorage::Lexical(local)) = destination {
+                rejected.insert(local.declaration_span);
+                non_read_holders.insert(local.declaration_span);
+            }
+        }
+        for member in topology.identities.members.values() {
+            if let InitializationMember::Field { receiver: InitializationStorage::Lexical(local), .. } = member {
+                rejected.insert(local.declaration_span);
+                non_read_holders.insert(local.declaration_span);
+            }
+        }
+        let mut sites = InitializerLexicalSites::default();
+        let mut indexed_bases = HashMap::new();
+        for (&(parent, edge), &node) in &structure.edges {
+            match node {
+                Node::Block(block) => { sites.blocks.insert(block, (parent, edge)); }
+                Node::Expression(ordinal) | Node::Place(ordinal) => {
+                    sites.occurrences.insert(ordinal, (parent, edge));
+                }
+            }
+            if let (Parent::Place(index), Edge::PlaceBase, Node::Place(base)) = (parent, edge, node) {
+                indexed_bases.insert(base, index);
+            }
+        }
+        // A stored shared reference may stay only in its one lexical
+        // initializer. Every qualified use must be a scalar pointee read
+        // dominated by that initializer; no reference value can be forwarded.
+        if !nodes.initializer_shared_holders.is_empty() {
+            non_read_holders.extend(topology.identities.roots.values().filter_map(|root| match root {
+                InitializationStorage::Lexical(local) => Some(local.declaration_span),
+                _ => None,
+            }));
+        }
+        let mut holder_addresses = HashMap::new();
+        for holder in nodes.initializer_shared_holders {
+            let position = match nodes.bindings.get(&std::ptr::from_ref(holder)) {
+                Some(position) if position.block != structure.root => *position,
+                _ => continue,
+            };
+            let [receiver] = holder.receivers.as_slice() else { continue };
+            if non_read_holders.contains(&receiver.name_span) { continue; }
+            let ScalarType::CheckedReference { mutability: crate::scalar::ScalarReferenceMutability::Shared, inner } = &receiver.ty
+                else { continue };
+            let Some(&address) = nodes.expressions.get(&std::ptr::from_ref(&holder.value)) else { continue };
+            if !ordinary_value(inner) || structure.checked_types.expressions.get(&address) != Some(&receiver.ty)
+                || structure.edges.get(&(Parent::Block(position.block), Edge::BindingRoot { item: position.item, output: 0 }))
+                    != Some(&Node::Expression(address))
+            { continue; }
+            let Some(uses) = holder_uses.get(&receiver.name_span) else { continue };
+            if uses.iter().all(|&(name, local)| {
+                let Some(&(deref, read)) = named_shared_reads.get(&name) else { return false };
+                let site = sites.occurrences.get(&read).and_then(|&parent| sites.containing_item(parent));
+                structure.blocks.get(position.block.0).is_some_and(|block| block.span == local.block_span)
+                    && structure.checked_types.expressions.get(&name) == Some(&receiver.ty)
+                    && structure.checked_types.places.get(&deref) == Some(inner.as_ref())
+                    && structure.checked_types.expressions.get(&read) == Some(inner.as_ref())
+                    && site.is_some_and(|site| sites.follows_allocation(position, site))
+            }) {
+                holder_addresses.insert(address, position);
+            }
+        }
+        let places = nodes.places.into_iter().map(|(place, ordinal)| (ordinal, place)).collect::<HashMap<_, _>>();
+        let mut scalar_assignment_groups = HashMap::new();
+        let mut candidates = Vec::new();
+        for (&base, &root) in &topology.identities.roots {
+            let InitializationStorage::Lexical(local) = root else { continue };
+            let exact = (|| {
+                let &index = indexed_bases.get(&base)?;
+                let Node::Expression(selector) = *structure.edges.get(&(Parent::Place(index), Edge::PlaceIndex))?
+                    else { return None };
+                let ScalarType::RuntimeArray { element, .. } = structure.checked_types.places.get(&base)?
+                    else { return None };
+                if !ordinary_value(element)
+                    || structure.checked_types.places.get(&index) != Some(element.as_ref())
+                    || structure.checked_types.expressions.get(&selector) != Some(&ScalarType::U64)
+                { return None; }
+                let &(parent, edge) = sites.occurrences.get(&index)?;
+                let mut stored_holder = None;
+                let mut writes = false;
+                let immediate_address = match (parent, edge) {
+                    (Parent::Block(block), Edge::AssignmentDestination { item, destination }) => {
+                        let group = topology.assignments.get(&(block, item))?;
+                        let destinations = group.destinations().as_slice();
+                        if destinations.get(destination)?.destination != index
+                            || group.projected_outputs().len() != 0
+                        { return None; }
+                        if destinations.len() == 1 {
+                            if group.rhs_evaluations().len() != 1 { return None; }
+                        } else if !*scalar_assignment_groups.entry((block, item)).or_insert_with(|| {
+                            let evaluations = group.rhs_evaluations().as_slice();
+                            evaluations.len() == destinations.len()
+                                && destinations.iter().zip(evaluations).enumerate().all(|(lane, (slot, input))| {
+                                    let AssignmentReplacement::Resolved(ty) = &slot.replacement else { return false };
+                                    slot.position == lane && input.position == lane
+                                        && ordinary_value(ty)
+                                        && structure.checked_types.places.get(&slot.destination) == Some(ty)
+                                        && structure.checked_types.expressions.get(&input.expression) == Some(ty)
+                                        && structure.edges.get(&(parent, Edge::AssignmentRhs { item, output: lane }))
+                                            == Some(&Node::Expression(input.expression))
+                                        && structure.edges.get(&(parent, Edge::AssignmentDestination { item, destination: lane }))
+                                            == Some(&Node::Place(slot.destination))
+                                        && (matches!(
+                                            topology.identities.destinations.get(&slot.destination),
+                                            Some(InitializationDestination::Existing(InitializationStorage::Lexical(_)))
+                                        ) || {
+                                            let place = Parent::Place(slot.destination);
+                                            matches!(
+                                                structure.edges.get(&(place, Edge::PlaceBase)),
+                                                Some(Node::Place(base)) if matches!(
+                                                    topology.identities.roots.get(base),
+                                                    Some(InitializationStorage::Lexical(_))
+                                                )
+                                            ) && matches!(
+                                                structure.edges.get(&(place, Edge::PlaceIndex)),
+                                                Some(Node::Expression(_))
+                                            )
+                                        })
+                                })
+                        }) { return None; }
+                        writes = true;
+                        None
+                    }
+                    (Parent::Expression(ordinal), Edge::ExpressionPlace) if indexed_reads.contains(&ordinal)
+                        && structure.checked_types.expressions.get(&ordinal) == Some(element.as_ref()) => None,
+                    (Parent::Expression(address), Edge::ExpressionPlace) if holder_addresses.contains_key(&address)
+                        && matches!(structure.checked_types.expressions.get(&address),
+                            Some(ScalarType::CheckedReference { mutability: crate::scalar::ScalarReferenceMutability::Shared, inner })
+                            if inner.as_ref() == element.as_ref()) => {
+                        stored_holder = holder_addresses.get(&address).copied();
+                        None
+                    }
+                    (Parent::Expression(address), Edge::ExpressionPlace) => {
+                        // The canonical address expression has only this one
+                        // exact, immediate read consumer. Nothing can store,
+                        // return, forward, or outlive the checked element loan.
+                        let &(deref, read, expression) = immediate_shared_reads.get(&address)?;
+                        let ty = structure.checked_types.expressions.get(&address)?;
+                        if structure.checked_types.places.get(&deref) != Some(element.as_ref())
+                            || structure.checked_types.expressions.get(&read) != Some(element.as_ref())
+                            || !matches!(ty, ScalarType::CheckedReference {
+                                mutability: crate::scalar::ScalarReferenceMutability::Shared, inner,
+                            } if inner.as_ref() == element.as_ref())
+                        { return None; }
+                        Some((expression, ty))
+                    }
+                    _ => return None,
+                };
+                Some((local, sites.containing_item((parent, edge))?, *places.get(&index)?, *places.get(&base)?, immediate_address, stored_holder, writes))
+            })();
+            if let Some(candidate) = exact { candidates.push(candidate); }
+            else { rejected.insert(local.declaration_span); }
+        }
+        // The qualified owner must be the original lexical allocation.
+        // Each use must follow it in its block or in a dominated descendant. Never treat a spelling or
+        // a coincident byte capacity as authority to enroll another binding.
+        let mut owners = HashMap::new();
+        for binding_node in nodes.initializer_allocations {
+            let binding = std::ptr::from_ref(binding_node);
+            let Some(position) = nodes.bindings.get(&binding) else { continue };
+            let Some(region) = structure.blocks.get(position.block.0) else { continue };
+            let Some(Node::Expression(length)) = structure.edges.get(&(
+                Parent::Block(position.block), Edge::BindingAllocationLength { item: position.item, position: 0 },
+            )) else { continue };
+            if structure.checked_types.expressions.get(length) != Some(&ScalarType::U64) { continue; }
+            let [receiver] = binding_node.receivers.as_slice() else { continue };
+            if !binding_node.is_allocation || !matches!(&receiver.ty,
+                ScalarType::RuntimeArray { element, .. } if ordinary_value(element))
+            { continue; }
+            if owners.insert(receiver.name_span, (binding, position, region.span)).is_some() {
+                rejected.insert(receiver.name_span);
+            }
+        }
+        for &(local, site, _, _, _, _, _) in &candidates {
+            if !owners.get(&local.declaration_span).is_some_and(|(_, position, span)|
+                *span == local.block_span && sites.follows_allocation(**position, site))
+            { rejected.insert(local.declaration_span); }
+        }
+        let mut owner_writes = HashMap::<ByteSpan, Vec<BlockPosition>>::new();
+        for &(local, site, _, _, _, _, writes) in &candidates {
+            if writes { owner_writes.entry(local.declaration_span).or_default().push(site); }
+        }
+        for &(local, _, _, _, _, holder, _) in &candidates {
+            let Some(holder) = holder else { continue };
+            // Until a precise last-use analysis exists at initialization,
+            // keep the array unmodified for the holder's entire lexical
+            // lifetime. Earlier writes may initialize its scalar element.
+            if owner_writes.get(&local.declaration_span).is_some_and(|writes| writes.iter().any(|&write|
+                !sites.follows_allocation(write, holder)
+                    && !sites.project_to_block(holder.block, write).is_some_and(|site| site.item < holder.item)))
+            { rejected.insert(local.declaration_span); }
+        }
+        for (local, _, index, base, immediate_address, _, _) in candidates {
+            if rejected.contains(&local.declaration_span) { continue; }
+            self.checked_local_arrays.insert(owners[&local.declaration_span].0);
+            self.checked_local_indexes.insert(index, (base, local.declaration_span));
+            if let Some((expression, ty)) = immediate_address {
+                self.checked_immediate_element_addresses.insert(expression, ty);
+            }
+        }
+    }
+
+    pub(crate) fn checked_local_array(&self, binding: &ScalarBinding) -> bool {
+        self.checked_local_arrays.contains(&std::ptr::from_ref(binding))
+    }
+
+    pub(crate) fn checked_local_index(&self, projection: &ScalarPlace, base: &ScalarPlace) -> Option<ByteSpan> {
+        let &(expected, declaration) = self.checked_local_indexes.get(&std::ptr::from_ref(projection))?;
+        (expected == std::ptr::from_ref(base)).then_some(declaration)
+    }
+
+    pub(crate) fn checked_immediate_element_address_type(&self, expression: &ScalarExpression) -> Option<&'a ScalarType> {
+        self.checked_immediate_element_addresses.get(&std::ptr::from_ref(expression)).copied()
     }
 
     pub(crate) fn checked_float_type(&self, expression: &ScalarExpression) -> Option<&'a ScalarType> {
@@ -205,6 +540,7 @@ use crate::scalar::reference::self_tail::checked::CheckedForwardingProof;
 use crate::scalar::{CfgPointId, ScalarReferenceCfg};
 
 pub(crate) struct CallableBodyCallNodes<'a> {
+    original_read_body: Option<super::super::static_calls::OriginalReadBody<'a>>,
     source: &'a SourceIdentity,
     targets: HashMap<*const ScalarExpression, &'a ResolvedCallTarget>,
     self_tail_candidates: HashMap<*const ScalarExpression, &'a ScalarExpression>,
@@ -220,11 +556,16 @@ pub(crate) struct CallableBodyCallNodes<'a> {
 struct CallableProofNodes<'a> {
     calls: Option<&'a FunctionCallSites>,
     initializer_bindings: bool,
+    initializer_allocations: Vec<&'a ScalarBinding>,
+    initializer_shared_holders: Vec<&'a ScalarBinding>,
+    runtime_match_binding: Option<usize>,
     expressions: HashMap<*const ScalarExpression, OccurrenceOrdinal>,
     places: HashMap<*const ScalarPlace, OccurrenceOrdinal>,
     bindings: HashMap<*const ScalarBinding, BlockPosition>,
     blocks: HashMap<*const ScalarBlock, BlockOrdinal>,
     final_outputs: HashMap<*const ScalarExpression, usize>,
+    callable_array_statements: std::collections::HashSet<*const ScalarAssignment>,
+    indexed_callable_roots: std::collections::HashSet<*const ScalarPlace>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -703,11 +1044,160 @@ impl<'a> CallableBodyCallNodes<'a> {
         self.proof_nodes.blocks.get(&std::ptr::from_ref(block)).map(|ordinal| ordinal.0)
     }
 
+    pub(crate) fn prepared_call_has_callful_arguments(&self, expression: &ScalarExpression) -> bool {
+        let Some(calls) = self.proof_nodes.calls else { return false; };
+        self.expression_ordinal(expression).is_some_and(|ordinal|
+            calls.structure.callful_arguments.contains(&OccurrenceOrdinal(ordinal)))
+    }
+
+    #[cfg(any(test, feature = "internal-checker"))]
+    pub(crate) fn contextual_argument(&self, expression: &ScalarExpression) -> Option<(&'a crate::scalar::ReferenceBindingId, &'a ScalarType)> {
+        let ordinal = *self.proof_nodes.expressions.get(&std::ptr::from_ref(expression))?;
+        self.proof_nodes.calls?.contextual_argument(ordinal)
+    }
+
+    pub(in crate::scalar) fn seal_original_read_body(
+        &mut self, body: &ScalarBlock, seal: super::super::static_calls::OriginalReadBody<'a>,
+    ) {
+        if seal.matches(body) { self.original_read_body = Some(seal); }
+    }
+
+    /// Structural identity of this original ordinary scalar read. This
+    /// does not certify a bound, resolve a helper, or authorize emission.
+    #[allow(dead_code)] // Retained-helper integration is a separate phase.
+    pub(crate) fn fixed_index_read(
+        &self, expression: &ScalarExpression,
+    ) -> Option<super::super::reference::FixedIndexReadShape<'a>> {
+        self.original_read_body.as_ref()?;
+        if !matches!(expression, ScalarExpression::IndexedRead { .. }) { return None; }
+        let read = *self.proof_nodes.expressions.get(&std::ptr::from_ref(expression))?;
+        self.proof_nodes.calls?.fixed_index_read_shape(read)
+    }
+
+    /// Same structural query as Check uses, but borrowed from this one
+    /// existing typed body. No non-null or ownership result is implied.
+    #[allow(dead_code)]
+    pub(crate) fn shared_checked_read(
+        &self, expression: &ScalarExpression,
+    ) -> Option<super::super::reference::SharedCheckedReadShape<'a>> {
+        self.original_read_body.as_ref()?;
+        if !matches!(expression, ScalarExpression::Dereference { .. }) { return None; }
+        let read = *self.proof_nodes.expressions.get(&std::ptr::from_ref(expression))?;
+        self.proof_nodes.calls?.shared_checked_read_shape(read)
+    }
+
     pub(crate) fn expression_ordinal(&self, expression: &ScalarExpression) -> Option<usize> {
         self.proof_nodes
             .expressions
             .get(&std::ptr::from_ref(expression))
             .map(|ordinal| ordinal.0)
+    }
+
+    pub(crate) fn local_shared_call_closed(&self, expression: &ScalarExpression) -> bool {
+        let Some(&ordinal) = self.proof_nodes.expressions.get(&std::ptr::from_ref(expression)) else { return false };
+        self.proof_nodes.calls.is_some_and(|calls| calls.local_shared_call_families.get(&ordinal) == Some(&true))
+    }
+
+    pub(crate) fn is_callable_array_statement(&self, statement: &ScalarAssignment) -> bool {
+        self.proof_nodes.callable_array_statements.contains(&std::ptr::from_ref(statement))
+    }
+
+    pub(crate) fn module_place_declaration(&self, place: &ScalarPlace) -> Option<&'a SourceSpan> {
+        let NamedPlaceRootIdentity::ModuleValue(declaration) = self.named_place_root(place)? else { return None; };
+        Some(declaration)
+    }
+
+    pub(crate) fn lexical_existing_destination_span(&self, place: &ScalarPlace) -> Option<ByteSpan> {
+        match self.direct_destination(place)? {
+            DirectDestinationIdentity::Existing(binding) => Some(binding.declaration_span),
+            DirectDestinationIdentity::Module(_) | DirectDestinationIdentity::Introduce { .. } => None,
+        }
+    }
+
+    pub(crate) fn callable_value_declaration(&self, expression: &ScalarExpression) -> Option<&'a SourceSpan> {
+        let ordinal = *self.proof_nodes.expressions.get(&std::ptr::from_ref(expression))?;
+        match self.proof_nodes.calls?.prepared_plain_name(ordinal)? {
+            super::super::reference::PlainNameIdentity::ModuleValue(declaration) => Some(declaration),
+            _ => None,
+        }
+    }
+
+    /// No generic ownership/ABI path may observe this private element layout.
+    /// Check the existing canonical lexical occurrence census once per affected
+    /// function, not once per owner. The only allowed root references are exact
+    /// ordinary lexical snapshot initializers and the intrinsic extent read.
+    pub(crate) fn generated_runtime_callable_uses_are_closed(
+        &self, body: &ScalarBlock, owners: &std::collections::HashSet<ByteSpan>,
+    ) -> bool {
+        let Some(calls) = self.proof_nodes.calls else { return false; };
+        let mut allowed = std::collections::HashSet::new();
+        for item in &body.items {
+            let expression = match item {
+                super::super::ScalarBlockItem::LocalBinding(binding) => {
+                    if matches!(binding.declared_type, ScalarType::Callable { .. })
+                        && !binding.is_allocation && binding.fallible_assignment.is_none()
+                        && binding.receivers.len() == 1
+                    {
+                        if let ScalarExpression::IndexedRead { place, .. } = &binding.value {
+                            if let ScalarPlace::Index { base, .. } = place {
+                                if matches!(base.as_ref(), ScalarPlace::Name { .. }) {
+                                    allowed.insert(std::ptr::from_ref(base.as_ref()));
+                                }
+                            }
+                        }
+                    }
+                    &binding.value
+                }
+                super::super::ScalarBlockItem::Expression(expression) => expression,
+                super::super::ScalarBlockItem::Assignment(_) => continue,
+            };
+            if self.targets.get(&std::ptr::from_ref(expression)).copied() == Some(&ResolvedCallTarget::Core(CoreOperationId::ArrayLen)) {
+                if let ScalarExpression::Call { arguments, .. } = expression {
+                    if let [ScalarExpression::CheckedAddress { place, mutability: crate::scalar::ScalarReferenceMutability::Shared, .. }] = arguments.as_slice() {
+                        if matches!(place, ScalarPlace::Name { .. }) {
+                            allowed.insert(std::ptr::from_ref(place));
+                        }
+                    }
+                }
+            }
+        }
+        !self.proof_nodes.expressions.values().any(|&ordinal|
+            matches!(calls.prepared_plain_name(ordinal), Some(super::super::reference::PlainNameIdentity::Lexical(binding))
+                if owners.contains(&binding.declaration_span)))
+            && self.named_place_roots.iter().all(|(place, root)| !matches!(root,
+                NamedPlaceRootIdentity::Lexical(binding) if owners.contains(&binding.declaration_span))
+                || allowed.contains(place) || self.proof_nodes.indexed_callable_roots.contains(place))
+            && !self.proof_nodes.places.values().any(|&ordinal|
+                matches!(calls.prepared_direct_destination(ordinal), Some(DirectDestinationIdentity::Existing(binding))
+                    if owners.contains(&binding.declaration_span)))
+    }
+
+    pub(crate) fn lexical_expression_declaration(&self, expression: &ScalarExpression) -> Option<ByteSpan> {
+        let ordinal = *self.proof_nodes.expressions.get(&std::ptr::from_ref(expression))?;
+        match self.proof_nodes.calls?.prepared_plain_name(ordinal)? {
+            super::super::reference::PlainNameIdentity::Lexical(binding) => Some(binding.declaration_span),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn lexical_place_declaration(&self, place: &ScalarPlace) -> Option<ByteSpan> {
+        let NamedPlaceRootIdentity::Lexical(binding) = self.named_place_root(place)? else {
+            return None;
+        };
+        Some(binding.declaration_span)
+    }
+
+    pub(crate) fn existing_array_rebind_event(
+        &self,
+        cfg: &ScalarReferenceCfg,
+        call: usize,
+        destination: usize,
+    ) -> Option<(CfgPointId, &'a super::super::ReferenceBindingId)> {
+        let calls = self.proof_nodes.calls?;
+        let DirectDestinationIdentity::Existing(binding) =
+            calls.prepared_direct_destination(OccurrenceOrdinal(destination))?
+        else { return None };
+        Some((cfg.primary_call_point(OccurrenceOrdinal(call))?, binding))
     }
 
     pub(crate) fn place_ordinal(&self, place: &ScalarPlace) -> Option<usize> {
@@ -739,6 +1229,7 @@ impl<'a> CallableBodyCallNodes<'a> {
             )
             .collect();
         let mut nodes = Self {
+            original_read_body: None,
             source,
             targets: HashMap::with_capacity(targets_by_ordinal.len()),
             self_tail_candidates: HashMap::with_capacity(calls.self_tail_candidates.len()),
@@ -845,6 +1336,17 @@ impl<'a> CallableBodyCallNodes<'a> {
             .values()
             .copied()
             .chain(self.checked_self_tail.map(|(node, _)| node))
+    }
+
+    /// Look up the checked type of an exact expression in the bound body.
+    /// Unlike the self-tail cache, this does not require a tail candidate.
+    pub(crate) fn runtime_match_binding(&self) -> Option<usize> {
+        self.proof_nodes.runtime_match_binding
+    }
+
+    pub(crate) fn canonical_expression_type(&self, expression: &ScalarExpression) -> Option<&'a ScalarType> {
+        let ordinal = self.proof_nodes.expressions.get(&std::ptr::from_ref(expression))?;
+        self.proof_nodes.calls?.structure.checked_types.expressions.get(ordinal)
     }
 
     pub(crate) fn expression_type(&self, expression: &ScalarExpression) -> Option<&'a ScalarType> {
@@ -1090,6 +1592,26 @@ impl<'a> Binder<'a, '_> {
         }
         let parent = Parent::Expression(ordinal);
         match expression {
+            ScalarExpression::AnonymousCallable { .. } => {}
+            ScalarExpression::GeneratedArray { factory, count, .. } => {
+                self.expression(parent, Edge::AggregateElement(0), factory)?;
+                self.expression(parent, Edge::AggregateElement(1), count)?;
+            }
+            ScalarExpression::IndexedInvoke { selected, arguments, .. } => {
+                if let Some(nodes) = &mut self.proof_nodes {
+                    if let ScalarExpression::IndexedRead { place: ScalarPlace::Index { base, .. }, .. } = selected.as_ref() {
+                        if matches!(base.as_ref(), ScalarPlace::Name { .. }) {
+                            nodes.indexed_callable_roots.insert(std::ptr::from_ref(base.as_ref()));
+                        }
+                    }
+                }
+                self.expression(parent, Edge::CallableSelection, selected)?;
+                for (index, argument) in arguments.iter().enumerate() {
+                    self.expression(parent, Edge::CallArgument(index), argument)?;
+                }
+            }
+            ScalarExpression::RuntimeMatch(_) => {},
+            ScalarExpression::Contextual { .. } => {}
             ScalarExpression::Call { arguments, .. } => {
                 (self.bind_call)(ordinal, expression)?;
                 for (index, argument) in arguments.iter().enumerate() {
@@ -1163,6 +1685,7 @@ impl<'a> Binder<'a, '_> {
         }
         let parent = Parent::Place(ordinal);
         match place {
+            ScalarPlace::Contextual { .. } => Ok(()),
             ScalarPlace::Name { .. } => {
                 if let Some(bind_named_place) = &mut self.bind_named_place {
                     bind_named_place(ordinal, place);
@@ -1192,7 +1715,29 @@ impl<'a> Binder<'a, '_> {
             nodes.blocks.insert(std::ptr::from_ref(block), ordinal);
         }
         for (index, (item, role)) in block.items_with_output_roles().enumerate() {
+            let ordinary = matches!(role, ScalarBlockItemRole::Ordinary);
             self.item(parent, index, item, role)?;
+            let ScalarBlockItem::Assignment(statement) = item else { continue; };
+            let ([destination], [rhs]) = (statement.targets.as_slice(), statement.values.as_slice()) else { continue; };
+            let ScalarPlace::Index { base, .. } = &destination.place else { continue; };
+            if !matches!(base.as_ref(), ScalarPlace::Name { .. })
+                || !ordinary || block.terminated_items.get(index) != Some(&true)
+            { continue; }
+            let (Some(nodes), Parent::Block(ordinal)) = (&mut self.proof_nodes, parent) else { continue; };
+            let Some(calls) = nodes.calls else { continue; };
+            let Some(group) = calls.assignments.get(&(ordinal, index)) else { continue; };
+            let slots = group.destinations().as_slice();
+            let inputs = group.rhs_evaluations().as_slice();
+            if matches!((slots, inputs), ([slot], [input])
+                if slot.position == 0 && input.position == 0
+                    && nodes.places.get(&std::ptr::from_ref(&destination.place)) == Some(&slot.destination)
+                    && nodes.expressions.get(&std::ptr::from_ref(rhs)) == Some(&input.expression)
+                    && matches!(&slot.replacement, AssignmentReplacement::Resolved(ScalarType::Callable { .. }))
+                    && !calls.structure.resolved_namespace_places.contains_key(&slot.destination))
+                && group.projected_outputs().len() == 0
+            {
+                nodes.callable_array_statements.insert(std::ptr::from_ref(statement));
+            }
         }
         Ok(())
     }
@@ -1204,6 +1749,25 @@ impl<'a> Binder<'a, '_> {
         binding: &'a ScalarBinding,
     ) -> Result<(), String> {
         if let (Some(nodes), Parent::Block(block)) = (&mut self.proof_nodes, parent) {
+            if nodes.initializer_bindings {
+                if binding.is_allocation {
+                    nodes.initializer_allocations.push(binding);
+                } else if matches!(&binding.value, ScalarExpression::CheckedAddress {
+                    mutability: crate::scalar::ScalarReferenceMutability::Shared,
+                    place: ScalarPlace::Index { base, .. }, ..
+                } if matches!(base.as_ref(), ScalarPlace::Name { .. }))
+                    && binding.fallible_assignment.is_none()
+                    && matches!(binding.output_origin, ScalarBindingOutputOrigin::SingleExpression)
+                {
+                    nodes.initializer_shared_holders.push(binding);
+                }
+            }
+            if nodes.calls.is_some() && block == self.structure.root
+                && matches!(&binding.value, ScalarExpression::RuntimeMatch(_))
+                && nodes.runtime_match_binding.replace(item).is_some()
+            {
+                return Err("multiple runtime match initializers in one source block are not supported".to_owned());
+            }
             if nodes.calls.is_some() || nodes.initializer_bindings {
                 nodes
                     .bindings

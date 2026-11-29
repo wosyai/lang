@@ -1,9 +1,9 @@
-use super::git_sync::{materialize_tree, staged_git_command, FrozenTree, PristinePackage, Stage, StagedRepository, TreeIdentity};
+use super::git_sync::{git_command, materialize_tree, FrozenTree, PristinePackage, Stage, TreeIdentity};
 use super::git_wire::{GitOid, GitTreeOid};
 use super::{GitDirectory, GitProject};
 use std::collections::BTreeMap;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use uuid::{NoContext, Timestamp, Uuid, Variant, Version};
 
@@ -128,7 +128,7 @@ impl PatchStack {
 pub(super) struct GitOverlay {
     project: GitDirectory,
     stage: GitDirectory,
-    repository: StagedRepository,
+    repository: PathBuf,
 }
 
 impl GitOverlay {
@@ -136,8 +136,8 @@ impl GitOverlay {
         Self { project: project.directory.clone(), stage: stage.handle.clone(), repository: pristine.repository.clone() }
     }
 
-    fn repo_command(&self) -> Result<Command, String> {
-        let mut command = staged_git_command(&self.project, &self.stage, &self.repository)?;
+    fn command(&self, repository: Option<&Path>) -> Result<Command, String> {
+        let mut command = git_command(&self.project, &self.stage, repository)?;
         // Git user config is not needed for local object transforms.
         // Null global/system config keeps diff/index results independent of it.
         command
@@ -147,6 +147,10 @@ impl GitOverlay {
             .env_remove("GIT_CONFIG_PARAMETERS")
             .env("GIT_ATTR_NOSYSTEM", "1");
         Ok(command)
+    }
+
+    fn repo_command(&self) -> Result<Command, String> {
+        self.command(Some(&self.repository))
     }
 
     pub(super) fn capture(&self, frozen: &FrozenTree) -> Result<GitTreeOid, String> {

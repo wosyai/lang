@@ -1,6 +1,6 @@
 $ErrorActionPreference = 'Stop'
-$artifact = (Get-Content -LiteralPath $args[0] -Raw -Encoding UTF8 | ConvertFrom-Json).executable
-$forward = @()
-for ($i = 2; $i -lt $args.Length; $i++) { $forward += $args[$i] }
-& wasmtime run $artifact @forward
-exit $LASTEXITCODE
+. (Join-Path $PSScriptRoot 'run-program.ps1')
+$Forward = @('run', $env:WOSY_ARTIFACT_EXECUTABLE)
+if ($args.Count -gt 2) { $Forward += $args[2..($args.Count - 1)] }
+$Wasmtime = (Get-Command wasmtime.exe -CommandType Application).Path
+exit (Invoke-WosyProgram -Executable $Wasmtime -ProgramArguments $Forward)

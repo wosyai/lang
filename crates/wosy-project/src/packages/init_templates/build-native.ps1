@@ -1,4 +1,5 @@
-param([string] $Partition, [string] $OutputDirectory, [string] $Manifest, [string] $Runtime)
+param($Partition, $OutputDirectory, $Manifest, $Runtime)
 $ErrorActionPreference = 'Stop'
-& clang -x ir $Partition $Runtime -o (Join-Path $OutputDirectory 'main.exe')
+$Artifact = Get-Content -LiteralPath $Manifest -Raw -Encoding UTF8 | ConvertFrom-Json
+& clang.exe -x ir $Partition $Runtime -o $Artifact.executable
 exit $LASTEXITCODE

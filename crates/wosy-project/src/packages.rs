@@ -3,7 +3,7 @@
 mod windows_fs;
 
 use super::{
-    dependency_document, dependency_package_table, load_dependency_package, parse_dependencies, DependencyDeclaration, DependencySource, GitSource, ResolvedPackage,
+    dependency_document, dependency_package_table, load_dependency_from_document, load_dependency_package, parse_dependencies, DependencyDeclaration, DependencySource, GitSource, ResolvedPackage,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -189,39 +189,70 @@ impl GitProject {
 
 }
 
+pub(super) struct SelectedDependencyManifest {
+    #[cfg_attr(not(feature = "internal-checker"), allow(dead_code))]
+    pub(super) root: PathBuf,
+    #[cfg_attr(not(feature = "internal-checker"), allow(dead_code))]
+    pub(super) document: toml_edit::ImDocument<String>,
+    #[cfg_attr(not(feature = "internal-checker"), allow(dead_code))]
+    pub(super) dependencies: BTreeMap<String, DependencyDeclaration>,
+}
+
 pub(super) fn resolve_installed(
     snapshot: &ProjectSnapshot,
     root: &Path,
     package: &str,
     dependencies: &BTreeMap<String, DependencyDeclaration>,
-) -> Result<BTreeMap<String, ResolvedPackage>, String> {
-    resolve_installed_from(snapshot, root, package, dependencies, || snapshot.git_project())
-}
-
-fn resolve_installed_from(
-    snapshot: &ProjectSnapshot,
-    root: &Path,
-    package: &str,
-    dependencies: &BTreeMap<String, DependencyDeclaration>,
-    open_git: impl FnOnce() -> Result<GitProject, String>,
-) -> Result<BTreeMap<String, ResolvedPackage>, String> {
-    let mut open_git = Some(open_git);
+    selected: Option<&str>, capture_all: bool,
+) -> Result<(BTreeMap<String, ResolvedPackage>, BTreeMap<String, SelectedDependencyManifest>), String> {
     let mut git = None;
+    let mut captured = BTreeMap::new();
     let resolution = graph::resolve(root, package, dependencies, |binding, parent, declaration| {
         let name = declaration.name.as_str();
         match binding {
+            graph::Binding::Local(actual) if capture_all || Some(name) == selected => {
+                if !std::fs::symlink_metadata(actual.join("wosy.toml")).is_ok_and(|metadata| metadata.is_file()) {
+                    return Err(format!("dependency {name} manifest is not a regular non-aliased file"));
+                }
+                let diagnostic = |error: crate::DependencyResolutionError| error.diagnostics[0].message.clone();
+                let document = dependency_document(actual, declaration, None, None).map_err(diagnostic)?;
+                let (package, dependencies) =
+                    load_dependency_from_document(actual.clone(), declaration, None, &document).map_err(diagnostic)?;
+                captured.insert(name.to_owned(), SelectedDependencyManifest {
+                    root: actual.clone(), document, dependencies: dependencies.clone(),
+                });
+                Ok((package, dependencies).into())
+            }
             graph::Binding::Local(_) => load_local(parent, declaration, None),
             graph::Binding::Git(requirement) => {
+                if selected.is_some() {
+                    return Err("direct dependency checking in a Git dependency graph is unsupported".to_owned());
+                }
                 let pin = snapshot.pin_for(name, requirement)?;
                 if git.is_none() {
-                    git = Some(open_git.take().expect("first Git dependency opens project")()?);
+                    git = Some(snapshot.git_project()?);
                 }
                 let git = git.as_ref().expect("opened Git project");
                 let stack = patches::PatchStack::load(&git.directory, name)?.identity();
                 let installed = git.installed(name, pin)?
                     .ok_or_else(|| format!("dependency {name} is not materialized; run wosy dep sync"))?;
                 installed.require_stack(name, stack)?;
-                let mut loaded = load_git(root, declaration, installed.checkout, pin, None)?;
+                let mut loaded = if capture_all {
+                    let path = root.join(DEPS).join(name);
+                    let diagnostic = |error: crate::DependencyResolutionError| error.diagnostics[0].message.clone();
+                    let document = dependency_document(&path, declaration, Some(&installed.checkout), None).map_err(diagnostic)?;
+                    let (mut package, dependencies) = load_dependency_from_document(path.clone(), declaration,
+                        Some(installed.checkout), &document).map_err(diagnostic)?;
+                    package.git_pin_identity = Some(pin.input_identity());
+                    captured.insert(name.to_owned(), SelectedDependencyManifest {
+                        root: path, document, dependencies: dependencies.clone(),
+                    });
+                    let mut loaded: graph::LoadedPackage = (package, dependencies).into();
+                    loaded.revision = Some(pin.revision.clone());
+                    loaded
+                } else {
+                    load_git(root, declaration, installed.checkout, pin, None)?
+                };
                 loaded.source.as_mut().expect("Git source binding").patch_stack_id = Some(stack);
                 Ok(loaded)
 
@@ -229,7 +260,7 @@ fn resolve_installed_from(
         }
     })?;
     snapshot.check_reached(&resolution.git_packages)?;
-    Ok(resolution.packages)
+    Ok((resolution.packages, captured))
 }
 
 fn load_local(
@@ -291,35 +322,28 @@ fn is_lower_hex(value: &str) -> bool {
     value.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-#[cfg(windows)]
 pub(super) fn normalize_package_path(path: &str) -> Result<String, String> {
     let relative = crate::PackageRelativePath::new(PathBuf::from(path))?;
-    if relative.as_path().has_root() {
-        return Err("Git package path must be relative to the provider repository".into());
-    }
-    let portable = relative.as_path().components().filter_map(|part| match part {
-        std::path::Component::Normal(name) => Some(name.to_str().ok_or("Git package path is not UTF-8")),
-        _ => None,
-    }).collect::<Result<Vec<_>, _>>()?.join("/");
-    if portable.is_empty() { return Ok(".".into()); }
-    git_sync::validate_windows_blob_path(Path::new(&portable))?;
-    Ok(portable)
+    let path = git_path_text(relative.as_path())?;
+    Ok(if path.is_empty() { ".".to_owned() } else { path })
 }
 
-#[cfg(not(windows))]
-pub(super) fn normalize_package_path(path: &str) -> Result<String, String> {
-    let relative = crate::PackageRelativePath::new(PathBuf::from(path))?;
-    let normalized: PathBuf = relative.as_path().components()
-        .filter_map(|component| match component {
-            std::path::Component::Normal(name) => Some(name),
-            _ => None,
-        }).collect();
-    if normalized.as_os_str().is_empty() {
-        Ok(".".to_owned())
-    } else {
-        normalized.into_os_string().into_string()
-            .map_err(|_| "Git package path is not UTF-8".to_owned())
+// A repository path appears in Git pathspecs, lockfiles and source identities.
+// Use the Git separator, regardless of the host filesystem separator.
+fn git_path_text(path: &Path) -> Result<String, String> {
+    let mut text = String::new();
+    for part in path.components() {
+        match part {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(part) => {
+                let part = part.to_str().ok_or_else(|| "Git package path is not UTF-8".to_owned())?;
+                if !text.is_empty() { text.push('/'); }
+                text.push_str(part);
+            }
+            _ => return Err("Git package path is not relative to its repository".to_owned()),
+        }
     }
+    Ok(text)
 }
 
 #[cfg(test)]
@@ -366,6 +390,16 @@ mod tests {
     }
 
     #[test]
+    fn git_package_paths_use_repository_separators_in_the_lock() {
+        let path = PathBuf::from("packages").join("leaf_lib");
+        assert_eq!(git_path_text(&path).unwrap(), "packages/leaf_lib");
+        assert_eq!(normalize_package_path("./packages//leaf_lib/.").unwrap(), "packages/leaf_lib");
+        assert_eq!(normalize_package_path(".").unwrap(), ".");
+        let lock = format!("version = 1\n\n[packages.leaf_lib]\ngit = \"../repo with spaces\"\nrev = \"{REV}\"\npath = \"packages/leaf_lib\"\nsource_hash = \"{HASH}\"\n");
+        assert_eq!(PackageLock::parse(lock.clone()).unwrap().render(), lock);
+    }
+
+    #[test]
     fn rejects_unsafe_git_checkout_paths() {
         for (name, path) in [
             ("git_lib", "packages/../git_lib"),
@@ -407,17 +441,5 @@ mod tests {
         }
         let invalid = sorted.replace(HASH, "short");
         assert!(PackageLock::parse(invalid).unwrap_err().contains("invalid source_hash"));
-    }
-}
-
-#[cfg(all(test, windows))]
-#[test]
-fn git_package_paths_are_portable_literal_tree_selectors_on_windows() {
-    for spelling in ["packages/actual", r"packages\actual", "./packages/actual"] {
-        assert_eq!(normalize_package_path(spelling).unwrap(), "packages/actual");
-    }
-    for spelling in [r"\packages\actual", r"C:\packages\actual", "packages/../actual",
-        "packages/folder:stream", "packages/actual."] {
-        assert!(normalize_package_path(spelling).is_err(), "{spelling}");
     }
 }

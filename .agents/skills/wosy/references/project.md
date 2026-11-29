@@ -72,6 +72,9 @@ Each label names a concrete function with `i32`, `u32`, `i64`, `u64`, `f32`,
 or `f64` parameters and one such result or `unit`. The builder must still
 export the label, for example with `wasm-ld --export=demo_score`.
 
+Declare browser entry points in `.exports` rather than relying on the LLVM
+names of unconfigured functions.
+
 ## `wosy.lock`
 
 Commit the lock; ignore managed `deps/` checkouts. Version 1 records the origin, package path, exact commit, and original source hash of each reachable Git package. Local packages are not locked. Build and run use the installed graph without fetching.
@@ -80,7 +83,7 @@ A path-only dependency inside a Git package selects a sibling in the same reposi
 
 ## Dependency patches
 
-Store patches in `patches/<package>/<uuid-v7>.patch`. Wosy applies them in UUID order. Patches are Git binary diffs and do not change the original source hash.
+Create patches with [`wosy dep snapshot`](cli.md#wosy-dep-snapshot).
 
 ## `wosy.meta.json`
 
@@ -89,6 +92,8 @@ Package-owned tool metadata. Base-language builds need no entries.
 ## Source graph
 
 The entry file plus every file named by a `namespace` declaration forms the source graph. A declaration such as `math = namespace is_even "math.w";` loads `src/math.w` when `is_even` uses `source_root = "src"`. A declaration such as `std = namespace std "bootstrap.w";` resolves `bootstrap.w` relative to the `std` package `source_root`. Missing files fail with `M0001`; cycles fail with `M0003`.
+
+For checker source discovery, see [`wosy check`](cli.md#wosy-check).
 
 ## Build outputs
 

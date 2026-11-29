@@ -568,3 +568,127 @@ data[0] = 2;
         assert_ne!(observed_across_revisions[0], observed_across_revisions[1]);
     }
 }
+
+#[test]
+fn initializer_local_scalar_extent_follows_dominated_blocks_and_refuses_address_escape() {
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        for (extra, enrolled) in [
+            ("", true),
+            ("if (true) { if (true) { data[1] = 8; u16 observed = data[1]; }; };", true),
+            ("unsafe { *?u16 escaped = &?data[0]; };", false),
+        ] {
+            let text = format!("%%start\nu8 selected = if (true) {{ u64 count = 4; u16[count] data; data[0] = 7; {extra} 1 }} else {{ 2 }};\n%%end");
+            let source = SourceIdentity::new("p".into(), "app".into(), "extent.w".into(), "r1".into());
+            let prepared = prepare_scalar_project(
+                vec![(declarations(&source, &text), Vec::new())],
+                vec![source],
+                ScalarPreparationInputs { target_layout: layout },
+            ).unwrap_or_else(|error| panic!("{layout:?}: {:?}", error.diagnostics));
+            let facts = prepared.initializer_facts(0).unwrap();
+            let nodes = InitializerCallNodes::bind(facts.region, facts.items).unwrap();
+            let ScalarItem::Binding(selected) = &facts.items[0] else { unreachable!() };
+            let ScalarExpression::If { then_branch, .. } = &selected.value else { unreachable!() };
+            let ScalarBlockItem::LocalBinding(data) = &then_branch.items[1] else { unreachable!() };
+            let ScalarBlockItem::Assignment(write) = &then_branch.items[2] else { unreachable!() };
+            let place = &write.targets[0].place;
+            let ScalarPlace::Index { base, .. } = place else { unreachable!() };
+            assert_eq!(nodes.checked_local_array(data), enrolled);
+            assert_eq!(nodes.checked_local_index(place, base), enrolled.then_some(data.receivers[0].name_span));
+            assert_eq!(nodes.checked_local_index(place, &base.as_ref().clone()), None);
+            if enrolled && !extra.is_empty() {
+                let ScalarBlockItem::Expression(ScalarExpression::UnitIf { then_branch: outer, .. }) =
+                    &then_branch.items[3] else { unreachable!("outer descendant") };
+                let ScalarBlockItem::Expression(ScalarExpression::UnitIf { then_branch: inner, .. }) =
+                    &outer.items[0] else { unreachable!("inner descendant") };
+                let ScalarBlockItem::Assignment(write) = &inner.items[0] else { unreachable!() };
+                let ScalarBlockItem::LocalBinding(observed) = &inner.items[1] else { unreachable!() };
+                let ScalarExpression::IndexedRead { place: read, .. } = &observed.value else { unreachable!() };
+                for projection in [&write.targets[0].place, read] {
+                    let ScalarPlace::Index { base, .. } = projection else { unreachable!() };
+                    assert_eq!(nodes.checked_local_index(projection, base), Some(data.receivers[0].name_span));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn initializer_indexed_shared_address_needs_only_dominated_scalar_reads() {
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        for (statement, enrolled, immediate) in [
+            ("u16 observed = *(&data[0]);", true, true),
+            ("*u16 held = &data[0]; u16 observed = *held;", true, false),
+            ("*u16 held = &data[0]; *u16 other = held; u16 observed = *other;", false, false),
+            ("*u16 held = &data[0]; data[1] = 8; u16 observed = *held;", false, false),
+        ] {
+            let text = format!("%%start\nu8 selected = if (true) {{ u64 count = 4; u16[count] data; data[0] = 7; {statement} 1 }} else {{ 2 }};\n%%end");
+            let source = SourceIdentity::new("p".into(), "app".into(), "element-reference.w".into(), "r1".into());
+            let prepared = prepare_scalar_project(
+                vec![(declarations(&source, &text), Vec::new())],
+                vec![source],
+                ScalarPreparationInputs { target_layout: layout },
+            ).unwrap_or_else(|error| panic!("{layout:?}: {:?}", error.diagnostics));
+            let facts = prepared.initializer_facts(0).unwrap();
+            let nodes = InitializerCallNodes::bind(facts.region, facts.items).unwrap();
+            let ScalarItem::Binding(selected) = &facts.items[0] else { unreachable!() };
+            let ScalarExpression::If { then_branch, .. } = &selected.value else { unreachable!() };
+            let ScalarBlockItem::LocalBinding(data) = &then_branch.items[1] else { unreachable!() };
+            assert_eq!(nodes.checked_local_array(data), enrolled);
+            let ScalarBlockItem::LocalBinding(observed) = &then_branch.items[3] else { unreachable!() };
+            let address = if immediate {
+                let ScalarExpression::Dereference { place: ScalarPlace::Dereference { pointer, .. }, .. } = &observed.value
+                    else { unreachable!("exact immediate checked address consumer"); };
+                pointer.as_ref()
+            } else {
+                &observed.value
+            };
+            let ScalarExpression::CheckedAddress { place, .. } = address else { unreachable!() };
+            let ScalarPlace::Index { base, .. } = place else { unreachable!() };
+            assert_eq!(nodes.checked_local_index(place, base), enrolled.then_some(data.receivers[0].name_span));
+            assert_eq!(nodes.checked_immediate_element_address_type(address), immediate.then_some(&ScalarType::CheckedReference {
+                mutability: crate::scalar::ScalarReferenceMutability::Shared,
+                inner: Box::new(ScalarType::U16),
+            }));
+            assert_eq!(nodes.checked_immediate_element_address_type(&address.clone()), None);
+        }
+    }
+}
+
+#[test]
+fn initializer_independent_scalar_assignment_keeps_each_indexed_destination() {
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        for (assignment, indexed_lanes) in [
+            ("index, data[0] = next, value;", &[1][..]),
+            ("data[0], data[1] = value, other;", &[0, 1][..]),
+        ] {
+            let text = format!("%%start\nu8 selected = if (true) {{ u64 count = 4; u16[count] data; u64 index = 0; u64 next = 1; u16 value = 7; u16 other = 8; {assignment} 1 }} else {{ 2 }};\n%%end");
+            let source = SourceIdentity::new("p".into(), "app".into(), "scalar-group.w".into(), "r1".into());
+            let prepared = prepare_scalar_project(
+                vec![(declarations(&source, &text), Vec::new())],
+                vec![source],
+                ScalarPreparationInputs { target_layout: layout },
+            ).unwrap_or_else(|error| panic!("{layout:?}: {:?}", error.diagnostics));
+            let facts = prepared.initializer_facts(0).unwrap();
+            let nodes = InitializerCallNodes::bind(facts.region, facts.items).unwrap();
+            let ScalarItem::Binding(selected) = &facts.items[0] else { unreachable!() };
+            let ScalarExpression::If { then_branch, .. } = &selected.value else { unreachable!() };
+            let ScalarBlockItem::LocalBinding(data) = &then_branch.items[1] else { unreachable!() };
+            let ScalarBlockItem::Assignment(group) = &then_branch.items[6] else { unreachable!() };
+            assert!(nodes.checked_local_array(data));
+            for &lane in indexed_lanes {
+                let place = &group.targets[lane].place;
+                let ScalarPlace::Index { base, .. } = place else { unreachable!() };
+                assert_eq!(nodes.checked_local_index(place, base), Some(data.receivers[0].name_span));
+                assert_eq!(nodes.checked_local_index(&place.clone(), base), None);
+            }
+            // The group is not an authority if any retained RHS type is missing.
+            let mut region = facts.region.clone();
+            let ModuleInitializationDetail::Occurrences(topology) = &mut region.detail else { unreachable!() };
+            let group = topology.assignments.values().find(|group| group.destinations().len() == 2).unwrap();
+            let rhs = group.rhs_evaluations().next().unwrap().expression;
+            assert!(topology.structure.checked_types.expressions.remove(&rhs).is_some());
+            let incomplete = InitializerCallNodes::bind(&region, facts.items).unwrap();
+            assert!(!incomplete.checked_local_array(data));
+        }
+    }
+}

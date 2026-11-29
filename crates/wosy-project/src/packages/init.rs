@@ -4,15 +4,18 @@ use std::path::Path;
 #[path = "init_windows.rs"]
 mod windows;
 
-#[cfg(windows)]
-use super::{valid_package_name, LOCKFILE, snapshot::MANIFEST};
+#[cfg(any(windows, target_os = "macos"))]
+use super::valid_package_name;
+#[cfg(target_os = "macos")]
+use super::GitDirectory;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 use super::{
     git_sync::{Stage, Staging},
-    snapshot::MANIFEST,
-    valid_package_name, GitDirectory, PackageLock, ProjectSnapshot, LOCKFILE,
+    valid_package_name, GitDirectory, ProjectSnapshot,
 };
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
+use super::{snapshot::MANIFEST, PackageLock, LOCKFILE};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::{
     ffi::OsString,
@@ -39,7 +42,7 @@ pub fn init_project(root: &Path) -> Result<(), String> {
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = root;
-        Err("wosy init is not supported on this host".to_owned())
+        Err("wosy init currently requires Linux".to_owned())
     }
 }
 
@@ -85,95 +88,179 @@ fn init_linux(root: &Path) -> Result<(), String> {
     publish_scaffold(stage, &project.directory, |_| {})
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
+#[derive(Clone, Copy)]
+enum ScaffoldHost {
+    #[cfg(any(target_os = "linux", target_os = "macos", test))]
+    Posix,
+    #[cfg(any(windows, test))]
+    Windows,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
+fn scaffold_files(name: &str, host: ScaffoldHost) -> Vec<(&'static str, String)> {
+    let (command, suffix) = match host {
+        #[cfg(any(target_os = "linux", target_os = "macos", test))]
+        ScaffoldHost::Posix => (r#""sh""#, ""),
+        #[cfg(any(windows, test))]
+        ScaffoldHost::Windows => (
+            r#""powershell.exe", "-NoProfile", "-NonInteractive", "-File""#,
+            ".ps1",
+        ),
+    };
+    let manifest = include_str!("init_templates/project.toml")
+        .replace("@package@", name)
+        .replace("@script_command@", command)
+        .replace("@script_suffix@", suffix);
+    let mut files = vec![
+        (MANIFEST, manifest),
+        (LOCKFILE, PackageLock::default().render()),
+        ("wosy.meta.json", "{}\n".into()),
+        (".gitignore", "/deps/\n/.wosy/\n/references/wosy/\n".into()),
+        ("src/main.w", include_str!("init_templates/main.w").into()),
+        ("scripts/start.ll", include_str!("init_templates/start.ll").into()),
+    ];
+    let scripts: &[(&str, &str)] = match host {
+        #[cfg(any(target_os = "linux", target_os = "macos", test))]
+        ScaffoldHost::Posix => &[
+            ("scripts/build-native", include_str!("init_templates/build-native")),
+            ("scripts/run-native", include_str!("init_templates/run-native")),
+            ("scripts/build-wasm", include_str!("init_templates/build-wasm")),
+            ("scripts/run-wasmtime", include_str!("init_templates/run-wasmtime")),
+        ],
+        #[cfg(any(windows, test))]
+        ScaffoldHost::Windows => &[
+            ("scripts/build-native.ps1", include_str!("init_templates/build-native.ps1")),
+            ("scripts/run-native.ps1", include_str!("init_templates/run-native.ps1")),
+            ("scripts/build-wasm.ps1", include_str!("init_templates/build-wasm.ps1")),
+            ("scripts/run-wasmtime.ps1", include_str!("init_templates/run-wasmtime.ps1")),
+            ("scripts/run-program.ps1", include_str!("init_templates/run-program.ps1")),
+        ],
+    };
+    files.extend(scripts.iter().copied().map(|(path, text)| (path, text.into())));
+    files
+}
+
 #[cfg(target_os = "linux")]
 fn write_scaffold(stage: &Stage, name: &str) -> Result<(), String> {
     for directory in ["src", "scripts"] {
         fs::create_dir(stage.path.join(directory))
             .map_err(|error| format!("cannot stage {directory}: {error}"))?;
     }
-    let manifest = include_str!("init_templates/project.toml").replace("@package@", name);
-    let lock = PackageLock::default().render();
-    for (path, text) in [
-        (MANIFEST, manifest.as_str()),
-        (LOCKFILE, lock.as_str()),
-        ("wosy.meta.json", "{}\n"),
-        (".gitignore", "/deps/\n/.wosy/\n/references/wosy/\n"),
-        ("src/main.w", include_str!("init_templates/main.w")),
-        ("scripts/build-native", include_str!("init_templates/build-native")),
-        ("scripts/run-native", include_str!("init_templates/run-native")),
-        ("scripts/build-wasm", include_str!("init_templates/build-wasm")),
-        ("scripts/run-wasmtime", include_str!("init_templates/run-wasmtime")),
-        ("scripts/start.ll", include_str!("init_templates/start.ll")),
-    ] {
+    for (path, text) in scaffold_files(name, ScaffoldHost::Posix) {
         fs::write(stage.path.join(path), text)
             .map_err(|error| format!("cannot stage {path}: {error}"))?;
     }
     Ok(())
 }
 
+#[cfg(test)]
+mod scaffold_tests {
+    use super::*;
+
+    #[test]
+    fn stock_scripts_match_their_host_manifest() {
+        for (host, prefix, suffix) in [
+            (ScaffoldHost::Posix, &["sh"][..], ""),
+            (ScaffoldHost::Windows, &["powershell.exe", "-NoProfile", "-NonInteractive", "-File"][..], ".ps1"),
+        ] {
+            let files = scaffold_files("test_app", host);
+            let content = |path: &str| {
+                files.iter().find(|(name, _)| *name == path).unwrap().1.as_str()
+            };
+            let manifest = content(MANIFEST).parse::<toml_edit::DocumentMut>().unwrap();
+            assert_eq!(manifest["package"]["name"].as_str(), Some("test_app"));
+            assert_eq!(content(LOCKFILE), PackageLock::default().render());
+            assert_eq!(content("wosy.meta.json"), "{}\n");
+            assert_eq!(manifest["targets"]["app"]["artifacts"]["main"]["profiles"]["dev"]["output"].as_str(), Some("native"));
+            assert_eq!(manifest["targets"]["app"]["artifacts"]["main"]["profiles"]["wasm"]["output"].as_str(), Some("wasm-wasip1"));
+            for (section, profile, name) in [
+                ("builders", "native", "build-native"),
+                ("builders", "llvm_wasm", "build-wasm"),
+                ("runners", "native", "run-native"),
+                ("runners", "wasmtime", "run-wasmtime"),
+            ] {
+                let path = format!("scripts/{name}{suffix}");
+                let command = manifest[section][profile]["command"].as_array().unwrap();
+                let actual = command.iter().map(|value| value.as_str().unwrap()).collect::<Vec<_>>();
+                let expected = prefix.iter().copied().chain([path.as_str()]).collect::<Vec<_>>();
+                assert_eq!(actual, expected);
+                assert!(!content(&path).is_empty());
+            }
+        }
+        for (path, text) in scaffold_files("test_app", ScaffoldHost::Windows) {
+            if path.starts_with("scripts/build-") {
+                assert!(text.contains("$Artifact.executable"));
+            } else if path == "scripts/run-native.ps1" || path == "scripts/run-wasmtime.ps1" {
+                assert!(text.contains("$env:WOSY_ARTIFACT_EXECUTABLE"));
+            }
+        }
+    }
+}
+
 
 #[cfg(target_os = "macos")]
 fn init_darwin(root: &Path) -> Result<(), String> {
-    let snapshot = ProjectSnapshot::writer(root)?;
-    let name = snapshot.root().file_name().and_then(|name| name.to_str())
+    use std::{cell::Cell, os::unix::fs::OpenOptionsExt, sync::atomic::{AtomicU64, Ordering}};
+
+    let physical = root.canonicalize().map_err(|error| format!("cannot resolve project root: {error}"))?;
+    let name = physical.file_name().and_then(|name| name.to_str())
         .filter(|name| valid_package_name(name))
-        .ok_or_else(|| "init needs a snake_case project directory name starting with a letter".to_owned())?;
-    let project = snapshot.scaffold_project()?;
+        .ok_or("init needs a snake_case project directory name starting with a letter")?;
+    let held = fs::OpenOptions::new().read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK)
+        .open(&physical).map_err(|error| format!("cannot open project directory: {error}"))?;
+    held.lock().map_err(|error| format!("cannot lock project directory: {error}"))?;
+    let project = GitDirectory::new(held)?;
     for entry in ROOT_ENTRIES {
-        match project.directory.open(Path::new(entry)) {
+        match project.open(Path::new(entry)) {
             Ok(None) => (),
             Ok(Some(_)) => return Err(format!("cannot initialize project: {entry} already exists")),
             Err(error) => return Err(format!("cannot inspect {entry}: {error}")),
         }
     }
-
-    let mut staging = Staging::default();
-    let stage = staging.workspace(&project)?;
-    write_darwin_scaffold(&stage.handle, name)?;
-    publish_scaffold(stage, &project.directory, |_| {})
-}
-
-#[cfg(target_os = "macos")]
-fn write_darwin_scaffold(stage: &GitDirectory, name: &str) -> Result<(), String> {
-    use std::io::Write;
-
-    let create = |parent: &GitDirectory, path: &str, text: &str| {
-        parent.create_private_file(Path::new(path))
-            .and_then(|mut file| file.write_all(text.as_bytes()))
-            .map_err(|error| format!("cannot stage {path}: {error}"))
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    let stage_name = loop {
+        let stage_name = format!(".wosy-init-{}-{}", std::process::id(), SERIAL.fetch_add(1, Ordering::Relaxed));
+        match project.mkdir_private(Path::new(&stage_name)) {
+            Ok(()) => break stage_name,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(error) => return Err(format!("cannot create private stage: {error}")),
+        }
     };
-    let directory = |name: &str| {
-        stage.mkdir(Path::new(name)).map_err(|error| format!("cannot stage {name}: {error}"))?;
-        stage.directory(Path::new(name))?.ok_or_else(|| format!("staged directory {name} disappeared"))
+    let leaf = Path::new(&stage_name);
+    let display = physical.join(leaf);
+    let stage = project.directory(leaf)?.ok_or("private init stage disappeared")?;
+    let write = || -> Result<(), String> {
+        use std::io::Write;
+        for name in ["src", "scripts"] {
+            stage.mkdir(Path::new(name)).map_err(|error| format!("cannot stage {name}: {error}"))?;
+        }
+        let src = stage.directory(Path::new("src"))?.ok_or("staged src directory disappeared")?;
+        let scripts = stage.directory(Path::new("scripts"))?.ok_or("staged scripts directory disappeared")?;
+        for (path, text) in scaffold_files(name, ScaffoldHost::Posix) {
+            let (parent, leaf) = match path.split_once('/') {
+                Some(("src", leaf)) => (&src, leaf),
+                Some(("scripts", leaf)) => (&scripts, leaf),
+                Some(_) => return Err(format!("unexpected scaffold path: {path}")),
+                None => (&stage, path),
+            };
+            parent.create_private_file(Path::new(leaf))
+                .and_then(|mut file| file.write_all(text.as_bytes()))
+                .map_err(|error| format!("cannot stage {path}: {error}"))?;
+        }
+        Ok(())
     };
-    let source = directory("src")?;
-    let scripts = directory("scripts")?;
-    create(&source, "main.w", include_str!("init_templates/main.w"))?;
-    for (name, script) in [
-        ("build-native", include_str!("init_templates/build-native.sh")),
-        ("run-native", include_str!("init_templates/run-native.sh")),
-        ("build-wasm", include_str!("init_templates/build-wasm.sh")),
-        ("run-wasmtime", include_str!("init_templates/run-wasmtime.sh")),
-        ("start.ll", include_str!("init_templates/start.ll")),
-    ] {
-        create(&scripts, name, script)?;
+    write().map_err(|error| format!("{error}; recovery under {}", display.display()))?;
+    let preserve = Cell::new(false);
+    publish_held_scaffold(&stage, &display, &preserve, &project, |_| {})
+        .map_err(|error| if preserve.get() { error } else { format!("{error}; recovery under {}", display.display()) })?;
+    if project.directory(leaf)?.as_ref() != Some(&stage) {
+        return Err("project initialized; the original stage name changed".into());
     }
-    let manifest = include_str!("init_templates/project.toml")
-        .replace(r#"["python3", "scripts/"#, r#"["sh", "scripts/"#)
-        .replace("@package@", name);
-    let lock = PackageLock::default().render();
-    for (name, text) in [
-        (".gitignore", "/deps/\n/.wosy/\n/references/wosy/\n"),
-        (LOCKFILE, lock.as_str()),
-        ("wosy.meta.json", "{}\n"),
-        (MANIFEST, manifest.as_str()),
-    ] {
-        create(stage, name, text)?;
-    }
-    Ok(())
+    project.remove_empty_directory(leaf)
+        .map_err(|error| format!("project initialized; cannot remove empty stage {}: {error}", display.display()))
 }
-
-
 // A rename does not change file identity, mode or contents. Remember the
 // exact staged entries so rollback can distinguish outside work from ours.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -276,20 +363,31 @@ impl EntryReceipt {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 fn publish_scaffold(
     stage: &Stage,
     project: &GitDirectory,
     before_publish: impl Fn(&str),
 ) -> Result<(), String> {
+    publish_held_scaffold(&stage.handle, &stage.display, &stage.preserve, project, before_publish)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn publish_held_scaffold(
+    stage: &GitDirectory,
+    display: &Path,
+    preserve: &std::cell::Cell<bool>,
+    project: &GitDirectory,
+    before_publish: impl Fn(&str),
+) -> Result<(), String> {
     let receipts = ROOT_ENTRIES
         .iter()
-        .map(|entry| EntryReceipt::capture(&stage.handle, Path::new(entry), true))
+        .map(|entry| EntryReceipt::capture(stage, Path::new(entry), true))
         .collect::<Result<Vec<_>, _>>()?;
     for (index, entry) in ROOT_ENTRIES.iter().enumerate() {
         before_publish(entry);
         let name = Path::new(entry);
-        if let Err(cause) = stage.handle.rename(name, project, name) {
+        if let Err(cause) = stage.rename(name, project, name) {
             let mut notes = Vec::new();
             for (published, receipt) in ROOT_ENTRIES[..index].iter().zip(&receipts).rev() {
                 let path = Path::new(published);
@@ -299,7 +397,7 @@ fn publish_scaffold(
                     ));
                     continue;
                 }
-                if let Err(error) = project.rename(path, &stage.handle, path) {
+                if let Err(error) = project.rename(path, stage, path) {
                     notes.push(format!("{published} was not moved: {error}"));
                     continue;
                 }
@@ -308,16 +406,16 @@ fn publish_scaffold(
                 // without replacing anything newly present at the live path.
                 // Never recursively delete a formerly live entry: an editor
                 // may even have an open descriptor to it after both checks.
-                stage.preserve.set(true);
-                if !receipt.matches(&stage.handle, path).unwrap_or(false) {
-                    match stage.handle.rename(path, project, path) {
+                preserve.set(true);
+                if !receipt.matches(stage, path).unwrap_or(false) {
+                    match stage.rename(path, project, path) {
                         Ok(()) => notes.push(format!("{published} changed; restored in place")),
                         Err(error) => notes.push(format!("{published} could not be restored: {error}")),
                     }
                 }
             }
-            if stage.preserve.get() {
-                notes.push(format!("recovery under {}", stage.display.display()));
+            if preserve.get() {
+                notes.push(format!("recovery under {}", display.display()));
             }
             let detail = notes
                 .into_iter()
@@ -329,7 +427,7 @@ fn publish_scaffold(
     Ok(())
 }
 
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use std::{
@@ -357,16 +455,10 @@ mod tests {
         )));
         fs::create_dir(&root.0).unwrap();
         let snapshot = ProjectSnapshot::writer(&root.0).unwrap();
-        #[cfg(target_os = "linux")]
         let project = snapshot.git_project().unwrap();
-        #[cfg(target_os = "macos")]
-        let project = snapshot.scaffold_project().unwrap();
         let mut staging = Staging::default();
         let stage = staging.workspace(&project).unwrap();
-        #[cfg(target_os = "linux")]
         write_scaffold(stage, "test_app").unwrap();
-        #[cfg(target_os = "macos")]
-        write_darwin_scaffold(&stage.handle, "test_app").unwrap();
         let display = stage.display.clone();
         action(&root.0, stage, &project.directory);
         drop(staging);
@@ -388,7 +480,7 @@ mod tests {
             assert!(ROOT_ENTRIES[..ROOT_ENTRIES.len() - 1]
                 .iter()
                 .all(|entry| !root.join(entry).exists()));
-            assert!(ROOT_ENTRIES.iter().all(|entry| stage.display.join(entry).exists()));
+            assert!(ROOT_ENTRIES.iter().all(|entry| stage.path.join(entry).exists()));
             assert_eq!(fs::read_dir(root).unwrap().count(), 2);
         });
     }
@@ -416,9 +508,9 @@ mod tests {
             );
             assert_eq!(fs::read(root.join(MANIFEST)).unwrap(), b"existing project");
             assert!(!root.join(LOCKFILE).exists());
-            assert!(stage.display.join(LOCKFILE).is_file());
-            assert!(!stage.display.join("src").exists());
-            assert!(!stage.display.join("scripts").exists());
+            assert!(stage.path.join(LOCKFILE).is_file());
+            assert!(!stage.path.join("src").exists());
+            assert!(!stage.path.join("scripts").exists());
         });
     }
 }
