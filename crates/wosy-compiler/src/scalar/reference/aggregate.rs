@@ -3549,7 +3549,7 @@ pub(crate) struct ClosedBody {
     pub(crate) projected_array_return: Option<crate::scalar::control::ClosedProjectedOwner>,
     pub(crate) projected_tree: Option<crate::scalar::control::ClosedProjectedOwner>,
     pub(crate) projected_checked_return: Option<crate::scalar::control::ClosedProjectedOwner>,
-    pub(crate) projected_checked_receivers: BTreeMap<usize, ((usize, usize), bool)>,
+    pub(crate) projected_checked_receivers: BTreeMap<usize, CheckedProjectedReceiver>,
     pub(crate) guarded_array_descriptor_leaf: bool,
     pub(crate) guarded_array_descriptor_forward: Option<usize>,
     pub(crate) guarded_array_descriptor_producer_choice: Option<usize>,
@@ -3669,6 +3669,18 @@ pub(crate) struct ClosedAggregates {
 }
 
 impl ClosedAggregates {
+    pub(in crate::scalar) fn install_generic_projected_receivers(
+        &mut self, receipts: &[(BodyKey, usize, CheckedProjectedReceiver)], reservations: &AggregateReservations,
+    ) -> Result<(), String> {
+        for &(body, ordinal, receipt) in receipts {
+            if reservations.bodies.get(&body) != Some(&true)
+                || self.bodies.entry(body).or_default().projected_checked_receivers.insert(ordinal, receipt)
+                    .is_some_and(|prior| prior != receipt)
+            { return Err("generic checked result lost its exact caller receipt".into()); }
+        }
+        Ok(())
+    }
+
     pub(crate) fn initializer(&self, source: &SourceIdentity) -> Option<&ClosedInitializer> {
         self.initializers.get(source)
     }
@@ -6508,6 +6520,13 @@ fn closed_checked_projected_forward(
         }
     }
     fresh.then_some(())
+}
+
+pub(in crate::scalar) type CheckedProjectedReceiver = ((usize, usize), bool);
+
+pub(in crate::scalar) struct CheckedProjectedGenericCohort {
+    pub(in crate::scalar) instances: Vec<Vec<ScalarType>>,
+    pub(in crate::scalar) receivers: Vec<(BodyKey, usize, CheckedProjectedReceiver, Vec<ScalarType>)>,
 }
 
 fn closed_checked_projected_receiver(
@@ -12029,6 +12048,61 @@ impl ProjectReferenceResults {
         let mut variants = HashSet::new();
         selected.retain(|args| variants.insert(args.iter().map(scalar_type_identity).collect::<Vec<_>>()));
         Some(selected)
+    }
+
+    pub(in crate::scalar) fn checked_projected_generic_cohorts(
+        &self, project: &ScalarProject, calls: &ProjectCallSiteResults,
+    ) -> Option<BTreeMap<BodyKey, CheckedProjectedGenericCohort>> {
+        let module_at = |module: usize| {
+            let row = project.modules.get(module)?;
+            let calls = calls.modules.get(module)?.as_ref().ok()?;
+            Some(ModuleInput { source: &row.source, items: &row.items, structs: &row.structs, calls })
+        };
+        let mut declarations = HashMap::new();
+        let mut reservations = AggregateReservations::default();
+        let mut candidates = Vec::new();
+        for (module, row) in project.modules.iter().enumerate() {
+            for (item, entry) in row.items.iter().enumerate() {
+                let ScalarItem::Function(function) = entry else { continue; };
+                declarations.insert((&row.source, function.name_span), (module, item));
+                let key = (module, item, None);
+                reservations.bodies.insert(key, function.generic_parameters.is_empty() && function.overload_arms.is_empty());
+                for (ordinal, arm) in function.overload_arms.iter().enumerate() {
+                    reservations.bodies.insert((module, item, Some(ordinal)), arm.generic_parameters.is_empty() && arm.overload_arms.is_empty());
+                }
+                if function.generic_parameters.is_empty() || !function.overload_arms.is_empty()
+                    || function.body.unsafe_context || !crate::scalar::typecheck::is_module_private_name(&function.name)
+                { continue; }
+                if matches!(&function.signature, ScalarType::Callable { outputs, .. } if
+                    matches!(outputs.outputs.as_slice(), [output] if matches!(&output.ty,
+                        ScalarType::CheckedReference { mutability: ScalarReferenceMutability::Shared, .. })))
+                { candidates.push(key); }
+            }
+        }
+        if candidates.is_empty() { return Some(BTreeMap::new()); }
+        let uses = IndexedTreeCallableCensus::collect(&reservations, &module_at, &declarations,
+            calls.modules.iter().filter_map(|module| Some(&module.as_ref().ok()?.initialization)))?;
+        Some(candidates.into_iter().filter_map(|key| {
+            // Initializers don't yet have this lexical checked owner
+            // transport. Do not hide any selected use or alter its ABI.
+            if uses.instantiated_initializers.contains_key(&key) { return None; }
+            let instances = self.exact_tree_generic_arguments(key, project, &reservations, &uses, &declarations, &module_at)?;
+            let receivers = uses.consumers.get(&key)?.iter().map(|call| {
+                if !call.closed || call.body == key { return None; }
+                let result = self.function_result(call.body.0, call.body.1, call.body.2)?;
+                let input = module_at(call.body.0)?;
+                let sites = input.calls.function_body(call.body.1, call.body.2)?;
+                let caller = Body { facts: Some(&result.aggregate), cfg: &result.cfg, sites,
+                    source: input.source, is_monomorphic: true, supports_input_result: false };
+                let receipt = closed_checked_projected_receiver(&caller, call.occurrence, key, &declarations)?;
+                let at = result.cfg.primary_call_point(call.occurrence)?;
+                let CfgPointKind::Call { expression: ScalarExpression::Call { type_arguments, .. }, .. } =
+                    &result.cfg.points.get(at.0)?.kind else { return None; };
+                Some((call.body, call.occurrence.0, receipt, type_arguments.iter().map(|argument| argument.ty.clone()).collect()))
+            }).collect::<Option<Vec<_>>>()?;
+            if receivers.is_empty() { return None; }
+            Some((key, CheckedProjectedGenericCohort { instances, receivers }))
+        }).collect())
     }
 
     fn is_indexed_tree_producer_edge(

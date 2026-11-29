@@ -4555,6 +4555,23 @@ fn checked_projected_reference_seals_only_its_exact_authored_overload_arm() {
 }
 
 #[test]
+fn checked_projected_reference_uses_actual_generic_result_instances() {
+    let source = include_str!("fixtures/projected-owner-returned-indexed-reference.w")
+        .replace("*u64(u64,u64) _make = fn(count,index) {",
+            "generic T;\n*u64(u64,u64,T) _make = fn(count,index,tag) {\n    T exact = tag;\n    exact;")
+        .replace("_make(count,index)", "_make<u8>(count,index,7)")
+        .replace("%%end", r#"u64(u64,u64) observe_bool = fn(count,index) {
+    *u64 result = _make<bool>(count,index,true);
+    if (result == null) { 0 } else { *result }
+};
+%%end"#);
+    verify_indexed_checked_result_artifact(&source, false, "checked-generic-");
+    let leaf = "&root[0].tips[0].payload[index]";
+    let nullable = source.replace(leaf, &format!("if (index == count) {{ null }} else {{ {leaf} }}"));
+    verify_indexed_checked_result_artifact(&nullable, false, "checked-generic-null-");
+}
+
+#[test]
 fn checked_projected_reference_returns_an_interior_copy_row_field() {
     let source_text = include_str!("fixtures/projected-owner-returned-indexed-reference.w")
         .replace("struct Leaf { u64[] payload; }",
@@ -6584,7 +6601,22 @@ fn verify_indexed_checked_result_artifact(source_text: &str, branch: bool, artif
         let module = context.create_module_from_ir(buffer).unwrap();
         module.verify().unwrap();
         use inkwell::values::AnyValue;
-        let producer = if artifact.starts_with("checked-overload-") {
+        let producer = if artifact.starts_with("checked-generic-") {
+            let mut bodies = module.get_functions().filter(|body|
+                body.print_to_string().to_string().matches("call ptr @__wosy_core_alloc(").count() == 4);
+            let first = bodies.next().expect("u8 or bool instance");
+            let second = bodies.next().expect("distinct real generic instance");
+            assert!(bodies.next().is_none());
+            let mut widths = Vec::new();
+            for body in [first, second] {
+                assert_eq!(body.count_params(), 4, "exact three authored inputs and one original backing output");
+                assert!(body.get_nth_param(3).unwrap().is_pointer_value());
+                widths.push(body.get_nth_param(2).unwrap().into_int_value().get_type().get_bit_width());
+            }
+            widths.sort_unstable();
+            assert_eq!(widths, [1, 8]);
+            first.print_to_string().to_string()
+        } else if artifact.starts_with("checked-overload-") {
             let mut arms = module.get_functions().filter(|body|
                 body.print_to_string().to_string().matches("call ptr @__wosy_core_alloc(").count() == 4);
             let selected = arms.next().expect("only the selected checked arm creates original array storage");
@@ -6615,7 +6647,7 @@ fn verify_indexed_checked_result_artifact(source_text: &str, branch: bool, artif
         };
         assert_eq!(producer.matches("call ptr @__wosy_core_alloc(").count(), if artifact == "arm-local-choices-" { 8 } else if branch { 5 } else { 4 }, "{producer}");
         assert_eq!(producer.matches("call void @__wosy_core_free(").count(),
-            if artifact == "arm-local-choices-" { 6 } else if artifact.starts_with("direct-join-") { 4 } else { 3 }, "{producer}");
+            if artifact == "arm-local-choices-" { 6 } else if artifact.starts_with("direct-join-") || artifact == "checked-generic-null-" { 4 } else { 3 }, "{producer}");
         assert_eq!(caller.matches("call void @__wosy_core_free(ptr %checked_backing_base)").count(), 1, "{caller}");
         if artifact.starts_with("arm-local-") {
             assert!(!producer.contains("projected_array_pair"),
@@ -6635,8 +6667,16 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %index) {{
     ret i64 %value
 }}
 "#);
-            std::fs::write(std::path::PathBuf::from(dir).join(format!("{layout}-projected-indexed-{artifact}checked-return.ll")),
+            let dir = std::path::PathBuf::from(dir);
+            std::fs::write(dir.join(format!("{layout}-projected-indexed-{artifact}checked-return.ll")),
                 format!("{llvm}{adapter}")).unwrap();
+            if artifact.starts_with("checked-generic-") {
+                let other = function_with_suffix(&module, "observe_bool");
+                let bool_adapter = adapter.replace(&format!("@{caller_name}("), &format!("@{other}("));
+                assert_ne!(adapter, bool_adapter);
+                std::fs::write(dir.join(format!("{layout}-projected-indexed-{artifact}bool-checked-return.ll")),
+                    format!("{llvm}{bool_adapter}")).unwrap();
+            }
         }
         let primary_missing = source_text.replace("tips[0].payload[index]", "tips[2].payload[index]");
         let mut negatives = vec![primary_missing];

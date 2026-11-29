@@ -608,6 +608,8 @@ pub struct ScalarBuildValidation<'a> {
     concrete_runtime_writers: BTreeMap<reference::aggregate::BodyKey, Vec<(Vec<ScalarType>, CheckedConcreteBody)>>,
     concrete_tree_receivers: BTreeMap<reference::aggregate::BodyKey, Vec<(Vec<ScalarType>, CheckedConcreteBody)>>,
     concrete_tree_producers: BTreeMap<reference::aggregate::BodyKey, Vec<(Vec<ScalarType>, CheckedConcreteBody)>>,
+    concrete_checked_producers: BTreeMap<reference::aggregate::BodyKey, HashMap<Vec<ScalarTypeIdentity>, CheckedConcreteBody>>,
+    generic_checked_receivers: Vec<(reference::aggregate::BodyKey, usize, reference::aggregate::CheckedProjectedReceiver)>,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -620,6 +622,7 @@ impl<'a> ScalarBuildValidation<'a> {
     pub(crate) fn aggregate(&self, reservations: &AggregateReservations) -> Result<ClosedAggregates, String> {
         let mut result = self.results.closed_aggregates(&self.prepared.project, &self.prepared.calls, reservations, self.projected_owner_lowering_enabled(), &self.private_runtime_reads.projected)?;
         result.install_private_runtime_reads(&self.private_runtime_reads, reservations)?;
+        result.install_generic_projected_receivers(&self.generic_checked_receivers, reservations)?;
         Ok(result)
     }
 
@@ -742,6 +745,19 @@ impl<'a> ScalarBuildValidation<'a> {
         Ok(bodies.iter().enumerate().find_map(|(index, (args, body))|
             (self.private_runtime_reads.generic_tree_producers.contains(&(key, index))
                 && args.iter().map(scalar_type_identity).eq(concrete.iter().cloned())).then_some(body)))
+    }
+
+    pub(crate) fn concrete_projected_checked_producer(
+        &self, key: reference::aggregate::BodyKey,
+        substitutions: &BTreeMap<String, ScalarType>,
+    ) -> Result<Option<&CheckedConcreteBody>, String> {
+        let Some(bodies) = self.concrete_checked_producers.get(&key) else { return Ok(None); };
+        let ScalarItem::Function(template) = &self.prepared.project.modules[key.0].items[key.1]
+            else { return Err("generic checked result declaration changed".into()); };
+        let actual = template.generic_parameters.iter().map(|formal|
+            substitutions.get(&formal.name).map(scalar_type_identity)).collect::<Option<Vec<_>>>()
+            .ok_or("incomplete concrete checked result signature")?;
+        bodies.get(&actual).map(Some).ok_or_else(|| "missing qualified typed checked result".into())
     }
 
     fn prepare_indexed_tree_instance(
@@ -899,6 +915,43 @@ impl<'a> ScalarBuildValidation<'a> {
         let mut plan = crate::scalar::ClosedBody::default();
         plan.projected_tree = Some(receiver.clone());
         Ok(CheckedConcreteBody { prepared, results, plan })
+    }
+
+    fn prepare_concrete_projected_checked_producer(
+        &self, key: reference::aggregate::BodyKey, arguments: &[ScalarType],
+    ) -> Result<CheckedConcreteBody, String> {
+        let (prepared, results) = self.prepare_indexed_tree_instance(key, arguments)?;
+        let ScalarItem::Function(function) = &prepared.project.modules[0].items[0] else { unreachable!() };
+        let error = || format!("could not prove exact instantiated checked projected result in {}", function.name);
+        let ScalarType::Callable { parameters, outputs } = &function.signature else { return Err(error()); };
+        let [output] = outputs.outputs.as_slice() else { return Err(error()); };
+        let ScalarType::CheckedReference { inner, mutability: super::ScalarReferenceMutability::Shared } = &output.ty
+            else { return Err(error()); };
+        if function.body.unsafe_context || !reference::aggregate::ordinary_value(inner)
+            || !parameters.iter().all(reference::aggregate::ordinary_value) || !results.errors().is_empty()
+        { return Err(error()); }
+        let sites = prepared.calls.function_body(0, 0, None).ok_or_else(error)?;
+        if sites.has_declared_unsafe_calls() { return Err(error()); }
+        let mut root = sites.structure.blocks.get(sites.structure.root.0).ok_or_else(error)?.final_outputs();
+        let returned = root.next().filter(|output| output.output == 0).ok_or_else(error)?;
+        if root.next().is_some() { return Err(error()); }
+        let query = results.projected_array_extents(0, 0, None).ok_or_else(error)?;
+        let plan = if let Some((_, _, _, field)) = query.checked_returned_backing(returned.expression) {
+            projected_fields(&prepared.project, field)
+                .and_then(|lanes| query.closed_checked_returned_owner(&lanes, returned.expression))
+        } else { query.closed_indexed_checked_alternatives(&prepared.project, returned.expression, inner) }.ok_or_else(error)?;
+        let nominal: BTreeSet<&ScalarStructId> = plan.elements.keys().map(|field| &field.structure)
+            .chain(plan.indexed_installs.values().flat_map(|install| std::iter::once(&install.field.structure)
+                .chain(match &install.element { ScalarType::Struct(id) => Some(id), _ => None }))).collect();
+        let layout = |project: &ScalarProject, id: &ScalarStructId| project.modules.iter()
+            .find(|module| module.source == id.source).and_then(|module| module.layouts.aggregate(id)).cloned();
+        if nominal.into_iter().any(|id| !layout(&self.prepared.project, id).is_some_and(|expected|
+            layout(&prepared.project, id) == Some(expected)))
+        { return Err(error()); }
+        drop(root);
+        let mut body = crate::scalar::ClosedBody::default();
+        body.projected_checked_return = Some(plan);
+        Ok(CheckedConcreteBody { prepared, results, plan: body })
     }
 
     fn prepare_concrete_tree_producer(
@@ -1179,6 +1232,8 @@ fn analyze_scalar_build_mode(
         concrete_runtime_writers: BTreeMap::new(),
         concrete_tree_receivers: BTreeMap::new(),
         concrete_tree_producers: BTreeMap::new(),
+        concrete_checked_producers: BTreeMap::new(),
+        generic_checked_receivers: Vec::new(),
         diagnostics,
     };
     if projected_owners && prepared.checked_access.is_some() && validation.diagnostics.is_empty() {
@@ -1192,6 +1247,24 @@ fn analyze_scalar_build_mode(
                 checked.push((arguments, body));
             }
             if !checked.is_empty() { validation.concrete_tree_producers.insert(key, checked); }
+        }
+    }
+    if projected_owners && prepared.checked_access.is_some() && validation.diagnostics.is_empty() {
+        let cohorts = validation.results.checked_projected_generic_cohorts(&prepared.project, &prepared.calls).unwrap_or_default();
+        for (key, cohort) in cohorts {
+            let Some(qualified) = cohort.instances.into_iter().map(|arguments| {
+                let concrete = validation.prepare_concrete_projected_checked_producer(key, &arguments).ok()?;
+                Some((arguments.iter().map(scalar_type_identity).collect::<Vec<_>>(), concrete))
+            }).collect::<Option<HashMap<_, _>>>() else { continue; };
+            let Some(receivers) = cohort.receivers.into_iter().map(|(body, call, (binding, candidate), arguments)| {
+                let typed = qualified.get(&arguments.iter().map(scalar_type_identity).collect::<Vec<_>>())?;
+                let optional = typed.plan.projected_checked_return.as_ref()
+                    .and_then(|plan| plan.checked_indexed_alternatives.as_ref())
+                    .is_some_and(|choice| !choice.nulls.is_empty());
+                (!optional || candidate).then_some((body, call, (binding, optional)))
+            }).collect::<Option<Vec<_>>>() else { continue; };
+            validation.generic_checked_receivers.extend(receivers);
+            validation.concrete_checked_producers.insert(key, qualified);
         }
     }
     let shapes = validation.concrete_tree_producers.iter().map(|(&key, instances)| (key,

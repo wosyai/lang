@@ -1566,6 +1566,7 @@ fn emit_project_llvm<'a>(
     let mut concrete_runtime_writers = BTreeMap::new();
     let mut concrete_tree_receivers = BTreeMap::new();
     let mut concrete_tree_producers = BTreeMap::new();
+    let mut concrete_checked_producers = BTreeMap::new();
     for (&ordinal, rows) in prepared_specializations.iter().chain(&overload_reservations) {
         for specialization in rows.values() {
             let key = (ordinal, specialization.item_ordinal, specialization.arm_index);
@@ -1595,6 +1596,16 @@ fn emit_project_llvm<'a>(
                     || concrete_tree_receivers.contains_key(&specialization.name)
                 { return Err("concrete indexed tree producer conflicts with its exact reserved signature".into()); }
                 concrete_tree_producers.insert(specialization.name.clone(), producer);
+            }
+            if let Some(producer) = project_build.map_or(Ok(None), |build|
+                build.concrete_projected_checked_producer(key, &specialization.substitutions))?
+            {
+                if producer.function().signature != specialization.function.signature
+                    || concrete_runtime_writers.contains_key(&specialization.name)
+                    || concrete_tree_receivers.contains_key(&specialization.name)
+                    || concrete_tree_producers.contains_key(&specialization.name)
+                { return Err("concrete checked result conflicts with its exact reserved signature".into()); }
+                concrete_checked_producers.insert(specialization.name.clone(), producer);
             }
         }
     }
@@ -1694,8 +1705,12 @@ fn emit_project_llvm<'a>(
                 substitutions,
             } = specialization;
             if !substitutions.is_empty() { concrete_types.insert(name.clone(), substitutions); }
-            let cfg = require_cfg(module_ordinal, item_ordinal, arm_index, template)?;
+            let cfg = match concrete_checked_producers.get(&name) {
+                Some(producer) => producer.cfg(),
+                None => require_cfg(module_ordinal, item_ordinal, arm_index, template)?,
+            };
             let plan = concrete_runtime_writers.get(&name).map(|writer| writer.plan())
+                .or_else(|| concrete_checked_producers.get(&name).map(|producer| producer.plan()))
                 .or_else(|| concrete_tree_producers.get(&name).map(|producer| producer.plan()))
                 .or_else(|| aggregates.body(module_ordinal, item_ordinal, arm_index));
             let value = module.add_function(
@@ -1933,6 +1948,7 @@ fn emit_project_llvm<'a>(
     let mut checked_specializations = BTreeMap::new();
     if let Some(build) = project_build {
         for (_, source_module, function, cfg, name, _, _) in project_specializations.iter().chain(&project_overloads) {
+            if concrete_checked_producers.contains_key(name) { continue; }
             if let Some(prepared) = concrete_types.get(name).and_then(|types|
                 crate::scalar::anonymous_callable::prepare_projected_specialization(
                     source_module, function, types, build.prepared().checked_access()?, build, cfg, &resolve_specialization,
@@ -1987,6 +2003,18 @@ fn emit_project_llvm<'a>(
                 true, Some(writer.plan()), None, &context, &builder, &functions,
                 &call_targets, &signatures, &runtime_array_results, &dynamic_owner_outputs,
                 writer.function(), writer.cfg(), Some(&nodes), &initializer_symbols,
+                source_module, &modules, &globals, &names, &names.scopes[ordered_positions[ordinal]],
+                name, &module, &all_structs, &layouts, target_layout, Default::default(),
+            )?;
+            continue;
+        }
+        if let Some(producer) = concrete_checked_producers.get(name) {
+            let nodes = producer.nodes()?;
+            let ownership = producer.plan().projected_checked_return.clone().ok_or("exact concrete checked result receipt missing")?;
+            emit_project_function(
+                true, Some(producer.plan()), Some(ownership), &context, &builder, &functions,
+                &call_targets, &signatures, &runtime_array_results, &dynamic_owner_outputs,
+                producer.function(), producer.cfg(), Some(&nodes), &initializer_symbols,
                 source_module, &modules, &globals, &names, &names.scopes[ordered_positions[ordinal]],
                 name, &module, &all_structs, &layouts, target_layout, Default::default(),
             )?;
