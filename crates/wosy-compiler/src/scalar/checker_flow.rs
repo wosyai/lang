@@ -8905,7 +8905,7 @@ pub(super) fn single_lexical_requirement(
 }
 
 #[cfg(feature = "internal-checker")]
-fn radix_lexical_operands(
+fn compound_lexical_operands(
     tree: &super::reference::CheckerOrdinaryBoolean, roots: &IntegerRoots<'_>,
 ) -> Option<Vec<[usize; 2]>> {
     use super::reference::CheckerOrdinaryBoolean as B;
@@ -8959,6 +8959,41 @@ fn radix_lexical_representatives(
         }
     }
     Some(IntegerInputs(scoped))
+}
+
+// On Require only, a pure tree over one unchanged lexical pair has
+// exactly three categories. The ordinary ordered checker can use one real
+// representative per category and preserve each original short circuit.
+// No branch continuation or subsequent output state receives that sample.
+#[cfg(feature = "internal-checker")]
+fn terminal_pair_order_representatives(
+    before: &IntegerInputs, [left, right]: [usize; 2], work: &mut usize,
+) -> Option<IntegerInputs> {
+    let mut representatives = Vec::new();
+    for row in &before.0 {
+        for operator in [BinaryOperator::Less, BinaryOperator::Equal, BinaryOperator::Greater] {
+            let relation = IntegerRelation::from_operator(&operator)?;
+            IntegerInputs::visit_ordinary_atom::<true>(
+                row, &OrdinaryIntegerAtom::Lexical([left, right], relation),
+                [false, true], work, &mut |value, _, work| {
+                    if matches!(value, Cow::Borrowed(_)) {
+                        charge_call_work(work, value.len().saturating_add(1))?;
+                    }
+                    representatives.push(value.into_owned());
+                    Some(true)
+                },
+            )?;
+        }
+    }
+    Some(IntegerInputs(representatives))
+}
+
+#[cfg(feature = "internal-checker")]
+fn same_terminal_lexical_pair(operands: &[[usize; 2]]) -> Option<[usize; 2]> {
+    let &[left, right] = operands.iter().find(|[left, right]| left != right)?;
+    operands.iter().all(|&[first, second]|
+        first == second || (first == left && second == right) || (first == right && second == left))
+        .then_some([left, right])
 }
 
 #[cfg(feature = "internal-checker")]
@@ -9017,11 +9052,20 @@ fn project_callable_compound_directive<'a>(
                 [failed, IntegerInputs::default()]
             } else {
                 let representatives;
-                let domain = if require && carries_radix {
-                    if let Some(operands) = radix_lexical_operands(tree, roots) {
-                        representatives = radix_lexical_representatives(&before, &operands, &mut work)?;
-                        &representatives
-                    } else { &before }
+                let domain = if require {
+                    match compound_lexical_operands(tree, roots) {
+                        Some(operands) if carries_radix => {
+                            representatives = radix_lexical_representatives(&before, &operands, &mut work)?;
+                            &representatives
+                        }
+                        Some(operands) => {
+                            if let Some(axes) = same_terminal_lexical_pair(&operands) {
+                                representatives = terminal_pair_order_representatives(&before, axes, &mut work)?;
+                                &representatives
+                            } else { &before }
+                        }
+                        None => &before,
+                    }
                 } else { &before };
                 domain.ordinary_boolean(tree, roots, [require, !require],
                     &mut work, Some((calls, *condition, tracker)))?
@@ -9576,7 +9620,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                                     continue;
                                 }
                             }
-                            if radix_lexical_operands(tree, roots).is_some_and(|operands| path.0.iter()
+                            if compound_lexical_operands(tree, roots).is_some_and(|operands| path.0.iter()
                                 .all(|row| !row.has_closed_radix()
                                     || operands.iter().all(|axes| radix_order_endpoints(row, *axes).is_some())))
                             {

@@ -2831,3 +2831,53 @@ fn unsigned_radix_lexical_requirements_keep_full_width_native_keys_exact() {
         prove("u128", &region, "key < quotient && quotient < residue", &[first]);
     }
 }
+
+#[test]
+fn pure_terminal_pairs_keep_all_order_paths_without_materializing_the_domain() {
+    use wosy_compiler::{
+        derive_scalar_declarations_from_cst, parse_source, prepare_loaded_scalar_ordered_local_proof_contexts,
+        ScalarCheckerScope, ScalarPreparationInputs, ScalarTargetLayout,
+    };
+    let owner = wosy_syntax::SourceIdentity::new(
+        "local".into(), "app".into(), "src/main.w".into(), "full-width-terminal-pair".into());
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        for (ty, smallest) in [("u128", "0".to_owned()), ("i128", i128::MIN.to_string())] {
+            let verify = |claim: &str| {
+                let text = format!(r#"%%start
+                    f32({ty}, {ty}) query = fn(left, right) {{
+                        core.require({claim}, {{.stdout="";.stderr="exact relational continuation";.code=65;.files=[];}});
+                        1.0
+                    }};
+                %%end"#);
+                let prepare = || {
+                    let parsed = parse_source(owner.clone(), text.clone(), &[]);
+                    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+                    prepare_loaded_scalar_ordered_local_proof_contexts(
+                        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
+                        [], vec![owner.clone()], ScalarPreparationInputs { target_layout },
+                        ScalarCheckerScope::CurrentPackage, Vec::new(),
+                    ).unwrap()
+                };
+                let first = prepare().run_private_authored_root(std::num::NonZeroUsize::MIN)
+                    .unwrap_or_else(|err| panic!("{ty} {claim}: {err:?}")).0;
+                let all = prepare().run().unwrap_or_else(|err| panic!("{ty} {claim}: {err:?}"));
+                assert!(first.active && all.active);
+                assert_eq!(first.directives, all.directives[..all.directives.len().min(1)]);
+                for diagnostic in &all.directives {
+                    assert_eq!(&text[diagnostic.condition.start as usize..diagnostic.condition.end as usize], claim);
+                }
+                all.directives
+            };
+            let covered = verify("left < right || right == left || right < left");
+            assert!(covered.is_empty());
+            let equal = verify("left < right || right < left");
+            let [failed] = equal.as_slice() else { panic!("only equality can refute"); };
+            for axis in [0, 1] {
+                assert!(failed.witness.intervals_at(0, axis).unwrap().map(|(lo, hi)| (lo.to_string(), hi.to_string()))
+                    .eq([(smallest.clone(), smallest.clone())]));
+            }
+            assert_eq!(verify("left < right && right <= left").len(), 2,
+                "short-circuit and evaluated-RHS failures remain separate structural paths");
+        }
+    }
+}
