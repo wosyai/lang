@@ -157,33 +157,65 @@ impl Plan {
             (1u64<<31,0x7f7f_ffff)
         } else {(1u64<<63,0x7fef_ffff_ffff_ffff)};
         let extent=Range {low:sign-largest,high:sign+largest};
-        let operand=|mut at| {
-            let mut negated=false;
-            loop {
-                if st.checked_types.expressions.get(&at)!=Some(ty) {return None;}
+        let identities=if *ty==ScalarType::F32 {&st.projected_f32_locals} else {&st.observed_f64_locals};
+        let mut locals=HashMap::new();
+        for (ordinal,block) in st.blocks.iter().enumerate() {
+            for item in &block.items {
+                let BlockItemKind::Binding(binding)=&item.kind else {continue;};
+                let [receiver]=binding.receivers() else {return None;};
+                let BindingInitialization::Outputs(outputs)=&binding.initialization else {return None;};
+                if &receiver.ty!=ty || receiver.contextual_storage.is_some() || !outputs.secondary.is_empty() {
+                    return None;
+                }
+                let id=identities.get(&(BlockOrdinal(ordinal),item.position))?;
+                if id.kind!=super::super::ReferenceBindingKind::Declared || id.declaration_span!=receiver.span
+                    || id.block_span!=block.span || locals.insert(id,outputs.primary).is_some() {return None;}
+            }
+        }
+        let flip=|value:Operand| match value {
+            Operand::Axis(axis,negative)=>Operand::Axis(axis,!negative),
+            Operand::Fixed(key)=>Operand::Fixed(if key<sign {sign+(sign-key)} else {sign-(key-sign)}),
+        };
+        let mut sources=HashMap::new();
+        let mut operand=|mut at| {
+            let mut trail:Vec<(OccurrenceOrdinal,bool)>=Vec::new();
+            let mut visited=HashSet::new();
+            let mut value=loop {
+                if let Some(&ready)=sources.get(&at) {break ready;}
+                if !visited.insert(at) || st.checked_types.expressions.get(&at)!=Some(ty) {return None;}
                 if let Some(&next)=if *ty==ScalarType::F32 {
                     st.observed_f32_negations.get(&at)
                 } else {st.observed_f64_negations.get(&at)} {
-                    negated=!negated;
+                    trail.push((at,true));
                     at=next;
                     continue;
                 }
-                break;
+                if let Some(PlainNameIdentity::Lexical(id))=body.prepared_plain_name(at) {
+                    if id==first { break Operand::Axis(0,false); }
+                    if Some(id)==second { break Operand::Axis(1,false); }
+                    let &initializer=locals.get(id)?;
+                    trail.push((at,false));
+                    at=initializer;
+                    continue;
+                }
+                let bits=if *ty==ScalarType::F32 {
+                    u64::from(*st.projected_f32_literals.get(&at)?)
+                } else {*st.observed_f64_literals.get(&at)?};
+                let magnitude=bits & !sign;
+                if magnitude>largest {return None;}
+                break Operand::Fixed(if bits&sign!=0 {sign-magnitude} else {sign+magnitude});
+            };
+            sources.insert(at,value);
+            for (source,negation) in trail.into_iter().rev() {
+                if negation {value=flip(value);}
+                sources.insert(source,value);
             }
-            match body.prepared_plain_name(at) {
-                Some(PlainNameIdentity::Lexical(id)) if id==first=>return Some(Operand::Axis(0,negated)),
-                Some(PlainNameIdentity::Lexical(id)) if Some(id)==second=>return Some(Operand::Axis(1,negated)),
-                _=>{}
-            }
-            let bits=if *ty==ScalarType::F32 {
-                u64::from(*st.projected_f32_literals.get(&at)?)
-            } else {*st.observed_f64_literals.get(&at)?};
-            let magnitude=bits & !sign;
-            if magnitude>largest {return None;}
-            let negative=bits&sign!=0;
-            Some(Operand::Fixed(if negative^negated {sign-magnitude} else {sign+magnitude}))
+            Some(value)
         };
-        let atom=|at| {
+        // Every skipped binding is a total value-only operation, including
+        // a declaration outside the active branch or not used by a require.
+        for &initializer in locals.values() { operand(initializer)?; }
+        let mut atom=|at| {
             use Operand::{Axis,Fixed};
             if let Some(&known)=st.observed_bool_literals.get(&at) {
                 return Some(Predicate::Pair(if known {ALL} else {0}));
@@ -233,7 +265,7 @@ impl Plan {
         let mut collected=0usize;
         let blocks=st.blocks.iter().map(|block| {
             if block.unsafe_context {return None;}
-            block.items.iter().map(|item| {
+            block.items.iter().filter(|item| !matches!(item.kind,BlockItemKind::Binding(_))).map(|item| {
                 let BlockItemKind::Evaluation {expression}=&item.kind else {return None;};
                 let at=*expression;
                 if let Some(directive)=st.checker_directives.get(&at) {

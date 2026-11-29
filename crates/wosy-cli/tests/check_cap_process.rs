@@ -3372,3 +3372,39 @@ fn finite_float_reflection_keeps_original_and_negated_pair_order_correlated() {
         }
     }
 }
+
+#[test]
+fn finite_float_lexical_aliases_preserve_original_binding_identity_across_branches() {
+    for layout in ["native","wasm-wasip1"] {
+        for ty in ["f32","f64"] {
+            let original=r#"%%start
+                unit(TYPE,TYPE) compare=fn(a,b){
+                    TYPE origin=a;
+                    TYPE opposite=-b;
+                    TYPE duplicate=opposite;
+                    TYPE z=-0.0;
+                    if (origin<=b && origin<=duplicate && origin>=z) {
+                        TYPE scoped=-origin;
+                        core.require(scoped==0.0 && duplicate==z,
+                            {.stdout="Z";.stderr="[scoped-alias]";.code=105;.files=[];});
+                    } else {
+                        TYPE scoped=-duplicate;
+                        core.require(scoped==b,{.stdout="R";.stderr="[scope-return]";.code=106;.files=[];});
+                    };
+                    core.require(origin==a,{.stdout="A";.stderr="[outer-alias]";.code=107;.files=[];});
+                };
+            %%end"#.replace("TYPE",ty);
+            for manifest in ["",OPAQUE_CHECK_BUILDER] {
+                let fixture=Fixture::new();
+                for flags in [&["--declared-package"][..],&["--declared-package","--all-errors"][..]] {
+                    fixture.package("",layout,"dev",manifest,&original);
+                    assert_terminal(&fixture.run(flags),0,b"",b"");
+                    fixture.package("",layout,"dev",manifest,&original.replace("duplicate==z","duplicate>z"));
+                    assert_terminal(&fixture.run(flags),105,b"Z",b"[scoped-alias]");
+                    fixture.package("",layout,"dev",manifest,&original.replace("scoped==b","scoped!=b"));
+                    assert_terminal(&fixture.run(flags),106,b"R",b"[scope-return]");
+                }
+            }
+        }
+    }
+}

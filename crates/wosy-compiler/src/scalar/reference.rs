@@ -6545,6 +6545,8 @@ pub(super) struct OccurrenceStructure {
     #[cfg(feature = "internal-checker")]
     pub(super) projected_f32_locals: HashMap<(BlockOrdinal, usize), ReferenceBindingId>,
     #[cfg(feature = "internal-checker")]
+    pub(super) observed_f64_locals: HashMap<(BlockOrdinal, usize), ReferenceBindingId>,
+    #[cfg(feature = "internal-checker")]
     pub(super) projected_struct_literals: HashMap<OccurrenceOrdinal, usize>,
     #[cfg(feature = "internal-checker")]
     pub(super) prepared_callable_value_uses: HashMap<OccurrenceOrdinal, PreparedCallableValue>,
@@ -6792,6 +6794,8 @@ impl OccurrenceStructure {
             projected_integer_locals: HashMap::new(),
             #[cfg(feature = "internal-checker")]
             projected_f32_locals: HashMap::new(),
+            #[cfg(feature = "internal-checker")]
+            observed_f64_locals: HashMap::new(),
             #[cfg(feature = "internal-checker")]
             projected_struct_literals: HashMap::new(),
             #[cfg(feature = "internal-checker")]
@@ -10592,11 +10596,14 @@ impl StructuralWalker<'_, '_> {
                                 .is_some_and(|(left,_,right)| [left,right].iter()
                                     .any(|operand| self.structure.prepared_exact_integer_binary(**operand).is_some()));
                     }
-                    if binding.receivers.len() == 1 && receiver.ty == ScalarType::F32 && outputs.secondary.is_empty()
-                        && self.structure.checked_types.expressions.get(&outputs.primary) == Some(&ScalarType::F32) {
+                    if binding.receivers.len() == 1 && matches!(receiver.ty,ScalarType::F32|ScalarType::F64)
+                        && outputs.secondary.is_empty() && receiver.contextual_storage.is_none()
+                        && self.structure.checked_types.expressions.get(&outputs.primary) == Some(&receiver.ty) {
                         let resolver = callable.target_resolver;
-                        self.structure.projected_f32_locals.insert((position.block, position.item),
-                            lexical.reference_id(resolver.source, resolver.function_span));
+                        let binding=lexical.reference_id(resolver.source,resolver.function_span);
+                        let target=if receiver.ty==ScalarType::F32 {&mut self.structure.projected_f32_locals}
+                            else {&mut self.structure.observed_f64_locals};
+                        target.insert((position.block,position.item),binding);
                     }
                     if binding.receivers.len() == 1 && receiver.ty == ScalarType::Bool && outputs.secondary.is_empty()
                         && self.structure.checker_module_integer_comparisons.contains_key(&outputs.primary) {
