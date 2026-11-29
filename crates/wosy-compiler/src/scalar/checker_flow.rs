@@ -8525,6 +8525,21 @@ fn partition_snapshot_disjunction(
 }
 
 #[cfg(feature = "internal-checker")]
+pub(super) fn single_lexical_requirement(
+    mut input: &super::reference::CheckerOrdinaryBoolean,
+) -> Option<(&super::reference::CheckerOrdinaryIntegerComparison, IntegerRelation)> {
+    use super::reference::CheckerOrdinaryBoolean as B;
+    let mut negated = false;
+    while let B::Not(inner) = input {
+        negated = !negated;
+        input = inner;
+    }
+    let B::Lexical(comparison) = input else { return None; };
+    let relation = if negated { comparison.relation.complement() } else { comparison.relation };
+    Some((comparison, relation))
+}
+
+#[cfg(feature = "internal-checker")]
 fn project_callable_compound_directive<'a>(
     calls: &'a FunctionCallSites, roots: &mut IntegerRoots<'a>, path: &mut IntegerInputs,
     site: OccurrenceOrdinal, tree: Option<&super::reference::CheckerOrdinaryBoolean>,
@@ -8546,8 +8561,35 @@ fn project_callable_compound_directive<'a>(
             let OccurrenceNode::Expression(condition) = calls.structure.edges.get(&(
                 OccurrenceParent::Expression(site), OccurrenceEdge::CallArgument(0),
             ))? else { return None; };
-            before.ordinary_boolean(tree, roots, [require, !require],
-                &mut work, Some((calls, *condition, tracker)))?
+            if let Some((comparison, relation)) = single_lexical_requirement(tree) {
+                if !require || carries_radix { return None; }
+                let [left, right] = prepared_comparison_axes(roots, comparison)?;
+                let atom = OrdinaryIntegerAtom::Lexical([left, right], relation);
+                let span = calls.occurrences.get(condition.0)?.span;
+                if calls.structure.checker_directives.get(&site)?.condition != span { return None; }
+                let mut failed = IntegerInputs::default();
+                for row in &before.0 {
+                    // A Require only asks for the first real false witness
+                    // for this structural path. Do not split its accepted
+                    // domain into materialized row rectangles.
+                    if IntegerInputs::visit_ordinary_atom::<true>(row, &atom, [true, false], &mut work,
+                        &mut |row, _, work| {
+                            if matches!(row, Cow::Borrowed(_)) { charge_call_work(work, row.len().saturating_add(1))?; }
+                            failed.0.push(row.into_owned());
+                            Some(true)
+                        })?
+                    {
+                        break;
+                    }
+                }
+                tracker.borrow().work.set(work);
+                tracker.borrow_mut().append_rows(&mut failed, span, false)?;
+                work = tracker.borrow().work.get();
+                [failed, IntegerInputs::default()]
+            } else {
+                before.ordinary_boolean(tree, roots, [require, !require],
+                    &mut work, Some((calls, *condition, tracker)))?
+            }
         } else {
             if require || !roots.allow_snapshot_history { return None; }
             let predicate = calls.structure.checker_directives.get(&site)?.predicate.as_ref()?;
@@ -9152,6 +9194,24 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                             roots.after_startup_candidate()?;
                         }
                         continue;
+                    }
+                    #[cfg(feature = "internal-checker")]
+                    if COLLECT && authored_return.discards_closed_float_output()
+                        && roots.callable_history.is_some() && directive.operation == CheckerOperation::Require
+                    {
+                        if let Some(comparison) = structure.checker_ordinary_integer_comparisons.get(&expression) {
+                            let tree = super::reference::CheckerOrdinaryBoolean::Lexical(comparison.clone());
+                            project_callable_compound_directive(calls, roots, &mut path, expression,
+                                Some(&tree), directive.operation, failures)?;
+                            continue;
+                        }
+                        if let Some(tree) = structure.checker_ordinary_booleans.get(&expression)
+                            .filter(|tree| single_lexical_requirement(tree).is_some())
+                        {
+                            project_callable_compound_directive(calls, roots, &mut path, expression,
+                                Some(tree), directive.operation, failures)?;
+                            continue;
+                        }
                     }
                     #[cfg(feature = "internal-checker")]
                     if COLLECT && roots.ordinary_comparison_work.is_some()

@@ -1480,3 +1480,87 @@ fn check_cap_process_keeps_required_paths_before_exact_finite_float_tails() {
         }
     }
 }
+
+#[test]
+fn check_cap_process_walks_wide_typed_relational_require_without_full_partition() {
+    let anchor = 281474976710656u64;
+    let requirement = require("ordered pair", 13, "ordered.txt").replacen("false", "a <= b", 1);
+    let program = format!(r#"%%start
+        f32(u64, u64) threshold = fn(a, b) {{
+            if (a <= {anchor} && b >= {anchor}) {{ {requirement} 1.0 }} else {{ 0.0 }}
+        }};
+    %%end"#);
+    for layout in ["native", "wasm-wasip1"] {
+        let project = Fixture::new();
+        project.package("", layout, "dev", "", &program);
+        let checks = [&["--declared-package"][..], &["--declared-package", "--all-errors"][..]];
+        for flags in checks {
+            assert_terminal(&project.run(flags), 0, b"", b"");
+            assert!(!project.output().exists());
+        }
+        fs::write(project.0.join("src/main.w"), program.replace("a <= b", "a < b")).unwrap();
+        for flags in checks {
+            assert_terminal(&project.run(flags), 13, b"ordered pair", b"[ordered pair]");
+            assert_eq!(fs::read(project.output().join("ordered.txt")).unwrap(), b"ordered pair");
+            project.clear();
+        }
+        fs::write(project.0.join("src/main.w"), program.replace("a <= b", "!(a > b)")).unwrap();
+        for flags in checks {
+            assert_terminal(&project.run(flags), 0, b"", b"");
+            assert!(!project.output().exists());
+        }
+        fs::write(project.0.join("src/main.w"), program.replace("a <= b", "!(a >= b)")).unwrap();
+        for flags in checks {
+            assert_terminal(&project.run(flags), 13, b"ordered pair", b"[ordered pair]");
+            project.clear();
+        }
+        assert_terminal(&project.run(&["--main-flow-only"]), 0, b"", b"");
+        assert!(!project.output().exists());
+    }
+}
+
+#[test]
+fn dormant_float_relational_requirement_keeps_exact_typed_boundary_witness() {
+    use wosy_compiler::{
+        derive_scalar_declarations_from_cst, parse_source, prepare_loaded_scalar_ordered_local_proof_contexts,
+        ScalarCheckerScope, ScalarPreparationInputs, ScalarTargetLayout,
+    };
+    let owner = wosy_syntax::SourceIdentity::new("local".into(), "demo".into(), "src/main.w".into(),
+        "dormant-relational-wide".into());
+    let edge = 281474976710656u64;
+    let edge_text = edge.to_string();
+    const OUTPUT: &str = r#"{ .stdout = ""; .stderr = "unexpected state"; .code = 1; .files = []; }"#;
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        for (claim, expected) in [("a <= b", false), ("!(a > b)", false), ("a < b", true), ("!(a >= b)", true)] {
+            let text = format!(r#"%%start
+                f32(u64, u64) threshold = fn(a, b) {{
+                    if (a <= {edge} && b >= {edge}) {{
+                        core.require({claim}, {OUTPUT}); 1.0
+                    }} else {{ 0.0 }}
+                }};
+            %%end"#);
+            let prepare = || {
+                let parsed = parse_source(owner.clone(), text.clone(), &[]);
+                assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+                prepare_loaded_scalar_ordered_local_proof_contexts(
+                    vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
+                    [], vec![owner.clone()], ScalarPreparationInputs { target_layout: layout },
+                    ScalarCheckerScope::CurrentPackage, Vec::new(),
+                ).unwrap()
+            };
+            let capped = prepare().run_private_authored_root(std::num::NonZeroUsize::MIN).unwrap().0;
+            let full = prepare().run().unwrap();
+            assert!(capped.active && full.active);
+            assert_eq!(capped.directives, full.directives);
+            assert_eq!(full.directives.len(), usize::from(expected));
+            if let [failure] = full.directives.as_slice() {
+                assert_eq!(failure.witness.row_count(), 1);
+                for axis in 0..2 {
+                    assert!(failure.witness.intervals_at(0, axis).unwrap()
+                        .map(|(lo, hi)| (lo.to_string(), hi.to_string()))
+                        .eq([(edge_text.clone(), edge_text.clone())]));
+                }
+            }
+        }
+    }
+}
