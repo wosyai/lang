@@ -1440,7 +1440,7 @@ fn scalar_type_equal(left: &ScalarType, right: &ScalarType) -> bool {
     }
 }
 
-fn substitute_type(ty: &ScalarType, substitutions: &BTreeMap<String, ScalarType>) -> ScalarType {
+pub(crate) fn substitute_type(ty: &ScalarType, substitutions: &BTreeMap<String, ScalarType>) -> ScalarType {
     match ty {
         ScalarType::Named { name, .. } => substitutions
             .get(name)
@@ -1462,6 +1462,10 @@ fn substitute_type(ty: &ScalarType, substitutions: &BTreeMap<String, ScalarType>
             element: Box::new(substitute_type(element, substitutions)),
             length: *length,
             length_span: *length_span,
+            span: *span,
+        },
+        ScalarType::RuntimeArray { element, span } => ScalarType::RuntimeArray {
+            element: Box::new(substitute_type(element, substitutions)),
             span: *span,
         },
         ScalarType::Callable {
@@ -1552,6 +1556,10 @@ fn infer_overload_substitutions(
         ) if pattern_length == actual_length => {
             infer_overload_substitutions(pattern_element, actual_element, parameters, substitutions)
         }
+        (
+            ScalarType::RuntimeArray { element: pattern, .. },
+            ScalarType::RuntimeArray { element: actual, .. },
+        ) => infer_overload_substitutions(pattern, actual, parameters, substitutions),
         (
             ScalarType::Callable {
                 outputs: pattern_outputs,
@@ -3917,7 +3925,7 @@ fn derive_type(node: &CstNode) -> ScalarType {
     }
     if !matches!(ty, ScalarType::Callable { .. }) {
         let erased_suffixes = node.text().to_string().match_indices("[]").count();
-        for _ in runtime_array_depth(&ty)..erased_suffixes {
+        for _ in runtime_array_suffix_count(&ty)..erased_suffixes {
             ty = ScalarType::RuntimeArray {
                 element: Box::new(ty),
                 span: wosy_syntax::byte_span(node),
@@ -3927,9 +3935,18 @@ fn derive_type(node: &CstNode) -> ScalarType {
     ty
 }
 
-fn runtime_array_depth(ty: &ScalarType) -> usize {
+fn runtime_array_suffix_count(ty: &ScalarType) -> usize {
     match ty {
-        ScalarType::RuntimeArray { element, .. } => 1 + runtime_array_depth(element),
+        ScalarType::RuntimeArray { element, .. } => 1 + runtime_array_suffix_count(element),
+        ScalarType::RawPointer(inner)
+        | ScalarType::CheckedReference { inner, .. }
+        | ScalarType::Array { element: inner, .. } => runtime_array_suffix_count(inner),
+        ScalarType::Callable { outputs, parameters } => outputs
+            .outputs
+            .iter()
+            .map(|output| runtime_array_suffix_count(&output.ty))
+            .chain(parameters.iter().map(runtime_array_suffix_count))
+            .sum(),
         _ => 0,
     }
 }

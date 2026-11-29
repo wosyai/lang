@@ -9678,3 +9678,37 @@ Packet() packet = fn { { .data = null; } };
         assert!(result.unwrap_err().contains("supported fixed inline data layout"));
     }
 }
+
+#[test]
+fn ordinary_generic_runtime_array_references_keep_concrete_argument_type() {
+    let text = "%%start
+generic T;
+*(T[])(*(T[])) forward = fn(values) { values };
+unit(u64) run = fn(count) {
+    u8[count] bytes;
+    u64[count] words;
+    *(u8[]) first = forward<u8>(&bytes);
+    *(u64[]) second = forward<u64>(&words);
+    first;
+    second;
+};
+run(4);
+%%end";
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, layout);
+        let checked = analyze_scalar_build(&prepared);
+        assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
+        let ir = emit_scalar_build_project_llvm(&checked).unwrap().to_text();
+        let ty = if layout == ScalarTargetLayout::WASM32 { "i32" } else { "i64" };
+        assert_eq!(ir.matches(&format!("define {ty} @wosy_generic__")).count(), 2, "{ir}");
+        assert_eq!(ir.matches(&format!("call {ty} @wosy_generic__")).count(), 2, "{ir}");
+        let incompatible = text.replace("forward<u64>(&words)", "forward<u8>(&words)");
+        let source = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
+        let parsed = parse_source(source.clone(), incompatible, &[]);
+        let result = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
+            vec![source], ScalarPreparationInputs { target_layout: layout },
+        );
+        assert!(result.err().is_some_and(|r| r.diagnostics.iter().any(|d| d.code == "B0003")));
+    }
+}
