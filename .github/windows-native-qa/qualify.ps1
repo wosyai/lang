@@ -1,4 +1,4 @@
-# Windows hosted ephemeral Actions only. Deliberately no Wosy builds or Git test.
+# Windows hosted ephemeral Actions only. Exact private CLI and local Git.
 $ErrorActionPreference='Stop'
 function Mark([string]$Message) {
     Write-Host ("{0:O} {1}" -f [DateTime]::UtcNow,$Message)
@@ -49,7 +49,7 @@ function Invoke-Stage([string]$Name,[string]$Application,[string[]]$Arguments,[i
         }
         if ($OutputLimit -and (Test-Path -LiteralPath $ProgressPath) -and (Get-Item -LiteralPath $ProgressPath).Length -gt $OutputLimit) { throw "Output byte limit exceeded: $Name" }
         if ($process.ExitCode) {
-            if ($Name -eq 'WindowsInitHandleCanary') { Mark $out.Result.Trim() }
+            if ($Name -eq 'WindowsOwnedLocalCli') { Mark $out.Result.Trim() }
             throw "$Name returned $($process.ExitCode): $($err.Result.Trim())"
         }
         Mark "PASS $Name elapsed_s=$([math]::Round($clock.Elapsed.TotalSeconds,2))"
@@ -187,58 +187,30 @@ try {
     if (!(Test-Path -LiteralPath (Join-Path $resource 'include') -PathType Container)) { throw 'Clang resource headers missing' }
     [void](Invoke-Stage ClangVersion $clang @('--version') 30)
     Mark 'PASS official LLVM Windows archive and exact ephemeral static dependency preflight'
-    if (!$env:WOSY_WINDOWS_QUALIFICATION_SOURCE -or !$env:WOSY_WINDOWS_QUALIFICATION_RECIPE) { throw 'Exact Wosy source and live recipe paths required' }
+    if (!$env:WOSY_WINDOWS_QUALIFICATION_SOURCE -or !$env:WOSY_WINDOWS_QUALIFICATION_RECIPE) { throw 'Exact Wosy source and local runner paths required' }
     $source=(Resolve-Path -LiteralPath $env:WOSY_WINDOWS_QUALIFICATION_SOURCE).ProviderPath
     $recipe=(Resolve-Path -LiteralPath $env:WOSY_WINDOWS_QUALIFICATION_RECIPE).ProviderPath
-    $fixtureHash='71e6cab1db30d214333198839537aea2e39a3628536dd102f235ae2cafcac406'
+    $fixtureHash='c8e09aefdcf9cf1d00f3c38af5d6c6085054c35f64066c4a6ccc437a3a3978d8'
     if ((Get-FileHash -LiteralPath $recipe -Algorithm SHA256).Hash -ine $fixtureHash) { throw 'Wrong or altered exact native fixture' }
     $git=(Get-Command git.exe -CommandType Application | Select-Object -First 1).Source
-    $cargo=(Get-Command cargo.exe -CommandType Application | Select-Object -First 1).Source
     $ps51=Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe'
-    $base=Invoke-Stage VerifyBase $git @('rev-parse','HEAD') 15 -WorkingDirectory $source
-    $tree=Invoke-Stage VerifyTree $git @('write-tree') 15 -WorkingDirectory $source
-    if ($base -cne '7dc91bd4cd637c8a3798239d9e2481ccf47d56a4' -or $tree -cne '7504237aae14f5fac23113aabd3e3c3ab004b51d') {
-        throw 'Wrong frozen Wosy base or index'
-    }
-    [void](Invoke-Stage VerifyWorkingFiles $git @('diff','--exit-code') 15 -WorkingDirectory $source)
-    if (Invoke-Stage VerifyNoUnknownFiles $git @('ls-files','--others','--exclude-standard') 15 -WorkingDirectory $source) { throw 'Unexpected untracked source files' }
+    $tree=Invoke-Stage VerifyTree $git @('rev-parse','HEAD^{tree}') 15 -WorkingDirectory $source
+    if ($tree -cne '6acb61ce183fcd7b338b85f52ea4a4ab4d36c9a8') { throw 'Wrong frozen private CLI source tree' }
     $previous=@{}
-    foreach($key in @('PATH','LLVM_SYS_181_PREFIX','CARGO_TARGET_DIR','CARGO_NET_OFFLINE','GIT_ALLOW_PROTOCOL','PSModulePath')) {
+    foreach($key in @('PATH','LLVM_SYS_181_PREFIX','CARGO_NET_OFFLINE','GIT_ALLOW_PROTOCOL','PSModulePath')) {
         $previous[$key]=[Environment]::GetEnvironmentVariable($key,'Process')
     }
     try {
         $env:PATH="$(Join-Path $prefix 'bin');$env:PATH"
         $env:LLVM_SYS_181_PREFIX=$prefix
-        $env:CARGO_TARGET_DIR=Join-Path $root 'wosy-target'
         $env:CARGO_NET_OFFLINE='true'
         $env:GIT_ALLOW_PROTOCOL='file'
-        # A child Windows PowerShell must find its native built-in modules,
-        # not the inherited PowerShell 7 module search path.
-        $ps51Modules=Join-Path (Split-Path -Parent $ps51) 'Modules'
-        if (!(Test-Path -LiteralPath $ps51Modules -PathType Container)) { throw 'Windows PowerShell system modules are missing' }
-        $env:PSModulePath=$ps51Modules
+        $env:PSModulePath=Join-Path (Split-Path -Parent $ps51) 'Modules'
+        if (!(Test-Path -LiteralPath $env:PSModulePath -PathType Container)) { throw 'Windows PowerShell system modules are missing' }
         [void](Invoke-Stage VerifyNativePowerShellUtility $ps51 @('-NoProfile','-NonInteractive','-Command','Import-Module Microsoft.PowerShell.Utility -ErrorAction Stop; Get-Command Get-FileHash, Start-Process -ErrorAction Stop | Out-Null') 30)
-        [Environment]::SetEnvironmentVariable('PSModulePath',$previous['PSModulePath'],'Process')
-        $initTests=Invoke-Stage WindowsInitHandleCanary $cargo @('test','--release','--offline','--locked','-p','wosy-project','--lib','--jobs','2','packages::init::windows::tests::','--','--nocapture','--test-threads=1') 480 -WorkingDirectory $source
-        Mark $initTests
-        if (!$initTests.Contains('4 passed; 0 failed') -or !$initTests.Contains('legacy destination')) { throw 'Native init tests did not report all four exact cases' }
-        $buildArgs=@('build','--release','--offline','--locked','-p','wosy-cli','--jobs','2')
-        $builtCli=Join-Path $env:CARGO_TARGET_DIR 'release/wosy.exe'
-        $defaultCli=Join-Path $root 'wosy-default.exe'
-        $privateCli=Join-Path $root 'wosy-private.exe'
-        [void](Invoke-Stage BuildDefaultWosy $cargo $buildArgs 960 -WorkingDirectory $source)
-        [IO.File]::Copy($builtCli,$defaultCli,$false)
-        [void](Invoke-Stage BuildPrivateWosy $cargo ($buildArgs+@('--features','private-windows-reviewed-https')) 360 -WorkingDirectory $source)
-        [IO.File]::Copy($builtCli,$privateCli,$false)
-        $defaultSha=(Get-FileHash -LiteralPath $defaultCli -Algorithm SHA256).Hash
-        $privateSha=(Get-FileHash -LiteralPath $privateCli -Algorithm SHA256).Hash
-        if ($defaultSha -eq $privateSha) { throw 'Private/default executables unexpectedly identical' }
-        Mark "PASS linked Wosy exact tree=$tree default_sha=$defaultSha private_sha=$privateSha"
-        [Environment]::SetEnvironmentVariable('GIT_ALLOW_PROTOCOL',$previous['GIT_ALLOW_PROTOCOL'],'Process')
-        $env:PSModulePath=$ps51Modules
-        $qa=Invoke-Stage ExactPinnedGitFixture $ps51 @('-NoProfile','-File',$recipe,'-QualifiedExe',$privateCli,'-DefaultExe',$defaultCli,'-QualifiedSha',$privateSha,'-DefaultSha',$defaultSha,'-GitExe',$git) 180
+        $qa=Invoke-Stage WindowsOwnedLocalCli $ps51 @('-NoProfile','-NonInteractive','-File',$recipe,'-Source',$source,'-GitExe',$git) 1620
         Mark $qa
-        if (!$qa.Contains('Windows private reviewed HTTPS exact add/sync/build/run and offline no-op PASS')) { throw 'Qualification receipt missing' }
+        if (!$qa.Contains('Native x64 offline ZIP/install/reinstall/checksum and exact local Git add/sync/update/build/run PASS')) { throw 'Qualification receipt missing' }
     } finally {
         foreach($key in $previous.Keys) { [Environment]::SetEnvironmentVariable($key,$previous[$key],'Process') }
     }

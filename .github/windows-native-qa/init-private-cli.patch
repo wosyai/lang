@@ -1,0 +1,125 @@
+diff --git a/crates/wosy-project/src/packages/init_windows.rs b/crates/wosy-project/src/packages/init_windows.rs
+index c69fb5099065ed6e8f94cc9932b1ca16ea591976..45603eccc25da90692aedf08c13e319797495080 100644
+--- a/crates/wosy-project/src/packages/init_windows.rs
++++ b/crates/wosy-project/src/packages/init_windows.rs
+@@ -215,7 +215,10 @@ pub(super) fn init_windows(root: &Path) -> Result<(), String> {
+ 
+     let name = root.file_name().and_then(|name| name.to_str()).filter(|name| valid_package_name(name))
+         .ok_or("init needs a snake_case project directory name starting with a letter")?;
+-    let held = open_root_with_access(root, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY)
++    let qualified = option_env!("WOSY_PRIVATE_WINDOWS_INIT_ROOT")
++        .map(Path::new).is_some_and(|allowed| allowed.is_absolute() && root == allowed);
++    let access = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY;
++    let held = open_root_with_access(root, access | if qualified { READ_CONTROL } else { 0 })
+         .map_err(|error| format!("cannot access project directory: {error}"))?;
+     for &entry in ROOT_ENTRIES {
+         match child(&held, entry, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_OPEN, 0) {
+@@ -224,6 +227,7 @@ pub(super) fn init_windows(root: &Path) -> Result<(), String> {
+             Err(error) => return Err(format!("cannot inspect {entry}: {error}")),
+         }
+     }
++    if qualified { return init_windows_qualified(&held, name); }
+     let project_root = held;
+     let label = format!(".wosy-init-{}", uuid::Uuid::now_v7());
+     let stage = InitStage::create(&project_root, &label)
+@@ -352,6 +356,100 @@ impl<'a> AuthorizedEmpty<'a> {
+     }
+ }
+ 
++// Compile-time private qualifier; a normal build never chooses this route.
++fn init_windows_qualified(root: &File, name: &str) -> Result<(), String> {
++    use std::collections::BTreeMap;
++    let plan = ScaffoldPlan::memory_only(name);
++    let label = format!(".wosy-init-{}", uuid::Uuid::now_v7());
++    let stage = InitStage::create(root, &label)
++        .map_err(|error| format!("cannot create protected recovery stage: {error}"))?;
++    let mut dirs = BTreeMap::new();
++    let mut files = Vec::new();
++    let mut control_names = Vec::new();
++    let phase = (|| -> io::Result<()> {
++        let root_policy = InitSecurity::read(root)?;
++        let root_id = identity(root)?;
++        // Reference objects are independently inherited under the same parent.
++        // They contain no payload and are removed only by their exact handles.
++        let reference_name = format!(".wosy-init-control-{}", uuid::Uuid::now_v7());
++        let reference = child(root, &reference_name, GENERIC_READ | GENERIC_WRITE | DELETE,
++            0, FILE_CREATE, FILE_DIRECTORY_FILE)?;
++        control_names.push(reference_name);
++        let reference_parent_policy = InitSecurity::read(&reference)?;
++        for directory in ["src", "scripts"] {
++            let final_dir = child(root, directory, GENERIC_READ | GENERIC_WRITE | DELETE,
++                0, FILE_CREATE, FILE_DIRECTORY_FILE)?;
++            // Retain custody immediately, even when the following receipt check fails.
++            dirs.insert(directory, final_dir);
++            let final_dir = &dirs[directory];
++            reference_parent_policy.require_same(&InitSecurity::read(final_dir)?)?;
++        }
++        let mut dir_receipts = vec![(root, root_policy, root_id)];
++        for dir in dirs.values() {
++            dir_receipts.push((dir, InitSecurity::read(&reference)?, identity(dir)?));
++        }
++        for (path, _) in &plan.0 {
++            let (parent, leaf) = match path.split_once('/') {
++                Some((dir, leaf)) => (&dirs[dir], leaf),
++                None => (root, *path),
++            };
++            let control_parent = if path.contains('/') { &reference } else { root };
++            let control_name = format!(".wosy-init-control-{}", uuid::Uuid::now_v7());
++            let control = child(control_parent, &control_name, GENERIC_READ | DELETE,
++                0, FILE_CREATE, FILE_NON_DIRECTORY_FILE)?;
++            let policy = InitSecurity::read(&control);
++            remove_owned(&control)?;
++            drop(control);
++            let policy = policy?;
++            let handle = child(parent, leaf, GENERIC_READ | GENERIC_WRITE | DELETE,
++                0, FILE_CREATE, FILE_NON_DIRECTORY_FILE)?;
++            let id = match identity(&handle) {
++                Ok(id) => id,
++                Err(error) => {
++                    // Still held, still empty, and never write-authorized.
++                    remove_owned(&handle)?;
++                    return Err(error);
++                }
++            };
++            files.push(EmptyFinal { path, handle, identity: id, natural: policy });
++        }
++        remove_owned(&reference)?;
++        drop(reference);
++        control_names.clear();
++        AuthorizedEmpty::authorize(&plan, &mut files, &dir_receipts)?.write_all_then_manifest()
++    })();
++    if let Err(error) = phase {
++        let mut notes = Vec::new();
++        // Withdraw the exact held manifest before dropping any project file guard,
++        // even if the failure occurred during a partial manifest write or flush.
++        for entry in files.iter().rev().filter(|entry| !entry.path.contains('/')) {
++            let result = if identity(&entry.handle).ok() == Some(entry.identity) {
++                rename_owned_no_replace(&entry.handle, stage.file(), entry.path)
++            } else {
++                Err(io::Error::other("held output identity could not be confirmed"))
++            };
++            if let Err(cause) = result { notes.push(format!("{} retained in place: {cause}", entry.path)); }
++        }
++        // Do not move or delete directories with potentially unrelated entries.
++        // Preserve any remaining files for explicit recovery rather than guessing.
++        drop(files);
++        drop(dirs);
++        if !control_names.is_empty() {
++            notes.push(format!("empty reference retained: {}", control_names.join(", ")));
++        }
++        return Err(format!("cannot initialize project: {error}; recovery under {label}{}",
++            notes.into_iter().map(|note| format!("; {note}")).collect::<String>()));
++    }
++    let manifest = files.pop().expect("qualified plan retains manifest last");
++    drop(files);
++    drop(dirs);
++    // Cleanup is still behind the exclusive manifest guard. On cleanup error the
++    // scaffold already verified byte-for-byte; report its committed status.
++    let cleanup = stage.remove_empty(root, &label);
++    drop(manifest);
++    cleanup.map_err(|error| format!("project initialized; cannot remove empty stage {label}: {error}"))
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;

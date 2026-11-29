@@ -1,0 +1,170 @@
+diff --git a/crates/wosy-project/src/packages/init_windows.rs b/crates/wosy-project/src/packages/init_windows.rs
+index 4b70cb600497169b84262c41ca3a26f31530b8a5..c69fb5099065ed6e8f94cc9932b1ca16ea591976 100644
+--- a/crates/wosy-project/src/packages/init_windows.rs
++++ b/crates/wosy-project/src/packages/init_windows.rs
+@@ -284,6 +284,74 @@ fn write_scaffold(root: &File, stage: &File, name: &str) -> Result<Vec<Entry>, S
+     Ok(entries)
+ }
+ 
++// Narrow private factory seam: native placement/rollback is qualified
++// separately. This exercises the complete stock write-authorization barrier
++// over real, independently received empty final handles.
++struct ScaffoldPlan(Vec<(&'static str, String)>);
++
++impl ScaffoldPlan {
++    fn memory_only(name: &str) -> Self {
++        let mut files = scaffold_files(name, ScaffoldHost::Windows);
++        let manifest = files.iter().position(|(path, _)| *path == "wosy.toml").unwrap();
++        let manifest = files.remove(manifest);
++        files.push(manifest);
++        Self(files)
++    }
++}
++
++struct EmptyFinal {
++    path: &'static str,
++    handle: File,
++    identity: (u64, [u8; 16]),
++    natural: InitSecurity,
++}
++
++struct AuthorizedEmpty<'a> {
++    plan: &'a ScaffoldPlan,
++    files: &'a mut [EmptyFinal],
++}
++
++impl<'a> AuthorizedEmpty<'a> {
++    fn authorize(plan: &'a ScaffoldPlan, files: &'a mut [EmptyFinal],
++        dirs: &[(&File, InitSecurity, (u64, [u8; 16]))]) -> io::Result<Self> {
++        if dirs.len() != 3 { return Err(io::Error::other("incomplete directory receipts")); }
++        for (handle, policy, expected_id) in dirs {
++            if identity(handle)? != *expected_id { return Err(io::Error::other("final directory identity changed")); }
++            policy.require_same(&InitSecurity::read(handle)?)?;
++        }
++        if plan.0.len() != files.len() { return Err(io::Error::other("incomplete final receipts")); }
++        for ((path, _), target) in plan.0.iter().zip(files.iter()) {
++            if *path != target.path || target.identity != identity(&target.handle)?
++                || target.handle.metadata()?.len() != 0 {
++                return Err(io::Error::other(format!("empty final identity/extent mismatch at {path}")));
++            }
++            target.natural.require_same(&InitSecurity::read(&target.handle)?)?;
++        }
++        Ok(Self { plan, files })
++    }
++
++    fn write_all_then_manifest(self) -> io::Result<()> { self.write_until(|_| true) }
++
++    fn write_until(self, mut allow: impl FnMut(usize) -> bool) -> io::Result<()> {
++        use std::io::{Seek, SeekFrom};
++        // The constructor is the only gate and no bytes are exposed to
++        // this routine until every target has been checked.
++        for (index, ((path, contents), target)) in self.plan.0.iter().zip(self.files.iter_mut()).enumerate() {
++            if !allow(index) { return Err(io::Error::other("fixture stopped before next write")); }
++            target.handle.write_all(contents.as_bytes())?;
++            target.handle.sync_all()?;
++            target.handle.seek(SeekFrom::Start(0))?;
++            let mut observed = Vec::new();
++            (&target.handle).take(contents.len() as u64 + 1).read_to_end(&mut observed)?;
++            if observed != contents.as_bytes() || identity(&target.handle)? != target.identity {
++                return Err(io::Error::other(format!("held output differs at {path}")));
++            }
++            target.natural.require_same(&InitSecurity::read(&target.handle)?)?;
++        }
++        Ok(())
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -886,80 +954,12 @@ mod tests {
+         }
+     }
+ 
+-    // Narrow private factory seam: native placement/rollback is qualified
+-    // separately. This exercises the complete stock write-authorization barrier
+-    // over real, independently received empty final handles.
+-    struct ScaffoldPlan(Vec<(&'static str, String)>);
+-
+-    impl ScaffoldPlan {
+-        fn memory_only() -> Self {
+-            let mut files = scaffold_files("qualified_stock", ScaffoldHost::Windows);
+-            let manifest = files.iter().position(|(path, _)| *path == "wosy.toml").unwrap();
+-            let manifest = files.remove(manifest);
+-            files.push(manifest);
+-            Self(files)
+-        }
+-    }
+-
+-    struct EmptyFinal {
+-        path: &'static str,
+-        handle: File,
+-        identity: (u64, [u8; 16]),
+-        natural: InitSecurity,
+-    }
+-
+-    struct AuthorizedEmpty<'a> {
+-        plan: &'a ScaffoldPlan,
+-        files: &'a mut [EmptyFinal],
+-    }
+-
+-    impl<'a> AuthorizedEmpty<'a> {
+-        fn authorize(plan: &'a ScaffoldPlan, files: &'a mut [EmptyFinal],
+-            dirs: &[(&File, InitSecurity, (u64, [u8; 16]))]) -> io::Result<Self> {
+-            if dirs.len() != 3 { return Err(io::Error::other("incomplete directory receipts")); }
+-            for (handle, policy, expected_id) in dirs {
+-                if identity(handle)? != *expected_id { return Err(io::Error::other("final directory identity changed")); }
+-                policy.require_same(&InitSecurity::read(handle)?)?;
+-            }
+-            if plan.0.len() != files.len() { return Err(io::Error::other("incomplete final receipts")); }
+-            for ((path, _), target) in plan.0.iter().zip(files.iter()) {
+-                if *path != target.path || target.identity != identity(&target.handle)?
+-                    || target.handle.metadata()?.len() != 0 {
+-                    return Err(io::Error::other(format!("empty final identity/extent mismatch at {path}")));
+-                }
+-                target.natural.require_same(&InitSecurity::read(&target.handle)?)?;
+-            }
+-            Ok(Self { plan, files })
+-        }
+-
+-        fn write_all_then_manifest(self) -> io::Result<()> { self.write_until(|_| true) }
+-
+-        fn write_until(self, mut allow: impl FnMut(usize) -> bool) -> io::Result<()> {
+-            use std::io::{Seek, SeekFrom};
+-            // The constructor is the only gate and no bytes are exposed to
+-            // this routine until every target has been checked.
+-            for (index, ((path, contents), target)) in self.plan.0.iter().zip(self.files.iter_mut()).enumerate() {
+-                if !allow(index) { return Err(io::Error::other("fixture stopped before next write")); }
+-                target.handle.write_all(contents.as_bytes())?;
+-                target.handle.sync_all()?;
+-                target.handle.seek(SeekFrom::Start(0))?;
+-                let mut observed = Vec::new();
+-                (&target.handle).take(contents.len() as u64 + 1).read_to_end(&mut observed)?;
+-                if observed != contents.as_bytes() || identity(&target.handle)? != target.identity {
+-                    return Err(io::Error::other(format!("held output differs at {path}")));
+-                }
+-                target.natural.require_same(&InitSecurity::read(&target.handle)?)?;
+-            }
+-            Ok(())
+-        }
+-    }
+-
+     #[test]
+     fn init_authorizes_all_stock_finals_before_writing_windows() {
+         use windows_sys::Win32::Storage::FileSystem::WRITE_DAC;
+         let scratch = Scratch::new();
+         let root = open_root_with_access(scratch.path(), ACCESS | READ_CONTROL).unwrap();
+-        let plan = ScaffoldPlan::memory_only();
++        let plan = ScaffoldPlan::memory_only("qualified_stock");
+         assert_eq!(plan.0.len(), 11);
+         assert_eq!(plan.0.last().unwrap().0, "wosy.toml");
+         assert!(ROOT_ENTRIES.iter().all(|entry| plan.0.iter().any(|(path, _)|
+@@ -1028,7 +1028,7 @@ mod tests {
+             let root = open_root_with_access(scratch.path(), ACCESS | READ_CONTROL).unwrap();
+             let root_policy = InitSecurity::read(&root).unwrap();
+             let stage = InitStage::create(&root, "qualified_stage").unwrap();
+-            let plan = ScaffoldPlan::memory_only();
++            let plan = ScaffoldPlan::memory_only("qualified_stock");
+             let access = GENERIC_READ | GENERIC_WRITE | DELETE | WRITE_DAC;
+             let open = |parent: &File, name: &str, kind, disposition| child(parent, name,
+                 access, 0, disposition, kind).unwrap();
