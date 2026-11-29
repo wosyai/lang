@@ -43928,8 +43928,13 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
         use super::super::checker_flow::ProjectedStorage;
         let app=source("src/main.w","observed-module-bound");
         for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
-            for edits in ["", "i=0;"] {
-                let code=format!("%%start i32 edge_count=5; i32 visits=0; unit(i32) sweep=fn(i) {{ if(i<edge_count) {{ {edits} visits=visits+1; sweep(i+1); }}; }}; %%end");
+            for (inner,valid) in [
+                ("if(i<edge_count) { visits=visits+1; sweep(i+1); };",true),
+                ("if(i<edge_count) { i=0; visits=visits+1; sweep(i+1); };",false),
+                ("if(i>=edge_count) {} else { visits=visits+1; if(i%2==0) {sweep(i+1);} else {sweep(i+1);}; };",true),
+                ("if(i>=edge_count) {} else { visits=visits+1; if(i%2==0) {sweep(i+1);} else {sweep(i);}; };",false),
+            ] {
+                let code=format!("%%start i32 edge_count=5; i32 visits=0; unit(i32) sweep=fn(i) {{ {inner} }}; %%end");
                 let prepared=prepare_checker_project(vec![(declarations(&app,&code),Vec::new())],vec![app.clone()],ScalarPreparationInputs {target_layout}).unwrap();
                 let (project,calls)=prepared.parts();
                 let items=&project.modules[0].items;
@@ -43938,7 +43943,7 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
                     _=>None,
                 }).unwrap();
                 let target=(0,items.iter().position(|item|matches!(item,ScalarItem::Function(f) if f.name=="sweep")).unwrap());
-                assert_eq!(stateful_provider::advancing_range_plan(calls.function_body(target.0,target.1,None).unwrap(),target).is_some(),edits.is_empty());
+                assert_eq!(stateful_provider::advancing_range_plan(calls.function_body(target.0,target.1,None).unwrap(),target).is_some(),valid);
                 for bound in [None,Some(0i32),Some(5),Some(129)] {
                     let mut storage=ProjectedStorage::default();
                     storage.observe_scalar(decl("visits"),&ScalarType::I32,&0.into());
@@ -43948,7 +43953,7 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
                     let arg=|n:i32| ObservedExactValue::Integer(ScalarType::I32,n.into());
                     let row=stateful_provider::run(project,calls,target,vec![arg(0)],&mut storage,false,&mut dispatch,
                         &HashMap::new(),&[InitializationVisit::Started],false,&std::cell::Cell::new(false),|_,_,_|None,|_,_,_|None);
-                    if let Some(n)=bound.filter(|n|*n==0||edits.is_empty()) {
+                    if let Some(n)=bound.filter(|n|*n==0||valid) {
                         assert!(row.is_some());
                         assert_eq!(storage.observed_atom(&decl("visits")),Some(arg(n)));
                     } else {

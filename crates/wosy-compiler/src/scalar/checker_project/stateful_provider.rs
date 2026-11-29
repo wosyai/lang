@@ -255,100 +255,87 @@ pub(super) struct SelectedRequirement {
     pub(super) history:ObservedTrace,
 }
 
-#[derive(Clone,Copy)]
+#[derive(Clone,Copy,PartialEq,Eq)]
 enum RangeBound { Formal(usize), Literal(i128), Module(OccurrenceOrdinal) }
 
-#[derive(Clone,Copy)]
+#[derive(Clone,Copy,PartialEq,Eq)]
 pub(super) struct RangeRank { begin:usize, finish:RangeBound, inclusive:bool }
 
-/// Locate the unique terminal self-edge through prepared Unit branches.
-/// Only an enclosing admitted comparison can authorize the advancing axis.
+/// Every self-edge must advance the same immutable formal under an
+/// enclosing typed guard on that axis.
 pub(super) fn advancing_range_plan(body:&FunctionCallSites,target:PreparedCallable) -> Option<RangeRank> {
     let st=&body.structure;
     let ids=body.boundary.checker_parameter_bindings.as_deref()?;
     if ids.len()!=body.boundary.parameters.len()
         || (has_callable_obligations(body) && !supports_requirements(body)) { return None; }
-    let mut sites=st.checker_direct_targets.iter().filter_map(|(&site,&child)| (child==target).then_some(site));
-    let backedge=sites.next()?;
-    if sites.next().is_some() { return None; }
-    let formal=|at| match body.prepared_plain_name(at)? {
-        PlainNameIdentity::Lexical(id)=>ids.iter().position(|p| p==id),
-        _=>None,
-    };
-    let argument=|slot| match st.edges.get(&(OccurrenceParent::Expression(backedge),OccurrenceEdge::CallArgument(slot)))? {
-        OccurrenceNode::Expression(at)=>Some(*at), _=>None,
-    };
-    let (begin,old)= (0..ids.len()).find_map(|slot| {
-        let arg=argument(slot)?;
-        let (old,BinaryOperator::Add,one)=st.prepared_range_binary.get(&arg)? else { return None; };
-        let ty=&body.boundary.parameters.get(slot)?.ty;
-        (matches!(ty,ScalarType::I32|ScalarType::U64)
-            && formal(*old)==Some(slot) && st.prepared_range_literals.get(one)?==&BigInt::from(1)
-            && st.checked_types.expressions.get(&arg)?==ty).then_some((slot,*old))
-    })?;
-    use crate::scalar::reference::NamedPlaceRootIdentity;
-    let advancing_formal=ids.get(begin)?;
-    // The next slot must advance from the invocation's original argument,
-    // not from a formal that an intervening assignment or alias can reset.
-    if (0..body.occurrences.len()).map(OccurrenceOrdinal).any(|at|
-        matches!(body.prepared_direct_destination(at),Some(DirectDestinationIdentity::Existing(id)) if id==advancing_formal)
-            || matches!(body.prepared_named_place_root(at),Some(NamedPlaceRootIdentity::Lexical(id)) if id==advancing_formal)
-    ) {return None;}
-    let bound=|mut condition| {
-        // A positive conjunction proves its left predicate before any right
-        // effects. The path must actually select its true branch below.
-        while let Some(cut)=body.short_circuits.get(&condition) {
-            if !cut.evaluate_right_when || cut.bypass { return None; }
-            condition=cut.left;
-        }
-        let (left,operation,right)=st.prepared_range_binary.get(&condition)?;
-        let inclusive=match operation { BinaryOperator::Less=>false,BinaryOperator::LessEqual=>true,_=>return None };
-        if formal(*left)!=formal(old) || st.checked_types.expressions.get(right)?!=&body.boundary.parameters.get(begin)?.ty { return None; }
-        let finish=if let Some(slot)=formal(*right) {
-            (slot!=begin && formal(argument(slot)?)==Some(slot)).then_some(RangeBound::Formal(slot))?
-        } else if matches!(body.prepared_plain_name(*right),Some(PlainNameIdentity::ModuleValue(_))) {
-            RangeBound::Module(*right)
-        } else {
-            RangeBound::Literal(i128::try_from(st.prepared_range_literals.get(right)?).ok()?)
+    let sites=st.checker_direct_targets.iter().filter_map(|(&site,&child)| (child==target).then_some(site));
+    let parents=super::range_envelopes::occurrence_parents(body)?;
+    let mut common=None;
+    for backedge in sites {
+        let formal=|at| match body.prepared_plain_name(at)? {
+            PlainNameIdentity::Lexical(id)=>ids.iter().position(|p| p==id),
+            _=>None,
         };
-        Some((finish,inclusive))
-    };
-    if body.checker_returns_unit() {
-        let mut pending=vec![(st.root,None)];
-        while let Some((block,limit))=pending.pop() {
-            let Some(item)=st.blocks.get(block.0)?.items.last() else { continue; };
-            let BlockItemKind::Evaluation {expression}=item.kind else { continue; };
-            if expression==backedge { let (finish,inclusive)=limit?; return Some(RangeRank {begin,finish,inclusive}); }
-            if st.checked_types.expressions.get(&expression)!=Some(&ScalarType::Unit) { continue; }
-            match body.conditionals.get(&expression) {
-                Some(ConditionalRegion::Unit {condition,then_block,..})=>
-                    pending.push((*then_block,bound(*condition).or(limit))),
-                Some(ConditionalRegion::Value {condition,then_block,else_block,..})=>{
-                    pending.push((*else_block,limit));
-                    pending.push((*then_block,bound(*condition).or(limit)));
-                }
-                None=>{}
+        let argument=|slot| match st.edges.get(&(OccurrenceParent::Expression(backedge),OccurrenceEdge::CallArgument(slot)))? {
+            OccurrenceNode::Expression(at)=>Some(*at), _=>None,
+        };
+        let (begin,old)= (0..ids.len()).find_map(|slot| {
+            let arg=argument(slot)?;
+            let (old,BinaryOperator::Add,one)=st.prepared_range_binary.get(&arg)? else { return None; };
+            let ty=&body.boundary.parameters.get(slot)?.ty;
+            (matches!(ty,ScalarType::I32|ScalarType::U64)
+                && formal(*old)==Some(slot) && st.prepared_range_literals.get(one)?==&BigInt::from(1)
+                && st.checked_types.expressions.get(&arg)?==ty).then_some((slot,*old))
+        })?;
+        use crate::scalar::reference::NamedPlaceRootIdentity;
+        let advancing_formal=ids.get(begin)?;
+        // The next slot must advance from the invocation's original argument,
+        // not from a formal that an intervening assignment or alias can reset.
+        if (0..body.occurrences.len()).map(OccurrenceOrdinal).any(|at|
+            matches!(body.prepared_direct_destination(at),Some(DirectDestinationIdentity::Existing(id)) if id==advancing_formal)
+                || matches!(body.prepared_named_place_root(at),Some(NamedPlaceRootIdentity::Lexical(id)) if id==advancing_formal)
+        ) {return None;}
+        let bound=|mut condition,taken| {
+            // A positive conjunction proves its left predicate before any right
+            // effects. The path must actually select its true branch below.
+            while let Some(cut)=body.short_circuits.get(&condition) {
+                if cut.evaluate_right_when!=taken || cut.bypass==taken { return None; }
+                condition=cut.left;
             }
-        }
-        return None;
-    }
-    // A value-returning recursive call may be consumed by a local
-    // assignment, then return that value. The VM retains the exact
-    // continuation; termination needs the enclosing true guard, not tail
-    // position. Use the same typed occurrence parents as range proofs.
-    let parents = super::range_envelopes::occurrence_parents(body)?;
-    let mut cursor=OccurrenceParent::Expression(backedge);
-    while cursor!=OccurrenceParent::Block(st.root) {
-        let &(parent,edge)=parents.get(&cursor)?;
-        if let (OccurrenceParent::Expression(at),OccurrenceEdge::ThenBranch)=(parent,edge) {
-            let condition=match body.conditionals.get(&at)? {
-                ConditionalRegion::Unit {condition,..} | ConditionalRegion::Value {condition,..}=>*condition,
+            let (left,operation,right)=st.prepared_range_binary.get(&condition)?;
+            let inclusive=match (operation,taken) { (BinaryOperator::Less,true)|(BinaryOperator::GreaterEqual,false)=>false,(BinaryOperator::LessEqual,true)|(BinaryOperator::Greater,false)=>true,_=>return None };
+            if formal(*left)!=formal(old) || st.checked_types.expressions.get(right)?!=&body.boundary.parameters.get(begin)?.ty { return None; }
+            let finish=if let Some(slot)=formal(*right) {
+                (slot!=begin && formal(argument(slot)?)==Some(slot)).then_some(RangeBound::Formal(slot))?
+            } else if matches!(body.prepared_plain_name(*right),Some(PlainNameIdentity::ModuleValue(_))) {
+                RangeBound::Module(*right)
+            } else {
+                RangeBound::Literal(i128::try_from(st.prepared_range_literals.get(right)?).ok()?)
             };
-            if let Some((finish,inclusive))=bound(condition) { return Some(RangeRank {begin,finish,inclusive}); }
+            Some((finish,inclusive))
+        };
+        let mut cursor=OccurrenceParent::Expression(backedge);
+        let mut verified=None;
+        while cursor!=OccurrenceParent::Block(st.root) {
+            let &(parent,edge)=parents.get(&cursor)?;
+            if let OccurrenceParent::Expression(at)=parent {
+                if matches!(edge,OccurrenceEdge::ThenBranch|OccurrenceEdge::ElseBranch) {
+                    let condition=match body.conditionals.get(&at)? {
+                        ConditionalRegion::Unit {condition,..} | ConditionalRegion::Value {condition,..}=>*condition,
+                    };
+                    if let Some((finish,inclusive))=bound(condition,edge==OccurrenceEdge::ThenBranch) {
+                        verified=Some(RangeRank {begin,finish,inclusive});
+                        break;
+                    }
+                }
+            }
+            cursor=parent;
         }
-        cursor=parent;
+        let verified=verified?;
+        if common.is_some_and(|prior| prior!=verified) { return None; }
+        common=Some(verified);
     }
-    None
+    common
 }
 
 /// A directly recursive Bool provider may consume a currently observed
