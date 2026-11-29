@@ -1564,3 +1564,38 @@ fn dormant_float_relational_requirement_keeps_exact_typed_boundary_witness() {
         }
     }
 }
+
+#[test]
+fn check_cap_process_keeps_short_circuit_order_through_nested_typed_continuations() {
+    // Alternate AND/OR levels with contradictory left operands on OR and
+    // exhaustive ones on AND. Mutate the required terminal bound.
+    fn chain(limit: &str) -> String {
+        (0..36).fold(format!("a {limit} 255"), |line, at| {
+            if at % 2 == 0 {
+                format!("((a < 255 || a == 255) && {line})")
+            } else {
+                format!("((a < 255 && a == 255) || {line})")
+            }
+        })
+    }
+    for layout in ["native", "wasm-wasip1"] {
+        let fixture = Fixture::new();
+        let failure = r#"core.require(false, {.stdout = "ordered terminal"; .stderr = "[ordered terminal]"; .code = 13; .files = [];});"#;
+        let program = |limit| format!(r#"%%start
+            f32(u8) threshold = fn(a) {{
+                if (a == 255 || (a <= 10 && a >= 0)) {{
+                    {} 1.0
+                }} else {{0.0}}
+            }};
+        %%end"#, failure.replacen("false", &chain(limit), 1));
+        for (relation, code) in [("<=", 0), ("<", 13)] {
+            fixture.package("", layout, "dev", "", &program(relation));
+            for args in [vec!["--declared-package"], vec!["--declared-package", "--all-errors"]] {
+                let out = fixture.run(&args);
+                let (stdout, stderr) = if code == 0 { (&b""[..], &b""[..]) }
+                    else { (&b"ordered terminal"[..], &b"[ordered terminal]"[..]) };
+                assert_terminal(&out, code, stdout, stderr);
+            }
+        }
+    }
+}

@@ -8274,102 +8274,143 @@ impl IntegerInputs {
         Some(lanes)
     }
 
-    fn ordinary_boolean(
-        &self, condition: &super::reference::CheckerOrdinaryBoolean, roots: &IntegerRoots<'_>,
+    fn ordinary_boolean<'s, 'h>(
+        &'s self, condition: &'s super::reference::CheckerOrdinaryBoolean, roots: &IntegerRoots<'_>,
         selected: [bool; 2], work: &mut usize,
-        history: Option<(&FunctionCallSites, OccurrenceOrdinal, &std::cell::RefCell<CallableHistories<'_>>)>,
+        history: Option<(&'s FunctionCallSites, OccurrenceOrdinal, &'s std::cell::RefCell<CallableHistories<'h>>)>,
     ) -> Option<[Self; 2]> {
         use super::reference::CheckerOrdinaryBoolean as Boolean;
-        if history.is_some_and(|(calls, site, _)|
-            calls.structure.checked_types.expressions.get(&site) != Some(&ScalarType::Bool))
-        { return None; }
-        let child_history = |edge| -> Option<_> {
+        type History<'s, 'h> = (&'s FunctionCallSites, OccurrenceOrdinal, &'s std::cell::RefCell<CallableHistories<'h>>);
+        enum Input<'s> { Borrowed(&'s IntegerInputs), Owned(IntegerInputs) }
+        impl std::ops::Deref for Input<'_> {
+            type Target = IntegerInputs;
+            fn deref(&self) -> &Self::Target {
+                match self { Self::Borrowed(input) => input, Self::Owned(input) => input }
+            }
+        }
+        enum Frame<'s, 'h> {
+            Visit(Input<'s>, &'s Boolean, [bool; 2], Option<History<'s, 'h>>),
+            Not,
+            Left(&'s Boolean, usize, [bool; 2], Option<History<'s, 'h>>),
+            Right(IntegerInputs, usize),
+        }
+        fn child<'s, 'h>(history: Option<History<'s, 'h>>, edge: OccurrenceEdge)
+            -> Option<Option<History<'s, 'h>>> {
             let Some((calls, ordinal, history)) = history else { return Some(None); };
             let OccurrenceNode::Expression(child) = calls.structure.edges.get(&(OccurrenceParent::Expression(ordinal), edge))?
                 else { return None; };
             Some(Some((calls, *child, history)))
-        };
-        let mut output = [Self::default(), Self::default()];
-        if self.is_unreachable() { return Some(output); }
-        charge_call_work(work, 1)?;
-        match condition {
-            Boolean::Opaque | Boolean::Call(_) | Boolean::PureFloatThreshold { .. } => return None,
-            Boolean::Constant(value) => {
-                let lane = *value as usize;
-                if selected[lane] {
-                    for row in &self.0 {
-                        charge_call_work(work, row.len().saturating_add(1))?;
-                    }
-                    output[lane].0 = self.0.clone();
+        }
+        let mut pending = vec![Frame::Visit(Input::Borrowed(self), condition, selected, history)];
+        let mut result = None;
+        while let Some(frame) = pending.pop() {
+            match frame {
+                Frame::Not => {
+                    let [no, yes] = result.take()?;
+                    result = Some([yes, no]);
                 }
-            }
-            Boolean::Binding(binding) | Boolean::ContextualBinding(binding) => {
-                if matches!(condition, Boolean::ContextualBinding(_))
-                    && !roots.allow_exact_contextual_bool && !roots.allow_symbolic_contextual_bool
-                {
-                    return None;
+                Frame::Left(right, continuing, selected, history) => {
+                    let mut lanes: [Self; 2] = result.take()?;
+                    let input = std::mem::take(&mut lanes[continuing]);
+                    pending.push(Frame::Right(std::mem::take(&mut lanes[1 - continuing]), 1 - continuing));
+                    pending.push(Frame::Visit(Input::Owned(input), right, selected, child(history, OccurrenceEdge::BinaryRight)?));
                 }
-                let (axis, ty) = roots.lookup(binding)?;
-                if *ty != ScalarType::Bool { return None; }
-                let one = BigInt::from(1u8);
-                let relation = IntegerRelation::from_operator(&BinaryOperator::Equal)?;
-                output = self.ordinary_atom(OrdinaryIntegerAtom::Literal(axis, relation, &one), selected, work)?;
-            }
-            Boolean::Integer(predicate) => {
-                let (axis, ty) = roots.lookup(&predicate.binding)?;
-                if ty != &predicate.ty { return None; }
-                let relation = IntegerRelation::from_operator(&predicate.operator)?;
-                output = self.ordinary_atom(OrdinaryIntegerAtom::Literal(axis, relation, &predicate.bound), selected, work)?;
-            }
-            Boolean::Lexical(comparison) => {
-                let axes = prepared_comparison_axes(roots, comparison)?;
-                output = self.ordinary_comparison(axes, comparison.relation, selected, work)?;
-            }
-            Boolean::Difference(comparison) =>
-                output = self.prepared_difference_comparison(comparison, roots, selected, work)?,
-            Boolean::Not(value) => {
-                let [no, yes] = self.ordinary_boolean(value, roots, [selected[1], selected[0]], work,
-                    child_history(OccurrenceEdge::UnaryOperand)?)?;
-                return Some([yes, no]);
-            }
-            Boolean::And(operands) | Boolean::Or(operands) => {
-                let and = matches!(condition, Boolean::And(_));
-                let continuing = usize::from(and);
-                let stop = 1 - continuing;
-                let mut left_selected = selected;
-                left_selected[continuing] = true;
-                let mut left = self.ordinary_boolean(&operands[0], roots, left_selected, work,
-                    child_history(OccurrenceEdge::BinaryLeft)?)?;
-                let right = left[continuing].ordinary_boolean(&operands[1], roots, selected, work,
-                    child_history(OccurrenceEdge::BinaryRight)?)?;
-                output[stop] = std::mem::take(&mut left[stop]);
-                for (output, mut right) in output.iter_mut().zip(right) {
-                    let pushed = right.0.len();
-                    if pushed != 0 {
-                        let total = output.0.len().checked_add(pushed)?;
-                        let relocated = if total > output.0.capacity() { output.0.len() } else { 0 };
-                        charge_call_work(work, pushed.saturating_add(relocated))?;
-                        output.0.append(&mut right.0);
+                Frame::Right(mut stopped, lane) => {
+                    let mut branch: [Self; 2] = result.take()?;
+                    let incoming = branch[lane].0.len();
+                    if incoming != 0 {
+                        let total = stopped.0.len().checked_add(incoming)?;
+                        let relocated = if total > stopped.0.capacity() { stopped.0.len() } else { 0 };
+                        charge_call_work(work, incoming.saturating_add(relocated))?;
+                        stopped.0.append(&mut branch[lane].0);
                     }
+                    branch[lane] = stopped;
+                    result = Some(branch);
+                }
+                Frame::Visit(input, condition, selected, history) => {
+                    if history.is_some_and(|(calls, site, _)|
+                        calls.structure.checked_types.expressions.get(&site) != Some(&ScalarType::Bool))
+                    { return None; }
+                    if input.is_unreachable() {
+                        result = Some([Self::default(), Self::default()]);
+                        continue;
+                    }
+                    charge_call_work(work, 1)?;
+                    let mut lanes = match condition {
+                        Boolean::Not(value) => {
+                            pending.push(Frame::Not);
+                            pending.push(Frame::Visit(input, value, [selected[1], selected[0]],
+                                child(history, OccurrenceEdge::UnaryOperand)?));
+                            continue;
+                        }
+                        Boolean::And(operands) | Boolean::Or(operands) => {
+                            let continuing = usize::from(matches!(condition, Boolean::And(_)));
+                            let mut left_selected = selected;
+                            left_selected[continuing] = true;
+                            pending.push(Frame::Left(&operands[1], continuing, selected, history));
+                            pending.push(Frame::Visit(input, &operands[0], left_selected, child(history, OccurrenceEdge::BinaryLeft)?));
+                            continue;
+                        }
+                        Boolean::Constant(value) => {
+                            let lane = *value as usize;
+                            let mut lanes = [Self::default(), Self::default()];
+                            if selected[lane] {
+                                lanes[lane] = match input {
+                                    Input::Borrowed(rows) => {
+                                        for row in &rows.0 {
+                                            charge_call_work(work, row.len().saturating_add(1))?;
+                                        }
+                                        Self(rows.0.clone())
+                                    }
+                                    Input::Owned(rows) => rows,
+                                };
+                            }
+                            lanes
+                        }
+                        Boolean::Opaque | Boolean::Call(_) | Boolean::PureFloatThreshold { .. } => return None,
+                        Boolean::Binding(binding) | Boolean::ContextualBinding(binding) => {
+                            if matches!(condition, Boolean::ContextualBinding(_))
+                                && !roots.allow_exact_contextual_bool && !roots.allow_symbolic_contextual_bool
+                            {
+                                return None;
+                            }
+                            let (axis, ty) = roots.lookup(binding)?;
+                            if *ty != ScalarType::Bool { return None; }
+                            let one = BigInt::from(1u8);
+                            let relation = IntegerRelation::from_operator(&BinaryOperator::Equal)?;
+                            input.ordinary_atom(OrdinaryIntegerAtom::Literal(axis, relation, &one), selected, work)?
+                        }
+                        Boolean::Integer(predicate) => {
+                            let (axis, ty) = roots.lookup(&predicate.binding)?;
+                            if ty != &predicate.ty { return None; }
+                            let relation = IntegerRelation::from_operator(&predicate.operator)?;
+                            input.ordinary_atom(OrdinaryIntegerAtom::Literal(axis, relation, &predicate.bound), selected, work)?
+                        }
+                        Boolean::Lexical(comparison) => {
+                            let axes = prepared_comparison_axes(roots, comparison)?;
+                            input.ordinary_comparison(axes, comparison.relation, selected, work)?
+                        }
+                        Boolean::Difference(comparison) =>
+                            input.prepared_difference_comparison(comparison, roots, selected, work)?,
+                    };
+                    // Only evaluated atoms belong to the path; unvisited
+                    // right operands never contribute branch events.
+                    if let Some((calls, ordinal, tracker)) = history {
+                        let span = calls.occurrences.get(ordinal.0)?.span;
+                        let mut tracker = tracker.borrow_mut();
+                        for (lane, rows) in lanes.iter_mut().enumerate() {
+                            charge_call_work(work, rows.0.len())?;
+                            let decision = lane != 0;
+                            let step = tracker.step_owner.map_or(CallableHistoryStep::Branch(span, decision),
+                                |owner| CallableHistoryStep::ProviderBranch(owner, span, decision));
+                            for row in &mut rows.0 { tracker.append(row, step); }
+                        }
+                    }
+                    result = Some(lanes);
                 }
             }
         }
-        // Only evaluated atoms belong to the path; the right operand
-        // of an already-decided short circuit is never visited.
-        if !matches!(condition, Boolean::And(_) | Boolean::Or(_)) {
-            if let Some((calls, ordinal, tracker)) = history {
-                let span = calls.occurrences.get(ordinal.0)?.span;
-                let mut tracker = tracker.borrow_mut();
-                for (lane, rows) in output.iter_mut().enumerate() {
-                    charge_call_work(work, rows.0.len())?;
-                    let decision = lane != 0;
-                    let step = tracker.step_owner.map_or(CallableHistoryStep::Branch(span, decision),
-                        |owner| CallableHistoryStep::ProviderBranch(owner, span, decision));
-                    for row in &mut rows.0 { tracker.append(row, step); }
-                }
-            }
-        }
-        Some(output)
+        result
     }
 
     fn callable_compound_branch(
@@ -8657,16 +8698,18 @@ pub(super) fn call_free_history_boolean(condition: &super::reference::CheckerOrd
 #[cfg(feature = "internal-checker")]
 fn call_free_history_boolean_with_difference(condition: &super::reference::CheckerOrdinaryBoolean, difference: bool) -> bool {
     use super::reference::CheckerOrdinaryBoolean as Boolean;
-    fn valid(node: &Boolean, difference: bool) -> bool {
+    if !matches!(condition, Boolean::And(_) | Boolean::Or(_)) { return false; }
+    let mut pending = vec![condition];
+    while let Some(node) = pending.pop() {
         match node {
-            Boolean::And(children) | Boolean::Or(children) => children.iter().all(|child| valid(child, difference)),
-            Boolean::Not(inner) => valid(inner, difference),
-            Boolean::Constant(_) | Boolean::Integer(_) | Boolean::Lexical(_) => true,
-            Boolean::Difference(_) => difference,
-            _ => false,
+            Boolean::And(children) | Boolean::Or(children) => pending.extend(children.iter()),
+            Boolean::Not(inner) => pending.push(inner),
+            Boolean::Constant(_) | Boolean::Integer(_) | Boolean::Lexical(_) => {},
+            Boolean::Difference(_) if difference => {},
+            _ => return false,
         }
     }
-    matches!(condition, Boolean::And(_) | Boolean::Or(_)) && valid(condition, difference)
+    true
 }
 
 // Each leaf narrows a single prepared coordinate. Carry the signed-radix
