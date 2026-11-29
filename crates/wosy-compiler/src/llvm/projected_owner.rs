@@ -300,6 +300,7 @@ impl<'ctx> ProjectedOwnerEmitter<'ctx> {
 // This state represents one emitted predecessor, not the whole compile
 // traversal. Authored occurrence census intentionally stays outside it.
 pub(super) struct BranchOwners<'ctx> {
+    handoff_sidecars: BTreeMap<IndexedTreeInputKey, PointerValue<'ctx>>,
     generated: BTreeMap<ReferenceBindingId, NamedPair<'ctx>>,
     children: IndexedChildOwners<'ctx>,
     vacant: BTreeSet<(ReferenceBindingId, ScalarStructFieldId)>,
@@ -308,7 +309,8 @@ pub(super) struct BranchOwners<'ctx> {
 
 pub(super) fn branch_owners<'ctx>(state: &EmitState<'ctx, '_>) -> Option<BranchOwners<'ctx>> {
     let frame = state.projected_owner.as_ref()?;
-    Some(BranchOwners { generated: frame.generated.clone(), vacant: frame.vacant.clone(),
+    Some(BranchOwners { handoff_sidecars: frame.handoff_sidecars.clone(),
+        generated: frame.generated.clone(), vacant: frame.vacant.clone(),
         fields: frame.fields.clone(), children: frame.children.clone() })
 }
 
@@ -319,6 +321,7 @@ pub(super) fn enter_other_arm<'ctx>(
         for entry in incoming.generated.values() {
             state.runtime_array_owners.insert(entry.name.clone(), true);
         }
+        frame.handoff_sidecars = incoming.handoff_sidecars;
         frame.generated = incoming.generated;
         frame.vacant = incoming.vacant;
         frame.fields = incoming.fields;
@@ -331,7 +334,7 @@ pub(super) fn join_arms<'ctx>(
 ) -> Result<(), String> {
     if let (Some(frame), Some(other)) = (&mut state.projected_owner, other) {
         let mismatch = "projected ownership disagrees across conditional predecessors";
-        if frame.vacant != other.vacant
+        if frame.handoff_sidecars != other.handoff_sidecars || frame.vacant != other.vacant
             || !frame.fields.iter().map(|(key, slot)| (key, slot.pair))
                 .eq(other.fields.iter().map(|(key, slot)| (key, slot.pair)))
             || !frame.generated.iter().map(|(key, entry)| (key, &entry.name, entry.pair.backing, entry.pair.extent))
@@ -1148,6 +1151,14 @@ pub(super) fn capture_index<'ctx>(
     let pair = slot.current(context, state)?;
     state.projected_owner = Some(frame);
     Ok(Some(pair))
+}
+
+pub(super) fn exact_indexed_loan_copy_field(
+    state: &EmitState<'_, '_>, leaf: usize, prefix: usize, field: &ScalarStructFieldId,
+) -> bool {
+    state.projected_owner.as_ref().and_then(|frame| frame.plan.indexed_accesses.get(&prefix))
+        .and_then(|access| access.field.as_ref())
+        .is_some_and(|(actual_leaf, actual_field)| *actual_leaf == leaf && actual_field == field)
 }
 
 pub(super) fn is_indexed_call(state: &EmitState<'_, '_>, call: usize) -> bool {

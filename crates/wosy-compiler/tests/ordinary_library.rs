@@ -4781,6 +4781,14 @@ u64(u64,u64) observe_branch = fn(count,index) {
         _read(alternate,index)
     }
 };
+u64(u64,u64) observe_exclusive = fn(count,index) {
+    Branch[] owner = _build(count);
+    if (index == 0) {
+        _read(owner,index)
+    } else {
+        _read(owner,index) + 2
+    }
+};
 %%end"#;
     let fixture = format!("{declarations_and_first}u64(u64) alternate_factory = fn(index) {{ index + 29 }};\nBranch[](u64) _alternate{other}{footer}");
     let src = source("projected_indexed_tree_sparse_formal", "src/main.w");
@@ -4811,7 +4819,8 @@ u64(u64,u64) observe_branch = fn(count,index) {
         let [first, second] = calls.as_slice() else { panic!("exact private callee must handle two owning occurrences"); };
         assert_ne!(first.get_operand(2).unwrap().value(), second.get_operand(2).unwrap().value());
         let observer_branch = function_with_suffix(&module, "observe_branch");
-        for name in [&observer_a, &observer_b, &observer_both, &observer_branch] {
+        let observer_exclusive = function_with_suffix(&module, "observe_exclusive");
+        for name in [&observer_a, &observer_b, &observer_both, &observer_branch, &observer_exclusive] {
             let output = module.get_function(name).unwrap().print_to_string().to_string();
             assert!(output.contains("tree_handoff_liveness"), "{output}");
             assert!(!output.contains("call void @__wosy_core_free("), "{output}");
@@ -4833,6 +4842,12 @@ u64(u64,u64) observe_branch = fn(count,index) {
             let adapter = format!(r#"
 define i64 @wosy_checked_projected_observe(i64 %count, i64 %index, i64 %which) {{
 entry:
+    %use_exclusive = icmp eq i64 %which, 4
+    br i1 %use_exclusive, label %exclusive, label %distinct
+exclusive:
+    %value = call i64 @{observer_exclusive}(i64 %count, i64 %index)
+    ret i64 %value
+distinct:
     %use_branch = icmp eq i64 %which, 3
     br i1 %use_branch, label %scoped, label %straight
 scoped:
@@ -5426,6 +5441,17 @@ fn indexed_tree_local_descendants_keep_authored_stores_through_handoff() {
         };
         assert!(!diagnostics.is_empty(), "{target_layout:?} accepted a write through a transferred local");
     }
+}
+
+#[test]
+fn indexed_tree_local_nominal_rows_keep_exact_scalar_fields_through_handoff() {
+    let fixture = include_str!("fixtures/projected-owner-returned-indexed-tree.w")
+        .replace("struct Leaf { u64[] payload; }", "struct copy Sample { u64 value; u64 other; }\nstruct Leaf { Sample[] payload; }")
+        .replace("u64[] selected = [factory; count];", "Sample[count] selected;\n    selected[count-1].value = 41;")
+        .replace("u64[] sibling = [factory; sibling_count];", "Sample[sibling_count] sibling;\n    u64 prior = selected[count-1].value;\n    sibling[0].other = prior+1;")
+        .replace("*(u64[])", "*(Sample[])")
+        .replace("(*first)[index] + (*second)[0]", "(*first)[index].value + (*second)[0].other");
+    verify_entire_indexed_tree_result(&fixture, "-local-row-fields");
 }
 
 #[test]

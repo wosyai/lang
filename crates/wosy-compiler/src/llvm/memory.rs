@@ -737,12 +737,13 @@ fn require_runtime_field_extent(
         let ScalarType::Struct(id) = element.as_ref() else { return Ok(()); };
         let nodes = nodes.ok_or("private runtime Copy field lacks prepared places")?;
         let (leaf, prefix) = nodes.place_ordinal(leaf).zip(nodes.place_ordinal(base)).ok_or("private runtime Copy field lacks exact projection")?;
-        let plan = state.aggregate.as_ref().ok_or("runtime Copy field lacks its private formal plan")?.plan();
         let receipt = |rows: &std::collections::HashMap<_, _>| rows.get(&leaf)
             .is_some_and(|(actual_prefix, actual_field)| *actual_prefix == prefix && actual_field == field);
-        let exact = (plan.private_runtime_reads.contains(&prefix) && receipt(&plan.private_runtime_copy_fields))
-            || (plan.private_runtime_writes.contains(&prefix) && receipt(&plan.private_runtime_copy_writes))
-            || receipt(&plan.private_runtime_copy_borrows);
+        let exact = super::projected_owner::exact_indexed_loan_copy_field(state, leaf, prefix, field)
+            || state.aggregate.as_ref().map(|frame| frame.plan()).is_some_and(|plan|
+                (plan.private_runtime_reads.contains(&prefix) && receipt(&plan.private_runtime_copy_fields))
+                || (plan.private_runtime_writes.contains(&prefix) && receipt(&plan.private_runtime_copy_writes))
+                || receipt(&plan.private_runtime_copy_borrows));
         if !exact || &field.structure != id || nodes.checked_expression_type(index) != Some(&ScalarType::U64)
             || !matches!(nodes.checked_place_type(base), Some(ScalarType::Struct(actual)) if actual == id)
         { return Err("runtime Copy field changed its private formal projection".into()); }

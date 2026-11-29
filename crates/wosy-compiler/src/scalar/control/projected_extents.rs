@@ -191,6 +191,7 @@ pub(crate) struct EmittableIndexedOwnerAccess {
     pub(crate) binding: ReferenceBindingId,
     pub(crate) selector: usize,
     pub(crate) point: CfgPointId,
+    pub(crate) field: Option<(usize, ScalarStructFieldId)>,
 }
 
 #[derive(Default)]
@@ -937,35 +938,33 @@ impl<'a> ProjectedExtents<'a> {
         })
     }
 
-    // If ordinary evaluation continues after the ownership transfer, the
-    // call declaration alone does not guarantee the move occurs. Prove that
-    // no actual function exit is reachable when the chosen event is removed.
-    fn indexed_tree_handoff_is_mandatory(&self, start: CfgPointId, handoff: CfgPointId,
+    // Follow the exact authored CFG from the first owned binding. On
+    // every path out of that scope exactly one certified call consumes it.
+    // Track pre/post-consumption separately: a merge must not inherit the
+    // proof from only one predecessor.
+    fn indexed_tree_handoffs_exact_once(&self, start: CfgPointId, handoffs: &BTreeSet<CfgPointId>,
         owner: &ReferenceBindingId,
     ) -> Option<()> {
         let leaving = self.facts.scope_exit_bindings.as_ref()?;
         let leaves_owner = |cursor| leaving.get(&cursor).is_some_and(|bindings| bindings.contains(owner));
-        let mut pending = vec![start];
+        let mut pending = vec![(start, false)];
         let mut seen = BTreeSet::new();
-        let mut removed_edge = false;
-        while let Some(cursor) = pending.pop() {
-            if cursor == handoff { removed_edge = true; continue; }
-            if !seen.insert(cursor) { continue; }
+        let mut observed = BTreeSet::new();
+        while let Some((cursor, mut transferred)) = pending.pop() {
+            if !seen.insert((cursor, transferred)) { continue; }
+            if handoffs.contains(&cursor) {
+                if transferred { return None; }
+                observed.insert(cursor);
+                transferred = true;
+            }
             let point = self.cfg.points.get(cursor.0)?;
-            if point.successors.is_empty() || leaves_owner(cursor) { return None; }
-            pending.extend(point.successors.iter().copied());
+            if leaves_owner(cursor) || point.successors.is_empty() {
+                if !transferred { return None; }
+            } else {
+                pending.extend(point.successors.iter().map(|&next| (next, transferred)));
+            }
         }
-        if !removed_edge { return None; }
-        // An owning handoff cannot execute at the same occurrence again
-        // while the original input is live under only one receipt.
-        seen.clear();
-        pending.extend(self.cfg.points.get(handoff.0)?.successors.iter().copied());
-        while let Some(cursor) = pending.pop() {
-            if cursor == handoff { return None; }
-            if !seen.insert(cursor) || leaves_owner(cursor) { continue; }
-            pending.extend(self.cfg.points.get(cursor.0)?.successors.iter().copied());
-        }
-        Some(())
+        (&observed == handoffs).then_some(())
     }
 
     pub(in crate::scalar) fn indexed_tree_receiver(
@@ -1105,6 +1104,8 @@ impl<'a> ProjectedExtents<'a> {
         }
         let mut tree_handoffs = BTreeMap::new();
         let mut inputs_moved = BTreeSet::new();
+        let mut handoff_paths = BTreeMap::<IndexedTreeInputKey, (&ReferenceBindingId, BTreeSet<CfgPointId>)>::new();
+        let mut handoff_ends = BTreeMap::<&ReferenceBindingId, BTreeSet<CfgPointId>>::new();
         // A finite forward graph proves its mandatory points in one scan.
         // A live predecessor skipping a point or an earlier exit disproves it.
         let forward_mandatory = (!handoffs.is_empty() && self.cfg.points.iter().all(|point|
@@ -1132,7 +1133,6 @@ impl<'a> ProjectedExtents<'a> {
             let K::Call { output: 0, argument_points, .. } = &self.cfg.points.get(point.0)?.kind
                 else { return None; };
             let [_] = self.cfg.points.get(point.0)?.successors.as_slice() else { return None; };
-            let all_paths = forward_mandatory.as_ref().is_some_and(|points| points.contains(&point));
             let mut lanes = BTreeMap::new();
             for (formal, &argument) in argument_points.iter().enumerate() {
                 let K::Read { binding: owner } = &self.cfg.points.get(argument.0)?.kind else { continue; };
@@ -1143,15 +1143,12 @@ impl<'a> ProjectedExtents<'a> {
                     else { return None; };
                 if element.as_ref() != &input.shape.root_element || point <= transfer
                     || *owner_start.get(owner)? >= argument
-                    || !inputs_moved.insert(key) || !transfer_reads.insert(argument) || !moved.insert(transfer)
-                    || owner_end.insert(owner, transfer).is_some()
-                    || indexed_plain_releases.remove(owner).is_none()
+                    || !transfer_reads.insert(argument) || !moved.insert(transfer)
+                    || owner_end.contains_key(owner)
+                    || !handoff_ends.entry(owner).or_default().insert(transfer)
                 { return None; }
-                if !all_paths {
-                    // A branch-local owner need not exist on a bypassing
-                    // path. Its own binding/scope still must reach this move.
-                    self.indexed_tree_handoff_is_mandatory(*owner_start.get(&input.owner)?, point, &input.owner)?;
-                }
+                let actual = handoff_paths.entry(key).or_insert_with(|| (owner, BTreeSet::new()));
+                if actual.0 != owner || !actual.1.insert(point) { return None; }
                 lanes.insert(formal, IndexedTreeHandoffLane {
                     receipt: key, owner: owner.clone(), input: input.clone(), retired: BTreeSet::new(),
                     cohort_conditions: BTreeSet::new(),
@@ -1161,6 +1158,13 @@ impl<'a> ProjectedExtents<'a> {
             if lanes.is_empty() || tree_handoffs.insert(occurrence,
                 IndexedTreeHandoff { call: occurrence, point, lanes }).is_some()
             { return None; }
+        }
+        for (key, (owner, calls)) in handoff_paths {
+            let source = *inputs.get(&key)?;
+            if calls.len() != 1 || !forward_mandatory.as_ref().is_some_and(|points| points.contains(calls.first().expect("collected call"))) {
+                self.indexed_tree_handoffs_exact_once(*owner_start.get(&source.owner)?, &calls, &source.owner)?;
+            }
+            if indexed_plain_releases.remove(owner).is_none() || !inputs_moved.insert(key) { return None; }
         }
         let forward_graph = self.cfg.points.iter().all(|point| point.successors.iter().all(|next| *next > point.id));
         let mut mandatory = BTreeSet::new();
@@ -1296,7 +1300,9 @@ impl<'a> ProjectedExtents<'a> {
                     output: 0, argument_points, ..
                 } if argument_points.as_slice() == [event.address])
                 || *owner_start.get(&receipt.owner)? >= event.address
-                || owner_end.get(&receipt.owner).is_some_and(|end| *end <= event.address)
+                || owner_end.get(&receipt.owner).into_iter().copied()
+                    .chain(handoff_ends.get(&receipt.owner).into_iter().flatten().copied())
+                    .any(|end| has_reachable(end, event.address, &mut |next| next == event.address))
                 || !call_points.insert(invocation) || !release_addresses.insert(event.address)
                 || !consumed.insert(event.address) || !indexed_release_points.insert(event.release)
                 || child_effect_points.insert(event.call.0, event.release).is_some()
@@ -1413,7 +1419,9 @@ impl<'a> ProjectedExtents<'a> {
         for (&issue, region) in &loans.region {
             let loan = loans.borrows.get(loans.issuances.get(&issue)?)?;
             if *owner_start.get(&loan.owner)? >= issue
-                || owner_end.get(&loan.owner).is_some_and(|end| crosses_end(*end, region))
+                || owner_end.get(&loan.owner).into_iter().copied()
+                    .chain(handoff_ends.get(&loan.owner).into_iter().flatten().copied())
+                    .any(|end| crosses_end(end, region))
                 || root_retirements.get(&loan.owner).is_some_and(|ends| ends.iter().any(|&end| crosses_end(end, region)))
             { return None; }
             for &point in region {
@@ -1630,10 +1638,14 @@ impl<'a> ProjectedExtents<'a> {
             if possible.len() != 1 || (read.write && receipt.mode != crate::scalar::ScalarReferenceMutability::Mutable)
                 || handles.get(handle) != Some(&issue)
                 || self.facts.evaluations.get(&read.handle) != Some(&pointer)
+                || read.field.as_ref().is_some_and(|(_, field)| read.write ||
+                    !matches!(&receipt.element, ScalarType::Struct(row) if row == &field.structure)
+                    || !matches!(&candidate.kind, K::ReadPlace { place: crate::ScalarPlace::Field {
+                        field: crate::scalar::ScalarFieldReference::Resolved(actual), .. }, .. } if actual == field))
                 || !used_holders.insert(pointer)
                 || loans.uses.insert(point, issue).is_some()
                 || loans.reads.insert(read.access.0, EmittableIndexedOwnerAccess {
-                    address: receipt.address.0, handle: read.handle.0, binding: handle.clone(), selector: read.selector.0, point,
+                    address: receipt.address.0, handle: read.handle.0, binding: handle.clone(), selector: read.selector.0, point, field: read.field.clone(),
                 }).is_some()
             { return None; }
             let needed = loans.region.entry(issue).or_default();
@@ -1922,8 +1934,13 @@ impl<'a> ProjectedExtents<'a> {
                 }
                 _ => return None,
             };
-            if target.binding != access.owner
-                || !matches!(target.projections.as_slice(), [ReferencePlaceProjection::Index(_)])
+            let exact = match (&access.field, target.projections.as_slice()) {
+                (None, [ReferencePlaceProjection::Index(_)]) => true,
+                (Some(field), [ReferencePlaceProjection::Index(_),
+                    ReferencePlaceProjection::Field(crate::scalar::ScalarFieldReference::Resolved(actual))]) => field == actual,
+                _ => false,
+            };
+            if target.binding != access.owner || !exact
                 || self.facts.evaluations.get(&access.index) != Some(&access.evaluated_index)
             { return None; }
             self.install_corridor(access.evaluated_index, point, &[])?;

@@ -278,6 +278,7 @@ pub(super) struct LocalIndexedScalarAccess {
     pub(super) index: OccurrenceOrdinal,
     pub(super) evaluated_index: super::CfgPointId,
     pub(super) store_rhs: Option<super::CfgPointId>,
+    pub(super) field: Option<ScalarStructFieldId>,
 }
 
 #[derive(Debug)]
@@ -365,6 +366,7 @@ pub(super) struct IndexedOwnerAccess {
     pub(super) handle: OccurrenceOrdinal,
     pub(super) selector: OccurrenceOrdinal,
     pub(super) write: bool,
+    pub(super) field: Option<(usize, ScalarStructFieldId)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -4211,8 +4211,16 @@ impl<'a> ReferenceFlowBuilder<'a> {
             place: checked, address_ordinal, element: element.as_ref().clone(), origin: *origins.iter().next()?, mode: *mutability })
     }
 
+    fn indexed_owner_read_handle(&self, handle: &ReferenceBindingId) -> bool {
+        self.capture_projected_owners && self.proof_points.indexed_owner_borrows.keys().any(|issue| {
+            let [bind] = self.cfg.points[issue.0].successors.as_slice() else { return false; };
+            matches!(&self.cfg.points[bind.0].kind, CfgPointKind::Bind { binding } if binding == handle)
+        })
+    }
+
     fn record_indexed_owner_access(
         &mut self, point: CfgPointId, pointer: CfgPointId, access: OccurrenceOrdinal, write: bool,
+        field: Option<(usize, ScalarStructFieldId)>,
     ) -> bool {
         if self.proof_points.indexed_owner_borrows.is_empty() { return false; }
         let handle_place = self.place_ordinal(OccurrenceParent::Place(access), OccurrenceEdge::PlaceBase);
@@ -4222,7 +4230,11 @@ impl<'a> ReferenceFlowBuilder<'a> {
             else { return false; };
         if !matches!(self.call_sites.prepared_plain_name(handle), Some(PlainNameIdentity::Lexical(actual)) if actual == binding)
             || self.call_sites.structure.checked_types.expressions.get(&selector) != Some(&ScalarType::U64)
-            || !self.call_sites.structure.checked_types.places.get(&access).is_some_and(aggregate::ordinary_value)
+            || !self.call_sites.structure.checked_types.places.get(&field.as_ref()
+                .map_or(access, |(leaf, _)| OccurrenceOrdinal(*leaf))).is_some_and(aggregate::ordinary_value)
+            || field.as_ref().is_some_and(|(_, field)| write ||
+                !matches!(self.call_sites.structure.checked_types.places.get(&access),
+                    Some(ScalarType::Struct(actual)) if actual == &field.structure))
         { return false; }
         // Candidate only: the terminated-flow solver later proves actual
         // reaching loan, custody, liveness and all uses of this handle.
@@ -4230,7 +4242,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             .is_some_and(|origins| origins.iter().any(|origin| self.proof_points.indexed_owner_origins.contains(origin)));
         if !matches_issued && write { return false; }
         self.proof_points.indexed_owner_accesses.insert(point, super::control::IndexedOwnerAccess {
-            access, handle, selector, write,
+            access, handle, selector, write, field,
         });
         matches_issued
     }
@@ -4394,12 +4406,21 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 }
             }
         }
-        let ScalarPlace::Index { base, .. } = place else { return; };
-        let base_ordinal = self.place_ordinal(OccurrenceParent::Place(ordinal), OccurrenceEdge::PlaceBase);
+        let (indexed, indexed_ordinal, scalar_field) = match place {
+            ScalarPlace::Index { .. } => (place, ordinal, None),
+            ScalarPlace::Field { base, field: ScalarFieldReference::Resolved(field), .. }
+                if matches!(base.as_ref(), ScalarPlace::Index { .. }) =>
+                (base.as_ref(), self.place_ordinal(OccurrenceParent::Place(ordinal), OccurrenceEdge::PlaceBase), Some(field)),
+            _ => return,
+        };
+        let ScalarPlace::Index { base, .. } = indexed else { return; };
+        let base_ordinal = self.place_ordinal(OccurrenceParent::Place(indexed_ordinal), OccurrenceEdge::PlaceBase);
         let checked = &self.call_sites.structure.checked_types;
         let Some(ScalarType::RuntimeArray { element, .. }) = checked.places.get(&base_ordinal) else { return; };
-        let index = self.expression_ordinal(OccurrenceParent::Place(ordinal), OccurrenceEdge::PlaceIndex);
-        if checked.places.get(&ordinal) != Some(element.as_ref()) || !aggregate::ordinary_value(element)
+        let index = self.expression_ordinal(OccurrenceParent::Place(indexed_ordinal), OccurrenceEdge::PlaceIndex);
+        if checked.places.get(&indexed_ordinal) != Some(element.as_ref())
+            || !checked.places.get(&ordinal).is_some_and(aggregate::ordinary_value)
+            || scalar_field.is_some_and(|field| !matches!(element.as_ref(), ScalarType::Struct(row) if row == &field.structure))
             || checked.expressions.get(&index) != Some(&ScalarType::U64)
         { return; }
         let (owner, field, detached_from) = match base.as_ref() {
@@ -4423,6 +4444,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             self.proof_points.local_indexed_scalar_accesses.insert(point,
                                 super::control::LocalIndexedScalarAccess {
                                     owner: owner.clone(), place: ordinal, index, evaluated_index, store_rhs,
+                                    field: scalar_field.cloned(),
                                 });
                         }
                     }
@@ -4432,6 +4454,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             }
             _ => return,
         };
+        if scalar_field.is_some() { return; }
         let Some(&evaluated_index) = self.proof_points.evaluations.get(&index) else { return; };
         self.proof_points.projected_array_accesses.insert(point, super::control::ProjectedArrayAccess {
             owner, field, detached_from, place: ordinal, index, evaluated_index, store_rhs,
@@ -4556,9 +4579,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         let prefix = self.place_ordinal(OccurrenceParent::Place(access), OccurrenceEdge::PlaceBase);
                         let selector = self.expression_ordinal(OccurrenceParent::Place(prefix), OccurrenceEdge::PlaceIndex);
                         let types = &self.call_sites.structure.checked_types;
-                        if !matches!(self.call_sites.boundary.parameters.as_slice(), [_, selector] if selector.ty == ScalarType::U64)
-                            || !matches!(self.call_sites.boundary.results.as_slice(), [output] if aggregate::ordinary_value(&output.ty))
-                            || !matches!(types.places.get(&prefix), Some(ScalarType::Struct(actual)) if actual == id)
+                        if !matches!(types.places.get(&prefix), Some(ScalarType::Struct(actual)) if actual == id)
                             || !types.places.get(&access).is_some_and(aggregate::ordinary_value)
                             || types.expressions.get(&selector) != Some(&ScalarType::U64)
                         { return None; }
@@ -4574,8 +4595,10 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         OccurrenceEdge::DereferencePointer);
                     match self.call_sites.prepared_plain_name(pointer)? {
                         PlainNameIdentity::Lexical(handle) => {
-                            if field.is_some() && self.call_sites.boundary.parameters.first()
-                                .is_none_or(|slot| slot.span != handle.declaration_span)
+                            if field.is_some() && !self.indexed_owner_read_handle(handle) && (
+                                self.call_sites.boundary.parameters.first().is_none_or(|slot| slot.span != handle.declaration_span)
+                                || !matches!(self.call_sites.boundary.parameters.as_slice(), [_, selector] if selector.ty == ScalarType::U64)
+                                || !matches!(self.call_sites.boundary.results.as_slice(), [output] if aggregate::ordinary_value(&output.ty)))
                             { None }
                             else if let Some((prefix, field)) = field {
                                 Some((prefix, Some(handle.declaration_span), Some((access.0, field))))
@@ -4659,7 +4682,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 let canonical = self.proof_place(place, ordinal).into_owned();
                 self.record_runtime_array_field_site(point, ordinal, &canonical, None);
                 if pointer_point.is_none() && (!self.proof_points.indexed_carrier_roots.is_empty()
-                    || !self.proof_points.indexed_carrier_installs.is_empty())
+                    || !self.proof_points.indexed_carrier_installs.is_empty()
+                    || matches!(place, ScalarPlace::Field { base, .. } if matches!(base.as_ref(), ScalarPlace::Index { .. })))
                 {
                     self.record_projected_array_access(point, ordinal, None);
                 }
@@ -4692,14 +4716,16 @@ impl<'a> ReferenceFlowBuilder<'a> {
             let pointer = pointer_point.expect("typed runtime exclusive read pointer");
             if let Some(site) = self.local_runtime_exclusive_site(pointer, access) {
                 self.cfg.runtime_array_exclusive_sites.insert(point, site);
-            } else if !self.record_indexed_owner_access(point, pointer, access, false) {
+            } else if !self.record_indexed_owner_access(point, pointer, access, false, None) {
                 return Err(self.missing_context(span, ReferenceAnalysisErrorReason::MissingDereferencedArrayExtent));
             }
         }
         if let Some((access, handle, field)) = runtime_read {
-            if handle.is_some() && field.is_none() {
-                if let Some(pointer) = pointer_point {
-                    self.record_indexed_owner_access(point, pointer, access, false);
+            if let (Some(_), Some(pointer)) = (handle, pointer_point) {
+                let exact = matches!(&self.cfg.points[pointer.0].kind,
+                    CfgPointKind::Read { binding } if self.indexed_owner_read_handle(binding));
+                if field.is_none() || exact {
+                    self.record_indexed_owner_access(point, pointer, access, false, field.clone());
                 }
             }
             self.cfg.runtime_array_read_sites.insert(point, RuntimeArrayReadSite {
@@ -7748,7 +7774,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
             {
                 let canonical = self.proof_place(&target.place, slot.destination).into_owned();
                 self.record_runtime_array_field_site(install, slot.destination, &canonical, None);
-                if !self.proof_points.indexed_carrier_roots.is_empty() || !self.proof_points.indexed_carrier_installs.is_empty() {
+                if !self.proof_points.indexed_carrier_roots.is_empty() || !self.proof_points.indexed_carrier_installs.is_empty()
+                    || matches!(&canonical, ScalarPlace::Field { base, .. } if matches!(base.as_ref(), ScalarPlace::Index { .. }))
+                {
                     self.record_projected_array_access(install, slot.destination, Some(rhs_point));
                 }
                 if !self.proof_points.indexed_owner_installs.is_empty() {
@@ -7782,7 +7810,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         && self.local_runtime_exclusive_place(&target.place, slot.destination).is_some();
                     if let Some(site) = local.then(|| self.local_runtime_exclusive_site(pointer_point, slot.destination)).flatten() {
                         self.cfg.runtime_array_exclusive_sites.insert(install, site);
-                    } else if local && self.record_indexed_owner_access(install, pointer_point, slot.destination, true) {
+                    } else if local && self.record_indexed_owner_access(install, pointer_point, slot.destination, true, None) {
                         // Candidate for the full indexed loan proof; an
                         // unsealed occurrence is rejected before lowering.
                     } else if let Some((prefix, field)) = (self.capture_private_runtime_reads && ordinary_store
