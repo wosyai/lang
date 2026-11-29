@@ -685,22 +685,48 @@ impl<'a> ProjectedExtents<'a> {
         let mut indexed_plain_releases = BTreeMap::new();
         let mut call_points = BTreeSet::new();
         let mut by_owner = BTreeMap::new();
-        let mut routes = BTreeMap::new();
         for (owner, (call, occurrence, ty)) in &self.facts.indexed_tree_call_receivers {
             let shape = *selected.get(&occurrence.0)?;
             if self.cfg.primary_call_point(*occurrence) != Some(*call)
                 || !matches!(ty, ScalarType::RuntimeArray { element, .. } if element.as_ref() == &shape.root_element)
-                || shape.nodes.iter().any(|node| !matches!(node.row, IndexedOwnerRow::Literal(_)))
             { return None; }
             let at = self.cfg.points.get(call.0)?;
+            let K::Call { argument_points, .. } = &at.kind else { return None; };
             let [bind] = at.successors.as_slice() else { return None; };
             if !matches!(&self.cfg.points.get(bind.0)?.kind, K::Bind { binding } if binding == owner)
                 || self.initialized.get(bind).copied().flatten() != Some(*call)
                 || !call_points.insert(*call) || by_owner.insert(owner, occurrence.0).is_some()
             { return None; }
-            let input = super::projected_tree::IndexedTreeInput { owner: owner.clone(), call: *call, shape: shape.clone() };
-            let mut paths = BTreeMap::new();
-            for (slot, node) in shape.nodes.iter().enumerate() {
+            let mut input = super::projected_tree::IndexedTreeInput { owner: owner.clone(), call: *call, shape: shape.clone() };
+            let formal_rows = std::mem::take(&mut input.shape.formal_rows);
+            let mut remapped_rows = BTreeMap::new();
+            for (slot, node) in input.shape.nodes.iter_mut().enumerate() {
+                if let IndexedOwnerRow::Stable(binding) = &node.row {
+                    if let Some(actual) = remapped_rows.get(binding) {
+                        node.row = IndexedOwnerRow::clone(actual);
+                    } else {
+                        let actual = if let Some(&formal) = formal_rows.get(binding) {
+                            match &self.cfg.points.get(argument_points.get(formal)?.0)?.kind {
+                                K::Read { binding } => IndexedOwnerRow::Stable(binding.clone()),
+                                K::Evaluate(ScalarExpression::Integer { value, .. }) =>
+                                    IndexedOwnerRow::Literal(u64::try_from(value).ok()?),
+                                _ => return None,
+                            }
+                        } else {
+                            // An internal stable row can be retired without
+                            // introducing a false caller lexical equality.
+                            let mut opaque = owner.clone();
+                            opaque.kind = crate::scalar::ReferenceBindingKind::CallOutput {
+                                point: *call, output: shape.nodes.len().checked_add(slot)?.checked_add(1)?,
+                            };
+                            IndexedOwnerRow::Stable(opaque)
+                        };
+                        remapped_rows.insert(binding.clone(), actual.clone());
+                        node.row = actual;
+                    }
+                }
+            }
+            for (slot, node) in input.shape.nodes.iter().enumerate() {
                 let parent = match node.parent {
                     Some(parent) if parent < slot => input.subtree_identity(parent)?,
                     Some(_) => return None,
@@ -710,13 +736,19 @@ impl<'a> ProjectedExtents<'a> {
                     let key = (parent, node.row.clone(), node.field.clone());
                     if conditional_children.insert(key, node.presence).is_some() { return None; }
                 }
-                if paths.insert((node.parent, &node.row, &node.field), (slot, node)).is_some() { return None; }
             }
-            routes.insert(occurrence.0, paths);
             indexed_plain_releases.insert(owner.clone(), shape.root_element.clone());
             received_trees.insert(occurrence.0, input);
         }
         if received_trees.is_empty() || received_trees.len() != selected.len() { return None; }
+        let mut routes = BTreeMap::new();
+        for (&occurrence, input) in &received_trees {
+            let mut paths = BTreeMap::new();
+            for (slot, node) in input.shape.nodes.iter().enumerate() {
+                if paths.insert((node.parent, &node.row, &node.field), (slot, node)).is_some() { return None; }
+            }
+            routes.insert(occurrence, paths);
+        }
         let loans = self.indexed_loans(&BTreeSet::new(), &HashMap::new())?;
         for loan in loans.borrows.values() {
             if loan.mode != crate::scalar::ScalarReferenceMutability::Shared { return None; }
@@ -1689,7 +1721,7 @@ impl<'a> ProjectedExtents<'a> {
                 }
                 let element_for = |field: &ScalarStructFieldId| elements.get(field).map(|element| (*element).clone());
                 let shape = super::projected_tree::exact_shape(
-                    root, &result.element, &live.children, &live.nested, element_for,
+                    root, &result.element, &live.children, &live.nested, &self.facts.formals, element_for,
                 )?;
                 if carrier_flow.returned_tree.replace(shape).is_some() { return None; }
                 drain(root, &mut live.children, &mut live.nested, &mut live.nested_owners)?;

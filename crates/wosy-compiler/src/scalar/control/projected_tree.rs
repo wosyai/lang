@@ -1,7 +1,7 @@
 // The ordered shape is compile-time evidence, not a shadow heap. Its
 // slots accompany the observable moved root with exactly the previous
 // real base and extent for each authored descendant.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::{IndexedOwnerRow, ScalarStructFieldId, ScalarType};
 use super::super::{CfgPointId, ReferenceBindingId, ReferenceBindingKind};
@@ -23,6 +23,7 @@ pub(crate) struct IndexedTreeNode {
 pub(crate) struct IndexedTreeShape {
     pub(crate) root_element: ScalarType,
     pub(crate) nodes: Vec<IndexedTreeNode>,
+    pub(crate) formal_rows: BTreeMap<ReferenceBindingId, usize>,
 }
 
 impl IndexedTreeShape {
@@ -53,6 +54,7 @@ pub(super) fn exact_shape<'a>(
     element: &ScalarType,
     children: &BTreeMap<&'a ReferenceBindingId, Children<'a>>,
     nested: &BTreeMap<&'a ReferenceBindingId, Nested<'a>>,
+    formals: &HashMap<usize, ReferenceBindingId>,
     field_element: impl Fn(&ScalarStructFieldId) -> Option<ScalarType>,
 ) -> Option<IndexedTreeShape> {
     let mut seen = BTreeSet::new();
@@ -93,5 +95,11 @@ pub(super) fn exact_shape<'a>(
             }
         }
     }
-    Some(IndexedTreeShape { root_element: element.clone(), nodes })
+    let stable: BTreeSet<_> = nodes.iter().filter_map(|value| match &value.row {
+        IndexedOwnerRow::Stable(binding) => Some(binding),
+        IndexedOwnerRow::Literal(_) => None,
+    }).collect();
+    let formal_rows = formals.iter().filter_map(|(&slot, binding)| stable.contains(binding)
+        .then_some((binding.clone(), slot))).collect();
+    Some(IndexedTreeShape { root_element: element.clone(), nodes, formal_rows })
 }

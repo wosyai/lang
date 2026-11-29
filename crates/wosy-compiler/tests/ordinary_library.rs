@@ -4496,6 +4496,18 @@ fn indexed_tree_return_preserves_optional_child_retirement_without_authorizing_i
     verify_entire_indexed_tree_result(&source_text, "-optional");
 }
 
+#[test]
+fn indexed_tree_result_maps_stable_row_to_its_exact_caller_argument() {
+    let fixture = include_str!("fixtures/projected-owner-returned-indexed-tree.w")
+        .replace("Branch[](u64) _build = fn(count)", "Branch[](u64,u64) _build = fn(count,row)")
+        .replace("root[0].tips", "root[row].tips");
+    for (argument, check) in [("index", "-stable"), ("1", "-literal")] {
+        let source_text = fixture.replace("_build(count)", &format!("_build(count,{argument})"))
+            .replace("incoming[0].tips", &format!("incoming[{argument}].tips"));
+        verify_entire_indexed_tree_result(&source_text, check);
+    }
+}
+
 fn verify_entire_indexed_tree_result(source_text: &str, qualifier: &str) {
     let src = source("projected_indexed_tree_return", "src/main.w");
     for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
@@ -4534,10 +4546,11 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %index) {{
                 format!("{llvm}{adapter}")).unwrap();
         }
         for invalid in [
-            if qualifier == "-optional" {
-                source_text.replace("tips[0].payload", "tips[1].payload")
-            } else {
-                source_text.replace("tips[1].payload", "tips[2].payload")
+            match qualifier {
+                "-optional" => source_text.replace("tips[0].payload", "tips[1].payload"),
+                "-stable" => source_text.replace("incoming[index]", "incoming[count]"),
+                "-literal" => source_text.replace("_build(count,1)", "_build(count,0)"),
+                _ => source_text.replace("tips[1].payload", "tips[2].payload"),
             },
             source_text.replace(" _build ", " exported_build ").replace("_build(", "exported_build("),
         ] {
