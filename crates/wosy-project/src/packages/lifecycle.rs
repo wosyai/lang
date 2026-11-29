@@ -1,4 +1,4 @@
-use super::git_sync::{dirty_checkout, overlay_receipt, tree_identity, FrozenRoutes, PreviousCheckout, PristinePackage, Staging, PINS};
+use super::git_sync::{dirty_checkout, overlay_receipt, FrozenRoutes, PreviousCheckout, PristinePackage, Staging, PINS};
 use super::patches::{GitOverlay, PatchId, PatchStack, PatchStackId, PATCHES};
 use super::snapshot::MANIFEST;
 use super::{graph, load_git, load_local_declarations, GitDirectory, GitProject, LockedPackage, PackageLock, ProjectSnapshot, DEPS, LOCKFILE};
@@ -194,13 +194,61 @@ fn patch_directory(
     parent.directory(name)?.ok_or_else(|| format!("patch directory {} disappeared", name.display()))
 }
 
+#[cfg(windows)]
+pub fn update_dependencies(root: &Path) -> Result<(), String> {
+    use super::snapshot::windows::native_git_backend::Writer;
+    let snapshot = ProjectSnapshot::native_writer(root)?;
+    let native = std::cell::RefCell::new(None);
+    update_dependencies_from(&snapshot, || {
+        let mut slot = native.borrow_mut();
+        let writer = slot.insert(Writer::open(&snapshot.windows, snapshot.root())?);
+        writer.project()
+    }, |_, update| {
+        let held = native.borrow();
+        let writer = held.as_ref().ok_or("native Git update lost its exclusive writer")?;
+        snapshot.require_unchanged(&update.manifest)?;
+        let lock = update.lock_changed.then(|| update.staging.windows_planned_lock_bytes()).transpose()?;
+        writer.publish(update.staging, &update.pins, &update.manifest,
+            snapshot.lock_bytes()?.ok_or("native Git update requires lock bytes")?, lock.as_deref())
+    })
+}
+
+#[cfg(not(windows))]
 pub fn update_dependencies(root: &Path) -> Result<(), String> {
     let snapshot = ProjectSnapshot::writer(root)?;
-    let (manifest, root_name, declarations) = root_graph(&snapshot)?;
+    update_dependencies_from(&snapshot, || snapshot.git_project(), |git, update| {
+        update.staging.publish_with(git, |stage| {
+            snapshot.require_unchanged(&update.manifest)?;
+            if update.lock_changed {
+                let stage = stage.expect("prepared lock stage");
+                stage.handle.exchange(Path::new("updated-lock"), &git.directory, Path::new(LOCKFILE))
+                    .map_err(|error| format!("cannot publish {LOCKFILE}: {error}"))?;
+            }
+            Ok(())
+        })
+    })
+}
+
+pub(super) struct PlannedUpdate {
+    pub(super) manifest: String,
+    #[cfg(windows)]
+    pub(super) pins: PackageLock,
+    pub(super) lock_changed: bool,
+    pub(super) staging: Staging,
+}
+
+pub(super) fn update_dependencies_from(
+    snapshot: &ProjectSnapshot,
+    open: impl Fn() -> Result<GitProject, String>,
+    publish: impl FnOnce(&GitProject, PlannedUpdate) -> Result<(), String>,
+) -> Result<(), String> {
+    let (manifest, root_name, declarations) = root_graph(snapshot)?;
     let mut git = None;
     let mut original = Staging::default();
     let mut new = Staging::default();
     let mut pins = PackageLock::default();
+    #[cfg(windows)]
+    let mut unchanged_generation = BTreeMap::new();
 
     // The current lock is the old generation's exact Git set. Only one
     // walk plans the successor, from freshly staged authored overlays and
@@ -218,7 +266,8 @@ pub fn update_dependencies(root: &Path) -> Result<(), String> {
                 if old.is_some_and(|record| record.source != *source) {
                     return Err(format!("dependency {name} changes its declared Git source during update"));
                 }
-                let git = git_project(&snapshot, &mut git)?;
+                if git.is_none() { git = Some(open()?); }
+                let git = git.as_ref().expect("opened Git project");
                 let (pristine, revision) = new.fetch_requirement(git, name, requirement, true)?;
                 let pin = match old {
                     Some(old) if old.revision == revision => {
@@ -239,9 +288,8 @@ pub fn update_dependencies(root: &Path) -> Result<(), String> {
                 let loaded = load_git(snapshot.root(), declaration, candidate.clone(), &pin, None)?;
                 let routes = FrozenRoutes::capture(&loaded.dependencies);
                 let installed = old.map(|pin| git.installed(name, pin)).transpose()?.flatten();
-                if let Some(current) = installed.as_ref().filter(|current| {
-                    current.stack == stack.identity() && old.is_some_and(|record| *record == pin)
-                }) {
+                match installed {
+                    Some(current) if current.stack == stack.identity() && old.is_some_and(|record| *record == pin) => {
                     // Advance the recorded, resolved routing (for example
                     // after a snapshot introduced a dependency) without
                     // replacing working bytes already at this pin and stack.
@@ -249,15 +297,23 @@ pub fn update_dependencies(root: &Path) -> Result<(), String> {
                         new.refresh_receipt(
                             git, name, &pin, &stack, current.checkout.clone(), working, &routes,
                         )?;
+                    } else {
+                        #[cfg(windows)]
+                        if git.selected_deps.is_some() {
+                            unchanged_generation.insert(name.to_owned(), (
+                                stack, candidate, working, current, routes,
+                            ));
+                        }
                     }
-                } else {
+                    }
+                    installed => {
                     let previous = if let Some(old) = old {
                         installed.map(|current| -> Result<_, String> {
                             let baseline = match current.baseline {
                                 Some(baseline) => baseline,
                                 None => original.pristine(git, name, old)?.identity.working,
                             };
-                            if tree_identity(&current.checkout)?.working != baseline {
+                            if current.working_tree()?.working != baseline {
                                 return Err(dirty_checkout(git, name));
                             }
                             Ok(PreviousCheckout { checkout: current.checkout, baseline })
@@ -266,6 +322,7 @@ pub fn update_dependencies(root: &Path) -> Result<(), String> {
                         None
                     };
                     new.prepare_install(git, name, &pin, &stack, candidate, working, previous, &routes)?;
+                    }
                 }
                 pins.packages.insert(name.to_owned(), pin);
                 Ok(loaded)
@@ -273,6 +330,7 @@ pub fn update_dependencies(root: &Path) -> Result<(), String> {
         }
     })?;
     pins.check_reached(&new_closure.git_packages)?;
+    drop(new_closure);
     // A local-only project with an unrelated legacy lock remains read-only.
     let current_lock = match snapshot.parsed_lock() {
         Ok(Some(lock)) if !lock.packages.is_empty() || !pins.packages.is_empty() => lock,
@@ -280,7 +338,8 @@ pub fn update_dependencies(root: &Path) -> Result<(), String> {
         Err(error) => return Err(error),
         _ => return Err(format!("Git dependency updates require {LOCKFILE}")),
     };
-    let git = git_project(&snapshot, &mut git)?;
+    if git.is_none() { git = Some(open()?); }
+    let git = git.as_ref().expect("opened Git project");
     for (name, pin) in &current_lock.packages {
         if !pins.packages.contains_key(name) {
             let previous = git.installed(name, pin)?.map(|installed| -> Result<_, String> {
@@ -295,18 +354,25 @@ pub fn update_dependencies(root: &Path) -> Result<(), String> {
     }
     let lock_changed = &pins != current_lock;
     if lock_changed {
+        #[cfg(windows)]
+        for (name, (stack, candidate, working, incumbent, routes)) in unchanged_generation {
+            // Staging an alias generation replaces the installed directory as
+            // a unit. Refuse a pristine copy if it would discard local edits in
+            // one of the otherwise unchanged packages.
+            let pin = &pins.packages[&name];
+            let baseline = incumbent.baseline.unwrap_or(working);
+            if incumbent.working_tree()?.working != baseline { return Err(dirty_checkout(git, &name)); }
+            new.prepare_install(git, &name, pin, &stack, candidate, working,
+                Some(PreviousCheckout { checkout: incumbent.checkout, baseline }), &routes)?;
+        }
         let stage = new.workspace(git)?;
         fs::write(stage.path.join("updated-lock"), pins.render())
             .map_err(|error| format!("cannot stage {LOCKFILE}: {error}"))?;
     }
-    new.publish_with(git, |stage| {
-        snapshot.require_unchanged(&manifest)?;
-        if lock_changed {
-            let stage = stage.expect("prepared lock stage");
-            stage.handle.exchange(Path::new("updated-lock"), &git.directory, Path::new(LOCKFILE))
-                .map_err(|error| format!("cannot publish {LOCKFILE}: {error}"))?;
-        }
-        Ok(())
+    publish(git, PlannedUpdate {
+        manifest, lock_changed, staging: new,
+        #[cfg(windows)]
+        pins,
     })
 }
 
