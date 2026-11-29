@@ -1,0 +1,169 @@
+diff --git a/crates/wosy-project/src/packages/init_windows.rs b/crates/wosy-project/src/packages/init_windows.rs
+index 12453392c9d0a80739320a9fb2a077dcfbdf224c..2158320947e25c1a54656bbb53905332e6eeaee5 100644
+--- a/crates/wosy-project/src/packages/init_windows.rs
++++ b/crates/wosy-project/src/packages/init_windows.rs
+@@ -932,11 +932,14 @@ mod tests {
+             Ok(Self { plan, files })
+         }
+ 
+-        fn write_all_then_manifest(self) -> io::Result<()> {
++        fn write_all_then_manifest(self) -> io::Result<()> { self.write_until(|_| true) }
++
++        fn write_until(self, mut allow: impl FnMut(usize) -> bool) -> io::Result<()> {
+             use std::io::{Seek, SeekFrom};
+             // The constructor is the only gate and no bytes are exposed to
+             // this routine until every target has been checked.
+-            for ((path, contents), target) in self.plan.0.iter().zip(self.files.iter_mut()) {
++            for (index, ((path, contents), target)) in self.plan.0.iter().zip(self.files.iter_mut()).enumerate() {
++                if !allow(index) { return Err(io::Error::other("fixture stopped before next write")); }
+                 target.handle.write_all(contents.as_bytes())?;
+                 target.handle.sync_all()?;
+                 target.handle.seek(SeekFrom::Start(0))?;
+@@ -1016,6 +1019,147 @@ mod tests {
+         println!("full stock guarded writer PASS: all files exact and manifest released last");
+     }
+ 
++    #[test]
++    fn init_integrated_private_stock_transaction_windows() {
++        use std::collections::BTreeMap;
++        use windows_sys::Win32::Storage::FileSystem::WRITE_DAC;
++        for mode in ["receipt-denial", "write-recovery", "commit"] {
++            let scratch = Scratch::new();
++            let root = open_root_with_access(scratch.path(), ACCESS | READ_CONTROL).unwrap();
++            let root_policy = InitSecurity::read(&root).unwrap();
++            let stage = InitStage::create(&root, "qualified_stage").unwrap();
++            let plan = ScaffoldPlan::memory_only();
++            let access = GENERIC_READ | GENERIC_WRITE | DELETE | WRITE_DAC;
++            let open = |parent: &File, name, kind, disposition| child(parent, name,
++                access, 0, disposition, kind).unwrap();
++            let private = |handle: &File, intended: &[u8], is_dir| {
++                let policy = InitSecurity::parse(intended).unwrap();
++                native_empty_acl(handle, &owner_system_only(&policy.owner, is_dir), true).unwrap();
++                private_allow_principals(&InitSecurity::read(handle).unwrap(), &policy.owner, true).unwrap();
++            };
++            let finish = |handle: &File, intended: &[u8]| {
++                assert_eq!(handle.metadata().unwrap().len(), 0);
++                restore_empty_native_descriptor(handle, intended).unwrap();
++                InitSecurity::parse(intended).unwrap()
++                    .require_same(&InitSecurity::read(handle).unwrap()).unwrap();
++            };
++            let mut parents = BTreeMap::new();
++            let mut files_by_path = BTreeMap::new();
++            let mut controls = Vec::new();
++            for top in ROOT_ENTRIES.iter().copied() {
++                if matches!(top, "src" | "scripts") {
++                    let reference = open(&root, &format!("reference_{top}"), FILE_DIRECTORY_FILE, FILE_CREATE);
++                    let intended = security(&reference).unwrap();
++                    let directory = open(&root, &format!("input_{top}"), FILE_DIRECTORY_FILE, FILE_CREATE);
++                    let directory_id = identity(&directory).unwrap();
++                    rename_owned_no_replace(&directory, stage.file(), top).unwrap();
++                    private(&directory, &intended, true);
++                    let mut children = Vec::new();
++                    for (path, _) in &plan.0 {
++                        let Some((ancestor, name)) = path.split_once('/') else { continue; };
++                        if ancestor != top { continue; }
++                        let control = open(&reference, name, FILE_NON_DIRECTORY_FILE, FILE_CREATE);
++                        let natural = security(&control).unwrap();
++                        let empty = open(&directory, name, FILE_NON_DIRECTORY_FILE, FILE_CREATE);
++                        let id = identity(&empty).unwrap();
++                        private(&empty, &natural, false);
++                        assert_eq!(empty.metadata().unwrap().len(), 0);
++                        drop(empty);
++                        controls.push(control);
++                        children.push((*path, name, natural, id));
++                    }
++                    rename_owned_no_replace(&directory, &root, top).unwrap();
++                    assert_eq!(identity(&directory).unwrap(), directory_id);
++                    finish(&directory, &intended);
++                    for (path, name, natural, id) in children {
++                        let empty = open(&directory, name, FILE_NON_DIRECTORY_FILE, FILE_OPEN);
++                        assert_eq!(identity(&empty).unwrap(), id);
++                        finish(&empty, &natural);
++                        files_by_path.insert(path, EmptyFinal { path, handle: empty,
++                            identity: id, natural: InitSecurity::parse(&natural).unwrap() });
++                    }
++                    controls.push(reference);
++                    parents.insert(top, (directory, InitSecurity::parse(&intended).unwrap(), directory_id));
++                } else {
++                    let control = open(&root, "file_reference", FILE_NON_DIRECTORY_FILE, FILE_CREATE);
++                    let natural = security(&control).unwrap();
++                    let empty = open(&root, "file_input", FILE_NON_DIRECTORY_FILE, FILE_CREATE);
++                    let id = identity(&empty).unwrap();
++                    rename_owned_no_replace(&empty, stage.file(), top).unwrap();
++                    private(&empty, &natural, false);
++                    rename_owned_no_replace(&empty, &root, top).unwrap();
++                    assert_eq!(identity(&empty).unwrap(), id);
++                    finish(&empty, &natural);
++                    remove_owned(&control).unwrap();
++                    drop(control);
++                    files_by_path.insert(top, EmptyFinal { path: top, handle: empty,
++                        identity: id, natural: InitSecurity::parse(&natural).unwrap() });
++                }
++            }
++
++            let mut files: Vec<_> = plan.0.iter().map(|(path, _)| files_by_path.remove(*path).unwrap()).collect();
++            assert!(files_by_path.is_empty());
++            // Independent natural descriptors are retained for all parents.
++            let mut dirs = vec![(&root, root_policy, identity(&root).unwrap())];
++            for (_, (dir, expected, expected_id)) in &parents {
++                assert_eq!(identity(dir).unwrap(), *expected_id);
++                expected.require_same(&InitSecurity::read(dir).unwrap()).unwrap();
++                dirs.push((dir, InitSecurity::read(dir).unwrap(), *expected_id));
++            }
++            let manifest_index = files.len() - 1;
++            let inaccessible = || child(&root, "wosy.toml", GENERIC_READ,
++                FILE_SHARE_READ, FILE_OPEN, FILE_NON_DIRECTORY_FILE);
++            assert_eq!(inaccessible().unwrap_err().raw_os_error(), Some(32));
++            if mode == "receipt-denial" {
++                files[manifest_index].natural.control ^= 0x0400;
++                assert!(AuthorizedEmpty::authorize(&plan, &mut files, &dirs).is_err());
++                assert!(files.iter().all(|entry| entry.handle.metadata().unwrap().len() == 0));
++                for entry in files.iter().rev().filter(|entry| !entry.path.contains('/')) {
++                    rename_owned_no_replace(&entry.handle, stage.file(), entry.path).unwrap();
++                    assert_eq!(identity(&entry.handle).unwrap(), entry.identity);
++                }
++                // Windows forbids moving a parent while leaves are open.
++                drop(files);
++                for (name, (dir, _, id)) in parents.iter().rev() {
++                    rename_owned_no_replace(dir, stage.file(), name).unwrap();
++                    assert_eq!(identity(dir).unwrap(), *id);
++                }
++                assert!(ROOT_ENTRIES.iter().all(|name| !scratch.path().join(name).exists()));
++            } else if mode == "write-recovery" {
++                let authorized = AuthorizedEmpty::authorize(&plan, &mut files, &dirs).unwrap();
++                // Same writer as success; inject before its second write.
++                assert!(authorized.write_until(|index| index != 1).is_err());
++                assert_eq!(files[0].handle.metadata().unwrap().len(), plan.0[0].1.len() as u64);
++                assert!(files[1..].iter().all(|entry| entry.handle.metadata().unwrap().len() == 0));
++                let manifest = &files[manifest_index];
++                rename_owned_no_replace(&manifest.handle, stage.file(), "wosy.toml").unwrap();
++                assert_eq!(identity(&manifest.handle).unwrap(), manifest.identity);
++                assert!(!scratch.path().join("wosy.toml").exists());
++                drop(files);
++                drop(dirs);
++                drop(parents);
++                assert_eq!(std::fs::read(scratch.path().join(plan.0[0].0)).unwrap(), plan.0[0].1.as_bytes());
++                // Preserve the known written prefix with no public commit marker.
++            } else {
++                AuthorizedEmpty::authorize(&plan, &mut files, &dirs).unwrap().write_all_then_manifest().unwrap();
++                let manifest = files.pop().unwrap();
++                drop(files);
++                drop(dirs);
++                drop(parents);
++                assert_eq!(inaccessible().unwrap_err().raw_os_error(), Some(32));
++                for (path, bytes) in &plan.0[..manifest_index] {
++                    assert_eq!(std::fs::read(scratch.path().join(path)).unwrap(), bytes.as_bytes());
++                }
++                drop(manifest);
++                assert_eq!(std::fs::read(scratch.path().join("wosy.toml")).unwrap(),
++                    plan.0[manifest_index].1.as_bytes());
++            }
++            // Scratch owns every reference and all test paths on every cut.
++            println!("integrated stock init {mode} PASS");
++            let _ = controls;
++        }
++    }
++
+     // Compare old/new target handles on the native OS. A newer kernel may
+     // accept legacy; it must never overwrite, and the new case must pass.
+     #[test]
