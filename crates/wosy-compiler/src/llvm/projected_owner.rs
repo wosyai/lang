@@ -1,7 +1,7 @@
 //! Private paired geometric storage for closed projected-owner lowering.
 //! No lexical pointer/extent tables are consulted to mint a new pair.
 use super::*;
-use crate::scalar::control::IndexedOwnerRow;
+use crate::scalar::control::{IndexedChildPresence, IndexedOwnerRow};
 use inkwell::values::{IntValue, StructValue};
 
 #[derive(Clone)]
@@ -127,8 +127,13 @@ struct NamedPair<'ctx> {
 // Runtime-array fields are erased in the ordinary nominal layout. For
 // an exact nonescaping indexed owner, keep the child pair separately,
 // keyed by containing allocation identity rather than by nominal type.
+#[derive(Clone)]
+struct IndexedChild<'ctx> {
+    pair: ProjectedArrayPair<'ctx>,
+    flag: Option<PointerValue<'ctx>>,
+}
 type IndexedChildOwners<'ctx> =
-    BTreeMap<ReferenceBindingId, BTreeMap<(IndexedOwnerRow, ScalarStructFieldId), ProjectedArrayPair<'ctx>>>;
+    BTreeMap<ReferenceBindingId, BTreeMap<(IndexedOwnerRow, ScalarStructFieldId), IndexedChild<'ctx>>>;
 
 pub(super) struct ProjectedOwnerEmitter<'ctx> {
     plan: ClosedProjectedOwner,
@@ -209,8 +214,8 @@ pub(super) fn join_arms<'ctx>(
 ) -> Result<(), String> {
     if let (Some(frame), Some(other)) = (&state.projected_owner, other) {
         if frame.vacant != other.vacant
-            || !frame.children.iter().flat_map(|(owner, fields)| fields.iter().map(move |(key, pair)| (owner, key, pair.backing, pair.extent)))
-                .eq(other.children.iter().flat_map(|(owner, fields)| fields.iter().map(move |(key, pair)| (owner, key, pair.backing, pair.extent))))
+            || !frame.children.iter().flat_map(|(owner, fields)| fields.iter().map(move |(key, pair)| (owner, key, pair.pair.backing, pair.pair.extent, pair.flag)))
+                .eq(other.children.iter().flat_map(|(owner, fields)| fields.iter().map(move |(key, pair)| (owner, key, pair.pair.backing, pair.pair.extent, pair.flag))))
             || !frame.fields.iter().map(|(key, slot)| (key, slot.pair))
                 .eq(other.fields.iter().map(|(key, slot)| (key, slot.pair)))
             || !frame.generated.iter().map(|(key, entry)| (key, &entry.name, entry.pair.backing, entry.pair.extent))
@@ -412,6 +417,35 @@ fn release_pair<'ctx>(
     })
 }
 
+// An all-path fact does not incur a load or runtime conditional.
+fn retire_indexed_child<'ctx>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, '_>,
+    child: IndexedChild<'ctx>, presence: IndexedChildPresence,
+) -> Result<(), String> {
+    match presence {
+        IndexedChildPresence::Live => release_pair(context, state, child.pair),
+        IndexedChildPresence::Released => Ok(()),
+        IndexedChildPresence::Conditional => {
+            let flag = child.flag.ok_or("conditional indexed owner lacks its live flag")?;
+            let live = state.builder.build_load(context.bool_type(), flag, "indexed_child_live")
+                .map_err(|error| error.to_string())?.into_int_value();
+            declare_core_runtime(context, state.module);
+            ownership::consume_runtime_array_release(context, state, ownership::RuntimeArrayRelease {
+                pointer: child.pair.backing.into(), live: Some(live),
+            })
+        }
+    }
+}
+
+fn set_indexed_live<'ctx>(
+    context: &'ctx Context, state: &EmitState<'ctx, '_>,
+    flag: PointerValue<'ctx>, live: bool,
+) -> Result<(), String> {
+    state.builder.build_store(flag, context.bool_type().const_int(u64::from(live), false))
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 pub(super) fn literal_member(
     state: &EmitState<'_, '_>, field: &ScalarStructFieldId, expression: &ScalarExpression,
 ) -> Result<bool, String> {
@@ -548,12 +582,27 @@ pub(super) fn install_indexed_owner<'ctx>(
     let selected = memory::emit_place_index(context, state, index, Some(project))?;
     memory::check_release_index(state, selected, outer.pair.extent)?;
     let child = take_generated(state, &mut frame, &install.child, &install.element)?;
-    let replaced = frame.children.entry(install.owner).or_default().insert((install.index, install.field), child);
-    match (replaced, install.replaced) {
-        (Some(previous), true) => release_pair(context, state, previous)?,
-        (None, false) => {},
-        _ => return Err("indexed replacement disagrees with the checked predecessor".into()),
-    }
+    let key = (install.index, install.field);
+    let tracked = frame.plan.conditional_children.contains_key(&(install.owner.clone(), key.0.clone(), key.1.clone()));
+    let children = frame.children.entry(install.owner).or_default();
+    let previous = children.remove(&key);
+    let flag = if let Some(previous) = previous {
+        let flag = previous.flag;
+        if tracked != flag.is_some() || (!tracked && install.previous == IndexedChildPresence::Released) {
+            return Err("indexed replacement disagrees with the checked predecessor".into());
+        }
+        retire_indexed_child(context, state, previous, install.previous)?;
+        flag
+    } else {
+        if install.previous != IndexedChildPresence::Released {
+            return Err("indexed replacement lost its checked predecessor".into());
+        }
+        if tracked {
+            Some(entry_alloca(state, context.bool_type().into(), "indexed_child_present")?)
+        } else { None }
+    };
+    if let Some(flag) = flag { set_indexed_live(context, state, flag, true)?; }
+    children.insert(key, IndexedChild { pair: child, flag });
     state.projected_owner = Some(frame);
     Ok(true)
 }
@@ -587,13 +636,18 @@ pub(super) fn release_indexed_child<'ctx>(
     { return Err("indexed child release does not match its checked occurrence".into()); }
     let mut frame = state.projected_owner.take().expect("prepared indexed child release");
     if !frame.indexed_releases.insert(ordinal) { return Err("duplicate indexed child release".into()); }
-    let pair = frame.children.get_mut(&release.owner)
-        .and_then(|children| children.remove(&(release.row, release.field)))
-        .ok_or("indexed child release lacks an active backing")?;
-    if !pair.matches(state.target_layout, &release.element) {
+    let key = (release.row, release.field);
+    let children = frame.children.get_mut(&release.owner).ok_or("indexed child lacks its owning array")?;
+    let child = children.get(&key).ok_or("indexed child release lacks an active backing")?.clone();
+    if !child.pair.matches(state.target_layout, &release.element) {
         return Err("indexed child release lost its allocation domain".into());
     }
-    release_pair(context, state, pair)?;
+    if let Some(flag) = child.flag {
+        set_indexed_live(context, state, flag, false)?;
+    } else {
+        children.remove(&key);
+    }
+    release_pair(context, state, child.pair)?;
     state.projected_owner = Some(frame);
     Ok(true)
 }
@@ -622,6 +676,7 @@ pub(super) fn capture_indexed_address<'ctx>(
     let pair = frame.children.get(&borrow.owner)
         .and_then(|children| children.get(&(borrow.row.clone(), borrow.field.clone())))
         .ok_or("indexed child borrow lacks its live backing")?;
+    let pair = &pair.pair;
     if !pair.matches(state.target_layout, &borrow.element) {
         return Err("indexed child borrow lost its allocation domain".into());
     }
@@ -651,6 +706,7 @@ pub(super) fn capture_index<'ctx>(
         let pair = frame.children.get(&borrow.owner)
             .and_then(|children| children.get(&(borrow.row.clone(), borrow.field.clone())))
             .ok_or("indexed loan read lacks its original backing")?;
+        let pair = &pair.pair;
         if !pair.matches(state.target_layout, element) {
             return Err("indexed loan read lost its allocation domain".into());
         }
@@ -759,8 +815,10 @@ pub(super) fn release_root<'ctx>(
     let direct = frame.plan.indexed_plain_releases.clone();
     for (owner, element) in direct {
         let children = frame.children.remove(&owner).ok_or("ordinary indexed owner lost its child receipts")?;
-        for child in children.into_values() {
-            release_pair(context, state, child)?;
+        for ((index, field), child) in children {
+            let presence = frame.plan.conditional_children.get(&(owner.clone(), index, field))
+                .copied().unwrap_or(IndexedChildPresence::Live);
+            retire_indexed_child(context, state, child, presence)?;
         }
         let pair = take_generated(state, &mut frame, &owner, &element)?;
         release_pair(context, state, pair)?;
@@ -778,8 +836,10 @@ pub(super) fn release_root<'ctx>(
                 let element = frame.plan.elements.get(&release.1)
                     .ok_or("detached retirement lacks its element type")?.clone();
                 if let Some(children) = frame.children.remove(&detached) {
-                    for child in children.into_values() {
-                        release_pair(context, state, child)?;
+                    for ((index, field), child) in children {
+                        let presence = frame.plan.conditional_children.get(&(detached.clone(), index, field))
+                            .copied().unwrap_or(IndexedChildPresence::Live);
+                        retire_indexed_child(context, state, child, presence)?;
                     }
                 }
                 take_generated(state, &mut frame, &detached, &element)?

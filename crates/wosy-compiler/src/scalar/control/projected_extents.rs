@@ -134,6 +134,21 @@ struct IndexedLoans {
     region: BTreeMap<CfgPointId, BTreeSet<CfgPointId>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IndexedChildPresence {
+    Live,
+    Released,
+    Conditional,
+}
+
+impl IndexedChildPresence {
+    fn join(self, other: Self) -> Self {
+        if self == other { self } else { Self::Conditional }
+    }
+}
+
+pub(crate) type IndexedChildKey = (ReferenceBindingId, IndexedOwnerRow, ScalarStructFieldId);
+
 #[derive(Clone, Debug)]
 pub(crate) struct EmittableIndexedOwnerInstall {
     pub(crate) owner: ReferenceBindingId,
@@ -143,7 +158,7 @@ pub(crate) struct EmittableIndexedOwnerInstall {
     pub(crate) rhs: usize,
     pub(crate) selector: usize,
     pub(crate) index: IndexedOwnerRow,
-    pub(crate) replaced: bool,
+    pub(crate) previous: IndexedChildPresence,
 }
 
 pub(crate) type ProjectedFieldLane = (ReferenceBindingId, ScalarStructFieldId);
@@ -151,6 +166,7 @@ pub(crate) type ProjectedFieldLane = (ReferenceBindingId, ScalarStructFieldId);
 #[derive(Clone, Debug)]
 pub(crate) struct ClosedProjectedOwner {
     pub(crate) bindings: HashMap<(usize, usize, usize), Vec<EmittableProjectedBindingEvent>>,
+    pub(crate) conditional_children: BTreeMap<IndexedChildKey, IndexedChildPresence>,
     pub(crate) indexed_release_points: BTreeSet<CfgPointId>,
     pub(crate) indexed_releases: HashMap<usize, EmittableIndexedOwnerRelease>,
     pub(crate) indexed_borrows: HashMap<usize, EmittableIndexedOwnerBorrow>,
@@ -710,7 +726,7 @@ impl<'a> ProjectedExtents<'a> {
                 || indexed_installs.insert(receipt.receiver.0, EmittableIndexedOwnerInstall {
                     owner: receipt.owner.clone(), field: receipt.child_field.clone(),
                     child: receipt.child.clone(), element: receipt.element.clone(),
-                    rhs: receipt.value.0, selector: receipt.selector.0, index: receipt.index.clone(), replaced: false,
+                    rhs: receipt.value.0, selector: receipt.selector.0, index: receipt.index.clone(), previous: IndexedChildPresence::Released,
                 }).is_some()
             { return None; }
             if receipt.carrier.is_none() {
@@ -762,10 +778,10 @@ impl<'a> ProjectedExtents<'a> {
         if returning.as_ref().is_some_and(|output| !transfers.contains(&output.moved)) { return None; }
         roots.sort_unstable();
         let transitions = self.closed_lineage(roots, &neutral, &mut crossed_births, &mut crossed_detaches)?;
-        let (retirements, indexed_replacements, detached_releases, vacant_releases) =
+        let (retirements, indexed_replacements, detached_releases, vacant_releases, conditional_children) =
             self.verify_closed_owner_flow(&transitions, exit, &releases, &indexed_plain_releases, &borrows, &indexed_loans, (&index_release_at, &indexed_releases), returning.as_ref())?;
         for (&point, receipt) in &self.facts.indexed_owner_installs {
-            indexed_installs.get_mut(&receipt.receiver.0)?.replaced = *indexed_replacements.get(&point)?;
+            indexed_installs.get_mut(&receipt.receiver.0)?.previous = *indexed_replacements.get(&point)?;
         }
         let mut plain_types = HashMap::new();
         plain_types.extend(indexed_plain_releases.iter());
@@ -916,7 +932,7 @@ impl<'a> ProjectedExtents<'a> {
                 _ => {}
             }
         }
-        Some(ClosedProjectedOwner { bindings, indexed_installs, indexed_releases,
+        Some(ClosedProjectedOwner { bindings, indexed_installs, indexed_releases, conditional_children,
             indexed_release_points: index_release_at.into_keys().collect(), indexed_borrows: indexed_loans.borrows,
             indexed_accesses: indexed_loans.reads, replacements, accesses, borrows,
             elements: lanes.clone(), releases, returning, recover_standard_origin, indexed_plain_releases, detached_releases, vacant_releases })
@@ -930,11 +946,12 @@ impl<'a> ProjectedExtents<'a> {
         indexed_loans: &'b IndexedLoans,
         indexed_releases: (&'b BTreeMap<CfgPointId, usize>, &'b HashMap<usize, EmittableIndexedOwnerRelease>),
         returning: Option<&'b EmittableProjectedReturn>,
-    ) -> Option<(BTreeMap<CfgPointId, bool>, BTreeMap<CfgPointId, bool>, BTreeMap<ProjectedFieldLane, ReferenceBindingId>,
-        BTreeSet<ProjectedFieldLane>)> {
+    ) -> Option<(BTreeMap<CfgPointId, bool>, BTreeMap<CfgPointId, IndexedChildPresence>, BTreeMap<ProjectedFieldLane, ReferenceBindingId>,
+        BTreeSet<ProjectedFieldLane>, BTreeMap<IndexedChildKey, IndexedChildPresence>)> {
         use CfgPointKind as K;
         use ProjectedOwnerTransition as T;
         type Owner<'a> = (&'a ReferenceBindingId, Option<&'a ScalarStructFieldId>);
+        type ChildRows<'a> = BTreeMap<&'a ScalarStructFieldId, BTreeMap<&'a IndexedOwnerRow, IndexedChildPresence>>;
         #[derive(Default, Clone, PartialEq, Eq)]
         struct Live<'a> {
             owners: BTreeSet<Owner<'a>>,
@@ -945,7 +962,7 @@ impl<'a> ProjectedExtents<'a> {
             vacant: BTreeMap<Owner<'a>, Option<&'a ReferenceBindingId>>,
             // No dynamic alias or implicit release is assumed for rows:
             // reaching paths must agree on exactly which children they own.
-            children: BTreeMap<&'a ReferenceBindingId, BTreeMap<&'a ScalarStructFieldId, BTreeSet<&'a IndexedOwnerRow>>>,
+            children: BTreeMap<&'a ReferenceBindingId, ChildRows<'a>>,
             indexed_loans: BTreeSet<CfgPointId>,
             transferred_result: bool,
         }
@@ -958,6 +975,7 @@ impl<'a> ProjectedExtents<'a> {
         let mut moves = BTreeMap::<_, Vec<(Owner<'b>, Option<&'b ScalarStructFieldId>, Vacancy<'b>)>>::new();
         let mut retirements = BTreeMap::new();
         let mut indexed_replacements = BTreeMap::new();
+        let mut conditional_children = BTreeMap::new();
         let mut detached_releases = BTreeMap::new();
         let mut vacant_releases = BTreeSet::new();
         for transition in transitions.values().flatten() {
@@ -1055,20 +1073,22 @@ impl<'a> ProjectedExtents<'a> {
             }
             if let Some(&call) = indexed_releases.0.get(&point.id) {
                 let release = indexed_releases.1.get(&call)?;
+                let presence = live.children.get_mut(&release.owner)?
+                    .get_mut(&release.field)?.get_mut(&release.row)?;
                 if !live.pending.is_empty() || !live.owners.contains(&(&release.owner, None))
                     || live.indexed_loans.iter().any(|issue| {
                         let active = &indexed_loans.borrows[&indexed_loans.issuances[issue]];
                         active.owner == release.owner && active.field == release.field && !active.row.known_distinct(&release.row)
                     })
-                    || !live.children.get_mut(&release.owner).and_then(|fields| fields.get_mut(&release.field))
-                        .is_some_and(|rows| rows.remove(&release.row))
+                    || *presence != IndexedChildPresence::Live
                 { return None; }
+                *presence = IndexedChildPresence::Released;
             }
             if let Some(&address) = indexed_loans.issuances.get(&point.id) {
                 let loan = indexed_loans.borrows.get(&address)?;
                 if !live.owners.contains(&(&loan.owner, None))
-                    || !live.children.get(&loan.owner).and_then(|children| children.get(&loan.field))
-                        .is_some_and(|rows| rows.contains(&loan.row))
+                    || live.children.get(&loan.owner).and_then(|children| children.get(&loan.field))
+                        .and_then(|rows| rows.get(&loan.row)) != Some(&IndexedChildPresence::Live)
                     || live.indexed_loans.iter().any(|issue| {
                         let active = &indexed_loans.borrows[&indexed_loans.issuances[issue]];
                         active.owner == loan.owner && active.field == loan.field && !active.row.known_distinct(&loan.row)
@@ -1094,13 +1114,19 @@ impl<'a> ProjectedExtents<'a> {
                 // A second name can select the same physical row. Only
                 // distinct literal indexes guarantee disjointness today;
                 // repeated uses of the same stable value are one owner.
-                match &receipt.index {
-                    IndexedOwnerRow::Stable(_) if !rows.is_empty() && !rows.contains(&receipt.index) => return None,
-                    IndexedOwnerRow::Literal(_) if matches!(rows.last(), Some(IndexedOwnerRow::Stable(_))) => return None,
-                    _ => {}
-                }
-                let first = rows.insert(&receipt.index);
-                indexed_replacements.insert(point.id, !first);
+                // The history retained for a join isn't ownership. A
+                // definitely retired selection cannot alias a live install.
+                let has_conflict = match &receipt.index {
+                    IndexedOwnerRow::Stable(_) => rows.iter().any(|(&row, &presence)|
+                        row != &receipt.index && presence != IndexedChildPresence::Released),
+                    IndexedOwnerRow::Literal(_) => rows.iter().rev()
+                        .take_while(|(&row, _)| matches!(row, IndexedOwnerRow::Stable(_)))
+                        .any(|(_, &presence)| presence != IndexedChildPresence::Released),
+                };
+                if has_conflict { return None; }
+                let previous = rows.insert(&receipt.index, IndexedChildPresence::Live)
+                    .unwrap_or(IndexedChildPresence::Released);
+                indexed_replacements.insert(point.id, previous);
             }
             if let Some(access) = self.facts.projected_array_accesses.get(&point.id) {
                 let owner = (&access.owner, access.detached_from.is_none().then_some(&access.field));
@@ -1126,9 +1152,18 @@ impl<'a> ProjectedExtents<'a> {
                     if returning.is_some() && !live.transferred_result { return None; }
                     if !live.loans.is_empty() || !live.indexed_loans.is_empty() { return None; }
                     let leaving = leaving?;
+                    let mut retirement = |owner: &ReferenceBindingId, rows: ChildRows<'b>| {
+                        for (field, indexes) in rows {
+                            for (index, presence) in indexes {
+                                if let Some(terminal) = conditional_children.get_mut(&(owner.clone(), index.clone(), field.clone())) {
+                                    *terminal = presence;
+                                }
+                            }
+                        }
+                    };
                     for owner in indexed_plain_releases.keys() {
                         if !leaving.contains(owner) || !live.owners.remove(&(owner, None)) { return None; }
-                        live.children.remove(owner)?;
+                        retirement(owner, live.children.remove(owner)?);
                     }
                     for (owner, field) in releases {
                         let lane = (owner, Some(field));
@@ -1136,7 +1171,7 @@ impl<'a> ProjectedExtents<'a> {
                         let detached = live.vacant.remove(&lane)?;
                         if let Some(detached) = detached.filter(|owner| live.owners.remove(&(*owner, None))) {
                             if !leaving.contains(detached) { return None; }
-                            live.children.remove(detached);
+                            if let Some(children) = live.children.remove(detached) { retirement(detached, children); }
                             detached_releases.insert((owner.clone(), field.clone()), detached.clone());
                         } else {
                             vacant_releases.insert((owner.clone(), field.clone()));
@@ -1162,13 +1197,39 @@ impl<'a> ProjectedExtents<'a> {
                 flow.loans.retain(|_, issuance| loan_regions[&*issuance].contains(&successor));
                 flow.indexed_loans.retain(|issue| indexed_loans.region[issue].contains(&successor));
                 match entry {
-                    Some(existing) if existing != &flow => return None,
-                    Some(_) => {}
+                    Some(existing) => {
+                        // Indexed acquisitions still dominate here, so the
+                        // descriptor key inventory does not change across a join.
+                        // Only their checked live/released state can disagree.
+                        let incoming_children = std::mem::take(&mut flow.children);
+                        let existing_children = std::mem::take(&mut existing.children);
+                        if existing != &flow || existing_children.len() != incoming_children.len() {
+                            return None;
+                        }
+                        let mut combined = existing_children;
+                        for (owner, incoming_fields) in incoming_children {
+                            let current = combined.get_mut(owner)?;
+                            if current.len() != incoming_fields.len() { return None; }
+                            for (field, incoming_rows) in incoming_fields {
+                                let rows = current.get_mut(field)?;
+                                if rows.len() != incoming_rows.len() { return None; }
+                                for (row, incoming_presence) in incoming_rows {
+                                    let prior = rows.get_mut(row)?;
+                                    let joined = prior.join(incoming_presence);
+                                    if joined == IndexedChildPresence::Conditional {
+                                        conditional_children.insert((owner.clone(), row.clone(), field.clone()), joined);
+                                    }
+                                    *prior = joined;
+                                }
+                            }
+                        }
+                        existing.children = combined;
+                    }
                     None => *entry = Some(flow),
                 }
             }
         }
-        Some((retirements, indexed_replacements, detached_releases, vacant_releases))
+        Some((retirements, indexed_replacements, detached_releases, vacant_releases, conditional_children))
     }
 
     // Keep joins as predecessor edges, not a merged count or a copied

@@ -22993,3 +22993,62 @@ define i64 @wosy_indexed_child_release(i64 %rows, i64 %a, i64 %b, i64 %c, i64 %i
         }
     }
 }
+
+#[test]
+fn projected_owner_indexed_child_retirement_accounts_for_each_conditional_path() {
+    let text = "%%start
+struct Row { u64 marker; u64[] child; }
+u64(bool,u64,u64,u64,u64,u64) run = fn(clear,count,extent,sibling_len,new_len,index) {
+    Row[count] rows;
+    u64[extent] nested;
+    rows[0].child = nested;
+    u64[sibling_len] sibling;
+    rows[1].child = sibling;
+    *(u64[]) retained = &rows[1].child;
+    if (clear) { unsafe { core.free(&rows[0].child); }; };
+    new_len;
+    (*retained)[index]
+};
+run(true,3,5,7,9,6);
+%%end";
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let source = SourceIdentity::new("project".into(), "package".into(), "src/projected-conditional-child-release.w".into(), "r1".into());
+        let prepare = |text: &str| {
+            let parsed = parse_source(source.clone(), text.to_owned(), &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            crate::prepare_scalar_project_with_access(
+                vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+                vec![source.clone()], ScalarPreparationInputs { target_layout: layout },
+                Some(wosy_stdlib_source::CheckedAccessComponent::linked()))
+        };
+        let invalid = text.replace("(*retained)[index]", "*(u64[]) possibly_freed = &rows[0].child; (*retained)[index] ^ (*possibly_freed)[0]");
+        let errors = match prepare(&invalid) {
+            Ok(prepared) => analyze_scalar_build(&prepared).diagnostics().to_vec(),
+            Err(failure) => failure.into_ordered_diagnostics(),
+        };
+        assert!(errors.iter().any(|error| error.code == "B0003"), "{errors:?}");
+        for (text, suffix) in [(text.to_owned(), "conditional-child-exit"),
+            (text.replace("(*retained)[index]",
+                "u64[new_len] another; rows[0].child = another; *(u64[]) fresh = &rows[0].child; (*retained)[index] ^ (*fresh)[index]"),
+                "conditional-child-replacement")] {
+            let prepared = prepare(&text).unwrap_or_else(|failure| panic!("{:?}", failure.into_ordered_diagnostics()));
+            let build = analyze_scalar_build(&prepared);
+            assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+            let ir = emit_scalar_build_project_llvm(&build).unwrap().to_text();
+            let run = project_function_name(&source, "run");
+            let caller = self_tail_test_body(&ir, "i64", &run);
+            assert_eq!(caller.matches("load i1, ptr %indexed_child_present").count(), 1, "{caller}");
+            if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
+                let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+                let adapter = format!(r#"
+define i64 @wosy_conditional_child(i64 %flag, i64 %rows, i64 %a, i64 %b, i64 %c, i64 %i) {{
+    %clear = icmp ne i64 %flag, 0
+    %value = call i64 @{run}(i1 %clear, i64 %rows, i64 %a, i64 %b, i64 %c, i64 %i)
+    ret i64 %value
+}}
+"#);
+                write_projected_owner_qualification(out, target, suffix, &ir, &adapter);
+            }
+        }
+    }
+}
