@@ -6682,6 +6682,23 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
         edge: OccurrenceEdge,
         initializer_statement: bool,
     ) -> Result<OccurrenceOrdinal, ReferenceAnalysisError> {
+        let ordinal = self.expression_head(expression, names, types, parent, edge);
+        if matches!(expression, ScalarExpression::StructLiteral { .. } | ScalarExpression::ArrayLiteral { .. }) {
+            self.aggregate_expression_children(expression, names, types, ordinal)?;
+        } else {
+            self.expression_children(expression, names, types, ordinal, initializer_statement)?;
+        }
+        Ok(ordinal)
+    }
+
+    fn expression_head(
+        &mut self,
+        expression: &ScalarExpression,
+        names: &BTreeMap<String, WalkBinding>,
+        types: &BTreeMap<String, ScalarType>,
+        parent: OccurrenceParent,
+        edge: OccurrenceEdge,
+    ) -> OccurrenceOrdinal {
         let ordinal = self.record_occurrence(
             OccurrenceRole::Expression,
             expression_span(expression),
@@ -6895,8 +6912,58 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                     .insert(ordinal, identity);
             }
         }
-        self.expression_children(expression, names, types, ordinal, initializer_statement)?;
-        Ok(ordinal)
+        ordinal
+    }
+
+    fn aggregate_expression_children(
+        &mut self,
+        expression: &ScalarExpression,
+        names: &BTreeMap<String, WalkBinding>,
+        types: &BTreeMap<String, ScalarType>,
+        ordinal: OccurrenceOrdinal,
+    ) -> Result<(), ReferenceAnalysisError> {
+        enum Task<'a> {
+            Child(&'a ScalarExpression, OccurrenceOrdinal, OccurrenceEdge),
+            Field(&'a ScalarExpression, OccurrenceOrdinal),
+        }
+        fn schedule<'a>(
+            expression: &'a ScalarExpression, parent: OccurrenceOrdinal, jobs: &mut Vec<Task<'a>>,
+        ) -> bool {
+            match expression {
+                ScalarExpression::StructLiteral { fields, .. } => {
+                    jobs.extend(fields.iter().enumerate().rev().map(|(index, field)|
+                        Task::Child(&field.value, parent, OccurrenceEdge::AggregateField(index))));
+                    true
+                }
+                ScalarExpression::ArrayLiteral { elements, .. } => {
+                    jobs.extend(elements.iter().enumerate().rev().map(|(index, value)|
+                        Task::Child(value, parent, OccurrenceEdge::AggregateElement(index))));
+                    true
+                }
+                _ => false,
+            }
+        }
+        let mut jobs = Vec::new();
+        schedule(expression, ordinal, &mut jobs);
+        while let Some(task) = jobs.pop() {
+            match task {
+                Task::Child(value, parent, edge) => {
+                    let child = self.expression_head(value, names, types, OccurrenceParent::Expression(parent), edge);
+                    if matches!(edge, OccurrenceEdge::AggregateField(_)) {
+                        jobs.push(Task::Field(value, child));
+                    }
+                    if !schedule(value, child, &mut jobs) {
+                        self.expression_children(value, names, types, child, false)?;
+                    }
+                }
+                Task::Field(value, child) => {
+                    if let Some(id) = self.occurrence_typing.take_literal_field(value) {
+                        self.structure.literal_fields.insert(child, id);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -7360,31 +7427,6 @@ impl StructuralWalker<'_, '_> {
                 self.expression(receiver, names, types, parent, OccurrenceEdge::ValueFieldReceiver)?;
                 if let Some(id) = self.occurrence_typing.take_value_field(expression) {
                     self.structure.value_fields.insert(ordinal, id);
-                }
-            }
-            ScalarExpression::StructLiteral { fields, .. } => {
-                for (position, field) in fields.iter().enumerate() {
-                    let ordinal = self.expression_at(
-                        &field.value,
-                        names,
-                        types,
-                        parent,
-                        OccurrenceEdge::AggregateField(position),
-                    )?;
-                    if let Some(id) = self.occurrence_typing.take_literal_field(&field.value) {
-                        self.structure.literal_fields.insert(ordinal, id);
-                    }
-                }
-            }
-            ScalarExpression::ArrayLiteral { elements, .. } => {
-                for (position, element) in elements.iter().enumerate() {
-                    self.expression(
-                        element,
-                        names,
-                        types,
-                        parent,
-                        OccurrenceEdge::AggregateElement(position),
-                    )?;
                 }
             }
             _ => {}
