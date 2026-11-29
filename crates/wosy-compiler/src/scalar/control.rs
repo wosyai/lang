@@ -67,7 +67,7 @@ pub(crate) struct CallablePointFacts {
     pub(super) installs: HashMap<OccurrenceOrdinal, FrozenInstall>,
     pub(super) generated_array_extents: HashMap<super::CfgPointId, GeneratedArrayExtent>,
     pub(super) generated_array_bindings: HashMap<super::CfgPointId, super::CfgPointId>,
-    pub(super) standard_projected_birth: Option<StandardProjectedBirth>,
+    pub(super) standard_projected_births: HashMap<super::CfgPointId, StandardProjectedBirth>,
     pub(super) projected_array_inputs: HashMap<super::CfgPointId, Vec<ProjectedArrayInput>>,
     pub(super) detached_projected_arrays: HashMap<super::ReferenceBindingId, (super::ReferenceBindingId, ScalarStructFieldId)>,
     pub(super) projected_array_accesses: HashMap<super::CfgPointId, ProjectedArrayAccess>,

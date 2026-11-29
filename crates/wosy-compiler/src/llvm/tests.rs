@@ -22068,3 +22068,50 @@ define {word} @wosy_same_child({word} %backing, i64 %count, i64 %index) {{
         }
     }
 }
+
+#[test]
+fn projected_owner_ordinary_array_births_keep_two_exact_backings() {
+    let fixture = include_str!("../../tests/fixtures/projected-owner-two-field.w");
+    let text = fixture.replace("u64(u64) factory = fn(index) { index };\n", "")
+        .replace("u64[] left_backing = [factory; left_count];", "u64[left_count] left_backing;")
+        .replace("u64[] right_backing = [factory; right_count];", "u64[right_count] right_backing;")
+        .replace("u64[] fresh = [factory; new_count];", "u64[new_count] fresh;");
+    let sanity = text.replace("_step(&!moved.left,left_index,seen);", "_step(&!original.left,left_index,seen);");
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let source = SourceIdentity::new("project".into(), "package".into(), "src/projected-ordinary-births.w".into(), "r1".into());
+        let prepare = |text: &str| {
+            let parsed = parse_source(source.clone(), text.to_owned(), &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            let declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+            crate::prepare_scalar_project_with_access(vec![(declarations, vec![])], vec![source.clone()],
+                ScalarPreparationInputs { target_layout: layout },
+                Some(wosy_stdlib_source::CheckedAccessComponent::linked()))
+        };
+        let prepared = prepare(&text).unwrap_or_else(|failure| panic!("{:?}", failure.into_ordered_diagnostics()));
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        let ir = emit_scalar_build_project_llvm(&build).unwrap().to_text();
+        let inspect = project_function_name(&source, "inspect");
+        let body = self_tail_test_body(&ir, "void", &inspect);
+        assert_eq!(body.matches("call ptr @__wosy_core_alloc").count(), 3, "{body}");
+        assert!(body.matches("projected_array_pair").count() >= 3 && body.contains("br i1"), "{body}");
+        let errors = match prepare(&sanity) {
+            Ok(prepared) => analyze_scalar_build(&prepared).diagnostics().to_vec(),
+            Err(failure) => failure.into_ordered_diagnostics(),
+        };
+        assert!(errors.iter().any(|error| error.code == "B0003"), "{errors:?}");
+        if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
+            // Adopt a generated main only to make this compile-only fixture
+            // comparable to the other projected owner qualification adapters.
+            let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+            let adapter = format!(r#"
+define void @wosy_two_ordinary_births(i64 %responsive, i64 %left, i64 %right, i64 %new, i64 %li, i64 %ri, i64 %value) {{
+    %branch = icmp ne i64 %responsive, 0
+    call void @{inspect}(i1 %branch, i64 %left, i64 %right, i64 %new, i64 %li, i64 %ri, i64 %value)
+    ret void
+}}
+"#);
+            write_projected_owner_qualification(out, target, "two-ordinary-births", &ir, &adapter);
+        }
+    }
+}

@@ -897,9 +897,9 @@ impl<'a> ProjectedExtents<'a> {
                 }
             }
             if let Probe::After(point, owner, []) = probe {
-                if let Some(birth) = self.facts.standard_projected_birth.filter(|birth| birth.bind == point) {
+                if let Some(birth) = self.facts.standard_projected_births.get(&point).copied() {
                     if matches!(&self.cfg.points.get(point.0)?.kind, CfgPointKind::Bind { binding } if binding == owner) {
-                        if self.cfg.allocations.len() != 1 || !self.cfg.allocations.contains(owner)
+                        if birth.bind != point || !self.cfg.allocations.contains(owner)
                             || self.predecessors.get(point.0)?.as_slice() != [birth.placeholder]
                             || self.cfg.points.get(birth.placeholder.0)?.successors.as_slice() != [point]
                         { return None; }

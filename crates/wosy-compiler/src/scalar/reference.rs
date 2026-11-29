@@ -6558,6 +6558,24 @@ impl<'a> ReferenceFlowBuilder<'a> {
             let eligible = (|| {
                 let BindingInitialization::Allocation { lengths } = &binding_region.initialization else { return None; };
                 let [length] = lengths.as_slice() else { return None; };
+                // An unmodeled effect in a count could mutate an older
+                // owner during a later allocation. A prepared evaluated
+                // count is checked by the ordinary owner walk; a count
+                // without a CFG occurrence must be an ordinary scalar value.
+                let count = binding.receivers.first()?.allocation_length.as_ref()?;
+                if checked_count.is_none() {
+                    let mut pending = vec![count];
+                    while let Some(expression) = pending.pop() {
+                        match expression {
+                            ScalarExpression::Integer { .. } | ScalarExpression::Boolean { .. }
+                            | ScalarExpression::Name { .. } => {}
+                            ScalarExpression::Unary { operand, .. } => pending.push(operand),
+                            ScalarExpression::Binary { left, right, .. } =>
+                                pending.extend([left.as_ref(), right.as_ref()]),
+                            _ => return None,
+                        }
+                    }
+                }
                 if length.position != 0 || binding.receivers.len() != 1
                     || binding.receivers.first().and_then(|receiver| receiver.allocation_length.as_ref()).is_none()
                     || calls.structure.checked_types.expressions.get(&length.expression) != Some(&ScalarType::U64)
@@ -6575,7 +6593,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     bind: self.cursor?, placeholder: initializer?, count: length.expression, no_prior_owned_locals,
                 })
             })();
-            self.proof_points.standard_projected_birth = eligible;
+            if let Some(birth) = eligible {
+                self.proof_points.standard_projected_births.insert(birth.bind, birth);
+            }
         }
         if self.capture_call_points && self.capture_projected_owners
             && matches!(&receiver.ty, ScalarType::RuntimeArray { .. })
