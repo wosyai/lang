@@ -521,7 +521,7 @@ impl PreparedScalarProject {
         }
         let results = reference::analyze_project_references_with_call_points(&self.project.modules, &self.calls,
             reference::ReferenceCapture { call_points: false, private_runtime_reads: true, ..Default::default() });
-        let (_, pending_errors) = results.finalize_private_runtime_reads(&self.project, &self.calls, true, false);
+        let (_, pending_errors) = results.finalize_private_runtime_reads(&self.project, &self.calls, true, false, &BTreeMap::new());
         let mut errors = results.install(&mut self.project.modules);
         errors.extend(pending_errors);
         ScalarProjectValidation {
@@ -572,16 +572,16 @@ impl<'a> ProjectedCheckedIndexBody<'a> {
     }
 }
 
-pub(crate) struct ConcreteRuntimeWriter {
+pub(crate) struct CheckedConcreteBody {
     prepared: PreparedScalarProject,
     results: reference::ProjectReferenceResults,
     plan: crate::scalar::ClosedBody,
 }
 
-impl ConcreteRuntimeWriter {
+impl CheckedConcreteBody {
     pub(crate) fn function(&self) -> &ScalarFunction {
         let ScalarItem::Function(body) = &self.prepared.project.modules[0].items[0]
-            else { unreachable!("checked specialized writer") };
+            else { unreachable!("checked specialized body") };
         body
     }
     pub(crate) fn plan(&self) -> &crate::scalar::ClosedBody { &self.plan }
@@ -598,8 +598,9 @@ pub struct ScalarBuildValidation<'a> {
     prepared: &'a PreparedScalarProject,
     results: reference::ProjectReferenceResults,
     private_runtime_reads: reference::aggregate::PrivateRuntimeReadPlans,
-    concrete_runtime_writers: BTreeMap<reference::aggregate::BodyKey, Vec<(Vec<ScalarType>, ConcreteRuntimeWriter)>>,
-    concrete_tree_receivers: BTreeMap<reference::aggregate::BodyKey, Vec<(Vec<ScalarType>, ConcreteRuntimeWriter)>>,
+    concrete_runtime_writers: BTreeMap<reference::aggregate::BodyKey, Vec<(Vec<ScalarType>, CheckedConcreteBody)>>,
+    concrete_tree_receivers: BTreeMap<reference::aggregate::BodyKey, Vec<(Vec<ScalarType>, CheckedConcreteBody)>>,
+    concrete_tree_producers: BTreeMap<reference::aggregate::BodyKey, Vec<(Vec<ScalarType>, CheckedConcreteBody)>>,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -678,7 +679,7 @@ impl<'a> ScalarBuildValidation<'a> {
     pub(crate) fn concrete_runtime_writer(
         &self, key: crate::scalar::reference::aggregate::BodyKey,
         substitutions: &BTreeMap<String, ScalarType>,
-    ) -> Result<Option<&ConcreteRuntimeWriter>, String> {
+    ) -> Result<Option<&CheckedConcreteBody>, String> {
         if !self.requires_generic_runtime_writer(key, substitutions)? { return Ok(None); }
         let ScalarItem::Function(template) = &self.prepared.project.modules[key.0].items[key.1]
             else { return Err("generic writer declaration".into()); };
@@ -692,7 +693,7 @@ impl<'a> ScalarBuildValidation<'a> {
     pub(crate) fn concrete_indexed_tree_receiver(
         &self, key: crate::scalar::reference::aggregate::BodyKey,
         substitutions: &BTreeMap<String, ScalarType>,
-    ) -> Result<Option<&ConcreteRuntimeWriter>, String> {
+    ) -> Result<Option<&CheckedConcreteBody>, String> {
         if !self.private_runtime_reads.generic_tree_receivers.contains_key(&key) { return Ok(None); }
         let ScalarItem::Function(template) = &self.prepared.project.modules[key.0].items[key.1]
             else { return Err("generic indexed tree receiver declaration changed".into()); };
@@ -704,13 +705,28 @@ impl<'a> ScalarBuildValidation<'a> {
             .ok_or_else(|| "missing qualified concrete indexed tree receiver".into())
     }
 
-    fn prepare_concrete_tree_receiver(
+    pub(crate) fn concrete_indexed_tree_producer(
+        &self, key: reference::aggregate::BodyKey,
+        substitutions: &BTreeMap<String, ScalarType>,
+    ) -> Result<Option<&CheckedConcreteBody>, String> {
+        let Some(bodies) = self.concrete_tree_producers.get(&key) else { return Ok(None); };
+        let ScalarItem::Function(template) = &self.prepared.project.modules[key.0].items[key.1]
+            else { return Err("generic indexed tree producer declaration changed".into()); };
+        let concrete = template.generic_parameters.iter().map(|param|
+            substitutions.get(&param.name).map(scalar_type_identity)).collect::<Option<Vec<_>>>()
+            .ok_or("incomplete concrete indexed tree producer signature")?;
+        Ok(bodies.iter().enumerate().find_map(|(index, (args, body))|
+            (self.private_runtime_reads.generic_tree_producers.contains(&(key, index))
+                && args.iter().map(scalar_type_identity).eq(concrete.iter().cloned())).then_some(body)))
+    }
+
+    fn prepare_indexed_tree_instance(
         &self, key: reference::aggregate::BodyKey, arguments: &[ScalarType],
-    ) -> Result<ConcreteRuntimeWriter, String> {
+    ) -> Result<(PreparedScalarProject, reference::ProjectReferenceResults), String> {
         let project = &self.prepared.project;
-        let source = project.modules.get(key.0).ok_or("generic indexed tree receiver source")?;
+        let source = project.modules.get(key.0).ok_or("generic indexed tree source")?;
         let Some(ScalarItem::Function(template)) = source.items.get(key.1)
-            else { return Err("generic indexed tree receiver declaration".into()); };
+            else { return Err("generic indexed tree declaration".into()); };
         let error = || format!("could not prove exact concrete indexed ownership in {}", template.name);
         if key.2.is_some() || template.generic_parameters.len() != arguments.len() { return Err(error()); }
         let substitutions = template.generic_parameters.iter().zip(arguments)
@@ -782,7 +798,30 @@ impl<'a> ScalarBuildValidation<'a> {
             &prepared.project.modules, &prepared.calls,
             reference::ReferenceCapture { call_points: true, private_runtime_reads: true, projected_owners: true },
         );
-        let (plans, errors) = results.finalize_private_runtime_reads(&prepared.project, &prepared.calls, true, true);
+        Ok((prepared, results))
+    }
+
+    fn exact_tree_shape_layouts(
+        &self, prepared: &PreparedScalarProject, shape: &control::projected_tree::IndexedTreeShape,
+    ) -> bool {
+        let ScalarType::Struct(root) = &shape.root_element else { return false; };
+        let location = |project: &ScalarProject, id: &ScalarStructId| project.modules.iter()
+            .find(|module| module.source == id.source).and_then(|module| module.layouts.aggregate(id)).cloned();
+        std::iter::once(root).chain(shape.nodes.iter().filter_map(|node|
+            if let ScalarType::Struct(id) = &node.element { Some(id) } else { None })).all(|id| {
+                location(&self.prepared.project, id).is_some_and(|original|
+                    location(&prepared.project, id).as_ref() == Some(&original))
+            })
+    }
+
+    fn prepare_concrete_tree_receiver(
+        &self, key: reference::aggregate::BodyKey, arguments: &[ScalarType],
+    ) -> Result<CheckedConcreteBody, String> {
+        let (prepared, results) = self.prepare_indexed_tree_instance(key, arguments)?;
+        let project = &self.prepared.project;
+        let ScalarItem::Function(template) = &project.modules[key.0].items[key.1] else { unreachable!() };
+        let error = || format!("could not prove exact concrete indexed ownership in {}", template.name);
+        let (plans, errors) = results.finalize_private_runtime_reads(&prepared.project, &prepared.calls, true, true, &BTreeMap::new());
         if !results.errors().is_empty() || !errors.is_empty() || !plans.generic_tree_receivers.is_empty() {
             let first = results.errors().iter().chain(&errors).next().map(ReferenceAnalysisError::diagnostic);
             return Err(format!("{}: {}", error(), first.as_ref()
@@ -798,29 +837,49 @@ impl<'a> ScalarBuildValidation<'a> {
             let Some(shape) = projected.result_tree_shape() else { continue; };
             let row = &prepared.project.modules[module];
             let ScalarItem::Function(function) = &row.items[item] else { return Err(error()); };
-            let (old_module, old_item, _) = declarations.get(&(&row.source, function.name_span)).copied().ok_or_else(error)?;
+            let old_module = project.modules.iter().position(|module| module.source == row.source).ok_or_else(error)?;
+            let old_item = project.modules[old_module].items.iter().position(|item|
+                matches!(item, ScalarItem::Function(original) if original.name_span == function.name_span))
+                .ok_or_else(error)?;
             let expected = self.private_runtime_reads.projected.get(&(old_module, old_item, arm))
                 .and_then(|provider| provider.result_tree_shape()).ok_or_else(error)?;
-            if shape != expected { return Err(error()); }
-            let ScalarType::Struct(root) = &shape.root_element else { return Err(error()); };
-            let location = |project: &ScalarProject, id: &ScalarStructId| project.modules.iter()
-                .find(|module| module.source == id.source).and_then(|module| module.layouts.aggregate(id)).cloned();
-            for id in std::iter::once(root).chain(shape.nodes.iter().filter_map(|node|
-                if let ScalarType::Struct(id) = &node.element { Some(id) } else { None }))
-            {
-                let original = location(project, id).ok_or_else(error)?;
-                if location(&prepared.project, id).as_ref() != Some(&original) { return Err(error()); }
-            }
+            if shape != expected || !self.exact_tree_shape_layouts(&prepared, shape) { return Err(error()); }
         }
         let mut plan = crate::scalar::ClosedBody::default();
         plan.projected_tree = Some(receiver.clone());
-        Ok(ConcreteRuntimeWriter { prepared, results, plan })
+        Ok(CheckedConcreteBody { prepared, results, plan })
+    }
+
+    fn prepare_concrete_tree_producer(
+        &self, key: reference::aggregate::BodyKey, arguments: &[ScalarType],
+    ) -> Result<CheckedConcreteBody, String> {
+        let (prepared, results) = self.prepare_indexed_tree_instance(key, arguments)?;
+        let ScalarItem::Function(function) = &prepared.project.modules[0].items[0] else { unreachable!() };
+        let error = || format!("could not prove exact concrete indexed tree production in {}", function.name);
+        let ScalarType::Callable { parameters, outputs } = &function.signature else { return Err(error()); };
+        let [output] = outputs.outputs.as_slice() else { return Err(error()); };
+        let ScalarType::RuntimeArray { element, .. } = &output.ty else { return Err(error()); };
+        if !typecheck::is_module_private_name(&function.name) || function.body.unsafe_context
+            || !parameters.iter().all(reference::aggregate::ordinary_value) || !results.errors().is_empty()
+        { return Err(error()); }
+        let sites = prepared.calls.function_body(0, 0, None).ok_or_else(error)?;
+        let mut root = sites.structure.blocks.get(sites.structure.root.0).ok_or_else(error)?.final_outputs();
+        let returned = root.next().filter(|output| output.output == 0).ok_or_else(error)?;
+        if root.next().is_some() { return Err(error()); }
+        let query = results.projected_array_extents(0, 0, None).ok_or_else(error)?;
+        let owner = query.closed_indexed_tree_return(&BTreeMap::new(), returned.expression, element)
+            .ok_or_else(error)?;
+        if !self.exact_tree_shape_layouts(&prepared, owner.result_tree_shape().ok_or_else(error)?) { return Err(error()); }
+        drop(root);
+        let mut plan = crate::scalar::ClosedBody::default();
+        plan.projected_tree = Some(owner);
+        Ok(CheckedConcreteBody { prepared, results, plan })
     }
 
     fn prepare_concrete_runtime_writer(
         &self, key: crate::scalar::reference::aggregate::BodyKey,
         substitutions: &BTreeMap<String, ScalarType>,
-    ) -> Result<ConcreteRuntimeWriter, String> {
+    ) -> Result<CheckedConcreteBody, String> {
         let source = self.prepared.project.modules.get(key.0).ok_or("generic writer source")?;
         let Some(ScalarItem::Function(template)) = source.items.get(key.1) else { return Err("generic writer declaration".into()); };
         let error = || format!("could not prove the concrete projected runtime writer {}", template.name);
@@ -906,7 +965,7 @@ impl<'a> ScalarBuildValidation<'a> {
             _ => None,
         };
         let plan = results.concrete_runtime_writer_plan(function, row_policy).ok_or_else(error)?;
-        Ok(ConcreteRuntimeWriter { prepared, results, plan })
+        Ok(CheckedConcreteBody { prepared, results, plan })
     }
 
     pub(crate) fn projected_owner_lowering_enabled(&self) -> bool {
@@ -1060,20 +1119,38 @@ fn analyze_scalar_build_mode(
         &prepared.calls,
         reference::ReferenceCapture { call_points: true, private_runtime_reads: prepared.checked_access.is_some(), projected_owners: prepared.checked_access.is_some() },
     );
-    let (private_runtime_reads, pending_errors) = results.finalize_private_runtime_reads(
-        &prepared.project, &prepared.calls, prepared.checked_access.is_some(), projected_owners,
-    );
-    let diagnostics = results.errors().iter().chain(&pending_errors)
-        .map(ReferenceAnalysisError::diagnostic).collect();
+    let diagnostics = results.errors().iter().map(ReferenceAnalysisError::diagnostic).collect();
     let mut validation = ScalarBuildValidation {
         projected_owner_lowering: projected_owners,
         prepared,
         results,
-        private_runtime_reads,
+        private_runtime_reads: Default::default(),
         concrete_runtime_writers: BTreeMap::new(),
         concrete_tree_receivers: BTreeMap::new(),
+        concrete_tree_producers: BTreeMap::new(),
         diagnostics,
     };
+    if projected_owners && prepared.checked_access.is_some() && validation.diagnostics.is_empty() {
+        let requests = validation.results.indexed_tree_producer_requests(&prepared.project, &prepared.calls)
+            .unwrap_or_default();
+        for (key, instances) in requests {
+            let mut checked = Vec::new();
+            for arguments in instances {
+                let Ok(body) = validation.prepare_concrete_tree_producer(key, &arguments)
+                    else { checked.clear(); break; };
+                checked.push((arguments, body));
+            }
+            if !checked.is_empty() { validation.concrete_tree_producers.insert(key, checked); }
+        }
+    }
+    let shapes = validation.concrete_tree_producers.iter().map(|(&key, instances)| (key,
+        instances.iter().map(|(args, body)| (args.clone(), body.plan.projected_tree.as_ref()
+            .expect("concrete producer tree").clone())).collect())).collect();
+    let (plans, pending_errors) = validation.results.finalize_private_runtime_reads(
+        &prepared.project, &prepared.calls, prepared.checked_access.is_some(), projected_owners, &shapes,
+    );
+    validation.private_runtime_reads = plans;
+    validation.diagnostics.extend(pending_errors.iter().map(ReferenceAnalysisError::diagnostic));
     if validation.diagnostics.is_empty() {
         for (&key, instances) in &validation.private_runtime_reads.generic_writers {
             let row = &prepared.project.modules[key.0];

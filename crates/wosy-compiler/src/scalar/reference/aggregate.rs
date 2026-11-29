@@ -10700,7 +10700,11 @@ pub(in crate::scalar) struct PrivateRuntimeReadPlans {
     // These requests defer a template's receiver obligations to each real
     // chosen instance. They are never used to emit or authorize a template.
     pub(in crate::scalar) generic_tree_receivers: BTreeMap<BodyKey, Vec<Vec<ScalarType>>>,
+    pub(in crate::scalar) generic_tree_producers: BTreeSet<(BodyKey, usize)>,
 }
+
+pub(in crate::scalar) type ConcreteTreeProductions =
+    BTreeMap<BodyKey, Vec<(Vec<ScalarType>, crate::scalar::control::ClosedProjectedOwner)>>;
 
 #[derive(Default)]
 struct PrivateRuntimeReadPlan {
@@ -11874,9 +11878,83 @@ impl ProjectReferenceResults {
         }
     }
 
+    pub(in crate::scalar) fn indexed_tree_producer_requests(
+        &self, project: &ScalarProject, calls: &ProjectCallSiteResults,
+    ) -> Option<BTreeMap<BodyKey, Vec<Vec<ScalarType>>>> {
+        let module_at = |module: usize| {
+            let row = project.modules.get(module)?;
+            let sites = calls.modules.get(module)?.as_ref().ok()?;
+            Some(ModuleInput { source: &row.source, items: &row.items, structs: &row.structs, calls: sites })
+        };
+        let mut declarations = HashMap::new();
+        let mut reservations = AggregateReservations::default();
+        let mut candidates = Vec::new();
+        for (module, row) in project.modules.iter().enumerate() {
+            for (item, entry) in row.items.iter().enumerate() {
+                let ScalarItem::Function(function) = entry else { continue; };
+                declarations.insert((&row.source, function.name_span), (module, item));
+                let key = (module, item, None);
+                reservations.bodies.insert(key, function.generic_parameters.is_empty() && function.overload_arms.is_empty());
+                for (arm, alternative) in function.overload_arms.iter().enumerate() {
+                    reservations.bodies.insert((module, item, Some(arm)), alternative.generic_parameters.is_empty()
+                        && alternative.overload_arms.is_empty());
+                }
+                if function.generic_parameters.is_empty() || !function.overload_arms.is_empty()
+                    || function.body.unsafe_context || !crate::scalar::typecheck::is_module_private_name(&function.name)
+                { continue; }
+                if matches!(&function.signature, ScalarType::Callable { outputs, .. }
+                    if matches!(outputs.outputs.as_slice(), [output] if matches!(&output.ty,
+                        ScalarType::RuntimeArray { element, .. }
+                            if matches!(element.as_ref(), ScalarType::Struct(_) | ScalarType::Named { .. }))))
+                {
+                    candidates.push((key, function));
+                }
+            }
+        }
+        if candidates.is_empty() { return Some(BTreeMap::new()); }
+        let uses = IndexedTreeCallableCensus::collect(&reservations, &module_at, &declarations,
+            calls.modules.iter().filter_map(|module| Some(&module.as_ref().ok()?.initialization)))?;
+        Some(candidates.into_iter().filter_map(|(key @ (module, item, _), declaration)| {
+            if uses.declaration_escapes.contains(&(module, item)) || uses.exact_external_uses.contains(&key)
+                || uses.instantiated_initializers.contains_key(&key)
+            { return None; }
+            let consumers = uses.consumers.get(&key)?;
+            let mut variants = HashSet::new();
+            let mut instances = Vec::new();
+            for consumer in consumers {
+                if reservations.bodies.get(&consumer.body) != Some(&true) { return None; }
+                let caller = self.function_result(consumer.body.0, consumer.body.1, consumer.body.2)?;
+                let occurrence = consumer.occurrence;
+                let point = caller.cfg.primary_call_point(occurrence)?;
+                if target_body(&declarations, &caller.cfg, point)? != key
+                    || !caller.proof_points.indexed_tree_call_receivers.values().any(|(call, ordinal, _)|
+                        *call == point && *ordinal == occurrence)
+                { return None; }
+                let CfgPointKind::Call { expression: ScalarExpression::Call { type_arguments, .. }, output: 0, .. } =
+                    &caller.cfg.points.get(point.0)?.kind else { return None; };
+                if declaration.generic_parameters.len() != type_arguments.len() { return None; }
+                let substitutions = declaration.generic_parameters.iter().zip(type_arguments)
+                    .map(|(parameter, argument)| (parameter.name.clone(), argument.ty.clone())).collect();
+                let ScalarType::Callable { parameters, outputs } = crate::scalar::substitute_type(&declaration.signature, &substitutions)
+                    else { return None; };
+                let sites = module_at(consumer.body.0)?.calls.function_body(consumer.body.1, consumer.body.2)?;
+                let signature = sites.checked_call_signatures.get(&occurrence)?;
+                if !signature.parameters.iter().map(scalar_type_identity).eq(parameters.iter().map(scalar_type_identity))
+                    || !signature.outputs.outputs.iter().map(|row| scalar_type_identity(&row.ty))
+                        .eq(outputs.outputs.iter().map(|row| scalar_type_identity(&row.ty)))
+                { return None; }
+                let actual: Vec<_> = type_arguments.iter().map(|argument| argument.ty.clone()).collect();
+                if variants.insert(actual.iter().map(scalar_type_identity).collect::<Vec<_>>()) {
+                    instances.push(actual);
+                }
+            }
+            (!instances.is_empty()).then_some((key, instances))
+        }).collect())
+    }
+
     fn seal_indexed_tree_result_cohorts(
         &self, project: &ScalarProject, calls: &ProjectCallSiteResults,
-        plans: &mut PrivateRuntimeReadPlans,
+        plans: &mut PrivateRuntimeReadPlans, concrete_tree_producers: &ConcreteTreeProductions,
     ) -> Option<()> {
         if !self.pending_runtime_reads.iter().any(|&(module, item)| self.function_result(module, item, None)
             .is_some_and(|body| !body.proof_points.indexed_tree_call_receivers.is_empty()
@@ -11889,7 +11967,19 @@ impl ProjectReferenceResults {
         };
         let mut declarations = HashMap::new();
         let mut reservations = AggregateReservations::default();
+        type Producer = (BodyKey, Option<usize>);
         let mut producers = BTreeMap::new();
+        let mut variants = BTreeMap::new();
+        for (&key, bodies) in concrete_tree_producers {
+            let mut names = HashMap::new();
+            for (index, (args, plan)) in bodies.iter().enumerate() {
+                if names.insert(args.iter().map(scalar_type_identity).collect::<Vec<_>>(), index).is_some() {
+                    return None;
+                }
+                producers.insert((key, Some(index)), plan.clone());
+            }
+            variants.insert(key, names);
+        }
         let mut forward_candidates = Vec::new();
         for (module, row) in project.modules.iter().enumerate() {
             let input = module_at(module)?;
@@ -11916,7 +12006,7 @@ impl ProjectReferenceResults {
                     if outputs.next().is_some() { continue; }
                     let Some(query) = self.projected_array_extents(module, item, arm) else { continue; };
                     if let Some(plan) = query.closed_indexed_tree_return(&BTreeMap::new(), output.expression, element) {
-                        producers.insert(key, plan);
+                        producers.insert((key, None), plan);
                     } else if block.items.iter().all(|item| matches!(item.kind, BlockItemKind::Binding(_) | BlockItemKind::FinalOutput(_))) {
                         if let Some(points) = query.indexed_tree_forward_points(output.expression) {
                             let Some(cfg) = self.reference_cfg(module, item, arm) else { continue; };
@@ -11933,17 +12023,25 @@ impl ProjectReferenceResults {
             }
         }
         if producers.is_empty() { return Some(()); }
-        let mut forward_users = BTreeMap::<BodyKey, Vec<BodyKey>>::new();
+        let exact_producer = |cfg, point| -> Option<Producer> {
+            let key = target_body(&declarations, cfg, point)?;
+            let CfgPointKind::Call { expression: ScalarExpression::Call { type_arguments, .. }, .. }
+                = &cfg.points.get(point.0)?.kind else { return None; };
+            if type_arguments.is_empty() { return Some((key, None)); }
+            let args = type_arguments.iter().map(|arg| scalar_type_identity(&arg.ty)).collect::<Vec<_>>();
+            Some((key, Some(*variants.get(&key)?.get(&args)?)))
+        };
+        let mut forward_users = BTreeMap::<Producer, Vec<Producer>>::new();
         let mut forward_source = BTreeMap::new();
         let mut unresolved = BTreeMap::new();
         for (key, occurrence, element, edges) in forward_candidates {
             let Some(cfg) = self.reference_cfg(key.0, key.1, key.2) else { continue; };
             let Some(sources) = edges.into_iter().map(|(point, call)|
-                Some((call.0, target_body(&declarations, cfg, point)?))).collect::<Option<BTreeMap<_, _>>>()
+                Some((call.0, exact_producer(cfg, point)?))).collect::<Option<BTreeMap<_, _>>>()
             else { continue; };
             let distinct: BTreeSet<_> = sources.values().copied().collect();
-            for &target in &distinct { forward_users.entry(target).or_default().push(key); }
-            unresolved.insert(key, (distinct.len(), occurrence, element, sources));
+            for &target in &distinct { forward_users.entry(target).or_default().push((key, None)); }
+            unresolved.insert((key, None), (distinct.len(), occurrence, element, sources));
         }
         let mut work: Vec<_> = producers.keys().copied().collect();
         while let Some(source) = work.pop() {
@@ -11952,7 +12050,7 @@ impl ProjectReferenceResults {
                 let (remaining, occurrence, element, sources) = unresolved.get_mut(&wrapper)?;
                 *remaining = remaining.checked_sub(1)?;
                 if *remaining != 0 { continue; }
-                let Some(query) = self.projected_array_extents(wrapper.0, wrapper.1, wrapper.2) else { continue; };
+                let Some(query) = self.projected_array_extents(wrapper.0.0, wrapper.0.1, wrapper.0.2) else { continue; };
                 let Some(shapes) = sources.iter().map(|(&call, key)|
                     Some((call, producers.get(key)?.result_tree_shape()?))).collect::<Option<BTreeMap<_, _>>>()
                 else { continue; };
@@ -11999,25 +12097,33 @@ impl ProjectReferenceResults {
             Some(selected)
         };
         let mut generic_sites = BTreeMap::new();
-        let mut reverse = BTreeMap::<BodyKey, BTreeMap<usize, BodyKey>>::new();
-        let mut edges = BTreeMap::<BodyKey, BTreeSet<BodyKey>>::new();
-        let mut forward_edges = BTreeMap::<BodyKey, BTreeSet<BodyKey>>::new();
+        let mut reverse = BTreeMap::<BodyKey, BTreeMap<usize, Producer>>::new();
+        let mut edges = BTreeMap::<Producer, BTreeSet<BodyKey>>::new();
+        let mut forward_edges = BTreeMap::<Producer, BTreeSet<Producer>>::new();
         let mut invalid = BTreeSet::new();
         for &producer in producers.keys() {
-            let identity = (producer.0, producer.1);
-            if uses.declaration_escapes.contains(&identity) || uses.exact_external_uses.contains(&producer) {
+            let identity = (producer.0.0, producer.0.1);
+            if uses.declaration_escapes.contains(&identity) || uses.exact_external_uses.contains(&producer.0) {
                 invalid.insert(producer);
             }
-            let Some(receivers) = uses.consumers.get(&producer) else { invalid.insert(producer); continue; };
+            let Some(receivers) = uses.consumers.get(&producer.0) else { invalid.insert(producer); continue; };
             for site in receivers {
-                if site.closed && forward_source.get(&site.body).and_then(|sources| sources.get(&site.occurrence.0)) == Some(&producer) {
-                    forward_edges.entry(producer).or_default().insert(site.body);
-                    forward_edges.entry(site.body).or_default().insert(producer);
+                if producer.1.is_some() {
+                    let cfg = self.reference_cfg(site.body.0, site.body.1, site.body.2)?;
+                    let point = cfg.primary_call_point(site.occurrence)?;
+                    if exact_producer(cfg, point)? != producer { continue; }
+                }
+                let consumer_closed = site.closed
+                    || (producer.1.is_some() && reservations.bodies.get(&site.body) == Some(&true));
+                let wrapper = (site.body, None);
+                if consumer_closed && forward_source.get(&wrapper).and_then(|sources| sources.get(&site.occurrence.0)) == Some(&producer) {
+                    forward_edges.entry(producer).or_default().insert(wrapper);
+                    forward_edges.entry(wrapper).or_default().insert(producer);
                     continue;
                 }
-                let generic = !site.closed
+                let generic = !consumer_closed
                     && generic_sites.entry(site.body).or_insert_with(|| generic_arguments(site.body)).is_some();
-                if (!site.closed && !generic) || site.body == producer || producers.contains_key(&site.body) {
+                if (!consumer_closed && !generic) || site.body == producer.0 || producers.contains_key(&wrapper) {
                     invalid.insert(producer);
                 }
                 if reverse.entry(site.body).or_default().insert(site.occurrence.0, producer).is_some() {
@@ -12073,9 +12179,9 @@ impl ProjectReferenceResults {
                     }
                 }
             }
-            if receivers.is_empty() || cohort.iter().any(|member| invalid.contains(member) || plans.projected.contains_key(member))
+            if receivers.is_empty() || cohort.iter().any(|member| invalid.contains(member) || (member.1.is_none() && plans.projected.contains_key(&member.0)))
                 || receivers.iter().any(|site| plans.projected.contains_key(site))
-                || formal_targets.iter().any(|target| receivers.contains(target) || producers.contains_key(target)
+                || formal_targets.iter().any(|target| receivers.contains(target) || producers.contains_key(&(*target, None))
                     || plans.projected.contains_key(target))
             { continue; }
             let exact_generics = receivers.iter().filter_map(|site|
@@ -12116,7 +12222,13 @@ impl ProjectReferenceResults {
                 Some((target, plan))
             }).collect::<Option<Vec<_>>>();
             if let Some(formal_plans) = formal_plans {
-                plans.projected.extend(cohort.into_iter().map(|member| (member, producers[&member].clone())));
+                for member in cohort {
+                    if let Some(index) = member.1 {
+                        plans.generic_tree_producers.insert((member.0, index));
+                    } else {
+                        plans.projected.insert(member.0, producers[&member].clone());
+                    }
+                }
                 plans.projected.extend(body_plans);
                 plans.projected.extend(formal_plans);
                 plans.generic_tree_receivers.extend(exact_generics);
@@ -12127,7 +12239,7 @@ impl ProjectReferenceResults {
 
     pub(in crate::scalar) fn finalize_private_runtime_reads(
         &self, project: &ScalarProject, calls: &ProjectCallSiteResults, checked_access: bool,
-        projected_owners: bool,
+        projected_owners: bool, concrete_tree_producers: &ConcreteTreeProductions,
     ) -> (PrivateRuntimeReadPlans, Vec<ReferenceAnalysisError>) {
         let mut plans = PrivateRuntimeReadPlans::default();
         if self.pending_runtime_reads.is_empty() { return (plans, Vec::new()); }
@@ -12149,7 +12261,7 @@ impl ProjectReferenceResults {
             (!borrows.is_empty()).then_some(((module, item, None), (result, borrows)))
         }).collect();
         if projected_owners && checked_access && self.errors.is_empty() {
-            let _ = self.seal_indexed_tree_result_cohorts(project, calls, &mut plans);
+            let _ = self.seal_indexed_tree_result_cohorts(project, calls, &mut plans, concrete_tree_producers);
         }
         if pending.is_empty() && pending_writes.is_empty() && pending_borrows.is_empty() {
             let mut errors = Vec::new();

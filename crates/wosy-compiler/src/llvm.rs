@@ -1565,6 +1565,7 @@ fn emit_project_llvm<'a>(
     }
     let mut concrete_runtime_writers = BTreeMap::new();
     let mut concrete_tree_receivers = BTreeMap::new();
+    let mut concrete_tree_producers = BTreeMap::new();
     for (&ordinal, rows) in prepared_specializations.iter().chain(&overload_reservations) {
         for specialization in rows.values() {
             let key = (ordinal, specialization.item_ordinal, specialization.arm_index);
@@ -1585,6 +1586,15 @@ fn emit_project_llvm<'a>(
                     || concrete_runtime_writers.contains_key(&specialization.name)
                 { return Err("concrete indexed tree receiver conflicts with its exact reserved signature".into()); }
                 concrete_tree_receivers.insert(specialization.name.clone(), receiver);
+            }
+            if let Some(producer) = project_build.map_or(Ok(None), |build|
+                build.concrete_indexed_tree_producer(key, &specialization.substitutions))?
+            {
+                if producer.function().signature != specialization.function.signature
+                    || concrete_runtime_writers.contains_key(&specialization.name)
+                    || concrete_tree_receivers.contains_key(&specialization.name)
+                { return Err("concrete indexed tree producer conflicts with its exact reserved signature".into()); }
+                concrete_tree_producers.insert(specialization.name.clone(), producer);
             }
         }
     }
@@ -1686,6 +1696,7 @@ fn emit_project_llvm<'a>(
             if !substitutions.is_empty() { concrete_types.insert(name.clone(), substitutions); }
             let cfg = require_cfg(module_ordinal, item_ordinal, arm_index, template)?;
             let plan = concrete_runtime_writers.get(&name).map(|writer| writer.plan())
+                .or_else(|| concrete_tree_producers.get(&name).map(|producer| producer.plan()))
                 .or_else(|| aggregates.body(module_ordinal, item_ordinal, arm_index));
             let value = module.add_function(
                 &name,
@@ -1972,7 +1983,7 @@ fn emit_project_llvm<'a>(
             )?;
             continue;
         }
-        if let Some(receiver) = concrete_tree_receivers.get(name) {
+        if let Some(receiver) = concrete_tree_receivers.get(name).or_else(|| concrete_tree_producers.get(name)) {
             let nodes = receiver.nodes()?;
             let ownership = receiver.plan().projected_tree.clone().ok_or("concrete indexed tree receipt missing")?;
             emit_project_function(

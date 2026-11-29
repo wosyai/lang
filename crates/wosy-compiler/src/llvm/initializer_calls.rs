@@ -346,7 +346,16 @@ impl<'ctx, 'module> EmitState<'ctx, 'module> {
         };
         let (_, base) = self.symbols().function_entry_at(source, range)?;
         match concrete {
-            ConcreteCallSelection::Declaration => Ok(base.as_str()),
+            ConcreteCallSelection::Declaration => {
+                if let ScalarExpression::Call { type_arguments, .. } = expression {
+                    if !type_arguments.is_empty() {
+                        let key = specialization_lookup_key(base, type_arguments);
+                        return self.call_targets.get(&key).map(String::as_str)
+                            .ok_or_else(|| format!("missing closed aggregate specialization {key}"));
+                    }
+                }
+                Ok(base.as_str())
+            }
             ConcreteCallSelection::Overload(selection) => self.call_targets
                 .get(&selected_overload_lookup_key(base, selection))
                 .map(String::as_str)
