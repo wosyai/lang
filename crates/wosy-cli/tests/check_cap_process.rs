@@ -1648,3 +1648,44 @@ fn wide_authored_array_witness_tree_keeps_its_deepest_real_cell_diagnostic() {
         }
     }
 }
+
+#[test]
+fn wide_quantified_guard_derives_exact_sparse_domain_without_a_cst_depth_cap() {
+    use wosy_compiler::{
+        check_loaded_scalar_ordered_local_proof_contexts, parse_proof_source,
+        ScalarCheckerScope, ScalarPreparationInputs, ScalarTargetLayout,
+    };
+    let owner = wosy_syntax::SourceIdentity::new("local".into(), "app".into(), "src/main.w".into(),
+        "wide-quantified-guard".into());
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        for scope in [ScalarCheckerScope::CurrentPackage, ScalarCheckerScope::MainFlowOnly] {
+            for maximum in [1, 2] {
+                let guard = format!("{}(i > {maximum}) && (i == 0 || i == 1 || i == 2) && !(i == 4 || i == 3)",
+                    "!".repeat(71));
+                let invocation = if scope == ScalarCheckerScope::MainFlowOnly {
+                    "u8[3] observed = make();"
+                } else { "" };
+                let text = format!(r#"%%start
+                    u8[3]() make = fn {{ [7, 7, 0] }};
+                    proof cells for make() -> (items)
+                        forall (u64 i where {guard})
+                        ensures (items[i] == 7) {{}}
+                    {invocation}
+                %%end"#);
+                let (_, catalog) = parse_proof_source(owner.clone(), text, &[]).ok().unwrap();
+                let report = check_loaded_scalar_ordered_local_proof_contexts(
+                    Vec::new(), [(catalog, Vec::new())], vec![owner.clone()],
+                    ScalarPreparationInputs { target_layout: layout }, scope, Vec::new(),
+                ).unwrap();
+                assert!(report.active);
+                if maximum == 1 {
+                    assert!(report.aggregate_diagnostics.is_empty());
+                } else {
+                    let [failed] = report.aggregate_diagnostics.as_slice() else { panic!("only cell 2 can refute") };
+                    let cell = failed.cell.as_ref().unwrap();
+                    assert_eq!((cell.index.to_string(), cell.value.to_string()), ("2".into(), "0".into()));
+                }
+            }
+        }
+    }
+}

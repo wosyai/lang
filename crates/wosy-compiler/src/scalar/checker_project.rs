@@ -18015,37 +18015,116 @@ fn typed_quantifier_domain_with_relative(
     let mut work = 0;
     charge_call_work(&mut work, u32::from(expression.text_range().len()) as usize / 32 + 1)
         .ok_or(ProjectCheck::Unsupported)?;
-    // Derivation is recursive; inspect CST depth and charge before deriving the
-    // expression. Keep the existing checker depth and work budgets.
-    let mut pending = vec![(expression.clone(), 1)];
-    while let Some((node, depth)) = pending.pop() {
-        if depth > MAX_ACTUAL_CALL_DEPTH { return Err(ProjectCheck::Unsupported); }
-        for child in node.children() {
-            charge_call_work(&mut work, 1).ok_or(ProjectCheck::Unsupported)?;
-            pending.push((child, depth + 1));
+    use rowan::NodeOrToken;
+    type Element = NodeOrToken<CstNode, wosy_syntax::CstToken>;
+
+    fn peel(mut element: Element, work: &mut usize) -> Result<Element, ProjectCheck> {
+        loop {
+            charge_call_work(work, 1).ok_or(ProjectCheck::Unsupported)?;
+            let NodeOrToken::Node(node) = &element else { return Ok(element); };
+            if !matches!(node.kind(), SyntaxKind::Expression | SyntaxKind::Parenthesized | SyntaxKind::Primary
+                | SyntaxKind::Unary | SyntaxKind::Binary | SyntaxKind::Identifier | SyntaxKind::Integer | SyntaxKind::Boolean)
+            { return Ok(element); }
+            let exact_child = {
+                let mut children = super::semantic_children(node);
+                match (children.next(), children.next()) {
+                    (Some(first), None) => Some(first),
+                    _ => None,
+                }
+            };
+            let Some(child) = exact_child else { return Ok(element); };
+            element = child;
         }
     }
-    let condition = derive_expression(&expression);
-    enum Task<'a> {
-        Visit(&'a ScalarExpression, bool, bool),
-        Combine { union: bool },
+
+    fn comparison_operand(element: Element, work: &mut usize) -> Result<ScalarExpression, ProjectCheck> {
+        let element = peel(element, work)?;
+        let places = super::contextual::ContextualPlaces::default();
+        match &element {
+            NodeOrToken::Token(token) if matches!(token.kind(), SyntaxKind::Identifier | SyntaxKind::Integer | SyntaxKind::Boolean) =>
+                Ok(super::derive_element(&element, &places)),
+            NodeOrToken::Node(node) if node.kind() == SyntaxKind::Unary => {
+                let mut children = super::semantic_children(node);
+                let Some(NodeOrToken::Token(sign)) = children.next() else { return Err(ProjectCheck::Unsupported); };
+                if sign.text() != "-" { return Err(ProjectCheck::Unsupported); }
+                let operand = peel(children.next().ok_or(ProjectCheck::Unsupported)?, work)?;
+                if children.next().is_some()
+                    || !matches!(&operand, NodeOrToken::Token(token) if token.kind() == SyntaxKind::Integer)
+                { return Err(ProjectCheck::Unsupported); }
+                Ok(ScalarExpression::Unary {
+                    operator: UnaryOperator::Negate, operand: Box::new(super::derive_element(&operand, &places)),
+                    span: wosy_syntax::byte_span(node),
+                })
+            }
+            _ => Err(ProjectCheck::Unsupported),
+        }
     }
-    let mut tasks = vec![Task::Visit(&condition, false, true)];
+
+    enum Task {
+        Visit(Element, bool, bool),
+        Compound(Rc<[Element]>, usize, bool, bool),
+        Combine { union: bool },
+        Atom(ScalarExpression, bool, bool),
+    }
+    let mut tasks = vec![Task::Visit(NodeOrToken::Node(expression), false, true)];
     let mut domains = Vec::<IntegerSet>::new();
     while let Some(task) = tasks.pop() {
         match task {
-            Task::Visit(ScalarExpression::Unary { operator: UnaryOperator::LogicalNot, operand, .. }, negated, conjunctive) =>
-                tasks.push(Task::Visit(operand, !negated, conjunctive)),
-            Task::Visit(ScalarExpression::Binary { operator, left, right, .. }, negated, conjunctive)
-                if matches!(operator, BinaryOperator::And | BinaryOperator::Or) => {
-                let union = (*operator == BinaryOperator::Or) != negated;
-                tasks.push(Task::Combine { union });
-                tasks.push(Task::Visit(right, negated, conjunctive && !union));
-                tasks.push(Task::Visit(left, negated, conjunctive && !union));
+            Task::Visit(element, negated, conjunctive) => {
+                let element = peel(element, &mut work)?;
+                let NodeOrToken::Node(node) = &element else {
+                    let value = comparison_operand(element, &mut work)?;
+                    tasks.push(Task::Atom(value, negated, conjunctive));
+                    continue;
+                };
+                if node.kind() == SyntaxKind::Unary {
+                    let mut children = super::semantic_children(node);
+                    let flag = children.next().and_then(NodeOrToken::into_token).ok_or(ProjectCheck::Unsupported)?;
+                    let operand = children.next().ok_or(ProjectCheck::Unsupported)?;
+                    if flag.text() != "!" || children.next().is_some() { return Err(ProjectCheck::Unsupported); }
+                    tasks.push(Task::Visit(operand, !negated, conjunctive));
+                    continue;
+                }
+                if node.kind() != SyntaxKind::Binary { return Err(ProjectCheck::Unsupported); }
+                let parts: Vec<_> = super::semantic_children(node).collect();
+                if let [left, NodeOrToken::Token(op), right] = parts.as_slice() {
+                    if !matches!(op.text(), "&&" | "||") {
+                        let operator = super::typecheck::operator(op.text());
+                        IntegerRelation::from_operator(&operator).ok_or(ProjectCheck::Unsupported)?;
+                        let left = comparison_operand(left.clone(), &mut work)?;
+                        let right = comparison_operand(right.clone(), &mut work)?;
+                        tasks.push(Task::Atom(ScalarExpression::Binary {
+                            operator, left: Box::new(left), right: Box::new(right), span: wosy_syntax::byte_span(node),
+                        }, negated, conjunctive));
+                        continue;
+                    }
+                }
+                if parts.len() < 3 || parts.len() % 2 == 0 { return Err(ProjectCheck::Unsupported); }
+                let end = parts.len();
+                tasks.push(Task::Compound(parts.into(), end, negated, conjunctive));
             }
-            Task::Visit(ScalarExpression::Boolean { value, .. }, negated, _) =>
-                domains.push(if *value != negated { universe.clone() } else { IntegerSet::default() }),
-            Task::Visit(expression, negated, conjunctive) => {
+            Task::Compound(parts, end, negated, conjunctive) => {
+                if end == 1 {
+                    tasks.push(Task::Visit(parts[0].clone(), negated, conjunctive));
+                    continue;
+                }
+                let op = parts.get(end - 2).and_then(|part| part.as_token()).ok_or(ProjectCheck::Unsupported)?;
+                let or = match op.text() {
+                    "||" => true,
+                    "&&" => false,
+                    _ => return Err(ProjectCheck::Unsupported),
+                };
+                let union = or != negated;
+                let conjunctive = conjunctive && !union;
+                let right = parts[end - 1].clone();
+                tasks.push(Task::Combine { union });
+                tasks.push(Task::Visit(right, negated, conjunctive));
+                tasks.push(Task::Compound(parts, end - 2, negated, conjunctive));
+            }
+            Task::Atom(ScalarExpression::Boolean { value, .. }, negated, _) =>
+                domains.push(if value != negated { universe.clone() } else { IntegerSet::default() }),
+            Task::Atom(expression, negated, conjunctive) => {
+                let expression = &expression;
                 if let Some(original) = relative.as_ref().map(QuantifiedDomainDependency::name) {
                     if let ScalarExpression::Binary { operator, left, right, .. } = expression {
                         if let (ScalarExpression::Name { name: first, .. }, ScalarExpression::Name { name: second, .. }) =
