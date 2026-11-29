@@ -23,5 +23,5 @@ jobs:
           $ErrorActionPreference = 'Stop'
           Write-Host 'BEGIN verify diagnostic contents'
           $script = '.github/wosy-win-llvm-archive-diagnostic.ps1'
-          if ((Get-FileHash -LiteralPath $script).Hash -ne '7417f7d48be783613dba5c4b4b2ec387091cf3ce7a882fe30badb8560cc93003') { throw 'Diagnostic script integrity failure' }
+          if ((Get-FileHash -LiteralPath $script).Hash -ne 'a6d06655126da7824480446d03633609a42d6d2e648219231ba26a65f521e814') { throw 'Diagnostic script integrity failure' }
           & $script

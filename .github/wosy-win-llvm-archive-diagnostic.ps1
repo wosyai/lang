@@ -51,8 +51,8 @@ function Invoke-Stage([string]$Name,[string]$Application,[string[]]$Arguments,[i
     }
 }
 try {
-    $curl=(Get-Command curl.exe -CommandType Application).Source
-    $tar=(Get-Command tar.exe -CommandType Application).Source
+    $curl=Join-Path $env:SystemRoot 'System32\curl.exe'
+    $tar=Join-Path $env:SystemRoot 'System32\tar.exe'
     $certutil=Join-Path $env:SystemRoot 'System32\certutil.exe'
     $free=[IO.DriveInfo]::new([IO.Path]::GetPathRoot($root)).AvailableFreeSpace
     Mark "TOOLS curl=$curl tar=$tar free_bytes=$free"
