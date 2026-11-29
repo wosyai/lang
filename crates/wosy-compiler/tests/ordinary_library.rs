@@ -4622,6 +4622,22 @@ fn received_indexed_tree_can_retire_a_child_without_retiring_its_siblings() {
     verify_entire_indexed_tree_result(&composed, "-early-composed");
 }
 
+#[test]
+fn received_tree_can_read_on_the_branch_that_did_not_retire_its_backing() {
+    let original = include_str!("fixtures/projected-owner-returned-indexed-tree.w");
+    let conditional = original.replace("(*first)[index] + (*second)[0]", r#"
+    if (index != 0) {
+        unsafe { core.free(&incoming); };
+        index + 20
+    } else {
+        (*first)[index] + (*second)[0]
+    }
+"#);
+    verify_entire_indexed_tree_result(&conditional, "-branch-root-live");
+    let child = conditional.replace("core.free(&incoming)", "core.free(&incoming[0].tips[1].payload)");
+    verify_entire_indexed_tree_result(&child, "-branch-child-live");
+}
+
 fn verify_entire_indexed_tree_result(source_text: &str, qualifier: &str) {
     let src = source("projected_indexed_tree_return", "src/main.w");
     for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
@@ -4682,7 +4698,7 @@ fn verify_entire_indexed_tree_result(source_text: &str, qualifier: &str) {
                 assert_eq!(calls[0].get_operand(2).unwrap().value(), function.get_last_param(), "{ir}");
             }
         }
-        assert_eq!(caller.matches("call void @__wosy_core_free(").count(), match qualifier { "-multi" | "-early-conditional" => 8, "-early-child" | "-early-composed" => 5, "-early-subtree" => 7, _ => 4 }, "{caller}");
+        assert_eq!(caller.matches("call void @__wosy_core_free(").count(), match qualifier { "-multi" | "-early-conditional" | "-branch-root-live" => 8, "-early-child" | "-early-composed" | "-branch-child-live" => 5, "-early-subtree" => 7, _ => 4 }, "{caller}");
         if let Some(dir) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
             let layout = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
             let llvm = llvm.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
@@ -4706,6 +4722,8 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %index) {{
                 "-move" => source_text.replacen("first = &final_owner", "first = &incoming", 1),
                 "-early" | "-early-unread" => source_text.replace("unsafe { core.free(&incoming); };",
                     "unsafe { core.free(&incoming); core.free(&incoming); };"),
+                "-branch-root-live" | "-branch-child-live" =>
+                    source_text.replace("index + 20", "(*first)[index] + (*second)[0]"),
                 "-early-child" => source_text.replace("+ kept", "+ kept + (*second)[0]"),
                 "-early-subtree" | "-early-composed" => source_text.replace("    result
 ", "    (*first)[0] + result

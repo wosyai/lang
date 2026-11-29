@@ -1007,6 +1007,20 @@ impl<'a> ProjectedExtents<'a> {
             presence_at(&mut indexed_root_releases.get_mut(&event.call.0)?.children, event.release);
         }
         let loans = self.indexed_loans(&consumed, &HashMap::new())?;
+        let mut reached_by_end = HashMap::<CfgPointId, BTreeSet<CfgPointId>>::new();
+        let mut crosses_end = |end, region: &BTreeSet<CfgPointId>| -> bool {
+            if region.last().is_none_or(|last| *last < end) { return false; }
+            let reached = reached_by_end.entry(end).or_insert_with(|| {
+                let mut seen = BTreeSet::new();
+                let mut pending = vec![end];
+                while let Some(next) = pending.pop() {
+                    if !seen.insert(next) { continue; }
+                    pending.extend(self.cfg.points[next.0].successors.iter().copied());
+                }
+                seen
+            });
+            !region.is_disjoint(reached)
+        };
         for (&issue, region) in &loans.region {
             let loan = loans.borrows.get(loans.issuances.get(&issue)?)?;
             let occurrence = *by_owner.get(&loan.owner)?;
@@ -1020,8 +1034,8 @@ impl<'a> ProjectedExtents<'a> {
             let &(slot, node) = paths.get(&(parent, &loan.row, &loan.field))?;
             if node.element != loan.element || node.presence != IndexedChildPresence::Live { return None; }
             for (&(root, child), &retired) in &child_events {
-                if root == occurrence && region.last().is_some_and(|last| *last >= retired)
-                    && (overlaps(root, slot, child)? || overlaps(root, child, slot)?)
+                if root == occurrence && (overlaps(root, slot, child)? || overlaps(root, child, slot)?)
+                    && crosses_end(retired, region)
                 { return None; }
             }
         }
@@ -1031,7 +1045,7 @@ impl<'a> ProjectedExtents<'a> {
         for (&issue, region) in &loans.region {
             let loan = loans.borrows.get(loans.issuances.get(&issue)?)?;
             if *owner_start.get(&loan.owner)? >= issue
-                || owner_end.get(&loan.owner).is_some_and(|moved| region.last().is_some_and(|last| last >= moved))
+                || owner_end.get(&loan.owner).is_some_and(|end| crosses_end(*end, region))
             { return None; }
             for &point in region {
                 if point == issue { continue; }
