@@ -227,10 +227,13 @@ impl ProofTyping<'_, '_> {
     }
 
     fn check_match_selector(&mut self, selector: &Selector<'_>, scope: &BTreeMap<String, ScalarType>) {
-        if let Selector::If { condition, then_branch, else_branch } = selector {
-            self.check(condition, Some(&ScalarType::Bool), scope);
-            self.check_match_selector(then_branch, scope);
-            self.check_match_selector(else_branch, scope);
+        let mut pending = vec![selector];
+        while let Some(selector) = pending.pop() {
+            if let Selector::If { condition, then_branch, else_branch } = selector {
+                self.check(condition, Some(&ScalarType::Bool), scope);
+                pending.push(else_branch);
+                pending.push(then_branch);
+            }
         }
     }
 

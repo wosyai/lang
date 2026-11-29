@@ -217,7 +217,7 @@ impl AuthoredMatch {
         let matching = self.resolve(plan.proof_source, &owner.enums,
             &|name, ty| name == input && ty == &parameter.ty, &mut work.preparation).map_err(match_error)?;
         let mut selector = SelectorCompiler { plan, entry, domains: HashMap::new(), work };
-        selector.visit(&matching.selector, universe, 0)?;
+        selector.visit(&matching.selector, universe)?;
         let mut domains = selector.domains;
         let mut arms = Vec::with_capacity(matching.arms.len());
         for arm in matching.arms {
@@ -251,48 +251,50 @@ struct SelectorCompiler<'a, 'w> {
 }
 
 impl SelectorCompiler<'_, '_> {
-    fn visit(&mut self, selector: &Selector<'_>, domain: IntegerSet, depth: usize) -> Result<(), ProjectCheck> {
-        if depth == MAX_ACTUAL_CALL_DEPTH { return Err(ProjectCheck::Unsupported); }
-        charge_call_work(&mut self.work.preparation, 1).ok_or(ProjectCheck::Unsupported)?;
-        match selector {
-            Selector::Variant { tag, payload, .. } => {
-                let (previous, facts) = self.domains.entry(*tag).or_default();
-                let cost = previous.interval_count().checked_add(domain.interval_count())
-                    .and_then(|cost| cost.checked_add(payload.len())).ok_or(ProjectCheck::Unsupported)?;
-                charge_call_work(&mut self.work.preparation, cost).ok_or(ProjectCheck::Unsupported)?;
-                // Retain facts only for variants with payloads. Keep an empty
-                // leaf's type information for static validation and metering.
-                if !payload.is_empty() {
-                    charge_call_work(&mut self.work.preparation, domain.interval_count().checked_add(1)
-                        .ok_or(ProjectCheck::Unsupported)?).ok_or(ProjectCheck::Unsupported)?;
-                    facts.push((domain.clone(), payload.clone()));
+    fn visit(&mut self, selector: &Selector<'_>, domain: IntegerSet) -> Result<(), ProjectCheck> {
+        let mut pending = vec![(selector, domain)];
+        while let Some((selector, domain)) = pending.pop() {
+            charge_call_work(&mut self.work.preparation, 1).ok_or(ProjectCheck::Unsupported)?;
+            match selector {
+                Selector::Variant { tag, payload, .. } => {
+                    let (previous, facts) = self.domains.entry(*tag).or_default();
+                    let cost = previous.interval_count().checked_add(domain.interval_count())
+                        .and_then(|cost| cost.checked_add(payload.len())).ok_or(ProjectCheck::Unsupported)?;
+                    charge_call_work(&mut self.work.preparation, cost).ok_or(ProjectCheck::Unsupported)?;
+                    // Retain facts only for variants with payloads. Keep an empty
+                    // leaf's type information for static validation and metering.
+                    if !payload.is_empty() {
+                        charge_call_work(&mut self.work.preparation, domain.interval_count().checked_add(1)
+                            .ok_or(ProjectCheck::Unsupported)?).ok_or(ProjectCheck::Unsupported)?;
+                        facts.push((domain.clone(), payload.clone()));
+                    }
+                    *previous = std::mem::take(previous).join(domain);
                 }
-                *previous = std::mem::take(previous).join(domain);
-                Ok(())
-            }
-            Selector::If { condition, then_branch, else_branch } => {
-                let guard = compile_condition(condition, self.plan, self.entry, self.work)?;
-                let (yes, no) = match guard {
-                    Condition::Boolean(true) => (domain, IntegerSet::default()),
-                    Condition::Boolean(false) => (IntegerSet::default(), domain),
-                    Condition::Integer { relation, bound, .. } => {
-                        charge_call_work(&mut self.work.preparation, domain.interval_count()).ok_or(ProjectCheck::Unsupported)?;
-                        domain.split_relation(relation, &bound)
-                    }
-                    Condition::Partition { yes, no } => {
-                        let cost = domain.interval_count().checked_mul(2)
-                            .and_then(|cost| cost.checked_add(yes.interval_count()))
-                            .and_then(|cost| cost.checked_add(no.interval_count())).ok_or(ProjectCheck::Unsupported)?;
-                        charge_call_work(&mut self.work.preparation, cost).ok_or(ProjectCheck::Unsupported)?;
-                        (intersect(&domain, &yes), intersect(&domain, &no))
-                    }
-                };
-                // All selectors must resolve to the same declaration even
-                // when an arm of the selector is statically unreachable.
-                self.visit(then_branch, yes, depth + 1)?;
-                self.visit(else_branch, no, depth + 1)
+                Selector::If { condition, then_branch, else_branch } => {
+                    let guard = compile_condition(condition, self.plan, self.entry, self.work)?;
+                    let (yes, no) = match guard {
+                        Condition::Boolean(true) => (domain, IntegerSet::default()),
+                        Condition::Boolean(false) => (IntegerSet::default(), domain),
+                        Condition::Integer { relation, bound, .. } => {
+                            charge_call_work(&mut self.work.preparation, domain.interval_count()).ok_or(ProjectCheck::Unsupported)?;
+                            domain.split_relation(relation, &bound)
+                        }
+                        Condition::Partition { yes, no } => {
+                            let cost = domain.interval_count().checked_mul(2)
+                                .and_then(|cost| cost.checked_add(yes.interval_count()))
+                                .and_then(|cost| cost.checked_add(no.interval_count())).ok_or(ProjectCheck::Unsupported)?;
+                            charge_call_work(&mut self.work.preparation, cost).ok_or(ProjectCheck::Unsupported)?;
+                            (intersect(&domain, &yes), intersect(&domain, &no))
+                        }
+                    };
+                    // All selectors must resolve to the same declaration even
+                    // when an arm of the selector is statically unreachable.
+                    pending.push((else_branch, no));
+                    pending.push((then_branch, yes));
+                }
             }
         }
+        Ok(())
     }
 }
 

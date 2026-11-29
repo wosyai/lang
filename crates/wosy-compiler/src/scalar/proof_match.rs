@@ -1,7 +1,7 @@
 //! Shared source-grounded variant regions for ordinary Build and authored proof.
 //! The resolver owns enum identity and exhaustiveness; each consumer types the
 //! selector operands for its own execution or proof semantics.
-use super::{analysis_budget::{charge_call_work, MAX_ACTUAL_CALL_DEPTH}, typecheck::{concrete_integer_literal, expression_span, integer_literal_fits_type, is_integer_type}, *};
+use super::{analysis_budget::charge_call_work, typecheck::{concrete_integer_literal, expression_span, integer_literal_fits_type, is_integer_type}, *};
 
 pub(super) struct AuthoredMatch {
     selector: ScalarExpression,
@@ -77,16 +77,15 @@ impl AuthoredMatch {
         let span = wosy_syntax::byte_span(node);
         let mut work = 0;
         charge(&mut work, u32::from(node.text_range().len()) as usize / 32 + 1, span)?;
-        let mut pending = vec![(node.clone(), 1)];
+        let mut pending = vec![node.clone()];
         if let Some(initializer) = &initializer {
             charge(&mut work, u32::from(initializer.text_range().len()) as usize / 32 + 1, span)?;
-            pending.push((initializer.clone(), 1));
+            pending.push(initializer.clone());
         }
-        while let Some((node, depth)) = pending.pop() {
-            if depth > MAX_ACTUAL_CALL_DEPTH { return Err(MatchError::budget(span)); }
+        while let Some(node) = pending.pop() {
             for child in node.children() {
                 charge(&mut work, 1, span)?;
-                pending.push((child, depth + 1));
+                pending.push(child);
             }
         }
         let child = |node: &CstNode, kind| node.children().find(|child| child.kind() == kind)
@@ -154,7 +153,7 @@ impl AuthoredMatch {
         work: &mut usize, map_payload: &impl Fn(&'a ScalarExpression, &'a ScalarType) -> Result<P, MatchError>,
     ) -> Result<ResolvedMatch<'a, P>, MatchError> {
         let mut resolver = Resolver { enums, source, enumeration: None, variants: HashMap::new(), work };
-        let selector = resolver.resolve(&self.selector, map_payload, 0)?;
+        let selector = resolver.resolve(&self.selector, map_payload)?;
         let enumeration = resolver.enumeration.ok_or_else(|| MatchError::unsupported(self.span,
             "authored match requires a resolved enum selector"))?;
         let mut tags = resolver.variants;
@@ -195,11 +194,52 @@ struct Resolver<'a, 'w> {
 
 impl<'a> Resolver<'a, '_> {
     fn resolve<P>(&mut self, expression: &'a ScalarExpression,
-        map_payload: &impl Fn(&'a ScalarExpression, &'a ScalarType) -> Result<P, MatchError>, depth: usize,
+        map_payload: &impl Fn(&'a ScalarExpression, &'a ScalarType) -> Result<P, MatchError>,
     ) -> Result<ResolvedSelector<'a, P>, MatchError> {
-        let span = expression_span(expression);
-        if depth == MAX_ACTUAL_CALL_DEPTH { return Err(MatchError::budget(span)); }
-        charge(self.work, 1, span)?;
+        fn output(block: &ScalarBlock) -> Result<&ScalarExpression, MatchError> {
+            let invalid = || MatchError::unsupported(block.span, "authored selector branches must return only a variant");
+            let ([ScalarBlockItem::Expression(value)], [false], [returned]) = (
+                block.items.as_slice(), block.terminated_items.as_slice(), block.final_output_values.as_slice()
+            ) else { return Err(invalid()); };
+            if value != &returned.value { return Err(invalid()); }
+            Ok(value)
+        }
+        enum Step<'a> {
+            Visit(&'a ScalarExpression),
+            Else(&'a ScalarBlock),
+            Build(&'a ScalarExpression),
+        }
+        let mut pending = vec![Step::Visit(expression)];
+        let mut complete = Vec::new();
+        while let Some(step) = pending.pop() {
+            match step {
+                Step::Visit(value) => {
+                    let span = expression_span(value);
+                    charge(self.work, 1, span)?;
+                    if let ScalarExpression::If { condition, then_branch, else_branch, .. } = value {
+                        pending.push(Step::Build(condition));
+                        pending.push(Step::Else(else_branch));
+                        pending.push(Step::Visit(output(then_branch)?));
+                    } else {
+                        complete.push(self.variant(value, span, map_payload)?);
+                    }
+                }
+                Step::Else(block) => pending.push(Step::Visit(output(block)?)),
+                Step::Build(condition) => {
+                    let invalid = || MatchError::unsupported(expression_span(condition), "incomplete authored selector");
+                    let else_branch = Box::new(complete.pop().ok_or_else(invalid)?);
+                    let then_branch = Box::new(complete.pop().ok_or_else(invalid)?);
+                    complete.push(ResolvedSelector::If { condition, then_branch, else_branch });
+                }
+            }
+        }
+        if complete.len() != 1 { return Err(MatchError::unsupported(expression_span(expression), "incomplete authored selector")); }
+        complete.pop().ok_or_else(|| MatchError::unsupported(expression_span(expression), "incomplete authored selector"))
+    }
+
+    fn variant<P>(&mut self, expression: &'a ScalarExpression, span: ByteSpan,
+        map_payload: &impl Fn(&'a ScalarExpression, &'a ScalarType) -> Result<P, MatchError>,
+    ) -> Result<ResolvedSelector<'a, P>, MatchError> {
         let selected = match expression {
             ScalarExpression::Member { receiver, name, .. } => Some((receiver, name, &[][..])),
             ScalarExpression::Call { receiver: Some(receiver), name, type_arguments, arguments, .. }
@@ -236,21 +276,6 @@ impl<'a> Resolver<'a, '_> {
                 .map(|(value, slot)| map_payload(value, &slot.ty)).collect::<Result<_, _>>()?;
             return Ok(ResolvedSelector::Variant { tag: selected.tag, payload, span });
         }
-        match expression {
-            ScalarExpression::If { condition, then_branch, else_branch, .. } => {
-                fn output(block: &ScalarBlock) -> Result<&ScalarExpression, MatchError> {
-                    let invalid = || MatchError::unsupported(block.span, "authored selector branches must return only a variant");
-                    let ([ScalarBlockItem::Expression(value)], [false], [returned]) = (
-                        block.items.as_slice(), block.terminated_items.as_slice(), block.final_output_values.as_slice()
-                    ) else { return Err(invalid()); };
-                    if value != &returned.value { return Err(invalid()); }
-                    Ok(value)
-                }
-                let then_branch = self.resolve(output(then_branch)?, map_payload, depth + 1)?;
-                let else_branch = self.resolve(output(else_branch)?, map_payload, depth + 1)?;
-                Ok(ResolvedSelector::If { condition, then_branch: Box::new(then_branch), else_branch: Box::new(else_branch) })
-            }
-            _ => Err(MatchError::unsupported(span, "authored match requires a local enum variant or conditional selector")),
-        }
+        Err(MatchError::unsupported(span, "authored match requires a local enum variant or conditional selector"))
     }
 }

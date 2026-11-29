@@ -2403,3 +2403,59 @@ fn typed_nominal_snapshot_can_select_a_field_beyond_old_shape_and_name_budgets()
         }
     }
 }
+
+#[test]
+fn authored_enum_selector_proves_and_refutes_a_deep_real_guard_with_exact_payloads() {
+    use wosy_compiler::{
+        check_loaded_scalar_ordered_local_proof_contexts, parse_proof_source,
+        ScalarCheckerScope, ScalarPreparationInputs, ScalarTargetLayout,
+    };
+    let owner = wosy_syntax::SourceIdentity::new("local".into(), "app".into(), "src/main.w".into(),
+        "typed-wide-authored-enum-selector".into());
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let verify = |depth: usize, payload: u16, scope| {
+            let reached = if scope == ScalarCheckerScope::MainFlowOnly {
+                "u8 first = classify(5); u8 second = classify(14);"
+            } else { "" };
+            let negation = "!".repeat(depth);
+            let text = format!(r#"%%start
+                enum Region {{ fixed(u8); identity(u8); reserved; }}
+                u8(u8) classify = fn(value) {{ if (value < 10) {{ 2 }} else {{ value }} }};
+                proof partitioned for classify(x) -> (out) ensures (out >= 2) {{
+                    match (if ({negation}(x < 10)) {{ Region.fixed({payload}) }} else {{ Region.identity(x) }}) {{
+                        identity(same) {{ core.show(out == same); }}
+                        fixed(value) {{ core.show(value == out); }}
+                        reserved {{}}
+                    }}
+                }}
+                {reached}
+            %%end"#);
+            let (_, catalog) = parse_proof_source(owner.clone(), text.clone(), &[]).ok().unwrap();
+            (text, check_loaded_scalar_ordered_local_proof_contexts(
+                Vec::new(), [(catalog, Vec::new())], vec![owner.clone()],
+                ScalarPreparationInputs { target_layout }, scope, Vec::new(),
+            ))
+        };
+        for depth in [0, 72] {
+            for scope in [ScalarCheckerScope::CurrentPackage, ScalarCheckerScope::MainFlowOnly] {
+                let (_, good) = verify(depth, 2, scope);
+                let good = good.unwrap();
+                assert!(good.active && good.diagnostics.is_empty() && good.symbolic_diagnostic.is_none());
+                let (text, bad) = verify(depth, 3, scope);
+                let bad = bad.unwrap();
+                if scope == ScalarCheckerScope::CurrentPackage {
+                    let failed = bad.symbolic_diagnostic.unwrap();
+                    let step = failed.failed_step.unwrap().range;
+                    assert_eq!(&text[step.start as usize..step.end as usize], "core.show(value == out)");
+                    assert_eq!(failed.returned.to_string(), "2");
+                } else {
+                    let [failed] = bad.diagnostics.as_slice() else { panic!("one entered enum selection"); };
+                    let call = failed.invocation.call.range;
+                    assert_eq!(&text[call.start as usize..call.end as usize], "classify(5)");
+                    assert_eq!(failed.invocation.returned.to_string(), "2");
+                }
+                assert!(verify(depth, 256, scope).1.is_err(), "payload type authority must still reject 256 as u8");
+            }
+        }
+    }
+}
