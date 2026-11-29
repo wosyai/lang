@@ -21546,3 +21546,67 @@ define i64 @wosy_generic_scalar(i64 %count, i64 %index) {{
         assert!(emit_scalar_build_project_llvm(&analyze_scalar_build(&unsafe_plan)).is_err());
     }
 }
+
+#[test]
+fn projected_owner_generic_self_call_keeps_a_separate_backing_in_each_frame() {
+    let text = "%%start
+struct Envelope { u64[] storage; }
+generic T;
+u64(T,u64,u64,u64) inspect = fn(input,count,index,depth) {
+    u64[count] backing;
+    Envelope owner = { .storage = backing; };
+    owner.storage[index] = 19;
+    u64 earlier = if (depth == 0) { input; 0 } else {
+        inspect<T>(input,count,index,depth - 1)
+    };
+    earlier + owner.storage[index]
+};
+if (inspect<u8>(7,4,3,2) != 57 || inspect<bool>(true,4,2,2) != 57) { core.system_panic(); };
+%%end";
+    let source = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepare = |authored: &str| {
+            let parsed = parse_source(source.clone(), authored.to_owned(), &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            crate::prepare_scalar_project_with_access(
+                vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
+                vec![source.clone()], ScalarPreparationInputs { target_layout: layout },
+                Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+            )
+        };
+        let prepared = prepare(text).unwrap_or_else(|e| panic!("{:?}", e.diagnostics));
+        let checked = analyze_scalar_build(&prepared);
+        assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
+        let ir = emit_scalar_build_project_llvm(&checked).unwrap().to_text();
+        let base = project_function_name(&source, "inspect");
+        for concrete in [ScalarType::U8, ScalarType::Bool] {
+            let symbol = super::generic_specialization_name(&base, &[concrete]);
+            let body = self_tail_test_body(&ir, "i64", &symbol);
+            assert!(body.contains("projected_array_pair"), "{body}");
+            assert_eq!(body.matches(super::CORE_FREE_SYMBOL).count(), 1, "{body}");
+            assert_eq!(body.matches(&format!("call i64 @{symbol}")).count(), 1, "{body}");
+        }
+        let invalid = text.replace("    earlier + owner.storage[index]", "
+    Envelope moved = owner;
+    earlier + moved.storage[index] + owner.storage[index]");
+        let errors = match prepare(&invalid) {
+            Err(failure) => failure.into_ordered_diagnostics(),
+            Ok(prepared) => analyze_scalar_build(&prepared).diagnostics().to_vec(),
+        };
+        assert!(errors.iter().any(|d| d.message.contains("mov")), "{errors:?}");
+        if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
+            let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+            let unsigned = super::generic_specialization_name(&base, &[ScalarType::U8]);
+            let boolean = super::generic_specialization_name(&base, &[ScalarType::Bool]);
+            let adapter = format!(r#"
+define i64 @wosy_generic_recursion(i64 %count, i64 %index, i64 %depth) {{
+    %a = call i64 @{unsigned}(i8 7, i64 %count, i64 %index, i64 %depth)
+    %b = call i64 @{boolean}(i1 true, i64 %count, i64 %index, i64 %depth)
+    %both = add i64 %a, %b
+    ret i64 %both
+}}
+"#);
+            write_projected_owner_qualification(out, target, "generic-recursion", &ir, &adapter);
+        }
+    }
+}

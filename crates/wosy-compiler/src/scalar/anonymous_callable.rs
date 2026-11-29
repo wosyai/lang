@@ -479,6 +479,7 @@ pub(crate) fn prepare_projected_specialization(
     module: &ScalarModule, specialized: &ScalarFunction, substitutions: &BTreeMap<String, ScalarType>,
     access: &static_calls::CheckedAccessDeclarations,
     build: &ScalarBuildValidation<'_>, template_cfg: &ScalarReferenceCfg,
+    template_item: usize, template_arm: Option<usize>,
 ) -> Option<PreparedAnonymousCallable> {
     if !specialized.generic_parameters.is_empty() || !specialized.overload_arms.is_empty()
         || !closed_scalar_signature(&specialized.signature)
@@ -494,7 +495,14 @@ pub(crate) fn prepare_projected_specialization(
     for (value, output) in definition.body.final_output_values.iter_mut().zip(&outputs.outputs) {
         value.ty = output.ty.clone();
     }
-    let dependencies = isolated_scalar_dependencies(module, build, template_cfg)?;
+    let recursion = if template_arm.is_none() {
+        let ScalarItem::Function(template) = module.items.get(template_item)? else { return None; };
+        if template.generic_parameters.is_empty() { None } else {
+            Some((template, template.generic_parameters.iter().map(|p| substitutions.get(&p.name).cloned())
+                .collect::<Option<Vec<_>>>()?))
+        }
+    } else { None };
+    let dependencies = isolated_scalar_dependencies(module, build, template_cfg, recursion)?;
     check_isolated_definition(&module.source, definition, module.target_layout,
         &module.structs, Some(access), true, dependencies).ok()
 }
@@ -505,6 +513,7 @@ struct IsolatedDependencies {
     namespaces: Vec<ScalarNamespaceBinding>,
     other: Vec<ScalarModule>,
     calls: HashSet<SourceSpan>,
+    same_specialization: Option<(SourceSpan, Vec<ScalarType>)>,
 }
 
 // Use only real, immutable callable declarations selected by the actual
@@ -512,6 +521,7 @@ struct IsolatedDependencies {
 // exact typing and the selected declaration are checked again in isolation.
 fn isolated_scalar_dependencies(
     module: &ScalarModule, build: &ScalarBuildValidation<'_>, cfg: &ScalarReferenceCfg,
+    recursion: Option<(&ScalarFunction, Vec<ScalarType>)>,
 ) -> Option<IsolatedDependencies> {
     let mut selected = IsolatedDependencies::default();
     let mut by_module = BTreeMap::<usize, Vec<ScalarItem>>::new();
@@ -520,8 +530,17 @@ fn isolated_scalar_dependencies(
         let CfgPointKind::Call { output: 0, expression: ScalarExpression::Call { type_arguments, .. },
             target: ResolvedCallTarget::ModuleCallable { source, declaration_span,
                 concrete: ConcreteCallSelection::Declaration }, .. } = &point.kind else { continue; };
-        if !type_arguments.is_empty() { continue; }
         let id = SourceSpan::new(source.clone(), *declaration_span);
+        if let Some((template, concrete)) = &recursion {
+            if source == &module.source && *declaration_span == template.name_span && !type_arguments.is_empty() {
+                if selected.same_specialization.is_none() {
+                    selected.same_source.push(ScalarItem::Function((*template).clone()));
+                    selected.same_specialization = Some((id, concrete.clone()));
+                }
+                continue;
+            }
+        }
+        if !type_arguments.is_empty() { continue; }
         if selected.calls.contains(&id) { continue; }
         let (ordinal, row) = project.modules.iter().enumerate().find(|(_, row)| &row.source == source)?;
         let (item, callee) = row.items.iter().enumerate().find_map(|(i, candidate)| match candidate {
@@ -576,11 +595,21 @@ fn check_isolated_definition(
         (Some(outer), Some(inner)) if outer.source == inner.source && outer.non_null == inner.non_null
             && outer.in_extent == inner.in_extent => {
                 let calls = cfg.points.iter().filter_map(|point| {
-                    let CfgPointKind::Call { output: 0, target: ResolvedCallTarget::ModuleCallable {
-                        source, declaration_span, concrete: ConcreteCallSelection::Declaration,
-                    }, .. } = &point.kind else { return None; };
-                    dependencies.calls.contains(&SourceSpan::new(source.clone(), *declaration_span))
-                        .then_some(point.id)
+                    let CfgPointKind::Call { output: 0,
+                        expression: ScalarExpression::Call { type_arguments, .. },
+                        target: ResolvedCallTarget::ModuleCallable {
+                            source, declaration_span, concrete: ConcreteCallSelection::Declaration,
+                        }, .. } = &point.kind else { return None; };
+                    let site = SourceSpan::new(source.clone(), *declaration_span);
+                    // A scalar-only self edge gives the new invocation no
+                    // capability to reach this frame's lexical backing. The
+                    // same checked plan executes in every recursive frame.
+                    (dependencies.calls.contains(&site) ||
+                        dependencies.same_specialization.as_ref().is_some_and(|(target, expected)| {
+                            *target == site && type_arguments.len() == expected.len()
+                                && type_arguments.iter().zip(expected).all(|(actual, concrete)|
+                                    scalar_type_equal(&actual.ty, concrete))
+                        })).then_some(point.id)
                 }).collect();
                 checked.closed_projected_owner_with_calls(0, 0, None, &nodes, &calls)
             },
