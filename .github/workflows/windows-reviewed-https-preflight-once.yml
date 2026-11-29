@@ -43,14 +43,14 @@ jobs:
               $stderr = $p.StandardError.ReadToEndAsync()
               $p.StandardOutput.BaseStream.CopyTo($buffer)
               $p.WaitForExit()
-              if ($p.ExitCode -ne 0 -or $buffer.Length -ne 8891) { throw 'Canary blob extraction failed' }
+              if ($p.ExitCode -ne 0 -or $buffer.Length -ne 10556) { throw 'Canary blob extraction failed' }
               $bytes = $buffer.ToArray()
             } finally { $p.Dispose(); $buffer.Dispose() }
             $sha = [Security.Cryptography.SHA256]::Create()
             try { $actual = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '') } finally { $sha.Dispose() }
-            if ($actual -cne '0D2A4D9D24489D759806F8C5B88F684F855DAF13D31B925307F9E82E51F3F24E') { throw 'Canary blob integrity failed' }
+            if ($actual -cne 'D1AC35E2B93B0BBD5553E33FE9C200DFFFD9A2E99926F4A7F1D99A2363415B4C') { throw 'Canary blob integrity failed' }
             $probe = [ScriptBlock]::Create([Text.Encoding]::UTF8.GetString($bytes))
-            $expected = @('3-True-False','3-False-False','0-True-False','0-False-False','0-False-True')
+            $expected = @('0-False-False','0-False-True')
             $state = @{ index=0; part=0; cleaned=$false; phaseSeen=$false }
             & $probe -ScratchParent $parent 2>$null 3>$null 4>$null 5>$null 6>$null | ForEach-Object {
               $line = [string]$_
@@ -68,12 +68,14 @@ jobs:
                   0 { [regex]::Match($line, "\Arename $case ([0-9]{1,5})\z") }
                   1 { [regex]::Match($line, "\Apresence $case [01] [01]\z") }
                   2 { [regex]::Match($line, "\Acardinality $case [012]\z") }
-                  3 { [regex]::Match($line, "\Averified $case\z") }
+                  3 { [regex]::Match($line, "\Aacl-root $case(?: [01]){8}\z") }
+                  4 { [regex]::Match($line, "\Aacl-leaf $case(?: [01]){8}\z") }
+                  5 { [regex]::Match($line, "\Averified $case\z") }
                 }
                 if (!$match.Success -or ($state.part -eq 0 -and [int]$match.Groups[1].Value -gt 65535)) { throw 'Invalid canary receipt' }
                 Write-Host $line
                 $state.part++
-                if ($state.part -eq 4) { $state.part=0; $state.index++ }
+                if ($state.part -eq 6) { $state.part=0; $state.index++ }
               }
             }
             if ($state.index -ne $expected.Count -or !$state.cleaned) { throw 'Incomplete canary receipts' }

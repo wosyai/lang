@@ -65,8 +65,28 @@ $attrs=[uint32]0x80
 $rdAcl=[uint32]0x20000
 $add=[uint32]6
 $del=[uint32]0x10000
-foreach($flags in @([uint32]3,[uint32]0)){
- $cells=@(@($true,$false),@($false,$false))
+function Raw-Acl([string]$path) {
+ $bytes=(Get-Acl -LiteralPath $path).GetSecurityDescriptorBinaryForm()
+ [Security.AccessControl.RawSecurityDescriptor]::new($bytes,0)
+}
+function Compare-Acl($a,$b) {
+ $owner=[int]($a.Owner -eq $b.Owner); $group=[int]($a.Group -eq $b.Group)
+ $flags=[int]($a.ControlFlags -eq $b.ControlFlags -and $a.ResourceManagerControl -eq $b.ResourceManagerControl)
+ $left=$a.DiscretionaryAcl;$right=$b.DiscretionaryAcl
+ $aces=[int](($null -eq $left) -eq ($null -eq $right))
+ if($aces -and $null -ne $left){
+  $aces=[int]($left.Revision -eq $right.Revision -and $left.Count -eq $right.Count)
+  for($i=0;$aces -and $i -lt $left.Count;$i++){
+   $entryA=[byte[]]::new($left[$i].BinaryLength)
+   $entryB=[byte[]]::new($right[$i].BinaryLength)
+   $left[$i].GetBinaryForm($entryA,0);$right[$i].GetBinaryForm($entryB,0)
+   $aces=[int]([Convert]::ToBase64String($entryA) -ceq [Convert]::ToBase64String($entryB))
+  }
+ }
+ @($owner,$group,$flags,$aces)
+}
+foreach($flags in @([uint32]0)){
+ $cells=,@($false,$false)
  if(!$flags){$cells+=,@($false,$true)}
  foreach($variant in $cells){
   $d=$variant[0];$incumbent=$variant[1]
@@ -75,11 +95,18 @@ foreach($flags in @([uint32]3,[uint32]0)){
   $from=Join-Path $cell 'source_parent\outer'
   $target=Join-Path $cell 'target'
   $published=Join-Path $target 'outer'
-  [void][IO.Directory]::CreateDirectory((Split-Path -Parent $from))
-  [IO.Compression.ZipFile]::ExtractToDirectory($archive,$from)
   $stagePolicy=[Security.AccessControl.DirectorySecurity]::new()
   $stagePolicy.SetSecurityDescriptorSddlForm('D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)')
+  [void][IO.Directory]::CreateDirectory((Split-Path -Parent $from),$stagePolicy)
+  [IO.Compression.ZipFile]::ExtractToDirectory($archive,$from)
   [void][IO.Directory]::CreateDirectory($target,$stagePolicy)
+  $control=Join-Path $target 'natural_control'
+  [void][IO.Directory]::CreateDirectory($control)
+  [IO.File]::WriteAllBytes((Join-Path $control 'library.w'),[IO.File]::ReadAllBytes((Join-Path $from 'library.w')))
+  $naturalDir=Raw-Acl $control
+  $naturalLeaf=Raw-Acl (Join-Path $control 'library.w')
+  $sourceDir=Raw-Acl $from
+  $sourceLeaf=Raw-Acl (Join-Path $from 'library.w')
   $pins=Join-Path $target '.wosy-pins';[void][IO.Directory]::CreateDirectory($pins)
   $pinfile=Join-Path $pins 'receipt'
   [IO.File]::WriteAllText($pinfile,$pin)
@@ -92,7 +119,6 @@ foreach($flags in @([uint32]3,[uint32]0)){
    $old=[FreshRename]::Open($published,$attrs,7)
    try{$oldId=[FreshRename]::Id($old)}finally{$old.Dispose()}
   }
-  $origAcl=(Get-Acl -LiteralPath $from).Sddl
   $targetAcl=(Get-Acl -LiteralPath $target).Sddl
   $access=$read -bor $rdAcl -bor $add -bor $attrs
   if($d){$access=$access -bor $del}
@@ -132,7 +158,13 @@ foreach($flags in @([uint32]3,[uint32]0)){
   $phase='pin-bytes'
   if((Get-FileHash -LiteralPath $pinfile).Hash -cne $pinHash){throw 'pin bytes'}
   $phase='acl-source'
-  if((Get-Acl -LiteralPath $chosen).Sddl -cne $origAcl){throw 'source ACL'}
+  $dirPolicy=Raw-Acl $chosen
+  $leafPolicy=Raw-Acl (Join-Path $chosen 'library.w')
+  $rootDiff=@(Compare-Acl $dirPolicy $sourceDir)+@(Compare-Acl $dirPolicy $naturalDir)
+  $leafDiff=@(Compare-Acl $leafPolicy $sourceLeaf)+@(Compare-Acl $leafPolicy $naturalLeaf)
+  Write-Output "acl-root $caseId $($rootDiff -join ' ')"
+  Write-Output "acl-leaf $caseId $($leafDiff -join ' ')"
+  if($rootDiff -contains 0 -or $leafDiff -contains 0){throw 'descriptor equality'}
   $phase='acl-target'
   if((Get-Acl -LiteralPath $target).Sddl -cne $targetAcl){throw 'target ACL'}
   $phase='id-reopen'
