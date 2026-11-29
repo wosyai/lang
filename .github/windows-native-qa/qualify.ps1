@@ -78,6 +78,16 @@ function Restore-ExactLibXml([string]$LlvmLib) {
     $build=Join-Path $root 'xml-build'
     $stage=Join-Path $root 'xml-prefix'
     if (!(Test-Path -LiteralPath (Join-Path $src 'CMakeLists.txt') -PathType Leaf)) { throw 'Unexpected GNOME libxml2 source layout' }
+    # Automake omits this MSVC input. Restore the exact Git-tag template
+    # (GNOME libxml2 b48e77cf4f6fa0792c5f4b639707a2b0675e461b, upstream Copyright in the tar).
+    $checkedTemplate=Join-Path $PSScriptRoot 'xmlwin32version.h.in'
+    $targetTemplate=Join-Path $src 'include/libxml/xmlwin32version.h.in'
+    $templateHash='82bf46b7e4883aa5736ce868432b75add5475443bdf5278cfbf0c69aa3b9feb7'
+    if ((Get-Item -LiteralPath $checkedTemplate).Length -ne 6170 -or (Get-FileHash -LiteralPath $checkedTemplate -Algorithm SHA256).Hash -ine $templateHash) { throw 'Wrong pinned GNOME MSVC template' }
+    if (!(Test-Path -LiteralPath $targetTemplate)) { [IO.File]::Copy($checkedTemplate,$targetTemplate,$false) }
+    $templateItem=Get-Item -LiteralPath $targetTemplate
+    if ($templateItem.PSIsContainer -or ($templateItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $templateItem.Length -ne 6170 -or (Get-FileHash -LiteralPath $targetTemplate -Algorithm SHA256).Hash -ine $templateHash) { throw 'Unverified extracted GNOME MSVC template' }
+    Mark 'PASS exact GNOME Windows CMake template'
     # Exact option set from the Windows LLVM 18.1.8 release producer (52ada07).
     $off='C14N CATALOG DEBUG DOCB FTP HTML HTTP ICONV ICU ISO8859X LEGACY LZMA MEM_DEBUG MODULES PATTERN PROGRAMS PUSH PYTHON READER REGEXPS RUN_DEBUG SAX1 SCHEMAS SCHEMATRON TESTS THREAD_ALLOC VALID WRITER XINCLUDE XPATH XPTR ZLIB' -split ' '
     $on='OUTPUT THREADS TREE' -split ' '
