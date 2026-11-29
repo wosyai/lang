@@ -3333,3 +3333,42 @@ fn finite_float_literal_thresholds_keep_pair_constraints_and_discrete_neighbors(
         }
     }
 }
+
+#[test]
+fn finite_float_reflection_keeps_original_and_negated_pair_order_correlated() {
+    for layout in ["native","wasm-wasip1"] {
+        for ty in ["f32","f64"] {
+            let original=r#"%%start
+                unit(TYPE,TYPE) compare=fn(a,b){
+                    if (a>=0.0 && b>=0.0) {
+                        core.require(a>=-b && -b<=a,{.stdout="P";.stderr="[reflected-positive]";.code=100;.files=[];});
+                    };
+                    if (a<0.0 && b<0.0 && a>b) {
+                        core.require(-a< -b,{.stdout="N";.stderr="[reflected-negative]";.code=101;.files=[];});
+                    };
+                    if (a<=b && a<=-b && a>=0.0) {
+                        core.require(a==0.0 && b==0.0,{.stdout="Z";.stderr="[reflected-origin]";.code=102;.files=[];});
+                    };
+                };
+                unit(TYPE) single=fn(x){
+                    if (x<0.0) {
+                        core.require(-x>x && -x>0.0,{.stdout="S";.stderr="[single-negative]";.code=103;.files=[];});
+                    } else {
+                        core.require(-x<=x,{.stdout="S";.stderr="[single-positive]";.code=104;.files=[];});
+                    };
+                };
+            %%end"#.replace("TYPE",ty);
+            for manifest in ["",OPAQUE_CHECK_BUILDER] {
+                let fixture=Fixture::new();
+                for flags in [&["--declared-package"][..],&["--declared-package","--all-errors"][..]] {
+                    fixture.package("",layout,"dev",manifest,&original);
+                    assert_terminal(&fixture.run(flags),0,b"",b"");
+                    fixture.package("",layout,"dev",manifest,&original.replace("b==0.0,{","b>0.0,{"));
+                    assert_terminal(&fixture.run(flags),102,b"Z",b"[reflected-origin]");
+                    fixture.package("",layout,"dev",manifest,&original.replace("-x<=x,{","-x<x,{"));
+                    assert_terminal(&fixture.run(flags),104,b"S",b"[single-positive]");
+                }
+            }
+        }
+    }
+}

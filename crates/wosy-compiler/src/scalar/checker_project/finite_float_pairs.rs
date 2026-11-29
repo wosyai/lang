@@ -23,11 +23,12 @@ enum Obligation {
 }
 
 #[derive(Clone, Copy)]
-enum Operand { Axis(usize), Fixed(u64) }
+enum Operand { Axis(usize,bool), Fixed(u64) }
 
 #[derive(Clone, Copy)]
 enum Predicate {
     Pair(u8),
+    ReflectedPair(u8),
     Threshold { axis: usize, key: u64, relation: IntegerRelation },
     Not(OccurrenceOrdinal),
     ShortCircuit { left: OccurrenceOrdinal, right: OccurrenceOrdinal, and: bool },
@@ -37,16 +38,65 @@ enum Predicate {
 struct Range { low: u64, high: u64 }
 
 #[derive(Clone, Copy)]
-struct Cell { axes: [Range; 2], mask: u8 }
+struct Cell { axes: [Range; 2], mask: u8, reflected: u8, zero: u64 }
+
+impl Range {
+    fn magnitude(self, sign: Ordering, zero: u64) -> Option<Self> {
+        match sign {
+            Ordering::Less if self.low < zero =>
+                Some(Self {low:zero-self.high.min(zero-1),high:zero-self.low}),
+            Ordering::Equal if self.low<=zero && zero<=self.high =>
+                Some(Self {low:0,high:0}),
+            Ordering::Greater if self.high>zero =>
+                Some(Self {low:self.low.max(zero+1)-zero,high:self.high-zero}),
+            _=>None,
+        }
+    }
+}
+
+fn possible_order(a:Range,b:Range)->u8 {
+    u8::from(a.low<b.high)
+        | (u8::from(a.low<=b.high && b.low<=a.high)<<1)
+        | (u8::from(a.high>b.low)<<2)
+}
+
+fn signed_order(a:Ordering,b:Ordering,magnitude:Ordering)->Ordering {
+    if a!=b { a.cmp(&b) }
+    else { match a {
+        Ordering::Less=>magnitude.reverse(),
+        Ordering::Equal=>Ordering::Equal,
+        Ordering::Greater=>magnitude,
+    }}
+}
+
+fn order_mask(order:Ordering)->u8 {
+    match order {Ordering::Less=>1,Ordering::Equal=>2,Ordering::Greater=>4}
+}
 
 impl Cell {
     fn retain(mut self, mask: u8) -> Option<Self> {
         let [a,b]=self.axes;
-        let feasible=u8::from(a.low<b.high)
-            | (u8::from(a.low<=b.high && b.low<=a.high)<<1)
-            | (u8::from(a.high>b.low)<<2);
-        self.mask&=mask & feasible;
-        (self.mask!=0).then_some(self)
+        self.mask&=mask & possible_order(a,b);
+        (self.mask!=0 && self.reflected!=0 && (self.reflected==ALL || self.reflected_feasible(a,b))).then_some(self)
+    }
+
+    fn reflected_feasible(self,a:Range,b:Range)->bool {
+        for a_sign in ORDERS {
+            let Some(ma)=a.magnitude(a_sign,self.zero) else {continue;};
+            for b_sign in ORDERS {
+                let Some(mb)=b.magnitude(b_sign,self.zero) else {continue;};
+                let magnitudes=possible_order(ma,mb);
+                for magnitude in ORDERS {
+                    if magnitudes&order_mask(magnitude)==0 {continue;}
+                    let normal=signed_order(a_sign,b_sign,magnitude);
+                    let reflected=signed_order(a_sign,b_sign.reverse(),magnitude);
+                    if self.mask&order_mask(normal)!=0 && self.reflected&order_mask(reflected)!=0 {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     fn threshold(self, axis: usize, key: u64, relation: IntegerRelation, yes:&mut Vec<Self>, no:&mut Vec<Self>) {
@@ -84,16 +134,22 @@ pub(super) struct Plan {
     blocks:Vec<Vec<Item>>,
     predicates:HashMap<OccurrenceOrdinal,Predicate>,
     extent:Range,
+    zero:u64,
+    paired:bool,
 }
 
 impl Plan {
     pub(super) fn new(body:&FunctionCallSites)->Option<Self> {
-        let [left,right]=body.boundary.parameters.as_slice() else {return None;};
-        let [first,second]=body.boundary.checker_parameter_bindings.as_deref()? else {return None;};
+        let (left,rest)=body.boundary.parameters.split_first()?;
+        let (first,ids)=body.boundary.checker_parameter_bindings.as_deref()?.split_first()?;
+        let second=match (rest,ids) {
+            ([],[])=>None,
+            ([right],[id]) if right.ty==left.ty=>Some(id),
+            _=>return None,
+        };
         let ty=&left.ty;
         let st=&body.structure;
-        if ty!=&right.ty || !matches!(ty,ScalarType::F32|ScalarType::F64)
-            || !body.checker_returns_unit() || !body.checker_closed_calling_frame()
+        if !matches!(ty,ScalarType::F32|ScalarType::F64)            || !body.checker_returns_unit() || !body.checker_closed_calling_frame()
             || body.contextual_formal().is_some() || !body.call_occurrences.is_empty()
             || !body.callable_escapes.is_empty() || !st.module_storage_uses.is_empty()
             || st.checker_directives.is_empty() {return None;}
@@ -114,12 +170,10 @@ impl Plan {
                 }
                 break;
             }
-            if !negated && at.0<body.occurrences.len() {
-                match body.prepared_plain_name(at) {
-                    Some(PlainNameIdentity::Lexical(id)) if id==first=>return Some(Operand::Axis(0)),
-                    Some(PlainNameIdentity::Lexical(id)) if id==second=>return Some(Operand::Axis(1)),
-                    _=>{}
-                }
+            match body.prepared_plain_name(at) {
+                Some(PlainNameIdentity::Lexical(id)) if id==first=>return Some(Operand::Axis(0,negated)),
+                Some(PlainNameIdentity::Lexical(id)) if Some(id)==second=>return Some(Operand::Axis(1,negated)),
+                _=>{}
             }
             let bits=if *ty==ScalarType::F32 {
                 u64::from(*st.projected_f32_literals.get(&at)?)
@@ -139,16 +193,23 @@ impl Plan {
             } else {st.observed_f64_binary.get(&at)?};
             let relation=IntegerRelation::from_operator(operator)?;
             let constant=|order| Predicate::Pair(if relation.accepts(order) {ALL} else {0});
+            let reflected_key=|key:u64| if key<sign {sign+(sign-key)} else {sign-(key-sign)};
+            let axis_fixed=|axis,negated,key,relation:IntegerRelation| if negated {
+                Predicate::Threshold {axis,key:reflected_key(key),relation:relation.reversed()}
+            } else {Predicate::Threshold {axis,key,relation}};
             Some(match (operand(*left)?,operand(*right)?) {
-                (Axis(a),Axis(b)) if a==b => constant(Ordering::Equal),
-                (Axis(a),Axis(_)) => {
-                    let relation=if a==0 {relation} else {relation.reversed()};
-                    Predicate::Pair(ORDERS.into_iter().enumerate().fold(0,|mask,(index,order)|
-                        if relation.accepts(order) {mask | (1<<index)} else {mask}))
+                (Axis(a,an),Axis(b,bn)) if a==b && an==bn => constant(Ordering::Equal),
+                (Axis(a,an),Axis(b,_)) if a==b => axis_fixed(a,an,sign,relation),
+                (Axis(a,an),Axis(_,bn)) => {
+                    let (an,bn,relation)=if a==0 {(an,bn,relation)} else {(bn,an,relation.reversed())};
+                    let relation=if an {relation.reversed()} else {relation};
+                    let mask=ORDERS.into_iter().enumerate().fold(0,|mask,(index,order)|
+                        if relation.accepts(order) {mask | (1<<index)} else {mask});
+                    if an==bn {Predicate::Pair(mask)} else {Predicate::ReflectedPair(mask)}
                 }
                 (Fixed(a),Fixed(b)) => constant(a.cmp(&b)),
-                (Axis(axis),Fixed(key)) => Predicate::Threshold {axis,key,relation},
-                (Fixed(key),Axis(axis)) => Predicate::Threshold {axis,key,relation:relation.reversed()},
+                (Axis(axis,negated),Fixed(key)) => axis_fixed(axis,negated,key,relation),
+                (Fixed(key),Axis(axis,negated)) => axis_fixed(axis,negated,key,relation.reversed()),
             })
         };
         let mut predicates=HashMap::new();
@@ -205,7 +266,7 @@ impl Plan {
                 }
             }).collect::<Option<Vec<_>>>()
         }).collect::<Option<Vec<_>>>()?;
-        (collected==st.checker_directives.len()).then_some(Self {root:st.root,blocks,predicates,extent})
+        (collected==st.checker_directives.len()).then_some(Self {root:st.root,blocks,predicates,extent,zero:sign,paired:second.is_some()})
     }
 
     fn split(&self, root:OccurrenceOrdinal, cells:Vec<Cell>)->Option<(Vec<Cell>,Vec<Cell>)> {
@@ -228,6 +289,12 @@ impl Plan {
                             for cell in input {
                                 yes.extend(cell.retain(accepted));
                                 no.extend(cell.retain(ALL^accepted));
+                            }
+                        }
+                        Predicate::ReflectedPair(accepted)=>{
+                            for cell in input {
+                                yes.extend(Cell {reflected:cell.reflected&accepted,..cell}.retain(ALL));
+                                no.extend(Cell {reflected:cell.reflected&(ALL^accepted),..cell}.retain(ALL));
                             }
                         }
                         Predicate::Threshold {axis,key,relation}=>{
@@ -265,7 +332,9 @@ impl Plan {
             history:Vec<CallableHistoryStep>,
             cells:Vec<Cell>,
         }
-        let mut pending=vec![Path {frames:vec![(self.root,0)],history:Vec::new(),cells:vec![Cell {axes:[self.extent;2],mask:ALL}]}];
+        let other=if self.paired {self.extent} else {Range {low:self.zero,high:self.zero}};
+        let cell=Cell {axes:[self.extent,other],mask:ALL,reflected:ALL,zero:self.zero};
+        let mut pending=vec![Path {frames:vec![(self.root,0)],history:Vec::new(),cells:vec![cell]}];
         let mut work=0;
         let mut active=false;
         while let Some(mut path)=pending.pop() {
@@ -328,6 +397,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reflection_masks_match_exhaustive_small_ordered_domains() {
+        for lo_a in 0..=6 {
+            for hi_a in lo_a..=6 {
+                for lo_b in 0..=6 {
+                    for hi_b in lo_b..=6 {
+                        let axes=[Range {low:lo_a,high:hi_a},Range {low:lo_b,high:hi_b}];
+                        for mask in 1..=ALL {
+                            for reflected in 1..=ALL {
+                                let cell=Cell {axes,mask,reflected,zero:3};
+                                let exists=(lo_a..=hi_a).any(|a| (lo_b..=hi_b).any(|b|
+                                    mask&order_mask(a.cmp(&b))!=0 && reflected&order_mask(a.cmp(&(6-b)))!=0));
+                                assert_eq!(cell.retain(ALL).is_some(),exists);
+                                if let Some(cell)=cell.retain(ALL) {
+                                    for relation in [IntegerRelation::from_operator(&BinaryOperator::Less).unwrap(),
+                                        IntegerRelation::from_operator(&BinaryOperator::Equal).unwrap()]
+                                    {
+                                        for axis in [0,1] {
+                                            let mut yes=Vec::new();
+                                            let mut no=Vec::new();
+                                            cell.threshold(axis,3,relation,&mut yes,&mut no);
+                                            let expected=(lo_a..=hi_a).any(|a| (lo_b..=hi_b).any(|b|
+                                                mask&order_mask(a.cmp(&b))!=0 && reflected&order_mask(a.cmp(&(6-b)))!=0
+                                                && relation.accepts([a,b][axis].cmp(&3))));
+                                            assert_eq!(!yes.is_empty(),expected);
+                                            assert!(yes.iter().chain(&no).all(|part| part.retain(ALL).is_some()));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn finite_threshold_cells_match_exhaustive_small_ordered_domains() {
         fn enumerated(cell:Cell)->u64 {
             let [left,right]=cell.axes;
@@ -357,7 +463,7 @@ mod tests {
         for &a in &ranges {
             for &b in &ranges {
                 for mask in 1..=ALL {
-                    let cell=Cell {axes:[a,b],mask};
+                    let cell=Cell {axes:[a,b],mask,reflected:ALL,zero:3};
                     let all=enumerated(cell);
                     let Some(cell)=cell.retain(ALL) else {assert_eq!(all,0); continue;};
                     for axis in [0,1] {
