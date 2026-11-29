@@ -6643,6 +6643,16 @@ impl OccurrenceStructure {
     }
 
     #[cfg(feature = "internal-checker")]
+    pub(super) fn prepared_exact_integer_binary(&self, at:OccurrenceOrdinal)
+        -> Option<&(OccurrenceOrdinal,BinaryOperator,OccurrenceOrdinal)>
+    {
+        self.prepared_range_binary.get(&at).filter(|(_,op,_)|
+            matches!(op,BinaryOperator::Add|BinaryOperator::Subtract|BinaryOperator::Multiply
+                |BinaryOperator::Divide|BinaryOperator::Remainder))
+            .or_else(|| self.prepared_integer_bitwise.get(&at))
+    }
+
+    #[cfg(feature = "internal-checker")]
     pub(super) fn has_ordinary_integer_operations(&self) -> bool {
         !self.checker_ordinary_scalar_locals.is_empty() || self.checker_has_exact_nested_integer_local
             || !self.checker_selected_snapshots.is_empty() || self.has_ordinary_predicates()
@@ -10574,11 +10584,10 @@ impl StructuralWalker<'_, '_> {
                         let resolver = callable.target_resolver;
                         self.structure.projected_integer_locals.insert((position.block,position.item),
                             lexical.reference_id(resolver.source,resolver.function_span));
-                        let binary=&self.structure.prepared_range_binary;
-                        self.structure.checker_has_exact_nested_integer_local |= binary.get(&outputs.primary)
-                            .is_some_and(|(left, op, right)| matches!(op,BinaryOperator::Add|BinaryOperator::Subtract)
-                                && [left,right].iter().any(|operand| binary.get(operand)
-                                    .is_some_and(|(_,op,_)| matches!(op,BinaryOperator::Add|BinaryOperator::Subtract))));
+                        self.structure.checker_has_exact_nested_integer_local |=
+                            self.structure.prepared_exact_integer_binary(outputs.primary)
+                                .is_some_and(|(left,_,right)| [left,right].iter()
+                                    .any(|operand| self.structure.prepared_exact_integer_binary(**operand).is_some()));
                     }
                     if binding.receivers.len() == 1 && receiver.ty == ScalarType::F32 && outputs.secondary.is_empty()
                         && self.structure.checked_types.expressions.get(&outputs.primary) == Some(&ScalarType::F32) {

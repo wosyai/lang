@@ -5913,13 +5913,20 @@ pub(super) fn take_observed_unit_argument_evaluations() -> usize {
 #[cfg(feature = "internal-checker")]
 pub(super) fn apply_observed_integer_operator(ty:&ScalarType, op:&BinaryOperator, left:BigInt, right:BigInt) -> Option<BigInt> {
     let (min,max)=super::typecheck::integer_bounds(ty)?;
+    apply_observed_integer_operator_with_bounds(op,left,right,&min,&max)
+}
+
+#[cfg(feature = "internal-checker")]
+fn apply_observed_integer_operator_with_bounds(
+    op:&BinaryOperator, left:BigInt, right:BigInt, min:&BigInt, max:&BigInt,
+)->Option<BigInt> {
     let result=match op {
         BinaryOperator::BitAnd => left & right,
         BinaryOperator::BitXor => left ^ right,
         BinaryOperator::BitOr => left | right,
         BinaryOperator::ShiftLeft | BinaryOperator::ShiftRight => {
             let count=usize::try_from(&right).ok()?;
-            let mask=&max-&min;
+            let mask=max-min;
             let width=usize::try_from(mask.bits()).ok()?;
             if count>=width { return None; }
             if *op==BinaryOperator::ShiftRight {
@@ -5929,12 +5936,12 @@ pub(super) fn apply_observed_integer_operator(ty:&ScalarType, op:&BinaryOperator
                 // for signed input. Interpret that bit pattern as the
                 // authored integer type instead of checking for overflow.
                 let bits=(left << count) & &mask;
-                if bits>max { bits-(mask+1) } else { bits }
+                if &bits>max { bits-(mask+1) } else { bits }
             }
         }
-        _ => AuthoredIntegerOperation::checked(op)?.apply(Cow::Owned(left),Cow::Owned(right),&min,&max)?,
+        _ => AuthoredIntegerOperation::checked(op)?.apply(Cow::Owned(left),Cow::Owned(right),min,max)?,
     };
-    (min<=result && result<=max).then_some(result)
+    (min<=&result && &result<=max).then_some(result)
 }
 
 #[cfg(all(test, feature = "internal-checker"))]
@@ -11404,7 +11411,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                     ) {
                         if receiver.contextual_storage.is_none() && outputs.secondary.is_empty()
                             && is_integer_type(&receiver.ty)
-                            && structure.prepared_range_binary.contains_key(&outputs.primary)
+                            && structure.prepared_exact_integer_binary(outputs.primary).is_some()
                         {
                             if let Some(program) = exact_integer_tree(calls, roots, outputs.primary, &receiver.ty) {
                                 path.append_exact_integer_tree(&program, &receiver.ty,
@@ -12946,9 +12953,7 @@ impl IntegerInputs {
                     ExactIntegerTreeStep::Operation(operation)=>{
                         let right=stack.pop()?;
                         let left=stack.pop()?;
-                        let value=operation.apply(Cow::Owned(left),Cow::Owned(right),&min,&max)?;
-                        if value<min || value>max { return None; }
-                        stack.push(value);
+                        stack.push(apply_observed_integer_operator_with_bounds(operation,left,right,&min,&max)?);
                     }
                 }
             }
@@ -13011,7 +13016,7 @@ impl IntegerInputs {
 enum ExactIntegerTreeStep<'a> {
     Literal(&'a BigInt),
     Axis(usize),
-    Operation(AuthoredIntegerOperation),
+    Operation(&'a BinaryOperator),
 }
 
 #[cfg(feature = "internal-checker")]
@@ -13023,10 +13028,9 @@ fn exact_integer_tree<'a>(
     let mut tape=Vec::new();
     while let Some((site,post))=pending.pop() {
         if structure.checked_types.expressions.get(&site)!=Some(ty) { return None; }
-        if let Some((left,op,right))=structure.prepared_range_binary.get(&site) {
-            let (BinaryOperator::Add | BinaryOperator::Subtract)=op else { return None; };
+        if let Some((left,op,right))=structure.prepared_exact_integer_binary(site) {
             if post {
-                tape.push(ExactIntegerTreeStep::Operation(AuthoredIntegerOperation::checked(op)?));
+                tape.push(ExactIntegerTreeStep::Operation(op));
             } else {
                 pending.extend([(site,true),(*right,false),(*left,false)]);
             }

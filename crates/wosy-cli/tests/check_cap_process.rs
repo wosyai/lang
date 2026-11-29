@@ -3016,3 +3016,31 @@ fn exact_nested_local_arithmetic_keeps_signed_width_and_operand_grouping() {
             "an out-of-width intermediate/result cannot establish the original signed claim");
     }
 }
+
+#[test]
+fn exact_nested_wide_startup_distinguishes_rank_arithmetic_and_bitwise_controls() {
+    for layout in ["native","wasm-wasip1"] {
+        for (tree,arguments,wrong,invalid,expected,code) in [
+            ("(((a*b)+c)/d)%e", "9,5,7,4,5", "9,5,3,4,5", "9,5,3,0,5", 3, 76),
+            ("(((a^b)&c)>>d)|e", "125,38,127,2,3", "125,38,127,3,3", "125,38,127,32,3", 23, 77),
+        ] {
+            let fixture=Fixture::new();
+            let check=|values| {
+                let source=format!(r#"%%start
+                    i32(i32,i32,i32,i32,i32) calc=fn(a,b,c,d,e) {{
+                        i32 nested={tree};
+                        core.require(nested=={expected},{{.stdout="";.stderr="typed nested result";.code={code};.files=[];}});
+                        nested
+                    }};
+                    i32 answer=calc({values});
+                    core.require(answer=={expected},{{.stdout="";.stderr="actual return";.code=78;.files=[];}});
+                %%end"#);
+                fixture.package("",layout,"dev","",&source);
+                fixture.run(&["--main-flow-only"])
+            };
+            assert_terminal(&check(arguments),0,b"",b"");
+            assert_terminal(&check(wrong),code,b"",b"typed nested result");
+            assert!(!check(invalid).status.success(),"invalid division/shift is not a proved input");
+        }
+    }
+}
