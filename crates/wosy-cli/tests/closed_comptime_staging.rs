@@ -686,9 +686,9 @@ fn real_wasip1_stdout_applies_budget_to_actual_bytes_and_never_delivers_partial_
         Err(wosy_cli::comptime_fragment::ClosedComptimePlanError::Fragment(
             wosy_compiler::ClosedComptimeRejection::Emitter(message)))
         if message.contains("comptime stdout shape exceeds the selected byte budget")));
-    let run = |budget| {
+    let run = |label: &str, budget| {
         let staged = select(budget).expect("tight budget is legal for some u32 values");
-        let output = project.join(format!("output-{budget}"));
+        let output = project.join(format!("output-{label}-{budget}"));
         fs::create_dir(&output).unwrap();
         let ir = output.join("evaluator.ll");
         let binary = output.join("evaluator.module");
@@ -698,15 +698,32 @@ fn real_wasip1_stdout_applies_budget_to_actual_bytes_and_never_delivers_partial_
         let build = Command::new("python3").current_dir(&project)
             .args(["ordinary_wasip1_pair.py", "build"]).arg(&ir).arg(&output).arg(&manifest).output().unwrap();
         assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
-        Command::new("wasmtime").current_dir(&project)
-            .args(["run", "-C", "cache=n"]).arg(binary).output().unwrap()
+        let terminal = Command::new("wasmtime").current_dir(&project)
+            .args(["run", "-C", "cache=n"]).arg(binary).output().unwrap();
+        let value = staged.read_stdout(terminal.status, &terminal.stdout, budget);
+        (terminal, value)
     };
-    let exact = run(3);
+    let (exact, value) = run("scalar", 3);
+    assert!(value.is_ok());
     assert!(exact.status.success(), "{}", String::from_utf8_lossy(&exact.stderr));
     assert_eq!(exact.stdout, b"73\n");
-    let too_short = run(2);
+    let (too_short, _) = run("scalar", 2);
     assert!(!too_short.status.success());
     assert!(too_short.stdout.is_empty(), "publishing a partial line is never permitted");
+
+    // The exact WASI budget covers only actual terminal bytes. These
+    // nominal field names are known to the compiler and never on the wire.
+    let name = "long_authenticated_field_spelling_never_carried_in_the_wasi_stdout";
+    let source = format!("%%start\nstruct copy Result {{ u32 {name}; }}\nResult answer = comptime prepare {{ u32 seed = 73; {{ .{name} = seed ^ 0; }} }};\n%%end\n");
+    fs::write(project.join("src/main.w"), source).unwrap();
+    let wire = b"[73]\n";
+    let (terminal, value) = run("nominal", wire.len());
+    assert!(terminal.status.success(), "{}", String::from_utf8_lossy(&terminal.stderr));
+    assert_eq!(terminal.stdout, wire);
+    let wosy_compiler::ScalarExpression::StructLiteral { fields, .. } = value.expect("exact typed WASI record") else {
+        panic!("WASI result did not reconstruct its declared nominal fields");
+    };
+    assert_eq!(fields[0].name.as_ref(), name);
 }
 
 #[cfg(target_os = "linux")]
