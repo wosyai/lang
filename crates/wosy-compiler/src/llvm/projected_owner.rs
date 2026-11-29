@@ -1,6 +1,7 @@
 //! Private paired geometric storage for closed projected-owner lowering.
 //! No lexical pointer/extent tables are consulted to mint a new pair.
 use super::*;
+use crate::scalar::control::IndexedOwnerRow;
 use inkwell::values::{IntValue, StructValue};
 
 #[derive(Clone)]
@@ -127,7 +128,7 @@ struct NamedPair<'ctx> {
 // an exact nonescaping indexed owner, keep the child pair separately,
 // keyed by containing allocation identity rather than by nominal type.
 type IndexedChildOwners<'ctx> =
-    BTreeMap<ReferenceBindingId, BTreeMap<(u64, ScalarStructFieldId), ProjectedArrayPair<'ctx>>>;
+    BTreeMap<ReferenceBindingId, BTreeMap<(IndexedOwnerRow, ScalarStructFieldId), ProjectedArrayPair<'ctx>>>;
 
 pub(super) struct ProjectedOwnerEmitter<'ctx> {
     plan: ClosedProjectedOwner,
@@ -498,8 +499,21 @@ pub(super) fn replace<'ctx>(
     Ok(true)
 }
 
+fn matches_indexed_row(
+    nodes: &crate::scalar::control::CallableBodyCallNodes<'_>, expression: &ScalarExpression, row: &IndexedOwnerRow,
+) -> bool {
+    match (expression, row) {
+        (ScalarExpression::Integer { value, .. }, IndexedOwnerRow::Literal(index)) =>
+            u64::try_from(value).ok() == Some(*index),
+        (ScalarExpression::Name { .. }, IndexedOwnerRow::Stable(binding)) =>
+            nodes.lexical_expression_binding(expression) == Some(binding),
+        _ => false,
+    }
+}
+
 pub(super) fn install_indexed_owner<'ctx>(
     context: &'ctx Context, state: &mut EmitState<'ctx, '_>, assignment: &ScalarAssignment,
+    project: ProjectCallScope<'_>,
 ) -> Result<bool, String> {
     let Some(frame) = state.projected_owner.as_ref() else { return Ok(false); };
     let Some(nodes) = state.body_call_nodes else { return Ok(false); };
@@ -514,8 +528,7 @@ pub(super) fn install_indexed_owner<'ctx>(
     if *field != install.field || nodes.expression_ordinal(rhs) != Some(install.rhs)
         || nodes.lexical_expression_binding(rhs) != Some(&install.child)
         || nodes.expression_ordinal(index) != Some(install.selector)
-        || !matches!(index.as_ref(), ScalarExpression::Integer { value, .. }
-            if u64::try_from(value).ok() == Some(install.index))
+        || !matches_indexed_row(nodes, index, &install.index)
         || !matches!(nodes.named_place_root(base), Some(crate::scalar::control::NamedPlaceRootIdentity::Lexical(owner))
             if owner == &install.owner)
         || !matches!(nodes.checked_place_type(&target.place), Some(ScalarType::RuntimeArray { element, .. })
@@ -528,7 +541,8 @@ pub(super) fn install_indexed_owner<'ctx>(
         || state.runtime_array_owners.get(&outer.name) != Some(&true)
         || state.storage.get(&outer.name).is_none_or(|(backing, _)| backing != &outer.pair.backing)
     { return Err("indexed owner does not belong to its containing array".into()); }
-    memory::check_release_index(state, context.i64_type().const_int(install.index, false), outer.pair.extent)?;
+    let selected = memory::emit_place_index(context, state, index, Some(project))?;
+    memory::check_release_index(state, selected, outer.pair.extent)?;
     let child = take_generated(state, &mut frame, &install.child, &install.element)?;
     let replaced = frame.children.entry(install.owner).or_default().insert((install.index, install.field), child);
     match (replaced, install.replaced) {
@@ -556,14 +570,13 @@ pub(super) fn capture_indexed_address<'ctx>(
         else { return Err("indexed child borrow lost its checked row".into()); };
     if *mutability != borrow.mode || nodes.place_ordinal(place) != Some(borrow.place)
         || *field != borrow.field || nodes.expression_ordinal(index) != Some(borrow.selector)
-        || !matches!(index.as_ref(), ScalarExpression::Integer { value, .. }
-            if u64::try_from(value).ok() == Some(borrow.row))
+        || !matches_indexed_row(nodes, index, &borrow.row)
         || !matches!(nodes.named_place_root(base), Some(crate::scalar::control::NamedPlaceRootIdentity::Lexical(owner))
             if owner == &borrow.owner)
         || !frame.indexed_borrows.insert(ordinal)
     { return Err("indexed child borrow differs from its checked occurrence".into()); }
     let pair = frame.children.get(&borrow.owner)
-        .and_then(|children| children.get(&(borrow.row, borrow.field.clone())))
+        .and_then(|children| children.get(&(borrow.row.clone(), borrow.field.clone())))
         .ok_or("indexed child borrow lacks its live backing")?;
     if !pair.matches(state.target_layout, &borrow.element) {
         return Err("indexed child borrow lost its allocation domain".into());
@@ -592,7 +605,7 @@ pub(super) fn capture_index<'ctx>(
             || nodes.lexical_expression_binding(pointer) != Some(&borrow.handle) || !frame.indexed_accesses.insert(ordinal)
         { return Err("indexed loan read does not match its checked occurrence".into()); }
         let pair = frame.children.get(&borrow.owner)
-            .and_then(|children| children.get(&(borrow.row, borrow.field.clone())))
+            .and_then(|children| children.get(&(borrow.row.clone(), borrow.field.clone())))
             .ok_or("indexed loan read lacks its original backing")?;
         if !pair.matches(state.target_layout, element) {
             return Err("indexed loan read lost its allocation domain".into());

@@ -5495,7 +5495,7 @@ fn emit_project_assignment<'ctx, 'module>(
     if let Some(value) = local_callable::replace(context, state, assignment, Some(ProjectCallScope { module, modules }))? {
         return Ok(value);
     }
-    if projected_owner::install_indexed_owner(context, state, assignment)? {
+    if projected_owner::install_indexed_owner(context, state, assignment, ProjectCallScope { module, modules })? {
         return Ok(EmitValue::Unit);
     }
     if let Some((element, field_source)) = projected_owner::replacement_element(state, assignment)? {

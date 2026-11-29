@@ -99,7 +99,7 @@ pub(crate) struct EmittableIndexedOwnerBorrow {
     pub(crate) field: ScalarStructFieldId,
     pub(crate) element: ScalarType,
     pub(crate) handle: ReferenceBindingId,
-    pub(crate) row: u64,
+    pub(crate) row: IndexedOwnerRow,
     pub(crate) place: usize,
     pub(crate) selector: usize,
     pub(crate) mode: crate::scalar::ScalarReferenceMutability,
@@ -130,7 +130,7 @@ pub(crate) struct EmittableIndexedOwnerInstall {
     pub(crate) element: ScalarType,
     pub(crate) rhs: usize,
     pub(crate) selector: usize,
-    pub(crate) index: u64,
+    pub(crate) index: IndexedOwnerRow,
     pub(crate) replaced: bool,
 }
 
@@ -525,7 +525,7 @@ impl<'a> ProjectedExtents<'a> {
                 || loans.issuances.insert(issue, receipt.address.0).is_some()
                 || loans.borrows.insert(receipt.address.0, EmittableIndexedOwnerBorrow {
                     owner: receipt.owner.clone(), field: receipt.field.clone(), element: receipt.element.clone(),
-                    handle: binding.clone(), row: receipt.row, place: receipt.issuance.0, selector: receipt.selector.0, mode: receipt.mode,
+                    handle: binding.clone(), row: receipt.row.clone(), place: receipt.issuance.0, selector: receipt.selector.0, mode: receipt.mode,
                 }).is_some()
             { return None; }
         }
@@ -628,6 +628,19 @@ impl<'a> ProjectedExtents<'a> {
                 { return None; }
             }
         }
+        let stable_rows = self.facts.indexed_owner_installs.values().map(|receipt| &receipt.index)
+            .chain(self.facts.indexed_owner_borrows.values().map(|receipt| &receipt.row))
+            .filter_map(|row| match row { IndexedOwnerRow::Stable(binding) => Some(binding), _ => None })
+            .collect::<BTreeSet<_>>();
+        // Runtime selector equality is authorized by the immutable
+        // checked binding, not by an equal spelling or a runtime guard.
+        if !stable_rows.is_empty() && self.cfg.points.iter().any(|point| match &point.kind {
+            K::Assign { target, .. } | K::Move { place: target, .. }
+            | K::DeferredMove { place: target, .. } => stable_rows.contains(&target.binding),
+            K::Borrow { place, loan } => stable_rows.contains(&place.binding)
+                && loan.mode == crate::scalar::ScalarReferenceMutability::Mutable,
+            _ => false,
+        }) { return None; }
         let indexed_loans = self.indexed_loans()?;
         for &issue in indexed_loans.issuances.keys() {
             if !typed_effects.insert(issue) { return None; }
@@ -655,7 +668,7 @@ impl<'a> ProjectedExtents<'a> {
                 || indexed_installs.insert(receipt.receiver.0, EmittableIndexedOwnerInstall {
                     owner: receipt.owner.clone(), field: receipt.child_field.clone(),
                     child: receipt.child.clone(), element: receipt.element.clone(),
-                    rhs: receipt.value.0, selector: receipt.selector.0, index: receipt.index, replaced: false,
+                    rhs: receipt.value.0, selector: receipt.selector.0, index: receipt.index.clone(), replaced: false,
                 }).is_some()
             { return None; }
             if receipt.carrier.is_none() {
@@ -888,7 +901,7 @@ impl<'a> ProjectedExtents<'a> {
             vacant: BTreeMap<Owner<'a>, Option<&'a ReferenceBindingId>>,
             // No dynamic alias or implicit release is assumed for rows:
             // reaching paths must agree on exactly which children they own.
-            children: BTreeMap<&'a ReferenceBindingId, BTreeSet<(u64, &'a ScalarStructFieldId)>>,
+            children: BTreeMap<&'a ReferenceBindingId, BTreeMap<&'a ScalarStructFieldId, BTreeSet<&'a IndexedOwnerRow>>>,
             indexed_loans: BTreeSet<CfgPointId>,
             transferred_result: bool,
         }
@@ -999,10 +1012,11 @@ impl<'a> ProjectedExtents<'a> {
             if let Some(&address) = indexed_loans.issuances.get(&point.id) {
                 let loan = indexed_loans.borrows.get(&address)?;
                 if !live.owners.contains(&(&loan.owner, None))
-                    || !live.children.get(&loan.owner).is_some_and(|children| children.contains(&(loan.row, &loan.field)))
+                    || !live.children.get(&loan.owner).and_then(|children| children.get(&loan.field))
+                        .is_some_and(|rows| rows.contains(&loan.row))
                     || live.indexed_loans.iter().any(|issue| {
                         let active = &indexed_loans.borrows[&indexed_loans.issuances[issue]];
-                        active.owner == loan.owner && active.row == loan.row && active.field == loan.field
+                        active.owner == loan.owner && active.field == loan.field && !active.row.known_distinct(&loan.row)
                             && (active.mode == crate::scalar::ScalarReferenceMutability::Mutable
                                 || loan.mode == crate::scalar::ScalarReferenceMutability::Mutable)
                     })
@@ -1017,11 +1031,20 @@ impl<'a> ProjectedExtents<'a> {
                 if !live.owners.contains(&lane) || live.loans.contains_key(&lane)
                     || live.indexed_loans.iter().any(|issue| {
                         let loan = &indexed_loans.borrows[&indexed_loans.issuances[issue]];
-                        loan.owner == receipt.owner && loan.row == receipt.index && loan.field == receipt.child_field
+                        loan.owner == receipt.owner && loan.field == receipt.child_field && !loan.row.known_distinct(&receipt.index)
                     })
                     || !live.pending.remove(&(receipt.transfer, None))
                 { return None; }
-                let first = live.children.entry(&receipt.owner).or_default().insert((receipt.index, &receipt.child_field));
+                let rows = live.children.entry(&receipt.owner).or_default().entry(&receipt.child_field).or_default();
+                // A second name can select the same physical row. Only
+                // distinct literal indexes guarantee disjointness today;
+                // repeated uses of the same stable value are one owner.
+                match &receipt.index {
+                    IndexedOwnerRow::Stable(_) if !rows.is_empty() && !rows.contains(&receipt.index) => return None,
+                    IndexedOwnerRow::Literal(_) if matches!(rows.last(), Some(IndexedOwnerRow::Stable(_))) => return None,
+                    _ => {}
+                }
+                let first = rows.insert(&receipt.index);
                 indexed_replacements.insert(point.id, !first);
             }
             if let Some(access) = self.facts.projected_array_accesses.get(&point.id) {

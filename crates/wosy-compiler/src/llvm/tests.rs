@@ -22784,3 +22784,60 @@ define i64 @wosy_indexed_child_exclusive(i64 %rows, i64 %a, i64 %b, i64 %i, i64 
         }
     }
 }
+
+#[test]
+fn projected_owner_uses_a_stable_dynamic_row_without_conflating_aliases() {
+    let text = "%%start
+struct Row { u64 marker; u64[] child; u64[] sibling; }
+u64(u64,u64,u64,u64,u64) run = fn(count,extent,sibling_len,selected,index) {
+    Row[count] rows;
+    u64 slot = selected;
+    u64[extent] nested;
+    rows[slot].child = nested;
+    u64[sibling_len] independent;
+    rows[slot].sibling = independent;
+    *(u64[]) child_view = &rows[slot].child;
+    (*child_view)[index]
+};
+run(3,5,7,2,4);
+%%end";
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let source = SourceIdentity::new("project".into(), "package".into(), "src/projected-indexed-child-dynamic.w".into(), "r1".into());
+        let prepare = |text: &str| {
+            let parsed = parse_source(source.clone(), text.to_owned(), &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            crate::prepare_scalar_project_with_access(
+                vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+                vec![source.clone()], ScalarPreparationInputs { target_layout: layout },
+                Some(wosy_stdlib_source::CheckedAccessComponent::linked()))
+        };
+        let prepared = prepare(text).unwrap_or_else(|failure| panic!("{:?}", failure.into_ordered_diagnostics()));
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        let ir = emit_scalar_build_project_llvm(&build).unwrap().to_text();
+        let run = project_function_name(&source, "run");
+        let caller = self_tail_test_body(&ir, "i64", &run);
+        assert_eq!(caller.matches("getelementptr inbounds i64, ptr").count(), 1, "{caller}");
+        assert_eq!(caller.matches("call void @__wosy_core_free").count(), 3, "{caller}");
+        for invalid in [
+            text.replace("&rows[slot].child", "&rows[index].child"),
+            text.replace("*(u64[]) child_view", "slot = index;\n    *(u64[]) child_view"),
+        ] {
+            let errors = match prepare(&invalid) {
+                Ok(prepared) => analyze_scalar_build(&prepared).diagnostics().to_vec(),
+                Err(failure) => failure.into_ordered_diagnostics(),
+            };
+            assert!(errors.iter().any(|error| error.code == "B0003"), "{errors:?}");
+        }
+        if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
+            let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+            let adapter = format!(r#"
+define i64 @wosy_indexed_child_dynamic(i64 %rows, i64 %a, i64 %b, i64 %row, i64 %i) {{
+    %value = call i64 @{run}(i64 %rows, i64 %a, i64 %b, i64 %row, i64 %i)
+    ret i64 %value
+}}
+"#);
+            write_projected_owner_qualification(out, target, "projected-child-dynamic", &ir, &adapter);
+        }
+    }
+}

@@ -3947,6 +3947,23 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 .is_some_and(|item| item.copy_policy == CopyPolicy::Copy))
     }
 
+    fn typed_indexed_owner_row(&self, index: &ScalarExpression, selector: OccurrenceOrdinal)
+        -> Option<super::control::IndexedOwnerRow>
+    {
+        use super::control::IndexedOwnerRow as Row;
+        if self.call_sites.structure.checked_types.expressions.get(&selector) != Some(&ScalarType::U64) {
+            return None;
+        }
+        match index {
+            ScalarExpression::Integer { value, .. } => Some(Row::Literal(u64::try_from(value).ok()?)),
+            ScalarExpression::Name { .. } => {
+                let PlainNameIdentity::Lexical(binding) = self.call_sites.prepared_plain_name(selector)? else { return None; };
+                Some(Row::Stable(binding.clone()))
+            }
+            _ => None,
+        }
+    }
+
     fn record_indexed_owner_borrow(
         &mut self, point: CfgPointId, address: OccurrenceOrdinal, issuance: OccurrenceOrdinal,
         origin: ReferenceOriginId,
@@ -3961,13 +3978,12 @@ impl<'a> ReferenceFlowBuilder<'a> {
             let ScalarPlace::Field { base, field: ScalarFieldReference::Resolved(field), .. } = &place.place else { return None; };
             let ScalarPlace::Index { base, index, .. } = base.as_ref() else { return None; };
             if !matches!(base.as_ref(), ScalarPlace::Name { .. }) { return None; }
-            let ScalarExpression::Integer { value, .. } = index.as_ref() else { return None; };
-            let row = u64::try_from(value).ok()?;
             let prefix = self.place_ordinal(OccurrenceParent::Place(issuance), OccurrenceEdge::PlaceBase);
             let selector = self.expression_ordinal(OccurrenceParent::Place(prefix), OccurrenceEdge::PlaceIndex);
+            let row = self.typed_indexed_owner_row(index, selector)?;
             let types = &self.call_sites.structure.checked_types;
             let ScalarType::RuntimeArray { element, .. } = types.places.get(&issuance)? else { return None; };
-            if !aggregate::ordinary_value(element) || types.expressions.get(&selector) != Some(&ScalarType::U64)
+            if !aggregate::ordinary_value(element)
                 || !matches!(types.places.get(&prefix), Some(ScalarType::Struct(id)) if id == &field.structure)
             { return None; }
             Some(super::control::IndexedOwnerBorrow {
@@ -4013,8 +4029,6 @@ impl<'a> ReferenceFlowBuilder<'a> {
             let ScalarPlace::Field { base, field: ScalarFieldReference::Resolved(child_field), .. } = &target.place
                 else { return None; };
             let ScalarPlace::Index { base, index, .. } = base.as_ref() else { return None; };
-            let ScalarExpression::Integer { value, .. } = index.as_ref() else { return None; };
-            let index = u64::try_from(value).ok()?;
             let ScalarPlace::Name { .. } = base.as_ref() else { return None; };
             let carrier = self.proof_points.detached_projected_arrays.get(&target.binding).cloned();
             if carrier.is_none() && !self.cfg.allocations.contains(&target.binding) { return None; }
@@ -4024,9 +4038,10 @@ impl<'a> ReferenceFlowBuilder<'a> {
             let prefix = self.place_ordinal(OccurrenceParent::Place(destination), OccurrenceEdge::PlaceBase);
             let root = self.place_ordinal(OccurrenceParent::Place(prefix), OccurrenceEdge::PlaceBase);
             let selector = self.expression_ordinal(OccurrenceParent::Place(prefix), OccurrenceEdge::PlaceIndex);
+            let index = self.typed_indexed_owner_row(index, selector)?;
             let types = &self.call_sites.structure.checked_types;
             let ScalarType::RuntimeArray { element, .. } = types.places.get(&destination)? else { return None; };
-            if !aggregate::ordinary_value(element) || types.expressions.get(&selector) != Some(&ScalarType::U64)
+            if !aggregate::ordinary_value(element)
                 || !matches!(types.places.get(&prefix), Some(ScalarType::Struct(id)) if id == &child_field.structure)
                 || !matches!(types.places.get(&root), Some(ScalarType::RuntimeArray { element, .. })
                     if matches!(element.as_ref(), ScalarType::Struct(id) if id == &child_field.structure))

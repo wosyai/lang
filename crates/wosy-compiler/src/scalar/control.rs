@@ -285,6 +285,18 @@ pub(super) struct StandardProjectedBirth {
     pub(super) no_prior_owned_locals: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum IndexedOwnerRow {
+    Literal(u64),
+    Stable(super::ReferenceBindingId),
+}
+
+impl IndexedOwnerRow {
+    pub(super) fn known_distinct(&self, other: &Self) -> bool {
+        matches!((self, other), (Self::Literal(a), Self::Literal(b)) if a != b)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct IndexedOwnerAccess {
     pub(super) access: OccurrenceOrdinal,
@@ -297,7 +309,7 @@ pub(super) struct IndexedOwnerBorrow {
     pub(super) owner: super::ReferenceBindingId,
     pub(super) field: ScalarStructFieldId,
     pub(super) element: ScalarType,
-    pub(super) row: u64,
+    pub(super) row: IndexedOwnerRow,
     pub(super) issuance: OccurrenceOrdinal,
     pub(super) address: OccurrenceOrdinal,
     pub(super) selector: OccurrenceOrdinal,
@@ -313,7 +325,7 @@ pub(super) struct IndexedOwnerInstall {
     pub(super) element: ScalarType,
     pub(super) receiver: OccurrenceOrdinal,
     pub(super) selector: OccurrenceOrdinal,
-    pub(super) index: u64,
+    pub(super) index: IndexedOwnerRow,
     pub(super) rhs: super::CfgPointId,
     pub(super) value: OccurrenceOrdinal,
     pub(super) transfer: super::CfgPointId,
