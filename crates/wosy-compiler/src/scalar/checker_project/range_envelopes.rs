@@ -902,7 +902,9 @@ impl<'a> PreparedEnvelopes<'a> {
     fn requirements_in_envelope(&mut self, target: PreparedCallable, entry: Inputs) -> Option<Vec<ByteSpan>> {
         let b = self.calls.function_body(target.0,target.1,None)?;
         let st = &b.structure;
-        if st.checker_directives.is_empty() || b.conditionals.is_empty()
+        // A predicate may already follow from the entire typed entry
+        // range. Absence of an enclosing branch is not a missing fact.
+        if st.checker_directives.is_empty()
             || !contained(&initial_requirement_inputs(b)?,&entry)
             || b.boundary.parameters.iter().zip(&entry).any(|(p,x)|
                 matches!(p.ty,ScalarType::F32 | ScalarType::F64) && x.is_some())

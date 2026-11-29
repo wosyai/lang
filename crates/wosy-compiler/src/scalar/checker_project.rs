@@ -12835,6 +12835,14 @@ impl PreparedScalarOrderedCheck {
 
 #[cfg(feature = "internal-checker")]
 fn closed_literal_boolean(body: &FunctionCallSites, expression: OccurrenceOrdinal) -> Option<bool> {
+    closed_prepared_boolean(body, expression, |_| None)
+}
+
+#[cfg(feature = "internal-checker")]
+fn closed_prepared_boolean(
+    body: &FunctionCallSites, expression: OccurrenceOrdinal,
+    mut exact_predicate: impl FnMut(OccurrenceOrdinal) -> Option<bool>,
+) -> Option<bool> {
     // Only inspect evaluated operands. A bypass does not need facts about
     // the skipped operand; an unknown evaluated operand never grants a fact.
     let mut path = Vec::new();
@@ -12853,7 +12861,7 @@ fn closed_literal_boolean(body: &FunctionCallSites, expression: OccurrenceOrdina
             at = region.left;
             continue;
         }
-        let mut value = *st.observed_bool_literals.get(&at)?;
+        let mut value = st.observed_bool_literals.get(&at).copied().or_else(||exact_predicate(at))?;
         loop {
             match path.pop() {
                 None => return Some(value),
@@ -13239,16 +13247,16 @@ struct SourceLaunchCoverage {
 #[cfg(feature = "internal-checker")]
 struct LeadingSourceCall<'a> {
     site: OccurrenceOrdinal,
-    literal_locals: HashSet<&'a ReferenceBindingId>,
+    literal_locals: HashMap<&'a ReferenceBindingId, (&'a ScalarType, &'a BigInt)>,
 }
 
 #[cfg(feature = "internal-checker")]
 fn leading_source_call(body:&FunctionCallSites)->Option<LeadingSourceCall<'_>> {
-    use super::reference::{OccurrenceEdge,OccurrenceNode,OccurrenceParent};
+    use super::reference::{OccurrenceEdge,OccurrenceNode,OccurrenceParent,PlainNameIdentity};
     let st=&body.structure;
     let mut pending=vec![(st.root,0,0)];
     let mut visited=HashSet::from([st.root]);
-    let mut literal_locals=HashSet::new();
+    let mut literal_locals=HashMap::new();
     let mut introduced=Vec::new();
     while let Some(&(block,next,restore))=pending.last() {
         let region=st.blocks.get(block.0)?;
@@ -13277,7 +13285,27 @@ fn leading_source_call(body:&FunctionCallSites)->Option<LeadingSourceCall<'_>> {
                     || st.edges.get(&(parent,OccurrenceEdge::ThenBranch))!=Some(&OccurrenceNode::Block(then_branch))
                     || otherwise.is_some_and(|else_branch|st.edges.get(&(parent,OccurrenceEdge::ElseBranch))!=Some(&OccurrenceNode::Block(else_branch)))
                 {return None;}
-                let chosen=if closed_literal_boolean(body,condition)? {Some(then_branch)} else {otherwise};
+                let decision=closed_prepared_boolean(body,condition,|test| {
+                    // The root predicate index is not an inventory of its
+                    // short-circuit operands. These are their actual typed
+                    // source occurrences, not a re-parsed condition string.
+                    let (left,operator,right)=st.prepared_range_binary.get(&test)?;
+                    let operand=|at:OccurrenceOrdinal| {
+                        let ty=st.checked_types.expressions.get(&at)?;
+                        if !is_integer_type(ty) {return None;}
+                        if let Some(value)=st.prepared_range_literals.get(&at) {
+                            return integer_literal_fits_type(value,ty).then_some((ty,value));
+                        }
+                        let PlainNameIdentity::Lexical(binding)=body.prepared_plain_name(at)? else {return None;};
+                        let &(declared,value)=literal_locals.get(binding)?;
+                        (ty==declared).then_some((ty,value))
+                    };
+                    let (left_type,left)=operand(*left)?;
+                    let (right_type,right)=operand(*right)?;
+                    (left_type==right_type).then(||IntegerRelation::from_operator(operator)
+                        .map(|relation|relation.accepts(left.cmp(right)))).flatten()
+                })?;
+                let chosen=if decision {Some(then_branch)} else {otherwise};
                 if let Some(chosen)=chosen {
                     if !visited.insert(chosen) {return None;}
                     pending.push((chosen,0,introduced.len()));
@@ -13291,7 +13319,7 @@ fn leading_source_call(body:&FunctionCallSites)->Option<LeadingSourceCall<'_>> {
                     || identity.kind!=super::ReferenceBindingKind::Declared
                     || identity.declaration_span!=receiver.span || &receiver.ty!=ty
                     || st.checked_types.expressions.get(&outputs.primary)!=Some(ty)
-                    || !integer_literal_fits_type(value,ty) || !literal_locals.insert(identity)
+                    || !integer_literal_fits_type(value,ty) || literal_locals.insert(identity,(ty,value)).is_some()
                 {return None;}
                 introduced.push(identity);
             }
@@ -13358,7 +13386,7 @@ fn certainly_reached_from_unused_source(
                 if let Some(literal) = body.structure.prepared_range_literals.get(&arg) {
                     if !integer_literal_fits_type(literal, ty) { return None; }
                 } else if !matches!(body.prepared_plain_name(arg), Some(PlainNameIdentity::Lexical(id))
-                    if prefix.literal_locals.contains(id) || body.boundary.checker_parameter_bindings.as_ref().is_some_and(|formals| formals.contains(id)))
+                    if prefix.literal_locals.contains_key(id) || body.boundary.checker_parameter_bindings.as_ref().is_some_and(|formals| formals.contains(id)))
                 {
                     return None;
                 }
@@ -23194,6 +23222,11 @@ i32(i32) transform=fn(x) { x };
                     ("u8 parameter=1;TARGET(parameter);", "", depth + 1),
                     ("u8 parameter=1;TARGET(parameter);", "", depth + 1),
                     ("if(true){u8 parameter=1;TARGET(parameter);};", "", depth + 1),
+                    ("u8 parameter=1;if(parameter==1){TARGET(parameter);};", "", depth + 1),
+                    ("u8 parameter=1;if(parameter==2){TARGET(parameter);};", "", 0),
+                    ("u8 parameter=1;u8 check=3;if(parameter==1 && check>2){TARGET(parameter);};", "", depth + 1),
+                    ("u8 parameter=1;u8 check=3;if(parameter==1 && check>3){TARGET(parameter);};", "", 0),
+                    ("u8 parameter=1;u8 check=3;if(parameter>0 && check>parameter){TARGET(parameter);};", "", depth + 1),
                     ("if(false){};u8 parameter=1;TARGET(parameter);", "", depth + 1),
                     ("u8 parameter=1;parameter=2;TARGET(parameter);", "", 0),
                 ] {
@@ -23268,6 +23301,29 @@ i32(i32) transform=fn(x) { x };
         }
     }
 
+
+    #[cfg(feature="internal-checker")]
+    #[test]
+    fn source_requirements_can_follow_from_the_full_typed_input_domain() {
+        let id=source("src/main.w","typed-domain-only-requirement");
+        for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+            for (ty,arithmetic,claim,proved) in [
+                ("u128","u128 q=x/3;u128 r=x%3;u128 m=q*3;u128 v=m+r;","v==x && r<3",true),
+                ("i128","i128 q=x/3;i128 r=x%3;i128 m=q*3;i128 v=m+r;","v==x && r<3",true),
+                ("i128","i128 q=x/(-3);i128 r=x%(-3);i128 m=q*(-3);i128 v=m+r;","v==x && r>=0",false),
+                ("u128","u128 q=x/3;u128 r=x%3;u128 m=q*4;u128 v=m+r;","v==x && r<3",false),
+            ] {
+                let text=format!("%%start unit({ty}) verify=fn(x){{{arithmetic}core.require({claim},{OUTPUT});}};%%end");
+                let prepared=prepare_checker_project(vec![(declarations(&id,&text),vec![])],
+                    vec![id.clone()],ScalarPreparationInputs{target_layout}).unwrap();
+                let (project,calls)=prepared.parts();
+                let target=(0,project.modules[0].items.iter().position(|item|
+                    matches!(item,ScalarItem::Function(f) if f.name=="verify")).unwrap());
+                let mut envelopes=range_envelopes::PreparedEnvelopes::new(project,calls);
+                assert_eq!(envelopes.close_guarded_formals(target).is_some(),proved,"{target_layout:?}: {text}");
+            }
+        }
+    }
 
     #[cfg(feature="internal-checker")]
     #[test]

@@ -11562,8 +11562,12 @@ fn symbolic_return_capture_charges_retained_rows_before_committing() {
     let first = retained;
     assert_eq!(charge_partition_capture(&mut retained, &small, row.len()), Some(()));
     assert_eq!(retained, first * 2);
-    assert_eq!(charge_partition_capture(&mut retained, &large, row.len()), None);
-    assert_eq!(retained, first * 2);
+    assert_eq!(charge_partition_capture(&mut retained, &large, row.len()), Some(()));
+    assert_eq!(retained, first * 2 + row.len() + 1 + 128 * (1 + row.len() * 2));
+    assert!(retained > FORMER_TRANSFER_CEILING);
+    let mut saturated = usize::MAX - 1;
+    assert_eq!(charge_partition_capture(&mut saturated, &large, row.len()), Some(()));
+    assert_eq!(saturated, usize::MAX);
 }
 
 enum ScalarOutputRows {

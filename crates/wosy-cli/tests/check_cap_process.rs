@@ -3769,6 +3769,15 @@ fn whole_package_unit_launches_preserve_the_adversarial_second_caller() {
             let guarded=make(2,1,None,false).replace("step_1(1);","if(true){u8 p=1;step_1(p);};");
             fixture.package("",target,"dev","",&guarded);
             assert_terminal(&fixture.run(flags),0,b"",b"");
+            let literal_guard=make(2,1,None,false).replace("step_1(1);","u8 p=1;u8 q=3;if(p==1 && q>2){step_1(p);};");
+            fixture.package("",target,"dev","",&literal_guard);
+            assert_terminal(&fixture.run(flags),0,b"",b"");
+            let false_guard=literal_guard.replace("q>2","q>3");
+            fixture.package("",target,"dev","",&false_guard);
+            assert!(!fixture.run(flags).status.success(),"the false known branch cannot supply an ingress");
+            let wrong_known_arm=make(2,1,Some(2),false).replace("step_1(2);","u8 p=2;if(p==2){step_1(p);};");
+            fixture.package("",target,"dev","",&wrong_known_arm);
+            assert_terminal(&fixture.run(flags),82,b"",b"wrong real launch");
             let wrong_arm=make(2,1,Some(2),false).replace("step_1(2);","if(true){u8 p=2;step_1(p);};");
             fixture.package("",target,"dev","",&wrong_arm);
             assert_terminal(&fixture.run(flags),82,b"",b"wrong real launch");
@@ -3792,6 +3801,25 @@ fn whole_package_unit_launches_preserve_the_adversarial_second_caller() {
         assert_terminal(&independent.run(&["--declared-package"]), 0, b"before", b"[before]");
         assert_terminal(&independent.run(&["--declared-package", "--all-errors"]),
             83, b"beforeafter", b"[before][after]");
+    }
+}
+
+#[test]
+fn whole_package_proves_a_requirement_from_the_full_typed_input_range() {
+    let full=r#"%%start
+        unit(u128) verify=fn(x) {
+            u128 q=x/3; u128 r=x%3; u128 m=q*3; u128 v=m+r;
+            core.require(v==x && r<3,{.stdout="";.stderr="full type reconstruction";.code=87;.files=[];});
+        };
+    %%end"#;
+    for layout in ["native","wasm-wasip1"] {
+        let project=Fixture::new();
+        for flags in [&["--declared-package"][..],&["--declared-package","--all-errors"][..]] {
+            project.package("",layout,"dev","",full);
+            assert_terminal(&project.run(flags),0,b"",b"");
+            project.package("",layout,"dev","",&full.replace("r<3","r<2"));
+            assert!(!project.run(flags).status.success(),"a real x=2 must not prove the stronger claim");
+        }
     }
 }
 
