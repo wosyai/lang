@@ -8,7 +8,6 @@ use std::{
 use wosy_compiler::ScalarType;
 use wosy_project::packages::ComptimeScratch;
 
-const MAX_MODULE_BYTES: u64 = 16 << 20;
 
 /// One real closed compiler staging observation and the filesystem area it
 /// provisioned. This opt-in object never launches configured commands, writes
@@ -130,7 +129,7 @@ impl EvaluatorFiles {
     /// Bind bounded module bytes in the predeclared slot to this exact
     /// provision, not to a path, type or digest claimed by a producer.
     fn observe_module(&self, max_bytes: u64) -> io::Result<ObservedModule> {
-        let (bytes, digest) = self.scratch.observe_module_digest(max_bytes.min(MAX_MODULE_BYTES))?;
+        let (bytes, digest) = self.scratch.observe_module_digest(max_bytes)?;
         Ok(ObservedModule { bytes, digest })
     }
 }

@@ -294,6 +294,16 @@ fn compiler_provisions_the_paths_and_binds_only_its_own_typed_result_slot() {
     assert_ne!(select("override").configuration_identity(), observed.configuration_identity());
     assert_eq!(observed.fragment().parameter_uses()[0].resolved, ComptimeParameterValue::Integer(9));
 
+    // An owned module can exceed the old hard-coded ceiling; the actual
+    // supplied budget, exact size and streaming digest remain enforced.
+    let exact = (16 << 20) + 1;
+    fs::OpenOptions::new().write(true).open(pending.expected_module_path()).unwrap().set_len(exact).unwrap();
+    assert!(pending.observe_module(exact - 1).is_err());
+    let large = pending.observe_module(exact).unwrap();
+    assert_eq!(large.bytes(), exact);
+    let expected = blake3::Hasher::new().update_reader(fs::File::open(pending.expected_module_path()).unwrap()).unwrap().finalize();
+    assert_eq!(large.digest(), expected);
+
     assert!(!fixture.project().join(".wosy").exists());
     drop(pending);
     drop(other);
