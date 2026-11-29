@@ -2064,8 +2064,7 @@ pub(super) fn emit_call<'ctx, 'module>(
             return Ok(Some(EmitValue::Basic(backing.into())));
         }
     }
-    if let Some(handoff) = aggregate.plan.projected_tree.as_ref().and_then(|tree| tree.tree_handoff.as_ref())
-        .filter(|handoff| handoff.call == ordinal).cloned()
+    if let Some(handoff) = aggregate.plan.projected_tree.as_ref().and_then(|tree| tree.tree_handoffs.get(&ordinal)).cloned()
     {
         return super::projected_tree_transfer::emit_handoff(context, state, expression, arguments, project, &handoff).map(Some);
     }

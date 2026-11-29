@@ -880,7 +880,7 @@ impl<'a> ScalarBuildValidation<'a> {
         }
         let receiver = plans.projected.get(&(0, 0, None)).ok_or_else(error)?;
         if receiver.received_trees.is_empty() || receiver.result_tree_shape().is_some()
-            || !receiver.formal_trees.is_empty() || receiver.tree_handoff.is_some()
+            || !receiver.formal_trees.is_empty() || !receiver.tree_handoffs.is_empty()
         { return Err(error()); }
         // Every rederived provider must name an original closed producer
         // with the same nominal layout, shape, physical rows and sidecar.

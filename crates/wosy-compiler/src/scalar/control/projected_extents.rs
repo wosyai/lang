@@ -276,7 +276,8 @@ pub(crate) struct ClosedProjectedOwner {
     pub(crate) forwarded_tree: Option<super::projected_tree::IndexedTreeForward>,
     pub(crate) received_trees: BTreeMap<usize, super::projected_tree::IndexedTreeInput>,
     pub(crate) formal_trees: BTreeMap<usize, super::projected_tree::IndexedTreeInput>,
-    pub(crate) tree_handoff: Option<super::projected_tree::IndexedTreeHandoff>,
+    pub(crate) tree_handoffs: BTreeMap<usize, super::projected_tree::IndexedTreeHandoff>,
+    pub(crate) tree_handoff_inputs: BTreeSet<super::projected_tree::IndexedTreeInputKey>,
     pub(crate) received_block_releases: BTreeMap<usize, Vec<(ReferenceBindingId, ScalarType)>>,
     pub(crate) recover_standard_origin: bool,
     pub(crate) indexed_plain_releases: BTreeMap<ReferenceBindingId, ScalarType>,
@@ -967,7 +968,7 @@ impl<'a> ProjectedExtents<'a> {
     pub(in crate::scalar) fn indexed_tree_receiver(
         &self, selected: &BTreeMap<usize, &super::projected_tree::IndexedTreeShape>,
         formals: &BTreeMap<usize, super::projected_tree::IndexedTreeShape>,
-        root_block: usize, handoff: Option<(OccurrenceOrdinal, CfgPointId)>,
+        root_block: usize, handoffs: &BTreeMap<usize, CfgPointId>,
         table_operations: &BTreeSet<usize>,
     ) -> Option<ClosedProjectedOwner> {
         use CfgPointKind as K;
@@ -1099,22 +1100,41 @@ impl<'a> ProjectedExtents<'a> {
                 }]).is_some()
             { return None; }
         }
-        let mut tree_handoff = None;
-        if let Some((occurrence, point)) = handoff {
+        let mut tree_handoffs = BTreeMap::new();
+        let mut inputs_moved = BTreeSet::new();
+        // A finite forward graph proves its mandatory points in one scan.
+        // A live predecessor skipping a point or an earlier exit disproves it.
+        let forward_mandatory = (!handoffs.is_empty() && self.cfg.points.iter().all(|point|
+            point.successors.iter().all(|next| *next > point.id))).then(|| {
+            let mut farthest = CfgPointId(0);
+            let mut reachable = vec![false; self.cfg.points.len()];
+            if let Some(entry) = reachable.first_mut() { *entry = true; }
+            let mut mandatory = BTreeSet::new();
+            for point in &self.cfg.points {
+                if !reachable[point.id.0] { continue; }
+                if farthest <= point.id { mandatory.insert(point.id); }
+                if point.successors.is_empty() { break; }
+                for &next in &point.successors {
+                    reachable[next.0] = true;
+                    farthest = farthest.max(next);
+                }
+            }
+            mandatory
+        });
+        for (&occurrence, &point) in handoffs {
             if !self.facts.indexed_owner_root_releases.is_empty()
-                || self.cfg.primary_call_point(occurrence) != Some(point)
+                || self.cfg.primary_call_point(OccurrenceOrdinal(occurrence)) != Some(point)
                 || !call_points.insert(point)
             { return None; }
             let K::Call { output: 0, argument_points, .. } = &self.cfg.points.get(point.0)?.kind
                 else { return None; };
-            let [next] = self.cfg.points.get(point.0)?.successors.as_slice() else { return None; };
-            if !matches!(self.cfg.points.get(next.0)?.kind,
-                K::ReturnOutput { output: 0, value_point, checked: false } if value_point == point)
-            {
-                self.indexed_tree_handoff_is_mandatory(point)?;
+            let [_] = self.cfg.points.get(point.0)?.successors.as_slice() else { return None; };
+            match &forward_mandatory {
+                Some(points) if !points.contains(&point) => return None,
+                Some(_) => {}
+                None => self.indexed_tree_handoff_is_mandatory(point)?,
             }
             let mut lanes = BTreeMap::new();
-            let mut inputs_moved = BTreeSet::new();
             for (formal, &argument) in argument_points.iter().enumerate() {
                 let K::Read { binding: owner } = &self.cfg.points.get(argument.0)?.kind else { continue; };
                 let Some(&key) = by_owner.get(owner) else { continue; };
@@ -1134,8 +1154,9 @@ impl<'a> ProjectedExtents<'a> {
                     cohort_projection: None,
                 });
             }
-            if lanes.is_empty() || inputs_moved.len() != inputs.len() { return None; }
-            tree_handoff = Some(IndexedTreeHandoff { call: occurrence.0, point, lanes });
+            if lanes.is_empty() || tree_handoffs.insert(occurrence,
+                IndexedTreeHandoff { call: occurrence, point, lanes }).is_some()
+            { return None; }
         }
         let forward_graph = self.cfg.points.iter().all(|point| point.successors.iter().all(|next| *next > point.id));
         let mut mandatory = BTreeSet::new();
@@ -1302,7 +1323,7 @@ impl<'a> ProjectedExtents<'a> {
                 }).is_some()
             { return None; }
         }
-        if let Some(handoff) = tree_handoff.as_mut().filter(|_| !child_events.is_empty()) {
+        for handoff in tree_handoffs.values_mut().filter(|_| !child_events.is_empty()) {
             // Child retirement already requires a forward authored graph.
             // Compute the exact reverse cone once, not a new walk per slot.
             let entry = handoff.point.0;
@@ -1446,7 +1467,7 @@ impl<'a> ProjectedExtents<'a> {
             received_block_releases.entry(*owner_scopes.get(&owner)?).or_default().push((owner, element));
         }
         Some(ClosedProjectedOwner {
-            bindings: events, received_trees, formal_trees, tree_handoff, conditional_children, indexed_move_roots,
+            bindings: events, received_trees, formal_trees, tree_handoffs, tree_handoff_inputs: inputs_moved, conditional_children, indexed_move_roots,
             received_block_releases,
             indexed_borrows: loans.borrows, indexed_accesses: loans.reads,
             indexed_root_releases, indexed_root_release_points: release_points, conditional_root_releases,
@@ -2213,7 +2234,7 @@ impl<'a> ProjectedExtents<'a> {
             indexed_root_release_points: root_release_at.into_keys().collect(), conditional_root_releases, conditional_children, branch_children, initially_absent_children, absent_child_joins,
             indexed_release_points: index_release_at.into_keys().collect(), indexed_borrows: indexed_loans.borrows,
             indexed_accesses: indexed_loans.reads, replacements, accesses, borrows,
-            elements: lanes.clone(), releases, returning, returning_tree, inline_tree_abi: None, forwarded_tree: None, received_trees: BTreeMap::new(), formal_trees: BTreeMap::new(), tree_handoff: None, received_block_releases: BTreeMap::new(), recover_standard_origin, indexed_plain_releases, detached_releases, vacant_releases })
+            elements: lanes.clone(), releases, returning, returning_tree, inline_tree_abi: None, forwarded_tree: None, received_trees: BTreeMap::new(), formal_trees: BTreeMap::new(), tree_handoffs: BTreeMap::new(), tree_handoff_inputs: BTreeSet::new(), received_block_releases: BTreeMap::new(), recover_standard_origin, indexed_plain_releases, detached_releases, vacant_releases })
     }
 
     fn verify_closed_owner_flow<'b>(

@@ -258,7 +258,7 @@ pub(super) struct ProjectedOwnerEmitter<'ctx> {
     received_trees: BTreeSet<usize>,
     tree_formals: BTreeSet<usize>,
     handoff_sidecars: BTreeMap<IndexedTreeInputKey, PointerValue<'ctx>>,
-    handed_off_tree: bool,
+    handed_off_trees: BTreeSet<usize>,
     released: bool,
     returned: bool,
 }
@@ -272,14 +272,14 @@ impl<'ctx> ProjectedOwnerEmitter<'ctx> {
         Self { plan, branch_child_slots: BTreeMap::new(), live_roots: BTreeMap::new(), literal_members, generated: BTreeMap::new(), children: BTreeMap::new(), vacant: BTreeSet::new(), fields: BTreeMap::new(), bindings: BTreeSet::new(),
             indexed_releases: BTreeSet::new(), indexed_root_releases: BTreeSet::new(), indexed_accesses: BTreeSet::new(), indexed_borrows: BTreeSet::new(), indexed_installs: BTreeSet::new(), replacements: BTreeSet::new(), accesses: BTreeSet::new(), borrows: BTreeSet::new(), indexed_return_base: None,
             pending_trees: BTreeMap::new(), received_trees: BTreeSet::new(), tree_formals: BTreeSet::new(),
-            handoff_sidecars: BTreeMap::new(), handed_off_tree: false, released: false, returned: false }
+            handoff_sidecars: BTreeMap::new(), handed_off_trees: BTreeSet::new(), released: false, returned: false }
     }
 
     pub(super) fn finish(self) -> Result<(), String> {
         if !self.released || self.returned != (self.plan.returning.is_some() || self.plan.returning_tree.is_some())
             || !self.pending_trees.is_empty() || self.received_trees.len() != self.plan.received_trees.len() || !self.generated.is_empty() || !self.fields.is_empty() || !self.vacant.is_empty()
             || self.tree_formals.len() != self.plan.formal_trees.len()
-            || self.handed_off_tree != self.plan.tree_handoff.is_some() || !self.handoff_sidecars.is_empty()
+            || !self.handed_off_trees.iter().eq(self.plan.tree_handoffs.keys()) || !self.handoff_sidecars.is_empty()
             || self.bindings.len() != self.plan.bindings.len()
             || !self.children.is_empty() || !self.live_roots.is_empty() || self.indexed_return_base.is_some()
             || self.branch_child_slots.len() != self.plan.branch_children.len()
@@ -1245,7 +1245,7 @@ pub(super) fn stage_tree_input<'ctx>(
         || frame.pending_trees.insert(occurrence, pairs).is_some()
     { return Err("duplicate indexed tree output receipt".into()); }
     let key = IndexedTreeInputKey::Call(occurrence);
-    if frame.plan.tree_handoff.as_ref().is_some_and(|handoff| handoff.lanes.values().any(|lane| lane.receipt == key))
+    if frame.plan.tree_handoff_inputs.contains(&key)
         && frame.handoff_sidecars.insert(key, storage).is_some()
     { return Err("duplicate indexed tree outgoing sidecar".into()); }
     Ok(())
@@ -1283,7 +1283,7 @@ pub(super) fn bind_tree_formal<'ctx>(
         || !frame.tree_formals.insert(formal)
     { return Err("indexed tree input changed its typed formal".into()); }
     let key = IndexedTreeInputKey::Formal(formal);
-    if frame.plan.tree_handoff.as_ref().is_some_and(|handoff| handoff.lanes.values().any(|lane| lane.receipt == key))
+    if frame.plan.tree_handoff_inputs.contains(&key)
         && frame.handoff_sidecars.insert(key, storage).is_some()
     { return Err("duplicate indexed tree outgoing formal sidecar".into()); }
     install_tree_input(context, state, input, name, ty, backing, pairs)
@@ -1500,7 +1500,7 @@ pub(super) fn take_tree_handoff<'ctx>(
     arguments: &[BasicMetadataValueEnum<'ctx>],
 ) -> Result<Vec<PointerValue<'ctx>>, String> {
     let mut frame = state.projected_owner.take().ok_or("missing indexed tree handoff frame")?;
-    if std::mem::replace(&mut frame.handed_off_tree, true) {
+    if !frame.handed_off_trees.insert(handoff.call) {
         return Err("indexed tree was handed off twice".into());
     }
     let mut sidecars = Vec::with_capacity(handoff.lanes.len());

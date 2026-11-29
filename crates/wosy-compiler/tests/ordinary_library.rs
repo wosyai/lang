@@ -4765,6 +4765,13 @@ u64(u64,u64) observe_b = fn(count,index) {
     Branch[] owner = _alternate(count);
     _read(owner,index)
 };
+u64(u64,u64) observe_both = fn(count,index) {
+    Branch[] first = _build(count);
+    Branch[] second = _alternate(count);
+    u64 left = _read(first,index);
+    u64 right = _read(second,index);
+    left + right
+};
 %%end"#;
     let fixture = format!("{declarations_and_first}u64(u64) alternate_factory = fn(index) {{ index + 29 }};\nBranch[](u64) _alternate{other}{footer}");
     let src = source("projected_indexed_tree_sparse_formal", "src/main.w");
@@ -4788,7 +4795,13 @@ u64(u64,u64) observe_b = fn(count,index) {
         assert!(body.contains("tree_received_live"), "{body}");
         let observer_a = function_with_suffix(&module, "observe_a");
         let observer_b = function_with_suffix(&module, "observe_b");
-        for name in [&observer_a, &observer_b] {
+        let observer_both = function_with_suffix(&module, "observe_both");
+        let both = module.get_function(&observer_both).unwrap();
+        let calls: Vec<_> = both.get_basic_blocks().into_iter().flat_map(|block| block.get_instructions()).filter(|instruction|
+            CallSiteValue::try_from(*instruction).ok().and_then(|site| site.get_called_fn_value()) == Some(read)).collect();
+        let [first, second] = calls.as_slice() else { panic!("exact private callee must handle two owning occurrences"); };
+        assert_ne!(first.get_operand(2).unwrap().value(), second.get_operand(2).unwrap().value());
+        for name in [&observer_a, &observer_b, &observer_both] {
             let output = module.get_function(name).unwrap().print_to_string().to_string();
             assert!(output.contains("tree_handoff_liveness"), "{output}");
             assert!(!output.contains("call void @__wosy_core_free("), "{output}");
@@ -4810,6 +4823,12 @@ u64(u64,u64) observe_b = fn(count,index) {
             let adapter = format!(r#"
 define i64 @wosy_checked_projected_observe(i64 %count, i64 %index, i64 %which) {{
 entry:
+    %both = icmp eq i64 %which, 2
+    br i1 %both, label %combined, label %single
+combined:
+    %sum = call i64 @{observer_both}(i64 %count, i64 %index)
+    ret i64 %sum
+single:
     %select = icmp ne i64 %which, 0
     br i1 %select, label %alternate, label %primary
 primary:
