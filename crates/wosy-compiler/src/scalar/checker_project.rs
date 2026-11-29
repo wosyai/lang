@@ -44022,6 +44022,71 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
 
     #[cfg(feature = "internal-checker")]
     #[test]
+    fn observed_rank_population_reads_scale_linearly_across_nested_writes() {
+        use super::super::checker_flow::{ProjectedStorage,ObservedNominalCell,observed_f32_array::Cell};
+        let app=source("src/main.w","rank-population-scaling");
+        for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+            for n in [16usize,64,256] {
+                let row_list=vec!["empty";n].join(",");
+                for (mutation,want) in [("touch(2); touch(1);",true),("touch(1); touch(0);",false),
+                    ("touch(1); touch(2);",false)] {
+                    let text=format!(r#"%%start
+                        struct copy Item {{ i32 active; }} Item empty={{.active=0;}};
+                        Item[{n}] records=[{row_list}]; i32 cursor=0;
+                        unit(i32) touch=fn(value) {{records[core.int_extend<u64>(cursor)].active=value;}};
+                        unit() walk=fn{{
+                            if(cursor<{n}) {{
+                                records[core.int_extend<u64>(cursor)].active=1;
+                                {mutation}
+                                cursor=cursor+1;
+                                walk();
+                            }};
+                        }};
+                        %%end"#);
+                    let prepared=prepare_checker_project(vec![(declarations(&app,&text),Vec::new())],vec![app.clone()],
+                        ScalarPreparationInputs {target_layout}).unwrap();
+                    let (project,calls)=prepared.parts(); let root=&project.modules[0];
+                    let decl=|name:&str|root.items.iter().find_map(|item|match item {
+                        ScalarItem::Binding(b) if b.name==name=>Some(wosy_syntax::SourceSpan::new(app.clone(),b.name_span)),
+                        _=>None,
+                    }).unwrap();
+                    let target=(0,root.items.iter().position(|x|matches!(x,ScalarItem::Function(f) if f.name=="walk")).unwrap());
+                    let id=root.structs.iter().find(|x|x.name=="Item").unwrap().id.clone();
+                    let mut row=ProjectedStorage::default();
+                    let records=decl("records");
+                    row.observe_aggregate(records.clone()); row.observe_scalar(decl("cursor"),&ScalarType::I32,&0.into());
+                    let saved=row.clone();
+                    let reads=std::cell::Cell::new(0usize);
+                    let mut dispatch=stateful_provider::Dispatch::default();
+                    let outcome=stateful_provider::run(project,calls,target,Vec::new(),&mut row,false,&mut dispatch,
+                        &HashMap::new(),&[InitializationVisit::Started],false,&std::cell::Cell::new(false),|_,_,_|None,
+                        |storage,cell,ty| {
+                            if cell.cell.declaration!=records || cell.structure!=id || cell.field!=0 || ty!=&ScalarType::I32
+                                || !matches!(cell.cell.indices.as_ref(),[index] if *index<n as u64)
+                            {return None;}
+                            reads.set(reads.get()+1);
+                            Some((ObservedExactValue::Integer(ty.clone(),storage.observed_integer_field(cell,ty).unwrap_or(0).into()),1))
+                        });
+                    assert_eq!(outcome.is_some(),want);
+                    if want {
+                        assert_eq!(reads.get(),2*n,"each cell is scanned once and its first replacement needs one backing read");
+                        assert_eq!(row.observed_atom(&decl("cursor")),Some(ObservedExactValue::Integer(ScalarType::I32,n.into())));
+                        for i in 0..n {
+                            let cell=ObservedNominalCell {cell:Cell {declaration:records.clone(),indices:Box::new([i as u64])},
+                                structure:id.clone(),field:0};
+                            assert_eq!(row.observed_integer_field(&cell,&ScalarType::I32),Some(1));
+                        }
+                    } else {
+                        assert_eq!(reads.get(),n+1);
+                        assert!(row==saved);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
     #[ignore = "requires pinned Ferry navigation source"]
     fn pinned_ferry_selected_route_tail_publishes_actual_phone_not_adjacent_node() {
         use super::super::checker_flow::{ObservedNominalCell, ProjectedStorage, observed_f32_array::Cell, projected_f32::ExactF32};

@@ -427,6 +427,34 @@ struct FieldPopulationRank {
     extent: u64,
 }
 
+#[derive(Clone,Copy,Default)]
+struct FieldPopulation {
+    zeros:u64,
+    nonbinary:u64,
+}
+
+impl FieldPopulation {
+    fn push(&mut self,value:i32)->Option<()> {
+        if value==0 {self.zeros=self.zeros.checked_add(1)?;}
+        else if value!=1 {self.nonbinary=self.nonbinary.checked_add(1)?;}
+        Some(())
+    }
+
+    fn update(&mut self,old:i32,value:i32)->Option<()> {
+        if old==0 {self.zeros=self.zeros.checked_sub(1)?;}
+        else if old!=1 {self.nonbinary=self.nonbinary.checked_sub(1)?;}
+        self.push(value)
+    }
+
+    fn rank(&self)->Option<u64> {
+        (self.nonbinary==0).then_some(self.zeros)
+    }
+}
+
+// Local to one transaction. Detached callers never inherit a ranking
+// cache, and whole aggregate replacement cannot occur in this scalar VM.
+type FieldPopulations=HashMap<SourceSpan,BTreeMap<super::super::ScalarStructFieldId,Option<FieldPopulation>>>;
+
 impl FieldPopulationRank {
     fn plan(body:&FunctionCallSites,target:PreparedCallable,owner:&SourceIdentity)->Option<Self> {
         if !body.checker_returns_unit() { return None; }
@@ -449,12 +477,12 @@ impl FieldPopulationRank {
         rank
     }
 
-    fn zeros(&self, storage:&ProjectedStorage,
+    fn initial_population(&self, storage:&ProjectedStorage,
         read:&impl Fn(&ProjectedStorage,&super::super::checker_flow::ObservedNominalCell,&ScalarType)->Option<(ExactValue,usize)>,
         work:&mut usize,
-    )->Option<u64> {
+    )->Option<FieldPopulation> {
         use super::super::checker_flow::ObservedNominalCell;
-        let mut zeros=0u64;
+        let mut population=FieldPopulation::default();
         for index in 0..self.extent {
             let cell=ObservedNominalCell {
                 cell:observed_f32_array::Cell {declaration:self.declaration.clone(),indices:Box::new([index])},
@@ -462,9 +490,17 @@ impl FieldPopulationRank {
             };
             let (value,cost)=read(storage,&cell,&ScalarType::I32)?;
             charge_call_work(work,cost)?;
-            match rank_value(&value)? {0=>zeros+=1,1=>{},_=>return None}
+            population.push(rank_value(&value)?)?;
         }
-        Some(zeros)
+        Some(population)
+    }
+
+    fn track(&self,populations:&mut FieldPopulations,storage:&ProjectedStorage,
+        read:&impl Fn(&ProjectedStorage,&super::super::checker_flow::ObservedNominalCell,&ScalarType)->Option<(ExactValue,usize)>,
+        work:&mut usize,
+    )->Option<u64> {
+        populations.entry(self.declaration.clone()).or_default().entry(self.field.clone())
+            .or_insert_with(||self.initial_population(storage,read,work)).as_ref()?.rank()
     }
 }
 
@@ -892,6 +928,7 @@ pub(super) fn run<'a>(
     let mut tasks=Vec::new();
     let mut work=0usize;
     let mut verified_prefix = Vec::new();
+    let mut field_populations=FieldPopulations::new();
     let mut evaluating_requirement = false;
     let mut traces=trace.then(|| vec![Vec::new()]);
     let mut segments=Vec::new();
@@ -914,7 +951,7 @@ pub(super) fn run<'a>(
         ModuleCounterRank::plan(body,target,&project.modules[target.0].source)).as_ref().and_then(|rank|rank.observed(storage));
     let field_rank_entry=dispatch.field_population_ranks.entry(target).or_insert_with(||
         FieldPopulationRank::plan(body,target,&project.modules[target.0].source))
-        .as_ref().and_then(|rank|rank.zeros(storage,&read_nominal_backing,&mut work));
+        .as_ref().and_then(|rank|rank.track(&mut field_populations,storage,&read_nominal_backing,&mut work));
     stack.push(enter(body,target,args,None,counter_entry,field_rank_entry,0,None)?);
     active.insert(target);
     let output=if ret==ScalarType::Unit { Output::Unit } else { Output::Scalar };
@@ -1144,7 +1181,26 @@ pub(super) fn run<'a>(
                         ExactValue::F64(bits) => super::ranked_float::Atom::Double(bits),
                         ExactValue::Integer(ty,value) => {
                             let cell=ObservedNominalCell { cell,structure:field.structure,field:field.index };
-                            storage.overwrite_integer_field(cell,ty,i32::try_from(&value).ok()?)?;
+                            let value=i32::try_from(&value).ok()?;
+                            if let Some(known)=field_populations.get_mut(&cell.cell.declaration)
+                                .and_then(|fields|fields.get_mut(&super::super::ScalarStructFieldId {
+                                    structure:cell.structure.clone(),index:cell.field,
+                                }))
+                            {
+                                // A write may invalidate the binary invariant
+                                // and a later write may restore it. Preserve
+                                // both counts; only an exact binary boundary
+                                // may authorize a recursive edge.
+                                if let Some(mut counts)=*known {
+                                    let old=storage.observed_integer_field(&cell,&ty)
+                                        .or_else(||read_nominal_backing(storage,&cell,&ty).and_then(|(atom,cost)| {
+                                            charge_call_work(&mut work,cost)?;
+                                            rank_value(&atom)
+                                        }));
+                                    *known=old.and_then(|old|{counts.update(old,value)?; Some(counts)});
+                                }
+                            }
+                            storage.overwrite_integer_field(cell,ty,value)?;
                             continue;
                         }
                         _=>return None,
@@ -1398,7 +1454,7 @@ pub(super) fn run<'a>(
                     } else if let Some(rank)=dispatch.field_population_ranks.entry(child)
                         .or_insert_with(||FieldPopulationRank::plan(body,child,owner)).as_ref()
                     {
-                        let current=rank.zeros(storage,&read_nominal_backing,&mut work)?;
+                        let current=rank.track(&mut field_populations,storage,&read_nominal_backing,&mut work)?;
                         if current>=frame.field_rank_entry? {return None;}
                         recursive_field_rank=Some(current);
                         None
@@ -1428,7 +1484,7 @@ pub(super) fn run<'a>(
                     .as_ref().and_then(|rank|rank.observed(storage));
                 let field_rank_entry=recursive_field_rank.or_else(||dispatch.field_population_ranks.entry(child)
                     .or_insert_with(||FieldPopulationRank::plan(callee,child,&project.modules[child.0].source))
-                    .as_ref().and_then(|rank|rank.zeros(storage,&read_nominal_backing,&mut work)));
+                    .as_ref().and_then(|rank|rank.track(&mut field_populations,storage,&read_nominal_backing,&mut work)));
                 stack.push(enter(callee,child,args,rank,counter_entry,field_rank_entry,values.len(),Some(entered))?);
             }
             Task::Finish(site,ty) => {
