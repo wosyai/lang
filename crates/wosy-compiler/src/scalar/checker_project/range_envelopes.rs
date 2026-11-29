@@ -916,7 +916,8 @@ impl<'a> PreparedEnvelopes<'a> {
             let inputs = self.refine_at_site(frame,expression,&parents,&mut known)??;
             self.requirement_accepts(frame,expression,Rc::clone(&inputs))
                 .or_else(||self.relational_requirement(frame,expression,&parents,&inputs))
-                .or_else(||self.same_axis_arithmetic_requirement(frame,expression,&inputs))?;
+                .or_else(||self.same_axis_arithmetic_requirement(frame,expression,&inputs))
+                .or_else(||self.quadratic_requirement(frame,expression,&inputs))?;
             covered.push(b.occurrences.get(expression.0)?.span);
         }
         Some(covered)
@@ -1052,6 +1053,70 @@ impl<'a> PreparedEnvelopes<'a> {
         let left=normalize(left,graph.as_deref_mut())?;
         let right=normalize(right,graph)?;
         Some((left,right))
+    }
+
+    fn typed_quadratic_expr(&mut self, frame: Frame<'a>, site: OccurrenceOrdinal, ty: &ScalarType, input: &RangeRow,
+        cache: &mut HashMap<OccurrenceOrdinal, QuadraticTerm>) -> Option<QuadraticTerm> {
+        enum Task { Visit(OccurrenceOrdinal), Alias(OccurrenceOrdinal,OccurrenceOrdinal), Binary(OccurrenceOrdinal) }
+        let st = &frame.body.structure;
+        let whole = Envelope::whole(ty)?;
+        let mut pending = vec![Task::Visit(site)];
+        while let Some(task) = pending.pop() {
+            let (at, term) = match task {
+                Task::Visit(at) => {
+                    if cache.contains_key(&at) { continue; }
+                    if st.checked_types.expressions.get(&at) != Some(ty) { return None; }
+                    if let Some(axis) = frame.formal(at) {
+                        if &frame.body.boundary.parameters.get(axis)?.ty != ty { return None; }
+                        (at, QuadraticTerm::formal(axis))
+                    } else if let Some(value) = st.prepared_range_literals.get(&at) {
+                        if !super::super::typecheck::integer_literal_fits_type(value, ty) { return None; }
+                        (at, QuadraticTerm::literal(value.clone()))
+                    } else if let Some(init) = self.snapshot_expression(frame, at, ty) {
+                        pending.extend([Task::Alias(at, init), Task::Visit(init)]); continue;
+                    } else {
+                        let (left,op,right) = st.prepared_range_binary.get(&at)?;
+                        if !matches!(op, BinaryOperator::Add | BinaryOperator::Subtract | BinaryOperator::Multiply) { return None; }
+                        pending.extend([Task::Binary(at), Task::Visit(*right), Task::Visit(*left)]); continue;
+                    }
+                }
+                Task::Alias(at,init) => (at, cache.get(&init)?.clone()),
+                Task::Binary(at) => {
+                    let (left,op,right) = st.prepared_range_binary.get(&at)?;
+                    (at, cache.get(left)?.combine(op, cache.get(right)?)?)
+                }
+            };
+            // Check every original typed operation, not just the reduced comparison.
+            let bounds = term.bounds(input)?;
+            if bounds.low < whole.low || bounds.high > whole.high { return None; }
+            cache.insert(at, if bounds.low == bounds.high { QuadraticTerm::literal(bounds.low) } else { term });
+        }
+        cache.get(&site).cloned()
+    }
+
+    fn quadratic_requirement(&mut self, frame: Frame<'a>, site: OccurrenceOrdinal, input: &RangeRow) -> Option<()> {
+        let body = frame.body;
+        let st = &body.structure;
+        let directive = st.checker_directives.get(&site)?;
+        let OccurrenceNode::Expression(condition) = *st.edges.get(&(OccurrenceParent::Expression(site),OccurrenceEdge::CallArgument(0)))? else { return None; };
+        if st.checked_types.expressions.get(&condition) != Some(&ScalarType::Bool) || body.occurrences.get(condition.0)?.span != directive.condition { return None; }
+        let mut pending = vec![condition];
+        let mut cache = HashMap::new();
+        while let Some(at) = pending.pop() {
+            if let Some(cut) = body.short_circuits.get(&at) {
+                if cut.join != at || !cut.evaluate_right_when || cut.bypass { return None; }
+                pending.extend([cut.right,cut.left]); continue;
+            }
+            let (left,op,right) = st.prepared_range_binary.get(&at)?;
+            let relation = IntegerRelation::from_operator(op)?;
+            let ty = st.checked_types.expressions.get(left)?;
+            if !is_integer_type(ty) || st.checked_types.expressions.get(right) != Some(ty) { return None; }
+            let lhs = self.typed_quadratic_expr(frame,*left,ty,input,&mut cache)?;
+            let rhs = self.typed_quadratic_expr(frame,*right,ty,input,&mut cache)?;
+            let bounds = lhs.combine(&BinaryOperator::Subtract,&rhs)?.bounds(input)?;
+            if !relation.accepts_closed(&bounds.low,&bounds.high,&BigInt::default()) { return None; }
+        }
+        Some(())
     }
 
     /// Validate exact endpoint extrema of f(x)-x without expanding the domain.
@@ -1324,6 +1389,51 @@ pub(super) fn occurrence_parents(body:&FunctionCallSites) -> Option<HashMap<Occu
         if parents.insert(child,(parent,edge)).is_some() { return None; }
     }
     Some(parents)
+}
+
+#[derive(Clone)]
+struct QuadraticTerm { axis: Option<usize>, terms: [BigInt; 3] }
+
+impl QuadraticTerm {
+    fn literal(value: BigInt) -> Self { Self { axis: None, terms: [value, BigInt::default(), BigInt::default()] } }
+    fn formal(axis: usize) -> Self { Self { axis: Some(axis), terms: [BigInt::default(), 1u8.into(), BigInt::default()] } }
+
+    fn combine(&self, op: &BinaryOperator, rhs: &Self) -> Option<Self> {
+        let axis = match (self.axis, rhs.axis) {
+            (Some(a), Some(b)) if a != b => return None,
+            (Some(a), _) | (_, Some(a)) => Some(a),
+            _ => None,
+        };
+        let terms = match op {
+            BinaryOperator::Add => std::array::from_fn(|i| &self.terms[i]+&rhs.terms[i]),
+            BinaryOperator::Subtract => std::array::from_fn(|i| &self.terms[i]-&rhs.terms[i]),
+            BinaryOperator::Multiply => {
+                let [a,b,c] = &self.terms;
+                let [d,e,f] = &rhs.terms;
+                if (c*f).bits() != 0 || (b*f+c*e).bits() != 0 { return None; }
+                [a*d, a*e+b*d, a*f+b*e+c*d]
+            }
+            _ => return None,
+        };
+        Some(Self { axis, terms })
+    }
+
+    fn bounds(&self, input: &RangeRow) -> Option<Envelope> {
+        let Some(axis) = self.axis else { return Some(Envelope::exact(self.terms[0].clone())); };
+        let range = input.get(axis)?.as_ref()?;
+        let [c,b,a] = &self.terms;
+        let at = |x: &BigInt| (a*x+b)*x+c;
+        let mut bounds = Envelope::exact(at(&range.low)).hull(Envelope::exact(at(&range.high)));
+        // Either endpoint or an integer neighbour of the real vertex.
+        if a.bits() != 0 {
+            let center = -b / (a*2u8);
+            for offset in [-1i8, 0, 1] {
+                let point = &center + offset;
+                if range.low <= point && point <= range.high { bounds = bounds.hull(Envelope::exact(at(&point))); }
+            }
+        }
+        Some(bounds)
+    }
 }
 
 #[derive(Clone)]

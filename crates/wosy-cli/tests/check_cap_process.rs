@@ -3728,3 +3728,38 @@ fn whole_package_unit_launches_preserve_the_adversarial_second_caller() {
             83, b"beforeafter", b"[before][after]");
     }
 }
+
+#[test]
+fn whole_package_proves_broad_guarded_quadratics_without_sampling() {
+    let source=|ty, guard, init, claim| format!(r#"%%start
+        unit({ty}) verify=fn(x) {{
+            if ({guard}) {{
+                {init}
+                core.require({claim},{{.stdout="";.stderr="guarded quadratic";.code=87;.files=[];}});
+            }};
+        }};
+    %%end"#);
+    let positive=[
+        ("u32","x<=65535","u32 v=x*x;","v>=x"),
+        ("u32","x<=100000","u32 a=x*17;u32 b=x*13;","a>=b"),
+        ("i32","x>=-80 && x<=80","i32 v=x*x;i32 a=x-5;","v>=a"),
+        ("u128","x<=1000000000000000000","u128 v=x*x;","v>=x"),
+        ("u8","x<64","u8 a=x*4;u8 v=a-x;","v>=x"),
+    ];
+    for target in ["native","wasm-wasip1"] {
+        let fixture=Fixture::new();
+        for flags in [&["--declared-package"][..], &["--declared-package","--all-errors"][..]] {
+            for (ty,guard,init,claim) in positive {
+                fixture.package("",target,"dev","",&source(ty,guard,init,claim));
+                assert_terminal(&fixture.run(flags),0,b"",b"");
+            }
+            for (ty,guard,init,claim) in [
+                ("u32","x<=65536","u32 v=x*x;","v>=x"),
+                ("i32","x>=-80 && x<=80","i32 v=x*x;","v>x"),
+            ] {
+                fixture.package("",target,"dev","",&source(ty,guard,init,claim));
+                assert!(!fixture.run(flags).status.success(),"a genuine near miss must not become a proof, {target} {flags:?}: {guard}, {claim}");
+            }
+        }
+    }
+}

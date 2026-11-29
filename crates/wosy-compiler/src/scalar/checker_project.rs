@@ -23165,6 +23165,34 @@ i32(i32) transform=fn(x) { x };
         }
     }
 
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    fn guarded_quadratic_requirements_keep_exact_correlation_and_width() {
+        let id = source("src/main.w", "guarded-quadratic");
+        for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            for (ty, guard, init, claim, proved) in [
+                ("u32", "x<=65535", "u32 v=x*x;", "v>=x", true),
+                ("u32", "x<=65536", "u32 v=x*x;", "v>=x", false),
+                ("u32", "x<=100000", "u32 a=x*17;u32 b=x*13;", "a>=b", true),
+                ("i32", "x>=-80 && x<=80", "i32 v=x*x;i32 a=x-5;", "v>=a", true),
+                ("i32", "x>=-80 && x<=80", "i32 v=x*x;", "v>x", false),
+                ("u128", "x<=1000000000000000000", "u128 v=x*x;", "v>=x", true),
+                ("u8", "x<64", "u8 a=x*4;u8 v=a-x;", "v>=x", true),
+                ("u8", "x<80", "u8 a=x*4;u8 v=a-x;", "v>=x", false),
+            ] {
+                let text = format!("%%start unit({ty}) verify=fn(x){{if({guard}){{{init}core.require({claim},{OUTPUT});}};}}; %%end");
+                let prepared=prepare_checker_project(vec![(declarations(&id,&text),Vec::new())],vec![id.clone()],
+                    ScalarPreparationInputs{target_layout}).unwrap();
+                let (project,calls)=prepared.parts();
+                let target=(0,project.modules[0].items.iter().position(|item|
+                    matches!(item,ScalarItem::Function(f) if f.name=="verify")).unwrap());
+                let mut envelopes=range_envelopes::PreparedEnvelopes::new(project,calls);
+                assert_eq!(envelopes.close_guarded_formals(target).is_some(),proved,"{target_layout:?}: {text}");
+            }
+        }
+    }
+
     #[cfg(feature = "internal-checker")]
     #[test]
     fn typed_same_axis_arithmetic_preserves_the_original_relation_without_expansion() {
