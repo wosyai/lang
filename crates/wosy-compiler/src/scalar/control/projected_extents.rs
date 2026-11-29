@@ -191,6 +191,7 @@ pub(crate) struct ClosedProjectedOwner {
     pub(crate) indexed_releases: HashMap<usize, EmittableIndexedOwnerRelease>,
     pub(crate) indexed_root_releases: HashMap<usize, EmittableIndexedRootRelease>,
     pub(crate) indexed_root_release_points: BTreeSet<CfgPointId>,
+    pub(crate) conditional_root_releases: BTreeSet<ReferenceBindingId>,
     pub(crate) indexed_borrows: HashMap<usize, EmittableIndexedOwnerBorrow>,
     pub(crate) indexed_accesses: HashMap<usize, EmittableIndexedOwnerAccess>,
     pub(crate) indexed_installs: HashMap<usize, EmittableIndexedOwnerInstall>,
@@ -928,7 +929,7 @@ impl<'a> ProjectedExtents<'a> {
         roots.sort_unstable();
         let transitions = self.closed_lineage(roots, &neutral, &mut crossed_births, &mut crossed_detaches)?;
         let (retirements, indexed_replacements, detached_releases, vacant_releases, conditional_children, branch_children,
-            absent_join_points, explicit_roots) = self.verify_closed_owner_flow(&transitions, exit, &releases, &indexed_plain_releases, &borrows, &indexed_loans, (&index_release_at, &indexed_releases),
+            absent_join_points, explicit_roots, conditional_root_releases) = self.verify_closed_owner_flow(&transitions, exit, &releases, &indexed_plain_releases, &borrows, &indexed_loans, (&index_release_at, &indexed_releases),
                 (&root_release_at, &mut indexed_root_releases), returning.as_ref())?;
         // Hold each absence grant against the exact authored conditional,
         // not against another join involving the same lexical child.
@@ -1111,7 +1112,7 @@ impl<'a> ProjectedExtents<'a> {
         }
         indexed_plain_releases.retain(|owner, _| !explicit_roots.contains(owner));
         Some(ClosedProjectedOwner { bindings, indexed_installs, indexed_move_roots, indexed_releases, indexed_root_releases,
-            indexed_root_release_points: root_release_at.into_keys().collect(), conditional_children, branch_children, initially_absent_children, absent_child_joins,
+            indexed_root_release_points: root_release_at.into_keys().collect(), conditional_root_releases, conditional_children, branch_children, initially_absent_children, absent_child_joins,
             indexed_release_points: index_release_at.into_keys().collect(), indexed_borrows: indexed_loans.borrows,
             indexed_accesses: indexed_loans.reads, replacements, accesses, borrows,
             elements: lanes.clone(), releases, returning, recover_standard_origin, indexed_plain_releases, detached_releases, vacant_releases })
@@ -1129,7 +1130,7 @@ impl<'a> ProjectedExtents<'a> {
     ) -> Option<(BTreeMap<CfgPointId, bool>, BTreeMap<CfgPointId, IndexedChildPresence>, BTreeMap<ProjectedFieldLane, ReferenceBindingId>,
         BTreeSet<ProjectedFieldLane>, BTreeMap<IndexedChildKey, IndexedChildPresence>,
         BTreeMap<IndexedChildKey, IndexedChildPresence>, BTreeMap<CfgPointId, BTreeSet<IndexedChildKey>>,
-        BTreeSet<ReferenceBindingId>)> {
+        BTreeSet<ReferenceBindingId>, BTreeSet<ReferenceBindingId>)> {
         use CfgPointKind as K;
         use ProjectedOwnerTransition as T;
         type Owner<'a> = (&'a ReferenceBindingId, Option<&'a ScalarStructFieldId>);
@@ -1147,6 +1148,7 @@ impl<'a> ProjectedExtents<'a> {
             children: BTreeMap<&'a ReferenceBindingId, ChildRows<'a>>,
             indexed_loans: BTreeSet<CfgPointId>,
             root_retired: BTreeSet<&'a ReferenceBindingId>,
+            maybe_root_retired: BTreeSet<&'a ReferenceBindingId>,
             transferred_result: bool,
         }
         #[derive(Clone, Copy)]
@@ -1165,6 +1167,7 @@ impl<'a> ProjectedExtents<'a> {
         let mut detached_releases = BTreeMap::new();
         let mut vacant_releases = BTreeSet::new();
         let mut explicit_roots = BTreeSet::new();
+        let mut conditional_root_releases = BTreeSet::new();
         for transition in transitions.values().flatten() {
             let (from, key, transfer, detached) = match transition {
                 T::Construction { .. } | T::Standard { .. } => continue,
@@ -1277,8 +1280,11 @@ impl<'a> ProjectedExtents<'a> {
                     || live.indexed_loans.iter().any(|issue|
                         self.indexed_root(&indexed_loans.borrows[&indexed_loans.issuances[issue]].owner) == root)
                 { return None; }
-                for (field, rows) in live.children.remove(root)? {
-                    for (row, presence) in rows {
+                // Keep the pair inventory until the scope or the
+                // complementary predecessor is sealed. Absence of the
+                // live root lane forbids every child use here.
+                for (&field, rows) in live.children.get(root)? {
+                    for (&row, &presence) in rows {
                         release.children.insert((row.clone(), field.clone()), presence);
                     }
                 }
@@ -1385,12 +1391,13 @@ impl<'a> ProjectedExtents<'a> {
                     };
                     for owner in indexed_plain_releases.keys() {
                         if !leaving.contains(owner) { return None; }
+                        let root = self.indexed_root(owner);
                         if live.root_retired.remove(owner) {
                             explicit_roots.insert(owner.clone());
+                            live.children.remove(root)?;
                             continue;
                         }
-                        if !live.owners.remove(&(owner, None)) { return None; }
-                        let root = self.indexed_root(owner);
+                        if !live.owners.remove(&(owner, None)) && !live.maybe_root_retired.remove(owner) { return None; }
                         retirement(root, live.children.remove(root)?);
                     }
                     for (owner, field) in releases {
@@ -1411,7 +1418,8 @@ impl<'a> ProjectedExtents<'a> {
                 { return None; }
             }
             if point.successors.is_empty() && (!live.owners.is_empty() || !live.pending.is_empty()
-                || !live.vacant.is_empty() || !live.children.is_empty() || !live.root_retired.is_empty()) {
+                || !live.vacant.is_empty() || !live.children.is_empty() || !live.root_retired.is_empty()
+                || !live.maybe_root_retired.is_empty()) {
                 return None;
             }
             let mut transfer = Some(live);
@@ -1427,6 +1435,30 @@ impl<'a> ProjectedExtents<'a> {
                 flow.indexed_loans.retain(|issue| indexed_loans.region[issue].contains(&successor));
                 match entry {
                     Some(existing) => {
+                        if !existing.root_retired.is_empty() || !existing.maybe_root_retired.is_empty()
+                            || !flow.root_retired.is_empty() || !flow.maybe_root_retired.is_empty()
+                        {
+                            let affected: BTreeSet<_> = existing.root_retired.iter().chain(&existing.maybe_root_retired)
+                                .chain(&flow.root_retired).chain(&flow.maybe_root_retired).copied().collect();
+                            let presence = |entry: &Live<'b>, owner: &'b ReferenceBindingId| {
+                                if entry.owners.contains(&(owner, None)) { Some(IndexedChildPresence::Live) }
+                                else if entry.root_retired.contains(owner) { Some(IndexedChildPresence::Released) }
+                                else if entry.maybe_root_retired.contains(owner) { Some(IndexedChildPresence::Conditional) }
+                                else { None }
+                            };
+                            for owner in affected {
+                                let prior = presence(existing, owner)?;
+                                let next = presence(&flow, owner)?;
+                                if prior != next {
+                                    for entry in [&mut *existing, &mut flow] {
+                                        entry.owners.remove(&(owner, None));
+                                        entry.root_retired.remove(owner);
+                                        entry.maybe_root_retired.insert(owner);
+                                    }
+                                    conditional_root_releases.insert(self.indexed_root(owner).clone());
+                                }
+                            }
+                        }
                         let incoming_children = std::mem::take(&mut flow.children);
                         let mut combined = std::mem::take(&mut existing.children);
                         if existing != &flow { return None; }
@@ -1477,7 +1509,7 @@ impl<'a> ProjectedExtents<'a> {
                 }
             }
         }
-        Some((retirements, indexed_replacements, detached_releases, vacant_releases, conditional_children, branch_children, absent_join_points, explicit_roots))
+        Some((retirements, indexed_replacements, detached_releases, vacant_releases, conditional_children, branch_children, absent_join_points, explicit_roots, conditional_root_releases))
     }
 
     // Keep joins as predecessor edges, not a merged count or a copied

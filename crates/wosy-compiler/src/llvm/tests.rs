@@ -23447,24 +23447,36 @@ run(true,3,5,7,17);
             };
             assert!(diagnostics.iter().any(|error| error.code == "B0003"), "{diagnostics:?}");
         }
-        let prepared = prepare(text).unwrap_or_else(|failure| panic!("{:?}", failure.into_ordered_diagnostics()));
-        let build = analyze_scalar_build(&prepared);
-        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
-        let ir = emit_scalar_build_project_llvm(&build).unwrap().to_text();
-        let run = project_function_name(&source, "run");
-        let caller = self_tail_test_body(&ir, "i64", &run);
-        assert_eq!(caller.matches("call void @__wosy_core_free").count(), 3, "{caller}");
-        assert_eq!(caller.matches("load i1, ptr %indexed_child_present").count(), 1, "{caller}");
-        if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
-            let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
-            let adapter = format!(r#"
+        let conditional = text.replace("unsafe { core.free(&moved); };",
+            "if (result == 17) { unsafe { core.free(&moved); }; };");
+        let maybe_already_freed = conditional.replace("    result", "    *(u64[]) past = &moved[0].child; (*past)[0] ^ result");
+        let diagnostics = match prepare(&maybe_already_freed) {
+            Ok(prepared) => analyze_scalar_build(&prepared).diagnostics().to_vec(),
+            Err(failure) => failure.into_ordered_diagnostics(),
+        };
+        assert!(diagnostics.iter().any(|error| error.code == "B0003"), "{diagnostics:?}");
+        for (text, suffix, free_sites, root_flag) in [(text, "early-indexed-root", 3, false),
+            (conditional.as_str(), "conditional-indexed-root", 6, true)] {
+            let prepared = prepare(text).unwrap_or_else(|failure| panic!("{:?}", failure.into_ordered_diagnostics()));
+            let build = analyze_scalar_build(&prepared);
+            assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+            let ir = emit_scalar_build_project_llvm(&build).unwrap().to_text();
+            let run = project_function_name(&source, "run");
+            let caller = self_tail_test_body(&ir, "i64", &run);
+            assert_eq!(caller.matches("call void @__wosy_core_free").count(), free_sites, "{caller}");
+            assert_eq!(caller.matches("load i1, ptr %indexed_child_present").count(), free_sites / 3, "{caller}");
+            assert_eq!(caller.matches("load i1, ptr %indexed_root_present").count(), usize::from(root_flag), "{caller}");
+            if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
+                let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+                let adapter = format!(r#"
 define i64 @wosy_early_indexed_root(i64 %flag, i64 %rows, i64 %first, i64 %extra, i64 %result) {{
     %install = icmp ne i64 %flag, 0
     %value = call i64 @{run}(i1 %install, i64 %rows, i64 %first, i64 %extra, i64 %result)
     ret i64 %value
 }}
 "#);
-            write_projected_owner_qualification(out, target, "early-indexed-root", &ir, &adapter);
+                write_projected_owner_qualification(out, target, suffix, &ir, &adapter);
+            }
         }
     }
 }

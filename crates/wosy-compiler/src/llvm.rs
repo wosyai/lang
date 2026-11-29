@@ -2850,7 +2850,7 @@ fn store_runtime_allocation<'ctx, 'module>(
         }
     }
     initialize(state, slot)?;
-    projected_owner::record_construction(state, binding, element, &allocation)?;
+    projected_owner::record_construction(context, state, binding, element, &allocation)?;
     aggregate_transfer::record_allocation(state, binding, &receiver.name, slot)?;
     if !mutable {
         if tracked_extent {

@@ -198,6 +198,7 @@ fn indexed_root<'a>(plan: &'a ClosedProjectedOwner, owner: &'a ReferenceBindingI
 pub(super) struct ProjectedOwnerEmitter<'ctx> {
     plan: ClosedProjectedOwner,
     branch_child_slots: BTreeMap<IndexedChildKey, BranchChildSlot<'ctx>>,
+    live_roots: BTreeMap<ReferenceBindingId, PointerValue<'ctx>>,
     literal_members: BTreeMap<usize, (ScalarStructFieldId, ReferenceBindingId)>,
     generated: BTreeMap<ReferenceBindingId, NamedPair<'ctx>>,
     children: IndexedChildOwners<'ctx>,
@@ -222,14 +223,15 @@ impl<'ctx> ProjectedOwnerEmitter<'ctx> {
             let EmittableProjectedBinding::Literal { field, source, rhs } = &event.kind else { return None; };
             Some((*rhs, (field.clone(), source.clone())))
         }).collect();
-        Self { plan, branch_child_slots: BTreeMap::new(), literal_members, generated: BTreeMap::new(), children: BTreeMap::new(), vacant: BTreeSet::new(), fields: BTreeMap::new(), bindings: BTreeSet::new(),
+        Self { plan, branch_child_slots: BTreeMap::new(), live_roots: BTreeMap::new(), literal_members, generated: BTreeMap::new(), children: BTreeMap::new(), vacant: BTreeSet::new(), fields: BTreeMap::new(), bindings: BTreeSet::new(),
             indexed_releases: BTreeSet::new(), indexed_root_releases: BTreeSet::new(), indexed_accesses: BTreeSet::new(), indexed_borrows: BTreeSet::new(), indexed_installs: BTreeSet::new(), replacements: BTreeSet::new(), accesses: BTreeSet::new(), borrows: BTreeSet::new(), released: false, returned: false }
     }
 
     pub(super) fn finish(self) -> Result<(), String> {
         if !self.released || self.returned != self.plan.returning.is_some() || !self.generated.is_empty() || !self.fields.is_empty() || !self.vacant.is_empty()
             || self.bindings.len() != self.plan.bindings.len()
-            || !self.children.is_empty() || self.branch_child_slots.len() != self.plan.branch_children.len()
+            || !self.children.is_empty() || !self.live_roots.is_empty()
+            || self.branch_child_slots.len() != self.plan.branch_children.len()
             || self.indexed_installs.len() != self.plan.indexed_installs.len()
             || self.indexed_releases.len() != self.plan.indexed_releases.len()
             || self.indexed_root_releases.len() != self.plan.indexed_root_releases.len()
@@ -365,7 +367,7 @@ fn authentic_standard_construction(
 }
 
 pub(super) fn record_construction<'ctx>(
-    state: &mut EmitState<'ctx, '_>, binding: &crate::ScalarBinding,
+    context: &'ctx Context, state: &mut EmitState<'ctx, '_>, binding: &crate::ScalarBinding,
     element: &ScalarType, construction: &ownership::RuntimeArrayConstruction<'ctx>,
 ) -> Result<(), String> {
     let Some(key) = selected_binding(state, binding) else { return Ok(()); };
@@ -380,7 +382,7 @@ pub(super) fn record_construction<'ctx>(
         EmittableProjectedBinding::Standard { .. } => authentic_standard_construction(state, binding, &event),
         _ => return Err("projected construction has a different prepared binding".into()),
     };
-    let frame = state.projected_owner.as_mut().expect("selected projected owner");
+    let mut frame = state.projected_owner.take().expect("selected projected owner");
     let [receiver] = binding.receivers.as_slice() else {
         return Err("projected construction lacks its single ordinary receiver".into());
     };
@@ -390,9 +392,17 @@ pub(super) fn record_construction<'ctx>(
         return Err("projected construction differs from its prepared occurrence".into());
     }
     let pair = ProjectedArrayPair::from_construction(construction, state.target_layout, element)?;
+    if frame.plan.conditional_root_releases.contains(&event.owner) {
+        let flag = entry_alloca(state, context.bool_type().into(), "indexed_root_present")?;
+        set_indexed_live(context, state, flag, true)?;
+        if frame.live_roots.insert(event.owner.clone(), flag).is_some() {
+            return Err("duplicate conditional indexed root".into());
+        }
+    }
     if frame.generated.insert(event.owner.clone(), NamedPair { name: receiver.name.clone(), pair }).is_some() {
         return Err("duplicate projected allocation construction".into());
     }
+    state.projected_owner = Some(frame);
     Ok(())
 }
 
@@ -785,7 +795,12 @@ pub(super) fn release_indexed_root<'ctx>(
     let mut frame = state.projected_owner.take().expect("prepared indexed array release");
     if !frame.indexed_root_releases.insert(ordinal) { return Err("duplicate indexed array release".into()); }
     let root = indexed_root(&frame.plan, &release.owner);
-    let children = frame.children.remove(root).ok_or("indexed array release lacks its owned child inventory")?;
+    let flag = frame.live_roots.get(root).copied();
+    let children = if flag.is_some() {
+        frame.children.get(root).cloned()
+    } else {
+        frame.children.remove(root)
+    }.ok_or("indexed array release lacks its owned child inventory")?;
     for (key, child) in children {
         let presence = release.children.remove(&key).ok_or("unexpected child during indexed array release")?;
         retire_indexed_child(context, state, child, presence)?;
@@ -793,7 +808,17 @@ pub(super) fn release_indexed_root<'ctx>(
     if release.children.values().any(|presence| *presence != IndexedChildPresence::Released) {
         return Err("indexed array release lost a child that was still live".into());
     }
-    let parent = take_generated(state, &mut frame, &release.owner, &release.element)?;
+    let parent = if let Some(flag) = flag {
+        let parent = frame.generated.get(&release.owner).ok_or("conditional release lost the exact parent pair")?;
+        if !parent.pair.matches(state.target_layout, &release.element)
+            || state.runtime_array_owners.get(&parent.name) != Some(&true)
+            || state.storage.get(&parent.name).is_none_or(|(value, _)| *value != parent.pair.backing)
+        { return Err("conditional indexed release lost its live parent".into()); }
+        set_indexed_live(context, state, flag, false)?;
+        parent.pair.clone()
+    } else {
+        take_generated(state, &mut frame, &release.owner, &release.element)?
+    };
     release_pair(context, state, parent)?;
     state.projected_owner = Some(frame);
     Ok(true)
@@ -1027,6 +1052,17 @@ pub(super) fn release_root<'ctx>(
     let direct = frame.plan.indexed_plain_releases.clone();
     for (owner, element) in direct {
         let root = indexed_root(&frame.plan, &owner);
+        let resume = if let Some(flag) = frame.live_roots.remove(root) {
+            let active = state.builder.build_load(context.bool_type(), flag, "indexed_root_live")
+                .map_err(builder_error)?.into_int_value();
+            let function = state.builder.get_insert_block().and_then(|block| block.get_parent())
+                .ok_or("indexed root cleanup lacks a function")?;
+            let cleanup = context.append_basic_block(function, "indexed_root_cleanup");
+            let resume = context.append_basic_block(function, "indexed_root_resume");
+            state.builder.build_conditional_branch(active, cleanup, resume).map_err(builder_error)?;
+            state.builder.position_at_end(cleanup);
+            Some(resume)
+        } else { None };
         let children = frame.children.remove(root).ok_or("ordinary indexed owner lost its child receipts")?;
         for ((index, field), child) in children {
             let key = (root.clone(), index, field);
@@ -1036,6 +1072,10 @@ pub(super) fn release_root<'ctx>(
         }
         let pair = take_generated(state, &mut frame, &owner, &element)?;
         release_pair(context, state, pair)?;
+        if let Some(resume) = resume {
+            state.builder.build_unconditional_branch(resume).map_err(builder_error)?;
+            state.builder.position_at_end(resume);
+        }
     }
     let releases = frame.plan.releases.clone();
     for release in releases {
