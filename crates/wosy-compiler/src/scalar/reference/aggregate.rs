@@ -3677,8 +3677,18 @@ pub(crate) struct ClosedAggregates {
 impl ClosedAggregates {
     pub(in crate::scalar) fn install_generic_projected_receivers(
         &mut self, receipts: &[CheckedGenericReceiver], relays: &BTreeMap<BodyKey, BTreeSet<usize>>,
+        ordinary_producers: &BTreeMap<BodyKey, crate::scalar::control::ClosedProjectedOwner>,
         reservations: &AggregateReservations,
     ) -> Result<(), String> {
+        for (&body, exact) in ordinary_producers {
+            if reservations.bodies.get(&body) != Some(&true) {
+                return Err("mixed checked cohort lost its monomorphic producer reservation".into());
+            }
+            let plan = self.bodies.entry(body).or_default();
+            if plan.checked_backing_wrapper.is_some() || plan.projected_checked_return.replace(exact.clone()).is_some() {
+                return Err("mixed checked cohort lost exclusive authority over its original producer".into());
+            }
+        }
         for (&body, leaves) in relays {
             let Some(&representative) = leaves.first() else {
                 return Err("empty checked generic forwarding boundary".into());
@@ -6676,6 +6686,7 @@ type ConcreteCheckedRecipe = (BodyKey, usize);
 type ConcreteCheckedVariants = std::sync::Arc<[ConcreteCheckedRecipe]>;
 pub(in crate::scalar) struct CheckedProjectedGenericCohort {
     pub(in crate::scalar) recipes: BTreeMap<BodyKey, Vec<Vec<ScalarType>>>,
+    pub(in crate::scalar) ordinary_producers: BTreeMap<BodyKey, crate::scalar::control::ClosedProjectedOwner>,
     pub(in crate::scalar) receivers: Vec<(BodyKey, usize, ProjectedCheckedUse, usize, ConcreteCheckedVariants, ScalarReferenceMutability)>,
     pub(in crate::scalar) relays: BTreeMap<BodyKey, BTreeSet<usize>>,
 }
@@ -12609,15 +12620,14 @@ impl ProjectReferenceResults {
         let candidates: Vec<_> = project.modules.iter().enumerate().flat_map(|(module, row)|
             row.items.iter().enumerate().filter_map(move |(item, entry)| {
                 let ScalarItem::Function(function) = entry else { return None; };
-                if function.generic_parameters.is_empty() || !function.overload_arms.is_empty()
-                    || function.body.unsafe_context || !crate::scalar::typecheck::is_module_private_name(&function.name)
+                if !function.overload_arms.is_empty() || function.body.unsafe_context || !crate::scalar::typecheck::is_module_private_name(&function.name)
                 { return None; }
                 let ScalarType::Callable { outputs, .. } = &function.signature else { return None; };
                 let [output] = outputs.outputs.as_slice() else { return None; };
                 let ScalarType::CheckedReference { mutability, .. } = &output.ty else { return None; };
-                Some(((module, item, None), *mutability))
+                Some(((module, item, None), *mutability, !function.generic_parameters.is_empty()))
             })).collect();
-        if candidates.is_empty() { return Some(Vec::new()); }
+        if !candidates.iter().any(|&(_, _, generic)| generic) { return Some(Vec::new()); }
         let mut declarations = HashMap::new();
         let mut reservations = AggregateReservations::default();
         for (module, row) in project.modules.iter().enumerate() {
@@ -12641,16 +12651,46 @@ impl ProjectReferenceResults {
             reached: BTreeMap<usize, ConcreteCheckedVariants>,
         }
         let mut recipes = BTreeMap::new();
+        let mut ordinary = BTreeMap::new();
         let mut relays = BTreeMap::<BodyKey, Relay>::new();
         let mut receivers = Vec::new();
         let mut pending = Vec::new();
-        for (key, mode) in candidates {
+        for (key, mode, generic) in candidates {
             let collect = || {
                 if uses.instantiated_initializers.contains_key(&key) { return None; }
-                let instances = self.exact_tree_generic_arguments(key, project, &reservations, &uses, &declarations, &module_at)?;
+                let sites = uses.consumers.get(&key)?;
+                let (instances, ordinary_owner) = if generic {
+                    (self.exact_tree_generic_arguments(key, project, &reservations, &uses, &declarations, &module_at)?, None)
+                } else {
+                    if uses.declaration_escapes.contains(&(key.0, key.1)) || uses.exact_external_uses.contains(&key)
+                        || !sites.iter().any(|site| module_at(site.body.0).and_then(|input|
+                            input.calls.function_body(site.body.1, site.body.2)).is_some_and(|caller|
+                                caller.call_occurrences.len() > 1 && matches!(caller.boundary.root_outputs.as_slice(),
+                                    [RootOutputType { output: 0, ty: ScalarType::CheckedReference { .. } }])))
+                    { return None; }
+                    let calls = module_at(key.0)?.calls.function_body(key.1, key.2)?;
+                    if calls.has_declared_unsafe_calls() || !calls.boundary.parameters.iter().all(|parameter| ordinary_value(&parameter.ty)) {
+                        return None;
+                    }
+                    let [RootOutputType { output: 0, ty: ScalarType::CheckedReference { inner, .. } }] =
+                        calls.boundary.root_outputs.as_slice() else { return None; };
+                    if !ordinary_value(inner) { return None; }
+                    let root = calls.structure.blocks.get(calls.structure.root.0)?;
+                    let mut outputs = root.final_outputs();
+                    let returned = outputs.next().filter(|slot| slot.output == 0)?;
+                    if outputs.next().is_some() { return None; }
+                    let query = self.projected_array_extents(key.0, key.1, key.2)?;
+                    let exact = if let Some((_, _, _, field)) = query.checked_returned_backing(returned.expression) {
+                        crate::scalar::static_calls::projected_fields(project, field)
+                            .and_then(|lanes| query.closed_checked_returned_owner(&lanes, returned.expression))
+                    } else {
+                        query.closed_indexed_checked_alternatives_for_mode(project, returned.expression, inner, mode)
+                    }?;
+                    (vec![Vec::new()], Some(exact))
+                };
                 let ids: HashMap<_, _> = instances.iter().enumerate().map(|(variant, arguments)|
                     (arguments.iter().map(scalar_type_identity).collect::<Vec<_>>(), variant)).collect();
-                let observed = uses.consumers.get(&key)?.iter().map(|call| {
+                let observed = sites.iter().map(|call| {
                     let cfg = self.reference_cfg(call.body.0, call.body.1, call.body.2)?;
                     let at = cfg.primary_call_point(call.occurrence)?;
                     let CfgPointKind::Call { expression: ScalarExpression::Call { type_arguments, .. }, .. } =
@@ -12658,9 +12698,10 @@ impl ProjectReferenceResults {
                     let variant = *ids.get(&type_arguments.iter().map(|argument| scalar_type_identity(&argument.ty)).collect::<Vec<_>>())?;
                     Some((key, *call, ConcreteCheckedVariants::from([(key, variant)]), mode))
                 }).collect::<Option<Vec<_>>>()?;
-                Some((instances, observed))
+                Some((instances, observed, ordinary_owner))
             };
-            if let Some((instances, observed)) = collect() {
+            if let Some((instances, observed, ordinary_owner)) = collect() {
+                if let Some(plan) = ordinary_owner { ordinary.insert(key, plan); }
                 recipes.insert(key, instances);
                 pending.extend(observed);
             }
@@ -12757,10 +12798,15 @@ impl ProjectReferenceResults {
                     }
                 }
             }
-            cohorts.push(eligible.then(|| CheckedProjectedGenericCohort { recipes: BTreeMap::new(), receivers: Vec::new(), relays: BTreeMap::new() }));
+            cohorts.push(eligible.then(|| CheckedProjectedGenericCohort {
+                recipes: BTreeMap::new(), ordinary_producers: BTreeMap::new(), receivers: Vec::new(), relays: BTreeMap::new(),
+            }));
         }
         for (recipe, variants) in recipes {
-            if let Some(cohort) = cohorts[membership[&recipe]].as_mut() { cohort.recipes.insert(recipe, variants); }
+            if let Some(cohort) = cohorts[membership[&recipe]].as_mut() {
+                if let Some(plan) = ordinary.remove(&recipe) { cohort.ordinary_producers.insert(recipe, plan); }
+                else { cohort.recipes.insert(recipe, variants); }
+            }
         }
         for (recipe, relay, leaves) in completed {
             if let Some(cohort) = cohorts[membership[&recipe]].as_mut() { cohort.relays.insert(relay, leaves); }
@@ -12769,7 +12815,7 @@ impl ProjectReferenceResults {
             let &(recipe, _) = receiver.4.first()?;
             if let Some(cohort) = cohorts[membership[&recipe]].as_mut() { cohort.receivers.push(receiver); }
         }
-        Some(cohorts.into_iter().flatten().filter(|cohort| !cohort.receivers.is_empty()).collect())
+        Some(cohorts.into_iter().flatten().filter(|cohort| !cohort.recipes.is_empty() && !cohort.receivers.is_empty()).collect())
     }
 
     fn is_indexed_tree_producer_edge(

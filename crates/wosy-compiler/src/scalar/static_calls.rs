@@ -617,6 +617,7 @@ pub struct ScalarBuildValidation<'a> {
     concrete_tree_receivers: BTreeMap<reference::aggregate::BodyKey, Vec<(Vec<ScalarType>, CheckedConcreteBody)>>,
     concrete_tree_producers: BTreeMap<reference::aggregate::BodyKey, Vec<(Vec<ScalarType>, CheckedConcreteBody)>>,
     concrete_checked_producers: BTreeMap<reference::aggregate::BodyKey, HashMap<Vec<ScalarTypeIdentity>, CheckedConcreteBody>>,
+    mixed_checked_producers: BTreeMap<reference::aggregate::BodyKey, crate::scalar::control::ClosedProjectedOwner>,
     generic_checked_receivers: Vec<reference::aggregate::CheckedGenericReceiver>,
     generic_checked_relays: BTreeMap<reference::aggregate::BodyKey, BTreeSet<usize>>,
     diagnostics: Vec<Diagnostic>,
@@ -631,7 +632,8 @@ impl<'a> ScalarBuildValidation<'a> {
     pub(crate) fn aggregate(&self, reservations: &AggregateReservations) -> Result<ClosedAggregates, String> {
         let mut result = self.results.closed_aggregates(&self.prepared.project, &self.prepared.calls, reservations, self.projected_owner_lowering_enabled(), &self.private_runtime_reads.projected)?;
         result.install_private_runtime_reads(&self.private_runtime_reads, reservations)?;
-        result.install_generic_projected_receivers(&self.generic_checked_receivers, &self.generic_checked_relays, reservations)?;
+        result.install_generic_projected_receivers(&self.generic_checked_receivers, &self.generic_checked_relays,
+            &self.mixed_checked_producers, reservations)?;
         result.install_inline_checked_receivers(&self.prepared.project, &self.prepared.calls,
             &self.prepared.inline_checked_calls, &self.results, reservations)?;
         Ok(result)
@@ -1272,6 +1274,7 @@ fn analyze_scalar_build_mode(
         concrete_tree_receivers: BTreeMap::new(),
         concrete_tree_producers: BTreeMap::new(),
         concrete_checked_producers: BTreeMap::new(),
+        mixed_checked_producers: BTreeMap::new(),
         generic_checked_receivers: Vec::new(),
         generic_checked_relays: BTreeMap::new(),
         diagnostics,
@@ -1292,7 +1295,8 @@ fn analyze_scalar_build_mode(
     if projected_owners && prepared.checked_access.is_some() && validation.diagnostics.is_empty() {
         let cohorts = validation.results.checked_projected_generic_cohorts(&prepared.project, &prepared.calls).unwrap_or_default();
         for cohort in cohorts {
-            let mut optional_by_recipe = BTreeMap::new();
+            let mut optional_by_recipe: BTreeMap<_, Vec<_>> = cohort.ordinary_producers.iter().map(|(&key, plan)|
+                (key, vec![plan.checked_indexed_alternatives.as_ref().is_some_and(|choice| !choice.nulls.is_empty())])).collect();
             let Some(qualified) = cohort.recipes.into_iter().map(|(key, variants)| {
                 let mut optional = Vec::with_capacity(variants.len());
                 let qualified = variants.into_iter().map(|arguments| {
@@ -1314,6 +1318,7 @@ fn analyze_scalar_build_mode(
             if cohort.relays.iter().any(|(body, ordinal)| validation.generic_checked_relays.get(body)
                 .is_some_and(|prior| prior != ordinal))
             { continue; }
+            validation.mixed_checked_producers.extend(cohort.ordinary_producers);
             validation.generic_checked_relays.extend(cohort.relays);
             validation.generic_checked_receivers.extend(receivers);
             validation.concrete_checked_producers.extend(qualified);

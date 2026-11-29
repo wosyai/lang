@@ -4818,6 +4818,58 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %index) {{
 }
 
 #[test]
+fn checked_projected_reference_seals_a_monomorphic_and_concrete_generic_producer_at_one_join() {
+    let fixture = include_str!("fixtures/projected-owner-returned-indexed-reference.w");
+    let (prelude, tail) = fixture.split_once("*u64(u64,u64) _make").unwrap();
+    let (body, observer) = tail.split_once("u64(u64,u64) observe").unwrap();
+    let generic_body = body.replace("= fn(count,index) {", "= fn(count,index,tag) {\n    T exact = tag;\n    exact;")
+        .replace("&root[0].tips[0].payload[index]", "&!root[0].tips[0].payload[index]");
+    let monomorphic = body.replace("&root[0].tips[0].payload[index]", "&!root[0].tips[0].payload[index]");
+    let nullable_second = generic_body.replace("&!root[0].tips[0].payload[index]",
+        "if (index == count) { null } else { &!root[0].tips[0].payload[index] }");
+    let observer = observer.replace("*u64 result = _make(count,index);\n    if (result == null) { 0 } else { *result }",
+        "*!u64 result = _relay(count,index); if (result == null) { 0 } else { *result = 37; *result }");
+    let relay = "*!u64(u64,u64) _relay = fn(count,index) { if (index == 0) { _make(count,index) } else { _second<u16>(count+1,index,300) } };";
+    let compose = |second: &str| format!(
+        "{prelude}*!u64(u64,u64) _make{monomorphic}generic T;\n*!u64(u64,u64,T) _second{second}{relay}u64(u64,u64) observe{observer}");
+    let text = compose(&nullable_second);
+    let invalid = compose(&nullable_second.replace("tips[0].payload[index]", "tips[2].payload[index]"));
+    let source = source("checked-mixed-independent-joined-return", "src/main.w");
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepare = |text: &str| prepare_scalar_project_with_access(vec![(declarations(&source, text), Vec::new())],
+            vec![source.clone()], ScalarPreparationInputs { target_layout }, Some(wosy_stdlib_source::CheckedAccessComponent::linked()));
+        let prepared = prepare(&text).unwrap_or_else(|failure| panic!("{target_layout:?}: {:?}", failure.diagnostics));
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{target_layout:?}: {:?}", build.diagnostics());
+        let ir = emit_scalar_build_project_llvm(&build).unwrap_or_else(|failure| panic!("{target_layout:?}: {failure}")).to_text();
+        assert!(ir.contains("checked_projected_present"));
+        assert_eq!(ir.lines().filter(|line| line.contains("call void @__wosy_core_free(ptr %checked_backing_base")).count(), 1);
+        let context = Context::create();
+        let module = context.create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
+            ir.as_bytes(), "joined return from independently authenticated ordinary and generic producers")).unwrap();
+        module.verify().unwrap();
+        let observer = function_with_suffix(&module, "observe");
+        if let Some(dir) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
+            let layout = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+            let ir = ir.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
+            let adapter = format!(r#"
+define i64 @wosy_checked_projected_observe(i64 %count, i64 %index) {{
+    %result = call i64 @{observer}(i64 %count, i64 %index)
+    ret i64 %result
+}}
+"#);
+            std::fs::write(std::path::PathBuf::from(dir).join(format!("{layout}-checked-mixed-independent-joined-return.ll")),
+                format!("{ir}{adapter}")).unwrap();
+        }
+        if let Ok(prepared) = prepare(&invalid) {
+            let built = analyze_scalar_build(&prepared);
+            assert!(!built.diagnostics().is_empty() || emit_scalar_build_project_llvm(&built).is_err(),
+                "a sibling recipe with the same type cannot substitute for the missing original");
+        }
+    }
+}
+
+#[test]
 fn checked_projected_reference_seals_two_independent_monomorphic_producers_at_one_join() {
     let fixture = include_str!("fixtures/projected-owner-returned-indexed-reference.w");
     let (prelude, tail) = fixture.split_once("*u64(u64,u64) _make").unwrap();
