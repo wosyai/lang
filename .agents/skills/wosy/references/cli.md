@@ -4,7 +4,7 @@ The binary is named `wosy`. The target argument defaults to `[package] default_t
 
 ## `wosy init`
 
-Creates a base-language package in the current directory. Requires Linux 5.6+, `/proc`, and a directory name matching `[a-z][a-z0-9_]*`. Existing scaffold paths block initialization; edits are preserved. The generated profiles are `dev` (native) and `wasm` (WASI Preview 1).
+Creates a base-language package in the current directory, whose name must match `[a-z][a-z0-9_]*`. Existing scaffold paths block initialization; edits are preserved. The generated profiles are `dev` (native) and `wasm` (WASI Preview 1). Linux requires kernel 5.6+ and `/proc`; Windows x64 and macOS arm64 are qualified on the parity candidates.
 
 ## `wosy dep add SOURCE [--path PACKAGE_PATH]`
 
@@ -22,7 +22,11 @@ Saves edits to a Git dependency as project patches. Keeps the checkout and lock 
 
 Advances Git pins by fast-forward and reapplies patches. Conflicts or unsnapshotted edits block replacement. Removes clean checkouts no longer in the graph and keeps their patches.
 
-Resolving or installing Git dependencies requires Linux 5.6+, `/proc`, and Git. Local-only add needs Unix but not Git.
+### Git dependencies by host
+
+- Linux: requires kernel 5.6+, `/proc`, and Git.
+- Windows x64: a project-relative Git origin such as `./upstream` passed native `dep add` and `dep sync`. Anonymous HTTPS transitive graphs are not qualified.
+- macOS: Git dependency operations are disabled in the public CLI. A private local test does not enable them.
 
 ## `wosy parse [TARGET]`
 

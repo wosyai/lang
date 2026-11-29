@@ -4,17 +4,19 @@ use std::path::Path;
 #[path = "init_windows.rs"]
 mod windows;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use super::valid_package_name;
+#[cfg(target_os = "macos")]
+use super::GitDirectory;
 
 #[cfg(target_os = "linux")]
 use super::{
     git_sync::{Stage, Staging},
     valid_package_name, GitDirectory, ProjectSnapshot,
 };
-#[cfg(any(target_os = "linux", windows, test))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
 use super::{snapshot::MANIFEST, PackageLock, LOCKFILE};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::{
     ffi::OsString,
     fs,
@@ -33,14 +35,18 @@ pub fn init_project(root: &Path) -> Result<(), String> {
     {
         windows::init_windows(root)
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(target_os = "macos")]
+    {
+        init_darwin(root)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = root;
         Err("wosy init currently requires Linux".to_owned())
     }
 }
 
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 const ROOT_ENTRIES: &[&str] = &[
     "src",
     "scripts",
@@ -82,19 +88,19 @@ fn init_linux(root: &Path) -> Result<(), String> {
     publish_scaffold(stage, &project.directory, |_| {})
 }
 
-#[cfg(any(target_os = "linux", windows, test))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
 #[derive(Clone, Copy)]
 enum ScaffoldHost {
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(target_os = "linux", target_os = "macos", test))]
     Posix,
     #[cfg(any(windows, test))]
     Windows,
 }
 
-#[cfg(any(target_os = "linux", windows, test))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
 fn scaffold_files(name: &str, host: ScaffoldHost) -> Vec<(&'static str, String)> {
     let (command, suffix) = match host {
-        #[cfg(any(target_os = "linux", test))]
+        #[cfg(any(target_os = "linux", target_os = "macos", test))]
         ScaffoldHost::Posix => (r#""sh""#, ""),
         #[cfg(any(windows, test))]
         ScaffoldHost::Windows => (
@@ -115,7 +121,7 @@ fn scaffold_files(name: &str, host: ScaffoldHost) -> Vec<(&'static str, String)>
         ("scripts/start.ll", include_str!("init_templates/start.ll").into()),
     ];
     let scripts: &[(&str, &str)] = match host {
-        #[cfg(any(target_os = "linux", test))]
+        #[cfg(any(target_os = "linux", target_os = "macos", test))]
         ScaffoldHost::Posix => &[
             ("scripts/build-native", include_str!("init_templates/build-native")),
             ("scripts/run-native", include_str!("init_templates/run-native")),
@@ -192,9 +198,72 @@ mod scaffold_tests {
     }
 }
 
+
+#[cfg(target_os = "macos")]
+fn init_darwin(root: &Path) -> Result<(), String> {
+    use std::{cell::Cell, os::unix::fs::OpenOptionsExt, sync::atomic::{AtomicU64, Ordering}};
+
+    let physical = root.canonicalize().map_err(|error| format!("cannot resolve project root: {error}"))?;
+    let name = physical.file_name().and_then(|name| name.to_str())
+        .filter(|name| valid_package_name(name))
+        .ok_or("init needs a snake_case project directory name starting with a letter")?;
+    let held = fs::OpenOptions::new().read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK)
+        .open(&physical).map_err(|error| format!("cannot open project directory: {error}"))?;
+    held.lock().map_err(|error| format!("cannot lock project directory: {error}"))?;
+    let project = GitDirectory::new(held)?;
+    for entry in ROOT_ENTRIES {
+        match project.open(Path::new(entry)) {
+            Ok(None) => (),
+            Ok(Some(_)) => return Err(format!("cannot initialize project: {entry} already exists")),
+            Err(error) => return Err(format!("cannot inspect {entry}: {error}")),
+        }
+    }
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    let stage_name = loop {
+        let stage_name = format!(".wosy-init-{}-{}", std::process::id(), SERIAL.fetch_add(1, Ordering::Relaxed));
+        match project.mkdir_private(Path::new(&stage_name)) {
+            Ok(()) => break stage_name,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(error) => return Err(format!("cannot create private stage: {error}")),
+        }
+    };
+    let leaf = Path::new(&stage_name);
+    let display = physical.join(leaf);
+    let stage = project.directory(leaf)?.ok_or("private init stage disappeared")?;
+    let write = || -> Result<(), String> {
+        use std::io::Write;
+        for name in ["src", "scripts"] {
+            stage.mkdir(Path::new(name)).map_err(|error| format!("cannot stage {name}: {error}"))?;
+        }
+        let src = stage.directory(Path::new("src"))?.ok_or("staged src directory disappeared")?;
+        let scripts = stage.directory(Path::new("scripts"))?.ok_or("staged scripts directory disappeared")?;
+        for (path, text) in scaffold_files(name, ScaffoldHost::Posix) {
+            let (parent, leaf) = match path.split_once('/') {
+                Some(("src", leaf)) => (&src, leaf),
+                Some(("scripts", leaf)) => (&scripts, leaf),
+                Some(_) => return Err(format!("unexpected scaffold path: {path}")),
+                None => (&stage, path),
+            };
+            parent.create_private_file(Path::new(leaf))
+                .and_then(|mut file| file.write_all(text.as_bytes()))
+                .map_err(|error| format!("cannot stage {path}: {error}"))?;
+        }
+        Ok(())
+    };
+    write().map_err(|error| format!("{error}; recovery under {}", display.display()))?;
+    let preserve = Cell::new(false);
+    publish_held_scaffold(&stage, &display, &preserve, &project, |_| {})
+        .map_err(|error| if preserve.get() { error } else { format!("{error}; recovery under {}", display.display()) })?;
+    if project.directory(leaf)?.as_ref() != Some(&stage) {
+        return Err("project initialized; the original stage name changed".into());
+    }
+    project.remove_empty_directory(leaf)
+        .map_err(|error| format!("project initialized; cannot remove empty stage {}: {error}", display.display()))
+}
 // A rename does not change file identity, mode or contents. Remember the
 // exact staged entries so rollback can distinguish outside work from ours.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 struct EntryReceipt {
     // Keep the original inode alive even if another writer removes its name.
     _original: fs::File,
@@ -202,13 +271,13 @@ struct EntryReceipt {
     payload: PayloadReceipt,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 enum PayloadReceipt {
     File(Vec<u8>),
     Directory(Vec<(OsString, EntryReceipt)>),
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl EntryReceipt {
     fn capture(parent: &GitDirectory, name: &Path, allow_directory: bool) -> Result<Self, String> {
         let mut file = parent
@@ -300,14 +369,25 @@ fn publish_scaffold(
     project: &GitDirectory,
     before_publish: impl Fn(&str),
 ) -> Result<(), String> {
+    publish_held_scaffold(&stage.handle, &stage.display, &stage.preserve, project, before_publish)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn publish_held_scaffold(
+    stage: &GitDirectory,
+    display: &Path,
+    preserve: &std::cell::Cell<bool>,
+    project: &GitDirectory,
+    before_publish: impl Fn(&str),
+) -> Result<(), String> {
     let receipts = ROOT_ENTRIES
         .iter()
-        .map(|entry| EntryReceipt::capture(&stage.handle, Path::new(entry), true))
+        .map(|entry| EntryReceipt::capture(stage, Path::new(entry), true))
         .collect::<Result<Vec<_>, _>>()?;
     for (index, entry) in ROOT_ENTRIES.iter().enumerate() {
         before_publish(entry);
         let name = Path::new(entry);
-        if let Err(cause) = stage.handle.rename(name, project, name) {
+        if let Err(cause) = stage.rename(name, project, name) {
             let mut notes = Vec::new();
             for (published, receipt) in ROOT_ENTRIES[..index].iter().zip(&receipts).rev() {
                 let path = Path::new(published);
@@ -317,7 +397,7 @@ fn publish_scaffold(
                     ));
                     continue;
                 }
-                if let Err(error) = project.rename(path, &stage.handle, path) {
+                if let Err(error) = project.rename(path, stage, path) {
                     notes.push(format!("{published} was not moved: {error}"));
                     continue;
                 }
@@ -326,16 +406,16 @@ fn publish_scaffold(
                 // without replacing anything newly present at the live path.
                 // Never recursively delete a formerly live entry: an editor
                 // may even have an open descriptor to it after both checks.
-                stage.preserve.set(true);
-                if !receipt.matches(&stage.handle, path).unwrap_or(false) {
-                    match stage.handle.rename(path, project, path) {
+                preserve.set(true);
+                if !receipt.matches(stage, path).unwrap_or(false) {
+                    match stage.rename(path, project, path) {
                         Ok(()) => notes.push(format!("{published} changed; restored in place")),
                         Err(error) => notes.push(format!("{published} could not be restored: {error}")),
                     }
                 }
             }
-            if stage.preserve.get() {
-                notes.push(format!("recovery under {}", stage.display.display()));
+            if preserve.get() {
+                notes.push(format!("recovery under {}", display.display()));
             }
             let detail = notes
                 .into_iter()
