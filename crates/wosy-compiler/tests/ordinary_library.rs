@@ -4445,6 +4445,27 @@ u64 top_result = drive(2);
 #[test]
 fn checked_projected_reference_retires_only_unescaped_indexed_siblings() {
     let source_text = include_str!("fixtures/projected-owner-returned-indexed-reference.w");
+    verify_indexed_checked_result(source_text, false);
+}
+
+#[test]
+fn checked_projected_reference_escapes_the_reaching_branch_owner() {
+    let source_text = include_str!("fixtures/projected-owner-returned-indexed-reference.w")
+        .replace("u64(u64) factory", "u64(u64) other = fn(index) { index + 100 };\nu64(u64) factory")
+        .replace("    u64[] selected = [factory; count];\n", "")
+        .replace("    leaves[0].payload = selected;", r#"
+    if (count == 1) {
+        u64[] selected = [other; count];
+        leaves[0].payload = selected;
+    } else {
+        u64[] selected = [factory; count];
+        leaves[0].payload = selected;
+    };
+"#);
+    verify_indexed_checked_result(&source_text, true);
+}
+
+fn verify_indexed_checked_result(source_text: &str, branch: bool) {
     let src = source("checked_projected_indexed_return", "src/main.w");
     for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         let prepared = prepare_scalar_project_with_access(
@@ -4466,7 +4487,7 @@ fn checked_projected_reference_retires_only_unescaped_indexed_siblings() {
         let caller_name = function_with_suffix(&module, "observe");
         let caller = module.get_function(&caller_name).unwrap()
             .print_to_string().to_string();
-        assert_eq!(producer.matches("call ptr @__wosy_core_alloc(").count(), 4, "{producer}");
+        assert_eq!(producer.matches("call ptr @__wosy_core_alloc(").count(), if branch { 5 } else { 4 }, "{producer}");
         assert_eq!(producer.matches("call void @__wosy_core_free(").count(), 3, "{producer}");
         assert_eq!(caller.matches("call void @__wosy_core_free(ptr %checked_backing_base)").count(), 1, "{caller}");
         if let Some(dir) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
@@ -4478,7 +4499,7 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %index) {{
     ret i64 %value
 }}
 "#);
-            std::fs::write(std::path::PathBuf::from(dir).join(format!("{layout}-projected-indexed-checked-return.ll")),
+            std::fs::write(std::path::PathBuf::from(dir).join(format!("{layout}-projected-indexed-{}checked-return.ll", if branch { "branch-" } else { "" })),
                 format!("{llvm}{adapter}")).unwrap();
         }
         let missing = source_text.replace("tips[0].payload[index]", "tips[2].payload[index]");
