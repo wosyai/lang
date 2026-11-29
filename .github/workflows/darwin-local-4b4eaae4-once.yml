@@ -1,141 +1,131 @@
-name: Darwin native archive and installer one-off
-'on':
+name: Darwin held directory ACL probe
+on:
   push:
-    branches:
-    - test/darwin-local-4b4eaae4-once
-permissions:
-  contents: read
+    branches: [test/darwin-local-4b4eaae4-once]
+permissions: {}
 jobs:
   qualify:
     runs-on: macos-15
-    timeout-minutes: 15
-    env:
-      WOSY_SOURCE: 7dc91bd4cd637c8a3798239d9e2481ccf47d56a4
-      WOSY_TREE: bc63213b5272f61454ab6e61b0f845c5a995b753
-      WOSY_HOST: aarch64-apple-darwin
-      WOSY_PLATFORM: macos-arm64
-      WOSY_ASSET: wosy-macos-arm64.tar.gz
-      RUSTC_WRAPPER: ''
-      RUSTFLAGS: ''
-      CARGO_TERM_COLOR: never
+    timeout-minutes: 5
     steps:
-    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-      with:
-        ref: 7dc91bd4cd637c8a3798239d9e2481ccf47d56a4
-        persist-credentials: 'false'
-    - name: Package exact native arm64 candidate
-      shell: bash
-      run: |
-        set -euo pipefail
-        sw_vers
-        sysctl -n kern.version
-        xcrun --sdk macosx --show-sdk-version
-        test "$(git rev-parse HEAD)" = "$WOSY_SOURCE"
-        test "$(git rev-parse 'HEAD^{tree}')" = "$WOSY_TREE"
-        test -z "$(git status --porcelain=v1)"
-        case "$WOSY_PLATFORM:$(uname -s):$(uname -m)" in
-          linux-x64:Linux:x86_64|macos-arm64:Darwin:arm64) ;;
-          *) printf 'Unexpected native runner\n' >&2; exit 1 ;;
-        esac
-        rustc -vV | grep -Fx "host: $WOSY_HOST"
-        llvm_brew=
-        if [ "$WOSY_PLATFORM" = macos-arm64 ] && command -v brew >/dev/null 2>&1; then
-          llvm_brew="$(HOMEBREW_NO_AUTO_UPDATE=1 brew --prefix llvm@18 2>/dev/null || true)"
-        fi
-        llvm=
-        for path in "${LLVM_SYS_181_PREFIX:-}/bin/llvm-config" \
-          "$(command -v llvm-config-18 || true)" /usr/lib/llvm-18/bin/llvm-config \
-          "$llvm_brew/bin/llvm-config" "$(command -v llvm-config || true)"
-        do
-          if [ "$path" = /bin/llvm-config ] || [ ! -x "$path" ]; then continue; fi
-          case "$("$path" --version)" in 18.1.*) llvm="$path"; break ;; esac
-        done
-        test -n "$llvm" || { printf 'Existing LLVM 18.1 development toolchain is required\n' >&2; exit 1; }
-        export LLVM_SYS_181_PREFIX="$("$llvm" --prefix)"
-        version="$("$llvm" --version)"
-        libdir="$("$llvm" --libdir)"
-        includedir="$("$llvm" --includedir)"
-        names="$("$llvm" --link-static --libnames)"
-        test -d "$libdir" && test -f "$includedir/llvm-c/Core.h" && test -n "$names"
-        for name in $names; do
-          test -f "$libdir/$name" || { printf 'Missing LLVM static library: %s\n' "$name" >&2; exit 1; }
-        done
-        cargo build --release --locked --target "$WOSY_HOST" -p wosy-cli --bin wosy
-        exe="$PWD/target/$WOSY_HOST/release/wosy"
-        test -f "$exe" && test ! -L "$exe"
-        file "$exe"
-        case "$WOSY_PLATFORM" in
-          linux-x64) file "$exe" | grep -Eq 'ELF 64-bit .*x86-64' ;;
-          macos-arm64) file "$exe" | grep -Eq 'Mach-O .*arm64' ;;
-        esac
-        PATH=/usr/bin:/bin "$exe" --help >/dev/null
-        out="$RUNNER_TEMP/wosy-release-assets"
-        tmp="$(mktemp -d "$RUNNER_TEMP/wosy-package.XXXXXXXX")"
-        trap 'rm -rf -- "$tmp"' EXIT
-        mkdir "$out"
-        cp "$exe" "$tmp/wosy"
-        chmod 0755 "$tmp/wosy"
-        TZ=UTC touch -t 198001010000 "$tmp/wosy"
-        archive="$out/$WOSY_ASSET"
-        if [ "$WOSY_PLATFORM" = macos-arm64 ]; then
-          COPYFILE_DISABLE=1 tar --format ustar --uid 0 --gid 0 --uname root --gname root \
-            -cf - -C "$tmp" wosy | gzip -n > "$archive"
-        else
-          tar --format=ustar --owner=root:0 --group=root:0 \
-            -cf - -C "$tmp" wosy | gzip -n > "$archive"
-        fi
-        test "$(tar -tzf "$archive")" = wosy
-        tar -xOzf "$archive" wosy > "$tmp/from-archive"
-        cmp "$tmp/from-archive" "$exe"
-        chmod 0755 "$tmp/from-archive"
-        PATH=/usr/bin:/bin "$tmp/from-archive" --help >/dev/null
-        if command -v sha256sum >/dev/null 2>&1; then
-          digest="$(sha256sum "$archive" | awk '{print $1}')"
-          binary_digest="$(sha256sum "$exe" | awk '{print $1}')"
-        else
-          digest="$(shasum -a 256 "$archive" | awk '{print $1}')"
-          binary_digest="$(shasum -a 256 "$exe" | awk '{print $1}')"
-        fi
-        [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
-        printf '%s\n' "$digest" > "$archive.sha256"
-        printf 'source=%s tree=%s host=%s llvm=%s asset=%s asset_sha256=%s binary_sha256=%s run=%s attempt=%s\n' \
-          "$WOSY_SOURCE" "$WOSY_TREE" "$WOSY_HOST" "$version" "$WOSY_ASSET" "$digest" \
-          "$binary_digest" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
-    - name: Qualify exact installer with local assets only
-      shell: bash
-      run: |
-        set -euo pipefail
-        assets="$RUNNER_TEMP/wosy-release-assets"
-        tmp="$(mktemp -d "$RUNNER_TEMP/wosy-install-qa.XXXXXXXX")"
-        trap 'rm -rf -- "$tmp" "$assets"' EXIT
-        export TMPDIR="$tmp/temp"
-        export WOSY_INSTALL_DIR="$tmp/install space/bin"
-        export WOSY_ASSETS="$assets"
-        mkdir "$TMPDIR" "$tmp/mock"
-        cat > "$tmp/mock/curl" <<'MOCK'
-        #!/bin/sh
-        set -eu
-        test "$#" = 6
-        test "$1 $2 $3 $5" = '-fsSL --proto =https -o'
-        case "$4" in
-          https://github.com/wosyai/lang/releases/latest/download/wosy-macos-arm64.tar.gz|https://github.com/wosyai/lang/releases/latest/download/wosy-macos-arm64.tar.gz.sha256|https://github.com/wosyai/lang/releases/download/v0.0.0/wosy-macos-arm64.tar.gz|https://github.com/wosyai/lang/releases/download/v0.0.0/wosy-macos-arm64.tar.gz.sha256) ;;
-          *) exit 88;;
-        esac
-        cp "$WOSY_ASSETS/$(basename "$4")" "$6"
-        MOCK
-        chmod 0755 "$tmp/mock/curl"
-        export PATH="$tmp/mock:/usr/bin:/bin"
-        sh -n ./install.sh
-        sh ./install.sh
-        exe="$PWD/target/aarch64-apple-darwin/release/wosy"
-        cmp "$exe" "$WOSY_INSTALL_DIR/wosy"
-        "$WOSY_INSTALL_DIR/wosy" --help >/dev/null
-        sh ./install.sh v0.0.0
-        cmp "$exe" "$WOSY_INSTALL_DIR/wosy"
-        printf '%064d\n' 0 > "$assets/wosy-macos-arm64.tar.gz.sha256"
-        if sh ./install.sh > "$tmp/checksum.log" 2>&1; then exit 91; fi
-        grep -F 'SHA-256 mismatch' "$tmp/checksum.log"
-        cmp "$exe" "$WOSY_INSTALL_DIR/wosy"
-        test -z "$(find "$TMPDIR" -mindepth 1 -print)"
-        test "$(find "$WOSY_INSTALL_DIR" -mindepth 1 -print | wc -l | tr -d '[:space:]')" = 1
-        printf 'PASS native macOS arm64 archive/initial install/reinstall/checksum refusal/cleanup\n'
+      - name: Read native descriptor ACL and inheritance results
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -s):$(uname -m)" = Darwin:arm64
+          sw_vers
+          sysctl -n kern.version
+          xcrun --sdk macosx --show-sdk-version
+          tmp="$(mktemp -d "$RUNNER_TEMP/wosy-acl-native.XXXXXXXX")"
+          trap 'rm -rf -- "$tmp"' EXIT
+          cat > "$tmp/probe.c" <<'WOSY_PROBE_EOF'
+          #if !defined(__APPLE__)
+          #error Darwin-only capability fixture
+          #endif
+          #include <sys/acl.h>
+          #include <sys/stat.h>
+          #include <sys/mount.h>
+          #include <membership.h>
+          #include <uuid/uuid.h>
+          #include <fcntl.h>
+          #include <unistd.h>
+          #include <errno.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+
+          static int root = -1, inherited = -1;
+          static char dir[] = "/tmp/wosy-acl-probe.XXXXXXXX";
+          static void clean(void) {
+              if (inherited >= 0) {
+                  unlinkat(inherited, "child", AT_REMOVEDIR);
+                  close(inherited);
+              }
+              if (root >= 0) {
+                  unlinkat(root, "plain", AT_REMOVEDIR);
+                  unlinkat(root, "empty", AT_REMOVEDIR);
+                  unlinkat(root, "inherited", AT_REMOVEDIR);
+                  close(root);
+              }
+              rmdir(dir);
+          }
+          static void require(int truth, const char *label) {
+              if (!truth) { perror(label); exit(1); }
+          }
+          static int create(int parent, const char *name) {
+              require(mkdirat(parent, name, 0700) == 0, "mkdirat");
+              int fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+              require(fd >= 0, "openat");
+              struct stat held, named, p;
+              struct statfs hf, pf;
+              require(fstat(fd, &held) == 0 && fstat(parent, &p) == 0 &&
+                  fstatat(parent, name, &named, AT_SYMLINK_NOFOLLOW) == 0 &&
+                  fstatfs(fd, &hf) == 0 && fstatfs(parent, &pf) == 0, "identity observations");
+              errno = EPERM;
+              require(S_ISDIR(named.st_mode) && held.st_ino == named.st_ino &&
+                  held.st_dev == named.st_dev && held.st_dev == p.st_dev &&
+                  !memcmp(&hf.f_fsid, &pf.f_fsid, sizeof(hf.f_fsid)) &&
+                  held.st_uid == geteuid() && (held.st_mode & 077) == 0, "identity/mount/owner/mode");
+              return fd;
+          }
+          static int report(const char *label, int fd) {
+              errno = 0;
+              acl_t acl = acl_get_fd_np(fd, ACL_TYPE_EXTENDED);
+              int call_errno = errno;
+              if (!acl) {
+                  printf("%s call=null errno=%d ENOENT=%d ENOTSUP=%d admission=unclassified\n",
+                      label, call_errno, call_errno == ENOENT, call_errno == ENOTSUP);
+                  return 0;
+              }
+              acl_entry_t entry;
+              errno = 0;
+              int entry_status = acl_get_entry(acl, ACL_FIRST_ENTRY, &entry);
+              int entry_errno = errno;
+              int nonempty = entry_status == 0;
+              printf("%s call=nonnull entry_status=%d entry_errno=%d admission=%s\n",
+                  label, entry_status, entry_errno, nonempty ? "reject-nonempty" : "unclassified");
+              require(acl_free(acl) == 0, "acl_free");
+              return nonempty;
+          }
+          int main(void) {
+              require(mkdtemp(dir) != NULL, "mkdtemp");
+              require(atexit(clean) == 0, "atexit");
+              root = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+              require(root >= 0, "open private fixture");
+              int fd = create(root, "plain");
+              report("plain", fd);
+              close(fd);
+              fd = create(root, "empty");
+              acl_t acl = acl_init(0);
+              require(acl != NULL, "acl_init empty");
+              require(acl_set_fd_np(fd, acl, ACL_TYPE_EXTENDED) == 0, "set empty ACL");
+              require(acl_free(acl) == 0, "acl_free empty");
+              report("explicit-empty", fd);
+              close(fd);
+              inherited = create(root, "inherited");
+              acl = acl_init(1);
+              require(acl != NULL, "acl_init inherited");
+              acl_entry_t entry;
+              acl_flagset_t flags;
+              acl_permset_t perms;
+              uuid_t self;
+              require(mbr_uid_to_uuid(geteuid(), self) == 0 &&
+                  acl_create_entry(&acl, &entry) == 0 &&
+                  acl_set_tag_type(entry, ACL_EXTENDED_ALLOW) == 0 &&
+                  acl_set_qualifier(entry, self) == 0 &&
+                  acl_get_permset(entry, &perms) == 0 && acl_add_perm(perms, ACL_READ_DATA) == 0 &&
+                  acl_get_flagset_np(entry, &flags) == 0 &&
+                  acl_add_flag_np(flags, ACL_ENTRY_DIRECTORY_INHERIT) == 0 &&
+                  acl_set_fd_np(inherited, acl, ACL_TYPE_EXTENDED) == 0, "set inherited fixture ACL");
+              require(acl_free(acl) == 0, "acl_free inherited");
+              require(report("inheritance-parent", inherited), "expected parent ACL");
+              fd = create(inherited, "child");
+              int inherited_entry = report("inherited-child", fd);
+              close(fd);
+              require(inherited_entry, "expected inherited child ACL");
+              return 0;
+          }
+          WOSY_PROBE_EOF
+          printf '%s  %s\n' '6b6b0f5663a2c4336511832c194e3e6430456fde2bf44fc9cbd776aaabb864fb' "$tmp/probe.c" | shasum -a 256 -c -
+          xcrun --sdk macosx clang -Wall -Wextra -Werror "$tmp/probe.c" -o "$tmp/probe"
+          "$tmp/probe"
