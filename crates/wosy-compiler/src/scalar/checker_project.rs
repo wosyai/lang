@@ -44245,6 +44245,55 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
 
     #[cfg(feature = "internal-checker")]
     #[test]
+    fn observed_worklist_uses_complete_state_after_an_unrelated_early_entry() {
+        use super::super::checker_flow::{ProjectedStorage, ObservedNominalCell, observed_f32_array::Cell};
+        let app=source("src/main.w","worklist-late-typed-construction");
+        let text=r#"%%start
+            struct copy Job {i32 closed;}
+            Job blank={.closed=0;}; Job[2] jobs=[blank,blank];
+            bool ready=false; i32 cursor=0;
+            unit() work=fn{
+                if(ready && cursor<2) {
+                    jobs[core.int_extend<u64>(cursor)].closed=1;
+                    cursor=cursor+1;
+                    work();
+                };
+            };
+            unit() drive=fn{
+                work();
+                jobs[0].closed=0;
+                jobs[1].closed=0;
+                ready=true;
+                work();
+            };
+        %%end"#;
+        for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+            let prepared=prepare_checker_project(vec![(declarations(&app,text),Vec::new())],vec![app.clone()],
+                ScalarPreparationInputs {target_layout}).unwrap();
+            let (project,calls)=prepared.parts(); let root=&project.modules[0];
+            let decl=|name:&str|root.items.iter().find_map(|item|match item {
+                ScalarItem::Binding(b) if b.name==name=>Some(wosy_syntax::SourceSpan::new(app.clone(),b.name_span)),
+                _=>None,
+            }).unwrap();
+            let target=(0,root.items.iter().position(|x|matches!(x,ScalarItem::Function(f) if f.name=="drive")).unwrap());
+            let id=root.structs.iter().find(|x|x.name=="Job").unwrap().id.clone();
+            let cell=|index|ObservedNominalCell {cell:Cell {declaration:decl("jobs"),indices:Box::new([index])},
+                structure:id.clone(),field:0};
+            let mut row=ProjectedStorage::default();
+            row.observe_aggregate(decl("jobs"));
+            row.observe_boolean(decl("ready"),false);
+            row.observe_scalar(decl("cursor"),&ScalarType::I32,&0.into());
+            let mut dispatch=stateful_provider::Dispatch::default();
+            let outcome=stateful_provider::run(project,calls,target,Vec::new(),&mut row,false,&mut dispatch,
+                &HashMap::new(),&[InitializationVisit::Started],false,&std::cell::Cell::new(false),|_,_,_|None,
+                |storage,cell,ty|Some((ObservedExactValue::Integer(ty.clone(),storage.observed_integer_field(cell,ty)?.into()),1)));
+            assert!(outcome.is_some());
+            assert!((0..2).all(|index|row.observed_integer_field(&cell(index),&ScalarType::I32)==Some(1)));
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
     #[ignore = "requires pinned Ferry navigation source"]
     fn pinned_ferry_selected_route_tail_publishes_actual_phone_not_adjacent_node() {
         use super::super::checker_flow::{ObservedNominalCell, ProjectedStorage, observed_f32_array::Cell, projected_f32::ExactF32};

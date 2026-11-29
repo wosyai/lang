@@ -499,8 +499,11 @@ impl FieldPopulationRank {
         read:&impl Fn(&ProjectedStorage,&super::super::checker_flow::ObservedNominalCell,&ScalarType)->Option<(ExactValue,usize)>,
         work:&mut usize,
     )->Option<u64> {
-        populations.entry(self.declaration.clone()).or_default().entry(self.field.clone())
-            .or_insert_with(||self.initial_population(storage,read,work)).as_ref()?.rank()
+        let counts=populations.entry(self.declaration.clone()).or_default().entry(self.field.clone()).or_default();
+        // A prior read may have failed before the caller initialized all
+        // cells. Cache exact populations, not the previous lack of proof.
+        if counts.is_none() {*counts=self.initial_population(storage,read,work);}
+        counts.as_ref()?.rank()
     }
 }
 
