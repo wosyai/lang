@@ -2185,6 +2185,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 }
                 let mut address = None;
                 let mut checked_release_address = None;
+                let mut indexed_release = None;
                 let mut named_release_binding = None;
                 let mut argument_points = Vec::new();
                 let signature = calls.checked_call_signatures.get(&ordinal);
@@ -2449,6 +2450,13 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             scope,
                             BTreeSet::new(),
                         );
+                        if matches!(arguments.as_slice(), [ScalarExpression::CheckedAddress { .. }])
+                            && self.proof_points.indexed_owner_borrows.contains_key(&address_point)
+                        {
+                            indexed_release = Some(super::control::IndexedOwnerRelease {
+                                address: address_point, release, call: ordinal,
+                            });
+                        }
                         if let Some(owner) = guarded_release {
                             self.proof_points.guarded_releases.insert(release, owner);
                         }
@@ -2699,6 +2707,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     }
                 }
                 let id = self.point_with_origins(call, span, scope, cast_origins.clone());
+                if let Some(release) = indexed_release {
+                    self.proof_points.indexed_owner_releases.insert(id, release);
+                }
                 if let Some(owner) = widened_borrow {
                     self.aggregate_result.widened_borrowed_extent_calls.push((id, ordinal, owner));
                 }
@@ -9389,6 +9400,20 @@ fn conflicting_loan<'a>(
     }).then_some(loan)
 }
 
+fn retire_projected_allocation_loans(
+    state: &mut ReferenceEdgeState, facts: &[ReferenceOrigin], place: &ReferencePlaceId,
+) {
+    let aliases = |origin: ReferenceOriginId| match &facts[origin.0] {
+        ReferenceOrigin::Fresh { loan, .. } | ReferenceOrigin::BorrowedFrom { loan, .. } =>
+            reference_places_overlap(&available_place_for_check(&loan.origin_place), place),
+        ReferenceOrigin::Null { .. } | ReferenceOrigin::Invalid { .. } => false,
+    };
+    for origins in state.bindings.values_mut() {
+        origins.retain(|&origin| !aliases(origin));
+    }
+    state.projected.retain(|row| !reference_places_overlap(&row.place, place) && !row.origins.iter().any(|&origin| aliases(origin)));
+}
+
 fn retire_allocation_loans(
     state: &mut ReferenceEdgeState, facts: &[ReferenceOrigin], owns: impl Fn(&ReferenceBindingId) -> bool,
 ) {
@@ -10518,6 +10543,7 @@ struct ReferenceTransferCfg<'a> {
     guarded_indexed_stores: Option<&'a HashSet<CfgPointId>>,
     guarded_runtime_moves: Option<&'a BTreeMap<CfgPointId, GuardedRuntimeMove>>,
     guarded_releases: Option<&'a BTreeMap<CfgPointId, ReferenceBindingId>>,
+    indexed_release_origins: Option<BTreeMap<CfgPointId, ReferenceOriginId>>,
     checked_binding_initializers: &'a [(CfgPointId, CfgPointId)],
     checked_shared_copy_installs: &'a [CfgPointId],
     resolved_checked_call_outputs: &'a [CfgPointId],
@@ -10564,6 +10590,10 @@ impl<'a> ReferenceTransferCfg<'a> {
             guarded_indexed_stores: proof.map(|proof| &proof.guarded_indexed_stores),
             guarded_runtime_moves: proof.map(|proof| &proof.guarded_runtime_moves).filter(|moves| !moves.is_empty()),
             guarded_releases: proof.map(|proof| &proof.guarded_releases).filter(|releases| !releases.is_empty()),
+            indexed_release_origins: proof.filter(|proof| !proof.indexed_owner_releases.is_empty()).map(|proof|
+                proof.indexed_owner_releases.values().filter_map(|release|
+                    proof.indexed_owner_borrows.get(&release.address).map(|borrow| (release.release, borrow.origin))
+                ).collect()),
             checked_binding_initializers: proof.map_or(&[], |proof| &proof.checked_binding_initializers),
             checked_shared_copy_installs: proof.map_or(&[], |proof| &proof.checked_shared_copy_installs),
             resolved_checked_call_outputs: proof.map_or(&[], |proof| &proof.resolved_checked_call_outputs),
@@ -13099,45 +13129,66 @@ fn transfer_reference_facts(
             if let CfgPointKind::Release {
                 target: ReleaseTarget::Checked { address_span, candidates, .. },
             } = &point.kind {
-                // A checked address can select the allocation through an
-                // element. LLVM frees the recorded owner backing, not the
-                // element address, so every loan of that owner must end here.
-                let owners: BTreeMap<_, _> = candidates.iter().map(|candidate|
-                    (&candidate.place.binding, &candidate.place)).collect();
-                for (&binding, &selection) in &owners {
-                    let guarded = cfg.guarded_releases.and_then(|releases| releases.get(&id)) == Some(binding)
-                        && owners.len() == 1 && selection.projections.is_empty();
-                    if guarded {
-                        if let Some(bindings) = cfg.fallible_allocation_bindings {
-                            require_available_fallible_read(bindings, &state, binding, point, false, &mut errors);
-                        }
-                    }
-                    if !guarded && !cfg.allocations.contains(binding) {
-                        errors.push(ReferenceAnalysisError::MissingContext {
-                            source_span: address_span.clone(),
-                            reason: ReferenceAnalysisErrorReason::MissingRequiredDereferenceOrigin,
-                        });
-                        continue;
-                    }
-                    let mut owner = selection.clone();
-                    owner.projections.clear();
-                    let origins = conflicting_live_loan(
-                        &liveness, &cfg.facts, &state, id, &owner, LoanAccess::Direct,
-                    );
+                let exact_child = cfg.indexed_release_origins.as_ref().and_then(|sites| sites.get(&id))
+                    .and_then(|expected| match candidates.as_slice() {
+                        [candidate] if candidate.origin == *expected
+                            && !candidate.place.projections.is_empty()
+                            && candidate.loan.origin_place == candidate.place => Some(candidate),
+                        _ => None,
+                    });
+                if let Some(candidate) = exact_child {
+                    // A checked child retirement is not a retirement of the
+                    // containing array. The later custody proof independently
+                    // requires an installed child and validates all future uses.
+                    let selected = available_place(&candidate.place);
+                    let origins = conflicting_live_loan(&liveness, &cfg.facts, &state, id, &selected, LoanAccess::Direct);
                     if !origins.is_empty() {
                         errors.push(ReferenceAnalysisError::ConflictingPlace {
                             source_span: point.source_span.clone(), origins,
                         });
                     }
-                    if !state.released.insert(binding.clone()) {
-                        errors.push(ReferenceAnalysisError::MissingContext {
-                            source_span: point.source_span.clone(),
-                            reason: ReferenceAnalysisErrorReason::MissingCheckedReferenceOrigin,
-                        });
+                    retire_projected_allocation_loans(&mut state, cfg.facts, &selected);
+                } else {
+                    // A checked address can select the allocation through an
+                    // element. LLVM frees the recorded owner backing, not the
+                    // element address, so every loan of that owner must end here.
+                    let owners: BTreeMap<_, _> = candidates.iter().map(|candidate|
+                        (&candidate.place.binding, &candidate.place)).collect();
+                    for (&binding, &selection) in &owners {
+                        let guarded = cfg.guarded_releases.and_then(|releases| releases.get(&id)) == Some(binding)
+                            && owners.len() == 1 && selection.projections.is_empty();
+                        if guarded {
+                            if let Some(bindings) = cfg.fallible_allocation_bindings {
+                                require_available_fallible_read(bindings, &state, binding, point, false, &mut errors);
+                            }
+                        }
+                        if !guarded && !cfg.allocations.contains(binding) {
+                            errors.push(ReferenceAnalysisError::MissingContext {
+                                source_span: address_span.clone(),
+                                reason: ReferenceAnalysisErrorReason::MissingRequiredDereferenceOrigin,
+                            });
+                            continue;
+                        }
+                        let mut owner = selection.clone();
+                        owner.projections.clear();
+                        let origins = conflicting_live_loan(
+                            &liveness, &cfg.facts, &state, id, &owner, LoanAccess::Direct,
+                        );
+                        if !origins.is_empty() {
+                            errors.push(ReferenceAnalysisError::ConflictingPlace {
+                                source_span: point.source_span.clone(), origins,
+                            });
+                        }
+                        if !state.released.insert(binding.clone()) {
+                            errors.push(ReferenceAnalysisError::MissingContext {
+                                source_span: point.source_span.clone(),
+                                reason: ReferenceAnalysisErrorReason::MissingCheckedReferenceOrigin,
+                            });
+                        }
                     }
-                }
-                if !owners.is_empty() {
-                    retire_allocation_loans(&mut state, &cfg.facts, |binding| owners.contains_key(binding));
+                    if !owners.is_empty() {
+                        retire_allocation_loans(&mut state, &cfg.facts, |binding| owners.contains_key(binding));
+                    }
                 }
             }
             if let CfgPointKind::Release {
@@ -19470,6 +19521,7 @@ fn derive_function_specialized_copy_policies<'a>(
                     guarded_indexed_stores: Some(&template_result.proof_points.guarded_indexed_stores),
                     guarded_runtime_moves: Some(&template_result.proof_points.guarded_runtime_moves).filter(|moves| !moves.is_empty()),
                     guarded_releases: Some(&template_result.proof_points.guarded_releases).filter(|releases| !releases.is_empty()),
+                    indexed_release_origins: None,
                     checked_binding_initializers: &template_result.proof_points.checked_binding_initializers,
                     checked_shared_copy_installs: &template_result.proof_points.checked_shared_copy_installs,
                     resolved_checked_call_outputs: &template_result.proof_points.resolved_checked_call_outputs,
@@ -20251,7 +20303,8 @@ fn build_function_reference_cfg(
             && aggregate::private_runtime_read_declaration(function);
         let sealed_indexed = (|| {
             if function.body.unsafe_context || !function.generic_parameters.is_empty()
-                || builder.proof_points.indexed_owner_accesses.is_empty()
+                || (builder.proof_points.indexed_owner_accesses.is_empty()
+                    && builder.proof_points.indexed_owner_releases.is_empty())
             { return None; }
             let mut fields = builder.proof_points.projected_array_accesses.values().map(|access| &access.field)
                 .chain(builder.proof_points.indexed_owner_installs.values().filter_map(|install|
@@ -20270,6 +20323,14 @@ fn build_function_reference_cfg(
             } else { return None; };
             Some(plan.indexed_accesses.into_values().map(|read| read.point).collect::<HashSet<_>>())
         })();
+        if sealed_indexed.is_none() {
+            for release in builder.proof_points.indexed_owner_releases.values() {
+                errors.push(ReferenceAnalysisError::MissingContext {
+                    source_span: builder.cfg.points[release.release.0].source_span.clone(),
+                    reason: ReferenceAnalysisErrorReason::UnprovedIndexedChildRelease,
+                });
+            }
+        }
         let mut rejected_runtime_reads: Vec<_> = builder.cfg.runtime_array_read_sites.keys().copied()
             .filter(|&point| builder.cfg.runtime_array_read_origin(point).is_none()
                 && !sealed_indexed.as_ref().is_some_and(|reads| reads.contains(&point))

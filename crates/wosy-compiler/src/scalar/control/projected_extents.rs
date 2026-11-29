@@ -94,6 +94,18 @@ pub(crate) struct EmittableProjectedReturn {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct EmittableIndexedOwnerRelease {
+    pub(crate) owner: ReferenceBindingId,
+    pub(crate) field: ScalarStructFieldId,
+    pub(crate) element: ScalarType,
+    pub(crate) row: IndexedOwnerRow,
+    pub(crate) address: usize,
+    pub(crate) place: usize,
+    pub(crate) selector: usize,
+    pub(crate) mode: crate::scalar::ScalarReferenceMutability,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct EmittableIndexedOwnerBorrow {
     pub(crate) owner: ReferenceBindingId,
     pub(crate) field: ScalarStructFieldId,
@@ -139,6 +151,8 @@ pub(crate) type ProjectedFieldLane = (ReferenceBindingId, ScalarStructFieldId);
 #[derive(Clone, Debug)]
 pub(crate) struct ClosedProjectedOwner {
     pub(crate) bindings: HashMap<(usize, usize, usize), Vec<EmittableProjectedBindingEvent>>,
+    pub(crate) indexed_release_points: BTreeSet<CfgPointId>,
+    pub(crate) indexed_releases: HashMap<usize, EmittableIndexedOwnerRelease>,
     pub(crate) indexed_borrows: HashMap<usize, EmittableIndexedOwnerBorrow>,
     pub(crate) indexed_accesses: HashMap<usize, EmittableIndexedOwnerAccess>,
     pub(crate) indexed_installs: HashMap<usize, EmittableIndexedOwnerInstall>,
@@ -507,13 +521,14 @@ impl<'a> ProjectedExtents<'a> {
         self.closed_owners_with_return(lanes, HashMap::new(), None, Some((output.id, exit.id)), scalar_calls)
     }
 
-    fn indexed_loans(&self) -> Option<IndexedLoans> {
+    fn indexed_loans(&self, consumed: &BTreeSet<CfgPointId>) -> Option<IndexedLoans> {
         use CfgPointKind as K;
         let mut loans = IndexedLoans::default();
         let mut origins = HashMap::new();
         let mut handles = BTreeSet::new();
         let mut used_holders = BTreeSet::new();
         for (&issue, receipt) in &self.facts.indexed_owner_borrows {
+            if consumed.contains(&issue) { continue; }
             let point = self.cfg.points.get(issue.0)?;
             let [bind] = point.successors.as_slice() else { return None; };
             let K::Borrow { place, loan } = &point.kind else { return None; };
@@ -641,7 +656,34 @@ impl<'a> ProjectedExtents<'a> {
                 && loan.mode == crate::scalar::ScalarReferenceMutability::Mutable,
             _ => false,
         }) { return None; }
-        let indexed_loans = self.indexed_loans()?;
+        let mut index_release_at = BTreeMap::new();
+        let mut indexed_releases = HashMap::new();
+        let mut consumed = BTreeSet::new();
+        for (&invocation, event) in &self.facts.indexed_owner_releases {
+            let issued = self.cfg.points.get(event.address.0)?;
+            let receipt = self.facts.indexed_owner_borrows.get(&event.address)?;
+            let K::Borrow { place, loan } = &issued.kind else { return None; };
+            let retirement = self.cfg.points.get(event.release.0)?;
+            let K::Release { target: crate::scalar::ReleaseTarget::Checked { address_point, candidates, .. } } =
+                &retirement.kind else { return None; };
+            if !matches!(candidates.as_slice(), [candidate]
+                    if candidate.origin == receipt.origin && candidate.place == *place && candidate.loan == *loan)
+                || issued.successors.as_slice() != [event.release] || retirement.successors.as_slice() != [invocation]
+                || *address_point != event.address
+                || !matches!(&self.cfg.points.get(invocation.0)?.kind,
+                    K::Call { target: crate::scalar::ResolvedCallTarget::Core(crate::scalar::CoreOperationId::Free),
+                        argument_points, output: 0, .. } if argument_points.as_slice() == [event.address])
+                || !consumed.insert(event.address) || !typed_effects.insert(event.address)
+                || !typed_effects.insert(event.release) || !typed_effects.insert(invocation)
+                || index_release_at.insert(event.release, event.call.0).is_some()
+                || indexed_releases.insert(event.call.0, EmittableIndexedOwnerRelease {
+                    owner: receipt.owner.clone(), field: receipt.field.clone(), element: receipt.element.clone(),
+                    row: receipt.row.clone(), address: receipt.address.0, place: receipt.issuance.0,
+                    selector: receipt.selector.0, mode: receipt.mode,
+                }).is_some()
+            { return None; }
+        }
+        let indexed_loans = self.indexed_loans(&consumed)?;
         for &issue in indexed_loans.issuances.keys() {
             if !typed_effects.insert(issue) { return None; }
         }
@@ -721,7 +763,7 @@ impl<'a> ProjectedExtents<'a> {
         roots.sort_unstable();
         let transitions = self.closed_lineage(roots, &neutral, &mut crossed_births, &mut crossed_detaches)?;
         let (retirements, indexed_replacements, detached_releases, vacant_releases) =
-            self.verify_closed_owner_flow(&transitions, exit, &releases, &indexed_plain_releases, &borrows, &indexed_loans, returning.as_ref())?;
+            self.verify_closed_owner_flow(&transitions, exit, &releases, &indexed_plain_releases, &borrows, &indexed_loans, (&index_release_at, &indexed_releases), returning.as_ref())?;
         for (&point, receipt) in &self.facts.indexed_owner_installs {
             indexed_installs.get_mut(&receipt.receiver.0)?.replaced = *indexed_replacements.get(&point)?;
         }
@@ -864,7 +906,7 @@ impl<'a> ProjectedExtents<'a> {
                 K::ReturnOutput { .. } if returning.as_ref().is_some_and(|result| result.output == point.id) => {},
                 K::ReturnOutput { .. } if plain_scalar_tail.is_some_and(|(output, _)| output == point.id) => {},
                 K::Return if (returning.is_some() || plain_scalar_tail.is_some()) && point.successors.is_empty() => {},
-                K::Call { .. } | K::Borrow { .. } | K::AssignThrough { .. } if typed_effects.contains(&point.id) => {},
+                K::Call { .. } | K::Borrow { .. } | K::Release { .. } | K::AssignThrough { .. } if typed_effects.contains(&point.id) => {},
                 K::Call { .. } | K::AssignThrough { .. } | K::MoveThrough { .. }
                 | K::DeferredMoveThrough { .. } | K::DeferredArrayElement { .. }
                 | K::DeferredMove { .. } | K::Borrow { .. } | K::ReborrowThrough { .. }
@@ -874,7 +916,8 @@ impl<'a> ProjectedExtents<'a> {
                 _ => {}
             }
         }
-        Some(ClosedProjectedOwner { bindings, indexed_installs, indexed_borrows: indexed_loans.borrows,
+        Some(ClosedProjectedOwner { bindings, indexed_installs, indexed_releases,
+            indexed_release_points: index_release_at.into_keys().collect(), indexed_borrows: indexed_loans.borrows,
             indexed_accesses: indexed_loans.reads, replacements, accesses, borrows,
             elements: lanes.clone(), releases, returning, recover_standard_origin, indexed_plain_releases, detached_releases, vacant_releases })
     }
@@ -885,6 +928,7 @@ impl<'a> ProjectedExtents<'a> {
         indexed_plain_releases: &'b BTreeMap<ReferenceBindingId, ScalarType>,
         borrows: &'b HashMap<usize, EmittableProjectedBorrow>,
         indexed_loans: &'b IndexedLoans,
+        indexed_releases: (&'b BTreeMap<CfgPointId, usize>, &'b HashMap<usize, EmittableIndexedOwnerRelease>),
         returning: Option<&'b EmittableProjectedReturn>,
     ) -> Option<(BTreeMap<CfgPointId, bool>, BTreeMap<CfgPointId, bool>, BTreeMap<ProjectedFieldLane, ReferenceBindingId>,
         BTreeSet<ProjectedFieldLane>)> {
@@ -1008,6 +1052,17 @@ impl<'a> ProjectedExtents<'a> {
                         retirements.insert(point.id, retire);
                     }
                 }
+            }
+            if let Some(&call) = indexed_releases.0.get(&point.id) {
+                let release = indexed_releases.1.get(&call)?;
+                if !live.pending.is_empty() || !live.owners.contains(&(&release.owner, None))
+                    || live.indexed_loans.iter().any(|issue| {
+                        let active = &indexed_loans.borrows[&indexed_loans.issuances[issue]];
+                        active.owner == release.owner && active.field == release.field && !active.row.known_distinct(&release.row)
+                    })
+                    || !live.children.get_mut(&release.owner).and_then(|fields| fields.get_mut(&release.field))
+                        .is_some_and(|rows| rows.remove(&release.row))
+                { return None; }
             }
             if let Some(&address) = indexed_loans.issuances.get(&point.id) {
                 let loan = indexed_loans.borrows.get(&address)?;

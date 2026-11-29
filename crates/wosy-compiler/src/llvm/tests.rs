@@ -22933,3 +22933,63 @@ define i64 @wosy_deep_bypass(i64 %head, i64 %tail) {{
         }
     }
 }
+
+#[test]
+fn projected_owner_explicitly_retires_only_the_checked_child_and_can_reinitialize_it() {
+    let text = "%%start
+struct Row { u64 marker; u64[] child; }
+u64(u64,u64,u64,u64,u64) run = fn(count,extent,sibling_len,new_len,index) {
+    Row[count] rows;
+    u64[extent] nested;
+    rows[0].child = nested;
+    u64[sibling_len] sibling;
+    rows[1].child = sibling;
+    *(u64[]) retained = &rows[1].child;
+    unsafe { core.free(&rows[0].child); };
+    u64[new_len] another;
+    rows[0].child = another;
+    (*retained)[index]
+};
+run(3,5,7,9,6);
+%%end";
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let source = SourceIdentity::new("project".into(), "package".into(), "src/projected-explicit-child-release.w".into(), "r1".into());
+        let prepare = |text: &str| {
+            let parsed = parse_source(source.clone(), text.to_owned(), &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            crate::prepare_scalar_project_with_access(
+                vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+                vec![source.clone()], ScalarPreparationInputs { target_layout: layout },
+                Some(wosy_stdlib_source::CheckedAccessComponent::linked()))
+        };
+        let prepared = prepare(text).unwrap_or_else(|failure| panic!("{:?}", failure.into_ordered_diagnostics()));
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        let ir = emit_scalar_build_project_llvm(&build).unwrap().to_text();
+        let run = project_function_name(&source, "run");
+        let caller = self_tail_test_body(&ir, "i64", &run);
+        assert_eq!(caller.matches("call ptr @__wosy_core_alloc").count(), 4, "{caller}");
+        assert_eq!(caller.matches("call void @__wosy_core_free").count(), 4, "{caller}");
+        for invalid in [
+            text.replace("unsafe { core.free(&rows[0].child); };",
+                "unsafe { core.free(&rows[0].child); core.free(&rows[0].child); };"),
+            text.replace("retained = &rows[1].child", "retained = &rows[0].child"),
+        ] {
+            let errors = match prepare(&invalid) {
+                Ok(prepared) => analyze_scalar_build(&prepared).diagnostics().to_vec(),
+                Err(failure) => failure.into_ordered_diagnostics(),
+            };
+            assert!(errors.iter().any(|error| error.code == "B0003"), "{errors:?}");
+        }
+        if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
+            let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+            let adapter = format!(r#"
+define i64 @wosy_indexed_child_release(i64 %rows, i64 %a, i64 %b, i64 %c, i64 %i) {{
+    %value = call i64 @{run}(i64 %rows, i64 %a, i64 %b, i64 %c, i64 %i)
+    ret i64 %value
+}}
+"#);
+            write_projected_owner_qualification(out, target, "projected-child-release", &ir, &adapter);
+        }
+    }
+}

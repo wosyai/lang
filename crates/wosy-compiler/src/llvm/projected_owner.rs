@@ -138,6 +138,7 @@ pub(super) struct ProjectedOwnerEmitter<'ctx> {
     vacant: BTreeSet<(ReferenceBindingId, ScalarStructFieldId)>,
     fields: BTreeMap<(ReferenceBindingId, ScalarStructFieldId), ProjectedPairSlot<'ctx>>,
     bindings: BTreeSet<(usize, usize, usize)>,
+    indexed_releases: BTreeSet<usize>,
     indexed_accesses: BTreeSet<usize>,
     indexed_borrows: BTreeSet<usize>,
     indexed_installs: BTreeSet<usize>,
@@ -155,13 +156,14 @@ impl<'ctx> ProjectedOwnerEmitter<'ctx> {
             Some((*rhs, (field.clone(), source.clone())))
         }).collect();
         Self { plan, literal_members, generated: BTreeMap::new(), children: BTreeMap::new(), vacant: BTreeSet::new(), fields: BTreeMap::new(), bindings: BTreeSet::new(),
-            indexed_accesses: BTreeSet::new(), indexed_borrows: BTreeSet::new(), indexed_installs: BTreeSet::new(), replacements: BTreeSet::new(), accesses: BTreeSet::new(), borrows: BTreeSet::new(), released: false, returned: false }
+            indexed_releases: BTreeSet::new(), indexed_accesses: BTreeSet::new(), indexed_borrows: BTreeSet::new(), indexed_installs: BTreeSet::new(), replacements: BTreeSet::new(), accesses: BTreeSet::new(), borrows: BTreeSet::new(), released: false, returned: false }
     }
 
     pub(super) fn finish(self) -> Result<(), String> {
         if !self.released || self.returned != self.plan.returning.is_some() || !self.generated.is_empty() || !self.fields.is_empty() || !self.vacant.is_empty()
             || self.bindings.len() != self.plan.bindings.len()
             || !self.children.is_empty() || self.indexed_installs.len() != self.plan.indexed_installs.len()
+            || self.indexed_releases.len() != self.plan.indexed_releases.len()
             || self.indexed_accesses.len() != self.plan.indexed_accesses.len()
             || self.indexed_borrows.len() != self.plan.indexed_borrows.len()
             || self.replacements.len() != self.plan.replacements.len()
@@ -552,6 +554,46 @@ pub(super) fn install_indexed_owner<'ctx>(
         (None, false) => {},
         _ => return Err("indexed replacement disagrees with the checked predecessor".into()),
     }
+    state.projected_owner = Some(frame);
+    Ok(true)
+}
+
+pub(super) fn release_indexed_child<'ctx>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, '_>, expression: &ScalarExpression,
+) -> Result<bool, String> {
+    let Some(frame) = state.projected_owner.as_ref() else { return Ok(false); };
+    let Some(nodes) = state.body_call_nodes else { return Ok(false); };
+    let Some(ordinal) = nodes.expression_ordinal(expression) else { return Ok(false); };
+    let Some(release) = frame.plan.indexed_releases.get(&ordinal).cloned() else { return Ok(false); };
+    let ScalarExpression::Call { arguments, span, .. } = expression else {
+        return Err("indexed child release lost its exact core invocation".into());
+    };
+    let [address @ ScalarExpression::CheckedAddress {
+        place: place @ crate::ScalarPlace::Field { base, field: ScalarFieldReference::Resolved(field), .. },
+        mutability, ..
+    }] = arguments.as_slice() else { return Err("indexed child release lost its exact checked field".into()); };
+    let crate::ScalarPlace::Index { base, index, .. } = base.as_ref()
+        else { return Err("indexed child release lost its exact row".into()); };
+    if !matches!(nodes.target(expression)?, crate::scalar::ResolvedCallTarget::Core(CoreOperationId::Free))
+        || !matches!(state.invalidations.get(&(span.start, span.end)),
+            Some((CoreOperationId::Free, candidates, crate::scalar::InvalidationInputs::Free)) if candidates.len() == 1)
+        || nodes.expression_ordinal(address) != Some(release.address)
+        || nodes.place_ordinal(place) != Some(release.place)
+        || *field != release.field || *mutability != release.mode
+        || nodes.expression_ordinal(index) != Some(release.selector)
+        || !matches_indexed_row(nodes, index, &release.row)
+        || !matches!(nodes.named_place_root(base), Some(crate::scalar::control::NamedPlaceRootIdentity::Lexical(owner))
+            if owner == &release.owner)
+    { return Err("indexed child release does not match its checked occurrence".into()); }
+    let mut frame = state.projected_owner.take().expect("prepared indexed child release");
+    if !frame.indexed_releases.insert(ordinal) { return Err("duplicate indexed child release".into()); }
+    let pair = frame.children.get_mut(&release.owner)
+        .and_then(|children| children.remove(&(release.row, release.field)))
+        .ok_or("indexed child release lacks an active backing")?;
+    if !pair.matches(state.target_layout, &release.element) {
+        return Err("indexed child release lost its allocation domain".into());
+    }
+    release_pair(context, state, pair)?;
     state.projected_owner = Some(frame);
     Ok(true)
 }

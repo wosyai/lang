@@ -492,6 +492,9 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
                 return super::memory::emit_array_len(context, state, expression, arguments,
                     Some(ProjectCallScope { module, modules }));
             }
+            if super::projected_owner::release_indexed_child(context, state, expression)? {
+                return Ok(EmitValue::Unit);
+            }
             if uses_invalidation_event(state, &selected, *span)? {
                 return emit_core_invalidation(
                     context,

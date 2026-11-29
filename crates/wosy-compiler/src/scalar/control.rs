@@ -71,6 +71,7 @@ pub(crate) struct CallablePointFacts {
     pub(super) projected_array_inputs: HashMap<super::CfgPointId, Vec<ProjectedArrayInput>>,
     pub(super) detached_projected_arrays: HashMap<super::ReferenceBindingId, (super::ReferenceBindingId, ScalarStructFieldId)>,
     pub(super) projected_array_accesses: HashMap<super::CfgPointId, ProjectedArrayAccess>,
+    pub(super) indexed_owner_releases: HashMap<super::CfgPointId, IndexedOwnerRelease>,
     pub(super) indexed_owner_accesses: HashMap<super::CfgPointId, IndexedOwnerAccess>,
     pub(super) indexed_owner_origins: HashSet<super::ReferenceOriginId>,
     pub(super) indexed_owner_borrows: HashMap<super::CfgPointId, IndexedOwnerBorrow>,
@@ -295,6 +296,12 @@ impl IndexedOwnerRow {
     pub(super) fn known_distinct(&self, other: &Self) -> bool {
         matches!((self, other), (Self::Literal(a), Self::Literal(b)) if a != b)
     }
+}
+
+pub(super) struct IndexedOwnerRelease {
+    pub(super) address: super::CfgPointId,
+    pub(super) release: super::CfgPointId,
+    pub(super) call: OccurrenceOrdinal,
 }
 
 #[derive(Clone, Debug)]

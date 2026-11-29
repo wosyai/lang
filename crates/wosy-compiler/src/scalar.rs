@@ -949,6 +949,7 @@ pub enum ReferenceAnalysisErrorReason {
     UnprovedCheckedArrayIndex,
     MissingDereferencedArrayExtent,
     MissingDereferencedArrayWriteExtent,
+    UnprovedIndexedChildRelease,
     MoveFromArrayElement,
     MovedPlace,
 }
@@ -976,6 +977,7 @@ impl ReferenceAnalysisErrorReason {
             Self::UnprovedCheckedArrayIndex => "checked projected borrow requires a proved in-range index",
             Self::MissingDereferencedArrayExtent => "checked runtime array indexing requires the extent of the dereferenced backing",
             Self::MissingDereferencedArrayWriteExtent => "checked runtime array write requires the extent of the dereferenced backing",
+            Self::UnprovedIndexedChildRelease => "indexed child release must identify one live backing with no remaining borrow",
             Self::MoveFromArrayElement => "array elements cannot be moved individually",
             Self::MovedPlace => "read or move of unavailable place",
         }
