@@ -200,7 +200,7 @@ try {
     [void](Invoke-Stage VerifyWorkingFiles $git @('diff','--exit-code') 15 -WorkingDirectory $source)
     if (Invoke-Stage VerifyNoUnknownFiles $git @('ls-files','--others','--exclude-standard') 15 -WorkingDirectory $source) { throw 'Unexpected untracked source files' }
     $previous=@{}
-    foreach($key in @('PATH','LLVM_SYS_181_PREFIX','CARGO_TARGET_DIR','CARGO_NET_OFFLINE','GIT_ALLOW_PROTOCOL')) {
+    foreach($key in @('PATH','LLVM_SYS_181_PREFIX','CARGO_TARGET_DIR','CARGO_NET_OFFLINE','GIT_ALLOW_PROTOCOL','PSModulePath')) {
         $previous[$key]=[Environment]::GetEnvironmentVariable($key,'Process')
     }
     try {
@@ -209,6 +209,13 @@ try {
         $env:CARGO_TARGET_DIR=Join-Path $root 'wosy-target'
         $env:CARGO_NET_OFFLINE='true'
         $env:GIT_ALLOW_PROTOCOL='file'
+        # A child Windows PowerShell must find its native built-in modules,
+        # not the inherited PowerShell 7 module search path.
+        $ps51Modules=Join-Path (Split-Path -Parent $ps51) 'Modules'
+        if (!(Test-Path -LiteralPath $ps51Modules -PathType Container)) { throw 'Windows PowerShell system modules are missing' }
+        $env:PSModulePath=$ps51Modules
+        [void](Invoke-Stage VerifyNativePowerShellUtility $ps51 @('-NoProfile','-NonInteractive','-Command','Import-Module Microsoft.PowerShell.Utility -ErrorAction Stop; Get-Command Get-FileHash, Start-Process -ErrorAction Stop | Out-Null') 30)
+        [Environment]::SetEnvironmentVariable('PSModulePath',$previous['PSModulePath'],'Process')
         $buildArgs=@('build','--release','--offline','--locked','-p','wosy-cli','--jobs','2')
         $builtCli=Join-Path $env:CARGO_TARGET_DIR 'release/wosy.exe'
         $defaultCli=Join-Path $root 'wosy-default.exe'
@@ -222,6 +229,7 @@ try {
         if ($defaultSha -eq $privateSha) { throw 'Private/default executables unexpectedly identical' }
         Mark "PASS linked Wosy exact tree=$tree default_sha=$defaultSha private_sha=$privateSha"
         [Environment]::SetEnvironmentVariable('GIT_ALLOW_PROTOCOL',$previous['GIT_ALLOW_PROTOCOL'],'Process')
+        $env:PSModulePath=$ps51Modules
         $qa=Invoke-Stage ExactPinnedGitFixture $ps51 @('-NoProfile','-File',$recipe,'-QualifiedExe',$privateCli,'-DefaultExe',$defaultCli,'-QualifiedSha',$privateSha,'-DefaultSha',$defaultSha,'-GitExe',$git) 180
         Mark $qa
         if (!$qa.Contains('Windows private reviewed HTTPS exact add/sync/build/run and offline no-op PASS')) { throw 'Qualification receipt missing' }
