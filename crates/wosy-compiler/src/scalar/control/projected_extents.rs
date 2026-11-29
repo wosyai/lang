@@ -1812,18 +1812,34 @@ impl<'a> ProjectedExtents<'a> {
                                 }
                                 let prior = existing.nested.get(left);
                                 let next = flow.nested.get(right);
-                                match (prior, next) {
-                                    (Some(prior), Some(next)) if prior.keys().eq(next.keys()) => {
-                                        for ((row, field), a) in prior {
-                                            let b = next.get(&(*row, *field))?;
-                                            if a != b && !branch_children.contains_key(&(left.clone(), (*row).clone(), (*field).clone()))
-                                                && !branch_children.contains_key(&(right.clone(), (*row).clone(), (*field).clone()))
+                                let keys: BTreeSet<_> = prior.into_iter().flat_map(|map| map.keys())
+                                    .chain(next.into_iter().flat_map(|map| map.keys())).copied().collect();
+                                for (row, field) in keys {
+                                    let a = prior.and_then(|edges| edges.get(&(row, field)));
+                                    let b = next.and_then(|edges| edges.get(&(row, field)));
+                                    match (a, b) {
+                                        (Some(a), Some(b)) => {
+                                            if a != b && !branch_children.contains_key(&(left.clone(), row.clone(), field.clone()))
+                                                && !branch_children.contains_key(&(right.clone(), row.clone(), field.clone()))
                                             { return None; }
                                             work.push((*a, *b));
                                         }
+                                        (Some(_), None) => {
+                                            if !branch_children.contains_key(&(left.clone(), row.clone(), field.clone()))
+                                                || flow.children.get(right).and_then(|fields| fields.get(field))
+                                                    .and_then(|rows| rows.get(row)).is_some_and(|presence|
+                                                        *presence != IndexedChildPresence::Released)
+                                            { return None; }
+                                        }
+                                        (None, Some(_)) => {
+                                            if !branch_children.contains_key(&(right.clone(), row.clone(), field.clone()))
+                                                || existing.children.get(left).and_then(|fields| fields.get(field))
+                                                    .and_then(|rows| rows.get(row)).is_some_and(|presence|
+                                                        *presence != IndexedChildPresence::Released)
+                                            { return None; }
+                                        }
+                                        (None, None) => return None,
                                     }
-                                    (None, None) => {}
-                                    _ => return None,
                                 }
                             }
                             let normalize = |root| replacements.get(root).copied().unwrap_or(root);
@@ -1845,14 +1861,27 @@ impl<'a> ProjectedExtents<'a> {
                                 if rewritten.insert(normalize(owner), contents).is_some() { return None; }
                             }
                             flow.children = rewritten;
-                            let mut nested = BTreeMap::new();
+                            let mut nested = NestedRoots::new();
                             for (owner, contents) in std::mem::take(&mut flow.nested) {
                                 if nested.insert(normalize(owner), contents.into_iter()
                                     .map(|(key, root)| (key, normalize(root))).collect()).is_some()
                                 { return None; }
                             }
-                            flow.nested = nested;
-                            flow.nested_owners = std::mem::take(&mut flow.nested_owners).into_iter().map(normalize).collect();
+                            // The unmatched edges carry potential inventories
+                            // only. The ordinary row join below installs exact
+                            // presence flags for them and for their absent
+                            // descendants; it grants no late read authority.
+                            for (owner, contents) in nested {
+                                let branches = existing.nested.entry(owner).or_default();
+                                for (key, root) in contents {
+                                    if branches.insert(key, root).is_some_and(|prior| prior != root) { return None; }
+                                }
+                            }
+                            flow.nested = existing.nested.clone();
+                            for owner in std::mem::take(&mut flow.nested_owners) {
+                                existing.nested_owners.insert(normalize(owner));
+                            }
+                            flow.nested_owners = existing.nested_owners.clone();
                         }
                         let incoming_children = std::mem::take(&mut flow.children);
                         let mut combined = std::mem::take(&mut existing.children);

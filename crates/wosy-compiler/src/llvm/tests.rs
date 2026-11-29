@@ -23815,18 +23815,37 @@ run(3,5,7,4);
         assert!(diagnostics.iter().any(|error| error.code == "B0003"), "{diagnostics:?}");
         let guarded_cleanup = missing_on_right.replace("    *(u64[]) observed = &upper[0].lower[0].payload;
     (*observed)[index]", "    index");
-        for (program, suffix, different_rows) in [(text, "indexed-selected-tree", false),
-            (guarded_cleanup.as_str(), "indexed-selected-tree-different-rows", true)] {
+        let deep_optional = guarded_cleanup.replace("struct Top { u64 mark; Bottom[] lower; }",
+            "struct Middle { u64 mark; Bottom[] lower; } struct Top { u64 mark; Middle[] lower; }")
+            .replace("Bottom[rows] left;
+        u64[count] payload;
+        left[0].payload = payload;",
+                "Middle[rows] left; Bottom[rows+2] body; u64[count] payload; body[0].payload = payload; left[0].lower = body;")
+            .replace("Bottom[rows + 1] right;
+        u64[count + 2] payload;
+        right[1].payload = payload;",
+                "Middle[rows+1] right; Bottom[rows+3] body; u64[count+2] payload; body[0].payload = payload; right[1].lower = body;");
+        let missing_deep = deep_optional.replace("    index
+};", "    *(u64[]) missing = &upper[0].lower[0].lower[0].payload; (*missing)[index]
+};");
+        let diagnostics = match prepare(&missing_deep) {
+            Ok(prepared) => analyze_scalar_build(&prepared).diagnostics().to_vec(),
+            Err(failure) => failure.into_ordered_diagnostics(),
+        };
+        assert!(diagnostics.iter().any(|error| error.code == "B0003"), "{diagnostics:?}");
+        for (program, suffix, allocations, frees, stores, flags) in [(text, "indexed-selected-tree", 5, 3, 4, 0),
+            (guarded_cleanup.as_str(), "indexed-selected-tree-different-rows", 5, 4, 6, 2),
+            (deep_optional.as_str(), "indexed-selected-tree-deep-optional", 7, 6, 10, 4)] {
             let prepared = prepare(program).unwrap_or_else(|failure| panic!("{:?}", failure.into_ordered_diagnostics()));
             let build = analyze_scalar_build(&prepared);
             assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
             let ir = emit_scalar_build_project_llvm(&build).unwrap_or_else(|error| panic!("{error}")).to_text();
             let run = project_function_name(&source, "run");
             let caller = self_tail_test_body(&ir, "i64", &run);
-            assert_eq!(caller.matches("call ptr @__wosy_core_alloc").count(), 5, "{caller}");
-            assert_eq!(caller.matches("call void @__wosy_core_free").count(), if different_rows { 4 } else { 3 }, "{caller}");
-            assert_eq!(caller.matches("store { ptr, i64 }").count(), if different_rows { 6 } else { 4 }, "{caller}");
-            assert_eq!(caller.matches("load i1, ptr %indexed_child_present").count(), if different_rows { 2 } else { 0 }, "{caller}");
+            assert_eq!(caller.matches("call ptr @__wosy_core_alloc").count(), allocations, "{caller}");
+            assert_eq!(caller.matches("call void @__wosy_core_free").count(), frees, "{caller}");
+            assert_eq!(caller.matches("store { ptr, i64 }").count(), stores, "{caller}");
+            assert_eq!(caller.matches("load i1, ptr %indexed_child_present").count(), flags, "{caller}");
             if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
                 let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
                 let adapter = format!(r#"
