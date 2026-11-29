@@ -56,7 +56,8 @@ enum Wire {
 struct WirePlan {
     nodes: Vec<Wire>,
     root: usize,
-    bound: u32,
+    bound: u64,
+    minimum: u64,
 }
 
 // Typed offsets and array strides come from the ordinary compiler layout.
@@ -67,7 +68,7 @@ fn wire(
 ) -> Result<WirePlan, String> {
     enum Task<'a> { Enter(&'a ScalarType), Struct(&'a ScalarStruct), Array(u64) }
     #[derive(Clone, Copy)]
-    struct Row { id: usize, bound: u32, allocation: u64 }
+    struct Row { id: usize, bound: u64, minimum: u64, allocation: u64 }
     enum Visit { Active, Done(Row) }
 
     let overflow = || "comptime stdout shape exceeds its WASI representation".to_owned();
@@ -80,11 +81,11 @@ fn wire(
     let mut rows: Vec<Row> = Vec::new();
     let mut nodes = Vec::new();
     while let Some(task) = tasks.pop() {
-        let (node, bound, size, done) = match task {
+        let (node, bound, minimum, size, done) = match task {
             Task::Enter(kind) => match kind {
-                ScalarType::Bool => (Wire::Bool, 5, allocation(kind)?, None),
-                ScalarType::I32 => (Wire::Int { signed: true }, 11, allocation(kind)?, None),
-                ScalarType::U32 => (Wire::Int { signed: false }, 10, allocation(kind)?, None),
+                ScalarType::Bool => (Wire::Bool, 5, 4, allocation(kind)?, None),
+                ScalarType::I32 => (Wire::Int { signed: true }, 11, 1, allocation(kind)?, None),
+                ScalarType::U32 => (Wire::Int { signed: false }, 10, 1, allocation(kind)?, None),
                 ScalarType::Struct(id) => {
                     match memo.get(id) {
                         Some(Visit::Active) => return Err("cyclic comptime result layout".into()),
@@ -92,9 +93,8 @@ fn wire(
                         None => {}
                     }
                     if let Some([data, length]) = output.text_fields.get(id) {
-                        let maximum = output.max_text_bytes.checked_mul(6).and_then(|n| n.checked_add(2))
-                            .ok_or_else(overflow)?;
-                        (Wire::Utf8 { data: offset(data)?, length: offset(length)? }, maximum, allocation(kind)?, Some(id))
+                        let maximum = u64::from(output.max_text_bytes) * 6 + 2;
+                        (Wire::Utf8 { data: offset(data)?, length: offset(length)? }, maximum, 2, allocation(kind)?, Some(id))
                     } else {
                         let structure = *structs.get(id).ok_or("missing comptime result type")?;
                         memo.insert(id, Visit::Active);
@@ -113,34 +113,36 @@ fn wire(
             Task::Struct(structure) => {
                 let start = rows.len() - structure.fields.len();
                 let mut fields = Vec::with_capacity(structure.fields.len());
-                let mut bound = 2u32;
+                let mut bound = 2u64;
+                let mut minimum = 2u64;
                 for (field, child) in structure.fields.iter().zip(rows.drain(start..)) {
-                    bound = bound.checked_add(child.bound)
-                        .and_then(|n| n.checked_add(u32::from(!fields.is_empty()))).ok_or_else(overflow)?;
+                    let delimiter = u64::from(!fields.is_empty());
+                    bound = bound.saturating_add(child.bound).saturating_add(delimiter);
+                    minimum = minimum.saturating_add(child.minimum).saturating_add(delimiter);
                     fields.push((offset(&field.id)?, child.id));
                 }
                 let size = layouts.aggregate(&structure.id).and_then(|structure| structure.layout.as_ref())
                     .map(|layout| layout.size).ok_or("missing comptime result allocation layout")?;
-                (Wire::Struct(fields), bound, size, Some(&structure.id))
+                (Wire::Struct(fields), bound, minimum, size, Some(&structure.id))
             }
             Task::Array(length) => {
                 let child = rows.pop().expect("array element row is complete");
                 let count = u32::try_from(length).map_err(|_| overflow())?;
                 let stride = u32::try_from(child.allocation).map_err(|_| overflow())?;
                 let size = u64::from(stride.checked_mul(count).ok_or_else(overflow)?);
-                let bound = child.bound.checked_mul(count)
-                    .and_then(|n| n.checked_add(count.saturating_sub(1)))
-                    .and_then(|n| n.checked_add(2)).ok_or_else(overflow)?;
-                (Wire::Fixed { count, stride, element: child.id }, bound, size, None)
+                let delimiters = u64::from(count.saturating_sub(1)) + 2;
+                let bound = child.bound.saturating_mul(u64::from(count)).saturating_add(delimiters);
+                let minimum = child.minimum.saturating_mul(u64::from(count)).saturating_add(delimiters);
+                (Wire::Fixed { count, stride, element: child.id }, bound, minimum, size, None)
             }
         };
-        let row = Row { id: nodes.len(), bound, allocation: size };
+        let row = Row { id: nodes.len(), bound, minimum, allocation: size };
         if let Some(id) = done { memo.insert(id, Visit::Done(row)); }
         nodes.push(node);
         rows.push(row);
     }
     let [row] = rows.as_slice() else { unreachable!("one completed wire root"); };
-    Ok(WirePlan { nodes, root: row.id, bound: row.bound })
+    Ok(WirePlan { nodes, root: row.id, bound: row.bound, minimum: row.minimum })
 }
 
 pub(super) fn emit<'ctx>(
@@ -165,8 +167,18 @@ pub(super) fn emit<'ctx>(
         return Err("comptime stdout bridge does not support this ordinary return ABI".into());
     }
     let wire = wire(output.ty, layouts, structs, output)?;
-    let bound = wire.bound.checked_add(1).ok_or("comptime stdout line exceeds its WASI representation")?;
-    if (bound as usize) > output.max_stdout { return Err("comptime stdout shape exceeds the selected byte budget".into()); }
+    let bound = wire.bound.saturating_add(1);
+    let capacity = bound.min(u64::try_from(output.max_stdout).unwrap_or(u64::MAX)).min(u64::from(u32::MAX)) as u32;
+    if wire.minimum.saturating_add(1) > u64::from(capacity) {
+        return Err("comptime stdout shape exceeds the selected byte budget".into());
+    }
+    // Static maximum is useful to skip redundant guards, not to reject
+    // an actual valid value. A real overflow traps before any stdout.
+    let guarded = (bound > u64::from(capacity)).then(|| {
+        let trap = module.get_function("llvm.trap").unwrap_or_else(||
+            module.add_function("llvm.trap", context.void_type().fn_type(&[], false), None));
+        (capacity, trap)
+    });
 
     let ptr = context.ptr_type(inkwell::AddressSpace::default());
     let byte = context.i8_type();
@@ -177,7 +189,7 @@ pub(super) fn emit<'ctx>(
     let [number, buffer, cursor] = decimal.get_params()[..] else { unreachable!("compiler-defined decimal signature"); };
     let (n, buffer, cursor) = (number.into_int_value(), buffer.into_pointer_value(), cursor.into_pointer_value());
     builder.position_at_end(context.append_basic_block(decimal, "entry"));
-    let digits = Encoder { context, builder: &builder, function: decimal, decimal, quote: None, buffer, cursor };
+    let digits = Encoder { context, builder: &builder, function: decimal, decimal, quote: None, buffer, cursor, guarded };
     let ten = word.const_int(10, false);
     let quotient = ir!(builder.build_int_unsigned_div(n, ten, "quotient"));
     let more = ir!(builder.build_int_compare(IntPredicate::NE, quotient, word.const_zero(), "more"));
@@ -190,7 +202,7 @@ pub(super) fn emit<'ctx>(
     digits.put(ir!(builder.build_int_truncate(ascii, byte, "digit")))?;
     ir!(builder.build_return(None));
     let quote = (!output.text_fields.is_empty()).then(||
-        define_quoted_text(context, module, &builder, decimal)).transpose()?;
+        define_quoted_text(context, module, &builder, decimal, guarded)).transpose()?;
 
     builder.position_at_end(context.append_basic_block(main, "entry"));
     let result = ir!(builder.build_call(evaluate, &[], "comptime.value"))
@@ -199,8 +211,8 @@ pub(super) fn emit<'ctx>(
     ir!(builder.build_store(result_slot, result));
     let wrapper = Encoder {
         context, builder: &builder, function: main, decimal, quote,
-        buffer: ir!(builder.build_array_alloca(byte, word.const_int(bound as u64, false), "stdout.buffer")),
-        cursor: ir!(builder.build_alloca(word, "stdout.length")),
+        buffer: ir!(builder.build_array_alloca(byte, word.const_int(u64::from(capacity), false), "stdout.buffer")),
+        cursor: ir!(builder.build_alloca(word, "stdout.length")), guarded,
     };
     ir!(builder.build_store(wrapper.cursor, word.const_zero()));
     wrapper.value(&wire, result_slot)?;
@@ -210,6 +222,7 @@ pub(super) fn emit<'ctx>(
 
 fn define_quoted_text<'ctx>(
     context: &'ctx Context, module: &Module<'ctx>, b: &Builder<'ctx>, decimal: FunctionValue<'ctx>,
+    guarded: Option<(u32, FunctionValue<'ctx>)>,
 ) -> Result<FunctionValue<'ctx>, String> {
     let word = context.i32_type();
     let byte = context.i8_type();
@@ -220,7 +233,7 @@ fn define_quoted_text<'ctx>(
     let [data, length, buffer, cursor] = quote.get_params()[..] else { unreachable!("compiler text signature"); };
     let (data, length, buffer, cursor) = (data.into_pointer_value(), length.into_int_value(),
         buffer.into_pointer_value(), cursor.into_pointer_value());
-    let emit = Encoder { context, builder: b, function: quote, decimal, quote: None, buffer, cursor };
+    let emit = Encoder { context, builder: b, function: quote, decimal, quote: None, buffer, cursor, guarded };
     let entry = context.append_basic_block(quote, "entry");
     let check = context.append_basic_block(quote, "utf8.check");
     let item = context.append_basic_block(quote, "utf8.byte");
@@ -290,6 +303,7 @@ struct Encoder<'a, 'ctx> {
     quote: Option<FunctionValue<'ctx>>,
     buffer: PointerValue<'ctx>,
     cursor: PointerValue<'ctx>,
+    guarded: Option<(u32, FunctionValue<'ctx>)>,
 }
 
 impl<'ctx> Encoder<'_, 'ctx> {
@@ -297,7 +311,7 @@ impl<'ctx> Encoder<'_, 'ctx> {
 
     fn address(&self, base: PointerValue<'ctx>, offset: IntValue<'ctx>) -> Result<PointerValue<'ctx>, String> {
         // Each address is from checked ordinary result storage or the
-        // output buffer's precomputed typed maximum.
+        // output buffer's verified capacity.
         unsafe { self.builder.build_gep(self.context.i8_type(), base, &[offset], "byte.address") }
             .map_err(builder_error)
     }
@@ -305,6 +319,16 @@ impl<'ctx> Encoder<'_, 'ctx> {
     fn put(&self, byte: IntValue<'ctx>) -> Result<(), String> {
         let b = self.builder;
         let offset = ir!(b.build_load(self.context.i32_type(), self.cursor, "stdout.offset")).into_int_value();
+        if let Some((capacity, trap)) = self.guarded {
+            let room = ir!(b.build_int_compare(IntPredicate::ULT, offset, self.word(capacity), "stdout.has.capacity"));
+            let writable = self.context.append_basic_block(self.function, "stdout.writable");
+            let exhausted = self.context.append_basic_block(self.function, "stdout.exhausted");
+            ir!(b.build_conditional_branch(room, writable, exhausted));
+            b.position_at_end(exhausted);
+            ir!(b.build_call(trap, &[], ""));
+            ir!(b.build_unreachable());
+            b.position_at_end(writable);
+        }
         ir!(b.build_store(self.address(self.buffer, offset)?, byte));
         let next = ir!(b.build_int_add(offset, self.word(1), "stdout.next"));
         ir!(b.build_store(self.cursor, next));

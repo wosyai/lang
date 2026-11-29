@@ -655,7 +655,7 @@ Report result = comptime prepare {
     // A separate scalar uses the same compiled stdout entry without an
     // aggregate-specific extension or a different client grammar.
     fs::write(&source, "%%start\nu32 answer = comptime prepare { u32 seed = 7; seed ^ 9 };\n%%end\n").unwrap();
-    assert!(matches!(select(10), Err(ClosedComptimePlanError::Fragment(ClosedComptimeRejection::Emitter(_)))));
+    assert!(matches!(select(1), Err(ClosedComptimePlanError::Fragment(ClosedComptimeRejection::Emitter(_)))));
     let scalar = select(11).unwrap();
     let mut bytes = Vec::new();
     scalar.write_evaluator_ir(&mut bytes, 1 << 16).unwrap();
@@ -664,6 +664,46 @@ Report result = comptime prepare {
     assert!(matches!(scalar.read_stdout(ExitStatus::from_raw(0), b"14\n", 11).unwrap(),
         Expr::Integer { value, .. } if i64::try_from(&value) == Ok(14)));
     assert!(!project.join(".wosy").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires ordinary clang, wasm-ld, python3 and wasmtime on PATH"]
+fn real_wasip1_stdout_applies_budget_to_actual_bytes_and_never_delivers_partial_output() {
+    use std::process::Command;
+    use wosy_cli::comptime_fragment::prepare_project_comptime_wasip1_stdout_evaluator;
+    let fixture = Fixture::new();
+    let project = fixture.project();
+    fixture.manifest(&MANIFEST.replace("output = \"native\"", "output = \"wasm-wasip1\""));
+    fs::write(project.join("src/main.w"),
+        "%%start\nu32 answer = comptime prepare { u32 seed = 73; seed ^ 0 };\n%%end\n",
+    ).unwrap();
+    fs::write(project.join("ordinary_wasip1_pair.py"), include_str!("fixtures/ordinary_wasip1_pair.py")).unwrap();
+    let select = |budget| prepare_project_comptime_wasip1_stdout_evaluator(
+        &project, "app", "override", "prepare", 1 << 20, budget,
+    );
+    assert!(select(1).err().expect("mandatory digit and LF").to_string().contains("byte budget"));
+    let run = |budget| {
+        let staged = select(budget).expect("tight budget is legal for some u32 values");
+        let output = project.join(format!("output-{budget}"));
+        fs::create_dir(&output).unwrap();
+        let ir = output.join("evaluator.ll");
+        let binary = output.join("evaluator.module");
+        let manifest = output.join("manifest.json");
+        staged.write_evaluator_ir(&mut fs::File::create(&ir).unwrap(), 1 << 20).unwrap();
+        fs::write(&manifest, serde_json::to_vec(&serde_json::json!({"executable": &binary})).unwrap()).unwrap();
+        let build = Command::new("python3").current_dir(&project)
+            .args(["ordinary_wasip1_pair.py", "build"]).arg(&ir).arg(&output).arg(&manifest).output().unwrap();
+        assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+        Command::new("wasmtime").current_dir(&project)
+            .args(["run", "-C", "cache=n"]).arg(binary).output().unwrap()
+    };
+    let exact = run(3);
+    assert!(exact.status.success(), "{}", String::from_utf8_lossy(&exact.stderr));
+    assert_eq!(exact.stdout, b"73\n");
+    let too_short = run(2);
+    assert!(!too_short.status.success());
+    assert!(too_short.stdout.is_empty(), "publishing a partial line is never permitted");
 }
 
 #[cfg(target_os = "linux")]
@@ -756,7 +796,7 @@ std.utf8[2] result = comptime prepare {
         (arrays, "[\"olá\\n\\t\\r\\\"ok\\\\\\u0000\",\"\"]\n", None),
     ] {
         fs::write(&source, authored).unwrap();
-        assert!(matches!(assemble(3), Err(ClosedComptimePlanError::Fragment(ClosedComptimeRejection::Emitter(message)))
+        assert!(matches!(assemble(2), Err(ClosedComptimePlanError::Fragment(ClosedComptimeRejection::Emitter(message)))
             if message == "comptime stdout shape exceeds the selected byte budget"));
         let staged = assemble(256).unwrap_or_else(|error| panic!("selected authored WASI text: {error:?}\n{authored}"));
         assert_eq!(staged.layout(), ScalarTargetLayout::WASM32);

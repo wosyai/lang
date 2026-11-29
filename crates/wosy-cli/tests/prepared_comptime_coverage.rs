@@ -887,7 +887,7 @@ main_artifact = "main"
         for (profile, layout, limit, expected) in [
             ("native", ScalarTargetLayout::WASM32, 11, 0),
             ("dev", ScalarTargetLayout::NATIVE64, 11, 1),
-            ("dev", ScalarTargetLayout::WASM32, 10, 2),
+            ("dev", ScalarTargetLayout::WASM32, 1, 2),
         ] {
             let (binding, proposal) = client.pending_base_cst_proposal("app", attempt).unwrap();
             let denied = worker.prepare_pending_pair_call_graph_wasip1_stdout(binding, proposal,
