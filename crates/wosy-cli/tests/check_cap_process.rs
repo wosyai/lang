@@ -852,9 +852,10 @@ fn check_cap_process_initializes_prepared_passive_float_array_but_refuses_unknow
         }
         let source = project.0.join("src/main.w");
         for (change,passive) in [
-            (format!("{binding} f64 sample = profile[0];"),false),
+            (format!("{binding} f64 sample = profile[0];"),true),
             (format!("{binding} f64[113] replica = profile;"),true),
-            ("f64[2] profile = [0.5 + 0.25, 0.75];".to_owned(),false),
+            ("f64[2] profile = [0.5 + 0.25, 0.75];".to_owned(),true),
+            ("f64[2] profile = [1.0 / 0.0, 0.75];".to_owned(),false),
         ] {
             fs::write(&source, format!("%%start {change} {authored} %%end")).unwrap();
             for mode in [&[][..], &["--all-errors"][..]] {
@@ -900,9 +901,9 @@ fn check_cap_process_initializes_exact_passive_part_and_nested_literals() {
         for (change,passive) in [
             (format!("Part empty={literal}; Part replica=empty;"),true),
             (format!("Part empty={literal}; i32 barrier=0; Part[1] row=[empty];"),true),
-            (format!("Part empty={literal}; core.require(true, {{ .stdout = \"\"; .stderr = \"\"; .code = 0; .files = []; }}); Part[1] row=[empty];"),false),
-            (format!("Part empty={literal}; f32 sample=empty.x;"),false),
-            (format!("Part empty={};", literal.replace(".taper=1.0;", ".taper=0.75+0.25;")),false),
+            (format!("Part empty={literal}; core.require(true, {{ .stdout = \"\"; .stderr = \"\"; .code = 0; .files = []; }}); Part[1] row=[empty];"),true),
+            (format!("Part empty={literal}; f32 sample=empty.x;"),true),
+            (format!("Part empty={};", literal.replace(".taper=1.0;", ".taper=0.75+0.25;")),true),
         ] {
             fs::write(&source, format!("%%start {declaration} {change} {authored} %%end")).unwrap();
             for mode in [&[][..], &["--all-errors"][..]] {
