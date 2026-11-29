@@ -256,7 +256,7 @@ pub(super) struct SelectedRequirement {
 }
 
 #[derive(Clone,Copy)]
-enum RangeBound { Formal(usize), Literal(i128) }
+enum RangeBound { Formal(usize), Literal(i128), Module(OccurrenceOrdinal) }
 
 #[derive(Clone,Copy)]
 pub(super) struct RangeRank { begin:usize, finish:RangeBound, inclusive:bool }
@@ -286,6 +286,14 @@ pub(super) fn advancing_range_plan(body:&FunctionCallSites,target:PreparedCallab
             && formal(*old)==Some(slot) && st.prepared_range_literals.get(one)?==&BigInt::from(1)
             && st.checked_types.expressions.get(&arg)?==ty).then_some((slot,*old))
     })?;
+    use crate::scalar::reference::NamedPlaceRootIdentity;
+    let advancing_formal=ids.get(begin)?;
+    // The next slot must advance from the invocation's original argument,
+    // not from a formal that an intervening assignment or alias can reset.
+    if (0..body.occurrences.len()).map(OccurrenceOrdinal).any(|at|
+        matches!(body.prepared_direct_destination(at),Some(DirectDestinationIdentity::Existing(id)) if id==advancing_formal)
+            || matches!(body.prepared_named_place_root(at),Some(NamedPlaceRootIdentity::Lexical(id)) if id==advancing_formal)
+    ) {return None;}
     let bound=|mut condition| {
         // A positive conjunction proves its left predicate before any right
         // effects. The path must actually select its true branch below.
@@ -298,6 +306,8 @@ pub(super) fn advancing_range_plan(body:&FunctionCallSites,target:PreparedCallab
         if formal(*left)!=formal(old) || st.checked_types.expressions.get(right)?!=&body.boundary.parameters.get(begin)?.ty { return None; }
         let finish=if let Some(slot)=formal(*right) {
             (slot!=begin && formal(argument(slot)?)==Some(slot)).then_some(RangeBound::Formal(slot))?
+        } else if matches!(body.prepared_plain_name(*right),Some(PlainNameIdentity::ModuleValue(_))) {
+            RangeBound::Module(*right)
         } else {
             RangeBound::Literal(i128::try_from(st.prepared_range_literals.get(right)?).ok()?)
         };
@@ -408,7 +418,8 @@ impl ModuleCounterRank {
 }
 
 impl RangeRank {
-    fn decreases(self, slots:&HashMap<ReferenceBindingId,ExactValue>,ids:&[ReferenceBindingId],args:&[ExactValue]) -> Option<()> {
+    fn decreases(self, slots:&HashMap<ReferenceBindingId,ExactValue>,ids:&[ReferenceBindingId],
+        args:&[ExactValue],body:&FunctionCallSites,storage:&ProjectedStorage) -> Option<()> {
         let mathematical=|value:&ExactValue| {
             let ExactValue::Integer(ty,value)=value else { return None; };
             match ty {
@@ -422,10 +433,17 @@ impl RangeRank {
         let (finish,next_finish)=match self.finish {
             RangeBound::Formal(slot)=>(mathematical(slots.get(ids.get(slot)?)?)?,mathematical(args.get(slot)?)?),
             RangeBound::Literal(value)=>(value,value),
+            RangeBound::Module(site)=>{
+                let PlainNameIdentity::ModuleValue(source)=body.prepared_plain_name(site)? else {return None;};
+                let current=mathematical(&storage.observed_atom(source)?)?;
+                (current,current)
+            }
         };
         // For either typed axis the enclosing true guard bounds a
-        // mathematical distance; checked source arithmetic already gave
-        // the exact non-wrapping next argument.
+        // mathematical distance for the current edge. A module bound may
+        // change between activations; global termination does not rely on
+        // its stability, only on strictly increasing the typed argument
+        // without wrapping across every recursive edge.
         let adjustment=i128::from(self.inclusive);
         let distance=finish-begin+adjustment;
         let successor=next_finish-next+adjustment;
@@ -1305,7 +1323,7 @@ pub(super) fn run<'a>(
                     let advancing=ranges.get(&child).copied().or_else(||
                         *dispatch.range_ranks.entry(child).or_insert_with(|| advancing_range_plan(body,child)));
                     if let Some(rank)=advancing {
-                        rank.decreases(&frame.slots,bindings,&args)?;
+                        rank.decreases(&frame.slots,bindings,&args,body,storage)?;
                         None
                     } else if let Some(rank)=dispatch.counter_ranks.entry(child)
                         .or_insert_with(||ModuleCounterRank::plan(body,child,owner)).as_ref()

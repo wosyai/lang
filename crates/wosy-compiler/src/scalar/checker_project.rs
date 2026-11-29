@@ -43924,6 +43924,44 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
 
     #[cfg(feature = "internal-checker")]
     #[test]
+    fn observed_recursive_unit_accepts_typed_module_bound_but_not_reset_formal() {
+        use super::super::checker_flow::ProjectedStorage;
+        let app=source("src/main.w","observed-module-bound");
+        for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+            for edits in ["", "i=0;"] {
+                let code=format!("%%start i32 edge_count=5; i32 visits=0; unit(i32) sweep=fn(i) {{ if(i<edge_count) {{ {edits} visits=visits+1; sweep(i+1); }}; }}; %%end");
+                let prepared=prepare_checker_project(vec![(declarations(&app,&code),Vec::new())],vec![app.clone()],ScalarPreparationInputs {target_layout}).unwrap();
+                let (project,calls)=prepared.parts();
+                let items=&project.modules[0].items;
+                let decl=|name:&str| items.iter().find_map(|item| match item {
+                    ScalarItem::Binding(b) if b.name==name=>Some(wosy_syntax::SourceSpan::new(app.clone(),b.name_span)),
+                    _=>None,
+                }).unwrap();
+                let target=(0,items.iter().position(|item|matches!(item,ScalarItem::Function(f) if f.name=="sweep")).unwrap());
+                assert_eq!(stateful_provider::advancing_range_plan(calls.function_body(target.0,target.1,None).unwrap(),target).is_some(),edits.is_empty());
+                for bound in [None,Some(0i32),Some(5),Some(129)] {
+                    let mut storage=ProjectedStorage::default();
+                    storage.observe_scalar(decl("visits"),&ScalarType::I32,&0.into());
+                    if let Some(n)=bound {storage.observe_scalar(decl("edge_count"),&ScalarType::I32,&n.into());}
+                    let before=storage.clone();
+                    let mut dispatch=stateful_provider::Dispatch::default();
+                    let arg=|n:i32| ObservedExactValue::Integer(ScalarType::I32,n.into());
+                    let row=stateful_provider::run(project,calls,target,vec![arg(0)],&mut storage,false,&mut dispatch,
+                        &HashMap::new(),&[InitializationVisit::Started],false,&std::cell::Cell::new(false),|_,_,_|None,|_,_,_|None);
+                    if let Some(n)=bound.filter(|n|*n==0||edits.is_empty()) {
+                        assert!(row.is_some());
+                        assert_eq!(storage.observed_atom(&decl("visits")),Some(arg(n)));
+                    } else {
+                        assert!(row.is_none());
+                        assert!(storage==before);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
     #[ignore = "requires pinned Ferry navigation source"]
     fn pinned_ferry_selected_route_tail_publishes_actual_phone_not_adjacent_node() {
         use super::super::checker_flow::{ObservedNominalCell, ProjectedStorage, observed_f32_array::Cell, projected_f32::ExactF32};
