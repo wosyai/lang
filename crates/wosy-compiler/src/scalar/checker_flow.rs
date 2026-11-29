@@ -8726,13 +8726,20 @@ fn project_callable_compound_directive<'a>(
                 OccurrenceParent::Expression(site), OccurrenceEdge::CallArgument(0),
             ))? else { return None; };
             if let Some((comparison, relation)) = single_lexical_requirement(tree) {
-                if !require || carries_radix { return None; }
+                if !require { return None; }
                 let [left, right] = prepared_comparison_axes(roots, comparison)?;
                 let atom = OrdinaryIntegerAtom::Lexical([left, right], relation);
                 let span = calls.occurrences.get(condition.0)?.span;
                 if calls.structure.checker_directives.get(&site)?.condition != span { return None; }
                 let mut failed = IntegerInputs::default();
                 for row in &before.0 {
+                    if row.has_closed_radix() {
+                        if let Some(witness) = realize_radix_order_witness(row, [left, right], relation.complement(), &mut work)? {
+                            failed.0.push(witness);
+                            break;
+                        }
+                        continue;
+                    }
                     // A Require only asks for the first real false witness
                     // for this structural path. Do not split its accepted
                     // domain into materialized row rectangles.
@@ -9279,6 +9286,31 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                             project_callable_compound_directive(calls, roots, &mut path,
                                 expression, Some(tree), directive.operation, failures)?;
                             continue;
+                        }
+                    }
+                    #[cfg(feature = "internal-checker")]
+                    if COLLECT && authored_return.discards_closed_float_output()
+                        && roots.callable_history.is_some() && path.0.iter().any(IntegerRow::has_closed_radix) && directive.operation == CheckerOperation::Require
+                    {
+                        if let Some(comparison) = structure.checker_ordinary_integer_comparisons.get(&expression) {
+                            let axes = prepared_comparison_axes(roots, comparison)?;
+                            if path.0.iter().all(|row| !row.has_closed_radix() || radix_order_endpoints(row, axes).is_some()) {
+                                let tree = super::reference::CheckerOrdinaryBoolean::Lexical(comparison.clone());
+                                project_callable_compound_directive(calls, roots, &mut path, expression,
+                                    Some(&tree), directive.operation, failures)?;
+                                continue;
+                            }
+                        }
+                        if let Some(tree) = structure.checker_ordinary_booleans.get(&expression)
+                            {
+                            if let Some((comparison, _)) = single_lexical_requirement(tree) {
+                                let axes = prepared_comparison_axes(roots, comparison)?;
+                                if path.0.iter().all(|row| !row.has_closed_radix() || radix_order_endpoints(row, axes).is_some()) {
+                                    project_callable_compound_directive(calls, roots, &mut path, expression,
+                                        Some(tree), directive.operation, failures)?;
+                                    continue;
+                                }
+                            }
                         }
                     }
                     // Expand only after enclosing guards have narrowed the
@@ -12108,6 +12140,51 @@ fn realize_radix_witness(mut row: IntegerRow, work: &mut usize) -> Option<Option
         }
     }
     Some(Some(row))
+}
+
+#[cfg(feature = "internal-checker")]
+fn radix_order_endpoints(row: &IntegerRow, ordered_axes: [usize; 2]) -> Option<[usize; 2]> {
+    let relation = row.closed_radix.as_ref()?;
+    if row.entry.is_some() { return None; }
+    let original_axes = [Some(relation.input), relation.quotient, relation.remainder];
+    if let Some(class) = &row.affine {
+        if original_axes.iter().flatten().filter(|&&axis| class.contains(row.canonical_axis(axis))).count() > 1 {
+            return None;
+        }
+    }
+    let canonical = original_axes.map(|axis| axis.map(|axis| row.canonical_axis(axis)));
+    for (position, axis) in canonical.iter().enumerate() {
+        if axis.is_some() && canonical[..position].contains(axis) { return None; }
+    }
+    let endpoint = |axis| canonical.iter().position(|&candidate| candidate == Some(row.canonical_axis(axis)));
+    Some([endpoint(ordered_axes[0])?, endpoint(ordered_axes[1])?])
+}
+
+#[cfg(feature = "internal-checker")]
+fn realize_radix_order_witness(
+    row: &IntegerRow, ordered_axes: [usize; 2], comparison: IntegerRelation, work: &mut usize,
+) -> Option<Option<IntegerRow>> {
+    let endpoints = radix_order_endpoints(row, ordered_axes)?;
+    let relation = row.closed_radix.as_ref()?;
+    let original_axes = [Some(relation.input), relation.quotient, relation.remainder];
+    let read = |axis: Option<usize>| match axis {
+        Some(axis) => row.get(axis).map(Rc::as_ref),
+        None => Some(relation.domain.as_ref()),
+    };
+    let Some(point) = super::symbolic_integer::signed_radix_order_witness(
+        read(Some(relation.input))?, read(relation.quotient)?, read(relation.remainder)?,
+        &relation.radix, endpoints, comparison, work,
+    )? else { return Some(None); };
+    charge_call_work(work, row.len())?;
+    let mut witness = row.clone();
+    witness.closed_radix = None;
+    for (axis, value) in original_axes.into_iter().zip(point) {
+        if let Some(axis) = axis {
+            witness.charge_affine_replacement(axis, 1, work)?;
+            witness.replace_domain(axis, Rc::new(IntegerSet::singleton(&value)));
+        }
+    }
+    Some(Some(witness))
 }
 
 #[cfg(feature = "internal-checker")]

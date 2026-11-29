@@ -1326,6 +1326,150 @@ pub(super) fn signed_radix_projection(
     }))
 }
 
+/// Select a feasible typed x/q/r witness for one endpoint comparison.
+/// Each source interval decomposes into two clipped quotient edges and one
+/// full-residue middle box. No individual source key is enumerated.
+#[cfg(feature = "internal-checker")]
+pub(super) fn signed_radix_order_witness(
+    input: &IntegerSet, quotient: &IntegerSet, remainder: &IntegerSet, radix: &BigInt,
+    endpoints: [usize; 2], required: IntegerRelation, work: &mut usize,
+) -> Option<Option<[BigInt; 3]>> {
+    use super::checker_flow::charge_call_work;
+    use num_bigint::Sign;
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    if radix.sign() != Sign::Plus || endpoints.iter().any(|&axis| axis >= 3) { return None; }
+    let zero = BigInt::from(0u8);
+    let one = BigInt::from(1u8);
+    let residue_max = radix - &one;
+    let mut selected: Option<[BigInt; 3]> = None;
+    let [left, right] = endpoints;
+    let order_on = |pair: [usize; 2], negative, actual: Ordering| -> bool {
+        let (pair, actual) = if pair == [left, right] { (pair, actual) } else { ([pair[1], pair[0]], actual.reverse()) };
+        pair == [left, right] && required.accepts(if negative { actual.reverse() } else { actual })
+    };
+    for negative in [false, true] {
+        let input = if negative { input.keep_relation(
+            IntegerRelation::from_operator(&BinaryOperator::Less)?, &zero) } else {
+            input.keep_relation(IntegerRelation::from_operator(&BinaryOperator::GreaterEqual)?, &zero)
+        }.affine_unit(negative, &zero, false);
+        let quotient = quotient.affine_unit(negative, &zero, false);
+        let remainder = remainder.affine_unit(negative, &zero, false);
+        charge_call_work(work, input.interval_count().saturating_add(quotient.interval_count())
+            .saturating_add(remainder.interval_count()).saturating_add(1))?;
+        for (xl, xh) in input.intervals() {
+            let (ql0, qh0) = (xl / radix, xh / radix);
+            for (allowed_l, allowed_h) in quotient.intervals() {
+                charge_call_work(work, 1)?;
+                let ql = ql0.clone().max(allowed_l.clone());
+                let qh = qh0.clone().min(allowed_h.clone());
+                if ql > qh { continue; }
+                let edge = |q: &BigInt| {
+                    let base = q * radix;
+                    ((xl - &base).max(zero.clone()), (xh - &base).min(residue_max.clone()))
+                };
+                let mut visit = |ql: &BigInt, qh: &BigInt, rl: &BigInt, rh: &BigInt, work: &mut usize| -> Option<()> {
+                    for (allowed_rl, allowed_rh) in remainder.intervals() {
+                        charge_call_work(work, 1)?;
+                        let rl = rl.max(allowed_rl);
+                        let rh = rh.min(allowed_rh);
+                        if rl > rh { continue; }
+                        let extreme = |lo: &BigInt, hi: &BigInt| if negative { hi.clone() } else { lo.clone() };
+                        let mut consider = |q: BigInt, r: BigInt| {
+                            if &q < ql || &q > qh || &r < rl || &r > rh { return; }
+                            let values = [(&q * radix) + &r, q, r];
+                            let values = if negative { values.map(|value| -value) } else { values };
+                            if required.accepts(values[left].cmp(&values[right]))
+                                && selected.as_ref().is_none_or(|current| values[0] < current[0])
+                            {
+                                selected = Some(values);
+                            }
+                        };
+                        if left == right {
+                            consider(extreme(ql, qh), extreme(rl, rh));
+                            continue;
+                        }
+                        if [left, right].contains(&0) {
+                            let other = if left == 0 { right } else { left };
+                            if order_on([0, other], negative, Equal) {
+                                if other == 2 {
+                                    consider(zero.clone(), extreme(rl, rh));
+                                } else if radix == &one {
+                                    consider(extreme(ql, qh), zero.clone());
+                                } else {
+                                    consider(zero.clone(), zero.clone());
+                                }
+                            }
+                            if order_on([0, other], negative, Greater) {
+                                if other == 2 || radix > &one {
+                                    consider(extreme(ql.max(&one), qh), extreme(rl, rh));
+                                }
+                                if other == 1 && radix > &one {
+                                    consider(zero.clone(), extreme(rl.max(&one), rh));
+                                }
+                            }
+                            continue;
+                        }
+                        if order_on([1, 2], negative, Equal) {
+                            let (lo, hi) = (ql.max(rl), qh.min(rh));
+                            if lo <= hi { let same = extreme(lo, hi); consider(same.clone(), same); }
+                        }
+                        if order_on([1, 2], negative, Less) {
+                            if negative { consider(qh.clone().min(rh - &one), rh.clone()); }
+                            else { consider(ql.clone(), rl.clone().max(ql + &one)); }
+                        }
+                        if order_on([1, 2], negative, Greater) {
+                            if negative { consider(qh.clone(), rh.clone().min(qh - &one)); }
+                            else { consider(ql.clone().max(rl + &one), rl.clone()); }
+                        }
+                    }
+                    Some(())
+                };
+                let (lo, hi) = edge(&ql);
+                visit(&ql, &ql, &lo, &hi, work)?;
+                if ql != qh {
+                    let (lo, hi) = edge(&qh);
+                    visit(&qh, &qh, &lo, &hi, work)?;
+                }
+                if &qh - &ql > one {
+                    visit(&(&ql + &one), &(&qh - &one), &zero, &residue_max, work)?;
+                }
+            }
+        }
+    }
+    Some(selected)
+}
+
+#[cfg(all(test, feature = "internal-checker"))]
+#[test]
+fn signed_radix_order_witness_matches_actual_minimum_on_sparse_signed_bands() {
+    let range = |low: i32, high: i32| IntegerSet::closed_interval(low.into(), high.into()).unwrap();
+    let x = range(-70, -21).join(range(-17, 4)).join(range(9, 83));
+    let q = range(-50, -7).join(range(-5, 11)).join(range(14, 70));
+    let r = range(-13, -4).join(range(-2, 2)).join(range(4, 15));
+    for radix in 1..=17 {
+        for either in [
+            [&x, &q, &r],
+            [&q, &x, &r],
+            [&x, &r, &q],
+        ] {
+            for left in 0..3 { for right in 0..3 { for op in [
+                BinaryOperator::Equal, BinaryOperator::NotEqual, BinaryOperator::Less,
+                BinaryOperator::LessEqual, BinaryOperator::Greater, BinaryOperator::GreaterEqual,
+            ] {
+                let relation = IntegerRelation::from_operator(&op).unwrap();
+                let expected = (-100..=100).find_map(|value| {
+                    let point = [BigInt::from(value), BigInt::from(value / radix), BigInt::from(value % radix)];
+                    (point.iter().zip(either).all(|(v, set)| set.contains(v))
+                        && relation.accepts(point[left].cmp(&point[right]))).then_some(point)
+                });
+                assert_eq!(signed_radix_order_witness(
+                    either[0], either[1], either[2], &radix.into(), [left, right], relation, &mut 0,
+                ), Some(expected), "radix {radix}, operands {left}/{right}, {op:?}");
+            }}}
+        }
+    }
+}
+
 #[cfg(feature = "internal-checker")]
 fn last_intersection_point<'a>(set: &'a IntegerSet, low: &BigInt, high: &'a BigInt) -> Option<&'a BigInt> {
     let index = set.0.partition_point(|part| &part.first <= high).checked_sub(1)?;

@@ -1876,3 +1876,96 @@ fn authored_array_branches_keep_their_wide_exact_startup_arguments() {
         }
     }
 }
+
+#[test]
+fn signed_radix_lexical_requirements_select_actual_correlated_keys() {
+    use wosy_compiler::{
+        derive_scalar_declarations_from_cst, parse_source, prepare_loaded_scalar_ordered_local_proof_contexts,
+        ScalarCheckerScope, ScalarPreparationInputs, ScalarTargetLayout,
+    };
+    let owner = wosy_syntax::SourceIdentity::new("local".into(), "app".into(), "src/main.w".into(),
+        "signed-radix-lexical-terms".into());
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prove = |region: &str, claim: &str, key: Option<i32>| {
+            let quotient = if claim.contains("quotient") { "i32 quotient = key / 7;" } else { "" };
+            let residue = if claim.contains("residue") { "i32 residue = key % 7;" } else { "" };
+            let text = format!(r#"%%start
+                f32(i32) query = fn(key) {{
+                    {quotient}
+                    {residue}
+                    if ({region}) {{
+                        core.require({claim}, {{.stdout="";.stderr="radix relation";.code=13;.files=[];}});
+                        1.0
+                    }} else {{ 0.0 }}
+                }};
+            %%end"#);
+            let prepare = || {
+                let parsed = parse_source(owner.clone(), text.clone(), &[]);
+                assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+                prepare_loaded_scalar_ordered_local_proof_contexts(
+                    vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
+                    [], vec![owner.clone()], ScalarPreparationInputs { target_layout }, ScalarCheckerScope::CurrentPackage, Vec::new(),
+                ).unwrap()
+            };
+            let [first, all] = [prepare().run_private_authored_root(std::num::NonZeroUsize::MIN).unwrap().0,
+                prepare().run().unwrap()];
+            assert!(first.active && all.active);
+            assert_eq!(first.directives, all.directives);
+            assert_eq!(all.directives.len(), usize::from(key.is_some()));
+            if let (Some(key), [failure]) = (key, &all.directives[..]) {
+                let exact = key.to_string();
+                assert!(failure.witness.intervals_at(0, 0).unwrap()
+                    .map(|(lo, hi)| (lo.to_string(), hi.to_string()))
+                    .eq([(exact.clone(), exact)]));
+            }
+        };
+        prove("key >= 500", "quotient > residue", None);
+        prove("key >= 500", "quotient < residue", Some(500));
+        prove("key <= -500", "quotient < residue", None);
+        prove("key <= -500", "!(residue > quotient)", Some(i32::MIN));
+        // Each key is congruent to its remainder, but the two numeric
+        // coordinates coincide only when the quotient is zero.
+        prove("key >= 0", "key >= residue", None);
+        prove("key >= 0", "key > residue", Some(0));
+        prove("key <= -500", "key < quotient", None);
+        prove("key <= -500", "key > quotient", Some(i32::MIN));
+    }
+}
+
+#[test]
+fn signed_radix_lexical_requirements_preserve_finite_comparison_with_an_independent_axis() {
+    use wosy_compiler::{
+        derive_scalar_declarations_from_cst, parse_source, prepare_loaded_scalar_ordered_local_proof_contexts,
+        ScalarCheckerScope, ScalarPreparationInputs, ScalarTargetLayout,
+    };
+    let owner = wosy_syntax::SourceIdentity::new("local".into(), "app".into(), "src/main.w".into(),
+        "signed-radix-independent-axis".into());
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        for (predicate, fails) in [("resid <= limit", false), ("resid > limit", true)] {
+            let text = format!(r#"%%start
+                f32(i32, i32) query = fn(key,limit) {{
+                    i32 resid = key % 7;
+                    if (key >= 0 && key <= 2 && limit == 2) {{
+                        core.require({predicate}, {{.stdout="";.stderr="independent limit";.code=13;.files=[];}});
+                        1.0
+                    }} else {{ 0.0 }}
+                }};
+            %%end"#);
+            let parsed = parse_source(owner.clone(), text, &[]);
+            assert!(parsed.diagnostics.is_empty());
+            let outcome = prepare_loaded_scalar_ordered_local_proof_contexts(
+                vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
+                [], vec![owner.clone()], ScalarPreparationInputs { target_layout }, ScalarCheckerScope::CurrentPackage, Vec::new(),
+            ).unwrap().run().unwrap();
+            assert!(outcome.active);
+            assert_eq!(outcome.directives.len(), usize::from(fails));
+            if let [failure] = outcome.directives.as_slice() {
+                for (axis, value) in [0, 2].into_iter().enumerate() {
+                    assert!(failure.witness.intervals_at(0, axis).unwrap()
+                        .map(|(lo, hi)| (lo.to_string(), hi.to_string()))
+                        .eq([(value.to_string(), value.to_string())]));
+                }
+            }
+        }
+    }
+}
