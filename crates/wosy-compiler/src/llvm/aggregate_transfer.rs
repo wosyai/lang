@@ -2298,27 +2298,51 @@ pub(super) fn capture_projected_checked_receiver(
     Ok(true)
 }
 
+pub(super) fn release_inline_checked_scope<'ctx>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, '_>, block: &ScalarBlock,
+) -> Result<(), String> {
+    let Some(frame) = state.aggregate.as_mut() else { return Ok(()); };
+    if frame.plan.inline_checked_exits.is_empty() { return Ok(()); }
+    let ordinal = state.body_call_nodes.and_then(|nodes| nodes.block_ordinal(block))
+        .ok_or("anonymous checked cleanup lacks its exact lexical exit block")?;
+    let Some(calls) = frame.plan.inline_checked_exits.get(&ordinal) else { return Ok(()); };
+    let live = calls.iter().map(|call| frame.projected_checked_live.remove(call)
+        .ok_or("missing anonymous checked backing at lexical exit")).collect::<Result<Vec<_>, _>>()?;
+    frame.projected_checked_consumed += live.len();
+    release_projected_checked_backings(context, state, live.into_iter().rev())
+}
+
+fn release_projected_checked_backings<'ctx>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, '_>,
+    mut live: impl Iterator<Item = (PointerValue<'ctx>, bool)>,
+) -> Result<(), String> {
+    let Some(first) = live.next() else { return Ok(()); };
+    declare_core_runtime(context, state.module);
+    let free = state.module.get_function(CORE_FREE_SYMBOL).ok_or("missing checked projected backing runtime free")?;
+    for (base, optional) in std::iter::once(first).chain(live) {
+        if optional {
+            let present = state.builder.build_is_not_null(base, "checked_projected_present").map_err(builder_error)?;
+            super::ownership::consume_runtime_array_release(context, state, super::ownership::RuntimeArrayRelease {
+                pointer: base.into(), live: Some(present),
+            })?;
+        } else {
+            state.builder.build_call(free, &[base.into()], "checked_projected_release").map_err(builder_error)?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn release_checked_backing<'ctx>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, '_>,
 ) -> Result<(), String> {
     let Some(aggregate) = &mut state.aggregate else { return Ok(()) };
-    if !aggregate.projected_checked_live.is_empty() {
-        declare_core_runtime(context, state.module);
-        let free = state.module.get_function(CORE_FREE_SYMBOL).ok_or("missing checked projected backing runtime free")?;
-        let live = std::mem::take(&mut aggregate.projected_checked_live);
-        aggregate.projected_checked_consumed += live.len();
-        for (_, (base, optional)) in live.into_iter().rev() {
-            if optional {
-                let present = state.builder.build_is_not_null(base, "checked_projected_present").map_err(builder_error)?;
-                super::ownership::consume_runtime_array_release(context, state, super::ownership::RuntimeArrayRelease {
-                    pointer: base.into(), live: Some(present),
-                })?;
-            } else {
-                state.builder.build_call(free, &[base.into()], "checked_projected_release").map_err(builder_error)?;
-            }
-        }
+    if aggregate.plan.inline_checked_exits.values().flatten().any(|call| aggregate.projected_checked_live.contains_key(call)) {
+        return Err("anonymous checked backing escaped its planned lexical exit".into());
     }
+    let live = std::mem::take(&mut aggregate.projected_checked_live);
+    aggregate.projected_checked_consumed += live.len();
+    release_projected_checked_backings(context, state, live.into_values().rev())?;
     let aggregate = state.aggregate.as_mut().expect("checked backing cleanup frame");
     if aggregate.plan.checked_backing_consumer.is_none() {
         return Ok(());
