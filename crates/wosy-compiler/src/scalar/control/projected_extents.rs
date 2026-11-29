@@ -110,7 +110,6 @@ pub(crate) struct EmittableIndexedOwnerBorrow {
     pub(crate) owner: ReferenceBindingId,
     pub(crate) field: ScalarStructFieldId,
     pub(crate) element: ScalarType,
-    pub(crate) handle: ReferenceBindingId,
     pub(crate) row: IndexedOwnerRow,
     pub(crate) place: usize,
     pub(crate) selector: usize,
@@ -121,6 +120,7 @@ pub(crate) struct EmittableIndexedOwnerBorrow {
 pub(crate) struct EmittableIndexedOwnerAccess {
     pub(crate) address: usize,
     pub(crate) handle: usize,
+    pub(crate) binding: ReferenceBindingId,
     pub(crate) selector: usize,
     pub(crate) point: CfgPointId,
 }
@@ -544,7 +544,7 @@ impl<'a> ProjectedExtents<'a> {
         use CfgPointKind as K;
         let mut loans = IndexedLoans::default();
         let mut origins = HashMap::new();
-        let mut handles = BTreeSet::new();
+        let mut handles = BTreeMap::new();
         let mut used_holders = BTreeSet::new();
         for (&issue, receipt) in &self.facts.indexed_owner_borrows {
             if consumed.contains(&issue) { continue; }
@@ -554,13 +554,29 @@ impl<'a> ProjectedExtents<'a> {
             let K::Bind { binding } = &self.cfg.points.get(bind.0)?.kind else { return None; };
             if place.binding != receipt.owner || loan.mode != receipt.mode
                 || self.initialized.get(bind).copied().flatten() != Some(issue)
-                || !handles.insert(binding)
-                || origins.insert(receipt.origin, (issue, receipt, binding)).is_some()
+                || handles.insert(binding, issue).is_some()
+                || origins.insert(receipt.origin, (issue, receipt)).is_some()
                 || loans.issuances.insert(issue, receipt.address.0).is_some()
                 || loans.borrows.insert(receipt.address.0, EmittableIndexedOwnerBorrow {
                     owner: receipt.owner.clone(), field: receipt.field.clone(), element: receipt.element.clone(),
-                    handle: binding.clone(), row: receipt.row.clone(), place: receipt.issuance.0, selector: receipt.selector.0, mode: receipt.mode,
+                    row: receipt.row.clone(), place: receipt.issuance.0, selector: receipt.selector.0, mode: receipt.mode,
                 }).is_some()
+            { return None; }
+        }
+        // A copy can extend a shared loan, not create one. Only the
+        // ordinary checked direct-copy receipt identifies eligible binds.
+        for &bind in &self.facts.checked_shared_copy_installs {
+            let Some(value) = self.initialized.get(&bind).copied().flatten() else { continue; };
+            let Some((source, destination)) = crate::scalar::reference::checked_shared_copy_edge(&self.cfg.points, bind, value)
+                else { continue; };
+            let Some(&issue) = handles.get(source) else { continue; };
+            let receipt = self.facts.indexed_owner_borrows.get(&issue)?;
+            let point = self.cfg.points.get(value.0)?;
+            if receipt.mode != crate::scalar::ScalarReferenceMutability::Shared
+                || !point.possible_origins.as_ref().is_some_and(|origins|
+                    origins.len() == 1 && origins.contains(&receipt.origin))
+                || handles.insert(destination, issue).is_some()
+                || !used_holders.insert(value)
             { return None; }
         }
         for (&point, read) in &self.facts.indexed_owner_accesses {
@@ -576,14 +592,15 @@ impl<'a> ProjectedExtents<'a> {
                     .or(holder.possible_origins.as_ref()) };
             let Some(possible) = possible else { continue; };
             let mut from_indexed = possible.iter().filter_map(|origin| origins.get(origin));
-            let Some(&(issue, receipt, handle)) = from_indexed.next() else { continue; };
+            let Some(&(issue, receipt)) = from_indexed.next() else { continue; };
+            let K::Read { binding: handle } = &holder.kind else { return None; };
             if possible.len() != 1 || (read.write && receipt.mode != crate::scalar::ScalarReferenceMutability::Mutable)
-                || !matches!(&holder.kind, K::Read { binding } if binding == handle)
+                || handles.get(handle) != Some(&issue)
                 || self.facts.evaluations.get(&read.handle) != Some(&pointer)
                 || !used_holders.insert(pointer)
                 || loans.uses.insert(point, issue).is_some()
                 || loans.reads.insert(read.access.0, EmittableIndexedOwnerAccess {
-                    address: receipt.address.0, handle: read.handle.0, selector: read.selector.0, point,
+                    address: receipt.address.0, handle: read.handle.0, binding: handle.clone(), selector: read.selector.0, point,
                 }).is_some()
             { return None; }
             let needed = loans.region.entry(issue).or_default();
@@ -598,9 +615,9 @@ impl<'a> ProjectedExtents<'a> {
         }
         if loans.issuances.keys().any(|issue| !loans.region.get(issue).is_some_and(|edges| edges.contains(issue)))
             || self.cfg.points.iter().any(|point| match &point.kind {
-                K::Read { binding } if handles.contains(binding) => !used_holders.contains(&point.id),
+                K::Read { binding } if handles.contains_key(binding) => !used_holders.contains(&point.id),
                 K::Assign { target, .. } | K::Move { place: target, .. } | K::Borrow { place: target, .. }
-                    if handles.contains(&target.binding) => true,
+                    if handles.contains_key(&target.binding) => true,
                 _ => false,
             })
         { return None; }

@@ -22945,10 +22945,12 @@ u64(u64,u64,u64,u64,u64) run = fn(count,extent,sibling_len,new_len,index) {
     u64[sibling_len] sibling;
     rows[1].child = sibling;
     *(u64[]) retained = &rows[1].child;
+    *(u64[]) alias = retained;
+    *(u64[]) forwarded = alias;
     unsafe { core.free(&rows[0].child); };
     u64[new_len] another;
     rows[0].child = another;
-    (*retained)[index]
+    (*forwarded)[index]
 };
 run(3,5,7,9,6);
 %%end";

@@ -8825,7 +8825,7 @@ impl ProjectedCarrierReads {
     }
 }
 
-fn checked_shared_copy_edge(
+pub(super) fn checked_shared_copy_edge(
     points: &[ReferenceFlowPoint], bind: CfgPointId, value: CfgPointId,
 ) -> Option<(&ReferenceBindingId, &ReferenceBindingId)> {
     let read = points.get(value.0)?;

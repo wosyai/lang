@@ -825,7 +825,7 @@ pub(super) fn capture_index<'ctx>(
             .ok_or("indexed loan read did not preserve its issuance")?;
         if !frame.indexed_borrows.contains(&read.address) || element != &borrow.element
             || nodes.expression_ordinal(pointer) != Some(read.handle) || nodes.expression_ordinal(index) != Some(read.selector)
-            || nodes.lexical_expression_binding(pointer) != Some(&borrow.handle) || !frame.indexed_accesses.insert(ordinal)
+            || nodes.lexical_expression_binding(pointer) != Some(&read.binding) || !frame.indexed_accesses.insert(ordinal)
         { return Err("indexed loan read does not match its checked occurrence".into()); }
         let pair = frame.children.get(&borrow.owner)
             .and_then(|children| children.get(&(borrow.row.clone(), borrow.field.clone())))
