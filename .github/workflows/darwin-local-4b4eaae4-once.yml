@@ -1,78 +1,141 @@
-name: Darwin integrated native parity one-off
-on:
+name: Darwin native archive and installer one-off
+'on':
   push:
-    branches: ['test/darwin-local-4b4eaae4-once']
+    branches:
+    - test/darwin-local-4b4eaae4-once
 permissions:
   contents: read
 jobs:
   qualify:
     runs-on: macos-15
     timeout-minutes: 15
+    env:
+      WOSY_SOURCE: 7dc91bd4cd637c8a3798239d9e2481ccf47d56a4
+      WOSY_TREE: bc63213b5272f61454ab6e61b0f845c5a995b753
+      WOSY_HOST: aarch64-apple-darwin
+      WOSY_PLATFORM: macos-arm64
+      WOSY_ASSET: wosy-macos-arm64.tar.gz
+      RUSTC_WRAPPER: ''
+      RUSTFLAGS: ''
+      CARGO_TERM_COLOR: never
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          ref: 32cd508d8ef82d3c8977cb3f9cb44ee26465ada5
-          persist-credentials: false
-      - name: Verify exact integrated source and native toolchain
-        shell: bash
-        run: |
-          set -euo pipefail
-          test "$(uname -s):$(uname -m)" = Darwin:arm64
-          test "$(git rev-parse HEAD)" = 32cd508d8ef82d3c8977cb3f9cb44ee26465ada5
-          test "$(git rev-parse 'HEAD^{tree}')" = 6eb455a2e8fd296d1a654a9363e87e74f9347075
-          test -z "$(git status --porcelain=v1)"
-          git grep -F 'Git dependency sync and loading are currently supported only on Linux' -- crates/wosy-project/src/packages/snapshot.rs
-          sw_vers
-          sysctl -n kern.version
-          xcrun --sdk macosx --show-sdk-version
-          clang --version
-          cargo -V
-          rustc -vV | tee "$RUNNER_TEMP/wosy-integrated-darwin-host.log"
-          grep -Fx 'host: aarch64-apple-darwin' "$RUNNER_TEMP/wosy-integrated-darwin-host.log"
-      - name: Build and verify actual integrated CLI offline project behavior
-        shell: bash
-        run: |
-          set -euo pipefail
-          (
-            set -euo pipefail
-            llvm_brew=
-            if command -v brew >/dev/null 2>&1; then
-              llvm_brew="$(HOMEBREW_NO_AUTO_UPDATE=1 brew --prefix llvm@18 2>/dev/null || true)"
-            fi
-            llvm=
-            for tool in "${LLVM_SYS_181_PREFIX:-}/bin/llvm-config" "$llvm_brew/bin/llvm-config" "$(command -v llvm-config || true)"; do
-              if [ "$tool" = /bin/llvm-config ] || [ ! -x "$tool" ]; then continue; fi
-              case "$("$tool" --version)" in 18.1.*) llvm="$tool"; break ;; esac
-            done
-            test -n "$llvm" || { printf 'Native LLVM 18.1 missing; qualification did not run\n' >&2; exit 1; }
-            export LLVM_SYS_181_PREFIX="$("$llvm" --prefix)"
-            "$llvm" --version
-            RUSTC_WRAPPER="" RUSTFLAGS="" cargo build --release --locked -p wosy-cli --bin wosy
-            exe="$PWD/target/release/wosy"
-            file "$exe" | grep -E 'Mach-O .*arm64'
-            shasum -a 256 "$exe"
-            tmp="$(mktemp -d "$RUNNER_TEMP/wosy-integrated-init.XXXXXXXX")"
-            trap 'rm -rf -- "$tmp"' EXIT
-            mkdir "$tmp/qa_app" "$tmp/qa_collision"
-            cd "$tmp/qa_app"
-            PATH=/usr/bin:/bin "$exe" init
-            grep -Fq 'command = ["sh", "scripts/build-native"]' wosy.toml
-            test -f src/main.w
-            if grep -qi python wosy.toml || compgen -G '.wosy-init-*' >/dev/null; then exit 1; fi
-            "$exe" build
-            "$exe" run
-            printf 'PASS exact integrated macOS native init/build/run\n'
-            cd "$tmp/qa_collision"
-            printf 'existing lock\n' > wosy.lock
-            if "$exe" init; then printf 'Unexpected init success over existing lock\n' >&2; exit 1; fi
-            test "$(cat wosy.lock)" = 'existing lock'
-            test -z "$(find . ! -name . ! -name wosy.lock -print)"
-            printf 'PASS ordinary pre-existing-file refusal without mutation\n'
-          ) 2>&1 | tee "$RUNNER_TEMP/wosy-integrated-darwin-smoke.log"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: always()
-        with:
-          name: wosy-integrated-darwin-native-smoke
-          path: ${{ runner.temp }}/wosy-integrated-darwin-*.log
-          retention-days: 1
-          if-no-files-found: warn
+    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      with:
+        ref: 7dc91bd4cd637c8a3798239d9e2481ccf47d56a4
+        persist-credentials: 'false'
+    - name: Package exact native arm64 candidate
+      shell: bash
+      run: |
+        set -euo pipefail
+        sw_vers
+        sysctl -n kern.version
+        xcrun --sdk macosx --show-sdk-version
+        test "$(git rev-parse HEAD)" = "$WOSY_SOURCE"
+        test "$(git rev-parse 'HEAD^{tree}')" = "$WOSY_TREE"
+        test -z "$(git status --porcelain=v1)"
+        case "$WOSY_PLATFORM:$(uname -s):$(uname -m)" in
+          linux-x64:Linux:x86_64|macos-arm64:Darwin:arm64) ;;
+          *) printf 'Unexpected native runner\n' >&2; exit 1 ;;
+        esac
+        rustc -vV | grep -Fx "host: $WOSY_HOST"
+        llvm_brew=
+        if [ "$WOSY_PLATFORM" = macos-arm64 ] && command -v brew >/dev/null 2>&1; then
+          llvm_brew="$(HOMEBREW_NO_AUTO_UPDATE=1 brew --prefix llvm@18 2>/dev/null || true)"
+        fi
+        llvm=
+        for path in "${LLVM_SYS_181_PREFIX:-}/bin/llvm-config" \
+          "$(command -v llvm-config-18 || true)" /usr/lib/llvm-18/bin/llvm-config \
+          "$llvm_brew/bin/llvm-config" "$(command -v llvm-config || true)"
+        do
+          if [ "$path" = /bin/llvm-config ] || [ ! -x "$path" ]; then continue; fi
+          case "$("$path" --version)" in 18.1.*) llvm="$path"; break ;; esac
+        done
+        test -n "$llvm" || { printf 'Existing LLVM 18.1 development toolchain is required\n' >&2; exit 1; }
+        export LLVM_SYS_181_PREFIX="$("$llvm" --prefix)"
+        version="$("$llvm" --version)"
+        libdir="$("$llvm" --libdir)"
+        includedir="$("$llvm" --includedir)"
+        names="$("$llvm" --link-static --libnames)"
+        test -d "$libdir" && test -f "$includedir/llvm-c/Core.h" && test -n "$names"
+        for name in $names; do
+          test -f "$libdir/$name" || { printf 'Missing LLVM static library: %s\n' "$name" >&2; exit 1; }
+        done
+        cargo build --release --locked --target "$WOSY_HOST" -p wosy-cli --bin wosy
+        exe="$PWD/target/$WOSY_HOST/release/wosy"
+        test -f "$exe" && test ! -L "$exe"
+        file "$exe"
+        case "$WOSY_PLATFORM" in
+          linux-x64) file "$exe" | grep -Eq 'ELF 64-bit .*x86-64' ;;
+          macos-arm64) file "$exe" | grep -Eq 'Mach-O .*arm64' ;;
+        esac
+        PATH=/usr/bin:/bin "$exe" --help >/dev/null
+        out="$RUNNER_TEMP/wosy-release-assets"
+        tmp="$(mktemp -d "$RUNNER_TEMP/wosy-package.XXXXXXXX")"
+        trap 'rm -rf -- "$tmp"' EXIT
+        mkdir "$out"
+        cp "$exe" "$tmp/wosy"
+        chmod 0755 "$tmp/wosy"
+        TZ=UTC touch -t 198001010000 "$tmp/wosy"
+        archive="$out/$WOSY_ASSET"
+        if [ "$WOSY_PLATFORM" = macos-arm64 ]; then
+          COPYFILE_DISABLE=1 tar --format ustar --uid 0 --gid 0 --uname root --gname root \
+            -cf - -C "$tmp" wosy | gzip -n > "$archive"
+        else
+          tar --format=ustar --owner=root:0 --group=root:0 \
+            -cf - -C "$tmp" wosy | gzip -n > "$archive"
+        fi
+        test "$(tar -tzf "$archive")" = wosy
+        tar -xOzf "$archive" wosy > "$tmp/from-archive"
+        cmp "$tmp/from-archive" "$exe"
+        chmod 0755 "$tmp/from-archive"
+        PATH=/usr/bin:/bin "$tmp/from-archive" --help >/dev/null
+        if command -v sha256sum >/dev/null 2>&1; then
+          digest="$(sha256sum "$archive" | awk '{print $1}')"
+          binary_digest="$(sha256sum "$exe" | awk '{print $1}')"
+        else
+          digest="$(shasum -a 256 "$archive" | awk '{print $1}')"
+          binary_digest="$(shasum -a 256 "$exe" | awk '{print $1}')"
+        fi
+        [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
+        printf '%s\n' "$digest" > "$archive.sha256"
+        printf 'source=%s tree=%s host=%s llvm=%s asset=%s asset_sha256=%s binary_sha256=%s run=%s attempt=%s\n' \
+          "$WOSY_SOURCE" "$WOSY_TREE" "$WOSY_HOST" "$version" "$WOSY_ASSET" "$digest" \
+          "$binary_digest" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+    - name: Qualify exact installer with local assets only
+      shell: bash
+      run: |
+        set -euo pipefail
+        assets="$RUNNER_TEMP/wosy-release-assets"
+        tmp="$(mktemp -d "$RUNNER_TEMP/wosy-install-qa.XXXXXXXX")"
+        trap 'rm -rf -- "$tmp" "$assets"' EXIT
+        export TMPDIR="$tmp/temp"
+        export WOSY_INSTALL_DIR="$tmp/install space/bin"
+        export WOSY_ASSETS="$assets"
+        mkdir "$TMPDIR" "$tmp/mock"
+        cat > "$tmp/mock/curl" <<'MOCK'
+        #!/bin/sh
+        set -eu
+        test "$#" = 6
+        test "$1 $2 $3 $5" = '-fsSL --proto =https -o'
+        case "$4" in
+          https://github.com/wosyai/lang/releases/latest/download/wosy-macos-arm64.tar.gz|https://github.com/wosyai/lang/releases/latest/download/wosy-macos-arm64.tar.gz.sha256|https://github.com/wosyai/lang/releases/download/v0.0.0/wosy-macos-arm64.tar.gz|https://github.com/wosyai/lang/releases/download/v0.0.0/wosy-macos-arm64.tar.gz.sha256) ;;
+          *) exit 88;;
+        esac
+        cp "$WOSY_ASSETS/$(basename "$4")" "$6"
+        MOCK
+        chmod 0755 "$tmp/mock/curl"
+        export PATH="$tmp/mock:/usr/bin:/bin"
+        sh -n ./install.sh
+        sh ./install.sh
+        exe="$PWD/target/aarch64-apple-darwin/release/wosy"
+        cmp "$exe" "$WOSY_INSTALL_DIR/wosy"
+        "$WOSY_INSTALL_DIR/wosy" --help >/dev/null
+        sh ./install.sh v0.0.0
+        cmp "$exe" "$WOSY_INSTALL_DIR/wosy"
+        printf '%064d\n' 0 > "$assets/wosy-macos-arm64.tar.gz.sha256"
+        if sh ./install.sh > "$tmp/checksum.log" 2>&1; then exit 91; fi
+        grep -F 'SHA-256 mismatch' "$tmp/checksum.log"
+        cmp "$exe" "$WOSY_INSTALL_DIR/wosy"
+        test -z "$(find "$TMPDIR" -mindepth 1 -print)"
+        test "$(find "$WOSY_INSTALL_DIR" -mindepth 1 -print | wc -l | tr -d '[:space:]')" = 1
+        printf 'PASS native macOS arm64 archive/initial install/reinstall/checksum refusal/cleanup\n'
