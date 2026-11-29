@@ -272,6 +272,7 @@ pub(crate) struct ClosedProjectedOwner {
     pub(crate) releases: Vec<ProjectedFieldLane>,
     pub(crate) returning: Option<EmittableProjectedReturn>,
     pub(crate) returning_tree: Option<(ReferenceBindingId, usize, super::projected_tree::IndexedTreeShape)>,
+    pub(crate) inline_tree_abi: Option<super::projected_tree::IndexedTreeAbiProjection>,
     pub(crate) forwarded_tree: Option<super::projected_tree::IndexedTreeForward>,
     pub(crate) received_trees: BTreeMap<usize, super::projected_tree::IndexedTreeInput>,
     pub(crate) formal_trees: BTreeMap<usize, super::projected_tree::IndexedTreeInput>,
@@ -2149,7 +2150,7 @@ impl<'a> ProjectedExtents<'a> {
             indexed_root_release_points: root_release_at.into_keys().collect(), conditional_root_releases, conditional_children, branch_children, initially_absent_children, absent_child_joins,
             indexed_release_points: index_release_at.into_keys().collect(), indexed_borrows: indexed_loans.borrows,
             indexed_accesses: indexed_loans.reads, replacements, accesses, borrows,
-            elements: lanes.clone(), releases, returning, returning_tree, forwarded_tree: None, received_trees: BTreeMap::new(), formal_trees: BTreeMap::new(), tree_handoff: None, received_block_releases: BTreeMap::new(), recover_standard_origin, indexed_plain_releases, detached_releases, vacant_releases })
+            elements: lanes.clone(), releases, returning, returning_tree, inline_tree_abi: None, forwarded_tree: None, received_trees: BTreeMap::new(), formal_trees: BTreeMap::new(), tree_handoff: None, received_block_releases: BTreeMap::new(), recover_standard_origin, indexed_plain_releases, detached_releases, vacant_releases })
     }
 
     fn verify_closed_owner_flow<'b>(

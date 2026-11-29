@@ -4831,6 +4831,56 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %selection) {{
 }
 
 #[test]
+fn indexed_tree_inline_optional_alternatives_retire_only_the_actual_children() {
+    let base = include_str!("fixtures/projected-owner-inline-tree.w");
+    let fixture = base.replacen("leaves[1].payload = sibling", "leaves[2].payload = sibling", 1)
+        .replace("    *(u64[]) second = &incoming[0].tips[1].payload;
+", "")
+        .replace("(*first)[0] + (*second)[0]", "(*first)[0]");
+    let src = source("projected_indexed_tree_inline_optional", "src/main.w");
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_scalar_project_with_access(
+            vec![(declarations(&src, &fixture), Vec::new())], vec![src.clone()],
+            ScalarPreparationInputs { target_layout },
+            Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+        ).unwrap_or_else(|failure| panic!("{target_layout:?}: {:?}", failure.diagnostics));
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{target_layout:?}: {:?}", build.diagnostics());
+        let llvm = emit_scalar_build_project_llvm(&build)
+            .unwrap_or_else(|error| panic!("{target_layout:?}: {error}")).to_text();
+        let context = Context::create();
+        let memory = MemoryBuffer::create_from_memory_range_copy(llvm.as_bytes(), "optional inline receipt inventory");
+        let module = context.create_module_from_ir(memory).unwrap();
+        module.verify().unwrap();
+        use inkwell::values::AnyValue;
+        let arms: Vec<_> = module.get_functions().filter(|function|
+            function.get_name().to_str().unwrap().starts_with("__wosy_private_inline_array_")).collect();
+        assert_eq!(arms.len(), 2);
+        for arm in arms {
+            let ir = arm.print_to_string().to_string();
+            assert!(ir.contains("zeroinitializer") || ir.contains("ptr null"), "{ir}");
+            assert!(!ir.contains("@__wosy_core_free("), "{ir}");
+        }
+        let observer_name = function_with_suffix(&module, "observe");
+        let observer = module.get_function(&observer_name).unwrap().print_to_string().to_string();
+        assert!(observer.contains("tree_received_live") && observer.contains("call ptr %inline_tree_callee"), "{observer}");
+        assert_eq!(observer.matches("call void @__wosy_core_free(").count(), 5, "{observer}");
+        if let Some(path) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
+            let layout = if target_layout == ScalarTargetLayout::NATIVE64 { "native64" } else { "wasm32" };
+            let llvm = llvm.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
+            let adapter = format!(r#"
+define i64 @wosy_checked_projected_observe(i64 %count, i64 %selection) {{
+    %value = call i64 @{observer_name}(i64 %count, i64 %selection)
+    ret i64 %value
+}}
+"#);
+            std::fs::write(std::path::Path::new(&path).join(format!("indexed-tree-inline-optional-{layout}.ll")),
+                format!("{llvm}{adapter}")).unwrap();
+        }
+    }
+}
+
+#[test]
 fn indexed_tree_mixed_anonymous_and_named_receipts_share_the_exact_formal_handoff() {
     let fixture = include_str!("fixtures/projected-owner-inline-tree.w");
     let named = include_str!("fixtures/projected-owner-returned-indexed-tree.w")

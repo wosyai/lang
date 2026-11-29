@@ -46,6 +46,13 @@ impl IndexedTreeShape {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct IndexedTreeAbiProjection {
+    pub(crate) conditional: bool,
+    // Canonical sidecar position to exact source position (root is zero).
+    pub(crate) slots: Vec<Option<usize>>,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct IndexedTreeForward {
     pub(crate) result: usize,
     pub(crate) calls: BTreeSet<usize>,

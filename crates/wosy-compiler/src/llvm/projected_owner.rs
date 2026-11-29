@@ -1355,6 +1355,12 @@ fn install_tree_input<'ctx>(
     Ok(())
 }
 
+pub(super) fn inline_tree_output_abi<'a>(
+    state: &'a EmitState<'_, '_>,
+) -> Option<&'a crate::scalar::control::projected_tree::IndexedTreeAbiProjection> {
+    state.projected_owner.as_ref()?.plan.inline_tree_abi.as_ref()
+}
+
 pub(super) fn tree_output_has_conditional_children(state: &EmitState<'_, '_>) -> Option<bool> {
     state.projected_owner.as_ref()?.plan.returning_tree.as_ref()
         .map(|(_, _, shape)| shape.has_conditional_children())

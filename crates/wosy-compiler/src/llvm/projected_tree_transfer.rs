@@ -1,6 +1,6 @@
 //! Hidden, compile-time-described sidecar for a whole indexed owner move.
 use super::*;
-use inkwell::values::{BasicValue, StructValue};
+use inkwell::values::{BasicValue, IntValue, StructValue};
 
 fn record_type(context: &Context, conditional: bool) -> inkwell::types::StructType<'_> {
     let fields = [context.ptr_type(AddressSpace::default()).into(), context.i64_type().into(), context.bool_type().into()];
@@ -25,18 +25,44 @@ pub(super) fn emit_return<'ctx>(
     let conditional = super::projected_owner::tree_output_has_conditional_children(state)
         .ok_or("indexed tree result has no exact sidecar shape")?;
     let pairs = super::projected_owner::move_indexed_tree_out(state, block, result, outputs, context)?;
-    write_tree_records(context, state, storage, conditional, pairs)
+    let Some(family) = super::projected_owner::inline_tree_output_abi(state) else {
+        return write_tree_records(context, state, storage, conditional, pairs);
+    };
+    if family.slots.first() != Some(&Some(0)) || (conditional && !family.conditional) {
+        return Err("inline indexed tree family changed its root or liveness ABI".into());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let records = family.slots.iter().map(|actual| {
+        let Some(actual) = *actual else {
+            if !family.conditional { return Err("inline indexed tree omitted an unconditional child".into()); }
+            return Ok((context.ptr_type(AddressSpace::default()).const_null(),
+                context.i64_type().const_zero(), context.bool_type().const_zero()));
+        };
+        if !seen.insert(actual) { return Err("inline indexed tree duplicated a physical receipt".into()); }
+        let row = pairs.get(actual).ok_or("inline indexed tree synthesized a physical receipt")?;
+        Ok((row.pair.backing(), row.pair.extent(), row.live))
+    }).collect::<Result<Vec<_>, String>>()?;
+    if seen.len() != pairs.len() { return Err("inline indexed tree discarded a physical receipt".into()); }
+    write_tree_raw_records(context, state, storage, family.conditional, records)
 }
 
 fn write_tree_records<'ctx>(
     context: &'ctx Context, state: &EmitState<'ctx, '_>, storage: PointerValue<'ctx>,
     conditional: bool, pairs: Vec<super::projected_owner::IndexedTreeRecord<'ctx>>,
 ) -> Result<(), String> {
+    write_tree_raw_records(context, state, storage, conditional,
+        pairs.into_iter().map(|row| (row.pair.backing(), row.pair.extent(), row.live)))
+}
+
+fn write_tree_raw_records<'ctx>(
+    context: &'ctx Context, state: &EmitState<'ctx, '_>, storage: PointerValue<'ctx>,
+    conditional: bool, pairs: impl IntoIterator<Item = (PointerValue<'ctx>, IntValue<'ctx>, IntValue<'ctx>)>,
+) -> Result<(), String> {
     let element = record_type(context, conditional);
-    for (index, super::projected_owner::IndexedTreeRecord { pair, live }) in pairs.into_iter().enumerate() {
-        let record = state.builder.build_insert_value(element.get_undef(), pair.backing(), 0, "tree_backing")
+    for (index, (backing, extent, live)) in pairs.into_iter().enumerate() {
+        let record = state.builder.build_insert_value(element.get_undef(), backing, 0, "tree_backing")
             .map_err(builder_error)?.into_struct_value();
-        let record = state.builder.build_insert_value(record, pair.extent(), 1, "tree_extent")
+        let record = state.builder.build_insert_value(record, extent, 1, "tree_extent")
             .map_err(builder_error)?.into_struct_value();
         let record = if conditional {
             state.builder.build_insert_value(record, live, 2, "tree_live").map_err(builder_error)?.into_struct_value()

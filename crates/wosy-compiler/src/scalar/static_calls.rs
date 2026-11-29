@@ -346,7 +346,7 @@ impl PreparedScalarProject {
                         message: "nested inline callable lies outside the closed scalar pool".into(), labels: Vec::new(), notes: Vec::new() }],
                 }));
             }
-            let arms = match super::anonymous_callable::collect_prepared_inline_arms(&prepared) {
+            let mut arms = match super::anonymous_callable::collect_prepared_inline_arms(&prepared) {
                 Ok(arms) if arms.len() == inline_count => arms,
                 result => {
                     let diagnostics = result.err().unwrap_or_else(|| vec![Diagnostic {
@@ -359,7 +359,7 @@ impl PreparedScalarProject {
                     }));
                 }
             };
-            prepared.inline_tree_calls = match super::anonymous_callable::collect_prepared_inline_tree_calls(&prepared, &arms) {
+            prepared.inline_tree_calls = match super::anonymous_callable::collect_prepared_inline_tree_calls(&prepared, &mut arms) {
                 Ok(calls) => calls,
                 Err(diagnostics) => return Err(ScalarProjectPreparationRejection::extraction_or_typing(ScalarProjectValidation {
                     project: prepared.project, diagnostics,
