@@ -92,11 +92,6 @@ impl<'a> ArrayProof<'a> {
         } else {
             (target_domain, None)
         };
-        if proof.children().find(|node| node.kind() == SyntaxKind::ProofWhere).is_some_and(|clause|
-            clause.descendants().take(MAX_ACTUAL_CALL_DEPTH + 1).count() > MAX_ACTUAL_CALL_DEPTH)
-        {
-            return Err(ProjectCheck::Unsupported);
-        }
         let entry_filter = prepare_proof_entry_filter_in_scope(proof, source, owner.target_layout, &inputs, body, true)?;
         let goal_node = child(if existential { &quantifier } else { &ensures }, SyntaxKind::Expression)?;
         // The ordinary scalar derivation is recursive; reject before handling
@@ -640,8 +635,7 @@ impl ActualIntegerObserver for Evidence<'_, '_> {
         for &id in &group.ids {
             let plan = &self.cohort.plans[id];
             let guard = self.guards[id].as_ref().ok_or(ProjectCheck::Unsupported)?;
-            let cost = guard.comparisons.len().checked_add(guard.domain.map_or(0, |(_, domain)| domain.interval_count()))
-                .and_then(|cost| cost.checked_add(1)).ok_or(ProjectCheck::Unsupported)?;
+            let cost = guard.activation_replay_work().ok_or(ProjectCheck::Unsupported)?;
             charge_call_work(&mut self.work, cost).ok_or(ProjectCheck::Unsupported)?;
             let check = plan.check();
             let selected = (guard.accepts(args) && check.applicable()).then_some(check);

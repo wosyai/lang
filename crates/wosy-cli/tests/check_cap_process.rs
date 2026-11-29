@@ -1689,3 +1689,91 @@ fn wide_quantified_guard_derives_exact_sparse_domain_without_a_cst_depth_cap() {
         }
     }
 }
+
+#[test]
+fn proof_where_intersects_multiple_wide_unions_before_exact_array_witnesses() {
+    use wosy_compiler::{
+        check_loaded_scalar_ordered_local_proof_contexts, parse_proof_source,
+        ScalarCheckerScope, ScalarPreparationInputs, ScalarTargetLayout,
+    };
+    let owner = wosy_syntax::SourceIdentity::new("local".into(), "app".into(), "src/main.w".into(),
+        "typed-compound-where".into());
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        for scope in [ScalarCheckerScope::CurrentPackage, ScalarCheckerScope::MainFlowOnly] {
+            for broadened in [false, true] {
+                let candidate = if broadened { "|| input == 2" } else { "" };
+                let invocation = if scope == ScalarCheckerScope::MainFlowOnly {
+                    "u8[2] observed = make(1); u8[2] alternate = make(2);"
+                } else { "" };
+                let text = format!(r#"%%start
+                    u8[2](u8) make = fn(value) {{ if (value == 2) {{ [0, 0] }} else {{ [7, 0] }} }};
+                    proof cells for make(input) -> (items)
+                        where ((input == 0 || input == 1 || input == 2 || input == 3)
+                            && (input == 1 || input == 3 || input == 4 {candidate})
+                            && !(input == 0 || input == 4))
+                        forall (u64 i where i == 0)
+                        ensures (items[i] == 7) {{}}
+                    {invocation}
+                %%end"#);
+                let (_, catalog) = parse_proof_source(owner.clone(), text, &[]).ok().unwrap();
+                let outcome = check_loaded_scalar_ordered_local_proof_contexts(
+                    Vec::new(), [(catalog, Vec::new())], vec![owner.clone()],
+                    ScalarPreparationInputs { target_layout: layout }, scope, Vec::new(),
+                ).unwrap();
+                assert!(outcome.active);
+                if broadened {
+                    let [failed] = outcome.aggregate_diagnostics.as_slice() else { panic!("only input 2 can refute") };
+                    assert!(failed.witness.intervals_at(0, 0).unwrap()
+                        .map(|(lo, hi)| (lo.to_string(), hi.to_string()))
+                        .eq([("2".into(), "2".into())]));
+                    let cell = failed.cell.as_ref().unwrap();
+                    assert_eq!((cell.index.to_string(), cell.value.to_string()), ("0".into(), "0".into()));
+                } else {
+                    assert!(outcome.aggregate_diagnostics.is_empty());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn proof_where_keeps_independent_domains_separate_and_rejects_coupled_disjunctions() {
+    use wosy_compiler::{
+        check_loaded_scalar_ordered_local_proof_contexts, parse_proof_source, ScalarCheckerScope,
+        ScalarOrderedCheckerOutcome, ScalarPreparationInputs, ScalarTargetLayout,
+    };
+    let owner = wosy_syntax::SourceIdentity::new("local".into(), "app".into(), "src/main.w".into(),
+        "typed-independent-proof-where".into());
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let verify = |filter: &str, scope| {
+            let invoke = if scope == ScalarCheckerScope::MainFlowOnly {
+                "u8[2] accepted = make(0, 3); u8[2] alternate = make(2, 3);"
+            } else { "" };
+            let text = format!(r#"%%start
+                u8[2](u8, u8) make = fn(a, b) {{ if (a == 2 && b == 3) {{ [0, 0] }} else {{ [7, 0] }} }};
+                proof cells for make(left, right) -> (items)
+                    where ({filter})
+                    forall (u64 i where i == 0)
+                    ensures (items[i] == 7) {{}}
+                {invoke}
+            %%end"#);
+            let (_, catalog) = parse_proof_source(owner.clone(), text, &[]).ok().unwrap();
+            check_loaded_scalar_ordered_local_proof_contexts(
+                Vec::new(), [(catalog, Vec::new())], vec![owner.clone()],
+                ScalarPreparationInputs { target_layout: layout }, scope, Vec::new(),
+            )
+        };
+        for scope in [ScalarCheckerScope::CurrentPackage, ScalarCheckerScope::MainFlowOnly] {
+            let valid = verify("(left == 0 || left == 1) && (right == 3 || right == 4)", scope).unwrap();
+            assert!(valid.active && valid.aggregate_diagnostics.is_empty());
+            let bad = verify("(left == 0 || left == 1 || left == 2) && (right == 3 || right == 4)", scope).unwrap();
+            let [failure] = bad.aggregate_diagnostics.as_slice() else { panic!("one failing input pair") };
+            for (axis, value) in [2, 3].into_iter().enumerate() {
+                assert!(failure.witness.intervals_at(0, axis).unwrap()
+                    .map(|(lo, hi)| (lo.to_string(), hi.to_string()))
+                    .eq([(value.to_string(), value.to_string())]));
+            }
+            assert!(matches!(verify("left == 2 || right == 3", scope), Err(ScalarOrderedCheckerOutcome::Unsupported)));
+        }
+    }
+}

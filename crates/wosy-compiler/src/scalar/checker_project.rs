@@ -8322,7 +8322,10 @@ impl<'a> VerifiedSymbolicSummary<'a> {
         let (guards, domain, meter_rectangle) = match &self.guards {
             VerifiedSymbolicGuards::Bare(guard) => (guard.as_slice(), None, false),
             VerifiedSymbolicGuards::Partitioned { guards, .. } => (guards.as_slice(), None, true),
-            VerifiedSymbolicGuards::Ranked(guards) => (guards.comparisons.as_slice(), guards.domain, guards.arity > 2),
+            VerifiedSymbolicGuards::Ranked(guards) => {
+                let Some(domain) = guards.single_domain() else { return Ok(None); };
+                (guards.comparisons.as_slice(), domain, guards.arity > 2)
+            }
             VerifiedSymbolicGuards::Derived(guards) => (guards.as_slice(), None, true),
         };
         use super::checker_flow::ImportedVerifiedReturn;
@@ -8873,7 +8876,7 @@ fn same_literal_proof_guard(
 fn case_proof_domain(
     proof: &MainFlowProofCase<'_>, source: &SourceIdentity, full: &IntegerSet, work: &mut usize,
 ) -> Result<IntegerSet, ProjectCheck> {
-    if proof.proof_source != source || proof.guard.domain.is_some() { return Err(ProjectCheck::Unsupported); }
+    if proof.proof_source != source || !proof.guard.domains.is_empty() { return Err(ProjectCheck::Unsupported); }
     if proof.guard.always_rejects { return Ok(IntegerSet::default()); }
     let mut domain = [full.clone()];
     clip_proof_entry_domains(&mut domain, &proof.guard.comparisons, work)?;
@@ -9091,7 +9094,7 @@ impl<'a> SelectedSymbolicProof<'a, '_> {
                     PartitionedProofGoal::EntryAffineEquality { slot, transform },
                 _ => return Err(ProjectCheck::Unsupported),
             };
-            if case.proof_source != source || case.guard.domain.is_some()
+            if case.proof_source != source || !case.guard.domains.is_empty()
                 || (!has_citation && case.guard.comparisons.len() > 2)
                 || (citation.is_some() && case.guard.always_rejects)
             {
@@ -9249,7 +9252,7 @@ impl<'a> SelectedSymbolicProof<'a, '_> {
             PartitionedProofGoal};
         let [input] = body.boundary.parameters.as_slice() else { return Err(ProjectCheck::Unsupported); };
         let [output] = body.boundary.results.as_slice() else { return Err(ProjectCheck::Unsupported); };
-        if case.proof_source != source || !supports_unary_entry_proof(body, &output.ty) || case.guard.domain.is_some() {
+        if case.proof_source != source || !supports_unary_entry_proof(body, &output.ty) || !case.guard.domains.is_empty() {
             return Err(ProjectCheck::Unsupported);
         }
         let (goal, summary) = match case.bound {
@@ -9355,7 +9358,7 @@ impl<'a> SelectedSymbolicProof<'a, '_> {
                         PartitionedProofGoal::EntryEquality(0),
                 _ => return Err(ProjectCheck::Unsupported),
             };
-            if case.proof_source != source || case.guard.domain.is_some()
+            if case.proof_source != source || !case.guard.domains.is_empty()
                 || (!metered && case.bound.literal().is_some() && issuer.is_none() && !case.guard.always_rejects)
                 || (!has_citation && case.guard.comparisons.len() > 1)
             {
@@ -9581,7 +9584,7 @@ impl SelectedSymbolicProof<'_, '_> {
                     let result = (|| {
                         let Some((provider, import)) = index.ranked_scalar_return_import(target, calls)? else { return Ok(None); };
                         let (active, reusable) = self.check_ranked_scalar_import(first, calls, function, source, effects, &mut [Some(import)])?;
-                        if reusable && !first.guard.always_rejects && first.guard.domain.is_none()
+                        if reusable && !first.guard.always_rejects && first.guard.domains.is_empty()
                             && first.guard.boolean.iter().all(Option::is_none) && first.guard.arity == 1
                             && first.relation == IntegerRelation::from_operator(&BinaryOperator::Equal)
                             && first.filter.iter().all(|guard| matches!(guard, CheckerPredicate::Integer(_) | CheckerPredicate::Boolean(true)))
@@ -9611,7 +9614,7 @@ impl SelectedSymbolicProof<'_, '_> {
             return self.verify_calling_producer(target, calls, function, source, effects, runtime);
         }
         let tautological = |proof: &MainFlowProofCase<'_>| !proof.guard.always_rejects
-            && proof.guard.comparisons.is_empty() && proof.guard.domain.is_none();
+            && proof.guard.comparisons.is_empty() && proof.guard.domains.is_empty();
         if !calls.allocation_length_calls.is_empty() || !calls.assignments.is_empty()
         {
             return Err(ProjectCheck::Unsupported);
@@ -10510,7 +10513,7 @@ impl<'a> SymbolicSummaryIssuer<'a> {
     ) -> Option<Self> {
         if scope == ScalarCheckerScope::MainFlowOnly || authored.is_some() || proof.qualified_leaf
             || proof.literal_leaf.is_some() || proof.result_pair().is_some() || proof.guard.always_rejects
-            || proof.guard.domain.is_some()
+            || !proof.guard.domains.is_empty()
         {
             return None;
         }
@@ -10652,9 +10655,7 @@ impl<'a> MainFlowProofTarget<'a> {
     fn nested_case_work(proof: &MainFlowProofCase<'_>, step: Option<&MainFlowAuthoredShows<'_>>) -> usize {
         // A case can issue at most one diagnostic, even when using a show
         // index. Charge that worst case, its guard, and indexed work.
-        let guard = proof.guard.comparisons.len().saturating_add(
-            proof.guard.domain.map_or(0, |(_, values)| values.interval_count()),
-        );
+        let guard = proof.guard.comparisons.len().saturating_add(proof.guard.domain_work().unwrap_or(usize::MAX));
         let depth = |len: usize| (usize::BITS - len.leading_zeros()) as usize;
         let indexed_show_work = |len: usize| {
             // The concrete observer may lazily materialize its index.
@@ -15258,7 +15259,7 @@ mod production_bound_reuse {
         if guard.always_rejects {
             return None;
         }
-        if let Some((slot, domain)) = guard.domain {
+        if let Some((slot, domain)) = guard.single_domain()? {
             if plan.proof_source != root || &plan.typed.target.source != root || caller_source != root
                 || plan.typed.measure.is_some() || !plan.has_no_authored_steps() || !valid_arbitrary_proof_body(producer)
             {
@@ -16751,7 +16752,7 @@ impl PreparedProofModule {
         let atoms = guard.0.unwrap_or_default();
         if atoms.len() > 1 || (group.direct.is_empty() && group.peer_uses.is_empty()) { return; }
         let Some(guard) = checked_integer_guard_slots::<false>(body, atoms) else { return; };
-        if guard.comparisons.len() > 1 || guard.domain.is_some() { return; }
+        if guard.comparisons.len() > 1 || !guard.domains.is_empty() { return; }
         let domain = if guard.always_rejects {
             IntegerSet::default()
         } else {
@@ -17078,11 +17079,24 @@ struct CheckedIntegerGuardSlots<'a> {
     always_rejects: bool,
     boolean: [Option<bool>; 2],
     comparisons: Vec<ImportedEntryGuard<'a>>,
-    domain: Option<(usize, &'a IntegerSet)>,
+    domains: Vec<(usize, &'a IntegerSet)>,
 }
 
 #[cfg(feature = "internal-checker")]
-impl CheckedIntegerGuardSlots<'_> {
+impl<'a> CheckedIntegerGuardSlots<'a> {
+    fn single_domain(&self) -> Option<Option<(usize, &'a IntegerSet)>> {
+        match self.domains.as_slice() {
+            [] => Some(None),
+            [only] => Some(Some(*only)),
+            _ => None,
+        }
+    }
+
+    fn domain_work(&self) -> Option<usize> {
+        self.domains.iter().try_fold(0usize, |cost, (_, domain)|
+            cost.checked_add(1)?.checked_add(domain.interval_count()))
+    }
+
     fn integer_rectangle(&self, body: &FunctionCallSites, work: &mut usize) -> Option<[IntegerSet; 2]> {
         use super::checker_flow::charge_call_work;
         let parameters = &body.boundary.parameters;
@@ -17094,7 +17108,7 @@ impl CheckedIntegerGuardSlots<'_> {
         for (slot, parameter) in domains.iter_mut().zip(parameters) {
             *slot = IntegerSet::from_type(&parameter.ty)?;
         }
-        if let Some((index, actual)) = self.domain {
+        for &(index, actual) in &self.domains {
             let slot = domains.get_mut(index)?;
             charge_call_work(work, actual.interval_count().saturating_add(1))?;
             match slot.intersection(actual) {
@@ -17117,7 +17131,7 @@ impl CheckedIntegerGuardSlots<'_> {
 
     fn activation_replay_work(&self) -> Option<usize> {
         self.comparisons.len().checked_add(self.boolean.len())?.checked_add(1)?
-            .checked_add(self.domain.map_or(0, |(_, domain)| domain.interval_count()))
+            .checked_add(self.domain_work()?)
     }
 
     fn accepts(&self, arguments: &[&BigInt]) -> bool {
@@ -17125,7 +17139,7 @@ impl CheckedIntegerGuardSlots<'_> {
             && self.boolean.iter().enumerate().all(|(slot, required)| required.is_none_or(|required| {
                 arguments.get(slot).and_then(|value| super::checker_flow::bool_result_lane(value)) == Some(usize::from(required))
             }))
-            && self.domain.is_none_or(|(slot, values)| values.contains(arguments[slot]))
+            && self.domains.iter().all(|(slot, values)| arguments.get(*slot).is_some_and(|argument| values.contains(argument)))
             && self.comparisons.iter().all(|comparison| {
                 arguments.get(comparison.slot).is_some_and(|argument| comparison.relation.accepts((*argument).cmp(comparison.bound)))
             })
@@ -17169,7 +17183,7 @@ fn checked_scalar_guard_slots_with_arity<'a, const ALLOW_DOMAIN: bool>(
         return None;
     }
     if named_mixed && filter.len() > 2 { return None; }
-    let mut guard = CheckedIntegerGuardSlots { arity: parameters.len(), always_rejects: false, boolean: [None; 2], comparisons: Vec::new(), domain: None };
+    let mut guard = CheckedIntegerGuardSlots { arity: parameters.len(), always_rejects: false, boolean: [None; 2], comparisons: Vec::new(), domains: Vec::new() };
     for predicate in filter {
         match predicate {
             CheckerPredicate::Boolean(value) => guard.always_rejects |= !value,
@@ -17182,11 +17196,9 @@ fn checked_scalar_guard_slots_with_arity<'a, const ALLOW_DOMAIN: bool>(
             }
             CheckerPredicate::DirectiveDisjunction { .. } | CheckerPredicate::ProofReflexiveBranch(_) => return None,
             CheckerPredicate::EntryDomain { binding, values } => {
-                if !ALLOW_DOMAIN || guard.domain.is_some() {
-                    return None;
-                }
+                if !ALLOW_DOMAIN { return None; }
                 let slot = bindings.iter().position(|known| known == binding)?;
-                guard.domain = Some((slot, values));
+                guard.domains.push((slot, values));
             }
             CheckerPredicate::Integer(predicate) => {
                 let slot = bindings.iter().position(|binding| binding == &predicate.binding)?;
@@ -19742,7 +19754,6 @@ fn proof_entry_filters(
 ) -> Result<Vec<CheckerPredicate>, ProjectCheck> {
     let mut filters = Vec::new();
     let mut pending = vec![(expression, false)];
-    let mut has_domain = false;
     while let Some((expression, negated)) = pending.pop() {
         match expression {
             ScalarExpression::Unary { operator: UnaryOperator::LogicalNot, operand, .. } =>
@@ -19752,26 +19763,81 @@ fn proof_entry_filters(
                 pending.push((left, false));
             }
             ScalarExpression::Binary { operator: BinaryOperator::Or, left, right, .. }
-                if !negated && allow_domain && !has_domain =>
-            {
-                let (CheckerPredicate::Integer(left), CheckerPredicate::Integer(right)) = (
-                    proof_input_condition::<false>(left, inputs, body, false)?,
-                    proof_input_condition::<false>(right, inputs, body, false)?,
-                ) else { return Err(ProjectCheck::Unsupported); };
-                if left.binding != right.binding || left.ty != right.ty {
-                    return Err(ProjectCheck::Unsupported);
-                }
-                let left_relation = IntegerRelation::from_operator(&left.operator).ok_or(ProjectCheck::Unsupported)?;
-                let right_relation = IntegerRelation::from_operator(&right.operator).ok_or(ProjectCheck::Unsupported)?;
-                let values = IntegerSet::comparison_union(&left.ty, (left_relation, &left.bound), (right_relation, &right.bound))
-                    .ok_or(ProjectCheck::Unsupported)?;
-                filters.push(CheckerPredicate::EntryDomain { binding: left.binding, values });
-                has_domain = true;
+                if negated && allow_domain => {
+                pending.push((right, true));
+                pending.push((left, true));
             }
+            ScalarExpression::Binary { operator, .. }
+                if allow_domain && matches!(operator, BinaryOperator::Or | BinaryOperator::And) =>
+                filters.push(proof_input_domain(expression, inputs, body, negated)?),
             _ => filters.push(proof_input_condition::<false>(expression, inputs, body, negated)?),
         }
     }
     Ok(filters)
+}
+
+fn proof_input_domain(
+    expression: &ScalarExpression, inputs: &[String], body: &FunctionCallSites, negated: bool,
+) -> Result<CheckerPredicate, ProjectCheck> {
+    use super::symbolic_integer::IntegerIntersection;
+    enum Domain {
+        Boolean(bool),
+        Axis { binding: ReferenceBindingId, ty: ScalarType, values: IntegerSet },
+    }
+    enum Step<'a> {
+        Visit(&'a ScalarExpression, bool),
+        Join { union: bool },
+    }
+    let mut steps = vec![Step::Visit(expression, negated)];
+    let mut domains = Vec::new();
+    while let Some(step) = steps.pop() {
+        match step {
+            Step::Visit(ScalarExpression::Unary { operator: UnaryOperator::LogicalNot, operand, .. }, negated) =>
+                steps.push(Step::Visit(operand, !negated)),
+            Step::Visit(ScalarExpression::Binary { operator, left, right, .. }, negated)
+                if matches!(operator, BinaryOperator::And | BinaryOperator::Or) => {
+                steps.push(Step::Join { union: (*operator == BinaryOperator::Or) != negated });
+                steps.push(Step::Visit(right, negated));
+                steps.push(Step::Visit(left, negated));
+            }
+            Step::Visit(atom, negated) => {
+                domains.push(match proof_input_condition::<false>(atom, inputs, body, negated)? {
+                    CheckerPredicate::Boolean(value) => Domain::Boolean(value),
+                    CheckerPredicate::Integer(filter) => {
+                        let relation = IntegerRelation::from_operator(&filter.operator).ok_or(ProjectCheck::Unsupported)?;
+                        let values = IntegerSet::from_type(&filter.ty).ok_or(ProjectCheck::Unsupported)?
+                            .keep_relation(relation, &filter.bound);
+                        Domain::Axis { binding: filter.binding, ty: filter.ty, values }
+                    }
+                    _ => return Err(ProjectCheck::Unsupported),
+                });
+            }
+            Step::Join { union } => {
+                let right = domains.pop().ok_or(ProjectCheck::Unsupported)?;
+                let left = domains.pop().ok_or(ProjectCheck::Unsupported)?;
+                domains.push(match (left, right) {
+                    (Domain::Boolean(value), other) | (other, Domain::Boolean(value)) =>
+                        if value == union { Domain::Boolean(value) } else { other },
+                    (Domain::Axis { binding, ty, values }, Domain::Axis { binding: rhs, ty: rhs_ty, values: rhs_values }) => {
+                        // OR on different coordinates is not a Cartesian
+                        // product; it must not be widened into two marginals.
+                        if binding != rhs || ty != rhs_ty { return Err(ProjectCheck::Unsupported); }
+                        let values = if union { values.join(rhs_values) }
+                            else { match values.intersection(&rhs_values) {
+                                IntegerIntersection::Unchanged => values,
+                                IntegerIntersection::Empty => IntegerSet::default(),
+                                IntegerIntersection::Changed(next) => next,
+                            }};
+                        Domain::Axis { binding, ty, values }
+                    }
+                });
+            }
+        }
+    }
+    match domains.pop().filter(|_| domains.is_empty()).ok_or(ProjectCheck::Unsupported)? {
+        Domain::Boolean(value) => Ok(CheckerPredicate::Boolean(value)),
+        Domain::Axis { binding, values, .. } => Ok(CheckerPredicate::EntryDomain { binding, values }),
+    }
 }
 
 fn complement_integer_comparison(operator: &BinaryOperator) -> Option<&'static BinaryOperator> {
@@ -32073,7 +32139,7 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
         let occurrence = *topology.call_targets.keys().next().unwrap();
         let mut observer = MainFlowProofObserver::new((0, 0), (MainFlowProofCase {
             proof_source: &app, owner: &app, definition: ByteSpan::new(0, 0), proof: span, goal: span, filter: &[],
-            guard: CheckedIntegerGuardSlots { arity: 1, always_rejects: false, boolean: [None; 2], comparisons: Vec::new(), domain: None },
+            guard: CheckedIntegerGuardSlots { arity: 1, always_rejects: false, boolean: [None; 2], comparisons: Vec::new(), domains: Vec::new() },
             relation: IntegerRelation::from_operator(&BinaryOperator::LessEqual), bound: MainFlowProofBound::Literal(&bound),
             qualified_leaf: false, literal_leaf: None,
         }, None));
