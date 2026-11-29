@@ -1853,6 +1853,7 @@ pub(super) struct ProjectedStorage {
     // A canonical prepared declaration, not a spelling, identifies the allocation.
     scalars: Rc<HashMap<wosy_syntax::SourceSpan, (ScalarType, Rc<IntegerSet>)>>,
     fixed_arrays: Rc<HashMap<wosy_syntax::SourceSpan, (ScalarType, Rc<Vec<Rc<IntegerSet>>>)>>,
+    arbitrary_flat_arrays: Rc<HashMap<wosy_syntax::SourceSpan,ScalarType>>,
     changes: StorageDelta<(wosy_syntax::SourceSpan, Option<usize>), Rc<IntegerSet>>,
     float_initial: Rc<HashMap<wosy_syntax::SourceSpan,super::checker_project::ObservedFloatAtom>>,
     float_changes: StorageDelta<wosy_syntax::SourceSpan,super::checker_project::ObservedFloatAtom>,
@@ -1893,8 +1894,15 @@ impl ProjectedStorage {
     }
 
     fn overwrite_array_element(&mut self, declaration: &wosy_syntax::SourceSpan, ty: &ScalarType, index: usize, value: &BigInt) -> Option<()> {
-        let (ScalarType::Array { element, .. }, cells) = self.fixed_arrays.get(declaration)? else { return None; };
-        if element.as_ref() != ty || index >= cells.len()
+        let (array,extent)=if let Some((ty,cells))=self.fixed_arrays.get(declaration) {
+            (ty,u64::try_from(cells.len()).ok()?)
+        } else {
+            let array=self.arbitrary_flat_arrays.get(declaration)?;
+            let ScalarType::Array {length,..}=array else {return None;};
+            (array,*length)
+        };
+        let ScalarType::Array {element,..}=array else {return None;};
+        if element.as_ref() != ty || u64::try_from(index).ok()? >= extent
             || !super::typecheck::integer_literal_fits_type(value,ty) { return None; }
         self.changes.insert((declaration.clone(), Some(index)), Rc::new(IntegerSet::singleton(value)));
         Some(())
@@ -1937,16 +1945,27 @@ impl ProjectedStorage {
     }
 
     pub(super) fn has_observed_flat_array(&self,declaration:&wosy_syntax::SourceSpan) -> bool {
-        self.fixed_arrays.contains_key(declaration)
+        self.fixed_arrays.contains_key(declaration)||self.arbitrary_flat_arrays.contains_key(declaration)
+    }
+
+    pub(super) fn register_arbitrary_flat_integer(&mut self,declaration:wosy_syntax::SourceSpan,ty:&ScalarType) {
+        if matches!(ty,ScalarType::Array {element,..} if is_integer_type(element)) {
+            Rc::make_mut(&mut self.arbitrary_flat_arrays).insert(declaration,ty.clone());
+        }
     }
 
     pub(super) fn observed_flat_integer(&self,cell:&observed_f32_array::Cell,ty:&ScalarType) -> Option<&BigInt> {
         let [index]=cell.indices.as_ref() else { return None; };
         let index=usize::try_from(*index).ok()?;
-        let (ScalarType::Array {element,..},cells)=self.fixed_arrays.get(&cell.declaration)? else { return None; };
-        if element.as_ref()!=ty { return None; }
-        let known=cells.get(index)?;
-        self.changes.get(&(cell.declaration.clone(),Some(index))).unwrap_or(known).singleton_value()
+        if let Some((ScalarType::Array {element,..},cells))=self.fixed_arrays.get(&cell.declaration) {
+            if element.as_ref()!=ty {return None;}
+            let known=cells.get(index)?;
+            self.changes.get(&(cell.declaration.clone(),Some(index))).unwrap_or(known).singleton_value()
+        } else {
+            let ScalarType::Array {element,length,..}=self.arbitrary_flat_arrays.get(&cell.declaration)? else {return None;};
+            if element.as_ref()!=ty || u64::try_from(index).ok()? >= *length {return None;}
+            self.changes.get(&(cell.declaration.clone(),Some(index)))?.singleton_value()
+        }
     }
 
     pub(super) fn overwrite_flat_integer(&mut self,cell:&observed_f32_array::Cell,ty:&ScalarType,value:&BigInt) -> Option<()> {
@@ -2074,6 +2093,16 @@ impl ProjectedStorage {
 
     pub(super) fn observe_boolean(&mut self, declaration: wosy_syntax::SourceSpan, value: bool) {
         self.observe_scalar(declaration, &ScalarType::Bool, &BigInt::from(u8::from(value)));
+    }
+
+    // Independent entry has an initialized allocation of this type, not
+    // the value present when the module initialized. It remains unreadable
+    // to the exact interpreter until an authored write settles it.
+    pub(super) fn register_arbitrary_integer(&mut self,declaration:wosy_syntax::SourceSpan,ty:&ScalarType)->Option<()> {
+        let (low,high)=if *ty==ScalarType::Bool {(0u8.into(),1u8.into())}
+            else {super::typecheck::integer_bounds(ty)?};
+        Rc::make_mut(&mut self.scalars).insert(declaration,(ty.clone(),Rc::new(IntegerSet::closed_interval(low,high)?)));
+        Some(())
     }
 
     pub(super) fn observe_scalar(&mut self, declaration: wosy_syntax::SourceSpan, ty: &ScalarType, value: &BigInt) {
