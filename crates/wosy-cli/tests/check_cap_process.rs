@@ -1402,6 +1402,47 @@ fn check_cap_process_proves_sparse_radix_preimage_without_enumerating_the_interv
             assert_eq!(fs::read(project.output().join("radix.txt")).unwrap(), b"radix failure");
             project.clear();
         }
+        let selected = program.replace("core.require(key != -20", "core.narrow(key == -19")
+            .replace("1.0 } else", &format!("{} 1.0 }} else",
+                require("later", 17, "later.txt").replacen("false", "key == -19", 1)));
+        fs::write(project.0.join("src/main.w"), &selected).unwrap();
+        for flags in checks {
+            assert_terminal(&project.run(flags), 0, b"", b"");
+            assert!(!project.output().exists());
+        }
+        let impossible = selected.replace("core.narrow(key == -19", "core.narrow(key == -20");
+        fs::write(project.0.join("src/main.w"), impossible).unwrap();
+        for flags in checks {
+            assert_terminal(&project.run(flags), 13, b"radix failure", b"[radix failure]");
+            assert!(!project.output().join("later.txt").exists());
+            project.clear();
+        }
+        let compound = program.replace("key != -20", "key != -20 && (route >= 0 || leg == -3)");
+        fs::write(project.0.join("src/main.w"), &compound).unwrap();
+        for flags in checks {
+            assert_terminal(&project.run(flags), 0, b"", b"");
+            assert!(!project.output().exists());
+        }
+        let compound = compound.replace("key != -20", "key != -19");
+        fs::write(project.0.join("src/main.w"), compound).unwrap();
+        for flags in checks {
+            assert_terminal(&project.run(flags), 13, b"radix failure", b"[radix failure]");
+            project.clear();
+        }
+        let narrow_compound = selected.replace("core.narrow(key == -19",
+            "core.narrow((key == -19 && route < 0)");
+        fs::write(project.0.join("src/main.w"), &narrow_compound).unwrap();
+        for flags in checks {
+            assert_terminal(&project.run(flags), 0, b"", b"");
+            assert!(!project.output().exists());
+        }
+        let impossible = narrow_compound.replace("key == -19 && route < 0", "key == -20 && route < 0");
+        fs::write(project.0.join("src/main.w"), impossible).unwrap();
+        for flags in checks {
+            assert_terminal(&project.run(flags), 13, b"radix failure", b"[radix failure]");
+            assert!(!project.output().join("later.txt").exists());
+            project.clear();
+        }
         assert_terminal(&project.run(&["--main-flow-only"]), 0, b"", b"");
         assert!(!project.output().exists());
     }

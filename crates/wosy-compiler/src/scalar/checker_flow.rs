@@ -8534,7 +8534,8 @@ fn project_callable_compound_directive<'a>(
             charge_call_work(&mut work, row.len().saturating_add(1))?;
             Some(row.clone())
         }).collect::<Option<Vec<_>>>()?);
-        let [rejecting, passing] = if let Some(tree) = tree {
+        let carries_radix = before.0.iter().any(IntegerRow::has_closed_radix);
+        let [mut rejecting, mut passing] = if let Some(tree) = tree {
             let OccurrenceNode::Expression(condition) = calls.structure.edges.get(&(
                 OccurrenceParent::Expression(site), OccurrenceEdge::CallArgument(0),
             ))? else { return None; };
@@ -8555,6 +8556,13 @@ fn project_callable_compound_directive<'a>(
                 })?;
             [rejecting, passing]
         };
+        if carries_radix {
+            if require {
+                rejecting = IntegerInputs(realize_radix_rows(rejecting.0, &mut work)?);
+            } else {
+                passing = passing.close_radix_rows(false, &mut work)?;
+            }
+        }
         tracker.borrow().work.set(work);
         let rejected = if require {
             // The assertion must not affect subsequent flow. Only its
@@ -8564,7 +8572,12 @@ fn project_callable_compound_directive<'a>(
         } else if passing.is_unreachable() {
             // Report the authentic pre-Narrow witness exactly once, without
             // promoting hypothetical rejection candidates to continuations.
-            vec![before.0]
+            let mut original = before.0;
+            if carries_radix {
+                original = realize_radix_rows(original, &mut work)?;
+                tracker.borrow().work.set(work);
+            }
+            if original.is_empty() { Vec::new() } else { vec![original] }
         } else {
             tracker.borrow().charge(passing.0.len())?;
             survivors.0.extend(passing.0);
@@ -8605,6 +8618,24 @@ fn call_free_history_boolean_with_difference(condition: &super::reference::Check
         }
     }
     matches!(condition, Boolean::And(_) | Boolean::Or(_)) && valid(condition, difference)
+}
+
+// Each leaf narrows a single prepared coordinate. Carry the signed-radix
+// relation through short-circuit histories and project once per demanded
+// terminal lane; never treat correlated quotient/residue marginals as pairs.
+#[cfg(feature = "internal-checker")]
+fn radix_unary_boolean_tree(root: &super::reference::CheckerOrdinaryBoolean) -> bool {
+    use super::reference::CheckerOrdinaryBoolean as B;
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        match node {
+            B::And(children) | B::Or(children) => pending.extend(children.iter()),
+            B::Not(inner) => pending.push(inner),
+            B::Constant(_) | B::Integer(_) => {},
+            _ => return false,
+        }
+    }
+    true
 }
 
 #[cfg(feature = "internal-checker")]
@@ -8960,7 +8991,6 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                 if let Some(directive) = structure.checker_directives.get(&expression) {
                     #[cfg(feature = "internal-checker")]
                     if COLLECT && authored_return.discards_closed_float_output()
-                        && directive.operation == CheckerOperation::Require
                         && path.0.iter().any(IntegerRow::has_closed_radix)
                         && matches!(directive.predicate,
                             Some(CheckerPredicate::Boolean(_) | CheckerPredicate::Integer(_)))
@@ -8968,31 +8998,60 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                         let histories = roots.callable_history?;
                         let predicate = directive.predicate.as_ref()?;
                         roots.reached_obligation = true;
+                        let mut continuation = IntegerInputs::default();
                         for group in group_callable_rows(&path.0, |row| row.callable_history, path.0.len(), histories)? {
                             let mut rejected = IntegerInputs::default();
+                            let mut narrowed = IntegerInputs::default();
                             for row in group {
                                 histories.borrow().charge(row.len().saturating_add(1))?;
-                                for row in IntegerInputs(vec![row.clone()]).failing_witness(roots, predicate)?.0 {
-                                    let work = roots.ordinary_local_work.get_or_insert(0);
-                                    if let Some(exact) = realize_radix_requirement_witness(row, work)? {
-                                        rejected.0.push(exact);
+                                let source = IntegerInputs(vec![row.clone()]);
+                                match directive.operation {
+                                    CheckerOperation::Require =>
+                                        rejected.0.extend(source.failing_witness(roots, predicate)?.0),
+                                    CheckerOperation::Narrow => {
+                                        let (accepts, refuses, _) = source.split(roots, predicate)?;
+                                        let work = roots.ordinary_local_work.get_or_insert(0);
+                                        narrowed.0.extend(accepts.close_radix_rows(false, work)?.0);
+                                        rejected.0.extend(refuses.0);
                                     }
                                 }
                             }
-                            if !rejected.is_unreachable() {
+                            if !narrowed.is_unreachable() {
+                                // A narrowing selects feasible states from
+                                // this exact history; its other states are
+                                // not failed paths when one state survives.
+                                continuation.0.extend(narrowed.0);
+                                continue;
+                            }
+                            let work = roots.ordinary_local_work.get_or_insert(0);
+                            let witnesses = IntegerInputs(realize_radix_rows(rejected.0, work)?);
+                            if !witnesses.is_unreachable() {
                                 let tracker = histories.borrow();
                                 tracker.charge(roots.axes.len().saturating_add(1))?;
                                 let mut work = tracker.work.get();
-                                let equal_axes = rejected.common_equal_axes_bounded(&mut work)?;
+                                let equal_axes = witnesses.common_equal_axes_bounded(&mut work)?;
                                 tracker.work.set(work);
                                 drop(tracker);
                                 (failures.as_deref_mut()?.sink)(IntegerCheckFailure {
-                                    directive: expression, equal_axes, state: rejected, axes: roots.axes.clone(),
+                                    directive: expression, equal_axes, state: witnesses, axes: roots.axes.clone(),
                                 });
                                 roots.after_startup_candidate()?;
                             }
                         }
+                        if directive.operation == CheckerOperation::Narrow { path = continuation; }
                         continue;
+                    }
+                    #[cfg(feature = "internal-checker")]
+                    if COLLECT && authored_return.discards_closed_float_output()
+                        && path.0.iter().any(IntegerRow::has_closed_radix)
+                    {
+                        if let Some(tree) = structure.checker_ordinary_booleans.get(&expression)
+                            .filter(|tree| radix_unary_boolean_tree(tree))
+                        {
+                            project_callable_compound_directive(calls, roots, &mut path,
+                                expression, Some(tree), directive.operation, failures)?;
+                            continue;
+                        }
                     }
                     // Expand only after enclosing guards have narrowed the
                     // source. No witness may use independent marginals.
@@ -11807,11 +11866,22 @@ enum FiniteIntegerInstall {
     OverwriteSource,
 }
 
+#[cfg(feature = "internal-checker")]
+fn realize_radix_rows(rows: Vec<IntegerRow>, work: &mut usize) -> Option<Vec<IntegerRow>> {
+    let mut realized = Vec::with_capacity(rows.len());
+    for row in rows {
+        if let Some(exact) = realize_radix_witness(row, work)? {
+            realized.push(exact);
+        }
+    }
+    Some(realized)
+}
+
 // Select a feasible triple from the *already narrowed* rejecting row. The
 // projection's input hull alone is not sufficient when residue classes have
 // holes. Preserve all other typed axes and the original history identity.
 #[cfg(feature = "internal-checker")]
-fn realize_radix_requirement_witness(mut row: IntegerRow, work: &mut usize) -> Option<Option<IntegerRow>> {
+fn realize_radix_witness(mut row: IntegerRow, work: &mut usize) -> Option<Option<IntegerRow>> {
     let Some(relation) = row.closed_radix.take() else { return Some(Some(row)); };
     let read = |axis: Option<usize>| match axis {
         Some(axis) => row.get(axis).map(Rc::as_ref),
