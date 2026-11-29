@@ -2885,3 +2885,59 @@ fn pure_terminal_pairs_keep_all_order_paths_without_materializing_the_domain() {
         }
     }
 }
+
+
+#[test]
+fn isolated_full_width_pair_branches_keep_real_paths_and_diagnostics() {
+    use wosy_compiler::{
+        derive_scalar_declarations_from_cst, parse_source, prepare_loaded_scalar_ordered_local_proof_contexts,
+        ScalarCheckerScope, ScalarPreparationInputs, ScalarTargetLayout,
+    };
+    let owner = wosy_syntax::SourceIdentity::new(
+        "local".into(), "app".into(), "src/main.w".into(), "full-width-pair-branches".into());
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        for (ty, floor) in [("u128","0".to_owned()),("i128",i128::MIN.to_string())] {
+            let query=|guard:&str, expected:&str| {
+                let text = format!(r#"%%start
+                    f32({ty},{ty}) query = fn(left,right) {{
+                        if ({guard}) {{
+                            core.require(left <= right, {{.stdout="";.stderr="strict branch";.code=70;.files=[];}});
+                        }} else {{
+                            core.require({expected}, {{.stdout="";.stderr="complementary branch";.code=71;.files=[];}});
+                        }};
+                        1.0
+                    }};
+                %%end"#);
+                let parse = parse_source(owner.clone(),text.clone(),&[]);
+                assert!(parse.diagnostics.is_empty(),"{:?}",parse.diagnostics);
+                let symbolic = prepare_loaded_scalar_ordered_local_proof_contexts(
+                    vec![(derive_scalar_declarations_from_cst(parse.result.canonical_cst()),Vec::new())],
+                    [], vec![owner.clone()], ScalarPreparationInputs { target_layout },
+                    ScalarCheckerScope::CurrentPackage,Vec::new(),
+                ).unwrap().run_private_authored_root(std::num::NonZeroUsize::MIN)
+                    .unwrap_or_else(|err| panic!("{ty} ({guard}) ({expected}): {err:?}")).0;
+                let published=Fixture::new();
+                let layout=if target_layout==ScalarTargetLayout::NATIVE64 {"native"} else {"wasm-wasip1"};
+                published.package("",layout,"dev","",&text);
+                let result=published.run(&["--declared-package"]);
+                if symbolic.directives.is_empty() {
+                    assert_terminal(&result,0,b"",b"");
+                } else {
+                    assert_terminal(&result,71,b"",b"complementary branch");
+                }
+                symbolic
+            };
+            let proved = query("left < right","left >= right");
+            assert!(proved.active && proved.directives.is_empty());
+            let failed = query("left < right","left > right");
+            let [only] = failed.directives.as_slice() else { panic!("only the real equality path can fail"); };
+            assert_eq!(only.code().to_string(),"71");
+            for axis in [0,1] {
+                assert!(only.witness.intervals_at(0,axis).unwrap().map(|(lo,hi)| (lo.to_string(),hi.to_string()))
+                    .eq([(floor.clone(),floor.clone())]));
+            }
+            let offset = query("left < right && right > 0","left >= right || right <= 0");
+            assert!(offset.active && offset.directives.is_empty());
+        }
+    }
+}

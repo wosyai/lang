@@ -8174,6 +8174,13 @@ fn run_integer_callable<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool,
         }
         IntegerInputs(vec![row])
     };
+    #[cfg(feature = "internal-checker")]
+    let entry = if COLLECT && !USE_IMPORTED_BOUND && authored_return.discards_closed_float_output()
+        && entry_filter.is_none() && exact_arguments.is_none() && projected_slot.is_none()
+        && returns.is_none() && roots.startup_trace.is_none()
+    {
+        closed_pair_requirement_domain(calls, &roots, &entry).unwrap_or(entry)
+    } else { entry };
     let result = walk_integer_block::<USE_IMPORTED_BOUND, COLLECT, _>(calls, &mut roots, calls.structure.root, entry, tail, returns, &mut handle_call, &mut failures, &mut imports, authored_return)?;
     #[cfg(feature = "internal-checker")]
     if Authored::REQUIRE_TOTAL_RETURN && !matches!(result, IntegerControl::Returned) {
@@ -8963,10 +8970,10 @@ fn radix_lexical_representatives(
 
 #[cfg(feature = "internal-checker")]
 fn compound_terminal_pair<'a>(
-    tree: &'a super::reference::CheckerOrdinaryBoolean, roots: &IntegerRoots<'_>,
+    trees: impl IntoIterator<Item = &'a super::reference::CheckerOrdinaryBoolean>, roots: &IntegerRoots<'_>,
 ) -> Option<([usize; 2], Vec<OrdinaryIntegerAtom<'a>>)> {
     use super::reference::CheckerOrdinaryBoolean as B;
-    let mut pending = vec![tree];
+    let mut pending: Vec<_> = trees.into_iter().collect();
     let mut lexical = Vec::new();
     let mut literals = Vec::new();
     while let Some(node) = pending.pop() {
@@ -9015,6 +9022,80 @@ fn terminal_pair_order_representatives(
         }
     }
     Some(IntegerInputs(representatives))
+}
+
+#[cfg(feature = "internal-checker")]
+fn terminal_pair_partition(
+    before: &IntegerInputs, axes: [usize; 2], literals: Vec<OrdinaryIntegerAtom<'_>>, work: &mut usize,
+) -> Option<IntegerInputs> {
+    let mut cells = None::<IntegerInputs>;
+    for atom in literals {
+        // Literal boundaries stay exact before a representative from each
+        // order in each fixed-truth cell is passed to the ordinary checker.
+        let [mut lower, upper] = cells.as_ref().unwrap_or(before).ordinary_atom(atom, [true, true], work)?;
+        lower.0.extend(upper.0);
+        cells = Some(lower);
+    }
+    terminal_pair_order_representatives(cells.as_ref().unwrap_or(before), axes, work)
+}
+
+#[cfg(feature = "internal-checker")]
+fn closed_pair_requirement_domain(
+    calls: &FunctionCallSites, roots: &IntegerRoots<'_>, entry: &IntegerInputs,
+) -> Option<IntegerInputs> {
+    use super::reference::CheckerOrdinaryBoolean as B;
+    let structure = &calls.structure;
+    if !calls.call_occurrences.is_empty() || !structure.module_storage_uses.is_empty()
+        || !calls.callable_escapes.is_empty() || !calls.arms.is_empty()
+        || calls.conditionals.is_empty() || structure.checker_directives.is_empty()
+    { return None; }
+    let mut criteria = Vec::<Cow<'_,B>>::new();
+    let mut has_branch = false;
+    for (block_no, block) in structure.blocks.iter().enumerate() {
+        if block.unsafe_context { return None; }
+        for item in &block.items {
+            let BlockItemKind::Evaluation { expression } = item.kind else {
+                let BlockItemKind::FinalOutput(slot) = item.kind else { return None; };
+                if block_no != structure.root.0 || slot.output != 0
+                    || !structure.checker_literal_float_outputs.contains(&slot.expression)
+                { return None; }
+                continue;
+            };
+            let (site, predicate) = if let Some(directive) = structure.checker_directives.get(&expression) {
+                if directive.operation != CheckerOperation::Require || directive.output.has_module_values
+                    || !directive.output.state_files.is_empty() || directive.output.code_value.literal().is_none()
+                { return None; }
+                (expression, directive.predicate.as_ref())
+            } else {
+                let condition = match calls.conditionals.get(&expression)? {
+                    ConditionalRegion::Unit { condition, .. } => *condition,
+                    ConditionalRegion::Value { condition, .. }
+                        if structure.checked_types.expressions.get(&expression) == Some(&ScalarType::Unit) => *condition,
+                    _ => return None,
+                };
+                has_branch = true;
+                (condition, structure.checker_branches.get(&condition))
+            };
+            let prepared = if let Some(tree) = structure.checker_ordinary_booleans.get(&site) {
+                Cow::Borrowed(tree)
+            } else if let Some(comparison) = structure.checker_ordinary_integer_comparisons.get(&site) {
+                Cow::Owned(B::Lexical(comparison.clone()))
+            } else {
+                Cow::Owned(match predicate? {
+                    CheckerPredicate::Boolean(bit) => B::Constant(*bit),
+                    CheckerPredicate::Integer(test) => B::Integer(test.clone()),
+                    _ => return None,
+                })
+            };
+            criteria.push(prepared);
+        }
+    }
+    if !has_branch { return None; }
+    // Only exact pattern-equivalent cells enter a proof-only body that
+    // cannot export symbolic state or return a nonconstant result. Keep
+    // walking the original CFG to record each actual path and diagnostic.
+    let (axes, literals) = compound_terminal_pair(criteria.iter().map(Cow::as_ref), roots)?;
+    terminal_pair_partition(entry, axes, literals, &mut 0)
 }
 
 #[cfg(feature = "internal-checker")]
@@ -9087,17 +9168,8 @@ fn project_callable_compound_directive<'a>(
                             representatives = radix_lexical_representatives(&before, &operands, &mut work)?;
                             &representatives
                         } else { &before }
-                    } else if let Some((axes, literals)) = compound_terminal_pair(tree, roots) {
-                        let mut cells = None::<IntegerInputs>;
-                        for atom in literals {
-                            // Literal boundaries must remain exact before picking
-                            // order representatives within each fixed-truth cell.
-                            let [mut lower, upper] =
-                                cells.as_ref().unwrap_or(&before).ordinary_atom(atom, [true, true], &mut work)?;
-                            lower.0.extend(upper.0);
-                            cells = Some(lower);
-                        }
-                        representatives = terminal_pair_order_representatives(cells.as_ref().unwrap_or(&before), axes, &mut work)?;
+                    } else if let Some((axes, literals)) = compound_terminal_pair([tree], roots) {
+                        representatives = terminal_pair_partition(&before, axes, literals, &mut work)?;
                         &representatives
                     } else { &before }
                 } else { &before };
