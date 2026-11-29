@@ -14953,7 +14953,7 @@ pub(super) fn backward_literal_overwrite_failure(
     Some((parameter.ty.clone(), lower, upper, value.clone()))
 }
 
-fn integer_local<'a>(
+pub(super) fn integer_local<'a>(
     calls: &'a FunctionCallSites,
     region: &'a BindingRegion,
     block: BlockOrdinal,

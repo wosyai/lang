@@ -13237,6 +13237,71 @@ struct SourceLaunchCoverage {
 }
 
 #[cfg(feature = "internal-checker")]
+struct LeadingSourceCall<'a> {
+    site: OccurrenceOrdinal,
+    literal_locals: HashSet<&'a ReferenceBindingId>,
+}
+
+#[cfg(feature = "internal-checker")]
+fn leading_source_call(body:&FunctionCallSites)->Option<LeadingSourceCall<'_>> {
+    use super::reference::{OccurrenceEdge,OccurrenceNode,OccurrenceParent};
+    let st=&body.structure;
+    let mut pending=vec![(st.root,0,0)];
+    let mut visited=HashSet::from([st.root]);
+    let mut literal_locals=HashSet::new();
+    let mut introduced=Vec::new();
+    while let Some(&(block,next,restore))=pending.last() {
+        let region=st.blocks.get(block.0)?;
+        if region.unsafe_context {return None;}
+        let Some(item)=region.items.get(next) else {
+            pending.pop();
+            while introduced.len()>restore {literal_locals.remove(introduced.pop()?);}
+            continue;
+        };
+        pending.last_mut()?.1=next.checked_add(1)?;
+        match &item.kind {
+            BlockItemKind::Evaluation{expression}=>{
+                let Some(choice)=body.conditionals.get(expression) else {
+                    return Some(LeadingSourceCall{site:*expression,literal_locals});
+                };
+                let (condition,then_branch,otherwise)=match choice {
+                    ConditionalRegion::Unit{condition,then_block,fallthrough,..} if fallthrough==expression =>
+                        (*condition,*then_block,None),
+                    ConditionalRegion::Value{condition,then_block,else_block,resume,..}
+                        if resume==expression && st.checked_types.expressions.get(expression)==Some(&ScalarType::Unit) =>
+                        (*condition,*then_block,Some(*else_block)),
+                    _=>return None,
+                };
+                let parent=OccurrenceParent::Expression(*expression);
+                if st.edges.get(&(parent,OccurrenceEdge::Condition))!=Some(&OccurrenceNode::Expression(condition))
+                    || st.edges.get(&(parent,OccurrenceEdge::ThenBranch))!=Some(&OccurrenceNode::Block(then_branch))
+                    || otherwise.is_some_and(|else_branch|st.edges.get(&(parent,OccurrenceEdge::ElseBranch))!=Some(&OccurrenceNode::Block(else_branch)))
+                {return None;}
+                let chosen=if closed_literal_boolean(body,condition)? {Some(then_branch)} else {otherwise};
+                if let Some(chosen)=chosen {
+                    if !visited.insert(chosen) {return None;}
+                    pending.push((chosen,0,introduced.len()));
+                }
+            }
+            BlockItemKind::Binding(binding)=>{
+                let ([receiver],BindingInitialization::Outputs(outputs))=
+                    (binding.receivers(),&binding.initialization) else {return None;};
+                let (identity,ty,value)=super::checker_flow::integer_local(body,binding,block,item.position)?;
+                if receiver.contextual_storage.is_some() || !outputs.secondary.is_empty()
+                    || identity.kind!=super::ReferenceBindingKind::Declared
+                    || identity.declaration_span!=receiver.span || &receiver.ty!=ty
+                    || st.checked_types.expressions.get(&outputs.primary)!=Some(ty)
+                    || !integer_literal_fits_type(value,ty) || !literal_locals.insert(identity)
+                {return None;}
+                introduced.push(identity);
+            }
+            _=>return None,
+        }
+    }
+    None
+}
+
+#[cfg(feature = "internal-checker")]
 fn certainly_reached_from_unused_source(
     owner: &PreparedCheckerProject,
     ordered: &[PreparedCallable],
@@ -13250,12 +13315,11 @@ fn certainly_reached_from_unused_source(
     }) {
         return None;
     }
-    let leading = ordered.iter().filter_map(|&target| {
-        let body = calls.function_body(target.0, target.1, None)?;
-        let first = body.structure.blocks.get(body.structure.root.0)?.items.first()?;
-        let BlockItemKind::Evaluation { expression } = first.kind else { return None; };
-        Some((target, expression))
+    let prefixes:HashMap<_,_>=ordered.iter().filter_map(|&target| {
+        let body=calls.function_body(target.0,target.1,None)?;
+        Some((target,leading_source_call(body)?))
     }).collect();
+    let leading=prefixes.iter().map(|(&target,prefix)|(target,prefix.site)).collect();
     let (census, foreign) = SourceCallCensus::build_ingress(project, calls, ordered.iter().copied(), leading)?;
     if foreign != 0 { return None; }
     let mut remaining = HashMap::new();
@@ -13276,9 +13340,8 @@ fn certainly_reached_from_unused_source(
         let visit = || -> Option<PreparedCallable> {
             let body = calls.function_body(caller.0, caller.1, None)?;
             if !closed_callable_history_body(body) { return None; }
-            let region = body.structure.blocks.get(body.structure.root.0)?;
-            let BlockItemKind::Evaluation { expression: site } = region.items.first()?.kind
-                else { return None; };
+            let prefix=prefixes.get(&caller)?;
+            let site=prefix.site;
             let signature = body.checked_call_signatures.get(&site)?;
             let [result] = signature.outputs.outputs.as_slice() else { return None; };
             if result.ty != ScalarType::Unit { return None; }
@@ -13295,7 +13358,7 @@ fn certainly_reached_from_unused_source(
                 if let Some(literal) = body.structure.prepared_range_literals.get(&arg) {
                     if !integer_literal_fits_type(literal, ty) { return None; }
                 } else if !matches!(body.prepared_plain_name(arg), Some(PlainNameIdentity::Lexical(id))
-                    if body.boundary.checker_parameter_bindings.as_ref().is_some_and(|formals| formals.contains(id)))
+                    if prefix.literal_locals.contains(id) || body.boundary.checker_parameter_bindings.as_ref().is_some_and(|formals| formals.contains(id)))
                 {
                     return None;
                 }
@@ -23128,7 +23191,11 @@ i32(i32) transform=fn(x) { x };
                     ("TARGET(1);", "TARGET(2);", depth + 1),
                     ("TARGET(1);", "if(false){TARGET(2);};", 0),
                     ("if(false){TARGET(1);};", "", 0),
-                    ("u8 parameter=1;TARGET(parameter);", "", 0),
+                    ("u8 parameter=1;TARGET(parameter);", "", depth + 1),
+                    ("u8 parameter=1;TARGET(parameter);", "", depth + 1),
+                    ("if(true){u8 parameter=1;TARGET(parameter);};", "", depth + 1),
+                    ("if(false){};u8 parameter=1;TARGET(parameter);", "", depth + 1),
+                    ("u8 parameter=1;parameter=2;TARGET(parameter);", "", 0),
                 ] {
                     let mut text = format!("%%start\nunit(u8) leaf=fn(x){{core.require(x==1,{OUTPUT});}};\n");
                     let mut child = "leaf".to_owned();

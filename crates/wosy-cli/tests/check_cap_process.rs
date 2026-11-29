@@ -3716,6 +3716,22 @@ fn whole_package_unit_launches_preserve_the_adversarial_second_caller() {
                 fixture.package("", target, "dev", "", &make(depth, 1, Some(2), false));
                 assert_terminal(&fixture.run(flags), 82, b"", b"wrong real launch");
             }
+            let with_local=make(2,1,None,false).replace("step_1(1);","u8 p=1;step_1(p);");
+            fixture.package("",target,"dev","",&with_local);
+            assert_terminal(&fixture.run(flags),0,b"",b"");
+            let wrong=make(2,1,Some(2),false).replace("step_1(1);","u8 p=1;step_1(p);")
+                .replace("step_1(2);","u8 p=2;step_1(p);");
+            fixture.package("",target,"dev","",&wrong);
+            assert_terminal(&fixture.run(flags),82,b"",b"wrong real launch");
+            let assigned=with_local.replace("step_1(p);","p=2;step_1(p);");
+            fixture.package("",target,"dev","",&assigned);
+            assert!(!fixture.run(flags).status.success(),"a mutable prefix cannot certify a narrowed launch");
+            let guarded=make(2,1,None,false).replace("step_1(1);","if(true){u8 p=1;step_1(p);};");
+            fixture.package("",target,"dev","",&guarded);
+            assert_terminal(&fixture.run(flags),0,b"",b"");
+            let wrong_arm=make(2,1,Some(2),false).replace("step_1(2);","if(true){u8 p=2;step_1(p);};");
+            fixture.package("",target,"dev","",&wrong_arm);
+            assert_terminal(&fixture.run(flags),82,b"",b"wrong real launch");
             fixture.package("", target, "dev", "", &make(2, 1, None, true));
             assert!(!fixture.run(flags).status.success(), "conditional-only use must not certify unused leaf");
             fixture.package("", target, "dev", OPAQUE_CHECK_BUILDER, &make(2, 1, None, false));
