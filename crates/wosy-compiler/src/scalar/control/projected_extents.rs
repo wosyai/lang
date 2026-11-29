@@ -1294,7 +1294,6 @@ impl<'a> ProjectedExtents<'a> {
         let mut vacant_releases = BTreeSet::new();
         let mut explicit_roots = BTreeSet::new();
         let mut conditional_root_releases = BTreeSet::new();
-        let mut nested_root_releases = BTreeSet::new();
         for (&assignment, transition) in transitions.iter().flat_map(|(point, events)| events.iter().map(move |event| (point, event))) {
             let (from, key, transfer, detached) = match transition {
                 T::Construction { .. } | T::Standard { .. } => continue,
@@ -1500,7 +1499,6 @@ impl<'a> ProjectedExtents<'a> {
                 let release = root_releases.1.get_mut(&call)?;
                 let owner = indexed_plain_releases.get_key_value(&release.owner)?.0;
                 let root = root_of(&live.aliases, owner);
-                if live.nested.contains_key(root) { nested_root_releases.insert(root.clone()); }
                 if !live.pending.is_empty() || !live.owners.remove(&(owner, None))
                     || !live.root_retired.insert(owner) || live.loans.contains_key(&(owner, None))
                     || live.indexed_loans.iter().any(|issue|
@@ -1793,7 +1791,6 @@ impl<'a> ProjectedExtents<'a> {
                 }
             }
         }
-        if !nested_root_releases.is_disjoint(&conditional_root_releases) { return None; }
         Some((retirements, indexed_replacements, detached_releases, vacant_releases, conditional_children, branch_children, absent_join_points, explicit_roots, conditional_root_releases))
     }
 
