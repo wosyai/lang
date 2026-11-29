@@ -537,6 +537,12 @@ pub(super) fn closed_local_observed_store_route(project:&ScalarProject,calls:&Pr
             || body.structure.blocks.iter().any(|block| block.unsafe_context)
             || !body.structure.prepared_callable_value_uses.is_empty()
         { return None; }
+        // The scalar VM cannot replace a whole nominal value. Let the
+        // projected aggregate evaluator retain its transactional field path
+        // rather than choosing this provider based on another scalar write.
+        if body.assignments.values().any(|group|group.destinations().any(|destination|
+            matches!(&destination.replacement,AssignmentReplacement::Resolved(ScalarType::Struct(_)))
+        )) { return None; }
         if !writes {
             let body_owner = &project.modules.get(target.0)?.source;
             writes = body_owner==owner && body.assignments.values().any(|group| group.destinations().any(|destination| {
