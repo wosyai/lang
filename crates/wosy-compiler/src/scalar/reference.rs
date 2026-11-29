@@ -4145,7 +4145,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             let [ReferencePlaceProjection::Field(ScalarFieldReference::Resolved(field))] = target.projections.as_slice()
                 else { return None; };
             let lane = (target.binding.clone(), field.clone());
-            if *rhs_point != rhs || !self.proof_points.indexed_carrier_roots.contains_key(&lane) { return None; }
+            if *rhs_point != rhs { return None; }
             let read = self.cfg.points.get(rhs.0)?;
             let [moved] = read.successors.as_slice() else { return None; };
             let CfgPointKind::Move { owner, place, ty: ScalarType::RuntimeArray { .. } } =
@@ -4267,7 +4267,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 if let Ok(Some(PreparedPlaceRoot::Lexical(owner))) = self.prepared_place_root(root, *span) {
                     if types.places.get(&ordinal).is_some_and(aggregate::ordinary_value)
                         && matches!(types.places.get(&root), Some(ScalarType::Struct(id)) if id == &field.structure)
-                        && self.proof_points.indexed_carrier_roots.keys().any(|(carrier, _)| carrier == owner)
+                        && (self.proof_points.indexed_carrier_roots.keys().any(|(carrier, _)| carrier == owner)
+                            || self.proof_points.indexed_carrier_installs.values().any(|((carrier, _), _)| carrier == owner))
                     {
                         self.proof_points.carrier_scalar_members.insert(point, (owner.clone(), field.clone(), ordinal));
                     }
@@ -4528,7 +4529,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
             if matches!(place, ScalarPlace::Field { .. }) {
                 let canonical = self.proof_place(place, ordinal).into_owned();
                 self.record_runtime_array_field_site(point, ordinal, &canonical, None);
-                if pointer_point.is_none() && !self.proof_points.indexed_carrier_roots.is_empty() {
+                if pointer_point.is_none() && (!self.proof_points.indexed_carrier_roots.is_empty()
+                    || !self.proof_points.indexed_carrier_installs.is_empty())
+                {
                     self.record_projected_array_access(point, ordinal, None);
                 }
             } else if pointer_point.is_none() && matches!(place, ScalarPlace::Index { base, .. }
@@ -4543,7 +4546,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
         if let CheckedReadSource::PreparedMember { binding, ty, ordinal } = source {
             if self.capture_call_points && self.capture_projected_owners && pointer_point.is_none()
                 && aggregate::ordinary_value(ty)
-                && self.proof_points.indexed_carrier_roots.keys().any(|(carrier, _)| carrier == binding)
+                && (self.proof_points.indexed_carrier_roots.keys().any(|(carrier, _)| carrier == binding)
+                    || self.proof_points.indexed_carrier_installs.values().any(|((carrier, _), _)| carrier == binding))
             {
                 if let CfgPointKind::ReadPlace { place: ScalarPlace::Field {
                     base, field: ScalarFieldReference::Resolved(field), ..
@@ -6955,7 +6959,10 @@ impl<'a> ReferenceFlowBuilder<'a> {
             ) {
                 if let CfgPointKind::Bind { binding: detached } = &self.cfg.points[bind.0].kind {
                     let key = (source.clone(), field.clone());
-                    if let Some(root) = self.proof_points.indexed_carrier_roots.get(&key) {
+                    let candidate = self.proof_points.indexed_carrier_installs.values().rev()
+                        .find_map(|(lane, root)| (lane == &key).then_some(root))
+                        .or_else(|| self.proof_points.indexed_carrier_roots.get(&key));
+                    if let Some(root) = candidate {
                         self.proof_points.indexed_detached_roots.insert(detached.clone(), root.clone());
                     }
                     self.proof_points.detached_projected_arrays.insert(detached.clone(), key);
@@ -7587,8 +7594,10 @@ impl<'a> ReferenceFlowBuilder<'a> {
             {
                 let canonical = self.proof_place(&target.place, slot.destination).into_owned();
                 self.record_runtime_array_field_site(install, slot.destination, &canonical, None);
-                if !self.proof_points.indexed_carrier_roots.is_empty() {
+                if !self.proof_points.indexed_carrier_roots.is_empty() || !self.proof_points.indexed_carrier_installs.is_empty() {
                     self.record_projected_array_access(install, slot.destination, Some(rhs_point));
+                }
+                if !self.proof_points.indexed_owner_installs.is_empty() {
                     self.nominate_indexed_carrier_install(install, rhs_point);
                 }
                 if let Some(value) = primary_array_producer {
@@ -20504,7 +20513,8 @@ fn build_function_reference_cfg(
             let mut fields = builder.proof_points.projected_array_accesses.values().map(|access| &access.field)
                 .chain(builder.proof_points.indexed_owner_installs.values().filter_map(|install|
                     install.carrier.as_ref().map(|(_, field)| field)))
-                .chain(builder.proof_points.indexed_carrier_roots.keys().map(|(_, field)| field)).peekable();
+                .chain(builder.proof_points.indexed_carrier_roots.keys().map(|(_, field)| field))
+                .chain(builder.proof_points.indexed_carrier_installs.values().map(|((_, field), _)| field)).peekable();
             let lanes = if fields.peek().is_some() {
                 super::static_calls::projected_field_lanes_by(fields, |id|
                     builder.structs.iter().find(|structure| structure.id == *id))?

@@ -23559,19 +23559,25 @@ run(true,3,5,7,6);
             Err(failure) => failure.into_ordered_diagnostics(),
         };
         assert!(diagnostics.iter().any(|error| error.code == "B0003"), "{diagnostics:?}");
+        let initialized_later = replaced_and_read
+            .replace("Row[count] rows;
+    u64[original_len] original;
+    rows[0].child = original;",
+                "Row[original_len] rows;");
         for (candidate, fixture) in [(text, "indexed-carrier-move"),
             (composed.as_str(), "indexed-carrier-composed"), (retained.as_str(), "indexed-carrier-retained"),
             (reattached.as_str(), "indexed-carrier-reattached"), (replaced.as_str(), "indexed-carrier-replaced"),
             (replaced_and_read.as_str(), "indexed-carrier-replaced-detached"),
             (filled_with_other.as_str(), "indexed-carrier-replaced-vacant"),
-            (moved_between_carriers.as_str(), "indexed-carrier-replaced-transfer")] {
+            (moved_between_carriers.as_str(), "indexed-carrier-replaced-transfer"),
+            (initialized_later.as_str(), "indexed-carrier-replaced-empty")] {
             let prepared = prepare(candidate).unwrap_or_else(|failure| panic!("{:?}", failure.into_ordered_diagnostics()));
             let build = analyze_scalar_build(&prepared);
             assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
             let ir = emit_scalar_build_project_llvm(&build).unwrap_or_else(|error| panic!("{fixture}: {error}")).to_text();
             let run = project_function_name(&source, "run");
             let caller = self_tail_test_body(&ir, "i64", &run);
-            let expected_calls = if fixture.starts_with("indexed-carrier-replaced") { 4 } else { 3 };
+            let expected_calls = if fixture.starts_with("indexed-carrier-replaced") && !fixture.ends_with("empty") { 4 } else { 3 };
             assert_eq!(caller.matches("call ptr @__wosy_core_alloc").count(), expected_calls, "{caller}");
             assert_eq!(caller.matches("call void @__wosy_core_free").count(), expected_calls, "{caller}");
             if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {

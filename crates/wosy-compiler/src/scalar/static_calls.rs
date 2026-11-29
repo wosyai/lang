@@ -817,6 +817,7 @@ impl<'a> ScalarBuildValidation<'a> {
         let mut fields = facts.projected_array_accesses.values().map(|access| &access.field)
             .chain(facts.indexed_owner_installs.values().filter_map(|install| install.carrier.as_ref().map(|(_, field)| field)))
             .chain(facts.indexed_carrier_roots.keys().map(|(_, field)| field))
+            .chain(facts.indexed_carrier_installs.values().map(|((_, field), _)| field))
             .peekable();
         let lanes = if fields.peek().is_some() { projected_field_lanes(&self.prepared.project, fields)? }
             else if !facts.indexed_owner_installs.is_empty() { BTreeMap::new() }
