@@ -1542,10 +1542,19 @@ impl<'a> ProjectedExtents<'a> {
             if node.element != indexed.backing.element || node.presence != IndexedChildPresence::Live
                 || inputs.get(&occurrence)?.shape.nodes.iter().any(|node| node.parent == Some(slot))
             { return None; }
-            for (&(root, child), retirements) in &child_events {
-                if root == occurrence && (overlaps(root, slot, child)? || overlaps(root, child, slot)?)
-                    && retirements.iter().any(|&end| has_reachable(end, issue, &mut |point| point == issue))
+            // A result exports one leaf allocation, so only its own slot or
+            // an ancestor can retire its backing. Don't revisit sibling or
+            // unrelated formal receipts with their own retirement histories.
+            let nodes = &inputs.get(&occurrence)?.shape.nodes;
+            let mut covering = Some(slot);
+            while let Some(child) = covering {
+                if child_events.get(&(occurrence, child)).is_some_and(|retirements|
+                    retirements.iter().any(|&end| (!forward_graph || end <= issue)
+                        && has_reachable(end, issue, &mut |point| point == issue)))
                 { return None; }
+                let parent = nodes.get(child)?.parent;
+                if parent.is_some_and(|parent| parent >= child) { return None; }
+                covering = parent;
             }
             Some(EmittableProjectedReturn {
                 owner: source.clone(), source: source.clone(), field: field.clone(),
@@ -1569,8 +1578,8 @@ impl<'a> ProjectedExtents<'a> {
             }
             let &(slot, node) = paths.get(&(parent, &loan.row, &loan.field))?;
             if node.element != loan.element || node.presence != IndexedChildPresence::Live { return None; }
-            for (&(root, child), retirements) in &child_events {
-                if root == occurrence && (overlaps(root, slot, child)? || overlaps(root, child, slot)?)
+            for (&(root, child), retirements) in child_events.range((occurrence, 0)..=(occurrence, usize::MAX)) {
+                if (overlaps(root, slot, child)? || overlaps(root, child, slot)?)
                     && retirements.iter().any(|&retired| crosses_end(retired, region))
                 { return None; }
             }
