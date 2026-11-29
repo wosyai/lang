@@ -4642,6 +4642,95 @@ fn indexed_tree_owning_formal_receives_the_original_caller_sidecar() {
 }
 
 #[test]
+fn indexed_tree_handoff_preserves_previously_retired_child_state() {
+    let input = include_str!("fixtures/projected-owner-returned-indexed-tree.w");
+    let source_text = input.replace("u64(u64,u64) observe = fn(count,index) {", r#"u64(Branch[],u64) _read = fn(incoming,index) {
+    *(u64[]) first = &incoming[0].tips[0].payload;
+    (*first)[index]
+};
+u64(u64,u64) observe = fn(count,index) {"#)
+        .replace("    *(u64[]) first = &incoming[0].tips[0].payload;
+    *(u64[]) second = &incoming[0].tips[1].payload;
+    (*first)[index] + (*second)[0]",
+                 "    unsafe { core.free(&incoming[0].tips[1].payload); };
+    _read(incoming,index)");
+    let src = source("projected_indexed_tree_retired_handoff", "src/main.w");
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        for variant in ["mandatory", "conditional", "cohort"] {
+            let conditional = variant != "mandatory";
+            let mut fixture = if conditional {
+                source_text.replace("    unsafe { core.free(&incoming[0].tips[1].payload); };",
+                    "    if (index != 0) { unsafe { core.free(&incoming[0].tips[1].payload); }; } else {};")
+            } else { source_text.clone() };
+            if variant == "cohort" {
+                fixture = fixture.replace("%%end", r#"u64(u64,u64) observe_clean = fn(count,index) {
+    Branch[] incoming = _build(count);
+    _read(incoming,index)
+};
+%%end"#);
+            }
+            let prepare = |fixture| prepare_scalar_project_with_access(
+                vec![(declarations(&src, fixture), Vec::new())], vec![src.clone()],
+                ScalarPreparationInputs { target_layout },
+                Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+            ).unwrap_or_else(|failure| panic!("{:?}", failure.diagnostics));
+            let actual = prepare(&fixture);
+            let build = analyze_scalar_build(&actual);
+            assert!(build.diagnostics().is_empty(), "{target_layout:?} {conditional}: {:?}", build.diagnostics());
+            let llvm = emit_scalar_build_project_llvm(&build)
+                .unwrap_or_else(|error| panic!("{target_layout:?} {conditional}: {error}")).to_text();
+            let context = Context::create();
+            let memory = MemoryBuffer::create_from_memory_range_copy(llvm.as_bytes(), "retired child handoff");
+            let module = context.create_module_from_ir(memory).unwrap();
+            module.verify().unwrap();
+            use inkwell::values::AnyValue;
+            let receiver = module.get_function(&function_with_suffix(&module, "_read")).unwrap();
+            assert_eq!(receiver.get_linkage(), inkwell::module::Linkage::Internal);
+            assert_eq!(receiver.count_params(), 3);
+            let body = receiver.print_to_string().to_string();
+            assert!(body.contains("tree_received_live") && !body.contains("@__wosy_core_alloc("), "{body}");
+            let caller_name = function_with_suffix(&module, "observe");
+            let caller = module.get_function(&caller_name).unwrap().print_to_string().to_string();
+            assert!(caller.contains("tree_handoff_liveness") && caller.contains("tree_handoff_retained_child"), "{caller}");
+            assert_eq!(caller.matches("call void @__wosy_core_free(").count(), 1, "{caller}");
+            let clean = if variant == "cohort" {
+                let name = function_with_suffix(&module, "observe_clean");
+                let ir = module.get_function(&name).unwrap().print_to_string().to_string();
+                assert!(ir.contains("tree_handoff_liveness") && !ir.contains("@__wosy_core_free("), "{ir}");
+                assert!(!ir.contains("tree_handoff_retained_child"), "{ir}");
+                Some(name)
+            } else { None };
+            if let Some(path) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
+                let layout = if target_layout == ScalarTargetLayout::NATIVE64 { "native64" } else { "wasm32" };
+                let llvm = llvm.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
+                let mut adapter = format!(r#"
+define i64 @wosy_checked_projected_observe(i64 %count, i64 %index) {{
+    %value = call i64 @{caller_name}(i64 %count, i64 %index)
+    ret i64 %value
+}}
+"#);
+                if let Some(clean) = clean {
+                    adapter.push_str(&format!(r#"
+define i64 @wosy_checked_projected_observe_clean(i64 %count, i64 %index) {{
+    %value = call i64 @{clean}(i64 %count, i64 %index)
+    ret i64 %value
+}}
+"#));
+                }
+                std::fs::write(std::path::Path::new(&path).join(format!("indexed-tree-retired-handoff-{variant}-{layout}.ll")),
+                    format!("{llvm}{adapter}")).unwrap();
+            }
+            let wrong = fixture.replace("first = &incoming[0].tips[0].payload", "first = &incoming[0].tips[1].payload");
+            let invalid = prepare(&wrong);
+            let checked = analyze_scalar_build(&invalid);
+            assert!(checked.diagnostics().iter().any(|diagnostic| diagnostic.code == "B0003"),
+                "{target_layout:?} {conditional}: {:?}", checked.diagnostics());
+            assert!(emit_scalar_build_project_llvm(&checked).is_err());
+        }
+    }
+}
+
+#[test]
 fn indexed_tree_generic_receivers_validate_each_real_reserved_instance() {
     let fixture = include_str!("fixtures/projected-owner-returned-indexed-tree.w")
         .replace("u64(u64,u64) observe = fn(count,index) {", r#"generic T;

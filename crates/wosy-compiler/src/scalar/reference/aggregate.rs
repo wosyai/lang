@@ -12290,7 +12290,7 @@ impl ProjectReferenceResults {
                 let handoff = handoff_uses.get(&site).map(|&(_, occurrence, point)| (occurrence, point));
                 Some((site, query.indexed_tree_receiver(&selected, &BTreeMap::new(), sites.structure.root.0, handoff)?))
             }).collect::<Option<BTreeMap<_, _>>>();
-            let Some(body_plans) = body_plans else { continue; };
+            let Some(mut body_plans) = body_plans else { continue; };
             let formal_plans = formal_targets.iter().map(|&target @ (module, item, arm)| {
                 if uses.declaration_escapes.contains(&(module, item)) || uses.exact_external_uses.contains(&target) { return None; }
                 let target_sites = module_at(module)?.calls.function_body(item, arm)?;
@@ -12299,17 +12299,29 @@ impl ProjectReferenceResults {
                 { return None; }
                 let target_query = self.projected_array_extents(module, item, arm)?;
                 let callers = uses.consumers.get(&target)?;
-                let mut common = None;
+                let mut common: Option<BTreeMap<_, crate::scalar::control::projected_tree::IndexedTreeShape>> = None;
                 for caller in callers {
                     let handoff = body_plans.get(&caller.body)?.tree_handoff.as_ref()?;
                     if !caller.closed || handoff.call != caller.occurrence.0 || handoff_uses.get(&caller.body)?.0 != target { return None; }
                     let source = self.projected_array_extents(caller.body.0, caller.body.1, caller.body.2)?;
                     let selected = source.indexed_handoff_shapes(handoff, &target_query)?;
-                    if common.as_ref().is_some_and(|previous| previous != &selected) { return None; }
-                    common = Some(selected);
+                    if let Some(existing) = &mut common {
+                        if existing.len() != selected.len() { return None; }
+                        for (formal, incoming) in selected {
+                            existing.get_mut(&formal)?.join_handoff_presence(&incoming)?;
+                        }
+                    } else { common = Some(selected); }
                 }
+                let common = common?;
                 let plan = target_query.indexed_tree_receiver(
-                    &BTreeMap::new(), &common?, target_sites.structure.root.0, None)?;
+                    &BTreeMap::new(), &common, target_sites.structure.root.0, None)?;
+                for caller in callers {
+                    let handoff = body_plans.get_mut(&caller.body)?.tree_handoff.as_mut()?;
+                    for (&formal, lane) in &mut handoff.lanes {
+                        lane.cohort_conditions = common.get(&formal)?.nodes.iter().enumerate().filter_map(|(index, node)|
+                            (node.presence == crate::scalar::control::IndexedChildPresence::Conditional).then_some(index)).collect();
+                    }
+                }
                 Some((target, plan))
             }).collect::<Option<Vec<_>>>();
             if let Some(formal_plans) = formal_plans {

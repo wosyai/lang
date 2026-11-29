@@ -24,8 +24,15 @@ pub(super) fn emit_return<'ctx>(
 ) -> Result<(), String> {
     let conditional = super::projected_owner::tree_output_has_conditional_children(state)
         .ok_or("indexed tree result has no exact sidecar shape")?;
-    let element = record_type(context, conditional);
     let pairs = super::projected_owner::move_indexed_tree_out(state, block, result, outputs, context)?;
+    write_tree_records(context, state, storage, conditional, pairs)
+}
+
+fn write_tree_records<'ctx>(
+    context: &'ctx Context, state: &EmitState<'ctx, '_>, storage: PointerValue<'ctx>,
+    conditional: bool, pairs: Vec<super::projected_owner::IndexedTreeRecord<'ctx>>,
+) -> Result<(), String> {
+    let element = record_type(context, conditional);
     for (index, super::projected_owner::IndexedTreeRecord { pair, live }) in pairs.into_iter().enumerate() {
         let record = state.builder.build_insert_value(element.get_undef(), pair.backing(), 0, "tree_backing")
             .map_err(builder_error)?.into_struct_value();
@@ -146,6 +153,35 @@ pub(super) fn bind_formal<'ctx>(
     super::projected_owner::bind_tree_formal(context, state, formal, name, ty, backing, input, pairs)
 }
 
+pub(super) fn repack_retired_children<'ctx>(
+    context: &'ctx Context, state: &EmitState<'ctx, '_>, original: PointerValue<'ctx>,
+    lane: &crate::scalar::control::projected_tree::IndexedTreeHandoffLane,
+    flags: &BTreeMap<usize, PointerValue<'ctx>>,
+) -> Result<PointerValue<'ctx>, String> {
+    let output = lane.forwarded_shape();
+    if !output.has_conditional_children() || flags.len() != lane.retired.len() {
+        return Err("no exact child retirement state for the indexed handoff".into());
+    }
+    let mut records = read_tree_records(context, state, original, &lane.input.shape, None)?;
+    for (slot, node) in output.nodes.iter().enumerate() {
+        let parent = node.parent.map(|parent| records[parent + 1].live);
+        let present = &mut records[slot + 1].live;
+        if let Some(flag) = flags.get(&slot) {
+            *present = state.builder.build_load(context.bool_type(), *flag, "tree_handoff_retained_child")
+                .map_err(builder_error)?.into_int_value();
+        }
+        if let Some(parent) = parent {
+            if node.presence == crate::scalar::control::IndexedChildPresence::Conditional {
+                *present = state.builder.build_and(*present, parent, "tree_handoff_live_path").map_err(builder_error)?;
+            }
+        }
+    }
+    let width = u32::try_from(records.len()).map_err(|_| "indexed tree handoff cannot be represented on the stack")?;
+    let storage = entry_alloca(state, record_type(context, true).array_type(width).into(), "tree_handoff_liveness")?;
+    write_tree_records(context, state, storage, true, records)?;
+    Ok(storage)
+}
+
 pub(super) fn emit_handoff<'ctx, 'module>(
     context: &'ctx Context, state: &mut EmitState<'ctx, 'module>,
     expression: &ScalarExpression, arguments: &[ScalarExpression],
@@ -176,7 +212,7 @@ pub(super) fn emit_handoff<'ctx, 'module>(
         };
         operands.push(BasicMetadataValueEnum::from(take_basic(value)?));
     }
-    operands.extend(super::projected_owner::take_tree_handoff(state, handoff, &operands)?
+    operands.extend(super::projected_owner::take_tree_handoff(context, state, handoff, &operands)?
         .into_iter().map(BasicMetadataValueEnum::from));
     let result = state.builder.build_call(callee, &operands, "tree_consumer").map_err(builder_error)?;
     super::expression::ordinary_call_result(result.try_as_basic_value(), outputs)

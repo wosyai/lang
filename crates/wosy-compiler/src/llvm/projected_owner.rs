@@ -1484,7 +1484,7 @@ pub(super) fn capture_checked_return<'ctx>(
 }
 
 pub(super) fn take_tree_handoff<'ctx>(
-    state: &mut EmitState<'ctx, '_>, handoff: &crate::scalar::control::projected_tree::IndexedTreeHandoff,
+    context: &'ctx Context, state: &mut EmitState<'ctx, '_>, handoff: &crate::scalar::control::projected_tree::IndexedTreeHandoff,
     arguments: &[BasicMetadataValueEnum<'ctx>],
 ) -> Result<Vec<PointerValue<'ctx>>, String> {
     let mut frame = state.projected_owner.take().ok_or("missing indexed tree handoff frame")?;
@@ -1500,6 +1500,25 @@ pub(super) fn take_tree_handoff<'ctx>(
         if !matches!(arguments.get(slot), Some(BasicMetadataValueEnum::PointerValue(pointer)) if *pointer == root.backing()) {
             return Err("indexed tree handoff used a different root argument".into());
         }
+        let original = frame.handoff_sidecars.remove(&lane.receipt).ok_or("indexed tree handoff lost its original sidecar")?;
+        let needs_repack = !lane.retired.is_empty() || (!lane.cohort_conditions.is_empty()
+            && lane.forwarded_shape().nodes.iter().zip(&lane.input.shape.nodes)
+                .any(|(out, old)| out.presence != old.presence));
+        let sidecar = if needs_repack {
+            let mut flags = BTreeMap::new();
+            for &slot in &lane.retired {
+                let node = lane.input.shape.nodes.get(slot).ok_or("invalid indexed handoff retirement slot")?;
+                let root = match node.parent {
+                    Some(parent) => lane.input.subtree_identity(parent).ok_or("indexed handoff retirement lost its ancestor")?,
+                    None => lane.input.owner.clone(),
+                };
+                let flag = frame.children.get(&root).and_then(|children|
+                    children.get(&(node.row.clone(), node.field.clone()))).and_then(|child| child.flag)
+                    .ok_or("indexed handoff lost the exact runtime retirement bit")?;
+                flags.insert(slot, flag);
+            }
+            super::projected_tree_transfer::repack_retired_children(context, state, original, lane, &flags)?
+        } else { original };
         let mut parents = BTreeSet::from([lane.input.owner.clone()]);
         for parent in lane.input.shape.nodes.iter().filter_map(|node| node.parent) {
             parents.insert(lane.input.subtree_identity(parent).ok_or("nonrepresentable handoff subtree")?);
@@ -1507,7 +1526,6 @@ pub(super) fn take_tree_handoff<'ctx>(
         for parent in parents {
             frame.children.remove(&parent).ok_or("indexed tree handoff lost child inventory")?;
         }
-        let sidecar = frame.handoff_sidecars.remove(&lane.receipt).ok_or("indexed tree handoff lost its original sidecar")?;
         sidecars.push(sidecar);
     }
     state.projected_owner = Some(frame);

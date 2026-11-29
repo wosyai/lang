@@ -27,6 +27,19 @@ pub(crate) struct IndexedTreeShape {
 }
 
 impl IndexedTreeShape {
+    pub(crate) fn join_handoff_presence(&mut self, alternative: &Self) -> Option<()> {
+        if self.root_element != alternative.root_element || self.formal_rows != alternative.formal_rows
+            || self.nodes.len() != alternative.nodes.len()
+        { return None; }
+        for (current, other) in self.nodes.iter_mut().zip(&alternative.nodes) {
+            if current.parent != other.parent || current.row != other.row || current.field != other.field
+                || current.element != other.element
+            { return None; }
+            if current.presence != other.presence { current.presence = IndexedChildPresence::Conditional; }
+        }
+        Some(())
+    }
+
     pub(crate) fn has_conditional_children(&self) -> bool {
         self.nodes.iter().any(|node| node.presence == IndexedChildPresence::Conditional)
     }
@@ -79,6 +92,23 @@ pub(crate) struct IndexedTreeHandoffLane {
     pub(crate) receipt: usize,
     pub(crate) owner: ReferenceBindingId,
     pub(crate) input: IndexedTreeInput,
+    // A precise subset of source slots can be retired before this actual move.
+    pub(crate) retired: BTreeSet<usize>,
+    pub(crate) cohort_conditions: BTreeSet<usize>,
+}
+
+impl IndexedTreeHandoffLane {
+    pub(crate) fn forwarded_shape(&self) -> IndexedTreeShape {
+        let mut shape = self.input.shape.clone();
+        let mut conditioned = self.retired.union(&self.cohort_conditions).copied().collect::<BTreeSet<_>>();
+        for (slot, node) in shape.nodes.iter_mut().enumerate() {
+            if conditioned.contains(&slot) || node.parent.is_some_and(|parent| conditioned.contains(&parent)) {
+                node.presence = IndexedChildPresence::Conditional;
+                conditioned.insert(slot);
+            }
+        }
+        shape
+    }
 }
 
 #[derive(Clone, Debug)]

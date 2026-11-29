@@ -902,7 +902,7 @@ impl<'a> ProjectedExtents<'a> {
             if *slot != formal || !matches!(ty, ScalarType::RuntimeArray { element, .. }
                 if element.as_ref() == &lane.input.shape.root_element)
             { return None; }
-            let mut shape = lane.input.shape.clone();
+            let mut shape = lane.forwarded_shape();
             let mut opaque = BTreeMap::new();
             let width = shape.nodes.len();
             for (slot, node) in shape.nodes.iter_mut().enumerate() {
@@ -1057,7 +1057,6 @@ impl<'a> ProjectedExtents<'a> {
         if let Some((occurrence, point)) = handoff {
             if !formals.is_empty()
                 || !self.facts.indexed_owner_root_releases.is_empty()
-                || !self.facts.indexed_owner_releases.is_empty()
                 || self.cfg.primary_call_point(occurrence) != Some(point)
                 || !call_points.insert(point)
             { return None; }
@@ -1083,7 +1082,10 @@ impl<'a> ProjectedExtents<'a> {
                     || owner_end.insert(owner, transfer).is_some()
                     || indexed_plain_releases.remove(owner).is_none()
                 { return None; }
-                lanes.insert(formal, IndexedTreeHandoffLane { receipt, owner: owner.clone(), input: input.clone() });
+                lanes.insert(formal, IndexedTreeHandoffLane {
+                    receipt, owner: owner.clone(), input: input.clone(), retired: BTreeSet::new(),
+                    cohort_conditions: BTreeSet::new(),
+                });
             }
             if lanes.is_empty() || inputs_moved.len() != inputs.len() { return None; }
             tree_handoff = Some(IndexedTreeHandoff { call: occurrence.0, point, lanes });
@@ -1252,6 +1254,16 @@ impl<'a> ProjectedExtents<'a> {
                     place: receipt.issuance.0, selector: receipt.selector.0, mode: receipt.mode, descendants,
                 }).is_some()
             { return None; }
+        }
+        if let Some(handoff) = &mut tree_handoff {
+            for lane in handoff.lanes.values_mut() {
+                let key = IndexedTreeInputKey::Call(lane.receipt);
+                for (&(_, slot), addresses) in child_events.range((key, 0)..=(key, usize::MAX)) {
+                    if addresses.iter().any(|&address| has_reachable(address, handoff.point, &mut |next| next == handoff.point)) {
+                        lane.retired.insert(slot);
+                    }
+                }
+            }
         }
         let overlaps = |occurrence, mut first: usize, second| -> Option<bool> {
             let nodes = &inputs.get(&occurrence)?.shape.nodes;
