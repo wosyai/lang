@@ -3646,3 +3646,30 @@ fn typed_comparison_guards_close_beyond_the_old_enumeration_boundary() {
         }
     }
 }
+
+#[test]
+fn correlated_machine_arithmetic_is_not_limited_to_sixty_four_values() {
+    let source=|end,expression,claim|format!(r#"%%start
+        unit(u8) verify=fn(x) {{
+            if (x<{end}) {{
+                u8 value={expression};
+                core.require({claim},{{.stdout="";.stderr="correlated machine arithmetic";.code=86;.files=[];}});
+            }};
+        }};
+    %%end"#);
+    for target in ["native","wasm-wasip1"] {
+        let fixture=Fixture::new();
+        for flags in [&["--declared-package"][..],&["--declared-package","--all-errors"][..]] {
+            for end in [64,65,80] {
+                for (expression,claim) in [("x*3","value>=x"),("x/2","value<=x"),("x%3","value<=x")] {
+                    fixture.package("",target,"dev","",&source(end,expression,claim));
+                    assert_terminal(&fixture.run(flags),0,b"",b"");
+                }
+            }
+            for (end,expression,claim) in [(100,"x*3","value>=x"),(80,"x/2","value>=x"),(80,"x%3","value<x")] {
+                fixture.package("",target,"dev","",&source(end,expression,claim));
+                assert!(!fixture.run(flags).status.success(),"a near miss must not become an arithmetic proof");
+            }
+        }
+    }
+}

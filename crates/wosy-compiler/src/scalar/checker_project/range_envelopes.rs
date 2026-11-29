@@ -915,7 +915,8 @@ impl<'a> PreparedEnvelopes<'a> {
             if directive.operation != CheckerOperation::Require { return None; }
             let inputs = self.refine_at_site(frame,expression,&parents,&mut known)??;
             self.requirement_accepts(frame,expression,Rc::clone(&inputs))
-                .or_else(||self.relational_requirement(frame,expression,&parents,&inputs))?;
+                .or_else(||self.relational_requirement(frame,expression,&parents,&inputs))
+                .or_else(||self.same_axis_arithmetic_requirement(frame,expression,&inputs))?;
             covered.push(b.occurrences.get(expression.0)?.span);
         }
         Some(covered)
@@ -1051,6 +1052,55 @@ impl<'a> PreparedEnvelopes<'a> {
         let left=normalize(left,graph.as_deref_mut())?;
         let right=normalize(right,graph)?;
         Some((left,right))
+    }
+
+    /// Validate exact endpoint extrema of f(x)-x without expanding the domain.
+    fn same_axis_arithmetic_requirement(&mut self,frame:Frame<'a>,site:OccurrenceOrdinal,input:&Rc<RangeRow>,)->Option<()> {
+        let b=frame.body;
+        let st=&b.structure;
+        let directive=st.checker_directives.get(&site)?;
+        let OccurrenceNode::Expression(condition)=*st.edges.get(&(OccurrenceParent::Expression(site),OccurrenceEdge::CallArgument(0)))? else {return None;};
+        if st.checked_types.expressions.get(&condition)!=Some(&ScalarType::Bool) || b.occurrences.get(condition.0)?.span!=directive.condition {return None;}
+        let mut goals=vec![condition];
+        while let Some(at)=goals.pop(){
+            if let Some(cut)=b.short_circuits.get(&at) {
+                if cut.join!=at || !cut.evaluate_right_when || cut.bypass{return None;}
+                goals.extend([cut.right,cut.left]);
+                continue;
+            }
+            let (left,op,right)=st.prepared_range_binary.get(&at)?;
+            let relation=IntegerRelation::from_operator(op)?;
+            let ty=st.checked_types.expressions.get(left)?;
+            if !is_integer_type(ty)||st.checked_types.expressions.get(right)!=Some(ty){return None;}
+            let (computed,axis,relation)=if let Some(axis)=self.formal_or_alias(frame,*right){(*left,axis,relation)}else{(*right,self.formal_or_alias(frame,*left)?,relation.reversed())};
+            let mut visited=HashSet::new();
+            let mut expression=computed;
+            while let Some(initializer)=self.snapshot_expression(frame,expression,ty) {
+                if !visited.insert(expression){return None;}
+                expression=initializer;
+            }
+            let (a,operation,b)=st.prepared_range_binary.get(&expression)?;
+            if st.checked_types.expressions.get(a)!=Some(ty)||st.checked_types.expressions.get(b)!=Some(ty){return None;}
+            let (operand,constant)=match operation {
+                BinaryOperator::Multiply=>if let Some(n)=st.prepared_range_literals.get(b){(*a,n)}else{(*b,st.prepared_range_literals.get(a)?)},
+                BinaryOperator::Divide|BinaryOperator::Remainder=>(*a,st.prepared_range_literals.get(b)?),
+                _=>return None,
+            };
+            if self.formal_or_alias(frame,operand)!=Some(axis) || &frame.body.boundary.parameters.get(axis)?.ty!=ty {return None;}
+            let bounds=input.get(axis)?.as_ref()?;
+            let difference=|x:&BigInt| {
+                let value=super::super::checker_flow::apply_observed_integer_operator(ty,operation,x.clone(),constant.clone())?;
+                Some(value-x)
+            };
+            let first=difference(&bounds.low)?;
+            let last=difference(&bounds.high)?;
+            // f(x)-x is linear for a checked constant product. Quotient-minus-x
+            // is nonincreasing for a fixed nonzero divisor; remainder-minus-x
+            // is -(x/divisor)*divisor. MIN/-1 is at the checked low endpoint.
+            let (smallest,largest)=if first<=last{(first,last)}else{(last,first)};
+            if !relation.accepts_closed(&smallest,&largest,&BigInt::from(0)){return None;}
+        }
+        Some(())
     }
 
     fn requirement_accepts(&mut self, frame: Frame<'a>, site: OccurrenceOrdinal, input: Rc<RangeRow>) -> Option<()> {

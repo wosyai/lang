@@ -22979,6 +22979,42 @@ i32(i32) transform=fn(x) { x };
 
     #[cfg(feature = "internal-checker")]
     #[test]
+    fn typed_same_axis_arithmetic_preserves_the_original_relation_without_expansion() {
+        let id = source("src/main.w", "broad-correlated-arithmetic");
+        for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            for (ty, guard, expression, claim, expected) in [
+                ("u8", "x<64", "x*3", "value>=x", true),
+                ("u8", "x<65", "x*3", "value>=x", true),
+                ("u8", "x<80", "3*x", "x<=value", true),
+                ("u8", "x<80", "x%3", "value<=x", true),
+                ("u8", "x<80", "x/2", "value<=x", true),
+                ("i32", "x<0 && x>=-80", "x%3", "x<=value", true),
+                ("i32", "x<0 && x>=-80", "x/3", "x<=value", true),
+                ("u128", "x<=100000000000000000000000000000000", "x*4", "value>=x", true),
+                ("u8", "x<100", "x*3", "value>=x", false),
+                ("u8", "x<80", "x%3", "value<x", false),
+                ("u8", "x<80", "x/2", "value>=x", false),
+                ("u8", "x<80", "x/0", "value<=x", false),
+                ("i8", "x<0", "x/-1", "value>=x", false),
+            ] {
+                let text = format!(r#"%%start
+                    unit({ty}) verify=fn(x){{
+                        if ({guard}) {{ {ty} value={expression}; core.require({claim},{OUTPUT}); }};
+                    }};
+                %%end"#);
+                let prepared = prepare_checker_project(vec![(declarations(&id,&text),Vec::new())],
+                    vec![id.clone()], ScalarPreparationInputs{target_layout:layout}).unwrap();
+                let (project,calls)=prepared.parts();
+                let target=(0,project.modules[0].items.iter().position(|item|
+                    matches!(item,ScalarItem::Function(f) if f.name=="verify")).unwrap());
+                let mut envelopes=range_envelopes::PreparedEnvelopes::new(project,calls);
+                assert_eq!(envelopes.close_guarded_formals(target).is_some(),expected,"{layout:?}: {text}");
+            }
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
     fn a_closed_source_pair_proves_every_independent_guarded_writer() {
         let id=source("src/main.w","guarded-affine-cell-pair");
         let canonical=r#"%%start
