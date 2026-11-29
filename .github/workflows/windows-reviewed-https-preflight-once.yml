@@ -50,6 +50,9 @@ jobs:
           $tree = & $git -C $source write-tree
           if ($LASTEXITCODE -or $tree -cne '1cea541916b461f08b3b5a383be76b1fed2455d9') { throw "Unexpected source tree: $tree" }
           Write-Host "PASS exact source tree $tree"
+          # The fresh qualification runner has no sccache. Override only this process.
+          $env:RUSTC_WRAPPER = ''
+          if (!(Test-Path Env:RUSTC_WRAPPER) -or $env:RUSTC_WRAPPER -cne '') { throw 'Expected an empty process-local Cargo wrapper override' }
           Push-Location $source
           $priorPolicy = $env:GIT_ALLOW_PROTOCOL
           try {
