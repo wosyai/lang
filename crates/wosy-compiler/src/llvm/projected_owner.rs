@@ -655,6 +655,16 @@ pub(super) fn replace<'ctx>(
     let slot = frame.fields.get(&lane)
         .ok_or("projected replacement lacks its exclusive field slot")?;
     // Never read or release a tombstoned descriptor left by a typed field move.
+    if let Some((root, inventory)) = replacement.indexed_retirement {
+        if !replacement.retire_previous {
+            return Err("projected carrier cannot retire contents from a vacant slot".into());
+        }
+        let children = frame.children.remove(&root).ok_or("replacement lost its previous indexed carrier")?;
+        for (key, child) in children {
+            let presence = inventory.get(&key).ok_or("replacement found an unplanned previous child")?;
+            retire_indexed_child(context, state, child, *presence)?;
+        }
+    }
     if replacement.retire_previous {
         let old = slot.current(context, state)?;
         release_pair(context, state, old)?;

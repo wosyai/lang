@@ -81,6 +81,9 @@ pub(crate) struct CallablePointFacts {
     pub(super) indexed_owner_installs: HashMap<super::CfgPointId, IndexedOwnerInstall>,
     pub(super) indexed_owner_moves: BTreeMap<super::ReferenceBindingId, IndexedOwnerMove>,
     pub(super) indexed_carrier_roots: BTreeMap<(super::ReferenceBindingId, ScalarStructFieldId), super::ReferenceBindingId>,
+    // Assignment candidates from typed moves, not a claim that every
+    // predecessor holds this root. The closed flow checks each nomination.
+    pub(super) indexed_carrier_installs: BTreeMap<super::CfgPointId, ((super::ReferenceBindingId, ScalarStructFieldId), super::ReferenceBindingId)>,
     pub(super) indexed_detached_roots: BTreeMap<super::ReferenceBindingId, super::ReferenceBindingId>,
     pub(super) carrier_scalar_members: BTreeMap<super::CfgPointId, (super::ReferenceBindingId, ScalarStructFieldId, OccurrenceOrdinal)>,
     pub(super) definitions: HashMap<(BlockOrdinal, usize, usize), BindingDefinition>,

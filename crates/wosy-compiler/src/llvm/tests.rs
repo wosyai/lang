@@ -23534,17 +23534,22 @@ run(true,3,5,7,6);
             Err(failure) => failure.into_ordered_diagnostics(),
         };
         assert!(diagnostics.iter().any(|error| error.code == "B0003"), "{diagnostics:?}");
+        let replaced = retained
+            .replace("if (change) { u64[other_len] other; rows[0].child = other; };",
+                "u64 next_count = if (change) { count + 2 } else { count + 1 }; Row[next_count] next; u64[other_len] other; next[0].child = other;")
+            .replace("lifted.stamp = index;", "lifted.storage = next; lifted.stamp = index;");
         for (candidate, fixture) in [(text, "indexed-carrier-move"),
             (composed.as_str(), "indexed-carrier-composed"), (retained.as_str(), "indexed-carrier-retained"),
-            (reattached.as_str(), "indexed-carrier-reattached")] {
+            (reattached.as_str(), "indexed-carrier-reattached"), (replaced.as_str(), "indexed-carrier-replaced")] {
             let prepared = prepare(candidate).unwrap_or_else(|failure| panic!("{:?}", failure.into_ordered_diagnostics()));
             let build = analyze_scalar_build(&prepared);
             assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
             let ir = emit_scalar_build_project_llvm(&build).unwrap_or_else(|error| panic!("{fixture}: {error}")).to_text();
             let run = project_function_name(&source, "run");
             let caller = self_tail_test_body(&ir, "i64", &run);
-            assert_eq!(caller.matches("call ptr @__wosy_core_alloc").count(), 3, "{caller}");
-            assert_eq!(caller.matches("call void @__wosy_core_free").count(), 3, "{caller}");
+            let expected_calls = if fixture == "indexed-carrier-replaced" { 4 } else { 3 };
+            assert_eq!(caller.matches("call ptr @__wosy_core_alloc").count(), expected_calls, "{caller}");
+            assert_eq!(caller.matches("call void @__wosy_core_free").count(), expected_calls, "{caller}");
             if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
                 let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
                 let adapter = format!(r#"

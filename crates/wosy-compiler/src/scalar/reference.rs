@@ -4139,6 +4139,29 @@ impl<'a> ReferenceFlowBuilder<'a> {
         matches_issued
     }
 
+    fn nominate_indexed_carrier_install(&mut self, install: CfgPointId, rhs: CfgPointId) {
+        let candidate = (|| {
+            let CfgPointKind::Assign { target, rhs_point, .. } = &self.cfg.points.get(install.0)?.kind else { return None; };
+            let [ReferencePlaceProjection::Field(ScalarFieldReference::Resolved(field))] = target.projections.as_slice()
+                else { return None; };
+            let lane = (target.binding.clone(), field.clone());
+            if *rhs_point != rhs || !self.proof_points.indexed_carrier_roots.contains_key(&lane) { return None; }
+            let read = self.cfg.points.get(rhs.0)?;
+            let CfgPointKind::Read { binding: source } = &read.kind else { return None; };
+            let [moved] = read.successors.as_slice() else { return None; };
+            let CfgPointKind::Move { owner, place, ty: ScalarType::RuntimeArray { .. } } =
+                &self.cfg.points.get(moved.0)?.kind else { return None; };
+            if owner != source || place.binding != *source || !place.projections.is_empty() { return None; }
+            let moves = &self.proof_points.indexed_owner_moves;
+            let root = moves.get(source).map(|receipt| &receipt.root)
+                .or_else(|| self.proof_points.indexed_detached_roots.get(source)).unwrap_or(source);
+            let populated = self.proof_points.indexed_owner_installs.values().any(|receipt| receipt.carrier.is_none()
+                && moves.get(&receipt.owner).map_or(&receipt.owner, |moved| &moved.root) == root);
+            populated.then(|| (lane, root.clone()))
+        })();
+        if let Some(candidate) = candidate { self.proof_points.indexed_carrier_installs.insert(install, candidate); }
+    }
+
     fn record_indexed_owner_install(&mut self, point: CfgPointId, destination: OccurrenceOrdinal, rhs: CfgPointId, written: OccurrenceOrdinal) {
         if !self.capture_call_points || !self.capture_projected_owners { return; }
         let installed = (|| {
@@ -7555,6 +7578,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 self.record_runtime_array_field_site(install, slot.destination, &canonical, None);
                 if !self.proof_points.indexed_carrier_roots.is_empty() {
                     self.record_projected_array_access(install, slot.destination, Some(rhs_point));
+                    self.nominate_indexed_carrier_install(install, rhs_point);
                 }
                 if let Some(value) = primary_array_producer {
                     self.record_indexed_owner_install(install, slot.destination, rhs_point, value);
