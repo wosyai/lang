@@ -21493,7 +21493,7 @@ u64(T,u64,u64) inspect = fn(input,count,index) {
 };
 if (inspect<u8>(7,4,3) != 19 || inspect<bool>(true,4,2) != 19) { core.system_panic(); };
 %%end";
-    let lib = "%%start\nu64(u64) same = fn(index) { u64 local = index; *u64 loan = &local; *loan };\n%%end";
+    let lib = "%%start\nu64(u64) same = fn(index) { u64 local = 0; *!u64 loan = &!local; *loan = index; *loan };\n%%end";
     let root = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
     let math = SourceIdentity::new("project".into(), "package".into(), "math.w".into(), "r1".into());
     for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {

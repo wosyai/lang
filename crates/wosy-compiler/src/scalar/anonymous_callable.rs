@@ -399,6 +399,25 @@ fn closed_anonymous_scalar_locals(arm: &ScalarFunction, cfg: &ScalarReferenceCfg
             Some((loan.creation_span, (point.id, loan))),
         _ => None,
     }).collect();
+    let issued_to_local = |loan: &ReferenceLoanId, binding: &ReferenceBindingId, pointer: CfgPointId| {
+        *binding == loan.origin_place.binding &&
+            issues.get(&loan.creation_span).is_some_and(|(issued, exact)|
+                *issued < pointer && *exact == loan)
+    };
+    let local_write = |point: &ReferenceFlowPoint| match &point.kind {
+        K::Assign { target, rhs_point, .. } => *rhs_point < point.id && own(target),
+        K::AssignThrough { place: ScalarPlace::Dereference { .. }, pointer_point, rhs_point, candidates, .. } =>
+            *pointer_point < point.id && *rhs_point < point.id && !candidates.is_empty()
+                && candidates.iter().all(|candidate|
+                    candidate.loan.mode == ScalarReferenceMutability::Mutable
+                        && issued_to_local(&candidate.loan, &candidate.place.binding, *pointer_point)
+                        && match candidate.place.projections.as_slice() {
+                            [] => true,
+                            [ReferencePlaceProjection::Dereference(actual)] => actual.as_ref() == &candidate.loan,
+                            _ => false,
+                        }),
+        _ => false,
+    };
     let mut returns = 0;
     cfg.points.iter().all(|point| match &point.kind {
         K::Entry | K::ScopeEnter | K::ScopeExit | K::Return | K::Branch { .. } | K::Join => true,
@@ -409,11 +428,11 @@ fn closed_anonymous_scalar_locals(arm: &ScalarFunction, cfg: &ScalarReferenceCfg
             *pointer < point.id && !candidates.is_empty() && candidates.iter().all(|candidate| {
                 let [ReferencePlaceProjection::Dereference(loan)] = candidate.projections.as_slice()
                     else { return false; };
-                candidate.binding == loan.origin_place.binding &&
-                    issues.get(&loan.creation_span).is_some_and(|(issued, exact)| {
-                        *issued < *pointer && *exact == loan.as_ref()
-                    })
+                issued_to_local(loan, &candidate.binding, *pointer)
             }),
+        K::Assign { .. } | K::AssignThrough { .. } => local_write(point),
+        K::CaptureAssignmentPrevious { writes } => !writes.is_empty() && writes.iter().all(|write|
+            point.id < *write && cfg.points.get(write.0).is_some_and(local_write)),
         K::Evaluate(expression) => matches!(expression,
             ScalarExpression::Integer { .. } | ScalarExpression::Float { .. }
             | ScalarExpression::Boolean { .. } | ScalarExpression::Char { .. }
