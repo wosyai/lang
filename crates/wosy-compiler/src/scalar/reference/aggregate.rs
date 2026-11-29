@@ -6344,6 +6344,72 @@ impl CheckedBackingUseCensus {
     }
 }
 
+#[derive(Default)]
+struct IndexedTreeCallableCensus {
+    declaration_escapes: BTreeSet<(usize, usize)>,
+    exact_external_uses: BTreeSet<BodyKey>,
+    consumers: BTreeMap<BodyKey, Vec<CheckedBackingUse>>,
+}
+
+impl IndexedTreeCallableCensus {
+    fn collect<'a>(
+        reservations: &AggregateReservations,
+        module_at: &impl Fn(usize) -> Option<ModuleInput<'a>>,
+        declarations: &HashMap<(&SourceIdentity, ByteSpan), (usize, usize)>,
+        initializers: impl Iterator<Item = &'a ModuleInitializationRegion>,
+    ) -> Option<Self> {
+        let mut census = Self::default();
+        let identity = |source, span| declarations.get(&(source, span)).copied();
+        let selected = |(module, item), concrete: &ConcreteCallSelection| {
+            let (arm, authored) = match concrete {
+                ConcreteCallSelection::Declaration => (None, true),
+                ConcreteCallSelection::Overload(selection) =>
+                    (Some(selection.arm_index), selection.substitutions.is_empty()),
+            };
+            ((module, item, arm), authored)
+        };
+        for (&body @ (module, item, arm), &authored) in &reservations.bodies {
+            let input = module_at(module)?;
+            let sites = input.calls.function_body(item, arm)?;
+            census.declaration_escapes.extend(sites.callable_escapes.iter().filter_map(|decl| identity(&decl.source, decl.range)));
+            for target in sites.allocation_length_call_targets.values() {
+                if let ResolvedCallTarget::ModuleCallable { source, declaration_span, concrete } = target {
+                    if let Some(origin) = identity(source, *declaration_span) {
+                        census.exact_external_uses.insert(selected(origin, concrete).0);
+                    }
+                }
+            }
+            for call in &sites.call_occurrences {
+                let site = sites.sites.get(call.site)?;
+                let ResolvedCallTarget::ModuleCallable { source, declaration_span, concrete } = &site.target else { continue; };
+                let Some(origin) = identity(source, *declaration_span) else { continue; };
+                let (target, target_authored) = selected(origin, concrete);
+                census.consumers.entry(target).or_default().push(CheckedBackingUse {
+                    body, occurrence: call.ordinal, closed: authored && target_authored,
+                });
+            }
+        }
+        for region in initializers {
+            let ModuleInitializationDetail::Occurrences(topology) = &region.detail else { return None; };
+            census.declaration_escapes.extend(topology.callable_escapes.iter().filter_map(|decl| identity(&decl.source, decl.range)));
+            for call in &topology.calls {
+                match region.call_target(*call)? {
+                    ModuleInitializationCallTarget::Direct { declaration, concrete } => {
+                        if let Some(origin) = identity(&declaration.source, declaration.range) {
+                            census.exact_external_uses.insert(selected(origin, concrete).0);
+                        }
+                    }
+                    ModuleInitializationCallTarget::Generic { declaration, .. } => {
+                        census.declaration_escapes.extend(identity(&declaration.source, declaration.range));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Some(census)
+    }
+}
+
 fn closed_checked_backing_consumers(
     census: &CheckedBackingUseCensus,
     bodies: &BTreeMap<BodyKey, Body<'_>>,
@@ -11788,7 +11854,8 @@ impl ProjectReferenceResults {
         plans: &mut PrivateRuntimeReadPlans,
     ) -> Option<()> {
         if !self.pending_runtime_reads.iter().any(|&(module, item)| self.function_result(module, item, None)
-            .is_some_and(|body| !body.proof_points.indexed_tree_call_receivers.is_empty()))
+            .is_some_and(|body| !body.proof_points.indexed_tree_call_receivers.is_empty()
+                || body.arms.iter().any(|arm| !arm.proof_points.indexed_tree_call_receivers.is_empty())))
         { return Some(()); }
         let module_at = |module: usize| {
             let row = project.modules.get(module)?;
@@ -11803,31 +11870,33 @@ impl ProjectReferenceResults {
             let input = module_at(module)?;
             for (item, entry) in row.items.iter().enumerate() {
                 let ScalarItem::Function(function) = entry else { continue; };
-                let key = (module, item, None);
-                let mono = function.generic_parameters.is_empty() && function.overload_arms.is_empty();
                 declarations.insert((&row.source, function.name_span), (module, item));
-                reservations.bodies.insert(key, mono);
-                for arm in 0..function.overload_arms.len() { reservations.bodies.insert((module, item, Some(arm)), false); }
-                if !mono || function.body.unsafe_context
-                    || !crate::scalar::typecheck::is_module_private_name(&function.name)
-                { continue; }
-                let ScalarType::Callable { parameters, outputs } = &function.signature else { continue; };
-                let [output] = outputs.outputs.as_slice() else { continue; };
-                let ScalarType::RuntimeArray { element, .. } = &output.ty else { continue; };
-                if !matches!(element.as_ref(), ScalarType::Struct(_)) || !parameters.iter().all(ordinary_value) { continue; }
-                let Some(sites) = input.calls.function_body(item, None) else { continue; };
-                if !sites.declared_unsafe_calls.is_empty() { continue; }
-                let Some(block) = sites.structure.blocks.get(sites.structure.root.0) else { continue; };
-                let mut outputs = block.final_outputs();
-                let Some(output) = outputs.next().filter(|output| output.output == 0) else { continue; };
-                if outputs.next().is_some() { continue; }
-                let Some(query) = self.projected_array_extents(module, item, None) else { continue; };
-                if let Some(plan) = query.closed_indexed_tree_return(&BTreeMap::new(), output.expression, element) {
-                    producers.insert(key, plan);
-                } else if matches!(block.items.as_slice(), [item] if matches!(item.kind, BlockItemKind::FinalOutput(_))) {
-                    if let Some(target) = self.reference_cfg(module, item, None).and_then(|cfg|
-                        cfg.primary_call_point(output.expression))
-                    { forward_candidates.push((key, target, output.expression, element.as_ref())); }
+                let private = crate::scalar::typecheck::is_module_private_name(&function.name);
+                for (arm, function) in std::iter::once((None, function)).chain(
+                    function.overload_arms.iter().enumerate().map(|(arm, function)| (Some(arm), function)))
+                {
+                    let key = (module, item, arm);
+                    let mono = function.generic_parameters.is_empty() && function.overload_arms.is_empty();
+                    reservations.bodies.insert(key, mono);
+                    if !mono || function.body.unsafe_context || !private { continue; }
+                    let ScalarType::Callable { parameters, outputs } = &function.signature else { continue; };
+                    let [output] = outputs.outputs.as_slice() else { continue; };
+                    let ScalarType::RuntimeArray { element, .. } = &output.ty else { continue; };
+                    if !matches!(element.as_ref(), ScalarType::Struct(_)) || !parameters.iter().all(ordinary_value) { continue; }
+                    let Some(sites) = input.calls.function_body(item, arm) else { continue; };
+                    if !sites.declared_unsafe_calls.is_empty() { continue; }
+                    let Some(block) = sites.structure.blocks.get(sites.structure.root.0) else { continue; };
+                    let mut outputs = block.final_outputs();
+                    let Some(output) = outputs.next().filter(|output| output.output == 0) else { continue; };
+                    if outputs.next().is_some() { continue; }
+                    let Some(query) = self.projected_array_extents(module, item, arm) else { continue; };
+                    if let Some(plan) = query.closed_indexed_tree_return(&BTreeMap::new(), output.expression, element) {
+                        producers.insert(key, plan);
+                    } else if matches!(block.items.as_slice(), [item] if matches!(item.kind, BlockItemKind::FinalOutput(_))) {
+                        if let Some(target) = self.reference_cfg(module, item, arm).and_then(|cfg|
+                            cfg.primary_call_point(output.expression))
+                        { forward_candidates.push((key, target, output.expression, element.as_ref())); }
+                    }
                 }
             }
         }
@@ -11835,7 +11904,7 @@ impl ProjectReferenceResults {
         let mut forward_users = BTreeMap::<BodyKey, Vec<_>>::new();
         let mut forward_source = BTreeMap::new();
         for (key, point, occurrence, element) in forward_candidates {
-            let Some(cfg) = self.reference_cfg(key.0, key.1, None) else { continue; };
+            let Some(cfg) = self.reference_cfg(key.0, key.1, key.2) else { continue; };
             let Some(target) = target_body(&declarations, cfg, point) else { continue; };
             forward_users.entry(target).or_default().push((key, occurrence, element));
         }
@@ -11843,7 +11912,7 @@ impl ProjectReferenceResults {
         while let Some(source) = work.pop() {
             for &(wrapper, occurrence, element) in forward_users.get(&source).into_iter().flatten() {
                 if producers.contains_key(&wrapper) { continue; }
-                let Some(query) = self.projected_array_extents(wrapper.0, wrapper.1, None) else { continue; };
+                let Some(query) = self.projected_array_extents(wrapper.0, wrapper.1, wrapper.2) else { continue; };
                 let Some(shape) = producers[&source].result_tree_shape() else { continue; };
                 let Some(plan) = query.indexed_tree_forward(occurrence, element, shape) else { continue; };
                 forward_source.insert(wrapper, (source, occurrence));
@@ -11851,17 +11920,18 @@ impl ProjectReferenceResults {
                 work.push(wrapper);
             }
         }
-        let uses = CheckedBackingUseCensus::collect(&reservations, &module_at, &declarations,
-            calls.modules.iter().filter_map(|module| Some(&module.as_ref().ok()?.initialization))).ok()?;
-        if uses.opaque { return None; }
+        let uses = IndexedTreeCallableCensus::collect(&reservations, &module_at, &declarations,
+            calls.modules.iter().filter_map(|module| Some(&module.as_ref().ok()?.initialization)))?;
         let mut reverse = BTreeMap::<BodyKey, BTreeMap<usize, BodyKey>>::new();
         let mut edges = BTreeMap::<BodyKey, BTreeSet<BodyKey>>::new();
         let mut forward_edges = BTreeMap::<BodyKey, BTreeSet<BodyKey>>::new();
         let mut invalid = BTreeSet::new();
         for &producer in producers.keys() {
             let identity = (producer.0, producer.1);
-            if uses.excluded.contains(&identity) { invalid.insert(producer); }
-            let Some(receivers) = uses.consumers.get(&identity) else { invalid.insert(producer); continue; };
+            if uses.declaration_escapes.contains(&identity) || uses.exact_external_uses.contains(&producer) {
+                invalid.insert(producer);
+            }
+            let Some(receivers) = uses.consumers.get(&producer) else { invalid.insert(producer); continue; };
             for site in receivers {
                 if site.closed && forward_source.get(&site.body) == Some(&(producer, site.occurrence)) {
                     forward_edges.entry(producer).or_default().insert(site.body);

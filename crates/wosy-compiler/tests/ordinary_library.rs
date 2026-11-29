@@ -4560,6 +4560,19 @@ fn received_indexed_tree_keeps_original_descendants_across_lexical_moves() {
     verify_entire_indexed_tree_result(&source_text, "-move");
 }
 
+#[test]
+fn indexed_tree_result_uses_only_the_exact_authored_overload_arm() {
+    let source_text = include_str!("fixtures/projected-owner-returned-indexed-tree.w")
+        .replace("Branch[](u64) _build = fn(count)", "_build = overload { u64() => fn() { 73 }; Branch[](u64) => fn(count)")
+        .replace("    root\n};", "    root\n};\n};\nu64 sibling_initializer = _build();")
+        .replace("%%end", "u64() sibling_call = fn() { _build() };\n%%end");
+    verify_entire_indexed_tree_result(&source_text, "-overload");
+    let receiving_arm = source_text
+        .replace("u64(u64,u64) observe = fn(count,index)", "_inspect = overload { u64() => fn() { 17 }; u64(u64,u64) => fn(count,index)")
+        .replace("u64() sibling_call", "};\nu64(u64,u64) observe = fn(count,index) { _inspect(count,index) };\nu64() sibling_call");
+    verify_entire_indexed_tree_result(&receiving_arm, "-overload-receiver");
+}
+
 fn verify_entire_indexed_tree_result(source_text: &str, qualifier: &str) {
     let src = source("projected_indexed_tree_return", "src/main.w");
     for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
@@ -4577,11 +4590,34 @@ fn verify_entire_indexed_tree_result(source_text: &str, qualifier: &str) {
         let module = context.create_module_from_ir(buffer).unwrap();
         module.verify().unwrap();
         use inkwell::values::AnyValue;
-        let producer = module.get_function(&function_with_suffix(&module, "_build")).unwrap()
-            .print_to_string().to_string();
+        let producer = if qualifier.starts_with("-overload") {
+            let mut selected = module.get_functions().filter(|function|
+                function.print_to_string().to_string().contains("tree_backing"));
+            let arm = selected.next().expect("the exact selected overload arm publishes its ownership tree");
+            assert!(selected.next().is_none());
+            assert_eq!(arm.count_params(), 2);
+            assert_eq!(arm.get_linkage(), inkwell::module::Linkage::Internal);
+            let sibling = module.get_function(&function_with_suffix(&module, "sibling_call")).unwrap();
+            let sibling = sibling.get_basic_blocks().into_iter().flat_map(|block| block.get_instructions())
+                .find(|instruction| instruction.get_opcode() == InstructionOpcode::Call).unwrap();
+            let sibling = CallSiteValue::try_from(sibling).unwrap().get_called_fn_value().unwrap();
+            assert_eq!(sibling.count_params(), 0);
+            let sibling = sibling.print_to_string().to_string();
+            assert!(sibling.contains("ret i64 73"), "{sibling}");
+            arm.print_to_string().to_string()
+        } else {
+            module.get_function(&function_with_suffix(&module, "_build")).unwrap().print_to_string().to_string()
+        };
         let caller_name = function_with_suffix(&module, "observe");
-        let caller = module.get_function(&caller_name).unwrap()
-            .print_to_string().to_string();
+        let caller = if qualifier == "-overload-receiver" {
+            let mut receiving = module.get_functions().filter(|function|
+                function.print_to_string().to_string().contains("tree_received_record"));
+            let arm = receiving.next().expect("the exact receiving arm reconstructs its own receipt");
+            assert!(receiving.next().is_none());
+            arm.print_to_string().to_string()
+        } else {
+            module.get_function(&caller_name).unwrap().print_to_string().to_string()
+        };
         assert_eq!(producer.matches("call ptr @__wosy_core_alloc(").count(), 4, "{producer}");
         assert!(!producer.contains("call void @__wosy_core_free("), "{producer}");
         if qualifier == "-forward" {
@@ -4621,7 +4657,7 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %index) {{
                 "-move" => source_text.replacen("first = &final_owner", "first = &incoming", 1),
                 _ => source_text.replace("tips[1].payload", "tips[2].payload"),
             },
-            source_text.replace(" _build ", " exported_build ").replace("_build(", "exported_build("),
+            source_text.replace("_build = ", "exported_build = ").replace("_build(", "exported_build("),
         ] {
             let invalid = prepare_scalar_project_with_access(
                 vec![(declarations(&src, &invalid), Vec::new())], vec![src.clone()],

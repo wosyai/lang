@@ -6789,8 +6789,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
             if let Some(point) = call_producer.filter(|point| {
                 matches!(&self.cfg.points[point.0].kind, CfgPointKind::Call {
                     output: 0, target: ResolvedCallTarget::ModuleCallable {
-                        concrete: ConcreteCallSelection::Declaration, .. }, ..
-                })
+                        concrete, .. }, ..
+                } if matches!(concrete, ConcreteCallSelection::Declaration)
+                    || matches!(concrete, ConcreteCallSelection::Overload(selection) if selection.substitutions.is_empty()))
             }) {
                 self.proof_points.indexed_tree_call_receivers.insert(id.clone(),
                     (point, primary_ordinal, receiver.ty.clone()));
@@ -18800,7 +18801,8 @@ fn derive_module_reference_cohort(
                 || !result.proof_points.deferred_indexed_owner_accesses.is_empty()
                 || !result.proof_points.indexed_tree_call_receivers.is_empty()
                 || result.arms.iter().any(|arm| !arm.proof_points.deferred_indexed_owner_releases.is_empty()
-                    || !arm.proof_points.deferred_indexed_owner_accesses.is_empty())
+                    || !arm.proof_points.deferred_indexed_owner_accesses.is_empty()
+                    || !arm.proof_points.indexed_tree_call_receivers.is_empty())
             ) {
                 pending_runtime_read(index);
             }
@@ -20681,13 +20683,14 @@ fn build_function_reference_cfg(
         // Local custody can be incomplete until the callee protocol is
         // sealed. Only actual indexed operations are allowed to wait for
         // that exact cross-body candidate; finalization must cover all IDs.
+        let selected_tree = builder.capture_projected_owners
+            && !builder.proof_points.indexed_tree_call_receivers.is_empty();
         let has_candidate = sealed_indexed.is_none()
-            && builder.capture_private_runtime_reads && !builder.proof_points.indexed_owner_borrows.is_empty()
+            && (builder.capture_private_runtime_reads || selected_tree) && !builder.proof_points.indexed_owner_borrows.is_empty()
             && (!builder.proof_points.indexed_owner_releases.is_empty()
                 || !builder.proof_points.indexed_owner_root_releases.is_empty()
                 || !builder.proof_points.indexed_owner_accesses.is_empty())
-            && (!builder.proof_points.indexed_tree_call_receivers.is_empty()
-                || builder.cfg.points.iter().any(|point| matches!(&point.kind, CfgPointKind::Call {
+            && (selected_tree || builder.cfg.points.iter().any(|point| matches!(&point.kind, CfgPointKind::Call {
                     target: ResolvedCallTarget::ModuleCallable { .. }, argument_points, ..
                 } if argument_points.first().is_some_and(|first|
                     builder.proof_points.indexed_owner_borrows.contains_key(first)))));
