@@ -190,7 +190,7 @@ try {
     if (!$env:WOSY_WINDOWS_QUALIFICATION_SOURCE -or !$env:WOSY_WINDOWS_QUALIFICATION_RECIPE) { throw 'Exact Wosy source and local runner paths required' }
     $source=(Resolve-Path -LiteralPath $env:WOSY_WINDOWS_QUALIFICATION_SOURCE).ProviderPath
     $recipe=(Resolve-Path -LiteralPath $env:WOSY_WINDOWS_QUALIFICATION_RECIPE).ProviderPath
-    $fixtureHash='68cf1da927304d1ac474592836cdc54571b5b9b3d374710c2966f16ce330f795'
+    $fixtureHash='ce4806e26572a9d80292dd00acd91f3aeb61970169db321bf7233601cd78cc5b'
     if ((Get-FileHash -LiteralPath $recipe -Algorithm SHA256).Hash -ine $fixtureHash) { throw 'Wrong or altered exact native fixture' }
     $git=(Get-Command git.exe -CommandType Application | Select-Object -First 1).Source
     $ps51=Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe'

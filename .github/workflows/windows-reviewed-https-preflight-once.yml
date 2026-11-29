@@ -27,7 +27,7 @@ jobs:
           $sealed = Join-Path $env:GITHUB_WORKSPACE 'qualification/.github/windows-native-qa'
           $source = Join-Path $env:GITHUB_WORKSPACE 'exact-source'
           $records = @{
-            'qualify.ps1' = '67cc73c8d87837d6863a7b1d3043d3dfad83e180384f3dfb7f2478a9ce05f35a'
+            'qualify.ps1' = '60ba48260ce811b6633270f7e88f3324e6636070c3c2a1338e623ca790f4a16e'
             'private-source.patch' = '2f026dcf13b1d86c87d086511af6dc2e35b1249547505f07deb69deb78322cb4'
             'init-stage.patch' = 'e2b7163a815e5133ab967e86440647fb4db9144564f7cc0cac6e35e8607401c4'
             'init-security.patch' = '3af1b31deca0de21b4097b59454cfe781a1dfdf513e998ea3f0b5c77464ec13f'
@@ -40,7 +40,7 @@ jobs:
             'init-fixture-lifetime.patch' = '64a263c6507c73c3fe78466e1a48433e5e0781a25e71092e8ca00c9a98574930'
             'init-writer-extraction.patch' = '50a842cbb96b7dcb5e948db22701220ddce80a311c562f6316453f8535f1bf23'
             'init-private-cli.patch' = 'ebb8db673ebe861fe7c4c771f3ed6b67b403a1831dff675731705246a9e6c420'
-            'wosy-win-init-native-validation.ps1' = '68cf1da927304d1ac474592836cdc54571b5b9b3d374710c2966f16ce330f795'
+            'wosy-win-init-native-validation.ps1' = 'ce4806e26572a9d80292dd00acd91f3aeb61970169db321bf7233601cd78cc5b'
             'init-fixture-directory-metadata.patch' = 'b29b9a58a719118f139b943ea7e340f6e30ae0bd0892a472dc06ecacffddccfd'
             'init-private-policy-final.patch' = '138507c220b5b32166a7e1fa98529b9a25bd9ab7ec79d296d25753cac5a85e28'
             'init-empty-subtree.patch' = 'd9b300a6612593f99a09b754b9695e2796df497bc271ee8942e43a448e8a5681'

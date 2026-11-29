@@ -33,16 +33,19 @@ $asset = Join-Path $root 'wosy-windows-x64.zip'
 $checksum = "$asset.sha256"
 $install = Join-Path $root 'bin'
 $wosy = Join-Path $install 'wosy.exe'
-function Invoke-WebRequest {
+$fixtureZipPath = $asset
+$fixtureChecksumPath = $checksum
+$offlineWebRequest = {
     [CmdletBinding()]
     param([switch]$UseBasicParsing,[string]$Uri,[string]$OutFile)
-    $base = 'https://github.com/wosyai/lang/releases/latest/download/wosy-windows-x64.zip'
+    $downloadAsset = 'https://github.com/wosyai/lang/releases/latest/download/wosy-windows-x64.zip'
     switch -CaseSensitive ($Uri) {
-      $base { Copy-Item -LiteralPath $asset -Destination $OutFile; return }
-      "$base.sha256" { Copy-Item -LiteralPath $checksum -Destination $OutFile; return }
+      $downloadAsset { [IO.File]::Copy($fixtureZipPath, $OutFile); return }
+      "$downloadAsset.sha256" { [IO.File]::Copy($fixtureChecksumPath, $OutFile); return }
       default { throw 'Unexpected offline download address' }
     }
-}
+}.GetNewClosure()
+Set-Item -LiteralPath Function:Invoke-WebRequest -Value $offlineWebRequest
 function Git-Checked {
     $result = & $GitExe @args
     if ($LASTEXITCODE) { throw "Fixture Git failed: $($args -join ' ')" }
