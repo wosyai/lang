@@ -1114,12 +1114,14 @@ fn check_package_symbolic_roots<const COLLECT: bool, const ENTRY_EVIDENCE: bool,
     let (project, calls) = prepared.parts();
     let dormant = &project.modules[startup_count..];
     #[cfg(feature = "internal-checker")]
-    let formerly_pending_proved=if COLLECT && ENTRY_EVIDENCE && !prepared.has_opaque_artifact()
+    let stable_source = (COLLECT && ENTRY_EVIDENCE && !prepared.has_opaque_artifact()
         && authored_roots.iter().any(|(&module,items)|items.iter().any(|&item|
-            calls.function_body(module,item,None).is_some_and(stateful_independent_shape)))
-    {
+            calls.function_body(module,item,None).is_some_and(stateful_independent_shape))))
+        .then(|| independent_guard::CompletedSourceValues::authenticate(prepared,&initialization)).flatten();
+    #[cfg(feature = "internal-checker")]
+    let formerly_pending_proved = {
         let mut proved=false;
-        if let Some(snapshot)=independent_guard::CompletedSourceValues::authenticate(prepared,&initialization) {
+        if let Some(snapshot)=&stable_source {
             let mut arbitrary=HashMap::new();
             for (&module,items) in &mut authored_roots {
                 if let Some(stable)=snapshot.for_module(module) {
@@ -1134,7 +1136,7 @@ fn check_package_symbolic_roots<const COLLECT: bool, const ENTRY_EVIDENCE: bool,
             }
         }
         proved
-    } else {false};
+    };
     let CheckedInitialization { visits, mut reached, ordinals, mut had_obligations, .. } = initialization;
     #[cfg(feature = "internal-checker")]
     { had_obligations|=formerly_pending_proved; }
@@ -1208,6 +1210,8 @@ fn check_package_symbolic_roots<const COLLECT: bool, const ENTRY_EVIDENCE: bool,
             }
             had_obligations |= check_unused_module::<COLLECT, ENTRY_EVIDENCE, _>(
                 prepared, module, ordinal, &reached, selected, &ordinary_local_callers, failures.as_deref_mut(), Some(visits.as_slice()), proof,
+                #[cfg(feature = "internal-checker")]
+                stable_source.as_ref().and_then(|snapshot|snapshot.for_module(ordinal)),
             )?;
         }
     }
@@ -1216,6 +1220,8 @@ fn check_package_symbolic_roots<const COLLECT: bool, const ENTRY_EVIDENCE: bool,
         if let Some(selected) = module_roots(ordinal, module)? {
             had_obligations |= check_unused_module::<COLLECT, ENTRY_EVIDENCE, _>(
                 prepared, module, ordinal, &reached, selected, &ordinary_local_callers, failures.as_deref_mut(), None, proof,
+                #[cfg(feature = "internal-checker")]
+                None,
             )?;
         }
     }
@@ -1437,6 +1443,7 @@ fn check_unused_module<const COLLECT: bool, const ENTRY_EVIDENCE: bool, Proof: S
     mut failures: Option<&mut OrderedFailures>,
     completed_visits: Option<&[InitializationVisit]>,
     proof: &mut Proof,
+    #[cfg(feature = "internal-checker")] stable_source: Option<&independent_guard::GuardRow>,
 ) -> Result<bool, ProjectCheck> {
     #[cfg(not(feature = "internal-checker"))]
     let _ = ordinary_local_callers;
@@ -1444,6 +1451,8 @@ fn check_unused_module<const COLLECT: bool, const ENTRY_EVIDENCE: bool, Proof: S
     let mut active = false;
     #[cfg(feature = "internal-checker")]
     let mut closed_units = HashSet::new();
+    #[cfg(feature = "internal-checker")]
+    let mut arbitrary=HashMap::new();
     for (item, declaration) in module.items.iter().enumerate() {
         let ScalarItem::Function(function) = declaration else {
             continue;
@@ -1459,6 +1468,23 @@ fn check_unused_module<const COLLECT: bool, const ENTRY_EVIDENCE: bool, Proof: S
         let body = calls.function_body(ordinal, item, None).ok_or(ProjectCheck::MissingRootOccurrences)?;
         if !function.generic_parameters.is_empty() || !function.overload_arms.is_empty() {
             return Err(ProjectCheck::Unsupported);
+        }
+        #[cfg(feature = "internal-checker")]
+        if let Some(stable)=stable_source.filter(|_| COLLECT && ENTRY_EVIDENCE && !Proof::ENABLED) {
+            match observe_independent_current_state(project,calls,(ordinal,item),body,&mut arbitrary,Some(stable),true) {
+                Some(IndependentCurrentObservation::Proved(_)) => {
+                    active=true;
+                    continue;
+                }
+                Some(IndependentCurrentObservation::Refuted(failure)) => {
+                    let effects=failures.as_deref_mut().ok_or(ProjectCheck::Unsupported)?;
+                    let (site,directive)=independent_failure_directive(calls,ordinal,&failure)?;
+                    effects.push(&module.source,directive,site,IntegerInputs::closed(),Vec::new(),Vec::new());
+                    active=true;
+                    continue;
+                }
+                None=>{}
+            }
         }
         #[cfg(feature = "internal-checker")]
         if let Some(plan) = (!Proof::ENABLED).then(|| mixed_guard_plan(project, calls, (ordinal, item), body,
@@ -12911,6 +12937,36 @@ fn prove_independent_current_state(
     arbitrary:&mut HashMap<usize,super::checker_flow::ProjectedStorage>,
     stable:Option<&independent_guard::GuardRow>,
 )->Option<Vec<ByteSpan>> {
+    match observe_independent_current_state(project,calls,target,body,arbitrary,stable,false)? {
+        IndependentCurrentObservation::Proved(sites) => Some(sites),
+        IndependentCurrentObservation::Refuted(_) => None,
+    }
+}
+
+#[cfg(feature = "internal-checker")]
+enum IndependentCurrentObservation {
+    Proved(Vec<ByteSpan>),
+    Refuted(stateful_provider::SelectedRequirement),
+}
+
+#[cfg(feature = "internal-checker")]
+fn independent_failure_directive<'a>(
+    calls:&'a ProjectCallSiteResults, ordinal:usize, failure:&stateful_provider::SelectedRequirement,
+)->Result<(ByteSpan,&'a super::checker_directive::PreparedCheckerDirective),ProjectCheck> {
+    if failure.target.0!=ordinal {return Err(ProjectCheck::Unsupported);}
+    let body=calls.function_body(failure.target.0,failure.target.1,None)
+        .ok_or(ProjectCheck::MissingRootOccurrences)?;
+    let span=body.occurrences.get(failure.site.0).ok_or(ProjectCheck::MissingRootOccurrences)?.span;
+    let directive=body.structure.checker_directives.get(&failure.site).ok_or(ProjectCheck::MissingRootOccurrences)?;
+    Ok((span,directive))
+}
+
+#[cfg(feature = "internal-checker")]
+fn observe_independent_current_state(
+    project:&ScalarProject,calls:&ProjectCallSiteResults,target:PreparedCallable,body:&FunctionCallSites,
+    arbitrary:&mut HashMap<usize,super::checker_flow::ProjectedStorage>,
+    stable:Option<&independent_guard::GuardRow>, report_failure:bool,
+)->Option<IndependentCurrentObservation> {
     use super::checker_flow::ProjectedStorage;
     if !stateful_independent_shape(body) {return None;}
     let module=project.modules.get(target.0)?;
@@ -12933,10 +12989,10 @@ fn prove_independent_current_state(
         storage
     }).clone();
     if let Some(stable)=stable {stable.apply(&mut storage)?;}
-    let evaluate=|mut storage:ProjectedStorage| {
+    let evaluate=|mut storage:ProjectedStorage, allow_failure:bool| {
         let mut dispatch=stateful_provider::Dispatch::default();
         let (_,trace,_,failure)=stateful_provider::run(project,calls,target,Vec::new(),&mut storage,true,&mut dispatch,
-            &HashMap::new(),&[],false,&std::cell::Cell::new(false),|storage,cell,ty| {
+            &HashMap::new(),&[],allow_failure,&std::cell::Cell::new(false),|storage,cell,ty| {
                 // Only writes from this activation can supply a value. Never
                 // consult the actual startup literals as nominal/array backing.
                 if let Some(value)=storage.observed_flat_integer(cell,ty) {
@@ -12951,7 +13007,10 @@ fn prove_independent_current_state(
                 };
                 Some((v,1))
             },|storage,cell,ty|Some((ObservedExactValue::Integer(ty.clone(),storage.observed_integer_field(cell,ty)?.into()),1)))?;
-        if failure.is_some() || dispatch.take_stop().is_some() {return None;}
+        if dispatch.take_stop().is_some() {return None;}
+        if let Some(failure)=failure {
+            return allow_failure.then_some(IndependentCurrentObservation::Refuted(failure));
+        }
         let trace=trace?;
         let verified=trace.verified_requirements.as_ref()?;
         let mut reached=verified.ranges_in(&module.source).collect::<HashSet<_>>();
@@ -12961,13 +13020,16 @@ fn prove_independent_current_state(
             Some(body.occurrences.get(site.0)?.span)).collect::<Option<Vec<_>>>()?;
         if sites.iter().any(|site|!reached.remove(site)) {return None;}
         sites.sort_unstable_by_key(|site|(site.start,site.end));
-        Some(sites)
+        Some(IndependentCurrentObservation::Proved(sites))
     };
-    evaluate(storage.clone()).or_else(|| {
+    // Only the unspecialized authenticated activation can select a
+    // failure. An opaque root or a guard-derived trial cannot stand in
+    // for an actual reachable first observable path.
+    evaluate(storage.clone(),report_failure && stable.is_some()).or_else(|| {
         let guard=independent_guard::plan(project,calls,target,body)?;
         let mut specialized=storage;
         guard.apply(&mut specialized)?;
-        evaluate(specialized)
+        evaluate(specialized,false)
     })
 }
 
@@ -14054,9 +14116,32 @@ fn collect_unreached_authored_paths(
             let stable=stable_startup.get_or_insert_with(||independent_guard::CompletedSourceValues::authenticate(owner,initialization))
                 .as_ref().and_then(|snapshot|snapshot.for_module(ordinal));
             if let Some(stable)=stable {
-                if prove_independent_current_state(project,calls,(ordinal,item),body,&mut arbitrary,Some(stable)).is_some() {
-                    active=true;
-                    continue;
+                match observe_independent_current_state(project,calls,(ordinal,item),body,&mut arbitrary,Some(stable),true) {
+                    Some(IndependentCurrentObservation::Proved(_)) => {
+                        active=true;
+                        continue;
+                    }
+                    Some(IndependentCurrentObservation::Refuted(failure)) => {
+                        // A transactional root returns a selected path only
+                        // after checking every preceding typed operation.
+                        // Failure is confined to this activation; continue
+                        // other roots when the user's diagnostic budget allows.
+                        use failure_search::Admission;
+                        let (site,directive)=independent_failure_directive(calls,ordinal,&failure)?;
+                        let mut pair=selected.borrow_mut();
+                        let admission=pair.0.admit_observed_callable(declaration.clone(),Rc::new(failure.history),
+                            wosy_syntax::SourceSpan::new(module.source.clone(),site)).ok_or(ProjectCheck::Unsupported)?;
+                        if !matches!(admission,Admission::Duplicate) {
+                            pair.1.push(&module.source,directive,site,IntegerInputs::closed(),Vec::new(),Vec::new());
+                        }
+                        active=true;
+                        if matches!(admission,Admission::SelectedAndStop) {
+                            completion=StartupAuthoredCompletion::LimitReached;
+                            break;
+                        }
+                        continue;
+                    }
+                    None=>{}
                 }
             }
         }
@@ -14283,6 +14368,7 @@ fn run_private_contextual_startup(
         check_unused_module::<true, false, _>(
             prepared, &project.modules[ordinal], ordinal, &symbolic_reached, targets,
             &HashSet::new(), Some(&mut effects), None, &mut (),
+            None,
         )?;
         if effects.records.len() != prior { return Err(ProjectCheck::Unsupported); }
     }
@@ -40002,6 +40088,43 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
         }
         let missing = false_proof.replace("%%end", "unchanged(); %%end");
         assert!(matches!(run(&missing, ScalarCheckerScope::CurrentPackage), Err(ScalarOrderedCheckerOutcome::Unsupported)));
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    fn completed_source_state_refutation_keeps_original_branch_span() {
+        use failure_search::PathStep;
+        use ordered_float_prefix::ObservedStep;
+        let app=source("src/main.w","observed-source-state-refutation");
+        let program=r#"%%start
+            i32 fixed=-6;
+            i32 live=0;
+            unit() first=fn{
+                live=1;
+                if(fixed<0) {
+                    core.require(fixed==-7,{.stdout="1";.stderr="[first]";.code=85;.files=[];});
+                };
+            };
+        %%end"#;
+        let source_span=|text:&str| {
+            let start=program.find(text).unwrap() as u32;
+            wosy_syntax::SourceSpan::new(app.clone(),ByteSpan::new(start,start+text.len() as u32))
+        };
+        for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+            let prepare=prepare_loaded_scalar_ordered_local_proof_contexts(
+                vec![(declarations(&app,program),Vec::new())],[],vec![app.clone()],
+                ScalarPreparationInputs {target_layout},ScalarCheckerScope::CurrentPackage,Vec::new(),
+            ).unwrap();
+            let (records,_,trace,active)=prepare.search_startup_authored_path(std::num::NonZeroUsize::MIN).unwrap();
+            assert!(active && records.len()==1);
+            let steps=trace.selected_steps().next().unwrap();
+            let [PathStep::CallableRoot(call),PathStep::ObservedPrefix(history)]=steps else {
+                panic!("unexpected authored position: {steps:?}");
+            };
+            assert_eq!(call,&source_span("first"));
+            assert_eq!(history.root,[ObservedStep::Branch {site:source_span("fixed<0"),accepted:true}]);
+            assert!(history.segments.is_empty());
+        }
     }
 
     #[cfg(feature = "internal-checker")]

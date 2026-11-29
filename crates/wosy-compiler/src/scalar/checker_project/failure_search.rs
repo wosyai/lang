@@ -201,6 +201,19 @@ impl StartUpSearch {
         self.select(FailurePath { steps, directive })
     }
 
+    pub(super) fn admit_observed_callable(
+        &mut self, declaration: SourceSpan, history: Rc<super::ordered_float_prefix::ObservedTrace>,
+        directive: SourceSpan,
+    ) -> Option<Admission> {
+        // The producer exclusively admits this exact prepared callable
+        // lane. Check the same source identity just like an exact local
+        // body and retain every canonical observed call/branch event.
+        if declaration.source != directive.source { return None; }
+        super::super::checker_flow::charge_call_work(&mut self.work, history.physical_cost.checked_add(2)?)?;
+        let steps = vec![PathStep::CallableRoot(declaration), PathStep::ObservedPrefix(history)];
+        self.select(FailurePath { steps, directive })
+    }
+
     fn select(&mut self, path: FailurePath) -> Option<Admission> {
         if self.remaining == 0 { return None; }
         #[cfg(test)]

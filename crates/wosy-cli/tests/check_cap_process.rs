@@ -3046,6 +3046,39 @@ fn exact_nested_wide_startup_distinguishes_rank_arithmetic_and_bitwise_controls(
 }
 
 #[test]
+fn completed_state_refutations_keep_routine_and_structural_path_order() {
+    for layout in ["native", "wasm-wasip1"] {
+        let fixture=Fixture::new();
+        let original=r#"%%start
+            i32 fixed=-7;
+            i32 live=0;
+            unit() first=fn{
+                live=1;
+                if(fixed<0) {
+                    core.require(fixed==-7,{.stdout="1";.stderr="[first]";.code=85;.files=[];});
+                };
+            };
+            unit() second=fn{
+                live=2;
+                core.require(fixed==-7,{.stdout="2";.stderr="[second]";.code=86;.files=[];});
+            };
+        %%end"#;
+        fixture.package("",layout,"dev","",original);
+        assert_terminal(&fixture.run(&["--declared-package","--all-errors"]),0,b"",b"");
+        let altered=original.replace("fixed=-7", "fixed=-6");
+        fixture.package("",layout,"dev","",&altered);
+        assert_terminal(&fixture.run(&["--main-flow-only"]),0,b"",b"");
+        assert_terminal(&fixture.run(&["--declared-package"]),85,b"1",b"[first]");
+        assert_terminal(&fixture.run(&["--declared-package","--max-errors","2"]),85,b"12",b"[first][second]");
+        assert_terminal(&fixture.run(&["--declared-package","--all-errors"]),85,b"12",b"[first][second]");
+        fixture.package("",layout,"dev",OPAQUE_CHECK_BUILDER,&altered);
+        let unavailable=fixture.run(&["--declared-package","--all-errors"]);
+        assert_ne!(unavailable.status.code(),Some(85));
+        assert!(!unavailable.status.success() && unavailable.stdout.is_empty());
+    }
+}
+
+#[test]
 fn completed_source_snapshot_recognizes_authored_signed_literals_only_with_live_authority() {
     for layout in ["native", "wasm-wasip1"] {
         let fixture = Fixture::new();
