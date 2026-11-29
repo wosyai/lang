@@ -1,0 +1,124 @@
+param([Parameter(Mandatory)][string]$ScratchParent)
+$ScratchParent=(Resolve-Path -LiteralPath $ScratchParent).ProviderPath
+$ErrorActionPreference='Stop'
+$root=Join-Path $ScratchParent ('rename-'+[guid]::NewGuid().ToString('N'))
+[void][IO.Directory]::CreateDirectory($root)
+$env:TEMP=$root;$env:TMP=$root
+try {
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+using System.ComponentModel;
+using System.Text;
+public static class FreshRename {
+ [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern SafeFileHandle CreateFile(string p,uint access,uint share,IntPtr sa,uint disp,uint flags,IntPtr template);
+ [DllImport("kernel32.dll",SetLastError=true)] static extern bool GetFileInformationByHandleEx(SafeFileHandle f,int cls,[Out] byte[] data,uint len);
+ [DllImport("ntdll.dll")] static extern int NtSetInformationFile(SafeFileHandle f,IntPtr ios,IntPtr data,uint len,int cls);
+ [DllImport("ntdll.dll")] static extern uint RtlNtStatusToDosError(int status);
+ public static SafeFileHandle Open(string p,uint access,uint share) {
+    var h=CreateFile(p,access,share,IntPtr.Zero,3,0x02200000,IntPtr.Zero);
+    if(h.IsInvalid) throw new Win32Exception(); return h;
+ }
+ public static string Id(SafeFileHandle h) {
+    var b=new byte[24]; if(!GetFileInformationByHandleEx(h,18,b,24)) throw new Win32Exception();
+    return Convert.ToBase64String(b);
+ }
+ public static uint Rename(SafeFileHandle f,SafeFileHandle to,string sourceLeaf,uint flags) {
+    if(IntPtr.Size!=8) throw new Exception("Requires x64");
+    var name=Encoding.Unicode.GetBytes(sourceLeaf); int size=20+name.Length;
+    var b=Marshal.AllocHGlobal(size);var ios=Marshal.AllocHGlobal(16);
+    try {
+        Marshal.Copy(new byte[size],0,b,size);Marshal.Copy(new byte[16],0,ios,16);
+        Marshal.WriteInt32(b,0,(int)flags);Marshal.WriteIntPtr(b,8,to.DangerousGetHandle());Marshal.WriteInt32(b,16,name.Length);
+        Marshal.Copy(name,0,IntPtr.Add(b,20),name.Length);
+        var st=NtSetInformationFile(f,ios,b,(uint)size,65);
+        return st>=0 ? 0 : RtlNtStatusToDosError(st);
+    } finally {Marshal.FreeHGlobal(ios);Marshal.FreeHGlobal(b);}
+ }
+}
+"@
+$git=(Get-Command git.exe -CommandType Application | Select-Object -First 1).Source
+$env:GIT_ALLOW_PROTOCOL='file';$env:GIT_CONFIG_NOSYSTEM='1';$env:GIT_CONFIG_GLOBAL='NUL';$env:GIT_TERMINAL_PROMPT='0'
+function GitFixture { & $git @args; if($LASTEXITCODE){throw 'owned Git failed'} }
+$checkout=Join-Path $root 'fixture'
+[void][IO.Directory]::CreateDirectory($checkout)
+$sourceBody=Join-Path $checkout 'library.w'
+[IO.File]::WriteAllText($sourceBody,"fixture package exact source"+[char]10)
+GitFixture init --quiet --template= --object-format=sha1 --initial-branch=fixture $checkout
+GitFixture -C $checkout -c core.autocrlf=false add -- library.w
+GitFixture -C $checkout -c user.name=Fixture -c user.email=fixture@example.invalid -c commit.gpgsign=false commit --quiet -m Fixture
+$pin=GitFixture -C $checkout rev-parse HEAD
+$oid=GitFixture -C $checkout rev-parse 'HEAD:library.w'
+if($pin -cnotmatch '\A[a-f0-9]{40}\z' -or $oid -cnotmatch '\A[a-f0-9]{40}\z'){throw 'invalid Git objects'}
+$archive=Join-Path $root 'fixture.zip'
+GitFixture -C $checkout archive --format=zip "--output=$archive" $pin
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$read=[uint32]2147483648
+$attrs=[uint32]0x80
+$rdAcl=[uint32]0x20000
+$add=[uint32]6
+$del=[uint32]0x10000
+foreach($flags in @([uint32]3,[uint32]0)){
+ $cells=@(@($true,$false),@($false,$false))
+ if(!$flags){$cells+=,@($false,$true)}
+ foreach($variant in $cells){
+  $d=$variant[0];$incumbent=$variant[1]
+  $cell=Join-Path $root "$flags-$d-$incumbent"
+  $from=Join-Path $cell 'source_parent\outer'
+  $target=Join-Path $cell 'target'
+  $published=Join-Path $target 'outer'
+  [void][IO.Directory]::CreateDirectory((Split-Path -Parent $from))
+  [IO.Compression.ZipFile]::ExtractToDirectory($archive,$from)
+  $stagePolicy=[Security.AccessControl.DirectorySecurity]::new()
+  $stagePolicy.SetSecurityDescriptorSddlForm('D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)')
+  [void][IO.Directory]::CreateDirectory($target,$stagePolicy)
+  $pins=Join-Path $target '.wosy-pins';[void][IO.Directory]::CreateDirectory($pins)
+  $pinfile=Join-Path $pins 'receipt'
+  [IO.File]::WriteAllText($pinfile,$pin)
+  $pinHash=(Get-FileHash -LiteralPath $pinfile).Hash
+  $contentHash=(Get-FileHash -LiteralPath (Join-Path $from 'library.w')).Hash
+  if((GitFixture hash-object --no-filters -- (Join-Path $from 'library.w')) -cne $oid){throw 'stage differs from committed object'}
+  if($incumbent){
+   [void][IO.Directory]::CreateDirectory($published)
+   [IO.File]::WriteAllText((Join-Path $published 'incumbent'),'leave untouched')
+   $old=[FreshRename]::Open($published,$attrs,7)
+   try{$oldId=[FreshRename]::Id($old)}finally{$old.Dispose()}
+  }
+  $origAcl=(Get-Acl -LiteralPath $from).Sddl
+  $targetAcl=(Get-Acl -LiteralPath $target).Sddl
+  $access=$read -bor $rdAcl -bor $add -bor $attrs
+  if($d){$access=$access -bor $del}
+  $targetHandle=[FreshRename]::Open($target,$access,3)
+  $pinHandle=[FreshRename]::Open($pins,($read -bor [uint32]2),7)
+  $ancestor=[FreshRename]::Open((Split-Path -Parent $from),$attrs,7)
+  $pinHandleId=[FreshRename]::Id($pinHandle);$ancestorId=[FreshRename]::Id($ancestor)
+  $source=[FreshRename]::Open($from,($attrs -bor $del),7)
+  try {
+   $sourceId=[FreshRename]::Id($source);$targetId=[FreshRename]::Id($targetHandle)
+   if($sourceId -ceq $targetId){throw 'unexpected alias'}
+   $code=[FreshRename]::Rename($source,$targetHandle,'outer',$flags)
+   if([FreshRename]::Id($source) -cne $sourceId -or [FreshRename]::Id($targetHandle) -cne $targetId){throw 'held identity changed'}
+   if([FreshRename]::Id($pinHandle) -cne $pinHandleId -or [FreshRename]::Id($ancestor) -cne $ancestorId){throw 'pin/ancestor changed'}
+  }finally{$source.Dispose();$targetHandle.Dispose();$pinHandle.Dispose();$ancestor.Dispose()}
+  if($incumbent){
+   if($code -notin 80,183 -or [IO.File]::ReadAllText((Join-Path $published 'incumbent')) -cne 'leave untouched'){throw 'no-replace overwrote incumbent or returned unexpected error'}
+   $old=[FreshRename]::Open($published,$attrs,7)
+   try{if([FreshRename]::Id($old) -cne $oldId){throw 'incumbent identity changed'}}finally{$old.Dispose()}
+  }
+  if($code -eq 0){$chosen=$published;$absent=$from}else{$chosen=$from;$absent=$published}
+  if((!$incumbent -and (Test-Path -LiteralPath $absent)) -or @(Get-ChildItem -LiteralPath $chosen -Force).Count -ne 1 -or
+      (Get-FileHash -LiteralPath (Join-Path $chosen 'library.w')).Hash -cne $contentHash -or
+      (Get-FileHash -LiteralPath $pinfile).Hash -cne $pinHash -or
+      (Get-Acl -LiteralPath $chosen).Sddl -cne $origAcl -or (Get-Acl -LiteralPath $target).Sddl -cne $targetAcl){throw 'namespace, empty child or ACL changed'}
+  $a=[FreshRename]::Open($chosen,$attrs,7);$b=[FreshRename]::Open($target,$attrs,7)
+  try{if([FreshRename]::Id($a) -cne $sourceId -or [FreshRename]::Id($b) -cne $targetId){throw 'reopened identity differs'}}finally{$a.Dispose();$b.Dispose()}
+  Write-Output "RenameEx flags=$flags destination_DELETE=$d incumbent=$incumbent Win32=$code source/target identities unchanged; committed checkout bytes, retained pin, and ACL exact"
+ }
+}
+Write-Output "OS $([Environment]::OSVersion.VersionString); PS $($PSVersionTable.PSVersion)"
+}finally{
+ if((Split-Path -Parent $root) -cne $ScratchParent -or (Split-Path -Leaf $root) -cnotmatch '^rename-[a-f0-9]{32}$' -or ((Get-Item -LiteralPath $root).Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'scratch custody'}
+ Remove-Item -LiteralPath $root -Recurse -Force
+}

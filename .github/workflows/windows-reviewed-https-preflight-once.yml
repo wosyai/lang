@@ -1,4 +1,4 @@
-name: Windows qualified stock init and local packages (one-off)
+name: Windows committed-archive rename matrix (one-off)
 on:
   push:
     branches: [test/windows-reviewed-https-preflight-once]
@@ -7,132 +7,73 @@ permissions:
 jobs:
   qualify:
     runs-on: windows-2022
-    timeout-minutes: 35
+    timeout-minutes: 4
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          path: qualification
           persist-credentials: false
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          path: exact-source
-          ref: 7dc91bd4cd637c8a3798239d9e2481ccf47d56a4
-          persist-credentials: false
-      - name: Run exact native Wosy qualification in runner scratch
-        shell: pwsh
+          sparse-checkout: .github/windows-native-qa/wosy-win-git-held-rename-probe.ps1
+          sparse-checkout-cone-mode: false
+      - name: Committed-archive canary (not the Wosy caller)
+        shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
           $ProgressPreference = 'SilentlyContinue'
-          Write-Host 'BEGIN exact Windows base, toolchain, and source identities'
-          $sealed = Join-Path $env:GITHUB_WORKSPACE 'qualification/.github/windows-native-qa'
-          $source = Join-Path $env:GITHUB_WORKSPACE 'exact-source'
-          $records = @{
-            'qualify.ps1' = 'e9a23a74c700ae69a6dad06f5fdf8fddda4d6a1216b025a5256451e39265c273'
-            'private-source.patch' = '2f026dcf13b1d86c87d086511af6dc2e35b1249547505f07deb69deb78322cb4'
-            'init-stage.patch' = 'e2b7163a815e5133ab967e86440647fb4db9144564f7cc0cac6e35e8607401c4'
-            'init-security.patch' = '3af1b31deca0de21b4097b59454cfe781a1dfdf513e998ea3f0b5c77464ec13f'
-            'init-stage-ace-diagnostic.patch' = 'e6eb4b4da71ebbae44eae72990bd5abbbf3b505f1908f97f63d806401bb1d9d4'
-            'init-explicit-empty.patch' = '63e74046ab32542bb30c5fa5c0c9b415c76a21b7207cfa4f1468703832afe8b4'
-            'init-native-descriptor.patch' = 'af29b647bc0bd8af298e0d873e85a67569042cad8b06b8387736201de068887b'
-            'init-empty-three-cut.patch' = '7924563d3b73d15dbf0e47f9701d0cdd012617b64c5394925b86f2063d5c307e'
-            'init-stock-guarded-writer.patch' = 'd412bd1c792482fe33ce635362060ecf380a3ba3fd01e9c6ea509882ac695e39'
-            'init-integrated-private-stock.patch' = '0ca2c62ac956ce3db1f57105245a2451c5ae5c26a3ef4597d31a5cd42b6ceb1f'
-            'init-fixture-lifetime.patch' = '64a263c6507c73c3fe78466e1a48433e5e0781a25e71092e8ca00c9a98574930'
-            'init-writer-extraction.patch' = '50a842cbb96b7dcb5e948db22701220ddce80a311c562f6316453f8535f1bf23'
-            'init-private-cli.patch' = 'ebb8db673ebe861fe7c4c771f3ed6b67b403a1831dff675731705246a9e6c420'
-            'wosy-win-init-native-validation.ps1' = '2a25d0634ebe912e3a4d1cc2e6db3a6efcb6fdee3bb8e0274dba3967e107c5a9'
-            'init-fixture-directory-metadata.patch' = 'b29b9a58a719118f139b943ea7e340f6e30ae0bd0892a472dc06ecacffddccfd'
-            'init-private-policy-final.patch' = '138507c220b5b32166a7e1fa98529b9a25bd9ab7ec79d296d25753cac5a85e28'
-            'init-empty-subtree.patch' = 'd9b300a6612593f99a09b754b9695e2796df497bc271ee8942e43a448e8a5681'
-            'init-empty-roundtrip.patch' = '08ab5a24cebe3571ad1496f4ffd238374724a8d903bd962c9529f7e56520d058'
-            'private-qualification.ps1' = '71e6cab1db30d214333198839537aea2e39a3628536dd102f235ae2cafcac406'
-          }
-          foreach ($item in $records.GetEnumerator()) {
-            if ((Get-FileHash -LiteralPath (Join-Path $sealed $item.Key)).Hash -ne $item.Value) {
-              throw "Exact input hash mismatch: $($item.Key)"
+          $parent = Join-Path $env:RUNNER_TEMP ('wosy-canary-' + [guid]::NewGuid().ToString('N'))
+          $owned = $false
+          $failed = $false
+          try {
+            if ($PSVersionTable.PSEdition -cne 'Desktop' -or $PSVersionTable.PSVersion.Major -ne 5 -or
+                [Environment]::OSVersion.Version.Build -ne 20348 -or
+                (Test-Path -LiteralPath $parent)) { throw 'Canary preflight failed' }
+            [void][IO.Directory]::CreateDirectory($parent)
+            $owned = $true
+            $env:GIT_ALLOW_PROTOCOL = 'file'
+            # Read exact tracked bytes, not Git-for-Windows checkout EOL translation.
+            $git = (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source
+            $start = [Diagnostics.ProcessStartInfo]::new($git, 'cat-file blob HEAD:.github/windows-native-qa/wosy-win-git-held-rename-probe.ps1')
+            $start.WorkingDirectory = $env:GITHUB_WORKSPACE
+            $start.UseShellExecute = $false
+            $start.RedirectStandardOutput = $true
+            $start.RedirectStandardError = $true
+            $p = [Diagnostics.Process]::Start($start)
+            $buffer = [IO.MemoryStream]::new()
+            try {
+              $stderr = $p.StandardError.ReadToEndAsync()
+              $p.StandardOutput.BaseStream.CopyTo($buffer)
+              $p.WaitForExit()
+              if ($p.ExitCode -ne 0 -or $buffer.Length -ne 7705) { throw 'Canary blob extraction failed' }
+              $bytes = $buffer.ToArray()
+            } finally { $p.Dispose(); $buffer.Dispose() }
+            $sha = [Security.Cryptography.SHA256]::Create()
+            try { $actual = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '') } finally { $sha.Dispose() }
+            if ($actual -cne 'CFCC5E8A37EE56A2373CDAD29C32790AF54EAE88DBE7410A21E265EE700CDDBF') { throw 'Canary blob integrity failed' }
+            $probe = [ScriptBlock]::Create([Text.Encoding]::UTF8.GetString($bytes))
+            $receipts = @(& $probe -ScratchParent $parent 2>$null 3>$null 4>$null 5>$null 6>$null)
+            $expected = @('3-True-False','3-False-False','0-True-False','0-False-False','0-False-True')
+            $seen = @{}
+            foreach ($line in $receipts) {
+              $m = [regex]::Match([string]$line,'\ARenameEx flags=([03]) destination_DELETE=(True|False) incumbent=(True|False) Win32=([0-9]{1,5}) ')
+              if (!$m.Success) { continue }
+              $case = '{0}-{1}-{2}' -f $m.Groups[1].Value,$m.Groups[2].Value,$m.Groups[3].Value
+              if ($case -cnotin $expected -or $seen.ContainsKey($case)) { throw 'Unexpected canary matrix case' }
+              $seen[$case] = [int]$m.Groups[4].Value
+            }
+            if ($seen.Count -ne $expected.Count) { throw 'Incomplete canary matrix' }
+            foreach ($case in $expected) { Write-Host ('case {0} Win32={1}' -f $case,$seen[$case]) }
+          } catch {
+            $failed = $true
+          } finally {
+            if ($owned) {
+              try {
+                if ((Get-Item -LiteralPath $parent).Attributes -band [IO.FileAttributes]::ReparsePoint -or
+                    @(Get-ChildItem -LiteralPath $parent -Force).Count) { throw 'Unexpected canary cleanup state' }
+                Remove-Item -LiteralPath $parent
+                Write-Host 'cleanup=ok'
+              } catch {
+                $failed = $true
+                Write-Host 'cleanup=failed'
+              }
             }
           }
-          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
-          if (!$vs) { throw 'Hosted runner lacks x64 MSVC' }
-          Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
-          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
-          if (!$env:LIB) { throw 'MSVC/SDK x64 library paths missing' }
-          $git = (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source
-          $cargo = (Get-Command cargo.exe -CommandType Application | Select-Object -First 1).Source
-          $patch = Join-Path $sealed 'private-source.patch'
-          & $git -C $source apply --index $patch
-          if ($LASTEXITCODE) { throw 'Exact isolated source patch did not apply' }
-          $tree = & $git -C $source write-tree
-          if ($LASTEXITCODE -or $tree -cne '1cea541916b461f08b3b5a383be76b1fed2455d9') { throw "Unexpected source tree: $tree" }
-          Write-Host "PASS exact predecessor tree $tree"
-          $initPatch = Join-Path $sealed 'init-stage.patch'
-          & $git -C $source apply --index $initPatch
-          if ($LASTEXITCODE) { throw 'Exact init-stage patch did not apply' }
-          $tree = & $git -C $source write-tree
-          if ($LASTEXITCODE -or $tree -cne 'a30b3e355f80cb22decf19c8c3b04e3aba6aa9e3') { throw "Unexpected init qualification source tree: $tree" }
-          Write-Host "PASS exact init handle tree $tree"
-          $aclPatch = Join-Path $sealed 'init-security.patch'
-          & $git -C $source apply --index $aclPatch
-          if ($LASTEXITCODE) { throw 'Exact init security patch did not apply' }
-          $tree = & $git -C $source write-tree
-          if ($LASTEXITCODE -or $tree -cne '7504237aae14f5fac23113aabd3e3c3ab004b51d') { throw "Unexpected ACL qualification source tree: $tree" }
-          Write-Host "PASS exact init ACL tree $tree"
-          $canaryPatch = Join-Path $sealed 'init-empty-roundtrip.patch'
-          & $git -C $source apply --index $canaryPatch
-          if ($LASTEXITCODE) { throw 'Exact test-only patch did not apply' }
-          $tree = & $git -C $source write-tree
-          if ($LASTEXITCODE -or $tree -cne '7b9d29943ad1796e6df7828c6d0bf801cf7685dd') { throw "Unexpected empty-entry canary source tree: $tree" }
-          Write-Host "PASS exact source tree $tree"
-          $subtreePatch = Join-Path $sealed 'init-empty-subtree.patch'
-          & $git -C $source apply --index $subtreePatch
-          if ($LASTEXITCODE) { throw 'Nested empty-entry delta failed to apply' }
-          $tree = & $git -C $source write-tree
-          if ($LASTEXITCODE -or $tree -cne 'f95a0b66a73685cbf9ea206d814e5f3730b6c29a') { throw "Unexpected nested source tree: $tree" }
-          Write-Host "PASS exact nested source tree $tree"
-          & $git -C $source apply --index (Join-Path $sealed 'init-private-policy-final.patch')
-          if ($LASTEXITCODE) { throw 'Exact private/final contract delta failed to apply' }
-          $tree = & $git -C $source write-tree
-          if ($LASTEXITCODE -or $tree -cne '85c4080a720b3648c05b849f136c705a58a05344') { throw "Unexpected private-contract source tree: $tree" }
-          Write-Host "PASS exact private-contract source tree $tree"
-          $pending = @(
-            @('init-stage-ace-diagnostic.patch','3dc6d0ee071076c22b95ed8e45a24ffb77d8edc5'),
-            @('init-explicit-empty.patch','fa831c79c618d9e29e46c73a3d4b23a0914df4d7'),
-            @('init-native-descriptor.patch','52c81f608964b43780ea5bb5335bf395c8cc7f93'),
-            @('init-empty-three-cut.patch','d4de264f963db23dff865a24b7353d21ff9c2119'),
-            @('init-stock-guarded-writer.patch','aac9f9c303ae2683f28ca60be08554f416762f46'),
-            @('init-integrated-private-stock.patch','540b0f939eecaf48aaa599e63ca3e6106185a232'),
-            @('init-fixture-lifetime.patch','f3e76bbcbb8c1c836c57b7730188a955d1436119'),
-            @('init-fixture-directory-metadata.patch','e4f1767a77f06638bdda291c3c430c88e2910c69'),
-            @('init-writer-extraction.patch','f5cff7d0020e74318a0227bcc710295929075649'),
-            @('init-private-cli.patch','6acb61ce183fcd7b338b85f52ea4a4ab4d36c9a8')
-          )
-          foreach ($candidate in $pending) {
-            & $git -C $source apply --index (Join-Path $sealed $candidate[0])
-            if ($LASTEXITCODE) { throw "Exact empty-identity delta failed: $($candidate[0])" }
-            $tree = & $git -C $source write-tree
-            if ($LASTEXITCODE -or $tree -cne $candidate[1]) { throw "Unexpected empty-identity source tree: $tree" }
-          }
-          Write-Host "PASS exact empty-identity test source tree $tree"
-          # The fresh qualification runner has no sccache. Override only this process.
-          $env:RUSTC_WRAPPER = ''
-          if (!(Test-Path Env:RUSTC_WRAPPER) -or $env:RUSTC_WRAPPER -cne '') { throw 'Expected an empty process-local Cargo wrapper override' }
-          Push-Location $source
-          $priorPolicy = $env:GIT_ALLOW_PROTOCOL
-          try {
-            $env:GIT_ALLOW_PROTOCOL = 'file'
-            Write-Host 'BEGIN fetch locked registry dependencies'
-            & $cargo fetch --locked --target x86_64-pc-windows-msvc
-            if ($LASTEXITCODE) { throw 'Locked dependency fetch failed' }
-          } finally {
-            [Environment]::SetEnvironmentVariable('GIT_ALLOW_PROTOCOL',$priorPolicy,'Process')
-            Pop-Location
-          }
-          # The private runner requires a clean committed checkout with exact candidate tree.
-          & $git -C $source -c user.name='Wosy qualification' -c user.email='qualification@example.invalid' -c commit.gpgsign=false commit --no-gpg-sign -m 'Isolated exact Windows qualification source'
-          if ($LASTEXITCODE) { throw 'Cannot freeze temporary source checkout' }
-          $actual = & $git -C $source rev-parse 'HEAD^{tree}'
-          if ($LASTEXITCODE -or $actual -cne '6acb61ce183fcd7b338b85f52ea4a4ab4d36c9a8') { throw 'Temporary source commit differs' }
-          $env:WOSY_WINDOWS_QUALIFICATION_SOURCE = $source
-          $env:WOSY_WINDOWS_QUALIFICATION_RECIPE = Join-Path $sealed 'wosy-win-init-native-validation.ps1'
-          & (Join-Path $sealed 'qualify.ps1')
+          if ($failed) { throw 'Windows committed-archive rename canary failed' }
