@@ -1,3 +1,7 @@
+#[cfg(windows)]
+#[path = "packages/windows_fs.rs"]
+mod windows_fs;
+
 use super::{
     dependency_document, dependency_package_table, load_dependency_package, parse_dependencies, DependencyDeclaration, DependencySource, GitSource, ResolvedPackage,
 };
@@ -170,10 +174,16 @@ impl PackageLock {
 struct GitProject {
     root: PathBuf,
     directory: GitDirectory,
+    #[cfg(windows)]
+    selected_deps: Option<GitDirectory>,
 }
 
 impl GitProject {
     fn installed(&self, name: &str, pin: &LockedPackage) -> Result<Option<git_sync::Installation>, String> {
+        #[cfg(windows)]
+        if let Some(deps) = &self.selected_deps {
+            return git_sync::verify_installed_deps(&self.root, &self.directory, deps, name, pin);
+        }
         git_sync::verify_installed(&self.root, &self.directory, name, pin)
     }
 

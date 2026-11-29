@@ -4,12 +4,22 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
+#[cfg(windows)]
+#[path = "anchored_windows.rs"]
+mod windows_backend;
+
 /// A directory already opened without following links. Clones retain that
 /// same directory, not a path that could later name a different directory.
 #[derive(Clone, Debug)]
 pub struct GitDirectory {
     file: Arc<File>,
     identity: Vec<u8>,
+    #[cfg(windows)]
+    detached_windows: bool,
+    #[cfg(windows)]
+    windows_stage: Option<Arc<WindowsStageLease>>,
+    #[cfg(windows)]
+    windows_generation: Option<Arc<File>>,
 }
 
 impl PartialEq for GitDirectory {
@@ -33,7 +43,42 @@ impl GitDirectory {
     pub(super) fn new(file: File) -> Result<Self, String> {
         let identity = platform::identity(&file)
             .map_err(|error| format!("cannot identify Git directory: {error}"))?;
-        Ok(Self { file: Arc::new(file), identity })
+        Ok(Self {
+            file: Arc::new(file), identity,
+            #[cfg(windows)]
+            detached_windows: false,
+            #[cfg(windows)]
+            windows_stage: None,
+            #[cfg(windows)]
+            windows_generation: None,
+        })
+    }
+
+    #[cfg(windows)]
+    #[allow(dead_code)]
+    pub(super) fn new_detached_windows(file: File) -> Result<Self, String> {
+        let identity = windows_backend::directory_identity(&file)
+            .map_err(|error| format!("cannot identify held Windows Git directory: {error}"))?;
+        Ok(Self { file: Arc::new(file), identity, detached_windows: true,
+            windows_stage: None,
+            #[cfg(windows)]
+            windows_generation: None,
+        })
+    }
+
+    #[cfg(windows)]
+    pub(super) fn pin_windows_generation(mut self) -> Self {
+        self.windows_generation = Some(self.file.clone());
+        self
+    }
+
+    #[cfg(windows)]
+    pub(super) fn dispose_retired_windows_generation(&self, label: &Path, expected: &[u8]) -> io::Result<()> {
+        if !self.detached_windows {
+            return Err(io::Error::other("native generation disposal requires a held Windows root"));
+        }
+        one_component(label)?;
+        windows_backend::PrivateStage::reopen(&self.file, label.as_os_str(), expected)?.remove_tree()
     }
 
     pub(super) fn identity(&self) -> &[u8] {
@@ -43,10 +88,20 @@ impl GitDirectory {
     pub(crate) fn directory(&self, relative: &Path) -> Result<Option<Self>, String> {
         let Some(file) = self.open(relative)? else { return Ok(None) };
         if file.metadata().map_err(|error| describe(relative, error))?.is_dir() {
-            Self::new(file).map(Some)
+            self.with_opened_child(file).map(Some)
         } else {
             Err(format!("Git path {} must be a directory, not a symlink or file", relative.display()))
         }
+    }
+
+    pub(super) fn with_opened_child(&self, file: File) -> Result<Self, String> {
+        #[cfg(windows)]
+        if self.detached_windows {
+            let child = Self::new_detached_windows(file)?;
+            return Ok(Self { windows_stage: self.windows_stage.clone(),
+                windows_generation: self.windows_generation.clone(), ..child });
+        }
+        Self::new(file)
     }
 
     /// Open an editable source without following links. The caller reads this
@@ -69,7 +124,15 @@ impl GitDirectory {
 
     pub(super) fn open(&self, relative: &Path) -> Result<Option<File>, String> {
         crate::PackageRelativePath::new(relative.to_path_buf())?;
-        match platform::open_relative(&self.file, relative) {
+        #[cfg(windows)]
+        let opened = if self.detached_windows {
+            windows_backend::open_relative(&self.file, relative)
+        } else {
+            platform::open_relative(&self.file, relative)
+        };
+        #[cfg(not(windows))]
+        let opened = platform::open_relative(&self.file, relative);
+        match opened {
             Ok(file) => Ok(Some(file)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(describe(relative, error)),
@@ -77,7 +140,36 @@ impl GitDirectory {
     }
 
     pub(super) fn entries(&self) -> io::Result<Vec<std::ffi::OsString>> {
+        #[cfg(windows)]
+        if self.detached_windows {
+            let mut names = Vec::new();
+            windows_backend::visit_entries(&self.file, |name| { names.push(name); Ok(()) })?;
+            return Ok(names);
+        }
         platform::entries(&self.file)
+    }
+
+    #[cfg(windows)]
+    #[allow(dead_code)]
+    pub(super) fn detached_private_stage(&self, name: &Path) -> io::Result<DetachedWindowsStage> {
+        if !self.detached_windows {
+            return Err(io::Error::other("private stage requires detached Windows directory owner"));
+        }
+        one_component(name)?;
+        windows_backend::PrivateStage::create(&self.file, name.as_os_str()).map(DetachedWindowsStage)
+    }
+
+    #[cfg(windows)]
+    pub(super) fn is_detached_windows(&self) -> bool { self.detached_windows }
+
+    #[cfg(windows)]
+    pub(super) fn owned_transport_stage(&self, name: &Path) -> Result<(Self, Arc<WindowsStageLease>), String> {
+        let owner = self.detached_private_stage(name).map_err(|error| error.to_string())?;
+        let dir = owner.directory()?;
+        let lease = Arc::new(WindowsStageLease {
+            owner: Some(owner), preserve: std::sync::atomic::AtomicBool::new(false),
+        });
+        Ok((Self { windows_stage: Some(lease.clone()), ..dir }, lease))
     }
 
     #[cfg(target_os = "linux")]
@@ -103,10 +195,20 @@ impl GitDirectory {
     }
 
     pub(super) fn descriptor_path(&self) -> io::Result<PathBuf> {
+        #[cfg(windows)]
+        if self.detached_windows {
+            return windows_backend::checked_held_path(&self.file);
+        }
         platform::descriptor_path(&self.file)
     }
 
     pub(super) fn inherit_in(&self, command: &mut Command) -> io::Result<()> {
+        #[cfg(windows)]
+        if self.detached_windows && self.windows_stage.is_some() {
+            // The verified Windows path is retained by our owning handle for
+            // the whole child command; there is no /proc descriptor to inherit.
+            return Ok(());
+        }
         platform::inherit_in(&self.file, command)
     }
 
@@ -121,6 +223,52 @@ impl GitDirectory {
         one_component(from)?;
         one_component(name)?;
         platform::rename(&self.file, from, &into.file, name, true)
+    }
+}
+
+#[cfg(windows)]
+#[allow(dead_code)]
+#[derive(Debug)]
+pub(super) struct DetachedWindowsStage(windows_backend::PrivateStage);
+
+#[cfg(windows)]
+#[derive(Debug)]
+pub(super) struct WindowsStageLease {
+    owner: Option<DetachedWindowsStage>,
+    preserve: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(windows)]
+impl WindowsStageLease {
+    pub(super) fn preserve(&self) {
+        self.preserve.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsStageLease {
+    fn drop(&mut self) {
+        if !self.preserve.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Some(stage) = self.owner.take() { let _ = stage.remove_tree(); }
+        }
+    }
+}
+
+#[cfg(windows)]
+#[allow(dead_code)]
+impl DetachedWindowsStage {
+    pub(super) fn file(&self) -> &File { self.0.file() }
+
+    pub(super) fn directory(&self) -> Result<GitDirectory, String> {
+        GitDirectory::new_detached_windows(self.0.file().try_clone().map_err(|error| error.to_string())?)
+    }
+
+    pub(super) fn remove_empty(self) -> io::Result<()> {
+        self.0.remove_empty()
+    }
+
+    pub(super) fn remove_tree(self) -> io::Result<()> {
+        self.0.remove_tree()
     }
 }
 

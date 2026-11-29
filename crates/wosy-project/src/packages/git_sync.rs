@@ -12,8 +12,38 @@ use toml_edit::Item;
 
 pub(super) const PINS: &str = ".wosy-pins";
 
+#[cfg(windows)]
+pub fn sync_dependencies(root: &Path) -> Result<(), String> {
+    use super::snapshot::windows::native_git_backend::Writer;
+    let snapshot = ProjectSnapshot::native_writer(root)?;
+    let manifest = snapshot.manifest()?;
+    let native = std::cell::RefCell::new(None);
+    sync_dependencies_from(snapshot.root(), &snapshot, || {
+        let mut slot = native.borrow_mut();
+        let writer = slot.insert(Writer::open(&snapshot.windows, snapshot.root())?);
+        writer.project()
+    }, |_, stage| {
+        let held = native.borrow();
+        let writer = held.as_ref().ok_or("native Git plan lost its writer")?;
+        let pins = snapshot.parsed_lock()?.ok_or("native Git sync requires an exact lock")?;
+        snapshot.require_unchanged(&manifest)?;
+        writer.publish(stage, pins, &manifest,
+            snapshot.lock_bytes()?.ok_or("native Git sync requires lock bytes")?, None)
+    })
+}
+
+#[cfg(not(windows))]
 pub fn sync_dependencies(root: &Path) -> Result<(), String> {
     let snapshot = ProjectSnapshot::sync(root)?;
+    sync_dependencies_from(root, &snapshot, || snapshot.git_project(), |git, staging| staging.publish(git))
+}
+
+pub(super) fn sync_dependencies_from(
+    root: &Path,
+    snapshot: &ProjectSnapshot,
+    open_git: impl Fn() -> Result<GitProject, String>,
+    publish: impl FnOnce(&GitProject, Staging) -> Result<(), String>,
+) -> Result<(), String> {
     let document = toml_edit::ImDocument::parse(snapshot.manifest()?).map_err(|error| error.to_string())?;
     let package = document.get("package").and_then(Item::as_table)
         .ok_or_else(|| "package is missing".to_owned())?;
@@ -21,6 +51,8 @@ pub fn sync_dependencies(root: &Path) -> Result<(), String> {
     let dependencies = project_dependencies(root, &package, &document)?;
     let mut git = None;
     let mut downloads = Staging::default();
+    #[cfg(windows)]
+    let mut retained = BTreeMap::new();
     let resolution = graph::resolve(root, &package, &dependencies, |binding, parent, declaration| {
         let name = declaration.name.as_str();
         match binding {
@@ -28,14 +60,14 @@ pub fn sync_dependencies(root: &Path) -> Result<(), String> {
             graph::Binding::Git(requirement) => {
                 let pin = snapshot.pin_for(name, requirement)?;
                 if git.is_none() {
-                    git = Some(snapshot.git_project()?);
+                    git = Some(open_git()?);
                 }
                 let git = git.as_ref().expect("opened Git project");
                 let stack = PatchStack::load(&git.directory, name)?;
                 let mut install = None;
                 let mut live = None;
                 let checkout = if let Some(installed) = git.installed(name, pin)? {
-                    let actual = tree_identity(&installed.checkout)?;
+                    let actual = installed.working_tree()?;
                     let stack_changed = installed.stack != stack.identity();
                     let pristine = if stack_changed && installed.baseline.is_none() {
                         Some(downloads.pristine(git, name, pin)?)
@@ -43,7 +75,7 @@ pub fn sync_dependencies(root: &Path) -> Result<(), String> {
                         None
                     };
                     let baseline = installed.baseline.or_else(|| pristine.as_ref().map(|pristine| pristine.identity.working));
-                    let unchanged = baseline.map_or(actual.original_v1 == pin.source_hash, |baseline| baseline == actual.working);
+                    let unchanged = installed_tree_matches(pin, baseline, &actual);
                     if !unchanged {
                         return Err(dirty_checkout(git, name));
                     }
@@ -72,6 +104,16 @@ pub fn sync_dependencies(root: &Path) -> Result<(), String> {
                     downloads.prepare_install(git, name, pin, &stack, checkout, working, previous, &routes)?;
                 } else if let Some(live) = live {
                     if let Some(baseline) = live.baseline {
+                        #[cfg(windows)]
+                        if git.directory.is_detached_windows() {
+                            retained.insert(name.to_string(), (
+                                pin.clone(), stack, live.checkout, baseline, routes.clone(),
+                                live.routes.as_ref() != Some(&routes),
+                            ));
+                        } else if live.routes.as_ref() != Some(&routes) {
+                            downloads.refresh_receipt(git, name, pin, &stack, live.checkout, baseline, &routes)?;
+                        }
+                        #[cfg(not(windows))]
                         if live.routes.as_ref() != Some(&routes) {
                             downloads.refresh_receipt(git, name, pin, &stack, live.checkout, baseline, &routes)?;
                         }
@@ -83,8 +125,21 @@ pub fn sync_dependencies(root: &Path) -> Result<(), String> {
         }
     })?;
     snapshot.check_reached(&resolution.git_packages)?;
+    // The walk retains checkouts for manifest and route resolution. It is
+    // complete: transfer custody to the publication plan, not to those
+    // read-only handles, which do not share delete on Windows.
+    drop(resolution);
     if let Some(git) = &git {
-        downloads.publish(git)?;
+        #[cfg(windows)]
+        if git.directory.is_detached_windows() && (downloads.windows_has_pending()
+            || retained.values().any(|(_, _, _, _, _, refresh)| *refresh)) {
+            for (name, (pin, stack, checkout, baseline, routes, _)) in retained {
+                let (staged, working) = downloads.overlay(git, &name, &pin, &stack)?;
+                downloads.prepare_install(git, &name, &pin, &stack, staged, working,
+                    Some(PreviousCheckout { checkout, baseline }), &routes)?;
+            }
+        }
+        publish(git, downloads)?;
     }
     Ok(())
 }
@@ -94,6 +149,8 @@ pub(super) struct Staging {
     stage: Option<Stage>,
     pending: Vec<PendingInstall>,
     retirements: Vec<Retirement>,
+    #[cfg(windows)]
+    fixture_modes: BTreeMap<String, BTreeSet<String>>,
     tips: BTreeMap<String, (PathBuf, GitOid)>,
     exact: BTreeMap<(String, GitOid), PathBuf>,
     ancestry: BTreeSet<(String, GitOid, GitOid)>,
@@ -127,6 +184,24 @@ impl PristinePackage {
         }
         Ok(())
     }
+}
+
+#[cfg(windows)]
+fn hold_private_origin(git: &GitProject, source: &GitSource) -> Result<Option<(GitDirectory, GitDirectory)>, String> {
+    if !git.directory.is_detached_windows() { return Ok(None); }
+    let path = source.origin.strip_prefix("./")
+        .ok_or("native Windows Git accepts only an owned project-relative repository")?;
+    let relative = Path::new(path);
+    let mut components = relative.components();
+    if !matches!(components.next(), Some(std::path::Component::Normal(component)) if component == relative.as_os_str())
+        || components.next().is_some() {
+        return Err("native Windows Git accepts only an owned project-relative repository".into());
+    }
+    validate_windows_blob_path(relative)?;
+    let origin = git.directory.directory(relative)?.ok_or("native Git repository is not an owned directory")?;
+    let metadata = origin.directory(Path::new(".git"))?
+        .ok_or("native Windows Git requires an ordinary local repository with a held .git directory")?;
+    Ok(Some((origin, metadata)))
 }
 
 impl Staging {
@@ -272,6 +347,8 @@ impl Staging {
         source: &GitSource,
         revision: &GitOid,
     ) -> Result<PristinePackage, String> {
+        #[cfg(windows)]
+        let _owned_origin = hold_private_origin(git, source)?;
         let (checkout, unused_repository, stage) = {
             let staging = self.workspace(git)?;
             let (checkout, repository) = staging.git_paths(slot)?;
@@ -286,7 +363,10 @@ impl Staging {
             unused_repository
         };
         let staging = self.stage.as_ref().expect("prepared checkout staging");
-        staging.fetched(git, slot, repository, &checkout, source, revision)
+        let result = staging.fetched(git, slot, repository, &checkout, source, revision)?;
+        #[cfg(windows)]
+        self.fixture_modes.insert(slot.to_owned(), result.identity.executable_paths.clone());
+        Ok(result)
     }
 
     pub(super) fn fetch_requirement(
@@ -319,6 +399,8 @@ impl Staging {
         source: &GitSource,
         history: bool,
     ) -> Result<(PristinePackage, GitOid), String> {
+        #[cfg(windows)]
+        let _owned_origin = hold_private_origin(git, source)?;
         let (checkout, unused_repository, stage) = {
             let staging = self.workspace(git)?;
             let (checkout, repository) = staging.git_paths(slot)?;
@@ -341,6 +423,8 @@ impl Staging {
         };
         let staging = self.stage.as_ref().expect("prepared checkout staging");
         let pristine = staging.fetched(git, slot, repository, &checkout, source, &revision)?;
+        #[cfg(windows)]
+        self.fixture_modes.insert(slot.to_owned(), pristine.identity.executable_paths.clone());
         Ok((pristine, revision))
     }
 
@@ -393,6 +477,63 @@ impl Staging {
             moved_receipt: false,
         });
         Ok(())
+    }
+
+    #[cfg(windows)]
+    pub(super) fn windows_materialize_single_stage(
+        &mut self, project: &GitDirectory, name: &str, pin: &LockedPackage,
+        move_checkout: impl FnOnce(PathBuf, Vec<u8>) -> Result<GitDirectory, String>,
+        write_receipt: impl FnOnce(&str) -> Result<(), String>,
+    ) -> Result<bool, String> {
+        let Some(position) = self.pending.iter().position(|entry| entry.name == name) else {
+            return Ok(false);
+        };
+        let entry = &self.pending[position];
+        if entry.receipt_only || !self.retirements.is_empty() {
+            return Err("private generation fixture expected a complete checkout".into());
+        }
+        let dirs = self.stage.as_ref().expect("pending install owns its stage").handle.directory(Path::new(DEPS))?
+            .ok_or_else(|| "staged deps missing".to_owned())?;
+        let checkout = dirs.directory(Path::new(name))?.ok_or_else(|| "staged checkout missing".to_owned())?;
+        if checkout != entry.expected_checkout || dirs.read_text(&Path::new(PINS).join(name))?.as_deref() != Some(&entry.expected_receipt) {
+            return Err("private sync stage identity changed".into());
+        }
+        let modes = self.fixture_modes.get(name).ok_or_else(|| "staged Git modes missing".to_owned())?;
+        let actual = tree_identity_using(&checkout, |path, _| modes.contains(path))?;
+        if actual.original_v1 != pin.source_hash || actual.working != entry.expected_working
+            || actual.executable_paths != *modes {
+            return Err("private sync staged checkout does not match exact pin".into());
+        }
+        let entry = self.pending.swap_remove(position);
+        let mut record: OverlayReceipt = serde_json::from_str(&entry.expected_receipt).map_err(|error| error.to_string())?;
+        if record.stack != PatchStack::empty().identity()
+            || record.seal != record.seal_for(&InstallEvidence::new(project, &checkout, name, pin)) {
+            return Err("private sync expected authenticated pristine receipt".into());
+        }
+        let path = checkout.descriptor_path().map_err(|error| error.to_string())?;
+        let id = checkout.identity().to_vec();
+        drop(entry);
+        drop(checkout);
+        let moved = move_checkout(path, id)?;
+        let installed = tree_identity_using(&moved, |path, _| modes.contains(path))?;
+        if installed.working != actual.working || installed.executable_paths != actual.executable_paths {
+            return Err("private sync materialized checkout changed".into());
+        }
+        record.executable_paths = Some(actual.executable_paths);
+        record.seal = record.seal_for(&InstallEvidence::new(project, &moved, name, pin));
+        let bytes = serde_json::to_string(&record).map_err(|error| error.to_string())?;
+        write_receipt(&bytes)?;
+        Ok(true)
+    }
+
+    #[cfg(windows)]
+    pub(super) fn windows_has_pending(&self) -> bool { !self.pending.is_empty() }
+
+    #[cfg(windows)]
+    pub(super) fn windows_planned_lock_bytes(&self) -> Result<Vec<u8>, String> {
+        self.stage.as_ref().ok_or("planned lock staging is missing")?.handle
+            .read_text(Path::new("updated-lock"))?
+            .map(String::into_bytes).ok_or_else(|| "planned lock file is missing".into())
     }
 
     fn publish(self, git: &GitProject) -> Result<(), String> {
@@ -772,9 +913,23 @@ pub(super) struct Installation {
     pub(super) stack: PatchStackId,
     pub(super) baseline: Option<WorkingTreeId>,
     pub(super) routes: Option<FrozenRoutes>,
+    #[cfg(windows)]
+    executable_paths: Option<BTreeSet<String>>,
 }
 
 impl Installation {
+    pub(super) fn working_tree(&self) -> Result<TreeIdentity, String> {
+        #[cfg(windows)]
+        if let Some(paths) = &self.executable_paths {
+            return tree_identity_using(&self.checkout, |path, _| paths.contains(path));
+        }
+        tree_identity(&self.checkout)
+    }
+
+    #[cfg(windows)]
+    pub(super) fn windows_held_current_tree(&self) -> Result<TreeIdentity, String> {
+        self.working_tree()
+    }
     pub(super) fn require_stack(&self, name: &str, stack: PatchStackId) -> Result<(), String> {
         if self.stack != stack {
             Err(format!("dependency {name} has unapplied patch changes; run wosy dep sync"))
@@ -790,7 +945,28 @@ struct OverlayReceipt {
     stack: PatchStackId,
     baseline: WorkingTreeId,
     routes: FrozenRoutes,
+    #[cfg(windows)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    executable_paths: Option<BTreeSet<String>>,
     seal: String,
+}
+
+impl OverlayReceipt {
+    fn seal_for(&self, evidence: &InstallEvidence<'_>) -> String {
+        let base = evidence.seal(Some((self.stack, self.baseline, &self.routes)));
+        #[cfg(windows)]
+        if let Some(paths) = &self.executable_paths {
+            let mut bound = blake3::Hasher::new();
+            bound.update(b"wosy-windows-verified-executable-paths-v1\0");
+            bound.update(base.as_bytes());
+            for path in paths {
+                bound.update(&(path.len() as u64).to_le_bytes());
+                bound.update(path.as_bytes());
+            }
+            return bound.finalize().to_hex().to_string();
+        }
+        base
+    }
 }
 
 pub(super) fn overlay_receipt(
@@ -803,13 +979,16 @@ pub(super) fn overlay_receipt(
     routes: &FrozenRoutes,
 ) -> Result<String, String> {
     let evidence = InstallEvidence::new(project, checkout, name, pin);
-    let record = OverlayReceipt {
+    let mut record = OverlayReceipt {
         version: 1,
         stack,
         baseline,
         routes: routes.clone(),
-        seal: evidence.seal(Some((stack, baseline, routes))),
+        #[cfg(windows)]
+        executable_paths: None,
+        seal: String::new(),
     };
+    record.seal = record.seal_for(&evidence);
     serde_json::to_string(&record).map_err(|error| error.to_string())
 }
 
@@ -820,25 +999,40 @@ pub(super) fn verify_installed(
     pin: &LockedPackage,
 ) -> Result<Option<Installation>, String> {
     let Some(deps) = project.directory(Path::new(DEPS))? else { return Ok(None); };
+    verify_installed_deps(root, project, &deps, name, pin)
+}
+
+pub(super) fn verify_installed_deps(
+    root: &Path,
+    project: &GitDirectory,
+    deps: &GitDirectory,
+    name: &str,
+    pin: &LockedPackage,
+) -> Result<Option<Installation>, String> {
     let Some(checkout) = deps.directory(Path::new(name))? else { return Ok(None); };
     let evidence = InstallEvidence::new(project, &checkout, name, pin);
     let receipt = deps.read_text(&Path::new(PINS).join(name))?;
     if let Some(receipt) = receipt {
         if let Ok(record) = serde_json::from_str::<OverlayReceipt>(&receipt) {
             if record.version == 1
-                && record.seal == evidence.seal(Some((record.stack, record.baseline, &record.routes)))
+                && record.seal == record.seal_for(&evidence)
             {
                 return Ok(Some(Installation {
                     checkout,
                     stack: record.stack,
                     baseline: Some(record.baseline),
                     routes: Some(record.routes),
+                    #[cfg(windows)]
+                    executable_paths: record.executable_paths,
                 }));
             }
         } else if receipt == evidence.receipt() {
             // Phase 5 proved original bytes but did not record a mode-aware
             // baseline. Preserve the empty stack until a real base is needed.
-            return Ok(Some(Installation { checkout, stack: PatchStack::empty().identity(), baseline: None, routes: None }));
+            return Ok(Some(Installation { checkout, stack: PatchStack::empty().identity(), baseline: None, routes: None,
+                #[cfg(windows)]
+                executable_paths: None,
+            }));
         }
     }
     Err(format!(
@@ -894,10 +1088,14 @@ pub(super) struct Stage {
     pub(super) path: PathBuf,
     pub(super) display: PathBuf,
     pub(super) preserve: Cell<bool>,
+    #[cfg(windows)]
+    windows_owner: Option<std::sync::Arc<super::anchored::WindowsStageLease>>,
 }
 
 impl Stage {
     fn git_paths(&self, slot: &str) -> Result<(PathBuf, PathBuf), String> {
+        #[cfg(windows)]
+        validate_windows_blob_path(Path::new(slot))?;
         let checkout = self.path.join(DEPS).join(slot);
         let repository = self.path.join("repositories").join(slot);
         fs::create_dir_all(repository.parent().expect("stage repository parent"))
@@ -945,6 +1143,11 @@ impl Stage {
 
 impl Drop for Stage {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        if let Some(owner) = &self.windows_owner {
+            if self.preserve.get() { owner.preserve(); }
+            return;
+        }
         if self.preserve.get()
             || self.parent.directory(&self.name).ok().flatten().as_ref() != Some(&self.handle)
         {
@@ -974,6 +1177,16 @@ fn get_stage<'a>(
     project: &GitDirectory,
 ) -> Result<&'a Stage, String> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
+    #[cfg(windows)]
+    if stage.is_none() && project.is_detached_windows() {
+        let name = PathBuf::from(format!(".wosy-dep-sync-{}", uuid::Uuid::now_v7()));
+        let (handle, windows_owner) = project.owned_transport_stage(&name)?;
+        let path = handle.descriptor_path().map_err(|error| format!("cannot resolve held stage: {error}"))?;
+        *stage = Some(Stage {
+            parent: project.clone(), handle, path, display: root.join(&name), name,
+            preserve: Cell::new(false), windows_owner: Some(windows_owner),
+        });
+    }
     if stage.is_none() {
         loop {
             let serial = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -991,6 +1204,8 @@ fn get_stage<'a>(
                         display: root.join(&name),
                         name,
                         preserve: Cell::new(false),
+                        #[cfg(windows)]
+                        windows_owner: None,
                     });
                     break;
                 }
@@ -1006,6 +1221,15 @@ pub(super) fn git_command(project: &GitDirectory, stage: &GitDirectory, reposito
     let mut command = Command::new("git");
     let cwd = project.descriptor_path()
         .map_err(|error| format!("cannot access Git project descriptor: {error}"))?;
+    #[cfg(windows)]
+    if stage.is_detached_windows() {
+        let held = stage.descriptor_path()
+            .map_err(|error| format!("cannot verify detached Git stage: {error}"))?;
+        if repository.is_some_and(|repository| !repository.starts_with(&held)) {
+            return Err("temporary Git repository must stay inside its held Windows stage".into());
+        }
+        command.args(["-c", "core.longpaths=true"]);
+    }
     stage.inherit_in(&mut command)
         .map_err(|error| format!("cannot pass Git staging descriptor: {error}"))?;
     command
@@ -1025,7 +1249,28 @@ pub(super) fn git_command(project: &GitDirectory, stage: &GitDirectory, reposito
     if let Some(repository) = repository {
         command.arg("--git-dir").arg(repository);
     }
+    #[cfg(windows)]
+    if stage.is_detached_windows() { isolate_local_fixture_git(&mut command); }
     Ok(command)
+}
+
+#[cfg(windows)]
+pub(in crate::packages) fn isolate_local_fixture_git(command: &mut Command) {
+    command.env("GIT_ALLOW_PROTOCOL", "file")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "NUL");
+    for key in ["GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_SYSTEM",
+        "GIT_CONFIG", "GIT_TEMPLATE_DIR", "GIT_EXEC_PATH"] {
+        command.env_remove(key);
+    }
+    for (key, _) in std::env::vars_os() {
+        if key.to_str().is_some_and(|name| {
+            let name = name.to_ascii_uppercase();
+            name.starts_with("GIT_CONFIG_KEY_") || name.starts_with("GIT_CONFIG_VALUE_")
+        }) {
+            command.env_remove(key);
+        }
+    }
 }
 
 fn checked_output(command: &mut Command, stage: &str) -> Result<Output, String> {
@@ -1094,6 +1339,8 @@ pub(super) fn materialize_tree(
     for entry in git_wire::blobs(&indexed.stdout)? {
         let entry = entry?;
         let path = entry.path.as_path();
+        #[cfg(windows)]
+        validate_windows_blob_path(path)?;
         let destination = checkout.join(path);
         fs::create_dir_all(destination.parent().expect("checkout file parent"))
             .map_err(|error| format!("cannot create parent for {}: {error}", path.display()))?;
@@ -1109,6 +1356,25 @@ pub(super) fn materialize_tree(
         digests.insert(path, (contents, entry.executable));
     }
     Ok(identity_from_files(&digests))
+}
+
+#[cfg(windows)]
+fn validate_windows_blob_path(path: &Path) -> Result<(), String> {
+    for part in path.components() {
+        let std::path::Component::Normal(name) = part else {
+            return Err("invalid rooted Windows Git path".into());
+        };
+        let name = name.to_str().ok_or("Windows Git path must be UTF-8")?;
+        let stem = name.split('.').next().unwrap_or("").trim_end_matches(' ').to_ascii_uppercase();
+        let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+            || ["COM", "LPT"].iter().any(|prefix| stem.strip_prefix(prefix)
+                .is_some_and(|suffix| matches!(suffix, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "Ôö¼Ôòú" | "Ôö¼Ôûô" | "Ôö¼Ôöé")));
+        if reserved || name.ends_with(['.', ' ']) || name.encode_utf16().count() > 255
+            || name.chars().any(|c| c < ' ' || matches!(c, ':' | '/' | '\\' | '<' | '>' | '"' | '|' | '?' | '*')) {
+            return Err(format!("invalid Windows Git file component {name:?}"));
+        }
+    }
+    Ok(())
 }
 
 fn copy_hashed(mut source: impl Read, mut output: impl Write) -> std::io::Result<blake3::Hash> {
@@ -1180,7 +1446,7 @@ fn collect_tree_files(
                 .ok_or_else(|| format!("Git dependency path {} changed while reading", path.display()))?;
             let metadata = file.metadata().map_err(read_error)?;
             if metadata.is_dir() {
-                let child = GitDirectory::new(file)?;
+                let child = directory.with_opened_child(file)?;
                 collect(root, &child, &path, visit)?;
             } else if metadata.is_file() {
                 #[cfg(unix)]
@@ -1208,15 +1474,25 @@ pub(super) struct WorkingTreeId(pub(super) [u8; 32]);
 pub(super) struct TreeIdentity {
     pub(super) original_v1: String,
     pub(super) working: WorkingTreeId,
+    #[cfg(windows)]
+    pub(super) executable_paths: BTreeSet<String>,
+}
+
+pub(super) fn installed_tree_matches(pin: &LockedPackage, baseline: Option<WorkingTreeId>, actual: &TreeIdentity) -> bool {
+    baseline.map_or(actual.original_v1 == pin.source_hash, |baseline| baseline == actual.working)
 }
 
 pub(super) fn tree_identity(root: &GitDirectory) -> Result<TreeIdentity, String> {
+    tree_identity_using(root, |_, executable| executable)
+}
+
+fn tree_identity_using(root: &GitDirectory, mut mode: impl FnMut(&str, bool) -> bool) -> Result<TreeIdentity, String> {
     let mut files = BTreeMap::new();
     collect_tree_files(root, |path, file, executable| {
         let mut content = blake3::Hasher::new();
         content.update_reader(file)
             .map_err(|error| format!("cannot read Git dependency path {path}: {error}"))?;
-        files.insert(path.to_owned(), (content.finalize(), executable));
+        files.insert(path.to_owned(), (content.finalize(), mode(path, executable)));
         Ok(())
     })?;
     Ok(identity_from_files(&files))
@@ -1238,6 +1514,9 @@ fn identity_from_files(files: &BTreeMap<String, (blake3::Hash, bool)>) -> TreeId
     TreeIdentity {
         original_v1: original.finalize().to_hex().to_string(),
         working: WorkingTreeId(*working.finalize().as_bytes()),
+        #[cfg(windows)]
+        executable_paths: files.iter().filter(|(_, (_, executable))| *executable)
+            .map(|(path, _)| path.clone()).collect(),
     }
 }
 
@@ -1415,4 +1694,74 @@ mod tests {
         assert!(!receipts_path.join("second").exists());
         assert_eq!(fs::read_to_string(existing.join("edit")).unwrap(), "keep user edit");
     }
+}
+
+#[cfg(all(test, windows))]
+pub(super) fn fixture_original_v1(files: &BTreeMap<String, (blake3::Hash, bool)>) -> String {
+    identity_from_files(files).original_v1
+}
+
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_staging_fetches_locked_git_and_holds_owned_checkout_until_last_reader() {
+    use crate::packages::windows_fs::{open_root, windows_git_conformance::{git, private_root}};
+    use std::ffi::OsStr;
+    let directory = std::env::temp_dir().canonicalize().unwrap()
+        .join(format!("wosy real sync {}", uuid::Uuid::now_v7()));
+    private_root(&directory);
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    }
+    let scratch = Scratch(directory);
+    let root = scratch.0.join("project");
+    let upstream = root.join("source repo");
+    for path in [&root, &upstream] { fs::create_dir(path).unwrap(); }
+    fs::create_dir(upstream.join("source")).unwrap();
+    let manifest = b"[package]\nname = \"sample\"\nsource_root = \"source\"\n";
+    let old_script = b"#!/bin/sh\nprintf 'old\\n'\n";
+    fs::write(upstream.join("wosy.toml"), manifest).unwrap();
+    fs::write(upstream.join("source/runner.sh"), old_script).unwrap();
+    let run = |args: &[&str]| git(&upstream, &args.iter().map(OsStr::new).collect::<Vec<_>>());
+    run(&["init", "--quiet", "--template="]);
+    run(&["add", "--", "."]);
+    run(&["update-index", "--chmod=+x", "--", "source/runner.sh"]);
+    let commit = |msg: &str| {
+        run(&["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c",
+            "commit.gpgsign=false", "commit", "--quiet", "-m", msg]);
+    };
+    commit("pinned");
+    let pin_revision = GitOid::from_rev_parse(&run(&["rev-parse", "HEAD"])).unwrap();
+    fs::write(upstream.join("source/runner.sh"), b"#!/bin/sh\nprintf 'new\\n'\n").unwrap();
+    run(&["add", "--", "source/runner.sh"]);
+    commit("advanced");
+    assert_ne!(GitOid::from_rev_parse(&run(&["rev-parse", "HEAD"])).unwrap(), pin_revision);
+    let mode_rows = run(&["ls-tree", "-r", pin_revision.as_str(), "--", "source/runner.sh"]);
+    assert!(mode_rows.starts_with(b"100755 blob "));
+    let mut originals = BTreeMap::new();
+    originals.insert("source/runner.sh".to_owned(), (blake3::hash(old_script), true));
+    originals.insert("wosy.toml".to_owned(), (blake3::hash(manifest), false));
+    let expected = identity_from_files(&originals);
+    let pin = LockedPackage {
+        source: GitSource { origin: "./source repo".into(), package_path: ".".into() },
+        revision: pin_revision,
+        source_hash: expected.original_v1.clone(),
+    };
+    let project = GitProject {
+        root: root.clone(), directory: GitDirectory::new_detached_windows(open_root(&root).unwrap()).unwrap(),
+        selected_deps: None,
+    };
+    let mut staged = Staging::default();
+    let prepared = staged.pristine(&project, "sample", &pin).unwrap();
+    let stage_name = staged.stage.as_ref().unwrap().name.clone();
+    assert_eq!(prepared.identity.original_v1, expected.original_v1);
+    assert_eq!(prepared.identity.working, expected.working);
+    assert_eq!(prepared.checkout.read_text(Path::new("source/runner.sh")).unwrap().unwrap().as_bytes(), old_script);
+    drop(staged);
+    assert!(root.join(&stage_name).is_dir());
+    assert_eq!(prepared.checkout.read_text(Path::new("source/runner.sh")).unwrap().unwrap().as_bytes(), old_script);
+    drop(prepared);
+    assert!(!root.join(&stage_name).exists(), "only owned stage should have been retired");
+    assert!(root.exists() && upstream.exists());
 }
