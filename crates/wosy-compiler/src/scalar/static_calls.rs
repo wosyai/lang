@@ -610,6 +610,7 @@ pub struct ScalarBuildValidation<'a> {
     concrete_tree_producers: BTreeMap<reference::aggregate::BodyKey, Vec<(Vec<ScalarType>, CheckedConcreteBody)>>,
     concrete_checked_producers: BTreeMap<reference::aggregate::BodyKey, HashMap<Vec<ScalarTypeIdentity>, CheckedConcreteBody>>,
     generic_checked_receivers: Vec<(reference::aggregate::BodyKey, usize, reference::aggregate::CheckedProjectedReceiver)>,
+    generic_checked_relays: BTreeMap<reference::aggregate::BodyKey, usize>,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -622,7 +623,7 @@ impl<'a> ScalarBuildValidation<'a> {
     pub(crate) fn aggregate(&self, reservations: &AggregateReservations) -> Result<ClosedAggregates, String> {
         let mut result = self.results.closed_aggregates(&self.prepared.project, &self.prepared.calls, reservations, self.projected_owner_lowering_enabled(), &self.private_runtime_reads.projected)?;
         result.install_private_runtime_reads(&self.private_runtime_reads, reservations)?;
-        result.install_generic_projected_receivers(&self.generic_checked_receivers, reservations)?;
+        result.install_generic_projected_receivers(&self.generic_checked_receivers, &self.generic_checked_relays, reservations)?;
         Ok(result)
     }
 
@@ -1234,6 +1235,7 @@ fn analyze_scalar_build_mode(
         concrete_tree_producers: BTreeMap::new(),
         concrete_checked_producers: BTreeMap::new(),
         generic_checked_receivers: Vec::new(),
+        generic_checked_relays: BTreeMap::new(),
         diagnostics,
     };
     if projected_owners && prepared.checked_access.is_some() && validation.diagnostics.is_empty() {
@@ -1252,17 +1254,22 @@ fn analyze_scalar_build_mode(
     if projected_owners && prepared.checked_access.is_some() && validation.diagnostics.is_empty() {
         let cohorts = validation.results.checked_projected_generic_cohorts(&prepared.project, &prepared.calls).unwrap_or_default();
         for (key, cohort) in cohorts {
+            let mut optional = Vec::new();
             let Some(qualified) = cohort.instances.into_iter().map(|arguments| {
                 let concrete = validation.prepare_concrete_projected_checked_producer(key, &arguments).ok()?;
+                optional.push(concrete.plan.projected_checked_return.as_ref()
+                    .and_then(|plan| plan.checked_indexed_alternatives.as_ref())
+                    .is_some_and(|choice| !choice.nulls.is_empty()));
                 Some((arguments.iter().map(scalar_type_identity).collect::<Vec<_>>(), concrete))
             }).collect::<Option<HashMap<_, _>>>() else { continue; };
-            let Some(receivers) = cohort.receivers.into_iter().map(|(body, call, (binding, candidate), arguments)| {
-                let typed = qualified.get(&arguments.iter().map(scalar_type_identity).collect::<Vec<_>>())?;
-                let optional = typed.plan.projected_checked_return.as_ref()
-                    .and_then(|plan| plan.checked_indexed_alternatives.as_ref())
-                    .is_some_and(|choice| !choice.nulls.is_empty());
+            let Some(receivers) = cohort.receivers.into_iter().map(|(body, call, (binding, candidate), variant)| {
+                let optional = *optional.get(variant)?;
                 (!optional || candidate).then_some((body, call, (binding, optional)))
             }).collect::<Option<Vec<_>>>() else { continue; };
+            if cohort.relays.iter().any(|(body, ordinal)| validation.generic_checked_relays.get(body)
+                .is_some_and(|prior| prior != ordinal))
+            { continue; }
+            validation.generic_checked_relays.extend(cohort.relays);
             validation.generic_checked_receivers.extend(receivers);
             validation.concrete_checked_producers.insert(key, qualified);
         }

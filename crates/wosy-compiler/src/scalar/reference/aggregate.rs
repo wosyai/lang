@@ -3670,8 +3670,15 @@ pub(crate) struct ClosedAggregates {
 
 impl ClosedAggregates {
     pub(in crate::scalar) fn install_generic_projected_receivers(
-        &mut self, receipts: &[(BodyKey, usize, CheckedProjectedReceiver)], reservations: &AggregateReservations,
+        &mut self, receipts: &[(BodyKey, usize, CheckedProjectedReceiver)], relays: &BTreeMap<BodyKey, usize>,
+        reservations: &AggregateReservations,
     ) -> Result<(), String> {
+        for (&body, &ordinal) in relays {
+            if reservations.bodies.get(&body) != Some(&true)
+                || self.bodies.entry(body).or_default().checked_backing_wrapper.replace(ordinal)
+                    .is_some_and(|prior| prior != ordinal)
+            { return Err("generic checked result lost its exact forwarding occurrence".into()); }
+        }
         for &(body, ordinal, receipt) in receipts {
             if reservations.bodies.get(&body) != Some(&true)
                 || self.bodies.entry(body).or_default().projected_checked_receivers.insert(ordinal, receipt)
@@ -6526,7 +6533,8 @@ pub(in crate::scalar) type CheckedProjectedReceiver = ((usize, usize), bool);
 
 pub(in crate::scalar) struct CheckedProjectedGenericCohort {
     pub(in crate::scalar) instances: Vec<Vec<ScalarType>>,
-    pub(in crate::scalar) receivers: Vec<(BodyKey, usize, CheckedProjectedReceiver, Vec<ScalarType>)>,
+    pub(in crate::scalar) receivers: Vec<(BodyKey, usize, CheckedProjectedReceiver, usize)>,
+    pub(in crate::scalar) relays: BTreeMap<BodyKey, usize>,
 }
 
 fn closed_checked_projected_receiver(
@@ -12058,9 +12066,20 @@ impl ProjectReferenceResults {
             let calls = calls.modules.get(module)?.as_ref().ok()?;
             Some(ModuleInput { source: &row.source, items: &row.items, structs: &row.structs, calls })
         };
+        let candidates: Vec<_> = project.modules.iter().enumerate().flat_map(|(module, row)|
+            row.items.iter().enumerate().filter_map(move |(item, entry)| {
+                let ScalarItem::Function(function) = entry else { return None; };
+                if function.generic_parameters.is_empty() || !function.overload_arms.is_empty()
+                    || function.body.unsafe_context || !crate::scalar::typecheck::is_module_private_name(&function.name)
+                { return None; }
+                matches!(&function.signature, ScalarType::Callable { outputs, .. } if
+                    matches!(outputs.outputs.as_slice(), [output] if matches!(&output.ty,
+                        ScalarType::CheckedReference { mutability: ScalarReferenceMutability::Shared, .. })))
+                    .then_some((module, item, None))
+            })).collect();
+        if candidates.is_empty() { return Some(BTreeMap::new()); }
         let mut declarations = HashMap::new();
         let mut reservations = AggregateReservations::default();
-        let mut candidates = Vec::new();
         for (module, row) in project.modules.iter().enumerate() {
             for (item, entry) in row.items.iter().enumerate() {
                 let ScalarItem::Function(function) = entry else { continue; };
@@ -12070,16 +12089,8 @@ impl ProjectReferenceResults {
                 for (ordinal, arm) in function.overload_arms.iter().enumerate() {
                     reservations.bodies.insert((module, item, Some(ordinal)), arm.generic_parameters.is_empty() && arm.overload_arms.is_empty());
                 }
-                if function.generic_parameters.is_empty() || !function.overload_arms.is_empty()
-                    || function.body.unsafe_context || !crate::scalar::typecheck::is_module_private_name(&function.name)
-                { continue; }
-                if matches!(&function.signature, ScalarType::Callable { outputs, .. } if
-                    matches!(outputs.outputs.as_slice(), [output] if matches!(&output.ty,
-                        ScalarType::CheckedReference { mutability: ScalarReferenceMutability::Shared, .. })))
-                { candidates.push(key); }
             }
         }
-        if candidates.is_empty() { return Some(BTreeMap::new()); }
         let uses = IndexedTreeCallableCensus::collect(&reservations, &module_at, &declarations,
             calls.modules.iter().filter_map(|module| Some(&module.as_ref().ok()?.initialization)))?;
         Some(candidates.into_iter().filter_map(|key| {
@@ -12087,21 +12098,53 @@ impl ProjectReferenceResults {
             // transport. Do not hide any selected use or alter its ABI.
             if uses.instantiated_initializers.contains_key(&key) { return None; }
             let instances = self.exact_tree_generic_arguments(key, project, &reservations, &uses, &declarations, &module_at)?;
-            let receivers = uses.consumers.get(&key)?.iter().map(|call| {
-                if !call.closed || call.body == key { return None; }
+            let ids: HashMap<_, _> = instances.iter().enumerate().map(|(index, arguments)|
+                (arguments.iter().map(scalar_type_identity).collect::<Vec<_>>(), index)).collect();
+            let mut receivers = Vec::new();
+            let mut relays = BTreeMap::new();
+            let mut pending = Vec::new();
+            for call in uses.consumers.get(&key)? {
+                let cfg = self.reference_cfg(call.body.0, call.body.1, call.body.2)?;
+                let at = cfg.primary_call_point(call.occurrence)?;
+                let CfgPointKind::Call { expression: ScalarExpression::Call { type_arguments, .. }, .. } =
+                    &cfg.points.get(at.0)?.kind else { return None; };
+                let variant = *ids.get(&type_arguments.iter().map(|argument| scalar_type_identity(&argument.ty)).collect::<Vec<_>>())?;
+                pending.push((key, *call, variant));
+            }
+            while let Some((target, call, variant)) = pending.pop() {
+                if !call.closed || reservations.bodies.get(&call.body) != Some(&true) || call.body == key || call.body == target {
+                    return None;
+                }
                 let result = self.function_result(call.body.0, call.body.1, call.body.2)?;
                 let input = module_at(call.body.0)?;
                 let sites = input.calls.function_body(call.body.1, call.body.2)?;
                 let caller = Body { facts: Some(&result.aggregate), cfg: &result.cfg, sites,
                     source: input.source, is_monomorphic: true, supports_input_result: false };
-                let receipt = closed_checked_projected_receiver(&caller, call.occurrence, key, &declarations)?;
-                let at = result.cfg.primary_call_point(call.occurrence)?;
-                let CfgPointKind::Call { expression: ScalarExpression::Call { type_arguments, .. }, .. } =
-                    &result.cfg.points.get(at.0)?.kind else { return None; };
-                Some((call.body, call.occurrence.0, receipt, type_arguments.iter().map(|argument| argument.ty.clone()).collect()))
-            }).collect::<Option<Vec<_>>>()?;
+                if let Some(receipt) = closed_checked_projected_receiver(&caller, call.occurrence, target, &declarations) {
+                    receivers.push((call.body, call.occurrence.0, receipt, variant));
+                    continue;
+                }
+                let ScalarItem::Function(function) = input.items.get(call.body.1)? else { return None; };
+                let identity = (call.body.0, call.body.1);
+                let authored = match call.body.2 { Some(arm) => function.overload_arms.get(arm)?, None => function };
+                if !crate::scalar::typecheck::is_module_private_name(&function.name) || authored.body.unsafe_context
+                    || uses.declaration_escapes.contains(&identity) || uses.exact_external_uses.contains(&call.body)
+                    || uses.instantiated_initializers.contains_key(&call.body)
+                { return None; }
+                closed_checked_projected_forward(&caller, call.occurrence, target, &declarations)?;
+                match relays.entry(call.body) {
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        entry.insert((call.occurrence.0, variant));
+                        pending.extend(uses.consumers.get(&call.body)?.iter().map(|next| (call.body, *next, variant)));
+                    }
+                    std::collections::btree_map::Entry::Occupied(entry)
+                        if *entry.get() == (call.occurrence.0, variant) => {},
+                    std::collections::btree_map::Entry::Occupied(_) => return None,
+                }
+            }
             if receivers.is_empty() { return None; }
-            Some((key, CheckedProjectedGenericCohort { instances, receivers }))
+            let relays = relays.into_iter().map(|(body, (ordinal, _))| (body, ordinal)).collect();
+            Some((key, CheckedProjectedGenericCohort { instances, receivers, relays }))
         }).collect())
     }
 

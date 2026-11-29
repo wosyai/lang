@@ -4569,6 +4569,14 @@ fn checked_projected_reference_uses_actual_generic_result_instances() {
     let leaf = "&root[0].tips[0].payload[index]";
     let nullable = source.replace(leaf, &format!("if (index == count) {{ null }} else {{ {leaf} }}"));
     verify_indexed_checked_result_artifact(&nullable, false, "checked-generic-null-");
+    let forwarded = nullable.replace("_make<u8>(count,index,7)", "_forward8(count,index)")
+        .replace("_make<bool>(count,index,true)", "_forward_bool(count,index)")
+        .replace("%%end", r#"*u64(u64,u64) _first8 = fn(count,index) { _make<u8>(count,index,7) };
+*u64(u64,u64) _first_bool = fn(count,index) { _make<bool>(count,index,true) };
+*u64(u64,u64) _forward8 = fn(count,index) { _first8(count,index) };
+*u64(u64,u64) _forward_bool = fn(count,index) { _first_bool(count,index) };
+%%end"#);
+    verify_indexed_checked_result_artifact(&forwarded, false, "checked-generic-null-forward-");
 }
 
 #[test]
@@ -6647,8 +6655,18 @@ fn verify_indexed_checked_result_artifact(source_text: &str, branch: bool, artif
         };
         assert_eq!(producer.matches("call ptr @__wosy_core_alloc(").count(), if artifact == "arm-local-choices-" { 8 } else if branch { 5 } else { 4 }, "{producer}");
         assert_eq!(producer.matches("call void @__wosy_core_free(").count(),
-            if artifact == "arm-local-choices-" { 6 } else if artifact.starts_with("direct-join-") || artifact == "checked-generic-null-" { 4 } else { 3 }, "{producer}");
+            if artifact == "arm-local-choices-" { 6 } else if artifact.starts_with("direct-join-") || artifact.starts_with("checked-generic-null-") { 4 } else { 3 }, "{producer}");
         assert_eq!(caller.matches("call void @__wosy_core_free(ptr %checked_backing_base)").count(), 1, "{caller}");
+        if artifact == "checked-generic-null-forward-" {
+            for relay in ["_first8", "_first_bool", "_forward8", "_forward_bool"] {
+                let function = module.get_function(&function_with_suffix(&module, relay)).unwrap();
+                assert_eq!(function.get_linkage(), inkwell::module::Linkage::Internal);
+                assert_eq!(function.count_params(), 3);
+                let ir = function.print_to_string().to_string();
+                assert!(!ir.contains("call ptr @__wosy_core_alloc(") && !ir.contains("call void @__wosy_core_free(")
+                    && !ir.contains("checked_backing_out"), "{ir}");
+            }
+        }
         if artifact.starts_with("arm-local-") {
             assert!(!producer.contains("projected_array_pair"),
                 "an inventory retired wholly within its authored arm must not spill a cross-arm pointer/extent pair");
