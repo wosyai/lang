@@ -6466,7 +6466,16 @@ fn closed_checked_projected_forward(
     caller: &Body<'_>, occurrence: OccurrenceOrdinal, producer: BodyKey,
     declarations: &HashMap<(&SourceIdentity, ByteSpan), (usize, usize)>,
 ) -> Option<()> {
-    if !caller.sites.boundary.parameters.iter().all(|formal| ordinary_value(&formal.ty))
+    closed_checked_projected_forward_point(caller, occurrence, producer, declarations, false).map(|_| ())
+}
+
+fn closed_checked_projected_forward_point(
+    caller: &Body<'_>, occurrence: OccurrenceOrdinal, producer: BodyKey,
+    declarations: &HashMap<(&SourceIdentity, ByteSpan), (usize, usize)>, owns_tree: bool,
+) -> Option<CfgPointId> {
+    if !caller.sites.boundary.parameters.iter().all(|formal| ordinary_value(&formal.ty)
+        || (owns_tree && matches!(&formal.ty, ScalarType::RuntimeArray { element, .. }
+            if matches!(element.as_ref(), ScalarType::Struct(_)))))
         || !matches!(caller.sites.boundary.root_outputs.as_slice(), [RootOutputType {
             output: 0, ty: ScalarType::CheckedReference { mutability: ScalarReferenceMutability::Shared, inner },
         }] if ordinary_value(inner))
@@ -6497,7 +6506,7 @@ fn closed_checked_projected_forward(
             _ => return None,
         }
     }
-    fresh.then_some(())
+    fresh.then_some(terminal.id)
 }
 
 fn closed_checked_projected_receiver(
@@ -7925,6 +7934,7 @@ fn closed_aggregates<'a>(
     initializers: impl Iterator<Item = &'a ModuleInitializationRegion> + Clone,
     projected_returns: &BTreeMap<BodyKey, crate::scalar::control::ClosedProjectedOwner>,
     projected_checked_returns: &BTreeMap<BodyKey, crate::scalar::control::ClosedProjectedOwner>,
+    composed_indexed: &BTreeMap<BodyKey, crate::scalar::control::ClosedProjectedOwner>,
 ) -> Result<ClosedAggregates, String> {
     let mut ordinary = OrdinaryCohorts::default();
     let mut bodies = BTreeMap::new();
@@ -9239,7 +9249,9 @@ fn closed_aggregates<'a>(
                             && !function.body.unsafe_context
                             && !result.bodies.contains_key(&site.body)
                             && visited.insert(site.body)
-                            && closed_checked_projected_forward(&caller, site.occurrence, current, &declarations).is_some()
+                            && (closed_checked_projected_forward(&caller, site.occurrence, current, &declarations).is_some()
+                                || composed_indexed.get(&site.body).and_then(|plan| plan.forwarded_checked) == Some(site.occurrence.0)
+                                    && closed_checked_projected_forward_point(&caller, site.occurrence, current, &declarations, true).is_some())
                         {
                             wrappers.insert(site.body, site.occurrence.0);
                             pending.push(site.body);
@@ -10909,6 +10921,7 @@ impl ClosedAggregates {
             let body = self.bodies.entry(key).or_default();
             let composed = plan.returning.as_ref().is_some_and(|returned| returned.checked_reference);
             if composed != body.projected_checked_return.is_some()
+                || plan.forwarded_checked.is_some_and(|call| body.checked_backing_wrapper != Some(call))
                 || body.projected_tree.replace(plan.clone()).is_some() || body.projected_array_return.is_some()
             { return Err("competing or unsealed indexed tree ownership protocol".into()); }
         }
@@ -12362,21 +12375,28 @@ impl ProjectReferenceResults {
                 let query = self.projected_array_extents(module, item, arm)?;
                 let mut handoffs = BTreeMap::new();
                 let mut checked_uses = BTreeSet::new();
+                let mut checked_forward = None;
                 for (&call, &(target, point)) in handoff_uses.get(&site).into_iter().flat_map(|calls| calls.iter()) {
                     let target_sites = module_at(target.0)?.calls.function_body(target.1, target.2)?;
                     if matches!(target_sites.boundary.root_outputs.as_slice(), [output] if checked_scalar(&output.ty)) {
                         let caller = self.function_result(module, item, arm)?;
                         let body = Body { facts: Some(&caller.aggregate), cfg: &caller.cfg, sites, source: input.source,
                             is_monomorphic: true, supports_input_result: false };
-                        let (_, reads) = checked_projected_receiver_uses(&body, OccurrenceOrdinal(call), target, &declarations)?;
-                        checked_uses.extend(reads);
+                        let occurrence = OccurrenceOrdinal(call);
+                        if checked_output == Some(occurrence) {
+                            let terminal = closed_checked_projected_forward_point(&body, occurrence, target, &declarations, true)?;
+                            if checked_forward.replace((occurrence, terminal)).is_some() { return None; }
+                        } else {
+                            let (_, reads) = checked_projected_receiver_uses(&body, occurrence, target, &declarations)?;
+                            checked_uses.extend(reads);
+                        }
                     }
                     handoffs.insert(call, point);
                 }
                 let empty = BTreeSet::new();
                 let table_operations = inline_calls.get(&site).map_or(&empty, |uses| &uses.table_operations);
                 query.indexed_tree_receiver(&selected, formals, sites.structure.root.0, &handoffs, table_operations,
-                    checked_output, &checked_uses)
+                    checked_output, checked_forward, &checked_uses)
             };
             let body_plans = receivers.iter().filter(|site| !exact_generics.contains_key(site) && !formal_targets.contains(site))
                 .map(|&site| Some((site, build_receiver(site, &BTreeMap::new())?))).collect::<Option<BTreeMap<_, _>>>();
@@ -13182,7 +13202,7 @@ pub(in crate::scalar) fn close_installed(
         |module| (module == 0).then_some(ModuleInput { source: &program.source, items: &program.items, structs: &program.structs, calls }),
         |(_, item, arm), function| Some((facts.0.get(&(item, arm)), &function.reference_cfg)),
         std::iter::once(&calls.initialization),
-        &BTreeMap::new(), &BTreeMap::new(),
+        &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(),
     )
 }
 
@@ -13251,7 +13271,7 @@ impl ProjectReferenceResults {
             },
             |(module, item, arm), _| self.function_result(module, item, arm).map(|result| (Some(&result.aggregate), &result.cfg)),
             reservations.modules.iter().filter_map(|module| calls.modules.get(*module)?.as_ref().ok().map(|module| &module.initialization)),
-            &projected_returns, &projected_checked_returns,
+            &projected_returns, &projected_checked_returns, composed_indexed,
         )
     }
 }

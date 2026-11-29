@@ -392,7 +392,10 @@ pub(super) fn uses_ordinary_cleanup(plan: Option<&crate::scalar::ClosedBody>) ->
     !aggregate_transfer::requires_scoped_function_emission(plan)
         && plan.is_none_or(|plan| plan.literal_array.is_none() && plan.local_array_failure.is_none()
             && plan.releases.is_empty() && plan.input_releases.is_empty()
-            && plan.checked_backing_producer.is_none() && plan.checked_backing_wrapper.is_none()
+            && plan.checked_backing_producer.is_none()
+            && plan.checked_backing_wrapper.is_none_or(|call| plan.projected_tree.as_ref().is_some_and(|tree|
+                tree.forwarded_checked == Some(call) && tree.tree_handoffs.contains_key(&call)
+                    && !tree.formal_trees.is_empty()))
             && plan.checked_backing_consumer.is_none() && !plan.guarded_array_descriptor_leaf
             && !plan.array_descriptor_identity
             && (!plan.array_descriptor_return || plan.projected_array_return.is_some())

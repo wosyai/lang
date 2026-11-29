@@ -227,7 +227,8 @@ impl<'ctx, 'plan> AggregateEmitter<'ctx, 'plan> {
                 .map(|value| value.into_pointer_value())).transpose()?;
         let mut projected_tree_inputs = BTreeMap::new();
         if let Some(tree) = plan.projected_tree.as_ref().filter(|tree| !tree.formal_trees.is_empty()) {
-            let checked_result = usize::from(plan.projected_checked_return.is_some());
+            let checked_result = usize::from(plan.projected_checked_return.is_some()
+                || plan.checked_backing_wrapper.is_some());
             if definition.count_params() as usize != parameter_count + tree.formal_trees.len() + checked_result
                 || !plan.inputs.is_empty() || projected_tree_output.is_some()
             {
@@ -2069,9 +2070,11 @@ pub(super) fn emit_call<'ctx, 'module>(
     }
     if let Some(handoff) = aggregate.plan.projected_tree.as_ref().and_then(|tree| tree.tree_handoffs.get(&ordinal)).cloned()
     {
-        if aggregate.plan.projected_checked_receivers.contains_key(&ordinal) {
+        let forwards = aggregate.plan.checked_backing_wrapper == Some(ordinal);
+        let projected = aggregate.plan.projected_checked_receivers.contains_key(&ordinal).then_some(ordinal);
+        if forwards || projected.is_some() {
             return emit_checked_backing_call(context, state, expression, arguments, project,
-                false, Some(ordinal), Some(&handoff)).map(Some);
+                forwards, projected, Some(&handoff)).map(Some);
         }
         return super::projected_tree_transfer::emit_handoff(context, state, expression, arguments, project, &handoff).map(Some);
     }
@@ -2142,7 +2145,7 @@ fn emit_checked_backing_call<'ctx, 'module>(
     }
     if let Some(tree) = handoff {
         let nodes = state.body_call_nodes.ok_or("checked projected handoff lacks typed occurrences")?;
-        if forwards || projected.is_none() || !flags.is_empty() || function.get_linkage() != Linkage::Internal
+        if forwards == projected.is_some() || !flags.is_empty() || function.get_linkage() != Linkage::Internal
             || !matches!(outputs.outputs.as_slice(), [output] if matches!(output.ty,
                 ScalarType::CheckedReference { mutability: crate::scalar::ScalarReferenceMutability::Shared, .. }))
             || tree.lanes.iter().any(|(&slot, lane)|

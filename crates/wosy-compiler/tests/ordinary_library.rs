@@ -4534,6 +4534,15 @@ fn checked_projected_reference_accepts_authored_native_rows_above_u32_without_al
 
 #[test]
 fn checked_projected_reference_preserves_a_consumed_formals_original_member_backing() {
+    verify_consumed_formal_member_result(0);
+}
+
+#[test]
+fn checked_projected_reference_preserves_original_member_through_owning_formal_relays() {
+    verify_consumed_formal_member_result(2);
+}
+
+fn verify_consumed_formal_member_result(relays: usize) {
     let fixture = include_str!("fixtures/projected-owner-returned-indexed-reference.w")
         .replace("struct Leaf { u64[] payload; }",
             "struct copy Sample { u64 guard; u64 value; }\nstruct Leaf { Sample[] payload; }")
@@ -4546,6 +4555,18 @@ fn checked_projected_reference_preserves_a_consumed_formals_original_member_back
 };
 u64(u64,u64) observe"#)
         .replace("*u64 result = _make(count,index);", "Branch[] original = _build(count);\n    *u64 result = _extract(original,index);");
+    let mut declarations_for_relays = String::new();
+    let mut last = "_extract".to_owned();
+    for relay in 0..relays {
+        let current = format!("_relay_{relay}");
+        declarations_for_relays.push_str(&format!(r#"
+*u64(Branch[],u64) {current} = fn(incoming,index) {{ {last}(incoming,index) }};
+"#));
+        last = current;
+    }
+    let fixture = fixture.replace("u64(u64,u64) observe", &format!("{declarations_for_relays}u64(u64,u64) observe"))
+        .replace("_extract(original,index)", &format!("{last}(original,index)"));
+    let artifact = if relays == 0 { "" } else { "relay-" };
     let src = source("checked_owned_formal_member_return", "src/main.w");
     for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         let prepared = prepare_scalar_project_with_access(
@@ -4568,6 +4589,12 @@ u64(u64,u64) observe"#)
         let caller = module.get_function(&caller_name).unwrap();
         assert_eq!(target.count_params(), 4, "authored root/index + independent tree input/result backing");
         assert_eq!(target.print_to_string().to_string().matches("call void @__wosy_core_free(").count(), 3);
+        for relay in 0..relays {
+            let wrapper = module.get_function(&function_with_suffix(&module, &format!("_relay_{relay}"))).unwrap();
+            assert_eq!(wrapper.count_params(), 4, "exact incoming tree and forwarded result sidecars");
+            let ir = wrapper.print_to_string().to_string();
+            assert!(!ir.contains("call void @__wosy_core_free(") && !ir.contains("checked_backing_out"), "{ir}");
+        }
         assert_eq!(caller.print_to_string().to_string().matches("call void @__wosy_core_free(ptr %checked_backing_base)").count(), 1);
         if let Some(dir) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
             let layout = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
@@ -4579,12 +4606,12 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %index) {{
 }}
 "#);
             std::fs::write(std::path::PathBuf::from(dir).join(
-                format!("{layout}-projected-indexed-formal-member-checked-return.ll")), format!("{llvm}{adapter}")).unwrap();
+                format!("{layout}-projected-indexed-formal-member-{artifact}checked-return.ll")), format!("{llvm}{adapter}")).unwrap();
         }
         for rejected in [
             fixture.replace("tips[0].payload[index].value", "tips[2].payload[index].value"),
-            fixture.replace("*u64 result = _extract(original,index);",
-                "*u64 result = _extract(original,index);\n    core.free(&original);"),
+            fixture.replace(&format!("*u64 result = {last}(original,index);"),
+                &format!("*u64 result = {last}(original,index);\n    core.free(&original);")),
         ] {
             assert_ne!(rejected, fixture);
             let invalid = prepare_scalar_project_with_access(
