@@ -880,14 +880,34 @@ fn conditional_formal_transfer_uses_original_hidden_base_in_recursive_frames() {
         assert!(emit(&cycle).expect_err("one grounded sibling cannot authorize the other sibling's cycle")
             .contains("aggregate owning formal transfer does not reach a proved release"));
 
-        let overflow = exhaustive.replace("else { accept_packet(packet) }",
+        let assert_exhaustive = |source: &str, count| {
+            let ir = emit(source).expect("every proved alternative may transfer its exact formal");
+            let module = context.create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(ir.as_bytes(), target)).unwrap();
+            module.verify().unwrap();
+            let relay = module.get_function(&function_with_suffix(&module, "relay")).unwrap();
+            let consumer = module.get_function(&function_with_suffix(&module, "accept_packet")).unwrap();
+            let rows = relay.get_basic_blocks().into_iter().flat_map(|block| block.get_instructions());
+            let mut accepted = 0;
+            for row in rows {
+                assert!(!row.to_string().contains("aggregate_receipt_active"), "{target}: {row}");
+                if row.get_opcode() != InstructionOpcode::Call { continue; }
+                let call = CallSiteValue::try_from(row).unwrap();
+                let Some(callee) = call.get_called_fn_value() else { continue; };
+                assert_ne!(callee.get_name().to_str().unwrap(), "__wosy_core_free", "{target}: {row}");
+                if callee == consumer {
+                    assert_eq!(row.get_operand(call.count_arguments()-1).unwrap().value(), relay.get_last_param());
+                    accepted += 1;
+                }
+            }
+            assert_eq!(accepted, count, "{target}: {ir}");
+        };
+        let three = exhaustive.replace("else { accept_packet(packet) }",
             "else { if (packet.length == 0) { accept_packet(packet) } else { accept_packet(packet) } }");
-        assert_ne!(overflow, exhaustive);
-        assert!(emit(&overflow).expect_err("three distinct formal transfers exceed the supported exact envelope")
-            .contains("aggregate owning input has no closed formal"));
+        assert_ne!(three, exhaustive);
+        assert_exhaustive(&three, 3);
 
-        // A shallow full tree exercises the semantic candidate limit rather
-        // than a nesting-depth limit. Every leaf moves the original formal.
+        // A broad authored tree must preserve the same original formal at
+        // every alternative, without one check or one free per source leaf.
         fn consuming_tree(low: u64, high: u64) -> String {
             if high - low == 1 {
                 return "accept_packet(packet)".to_owned();
@@ -903,8 +923,7 @@ fn conditional_formal_transfer_uses_original_hidden_base_in_recursive_frames() {
         assert_eq!(many.matches("accept_packet(packet)").count(), 64);
         let many = text.replace("if (take) { accept_packet(packet) } else { packet.length }", &many);
         assert_ne!(many, text);
-        assert!(emit(&many).expect_err("many sites must fail the bounded formal proof")
-            .contains("aggregate owning input has no closed formal"));
+        assert_exhaustive(&many, 64);
 
         // A local receipt taking the identical fork in this relay should
         // share the formal plan's certified CFG and emitted guard.
@@ -4846,6 +4865,82 @@ define i32 @wosy_fixed_view_observe() {
         let build = analyze_scalar_build(&prepared);
         assert!(emit_scalar_build_project_llvm(&build).expect_err("physical capacity, unlike proof budget, limits reads")
             .contains("returned fixed view has no sealed lexical destination"));
+    }
+}
+
+#[test]
+fn conditional_formal_distinguishes_all_nested_consuming_paths_without_a_count_limit() {
+    let source_text = include_str!("fixtures/conditional-formal-transfer.w");
+    let nested = source_text.replace("u64(Packet, bool) relay", r#"
+u64(u64, Packet) alternative = fn(delta, incoming) { incoming.length + delta };
+u64(Packet, bool) relay"#).replace("if (take) { accept_packet(packet) } else { packet.length }", r#"
+    if (take) {
+        if (packet.length > 2) { accept_packet(packet) } else { alternative(7, packet) }
+    } else {
+        if (packet.length > 3) { alternative(5, packet) } else { accept_packet(packet) }
+    }"#).replace("%%end", r#"
+u64(u64, bool) single = fn(length, take) {
+    Packet packet = make_packet(length);
+    relay(packet, take)
+};
+%%end"#);
+    let partial = nested.replace("if (packet.length > 3) { alternative(5, packet) } else { accept_packet(packet) }",
+        "if (packet.length > 3) { alternative(5, packet) } else { packet.length }");
+    let src = source("conditional_formals_nested_paths", "src/main.w");
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepare = |source_text: &str| prepare_scalar_project(
+            vec![(declarations(&src, source_text), Vec::new())], vec![src.clone()], ScalarPreparationInputs { target_layout });
+        for (suffix, source_text, transfers, guards) in [("all", &nested, 4, 0), ("partial", &partial, 3, 2)] {
+            let prepared = prepare(source_text).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+            let build = analyze_scalar_build(&prepared);
+            assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+            let ir = emit_scalar_build_project_llvm(&build).unwrap_or_else(|error| panic!("{target_layout:?} {suffix}: {error}")).to_text();
+            let context = Context::create();
+            let module = context.create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(ir.as_bytes(), "nested formals")).unwrap();
+            module.verify().unwrap();
+            let relay = module.get_function(&function_with_suffix(&module, "relay")).unwrap();
+            let accept = module.get_function(&function_with_suffix(&module, "accept_packet")).unwrap();
+            let alternative = module.get_function(&function_with_suffix(&module, "alternative")).unwrap();
+            let release = module.get_function("__wosy_core_free").unwrap();
+            let actual = relay.get_last_param();
+            let mut consuming = 0;
+            let mut free = 0;
+            let mut guard = 0;
+            for row in relay.get_basic_blocks().into_iter().flat_map(|block| block.get_instructions()) {
+                if row.get_opcode() == InstructionOpcode::Phi && row.to_string().contains("aggregate_receipt_active") { guard += 1; }
+                if row.get_opcode() != InstructionOpcode::Call { continue; }
+                let call = CallSiteValue::try_from(row).unwrap();
+                match call.get_called_fn_value() {
+                    Some(callee) if callee == accept || callee == alternative => {
+                        assert_eq!(row.get_operand(call.count_arguments()-1).unwrap().value(), actual);
+                        consuming += 1;
+                    }
+                    Some(callee) if callee == release => { assert_eq!(row.get_operand(0).unwrap().value(), actual); free += 1; }
+                    _ => {},
+                }
+            }
+            assert_eq!((consuming, guard, free), (transfers, guards, usize::from(guards != 0)), "{suffix}: {ir}");
+            if let Some(dir) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
+                let layout = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+                let ir = ir.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
+                let single = function_with_suffix(&module, "single");
+                let adapter = format!(r#"
+define i64 @wosy_formal_single(i64 %length, i32 %take) {{
+    %flag = trunc i32 %take to i1
+    %base = call i64 @{single}(i64 %length, i1 %flag)
+    ret i64 %base
+}}
+"#);
+                std::fs::write(std::path::PathBuf::from(dir).join(format!("{layout}-formal-nested-{suffix}.ll")),
+                    format!("{ir}{adapter}")).unwrap();
+            }
+        }
+        let invalid = nested.replacen("{ accept_packet(packet) }",
+            "{ u64 first = accept_packet(packet); first + accept_packet(packet) }", 1);
+        if let Ok(prepared) = prepare(&invalid) {
+            assert!(emit_scalar_build_project_llvm(&analyze_scalar_build(&prepared)).is_err(),
+                "two consumers on one authored path do not obtain the same original");
+        }
     }
 }
 

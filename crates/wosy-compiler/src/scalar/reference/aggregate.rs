@@ -262,20 +262,27 @@ impl ConditionalInputCertificate {
     fn merge_transfers(
         &self, first: (usize, usize, usize), second: Option<(usize, usize, usize)>,
     ) -> Option<Vec<(usize, [ReceiptGate; 2])>> {
+        self.merge_all_transfers(std::iter::once(first).chain(second))
+    }
+
+    fn merge_all_transfers(
+        &self, mut transfers: impl Iterator<Item = (usize, usize, usize)>,
+    ) -> Option<Vec<(usize, [ReceiptGate; 2])>> {
         type Gates = [ReceiptGate; 2];
-        // Use an explicit pending graph so sibling arms may arrive from distinct
-        // child forks, but a second transfer on any single arm is rejected.
+        let first = transfers.next()?;
+        // Authored alternatives compose from child to parent. Distinct
+        // transfers may coexist only on disjoint branch paths.
         let mut pending = BTreeMap::<usize, Gates>::new();
         let set = |(fork, side): (usize, usize), gate, pending: &mut BTreeMap<usize, Gates>| {
-            let slot = &mut pending.entry(fork).or_default()[side];
+            let slot = pending.entry(fork).or_default().get_mut(side)?;
             if *slot != ReceiptGate::Retained { return None; }
             *slot = gate;
             Some(())
         };
         set((first.0, first.1), ReceiptGate::Transferred, &mut pending)?;
-        if let Some(second) = second {
-            if first.2 != second.2 { return None; }
-            set((second.0, second.1), ReceiptGate::Transferred, &mut pending)?;
+        for (fork, side, boundary) in transfers {
+            if first.2 != boundary { return None; }
+            set((fork, side), ReceiptGate::Transferred, &mut pending)?;
         }
         let mut merges = Vec::new();
         while let Some((fork, gates)) = pending.pop_last() {
@@ -1419,8 +1426,8 @@ pub(super) struct AggregateFlowResult {
     pub(super) formal_unsupported: BTreeSet<usize>,
     pub(super) formal_forward: Option<(usize, CfgPointId, usize, usize)>,
     multi_formal_forward: BTreeMap<(CfgPointId, usize, usize), usize>,
-    conditional_formal_overflow: bool,
     conditional_formal_forwards: BTreeSet<(usize, CfgPointId, usize, usize, CfgPointId)>,
+    conditional_formal_inputs: HashMap<(CfgPointId, usize, usize), usize>,
     pub(super) checked_successor_candidate: Option<CfgPointId>,
     pub(super) checked_successor_contract: bool,
     pub(super) checked_successor_result: bool,
@@ -2725,18 +2732,12 @@ impl AggregateFlowFacts {
                                 }
                                 if let (Some(InputOrigin::ConditionalFormal(formal)), ArgumentProvenance::WholeMove(moved)) = (source, moved) {
                                     let transfer = (formal, id, ordinal.0, slot, moved);
-                                    // Retain at most two exact observations. A third distinct
-                                    // site disables the lane permanently, not just this path.
-                                    if !result.conditional_formal_overflow
-                                        && !result.conditional_formal_forwards.contains(&transfer)
+                                    if result.conditional_formal_inputs.insert((id, ordinal.0, slot), formal)
+                                        .is_some_and(|old| old != formal)
                                     {
-                                        if result.conditional_formal_forwards.len() == 2 {
-                                            result.conditional_formal_overflow = true;
-                                            result.formal_unsupported.insert(formal);
-                                        } else {
-                                            result.conditional_formal_forwards.insert(transfer);
-                                        }
+                                        result.formal_unsupported.insert(formal);
                                     }
+                                    result.conditional_formal_forwards.insert(transfer);
                                     continue;
                                 }
                                 if matches!(source, Some(InputOrigin::Owner(OwnerSource::Call(_)) | InputOrigin::Immediate(_) | InputOrigin::Plain(_))) && matches!(target, ResolvedCallTarget::ModuleCallable { .. }) {
@@ -8972,12 +8973,8 @@ fn closed_aggregates<'a>(
                             return Err(format!("aggregate formal has multiple straight-line destinations in {:?}", body.source));
                         }
                     }
-                    if !facts.conditional_formal_overflow {
-                        if let Some(&(formal, _, _, _, _)) = facts.conditional_formal_forwards.iter()
-                            .find(|&&(_, call, forward_ordinal, forward_slot, _)| (point, ordinal, slot) == (call, forward_ordinal, forward_slot))
-                        {
-                            conditional_forward_edges.entry((key, formal)).or_default().insert((target, slot));
-                        }
+                    if let Some(&formal) = facts.conditional_formal_inputs.get(&(point, ordinal, slot)) {
+                        conditional_forward_edges.entry((key, formal)).or_default().insert((target, slot));
                     }
                 }
             }
@@ -9758,7 +9755,7 @@ fn closed_aggregates<'a>(
     let mut proven_read_views = BTreeSet::new();
     let exhaustive_conditional_formal = |target: &(BodyKey, usize)| {
         conditional_forward_edges.contains_key(target) && bodies.get(&target.0)
-            .and_then(|body| body.facts).is_some_and(|facts| facts.conditional_formal_forwards.len() == 2)
+            .and_then(|body| body.facts).is_some_and(|facts| facts.owner_endpoints(OwnerSource::Formal(target.1)).next().is_none())
     };
     let mut owned_slots = BTreeMap::<BodyKey, usize>::new();
     for (&(body, _), &(owned, _)) in &modes {
@@ -9848,7 +9845,7 @@ fn closed_aggregates<'a>(
                 "aggregate owning formal conditional transfer has no exact release route in {:?} at slot {slot}",
                 body.source,
             );
-            let exhaustive = facts.conditional_formal_forwards.len() == 2;
+            let exhaustive = first_exit.is_none();
             if mixed || next.iter().any(|target| modes[target] != (true, false)
                     || (!exhaustive && forward_edges.contains_key(target))
                     || (conditional_forward_edges.contains_key(target)
@@ -9889,30 +9886,42 @@ fn closed_aggregates<'a>(
                 let (fork, side, boundary) = certificate.consuming_arm(
                     points, points[0].id, consumer, endpoint.map(|((exit, _), _)| exit),
                 )?;
-                (fork == boundary).then_some((fork, side))
+                Some((fork, side, boundary))
             };
-            let mut transfers = facts.conditional_formal_forwards.iter();
-            let (fork, side) = prove_arm(transfers.next().ok_or_else(unsupported)?).ok_or_else(unsupported)?;
-            let expression = certificate.forks[fork].region.expression.0;
+            let sites = facts.conditional_formal_forwards.iter().map(prove_arm).collect::<Option<Vec<_>>>()
+                .ok_or_else(unsupported)?;
+            let merges = certificate.merge_all_transfers(sites.into_iter()).ok_or_else(unsupported)?;
+            let &(root, gates) = merges.last().ok_or_else(unsupported)?;
+            let root_expression = certificate.forks[root].region.expression.0;
+            let terminal_transfer = gates == [ReceiptGate::Transferred; 2];
             let plan = result.bodies.entry(callee).or_default();
-            let release = match (endpoint, transfers.next(), transfers.next()) {
-                (None, Some(other), None) if prove_arm(other) == Some((fork, 1 - side)) => {
-                    plan.input_exhaustive = Some(expression);
+            let release = match (endpoint, terminal_transfer) {
+                (None, true) => {
+                    plan.input_exhaustive = Some(root_expression);
                     None
                 }
-                (Some((endpoint @ (exit, _), false)), None, None)
+                (Some((endpoint @ (exit, _), false)), false)
                     if matches!(points[exit.0].kind, CfgPointKind::ScopeExit)
                         && facts.endpoints.get(&endpoint).is_some_and(|endpoint| {
                             endpoint.has_conditional_unique_receipt(OwnerSource::Formal(slot))
                                 && endpoint.possible.get(&OwnerSource::Formal(slot)).and_then(Option::as_ref) == facts.formals.get(&slot)
                         }) =>
                 {
-                    let mut arms = [ReceiptGate::Retained; 2];
-                    arms[side] = ReceiptGate::Transferred;
-                    let guard = plan.conditional_guard_count;
-                    plan.conditional_guard_count += 1;
-                    plan.input_release_guard = Some(guard);
-                    plan.conditional_inputs.entry(expression).or_default().guards.push((guard, arms));
+                    let mut guards = BTreeMap::new();
+                    for (fork, arms) in merges {
+                        if arms[0] == arms[1] { continue; }
+                        let resolve = |arm| match arm {
+                            ReceiptGate::Guard(child) => guards.get(&child).map(|&guard| ReceiptGate::Guard(guard)),
+                            _ => Some(arm),
+                        };
+                        let arms = [resolve(arms[0]).ok_or_else(unsupported)?, resolve(arms[1]).ok_or_else(unsupported)?];
+                        let guard = plan.conditional_guard_count;
+                        plan.conditional_guard_count += 1;
+                        guards.insert(fork, guard);
+                        let expression = certificate.forks[fork].region.expression.0;
+                        plan.conditional_inputs.entry(expression).or_default().guards.push((guard, arms));
+                    }
+                    plan.input_release_guard = Some(*guards.get(&root).ok_or_else(unsupported)?);
                     Some(endpoint)
                 }
                 _ => return Err(unsupported()),
