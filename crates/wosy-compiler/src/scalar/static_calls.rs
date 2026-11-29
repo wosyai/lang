@@ -536,7 +536,7 @@ impl PreparedScalarProject {
         }
         let results = reference::analyze_project_references_with_call_points(&self.project.modules, &self.calls,
             reference::ReferenceCapture { call_points: false, private_runtime_reads: true, ..Default::default() });
-        let (_, pending_errors) = results.finalize_private_runtime_reads(&self.project, &self.calls, true, false, &BTreeMap::new(), &BTreeMap::new());
+        let (_, pending_errors) = results.finalize_private_runtime_reads(&self.project, &self.calls, true, false, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new());
         let mut errors = results.install(&mut self.project.modules);
         errors.extend(pending_errors);
         ScalarProjectValidation {
@@ -929,7 +929,7 @@ impl<'a> ScalarBuildValidation<'a> {
                 }
             }
         }
-        let (plans, errors) = results.finalize_private_runtime_reads(&prepared.project, &prepared.calls, true, true, &producers, &prepared.inline_tree_calls);
+        let (plans, errors) = results.finalize_private_runtime_reads(&prepared.project, &prepared.calls, true, true, &producers, &prepared.inline_tree_calls, &prepared.inline_checked_calls);
         if !results.errors().is_empty() || !errors.is_empty() || !plans.generic_tree_receivers.is_empty() {
             let first = results.errors().iter().chain(&errors).next().map(ReferenceAnalysisError::diagnostic);
             return Err(format!("{}: {}", error(), first.as_ref()
@@ -1328,7 +1328,7 @@ fn analyze_scalar_build_mode(
         instances.iter().map(|(args, body)| (args.clone(), body.plan.projected_tree.as_ref()
             .expect("concrete producer tree").clone())).collect())).collect();
     let (plans, pending_errors) = validation.results.finalize_private_runtime_reads(
-        &prepared.project, &prepared.calls, prepared.checked_access.is_some(), projected_owners, &shapes, &prepared.inline_tree_calls,
+        &prepared.project, &prepared.calls, prepared.checked_access.is_some(), projected_owners, &shapes, &prepared.inline_tree_calls, &prepared.inline_checked_calls,
     );
     for (&body, uses) in &prepared.inline_tree_calls {
         if let Some(occurrence) = uses.calls.keys().find(|occurrence| !plans.projected.get(&body)

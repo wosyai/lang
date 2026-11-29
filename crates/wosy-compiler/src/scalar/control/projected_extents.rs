@@ -1188,13 +1188,13 @@ impl<'a> ProjectedExtents<'a> {
         (&observed == handoffs).then_some(retained)
     }
 
-    pub(in crate::scalar) fn indexed_tree_receiver(
+    pub(in crate::scalar) fn indexed_tree_receiver<'table>(
         &self, selected: &BTreeMap<usize, &super::projected_tree::IndexedTreeShape>,
         formals: &BTreeMap<usize, super::projected_tree::IndexedTreeShape>,
         root_block: usize, handoffs: &BTreeMap<usize, CfgPointId>,
-        table_operations: &BTreeSet<usize>,
+        table_operations: impl IntoIterator<Item = &'table usize>,
         checked_output: Option<(OccurrenceOrdinal, &ScalarType)>, checked_forward: Option<(BTreeSet<usize>, CfgPointId)>,
-        checked_uses: &BTreeSet<CfgPointId>,
+        checked_uses: &BTreeSet<CfgPointId>, inline_checked_calls: &BTreeSet<CfgPointId>,
     ) -> Option<ClosedProjectedOwner> {
         use CfgPointKind as K;
         use super::projected_tree::{IndexedTreeHandoff, IndexedTreeHandoffLane, IndexedTreeInput, IndexedTreeInputKey, IndexedTreeInputOrigin};
@@ -1202,7 +1202,7 @@ impl<'a> ProjectedExtents<'a> {
         let mut formal_trees = BTreeMap::new();
         let mut conditional_children = BTreeMap::new();
         let mut indexed_plain_releases = BTreeMap::new();
-        let mut call_points = BTreeSet::new();
+        let mut call_points = inline_checked_calls.clone();
         let mut by_owner = BTreeMap::new();
         let mut owner_start = BTreeMap::new();
         for (owner, (call, occurrence, ty)) in &self.facts.indexed_tree_call_receivers {
@@ -1662,6 +1662,11 @@ impl<'a> ProjectedExtents<'a> {
             if calls.is_empty() || checked_output.is_none() { return None; }
             for &call in calls {
                 let handoff = tree_handoffs.get(&call)?;
+                if formal_trees.is_empty() {
+                    if inline_checked_calls.is_empty() || handoff.lanes.is_empty() || !handoff.lanes.values().all(|lane|
+                        matches!(lane.receipt, IndexedTreeInputKey::Call(_))) { return None; }
+                    continue;
+                }
                 let passed = handoff.lanes.values().map(|lane| match lane.receipt {
                     IndexedTreeInputKey::Formal(slot) => Some(slot),
                     IndexedTreeInputKey::Call(_) => None,
@@ -1797,7 +1802,7 @@ impl<'a> ProjectedExtents<'a> {
             self.facts.indexed_owner_accesses.get(&access.point)
                 .filter(|site| site.write).map(|_| access.point)
         }).collect();
-        let table_points: BTreeSet<_> = table_operations.iter().filter_map(|&ordinal|
+        let table_points: BTreeSet<_> = table_operations.into_iter().filter_map(|&ordinal|
             self.facts.evaluations.get(&OccurrenceOrdinal(ordinal)).copied()).collect();
         if self.cfg.points.iter().any(|point| match &point.kind {
             K::Call { .. } => !call_points.contains(&point.id),

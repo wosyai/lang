@@ -5468,6 +5468,89 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %selector) {{
 }
 
 #[test]
+fn checked_projected_mixed_return_keeps_the_original_from_a_consumed_named_formal() {
+    let text = authored_inline_checked_table()
+        .replace("u64(u64,u64) observe = fn(count,selector)", "*u64(u64,u64) _choose = fn(count,selector)")
+        .replace("    *u64(u64) selected = slots[selector];\n    *u64 chosen = selected(count);\n    if (chosen == null) { 0 } else { *chosen }",
+            r#"    if (selector == 0) { slots[0](count) } else {
+        Branch[] source = _owned_make(count+1);
+        _owned_extract(source)
+    }"#)
+        .replace("%%end", r#"
+Branch[](u64) _owned_make = fn(count) {
+    Branch[count+1] root;
+    Leaf[count+2] leaves;
+    u64[] selected = [second_factory; count+1];
+    u64[] sibling = [first_factory; count+3];
+    leaves[0].payload = selected;
+    leaves[1].payload = sibling;
+    root[0].tips = leaves;
+    root
+};
+*u64(Branch[]) _owned_extract = fn(incoming) {
+    &incoming[0].tips[0].payload[0]
+};
+u64(u64,u64) observe = fn(count,selector) { *u64 result = _choose(count,selector); *result };
+%%end"#);
+    let nullable = text.replace("else {\n        Branch[] source", "else { if (count == 0) { null } else {\n        Branch[] source")
+        .replace("_owned_extract(source)\n    }", "_owned_extract(source)\n    } }")
+        .replace("; *result };", "; if (result == null) { 0 } else { *result } };");
+    assert_ne!(nullable, text);
+    let source = source("checked-anonymous-result-mixed-owning-input", "src/main.w");
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepare = |text: &str| prepare_scalar_project_with_access(vec![(declarations(&source, text), Vec::new())],
+            vec![source.clone()], ScalarPreparationInputs { target_layout }, Some(wosy_stdlib_source::CheckedAccessComponent::linked()));
+        for (optional, text) in [(false, &text), (true, &nullable)] {
+            let prepared = prepare(text).unwrap_or_else(|failure| panic!("{target_layout:?} prepare: {:?}", failure.diagnostics));
+            let build = analyze_scalar_build(&prepared);
+            assert!(build.diagnostics().is_empty(), "{target_layout:?} analysis: {:?}", build.diagnostics());
+            let ir = emit_scalar_build_project_llvm(&build).unwrap_or_else(|failure| panic!("{target_layout:?} emission: {failure}")).to_text();
+            let context = Context::create();
+            let module = context.create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
+                ir.as_bytes(), "exact original from a consumed formal in a mixed return")).unwrap();
+            module.verify().unwrap();
+            use inkwell::values::AnyValue;
+            let caller = module.get_function(&function_with_suffix(&module, "_choose")).unwrap();
+            let consume = module.get_function(&function_with_suffix(&module, "_owned_extract")).unwrap();
+            assert_eq!(caller.count_params(), 3);
+            assert_eq!(consume.count_params(), 3, "named output companion is distinct from owning input's sidecar");
+            let named = caller.get_basic_blocks().into_iter().flat_map(|block| block.get_instructions())
+                .filter(|row| row.get_name().is_some_and(|name| name.to_bytes().starts_with(b"checked_backing_call")))
+                .find_map(|row| CallSiteValue::try_from(row).ok()?.get_called_fn_value());
+            assert_eq!(named, Some(consume));
+            let caller_body = caller.print_to_string().to_string();
+            assert!(caller_body.contains("inline_checked_backing_call"), "{caller_body}");
+            assert_eq!(caller_body.contains("store ptr null, ptr %0"), optional);
+            let observer = function_with_suffix(&module, "observe");
+            if let Some(dir) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
+                let layout = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+                let null = if optional { "-null" } else { "" };
+                let ir = ir.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
+                let adapter = format!(r#"
+define i64 @wosy_checked_projected_observe(i64 %count, i64 %selector) {{
+    %result = call i64 @{observer}(i64 %count, i64 %selector)
+    ret i64 %result
+}}
+"#);
+                std::fs::write(std::path::PathBuf::from(dir).join(format!("{layout}-checked-anonymous-result-mixed-owning-input{null}.ll")),
+                    format!("{ir}{adapter}")).unwrap();
+            }
+        }
+        for invalid in [
+            text.replace("_owned_extract", "owned_extract"),
+            text.replace("        _owned_extract(source)", "        *u64 first = _owned_extract(source); if (first == null) { first } else { _owned_extract(source) }"),
+        ] {
+            assert_ne!(invalid, text);
+            if let Ok(prepared) = prepare(&invalid) {
+                let build = analyze_scalar_build(&prepared);
+                assert!(!build.diagnostics().is_empty() || emit_scalar_build_project_llvm(&build).is_err(),
+                    "{target_layout:?} accepted an unclosed or repeated owning input");
+            }
+        }
+    }
+}
+
+#[test]
 fn checked_projected_reference_from_selected_anonymous_callable_keeps_its_actual_backing() {
     let text = authored_inline_checked_table();
     let nullable = nullable_inline_checked_table(&text);

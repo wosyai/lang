@@ -3764,6 +3764,10 @@ impl ClosedAggregates {
         let mut receivers = Vec::new();
         let mut named_relays = BTreeMap::new();
         let mut named_sources = BTreeMap::new();
+        let composed_sources: BTreeSet<_> = self.bodies.iter().filter_map(|(&body, plan)|
+            (plan.projected_checked_return.is_some() && plan.projected_tree.as_ref().is_some_and(|tree|
+                !tree.formal_trees.is_empty() && (tree.returning.as_ref().is_some_and(|result| result.checked_reference)
+                    || tree.checked_indexed_alternatives.is_some()))).then_some(body)).collect();
         let mut mixed_named_forwards = BTreeMap::<BodyKey, Option<MixedNamedForward>>::new();
         let mut realized_named_forwards = BTreeSet::new();
         let mut receiver_indices = BTreeMap::new();
@@ -3868,8 +3872,9 @@ impl ClosedAggregates {
                             { return Err("direct branch does not have a closed checked producer".into()); }
                             let source_sites = input.calls.function_body(producer.1, producer.2)
                                 .ok_or("missing typed direct checked producer")?;
+                            let composed = composed_sources.contains(&producer);
                             if source_sites.has_declared_unsafe_calls()
-                                || !source_sites.boundary.parameters.iter().all(|formal| passive_checked_relay_argument(project, &formal.ty))
+                                || !composed && !source_sites.boundary.parameters.iter().all(|formal| passive_checked_relay_argument(project, &formal.ty))
                             { return Err("direct branch cannot change another checked producer ABI".into()); }
                             let [RootOutputType { output: 0, ty: ScalarType::CheckedReference { inner, mutability } }] =
                                 source_sites.boundary.root_outputs.as_slice()
@@ -3885,13 +3890,17 @@ impl ClosedAggregates {
                             if outputs.next().is_some() { return Err("multiple direct checked return outputs".into()); }
                             let query = references.projected_array_extents(producer.0, producer.1, producer.2)
                                 .ok_or("missing direct checked return flow")?;
-                            let proven = if let Some((_, _, _, field)) = query.checked_returned_backing(returned.expression) {
+                            let proven = if composed { None } else if let Some((_, _, _, field)) = query.checked_returned_backing(returned.expression) {
                                 crate::scalar::static_calls::projected_fields(project, field)
                                     .and_then(|lanes| query.closed_checked_returned_owner(&lanes, returned.expression))
                             } else {
                                 query.closed_indexed_checked_alternatives_for_mode(project, returned.expression, inner, mode)
                             };
-                            if let Some(proven) = proven {
+                            if composed {
+                                if mixed_named_forwards.get(&producer).is_some_and(Option::is_some) {
+                                    return Err("composed input receipt cannot also forward another backing".into());
+                                }
+                            } else if let Some(proven) = proven {
                                 if mixed_named_forwards.get(&producer).is_some_and(Option::is_some) {
                                     return Err("mixed checked declaration is both producer and forwarding arm".into());
                                 }
@@ -3973,9 +3982,21 @@ impl ClosedAggregates {
                         Some(arm) => declaration.overload_arms.get(arm),
                         None => Some(declaration),
                     }.ok_or("missing exact enclosing inline callable arm")?;
+                    if let Some(prior) = plan.checked_backing_wrapper {
+                        let tree = plan.projected_tree.as_ref()
+                            .ok_or("inline result overlaps a non-indexed checked backing wrapper")?;
+                        let prior_calls = if plan.checked_backing_return_leaves.is_empty() {
+                            BTreeSet::from([prior])
+                        } else { plan.checked_backing_return_leaves.clone() };
+                        if tree.forwarded_checked != prior_calls
+                            || tree.forwarded_checked.iter().any(|call| !selected.contains(call) || uses.calls.contains_key(call)
+                                || !tree.tree_handoffs.contains_key(call))
+                            || selected.iter().any(|call| tree.tree_handoffs.contains_key(call) && !tree.forwarded_checked.contains(call))
+                        { return Err("mixed forward changed its exact prior owning handoff occurrences".into()); }
+                    }
                     if authored.body.unsafe_context
                         || !crate::scalar::typecheck::is_module_private_name(&declaration.name)
-                        || plan.checked_backing_wrapper.is_some() || plan.projected_checked_return.is_some()
+                        || plan.projected_checked_return.is_some()
                         || plan.checked_backing_producer.is_some()
                     { return Err("inline checked result lacks a sealed exact receiver or return".into()); }
                     let mut pending = vec![body];
@@ -4035,7 +4056,7 @@ impl ClosedAggregates {
             return Err("another mixed caller did not seal the promised exact backing".into());
         }
         let mut reversed = BTreeMap::<BodyKey, Vec<BodyKey>>::new();
-        let mut grounded = named_sources.keys().copied().collect::<BTreeSet<_>>();
+        let mut grounded = named_sources.keys().chain(composed_sources.iter()).copied().collect::<BTreeSet<_>>();
         for (&body, edges) in &mixed_named_forwards {
             let Some(edges) = edges else { continue; };
             if !realized_named_forwards.contains(&body) { return Err("named mixed forward was not realized".into()); }
@@ -4079,7 +4100,12 @@ impl ClosedAggregates {
             if plan.projected_checked_receivers.contains_key(&ordinal)
                 || plan.projected_checked_discards.contains_key(&ordinal)
                 || plan.projected_checked_immediate_reads.contains_key(&ordinal)
-            { return Err("duplicate ordinary receiver for returned inline allocation".into()); }
+            {
+                if !same_projected_checked_use(plan, ordinal, use_, root, mode) {
+                    return Err("duplicate ordinary receiver changed its exact generated cleanup action".into());
+                }
+                continue;
+            }
             install_closed_projected_use(plan, ordinal, use_, root, mode);
         }
         Ok(())
@@ -7033,6 +7059,19 @@ fn install_closed_projected_use(
         ProjectedCheckedUse::ImmediateRead(place, optional) => {
             body.projected_checked_immediate_reads.insert(ordinal, (place, optional));
         }
+    }
+}
+
+fn same_projected_checked_use(
+    body: &ClosedBody, ordinal: usize, used: ProjectedCheckedUse, root: usize, mode: ScalarReferenceMutability,
+) -> bool {
+    match used {
+        ProjectedCheckedUse::Binding(receipt) => body.projected_checked_receivers.get(&ordinal) == Some(&receipt)
+            && body.projected_checked_mutable_receivers.contains(&ordinal) == (mode == ScalarReferenceMutability::Mutable)
+            && (receipt.0.0 == root || body.projected_checked_exits.get(&receipt.0.0)
+                .and_then(|exits| exits.get(&receipt.0.1)) == Some(&ordinal)),
+        ProjectedCheckedUse::Discard(optional) => body.projected_checked_discards.get(&ordinal) == Some(&optional),
+        ProjectedCheckedUse::ImmediateRead(place, optional) => body.projected_checked_immediate_reads.get(&ordinal) == Some(&(place, optional)),
     }
 }
 
@@ -13425,6 +13464,7 @@ impl ProjectReferenceResults {
         &self, project: &ScalarProject, calls: &ProjectCallSiteResults,
         plans: &mut PrivateRuntimeReadPlans, concrete_tree_producers: &ConcreteTreeProductions,
         inline_calls: &crate::scalar::anonymous_callable::InlineTreeCalls,
+        checked_inline_calls: &crate::scalar::anonymous_callable::InlineCheckedCalls,
     ) -> Option<()> {
         if inline_calls.is_empty() && !self.pending_runtime_reads.iter().any(|&(module, item)| self.function_result(module, item, None)
             .is_some_and(|body| !body.proof_points.indexed_tree_call_receivers.is_empty()
@@ -13728,7 +13768,30 @@ impl ProjectReferenceResults {
                     }
                     handoffs.insert(call, point);
                 }
-                let checked_forward = checked_output.and_then(|(ordinal, _)| query.checked_forward_leaves(ordinal, &checked_handoffs));
+                let caller_result = self.function_result(module, item, arm)?;
+                let mut inline_handoffs = BTreeMap::new();
+                if !checked_handoffs.is_empty() {
+                    if let Some(inline) = checked_inline_calls.get(&site) {
+                        for &call in inline.calls.keys() {
+                            let point = caller_result.cfg.primary_call_point(OccurrenceOrdinal(call))?;
+                            if !matches!(&caller_result.cfg.points.get(point.0)?.kind, CfgPointKind::Call {
+                                target: ResolvedCallTarget::LocalCallable(_), output: 0, ..
+                            }) || checked_handoffs.insert(point, call).is_some()
+                                || inline_handoffs.insert(call, point).is_some()
+                            { return None; }
+                        }
+                    }
+                }
+                let mut selected_inline = BTreeSet::new();
+                let checked_forward = checked_output.and_then(|(ordinal, _)| {
+                    if inline_handoffs.is_empty() { return query.checked_forward_leaves(ordinal, &checked_handoffs); }
+                    let (mut calls, absent, output) = query.checked_forward_leaves_with_absence(
+                        ordinal, &checked_handoffs, ScalarReferenceMutability::Shared, true)?;
+                    calls.retain(|call| {
+                        if let Some(&point) = inline_handoffs.get(call) { selected_inline.insert(point); false } else { true }
+                    });
+                    (!calls.is_empty() && (absent.is_empty() || !selected_inline.is_empty())).then_some((calls, output))
+                });
                 if !checked_targets.is_empty() {
                     let caller = self.function_result(module, item, arm)?;
                     let body = Body { facts: Some(&caller.aggregate), cfg: &caller.cfg, sites, source: input.source,
@@ -13741,8 +13804,11 @@ impl ProjectReferenceResults {
                 }
                 let empty = BTreeSet::new();
                 let table_operations = inline_calls.get(&site).map_or(&empty, |uses| &uses.table_operations);
-                query.indexed_tree_receiver(&selected, formals, sites.structure.root.0, &handoffs, table_operations,
-                    checked_output, checked_forward, &checked_uses)
+                let inline_operations = (!selected_inline.is_empty()).then(||
+                    checked_inline_calls.get(&site).map(|uses| &uses.table_operations)).flatten();
+                query.indexed_tree_receiver(&selected, formals, sites.structure.root.0, &handoffs,
+                    table_operations.iter().chain(inline_operations.into_iter().flatten()),
+                    checked_output, checked_forward, &checked_uses, &selected_inline)
             };
             let body_plans = receivers.iter().filter(|site| !exact_generics.contains_key(site) && !formal_targets.contains(site))
                 .map(|&site| Some((site, build_receiver(site, &BTreeMap::new())?))).collect::<Option<BTreeMap<_, _>>>();
@@ -13851,6 +13917,7 @@ impl ProjectReferenceResults {
         &self, project: &ScalarProject, calls: &ProjectCallSiteResults, checked_access: bool,
         projected_owners: bool, concrete_tree_producers: &ConcreteTreeProductions,
         inline_calls: &crate::scalar::anonymous_callable::InlineTreeCalls,
+        checked_inline_calls: &crate::scalar::anonymous_callable::InlineCheckedCalls,
     ) -> (PrivateRuntimeReadPlans, Vec<ReferenceAnalysisError>) {
         let mut plans = PrivateRuntimeReadPlans::default();
         if self.pending_runtime_reads.is_empty() && inline_calls.is_empty() { return (plans, Vec::new()); }
@@ -13872,7 +13939,7 @@ impl ProjectReferenceResults {
             (!borrows.is_empty()).then_some(((module, item, None), (result, borrows)))
         }).collect();
         if projected_owners && checked_access && self.errors.is_empty() {
-            let _ = self.seal_indexed_tree_result_cohorts(project, calls, &mut plans, concrete_tree_producers, inline_calls);
+            let _ = self.seal_indexed_tree_result_cohorts(project, calls, &mut plans, concrete_tree_producers, inline_calls, checked_inline_calls);
         }
         if pending.is_empty() && pending_writes.is_empty() && pending_borrows.is_empty() {
             let mut errors = Vec::new();
