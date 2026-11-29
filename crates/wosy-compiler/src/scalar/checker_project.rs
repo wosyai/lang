@@ -44060,7 +44060,8 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
         let min=engine.lines().find(|l|l.starts_with("f32(f32,f32) min_f")).unwrap();
         let max=engine.lines().find(|l|l.starts_with("f32(f32,f32) max_f")).unwrap();
         let harbor=engine.lines().find(|l|l.starts_with("f32 harbor_bollard_z")).unwrap();
-        let cached=piece("bool(i32,bool) nav_edge_clear","unit(i32,i32,bool) nav_seed");
+        let cached=piece("bool(i32,bool) nav_edge_clear","i32(i32,i32,f32) nav_lowest");
+        let goal_search=piece("i32(f32,f32,i32) nav_find_goal","i32() navigation_update");
         let ix=engine.lines().find(|line|line.starts_with("u64(i32) ix =")).unwrap();
         let append=piece("unit(f32,f32) nav_add","bool(f32,f32,f32,f32,f32,f32,f32,bool,i32) nav_curve");
         let trace=piece("bool(i32,bool) nav_trace","i32(f32,f32,i32) nav_find_goal");
@@ -44095,7 +44096,7 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
                   bool(i32,i32,bool) nav_junction=fn(before,after,draw){{
                     core.system_panic(); draw && before==after
                   }};
-                  {abs}{length}{cached}{sq}{float_i}{clamp}{min}{max}
+                  {abs}{length}{cached}{sq}{float_i}{clamp}{min}{max}{goal_search}
                   {harbor}{buildings}{trees}{blockers}{collide}{geometry}
                   bool(f32,f32,f32) annex_clear=fn(x,z,r){{core.system_panic();x+z>r}};
                   i32(f32,f32,f32,f32) car_hit=fn(x,z,u,v){{core.system_panic(); if(x+z>u+v) {{1}} else {{0}}}};
@@ -44251,6 +44252,32 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
                         assert_eq!(state.observed_field(&cost_cell).unwrap().0==far.to_bits(),walk_state<0);
                         if walk_state==0 {
                             assert_eq!(state.observed_integer_field(&field(walk),&ScalarType::I32),Some(1));
+                            if variant=="phone" {
+                                let mut cold=state.clone();
+                                cold.observe_scalar(decl("nav_node_count"),&ScalarType::I32,&50.into());
+                                for (row,columns) in nodes.iter().enumerate() {
+                                    for (column,value) in columns.iter().enumerate() {
+                                        cold.overwrite_f32_array_element(cell("nav_nodes",&[row as u64,column as u64]),
+                                            ExactF32(value.to_bits())).unwrap();
+                                    }
+                                }
+                                let (goal,stop)=run("nav_find_goal",&mut cold,vec![number(3.8),number(-1.6),int(0)]);
+                                assert!(stop.is_none()); assert_eq!(goal.and_then(|(v,_,_,_)|v),Some(int(31)));
+                                for link in 0..136 {
+                                    cold.overwrite_integer_field(ObservedNominalCell {cell:cell("nav_edge",&[link]),
+                                        structure:edge.id.clone(),field:walk},ScalarType::I32,0).unwrap();
+                                }
+                                let (seeded,stop)=run("nav_seed",&mut cold,vec![int(0),int(31),bool_value(false)]);
+                                assert!(seeded.is_some()&&stop.is_none());
+                                for link in 0..136 {
+                                    let field_at=|field|ObservedNominalCell {cell:cell("nav_edge",&[link]),structure:edge.id.clone(),field};
+                                    assert_eq!(cold.observed_integer_field(&field_at(closed),&ScalarType::I32),Some(0));
+                                    assert_eq!(cold.observed_integer_field(&field_at(next),&ScalarType::I32),Some(-1));
+                                    let cost=cold.observed_field(&super::super::checker_flow::FloatFieldCell {declaration:decl("nav_edge"),
+                                        indices:Some(link).into(),structure:edge.id.clone(),field:cost}).unwrap();
+                                    assert_eq!(cost.0==far.to_bits(),link!=84);
+                                }
+                            }
                             let mut unknown=one_open.clone();
                             for (index,value) in [(closed,0),(next,-1),(walk,0)] {
                                 unknown.overwrite_integer_field(field(index),ScalarType::I32,value).unwrap();
