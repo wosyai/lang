@@ -599,6 +599,7 @@ pub struct ScalarBuildValidation<'a> {
     results: reference::ProjectReferenceResults,
     private_runtime_reads: reference::aggregate::PrivateRuntimeReadPlans,
     concrete_runtime_writers: BTreeMap<reference::aggregate::BodyKey, Vec<(Vec<ScalarType>, ConcreteRuntimeWriter)>>,
+    concrete_tree_receivers: BTreeMap<reference::aggregate::BodyKey, Vec<(Vec<ScalarType>, ConcreteRuntimeWriter)>>,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -686,6 +687,134 @@ impl<'a> ScalarBuildValidation<'a> {
         self.concrete_runtime_writers.get(&key).into_iter().flatten().find_map(|(args, writer)|
             args.iter().map(scalar_type_identity).eq(concrete.iter().cloned()).then_some(Some(writer)))
             .ok_or_else(|| "missing checked concrete runtime writer".into())
+    }
+
+    pub(crate) fn concrete_indexed_tree_receiver(
+        &self, key: crate::scalar::reference::aggregate::BodyKey,
+        substitutions: &BTreeMap<String, ScalarType>,
+    ) -> Result<Option<&ConcreteRuntimeWriter>, String> {
+        if !self.private_runtime_reads.generic_tree_receivers.contains_key(&key) { return Ok(None); }
+        let ScalarItem::Function(template) = &self.prepared.project.modules[key.0].items[key.1]
+            else { return Err("generic indexed tree receiver declaration changed".into()); };
+        let concrete = template.generic_parameters.iter().map(|param|
+            substitutions.get(&param.name).map(scalar_type_identity)).collect::<Option<Vec<_>>>()
+            .ok_or("incomplete concrete indexed tree receiver signature")?;
+        self.concrete_tree_receivers.get(&key).into_iter().flatten().find_map(|(args, body)|
+            args.iter().map(scalar_type_identity).eq(concrete.iter().cloned()).then_some(Some(body)))
+            .ok_or_else(|| "missing qualified concrete indexed tree receiver".into())
+    }
+
+    fn prepare_concrete_tree_receiver(
+        &self, key: reference::aggregate::BodyKey, arguments: &[ScalarType],
+    ) -> Result<ConcreteRuntimeWriter, String> {
+        let project = &self.prepared.project;
+        let source = project.modules.get(key.0).ok_or("generic indexed tree receiver source")?;
+        let Some(ScalarItem::Function(template)) = source.items.get(key.1)
+            else { return Err("generic indexed tree receiver declaration".into()); };
+        let error = || format!("could not prove exact concrete indexed ownership in {}", template.name);
+        if key.2.is_some() || template.generic_parameters.len() != arguments.len() { return Err(error()); }
+        let substitutions = template.generic_parameters.iter().zip(arguments)
+            .map(|(param, actual)| (param.name.clone(), actual.clone())).collect();
+        let mut concrete = template.clone();
+        concrete.generic_parameters.clear();
+        concrete.signature = substitute_type(&concrete.signature, &substitutions);
+        super::resolution::substitute_projected_body_types(&mut concrete.body, &substitutions);
+
+        let mut declarations = HashMap::new();
+        for (module, row) in project.modules.iter().enumerate() {
+            for (item, declaration) in row.items.iter().enumerate() {
+                if let ScalarItem::Function(function) = declaration {
+                    declarations.insert((&row.source, function.name_span), (module, item, None));
+                }
+            }
+        }
+        // Capture exactly the original named dependencies of each selected
+        // occurrence (including an authored generated-array factory).
+        let mut bodies = BTreeSet::new();
+        let mut pending = vec![key];
+        while let Some(body @ (module, item, arm)) = pending.pop() {
+            if !bodies.insert(body) { continue; }
+            let cfg = self.reference_cfg(module, item, arm).ok_or_else(error)?;
+            let sites = self.prepared.calls.function_body(module, item, arm).ok_or_else(error)?;
+            for point in &cfg.initial_points {
+                if let CfgPointKind::Call { target: ResolvedCallTarget::ModuleCallable {
+                    source, declaration_span, concrete: ConcreteCallSelection::Declaration,
+                }, .. } = &point.kind {
+                    pending.push(*declarations.get(&(source, *declaration_span)).ok_or_else(error)?);
+                }
+            }
+            for declared in sites.callable_escapes.iter().chain(sites.prepared_module_value_dependencies()) {
+                if let Some(&needed) = declarations.get(&(&declared.source, declared.range)) {
+                    pending.push(needed);
+                }
+            }
+        }
+        let mut selected = BTreeMap::<usize, Vec<ScalarItem>>::new();
+        for (module, item, arm) in bodies {
+            if (module, item, arm) != key {
+                selected.entry(module).or_default().push(project.modules[module].items[item].clone());
+            }
+        }
+        let expected = self.prepared.checked_access().ok_or_else(error)?;
+        let mut modules = Vec::with_capacity(project.modules.len());
+        for module in std::iter::once(key.0).chain((0..project.modules.len()).filter(|&module| module != key.0)) {
+            let original = &project.modules[module];
+            if original.source == expected.source { continue; }
+            let mut items = selected.remove(&module).unwrap_or_default();
+            if module == key.0 { items.insert(0, ScalarItem::Function(concrete.clone())); }
+            let mut snapshot = ScalarModule::new(original.source.clone(), items, original.namespace_bindings.clone());
+            snapshot.structs = original.structs.clone();
+            snapshot.enums = original.enums.clone();
+            snapshot.target_layout = original.target_layout;
+            snapshot.layouts = ScalarTargetLayouts::new(original.target_layout);
+            modules.push(snapshot);
+        }
+        let order = project.initialization_order.iter().filter(|source| **source != expected.source).cloned().collect();
+        let prepared = PreparedScalarProject::new_with_access(ScalarProject::new(modules, order),
+            Some((wosy_stdlib_source::CheckedAccessComponent::linked(), source.target_layout)))
+            .map_err(|failure| format!("{}: {}", error(), failure.diagnostics.first()
+                .map_or("typed occurrence preparation failed", |diagnostic| diagnostic.message.as_str())))?;
+        let actual = prepared.checked_access().ok_or_else(error)?;
+        if actual.source != expected.source || actual.in_extent != expected.in_extent || actual.non_null != expected.non_null {
+            return Err(error());
+        }
+        let results = reference::analyze_project_references_with_call_points(
+            &prepared.project.modules, &prepared.calls,
+            reference::ReferenceCapture { call_points: true, private_runtime_reads: true, projected_owners: true },
+        );
+        let (plans, errors) = results.finalize_private_runtime_reads(&prepared.project, &prepared.calls, true, true);
+        if !results.errors().is_empty() || !errors.is_empty() || !plans.generic_tree_receivers.is_empty() {
+            let first = results.errors().iter().chain(&errors).next().map(ReferenceAnalysisError::diagnostic);
+            return Err(format!("{}: {}", error(), first.as_ref()
+                .map_or("unsealed nested receiver", |diagnostic| diagnostic.message.as_str())));
+        }
+        let receiver = plans.projected.get(&(0, 0, None)).ok_or_else(error)?;
+        if receiver.received_trees.is_empty() || receiver.result_tree_shape().is_some()
+            || !receiver.formal_trees.is_empty() || receiver.tree_handoff.is_some()
+        { return Err(error()); }
+        // Every rederived provider must name an original closed producer
+        // with the same nominal layout, shape, physical rows and sidecar.
+        for (&(module, item, arm), projected) in &plans.projected {
+            let Some(shape) = projected.result_tree_shape() else { continue; };
+            let row = &prepared.project.modules[module];
+            let ScalarItem::Function(function) = &row.items[item] else { return Err(error()); };
+            let (old_module, old_item, _) = declarations.get(&(&row.source, function.name_span)).copied().ok_or_else(error)?;
+            let expected = self.private_runtime_reads.projected.get(&(old_module, old_item, arm))
+                .and_then(|provider| provider.result_tree_shape()).ok_or_else(error)?;
+            if shape != expected { return Err(error()); }
+            let ScalarType::Struct(root) = &shape.root_element else { return Err(error()); };
+            let location = |project: &ScalarProject, id: &ScalarStructId| project.modules.iter()
+                .find(|module| module.source == id.source).and_then(|module| module.layouts.aggregate(id)).cloned();
+            for id in std::iter::once(root).chain(shape.nodes.iter().filter_map(|node|
+                if let ScalarType::Struct(id) = &node.element { Some(id) } else { None }))
+            {
+                let original = location(project, id).ok_or_else(error)?;
+                if location(&prepared.project, id).as_ref() != Some(&original) { return Err(error()); }
+            }
+        }
+        let mut plan = crate::scalar::ClosedBody::default();
+        plan.projected_tree = Some(receiver.clone());
+        Ok(ConcreteRuntimeWriter { prepared, results, plan })
     }
 
     fn prepare_concrete_runtime_writer(
@@ -942,6 +1071,7 @@ fn analyze_scalar_build_mode(
         results,
         private_runtime_reads,
         concrete_runtime_writers: BTreeMap::new(),
+        concrete_tree_receivers: BTreeMap::new(),
         diagnostics,
     };
     if validation.diagnostics.is_empty() {
@@ -953,6 +1083,26 @@ fn analyze_scalar_build_mode(
                     .map(|(formal, actual)| (formal.name.clone(), actual.clone())).collect();
                 match validation.prepare_concrete_runtime_writer(key, &substitutions) {
                     Ok(writer) => validation.concrete_runtime_writers.entry(key).or_default().push((arguments.clone(), writer)),
+                    Err(message) => validation.diagnostics.push(Diagnostic {
+                        code: "B0003".into(), severity: crate::DiagnosticSeverity::Error,
+                        labels: vec![crate::DiagnosticLabel {
+                            kind: crate::DiagnosticLabelKind::Primary,
+                            span: SourceSpan::new(row.source.clone(), template.name_span),
+                            message: message.clone(),
+                        }],
+                        message, notes: Vec::new(),
+                    }),
+                }
+            }
+        }
+    }
+    if validation.diagnostics.is_empty() {
+        for (&key, instances) in &validation.private_runtime_reads.generic_tree_receivers {
+            let row = &prepared.project.modules[key.0];
+            let ScalarItem::Function(template) = &row.items[key.1] else { unreachable!("generic tree receiver declaration") };
+            for arguments in instances {
+                match validation.prepare_concrete_tree_receiver(key, arguments) {
+                    Ok(body) => validation.concrete_tree_receivers.entry(key).or_default().push((arguments.clone(), body)),
                     Err(message) => validation.diagnostics.push(Diagnostic {
                         code: "B0003".into(), severity: crate::DiagnosticSeverity::Error,
                         labels: vec![crate::DiagnosticLabel {

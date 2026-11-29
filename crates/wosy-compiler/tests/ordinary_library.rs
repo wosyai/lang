@@ -4642,6 +4642,29 @@ fn indexed_tree_owning_formal_receives_the_original_caller_sidecar() {
 }
 
 #[test]
+fn indexed_tree_generic_receivers_validate_each_real_reserved_instance() {
+    let fixture = include_str!("fixtures/projected-owner-returned-indexed-tree.w")
+        .replace("u64(u64,u64) observe = fn(count,index) {", r#"generic T;
+u64(u64,u64,T) _inspect = fn(count,index,tag) {
+    T actual = tag;
+    actual;"#)
+        .replace("%%end", r#"u64(u64,u64) observe = fn(count,index) {
+    _inspect<u8>(count,index,7) + _inspect<bool>(count,index,true)
+};
+%%end"#);
+    verify_entire_indexed_tree_result(&fixture, "-generic-receivers");
+    let startup = fixture
+        .replace("Branch[](u64) _build = fn(count)", "Branch[](u64,u64) _build = fn(count,row)")
+        .replace("root[0].tips", "root[row].tips")
+        .replace("_build(count);", "_build(count,index);")
+        .replace("incoming[0].tips", "incoming[index].tips")
+        .replace(" + _inspect<bool>(count,index,true)", "")
+        .replace("%%end", "if (_inspect<bool>(4,2,true) != 22) { core.system_panic(); };
+%%end");
+    verify_entire_indexed_tree_result(&startup, "-generic-initializer");
+}
+
+#[test]
 fn received_indexed_tree_allows_exclusive_mutation_of_an_independent_owned_child() {
     let source_text = include_str!("fixtures/projected-owner-returned-indexed-tree.w")
         .replace("*(u64[]) first = &incoming", "*!(u64[]) first = &!incoming")
@@ -5242,7 +5265,22 @@ fn verify_entire_indexed_tree_result(source_text: &str, qualifier: &str) {
                 assert_eq!(produce.get_operand(1).unwrap().value(), read.get_operand(2).unwrap().value());
             }
         }
-        assert_eq!(caller.matches("call void @__wosy_core_free(").count(), match qualifier { "-formal-handoff" | "-formal-stable-handoff" | "-formal-prior-read-handoff" | "-formal-relayed-handoff" | "-multi-formal-handoff" | "-formal-shared-callee-handoff" => 0, "-multi" | "-early-conditional" | "-branch-root-live" | "-nested-paired" => 8, "-early-child" | "-early-composed" | "-branch-child-live" => 5, "-early-subtree" => 7, "-alternative-root" => 12, "-alternative-child" => 6, _ => 4 }, "{caller}");
+        if qualifier.starts_with("-generic-") {
+            let receiver_bodies: Vec<_> = module.get_functions().filter(|function|
+                function.get_name().to_string_lossy().starts_with("wosy_generic__")
+                    && function.print_to_string().to_string().contains("tree_received_record")).collect();
+            assert_eq!(receiver_bodies.len(), 2);
+            let widths: std::collections::BTreeSet<_> = receiver_bodies.iter().map(|receiver|
+                receiver.get_nth_param(2).unwrap().into_int_value().get_type().get_bit_width()).collect();
+            assert_eq!(widths, std::collections::BTreeSet::from([1, 8]));
+            for receiver in receiver_bodies {
+                let body = receiver.print_to_string().to_string();
+                assert_eq!(receiver.count_params(), 3, "{body}");
+                assert_eq!(body.matches("call void @__wosy_core_free(").count(), 4, "{body}");
+                assert!(!body.contains("__wosy_core_alloc"), "{body}");
+            }
+        }
+        assert_eq!(caller.matches("call void @__wosy_core_free(").count(), match qualifier { "-formal-handoff" | "-formal-stable-handoff" | "-formal-prior-read-handoff" | "-formal-relayed-handoff" | "-multi-formal-handoff" | "-formal-shared-callee-handoff" | "-generic-receivers" | "-generic-initializer" => 0, "-multi" | "-early-conditional" | "-branch-root-live" | "-nested-paired" => 8, "-early-child" | "-early-composed" | "-branch-child-live" => 5, "-early-subtree" => 7, "-alternative-root" => 12, "-alternative-child" => 6, _ => 4 }, "{caller}");
         if let Some(dir) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
             let layout = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
             let llvm = llvm.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
@@ -5292,6 +5330,7 @@ define i64 @wosy_checked_projected_alternate(i64 %count, i64 %index) {{
 ", "")
                     .replace("_read(incoming,previous - 10)", "_read(incoming,(*before)[index] - 10)"),
                 "-formal-relayed-handoff" => source_text.replace("moved[0].tips[1]", "moved[0].tips[2]"),
+                "-generic-initializer" => source_text.replace("incoming[index]", "incoming[count]"),
                 "-multi-formal-handoff" => source_text.replace("other[0].tips[1]", "other[0].tips[2]"),
                 "-formal-shared-callee-handoff" => source_text.replace("%%end", r#"u64(Branch[],u64) unknown = fn(external,index) {
     _read(external,index)

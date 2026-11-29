@@ -405,6 +405,9 @@ pub(super) struct ReferenceFlowBuilder<'a> {
     capture_call_points: bool,
     capture_private_runtime_reads: bool,
     capture_projected_owners: bool,
+    // Generic templates record only nominations; a concrete reserved
+    // instance later has to retype and seal every actual ownership path.
+    capture_generic_tree_candidates: bool,
     trivial_root_prefix_len: Option<usize>,
     capture_private_scalar_tail: bool,
     private_scalar_tail_active: bool,
@@ -554,6 +557,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             capture_call_points: false,
             capture_private_runtime_reads: false,
             capture_projected_owners: false,
+            capture_generic_tree_candidates: false,
             trivial_root_prefix_len: None,
             // Store only exact CFG call ordinals during the traversal already
             // required for this body. The typed proof is built on demand.
@@ -4111,10 +4115,11 @@ impl<'a> ReferenceFlowBuilder<'a> {
         &self, point: CfgPointId, address: OccurrenceOrdinal, issuance: OccurrenceOrdinal,
         origin: ReferenceOriginId, scalar_tail: bool,
     ) -> Option<(super::control::IndexedOwnerBorrow, Option<OccurrenceOrdinal>)> {
-        if !self.capture_call_points || !self.capture_projected_owners { return None; }
+        if !self.capture_call_points || !(self.capture_projected_owners || self.capture_generic_tree_candidates) { return None; }
 
         let CfgPointKind::Borrow { place, loan } = &self.cfg.points.get(point.0)?.kind else { return None; };
-        if loan.origin_place != *place
+        if (!self.capture_projected_owners && !self.proof_points.indexed_tree_call_receivers.contains_key(&place.binding))
+            || loan.origin_place != *place
             || (!self.proof_points.detached_projected_arrays.contains_key(&place.binding)
                 && !self.cfg.allocations.contains(&place.binding)
                 && !self.proof_points.indexed_tree_call_receivers.contains_key(&place.binding)
@@ -4179,7 +4184,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
         &self, call: OccurrenceOrdinal, address: CfgPointId, release: CfgPointId,
         arguments: &[ScalarExpression],
     ) -> Option<super::control::IndexedOwnerRootRelease> {
-        if !self.capture_call_points || !self.capture_projected_owners
+        if !self.capture_call_points || !(self.capture_projected_owners || self.capture_generic_tree_candidates)
             || (self.proof_points.indexed_owner_installs.is_empty()
                 && self.proof_points.indexed_tree_call_receivers.is_empty()
                 && self.proof_points.indexed_tree_formals.is_empty()) { return None; }
@@ -6789,7 +6794,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             kind: ReferenceBindingKind::Declared,
         };
         self.binding_types.record(id.clone(), receiver.ty.clone(), self.deferred_local_reborrow.then_some(scope));
-        if self.capture_projected_owners
+        if (self.capture_projected_owners || self.capture_generic_tree_candidates)
             && !block.unsafe_context && !binding.is_allocation && binding.fallible_assignment.is_none()
             && binding_region.receivers().len() == 1 && outputs.secondary.is_empty()
             && matches!(&receiver.ty, ScalarType::RuntimeArray { element, .. } if matches!(element.as_ref(), ScalarType::Struct(_)))
@@ -15791,6 +15796,26 @@ pub(super) struct FunctionCallSites {
 }
 
 impl FunctionCallSites {
+    pub(super) fn prepared_module_value_dependencies(&self) -> impl Iterator<Item = &SourceSpan> {
+        let resolved = match &self.plain_names {
+            PlainNameFacts::Prepared(values) => Some(values),
+            PlainNameFacts::Raw => None,
+        };
+        resolved.into_iter().flat_map(|values| values.values()).filter_map(|name| match name {
+            PlainNameIdentity::ModuleValue(declaration) => Some(declaration),
+            _ => None,
+        })
+    }
+
+    fn has_indexed_tree_call_candidate(&self) -> bool {
+        self.call_occurrences.iter().any(|call| {
+            self.sites.get(call.site).is_some_and(|site| matches!(site.target, ResolvedCallTarget::ModuleCallable { .. }))
+                && self.checked_call_signatures.get(&call.ordinal).is_some_and(|signature|
+                    matches!(signature.outputs.outputs.as_slice(), [output] if matches!(&output.ty,
+                        ScalarType::RuntimeArray { element, .. } if matches!(element.as_ref(), ScalarType::Struct(_)))))
+        })
+    }
+
     fn candidate_fallible_composite(&self, expression: &ScalarExpression, ordinal: OccurrenceOrdinal) -> bool {
         if matches!(expression, ScalarExpression::Unary { .. }) {
             self.structure.callful_total_unary.contains(&ordinal)
@@ -20153,6 +20178,8 @@ impl FunctionReferenceResult {
         let mut builder = ReferenceFlowBuilder::new(source, function, module_names, sites, structs, enums);
         builder.capture_call_points = capture.call_points;
         builder.capture_projected_owners = capture.projected_owners && function.generic_parameters.is_empty();
+        builder.capture_generic_tree_candidates = capture.projected_owners
+            && !function.generic_parameters.is_empty() && sites.has_indexed_tree_call_candidate();
         builder.capture_private_runtime_reads = capture.private_runtime_reads && function.overload_arms.is_empty();
         builder.mixed_owners = Some(owners);
         builder.aggregate_facts.multi_forwarder = owners.is_multi_forwarder(source, &function.name_span);
@@ -20387,6 +20414,8 @@ fn derive_function_reference_result(
         ReferenceFlowBuilder::new(source, function, module_names, call_sites, structs, enums);
     builder.capture_call_points = capture.call_points;
     builder.capture_projected_owners = capture.projected_owners && function.generic_parameters.is_empty();
+    builder.capture_generic_tree_candidates = capture.projected_owners
+        && !function.generic_parameters.is_empty() && call_sites.has_indexed_tree_call_candidate();
     builder.capture_private_runtime_reads = capture.private_runtime_reads;
     builder.shared_scalar_read_effects = effects;
     let (cfg, current_errors, proof_points, aggregate, checked_contract_returns) =
@@ -20784,7 +20813,7 @@ fn build_function_reference_cfg(
         // Local custody can be incomplete until the callee protocol is
         // sealed. Only actual indexed operations are allowed to wait for
         // that exact cross-body candidate; finalization must cover all IDs.
-        let selected_tree = builder.capture_projected_owners
+        let selected_tree = (builder.capture_projected_owners || builder.capture_generic_tree_candidates)
             && (!builder.proof_points.indexed_tree_call_receivers.is_empty()
                 || !builder.proof_points.indexed_tree_formals.is_empty());
         let has_candidate = sealed_indexed.is_none()

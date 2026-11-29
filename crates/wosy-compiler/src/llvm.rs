@@ -1564,6 +1564,7 @@ fn emit_project_llvm<'a>(
         reservations.bodies.insert((ordinal, item, arm), true);
     }
     let mut concrete_runtime_writers = BTreeMap::new();
+    let mut concrete_tree_receivers = BTreeMap::new();
     for (&ordinal, rows) in prepared_specializations.iter().chain(&overload_reservations) {
         for specialization in rows.values() {
             let key = (ordinal, specialization.item_ordinal, specialization.arm_index);
@@ -1576,6 +1577,14 @@ fn emit_project_llvm<'a>(
                 }
                 reservations.generic_runtime_writers.insert(key);
                 concrete_runtime_writers.insert(specialization.name.clone(), writer);
+            }
+            if let Some(receiver) = project_build.map_or(Ok(None), |build|
+                build.concrete_indexed_tree_receiver(key, &specialization.substitutions))?
+            {
+                if receiver.function().signature != specialization.function.signature
+                    || concrete_runtime_writers.contains_key(&specialization.name)
+                { return Err("concrete indexed tree receiver conflicts with its exact reserved signature".into()); }
+                concrete_tree_receivers.insert(specialization.name.clone(), receiver);
             }
         }
     }
@@ -1958,6 +1967,18 @@ fn emit_project_llvm<'a>(
                 true, Some(writer.plan()), None, &context, &builder, &functions,
                 &call_targets, &signatures, &runtime_array_results, &dynamic_owner_outputs,
                 writer.function(), writer.cfg(), Some(&nodes), &initializer_symbols,
+                source_module, &modules, &globals, &names, &names.scopes[ordered_positions[ordinal]],
+                name, &module, &all_structs, &layouts, target_layout, Default::default(),
+            )?;
+            continue;
+        }
+        if let Some(receiver) = concrete_tree_receivers.get(name) {
+            let nodes = receiver.nodes()?;
+            let ownership = receiver.plan().projected_tree.clone().ok_or("concrete indexed tree receipt missing")?;
+            emit_project_function(
+                true, Some(receiver.plan()), Some(ownership), &context, &builder, &functions,
+                &call_targets, &signatures, &runtime_array_results, &dynamic_owner_outputs,
+                receiver.function(), receiver.cfg(), Some(&nodes), &initializer_symbols,
                 source_module, &modules, &globals, &names, &names.scopes[ordered_positions[ordinal]],
                 name, &module, &all_structs, &layouts, target_layout, Default::default(),
             )?;

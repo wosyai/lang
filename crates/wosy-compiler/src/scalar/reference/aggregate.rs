@@ -6356,6 +6356,7 @@ struct IndexedTreeCallableCensus {
     declaration_escapes: BTreeSet<(usize, usize)>,
     exact_external_uses: BTreeSet<BodyKey>,
     consumers: BTreeMap<BodyKey, Vec<CheckedBackingUse>>,
+    instantiated_initializers: BTreeMap<BodyKey, Vec<Vec<ScalarType>>>,
 }
 
 impl IndexedTreeCallableCensus {
@@ -6406,8 +6407,10 @@ impl IndexedTreeCallableCensus {
                             census.exact_external_uses.insert(selected(origin, concrete).0);
                         }
                     }
-                    ModuleInitializationCallTarget::Generic { declaration, .. } => {
-                        census.declaration_escapes.extend(identity(&declaration.source, declaration.range));
+                    ModuleInitializationCallTarget::Generic { declaration, type_arguments } => {
+                        if let Some((module, item)) = identity(&declaration.source, declaration.range) {
+                            census.instantiated_initializers.entry((module, item, None)).or_default().push(type_arguments.clone());
+                        }
                     }
                     _ => {}
                 }
@@ -10694,6 +10697,9 @@ pub(in crate::scalar) struct PrivateRuntimeReadPlans {
     bodies: BTreeMap<BodyKey, PrivateRuntimeReadPlan>,
     pub(in crate::scalar) projected: BTreeMap<BodyKey, crate::scalar::control::ClosedProjectedOwner>,
     pub(in crate::scalar) generic_writers: BTreeMap<BodyKey, Vec<Vec<ScalarType>>>,
+    // These requests defer a template's receiver obligations to each real
+    // chosen instance. They are never used to emit or authorize a template.
+    pub(in crate::scalar) generic_tree_receivers: BTreeMap<BodyKey, Vec<Vec<ScalarType>>>,
 }
 
 #[derive(Default)]
@@ -11837,6 +11843,9 @@ impl ProjectReferenceResults {
             {
                 if body.proof_points.deferred_indexed_owner_releases.is_empty()
                     && body.proof_points.deferred_indexed_owner_accesses.is_empty() { continue; }
+                // A real instantiated body re-derives all local obligations.
+                // The template does not claim a layout, origin or release.
+                if plans.generic_tree_receivers.contains_key(&(module, item, arm)) { continue; }
                 let closed = plans.projected.get(&(module, item, arm));
                 for &(point, whole) in &body.proof_points.deferred_indexed_owner_releases {
                     if !closed.is_some_and(|closed| if whole { closed.indexed_root_release_points.contains(&point) }
@@ -11955,6 +11964,41 @@ impl ProjectReferenceResults {
         }
         let uses = IndexedTreeCallableCensus::collect(&reservations, &module_at, &declarations,
             calls.modules.iter().filter_map(|module| Some(&module.as_ref().ok()?.initialization)))?;
+        let generic_arguments = |site @ (module, item, arm): BodyKey| -> Option<Vec<Vec<ScalarType>>> {
+            let ScalarItem::Function(declaration) = project.modules.get(module)?.items.get(item)? else { return None; };
+            if arm.is_some() || declaration.generic_parameters.is_empty() || !declaration.overload_arms.is_empty()
+                || uses.declaration_escapes.contains(&(module, item)) || uses.exact_external_uses.contains(&site)
+            { return None; }
+            let mut selected = uses.instantiated_initializers.get(&site).cloned().unwrap_or_default();
+            let calls = uses.consumers.get(&site).into_iter().flatten();
+            for call in calls {
+                if reservations.bodies.get(&call.body) != Some(&true) { return None; }
+                let cfg = self.reference_cfg(call.body.0, call.body.1, call.body.2)?;
+                let actual = cfg.primary_call_point(call.occurrence)?;
+                let CfgPointKind::Call { output: 0, expression: ScalarExpression::Call { type_arguments, .. },
+                    target: ResolvedCallTarget::ModuleCallable { concrete: ConcreteCallSelection::Declaration, .. }, .. } =
+                    &cfg.points.get(actual.0)?.kind else { return None; };
+                if target_body(&declarations, cfg, actual)? != site { return None; }
+                let consumer = module_at(call.body.0)?.calls.function_body(call.body.1, call.body.2)?;
+                let signature = consumer.checked_call_signatures.get(&call.occurrence)?;
+                let substitutions = declaration.generic_parameters.iter().zip(type_arguments)
+                    .map(|(formal, actual)| (formal.name.clone(), actual.ty.clone())).collect();
+                let ScalarType::Callable { parameters, outputs } = crate::scalar::substitute_type(&declaration.signature, &substitutions)
+                    else { return None; };
+                if !signature.parameters.iter().map(scalar_type_identity).eq(parameters.iter().map(scalar_type_identity))
+                    || !signature.outputs.outputs.iter().map(|output| scalar_type_identity(&output.ty))
+                        .eq(outputs.outputs.iter().map(|output| scalar_type_identity(&output.ty)))
+                { return None; }
+                selected.push(type_arguments.iter().map(|arg| arg.ty.clone()).collect());
+            }
+            if selected.is_empty() || selected.iter().any(|args| args.len() != declaration.generic_parameters.len()) {
+                return None;
+            }
+            let mut variants = HashSet::new();
+            selected.retain(|args| variants.insert(args.iter().map(scalar_type_identity).collect::<Vec<_>>()));
+            Some(selected)
+        };
+        let mut generic_sites = BTreeMap::new();
         let mut reverse = BTreeMap::<BodyKey, BTreeMap<usize, BodyKey>>::new();
         let mut edges = BTreeMap::<BodyKey, BTreeSet<BodyKey>>::new();
         let mut forward_edges = BTreeMap::<BodyKey, BTreeSet<BodyKey>>::new();
@@ -11971,7 +12015,9 @@ impl ProjectReferenceResults {
                     forward_edges.entry(site.body).or_default().insert(producer);
                     continue;
                 }
-                if !site.closed || site.body == producer || producers.contains_key(&site.body) {
+                let generic = !site.closed
+                    && generic_sites.entry(site.body).or_insert_with(|| generic_arguments(site.body)).is_some();
+                if (!site.closed && !generic) || site.body == producer || producers.contains_key(&site.body) {
                     invalid.insert(producer);
                 }
                 if reverse.entry(site.body).or_default().insert(site.occurrence.0, producer).is_some() {
@@ -11986,6 +12032,7 @@ impl ProjectReferenceResults {
         let mut handoff_uses = BTreeMap::new();
         let mut targets_to_callers = BTreeMap::<BodyKey, BTreeSet<BodyKey>>::new();
         for &site @ (module, item, arm) in reverse.keys() {
+            if generic_sites.get(&site).is_some_and(Option::is_some) { continue; }
             let input = module_at(module)?;
             let sites = input.calls.function_body(item, arm)?;
             let mut outputs = sites.structure.blocks.get(sites.structure.root.0)?.final_outputs();
@@ -12031,7 +12078,10 @@ impl ProjectReferenceResults {
                 || formal_targets.iter().any(|target| receivers.contains(target) || producers.contains_key(target)
                     || plans.projected.contains_key(target))
             { continue; }
-            let body_plans = receivers.iter().map(|&site @ (module, item, arm)| {
+            let exact_generics = receivers.iter().filter_map(|site|
+                Some((*site, generic_sites.get(site)?.as_ref()?.clone()))).collect::<BTreeMap<_, _>>();
+            let body_plans = receivers.iter().filter(|site| !exact_generics.contains_key(site))
+                .map(|&site @ (module, item, arm)| {
                 let input = module_at(module)?;
                 let sites = input.calls.function_body(item, arm)?;
                 if !sites.declared_unsafe_calls.is_empty() || !sites.structure.module_storage_uses.is_empty()
@@ -12069,6 +12119,7 @@ impl ProjectReferenceResults {
                 plans.projected.extend(cohort.into_iter().map(|member| (member, producers[&member].clone())));
                 plans.projected.extend(body_plans);
                 plans.projected.extend(formal_plans);
+                plans.generic_tree_receivers.extend(exact_generics);
             }
         }
         Some(())
