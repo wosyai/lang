@@ -222,7 +222,7 @@ pub(super) struct ScalarInferenceBuilder<'a> {
     in_module_initialization: bool,
     private_runtime_write_formal: Option<String>,
     nominate_local_runtime_write: bool,
-    nominate_anonymous_mutable_projection: bool,
+    nominate_private_mutable_projection: bool,
     nominate_generic_copy_row_write: bool,
     suppress_checked_occurrences: bool,
     anonymous_element_sites: HashSet<*const ScalarExpression>,
@@ -238,7 +238,7 @@ impl<'a> ScalarInferenceBuilder<'a> {
             in_module_initialization: false,
             private_runtime_write_formal: None,
             nominate_local_runtime_write: false,
-            nominate_anonymous_mutable_projection: false,
+            nominate_private_mutable_projection: false,
             nominate_generic_copy_row_write: false,
             suppress_checked_occurrences: true,
             anonymous_element_sites: HashSet::new(),
@@ -538,16 +538,16 @@ impl<'a> ScalarInferenceBuilder<'a> {
         }
     }
 
-    pub(super) fn nominates_anonymous_mutable_projection(&self) -> bool {
-        self.nominate_anonymous_mutable_projection
+    pub(super) fn nominates_private_mutable_projection(&self) -> bool {
+        self.nominate_private_mutable_projection
     }
 
     pub(super) fn set_validation_root(&mut self, item: &ScalarItem) {
         self.in_module_initialization =
             matches!(item, ScalarItem::Binding(_) | ScalarItem::Executable(_));
-        self.nominate_anonymous_mutable_projection = !self.suppress_checked_occurrences
-            && matches!(item, ScalarItem::Function(function) if function.name.is_empty()
-                && super::anonymous_callable::inline_checked_signature(&function.signature));
+        self.nominate_private_mutable_projection = !self.suppress_checked_occurrences
+            && matches!(item, ScalarItem::Function(function)
+                if super::reference::aggregate::private_mutable_projected_return_candidate(function));
         self.nominate_local_runtime_write = !self.suppress_checked_occurrences
             && matches!(item, ScalarItem::Function(function)
                 if function.overload_arms.is_empty() && function.generic_parameters.is_empty());

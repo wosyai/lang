@@ -3551,7 +3551,7 @@ pub(crate) struct ClosedBody {
     pub(crate) projected_checked_return: Option<crate::scalar::control::ClosedProjectedOwner>,
     pub(crate) projected_checked_receivers: BTreeMap<usize, CheckedProjectedReceiver>,
     pub(crate) inline_checked_receivers: BTreeSet<usize>,
-    pub(crate) inline_checked_mutable_receivers: BTreeSet<usize>,
+    pub(crate) projected_checked_mutable_receivers: BTreeSet<usize>,
     pub(crate) inline_checked_discards: BTreeMap<usize, bool>,
     pub(crate) inline_checked_immediate_reads: BTreeMap<usize, (usize, bool)>,
     pub(crate) inline_checked_exits: BTreeMap<usize, Vec<usize>>,
@@ -3730,7 +3730,7 @@ impl ClosedAggregates {
                         return Err("inline checked result changed its caller receipt".into());
                     }
                     if mode == ScalarReferenceMutability::Mutable {
-                        plan.inline_checked_mutable_receivers.insert(ordinal);
+                        plan.projected_checked_mutable_receivers.insert(ordinal);
                     }
                     if receipt.0.0 != caller.sites.structure.root.0 {
                         plan.inline_checked_exits.entry(receipt.0.0).or_default().push(ordinal);
@@ -6590,6 +6590,19 @@ fn closed_checked_projected_forward(
         }
     }
     fresh.then_some(())
+}
+
+// This is only a typing nomination. Named producers cannot change
+// their private ABI until the complete typed consumer census is closed.
+pub(in crate::scalar) fn private_mutable_projected_return_candidate(function: &ScalarFunction) -> bool {
+    if function.body.unsafe_context || !function.generic_parameters.is_empty()
+        || !function.overload_arms.is_empty()
+        || !(function.name.is_empty() || crate::scalar::typecheck::is_module_private_name(&function.name))
+    { return false; }
+    matches!(&function.signature, ScalarType::Callable { parameters, outputs }
+        if parameters.iter().all(ordinary_value) && matches!(outputs.outputs.as_slice(), [output]
+            if matches!(&output.ty, ScalarType::CheckedReference { mutability: ScalarReferenceMutability::Mutable, inner }
+                if ordinary_value(inner))))
 }
 
 pub(in crate::scalar) type CheckedProjectedReceiver = ((usize, usize), bool);
@@ -9668,6 +9681,10 @@ fn closed_aggregates<'a>(
             let mut dependent_routes = BTreeMap::<BodyKey, Vec<usize>>::new();
             'projected: for (&producer, plan) in projected_checked_returns {
                 if result.bodies.contains_key(&producer) { continue; }
+                let Some(declaration) = module_at(producer.0).and_then(|row| row.calls.function_body(producer.1, producer.2))
+                    else { continue; };
+                let [output] = declaration.boundary.root_outputs.as_slice() else { continue; };
+                let ScalarType::CheckedReference { mutability: mode, .. } = output.ty else { continue; };
                 let mut pending = vec![producer];
                 let mut visited = BTreeSet::from([producer]);
                 let mut wrappers = BTreeMap::<BodyKey, BTreeSet<usize>>::new();
@@ -9690,15 +9707,17 @@ fn closed_aggregates<'a>(
                         let Some((facts, cfg)) = result_at(site.body, function) else { continue 'projected; };
                         let caller = Body { facts, cfg, sites: body_sites, source: input.source,
                             is_monomorphic: true, supports_input_result: false };
-                        if let Some(receive) = closed_checked_projected_receiver(
-                            &caller, site.occurrence, current, &declarations,
-                        ) {
+                        let found = caller.cfg.primary_call_point(site.occurrence);
+                        let receive = found.filter(|&point| target_body(&declarations, caller.cfg, point) == Some(current))
+                            .and_then(|point| exact_checked_projected_receiver_uses(&caller, site.occurrence, point, None, None, mode))
+                            .map(|(position, _)| position);
+                        if let Some(receive) = receive {
                             if plan.checked_indexed_alternatives.as_ref().is_some_and(|choice| !choice.nulls.is_empty())
                                 && !receive.1
                             { continue 'projected; }
                             receivers.push((site.body, site.occurrence.0, receive));
-                        } else if crate::scalar::typecheck::is_module_private_name(&function.name)
-                            && !function.body.unsafe_context
+                        } else if mode == ScalarReferenceMutability::Shared
+                            && crate::scalar::typecheck::is_module_private_name(&function.name) && !function.body.unsafe_context
                             && !result.bodies.contains_key(&site.body)
                             && current != site.body
                             && (closed_checked_projected_forward(&caller, site.occurrence, current, &declarations).is_some()
@@ -9720,7 +9739,7 @@ fn closed_aggregates<'a>(
                     let claims = wrapper_claims.entry(wrapper).or_default();
                     for &call in calls { *claims.entry(call).or_default() += 1; }
                 }
-                routes.push(Some((producer, plan, wrappers, receivers)));
+                routes.push(Some((producer, plan, wrappers, receivers, mode)));
             }
             // Each conditional wrapper has one ABI only if all its typed
             // final alternatives are sealed. Removing a partially known
@@ -9734,7 +9753,7 @@ fn closed_aggregates<'a>(
                 .filter_map(|(wrapper, claims)| (!complete(wrapper, claims)).then_some(*wrapper)).collect();
             while let Some(wrapper) = unsealed.pop() {
                 for index in dependent_routes.remove(&wrapper).into_iter().flatten() {
-                    let Some((_, _, lost, _)) = routes[index].take() else { continue; };
+                    let Some((_, _, lost, _, _)) = routes[index].take() else { continue; };
                     for (dependent, calls) in lost {
                         let claims = wrapper_claims.get_mut(&dependent).expect("indexed wrapper claims");
                         for call in calls {
@@ -9746,7 +9765,7 @@ fn closed_aggregates<'a>(
                     }
                 }
             }
-            for (producer, plan, wrappers, receivers) in routes.into_iter().flatten() {
+            for (producer, plan, wrappers, receivers, mode) in routes.into_iter().flatten() {
                 result.bodies.entry(producer).or_default().projected_checked_return = Some(plan.clone());
                 for (wrapper, _) in wrappers {
                     // One representative reserves the private output slot;
@@ -9755,7 +9774,9 @@ fn closed_aggregates<'a>(
                         wrapper_claims[&wrapper].first_key_value().map(|(&call, _)| call);
                 }
                 for (caller, call, receive) in receivers {
-                    result.bodies.entry(caller).or_default().projected_checked_receivers.insert(call, receive);
+                    let body = result.bodies.entry(caller).or_default();
+                    body.projected_checked_receivers.insert(call, receive);
+                    if mode == ScalarReferenceMutability::Mutable { body.projected_checked_mutable_receivers.insert(call); }
                 }
             }
         }
@@ -13818,9 +13839,8 @@ impl ProjectReferenceResults {
                 let [returned] = outputs.outputs.as_slice() else { continue; };
                 let array = arm.is_none() && matches!(returned.ty, ScalarType::RuntimeArray { .. })
                     && parameters.as_slice() == [ScalarType::U64];
-                let checked = matches!(&returned.ty, ScalarType::CheckedReference {
-                    mutability: ScalarReferenceMutability::Shared, inner,
-                } if ordinary_value(inner)) && parameters.iter().all(ordinary_value);
+                let checked = matches!(&returned.ty, ScalarType::CheckedReference { inner, .. }
+                    if ordinary_value(inner)) && parameters.iter().all(ordinary_value);
                 if !array && !checked { continue; }
                 let Some(sites) = calls.modules.get(module).and_then(|sites| sites.as_ref().ok())
                     .and_then(|sites| sites.function_body(item, arm)) else { continue; };
@@ -13834,8 +13854,8 @@ impl ProjectReferenceResults {
                     let plan = if let Some((_, _, _, field)) = query.checked_returned_backing(output.expression) {
                         crate::scalar::static_calls::projected_fields(project, field)
                             .and_then(|lanes| query.closed_checked_returned_owner(&lanes, output.expression))
-                    } else if let ScalarType::CheckedReference { inner, .. } = &returned.ty {
-                        query.closed_indexed_checked_alternatives(project, output.expression, inner)
+                    } else if let ScalarType::CheckedReference { inner, mutability } = &returned.ty {
+                        query.closed_indexed_checked_alternatives_for_mode(project, output.expression, inner, *mutability)
                     } else { None };
                     if let Some(plan) = plan { projected_checked_returns.insert(key, plan); }
                 } else {

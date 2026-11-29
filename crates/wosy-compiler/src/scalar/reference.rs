@@ -447,7 +447,7 @@ pub(super) struct ReferenceFlowBuilder<'a> {
     checked_scalar_storage: BTreeSet<ReferenceBindingId>,
     checked_result_origins: BTreeSet<ReferenceOriginId>,
     projected_root_result_candidates: HashSet<OccurrenceOrdinal>,
-    anonymous_projected_result: bool,
+    private_mutable_projected_result: bool,
     inline_exclusive_holders: Option<HashMap<ReferenceBindingId, CfgPointId>>,
     proof_points: CallablePointFacts,
     short_circuit_presence: Option<(OccurrenceOrdinal, ReferenceBindingId, bool)>,
@@ -611,8 +611,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
             independent_checked_query: aggregate::checked_scalar_output(&call_sites.boundary.root_outputs),
             checked_scalar_storage: BTreeSet::new(),
             checked_result_origins: BTreeSet::new(),
-            projected_root_result_candidates: call_sites.projected_root_result_candidates(function.name.is_empty()),
-            anonymous_projected_result: function.name.is_empty(),
+            projected_root_result_candidates: call_sites.projected_root_result_candidates(aggregate::private_mutable_projected_return_candidate(function)),
+            private_mutable_projected_result: aggregate::private_mutable_projected_return_candidate(function),
             inline_exclusive_holders: None,
             short_circuit_presence: None,
             proof_points: CallablePointFacts {
@@ -3798,7 +3798,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         scope,
                         BTreeSet::from([id]),
                     );
-                    if parent_id.is_none() && (*mutability == ScalarReferenceMutability::Shared || self.anonymous_projected_result)
+                    if parent_id.is_none() && (*mutability == ScalarReferenceMutability::Shared || self.private_mutable_projected_result)
                         && self.projected_root_result_candidates.contains(&ordinal)
                     {
                         self.record_projected_array_access(borrow, place_ordinal, None);
@@ -15905,11 +15905,11 @@ impl FunctionCallSites {
     // Enrollment is not authorization: use only actual final-output positions
     // of the root and of its own value-producing conditionals. The typed CFG
     // later checks real origin equality and exactly one reached terminal.
-    fn projected_root_result_candidates(&self, anonymous: bool) -> HashSet<OccurrenceOrdinal> {
+    fn projected_root_result_candidates(&self, typed_mutable: bool) -> HashSet<OccurrenceOrdinal> {
         let mut result = HashSet::new();
         let root_ty = matches!(self.boundary.root_outputs.as_slice(), [slot] if matches!(slot.ty,
             ScalarType::CheckedReference { mutability, .. }
-                if mutability == ScalarReferenceMutability::Shared || anonymous));
+                if mutability == ScalarReferenceMutability::Shared || typed_mutable));
         if !root_ty { return result; }
         let one_result = |block: BlockOrdinal| {
             let mut values = self.structure.blocks.get(block.0)?.final_outputs();

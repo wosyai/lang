@@ -2341,7 +2341,7 @@ pub(super) fn capture_projected_checked_receiver(
             || matches!(binding.value, ScalarExpression::IndexedInvoke { .. }) && aggregate.plan.inline_checked_receivers.contains(&call))
         || !matches!(binding.declared_type, ScalarType::CheckedReference { mutability, .. }
             if (mutability == crate::scalar::ScalarReferenceMutability::Mutable)
-                == aggregate.plan.inline_checked_mutable_receivers.contains(&call))
+                == aggregate.plan.projected_checked_mutable_receivers.contains(&call))
     { return Err("checked projected backing receiver changed its lexical binding".into()); }
     let backing = aggregate.projected_checked_pending.remove(&call).ok_or("missing checked projected backing")?;
     if aggregate.projected_checked_live.insert(call, (backing, *optional)).is_some() {
