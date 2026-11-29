@@ -1300,10 +1300,13 @@ impl<'a> ProjectedExtents<'a> {
             }
             if let Some(moved) = moves.get(&point.id) {
                 for &(source, key, detached) in moved {
+                    let carrier_root = live.carried.get(&source).copied();
+                    let root = carrier_root.unwrap_or_else(|| root_of(&live.aliases, source.0));
+                    let indexed_transfer = carrier_root.is_some() || matches!(detached, Vacancy::IndexedMove);
                     if live.loans.contains_key(&source)
-                        || (live.children.contains_key(root_of(&live.aliases, source.0)) && !matches!(detached, Vacancy::IndexedMove))
-                        || (matches!(detached, Vacancy::IndexedMove) && live.indexed_loans.iter().any(|issue|
-                            root_of(&live.aliases, &indexed_loans.borrows[&indexed_loans.issuances[issue]].owner) == root_of(&live.aliases, source.0)))
+                        || (live.children.contains_key(root) && !indexed_transfer)
+                        || (indexed_transfer && live.indexed_loans.iter().any(|issue|
+                            root_of(&live.aliases, &indexed_loans.borrows[&indexed_loans.issuances[issue]].owner) == root))
                         || !live.owners.remove(&source) || !live.pending.insert((point.id, key))
                         || match detached {
                             Vacancy::Unchanged | Vacancy::IndexedMove => false,
@@ -1370,11 +1373,18 @@ impl<'a> ProjectedExtents<'a> {
                         let retire = live.owners.contains(&lane);
                         if self.facts.indexed_carrier_roots.contains_key(&((*owner).clone(), (*field).clone())) {
                             let (checked_lane, nominal) = self.facts.indexed_carrier_installs.get(&point.id)?;
-                            if source_field.is_some() || &checked_lane.0 != *owner || &checked_lane.1 != *field
-                                || nominal != self.indexed_root(source)
-                            { return None; }
-                            let incoming = live.aliases.remove(source).unwrap_or(nominal);
-                            live.standalone.remove(source);
+                            if &checked_lane.0 != *owner || &checked_lane.1 != *field { return None; }
+                            let incoming = if let Some(from_field) = source_field {
+                                let from = (*source, Some(*from_field));
+                                if from == lane || live.vacant.get(&from) != Some(&None)
+                                    || self.facts.indexed_carrier_roots.get(&((*source).clone(), (*from_field).clone())) != Some(nominal)
+                                { return None; }
+                                live.carried.remove(&from)?
+                            } else {
+                                if nominal != self.indexed_root(source) { return None; }
+                                live.standalone.remove(source);
+                                live.aliases.remove(source).unwrap_or(nominal)
+                            };
                             if retire {
                                 let old = live.carried.remove(&lane)?;
                                 if old == incoming || live.indexed_loans.iter().any(|issue|
@@ -1387,7 +1397,7 @@ impl<'a> ProjectedExtents<'a> {
                                 if carrier_flow.replacement.insert(point.id, (old.clone(), inventory)).is_some() { return None; }
                             } else {
                                 let previous = live.vacant.get(&lane).copied().flatten()?;
-                                if previous != *source {
+                                if source_field.is_some() || previous != *source {
                                     if !live.owners.contains(&(previous, None))
                                         || root_of(&live.aliases, previous) == incoming
                                         || live.standalone.insert(previous, field).is_some()

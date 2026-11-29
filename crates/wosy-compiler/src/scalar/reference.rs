@@ -4147,11 +4147,22 @@ impl<'a> ReferenceFlowBuilder<'a> {
             let lane = (target.binding.clone(), field.clone());
             if *rhs_point != rhs || !self.proof_points.indexed_carrier_roots.contains_key(&lane) { return None; }
             let read = self.cfg.points.get(rhs.0)?;
-            let CfgPointKind::Read { binding: source } = &read.kind else { return None; };
             let [moved] = read.successors.as_slice() else { return None; };
             let CfgPointKind::Move { owner, place, ty: ScalarType::RuntimeArray { .. } } =
                 &self.cfg.points.get(moved.0)?.kind else { return None; };
-            if owner != source || place.binding != *source || !place.projections.is_empty() { return None; }
+            if owner != &place.binding { return None; }
+            let source = match &read.kind {
+                CfgPointKind::Read { binding } if binding == owner && place.projections.is_empty() => binding,
+                CfgPointKind::ReadPlace { candidates, pointer_point: None, .. } => {
+                    let [source] = candidates.as_slice() else { return None; };
+                    let [ReferencePlaceProjection::Field(ScalarFieldReference::Resolved(field))] =
+                        source.projections.as_slice() else { return None; };
+                    if source != place { return None; }
+                    let root = self.proof_points.indexed_carrier_roots.get(&(source.binding.clone(), field.clone()))?;
+                    return Some((lane, root.clone()));
+                }
+                _ => return None,
+            };
             let moves = &self.proof_points.indexed_owner_moves;
             let root = moves.get(source).map(|receipt| &receipt.root)
                 .or_else(|| self.proof_points.indexed_detached_roots.get(source)).unwrap_or(source);

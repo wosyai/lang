@@ -23550,11 +23550,21 @@ run(true,3,5,7,6);
             Err(failure) => failure.into_ordered_diagnostics(),
         };
         assert!(diagnostics.iter().any(|error| error.code == "B0003"), "{diagnostics:?}");
+        let moved_between_carriers = replaced.replace("lifted.storage = next; lifted.stamp = index; lifted.stamp",
+            "Carrier stage = { .storage = next; .stamp = index; }; lifted.storage = stage.storage; lifted.stamp = stage.stamp; lifted.stamp");
+        let stale_source = moved_between_carriers.replace("lifted.stamp = stage.stamp; lifted.stamp",
+            "Row[] reused = stage.storage; *(u64[]) stale = &reused[0].child; lifted.stamp = stage.stamp; (*stale)[lifted.stamp]");
+        let diagnostics = match prepare(&stale_source) {
+            Ok(prepared) => analyze_scalar_build(&prepared).diagnostics().to_vec(),
+            Err(failure) => failure.into_ordered_diagnostics(),
+        };
+        assert!(diagnostics.iter().any(|error| error.code == "B0003"), "{diagnostics:?}");
         for (candidate, fixture) in [(text, "indexed-carrier-move"),
             (composed.as_str(), "indexed-carrier-composed"), (retained.as_str(), "indexed-carrier-retained"),
             (reattached.as_str(), "indexed-carrier-reattached"), (replaced.as_str(), "indexed-carrier-replaced"),
             (replaced_and_read.as_str(), "indexed-carrier-replaced-detached"),
-            (filled_with_other.as_str(), "indexed-carrier-replaced-vacant")] {
+            (filled_with_other.as_str(), "indexed-carrier-replaced-vacant"),
+            (moved_between_carriers.as_str(), "indexed-carrier-replaced-transfer")] {
             let prepared = prepare(candidate).unwrap_or_else(|failure| panic!("{:?}", failure.into_ordered_diagnostics()));
             let build = analyze_scalar_build(&prepared);
             assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
