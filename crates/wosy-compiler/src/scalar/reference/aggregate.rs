@@ -3675,7 +3675,7 @@ pub(crate) struct ClosedAggregates {
 
 impl ClosedAggregates {
     pub(in crate::scalar) fn install_generic_projected_receivers(
-        &mut self, receipts: &[(BodyKey, usize, CheckedProjectedReceiver, ScalarReferenceMutability)], relays: &BTreeMap<BodyKey, usize>,
+        &mut self, receipts: &[CheckedGenericReceiver], relays: &BTreeMap<BodyKey, usize>,
         reservations: &AggregateReservations,
     ) -> Result<(), String> {
         for (&body, &ordinal) in relays {
@@ -3684,17 +3684,16 @@ impl ClosedAggregates {
                     .is_some_and(|prior| prior != ordinal)
             { return Err("generic checked result lost its exact forwarding occurrence".into()); }
         }
-        for &(body, ordinal, receipt, mode) in receipts {
+        for &(body, ordinal, use_, root, mode) in receipts {
             if reservations.bodies.get(&body) != Some(&true) {
                 return Err("generic checked result lacks an exact caller reservation".into());
             }
             let plan = self.bodies.entry(body).or_default();
-            if let Some(previous) = plan.projected_checked_receivers.insert(ordinal, receipt) {
-                if previous != receipt || plan.projected_checked_mutable_receivers.contains(&ordinal)
-                    != (mode == ScalarReferenceMutability::Mutable)
-                { return Err("generic checked result lost its exact caller receipt".into()); }
-            }
-            if mode == ScalarReferenceMutability::Mutable { plan.projected_checked_mutable_receivers.insert(ordinal); }
+            if plan.projected_checked_receivers.contains_key(&ordinal)
+                || plan.projected_checked_discards.contains_key(&ordinal)
+                || plan.projected_checked_immediate_reads.contains_key(&ordinal)
+            { return Err("duplicate generic checked caller occurrence".into()); }
+            install_closed_projected_use(plan, ordinal, use_, root, mode);
         }
         Ok(())
     }
@@ -6618,23 +6617,33 @@ pub(in crate::scalar) fn private_mutable_projected_return_candidate(function: &S
 pub(in crate::scalar) type CheckedProjectedReceiver = ((usize, usize), bool);
 
 #[derive(Clone, Copy)]
-enum ProjectedCheckedUse {
+pub(in crate::scalar) enum ProjectedCheckedUse {
     Binding(CheckedProjectedReceiver),
     Discard(bool),
     ImmediateRead(usize, bool),
 }
 impl ProjectedCheckedUse {
-    fn optional(self) -> bool {
+    pub(in crate::scalar) fn optional(self) -> bool {
         match self {
             Self::Binding((_, optional)) | Self::Discard(optional) | Self::ImmediateRead(_, optional) => optional,
         }
     }
+    pub(in crate::scalar) fn with_optional(self, optional: bool) -> Self {
+        match self {
+            Self::Binding((binding, _)) => Self::Binding((binding, optional)),
+            Self::Discard(_) => Self::Discard(optional),
+            Self::ImmediateRead(place, _) => Self::ImmediateRead(place, optional),
+        }
+    }
+
 }
 
+pub(in crate::scalar) type CheckedGenericReceiver =
+    (BodyKey, usize, ProjectedCheckedUse, usize, ScalarReferenceMutability);
 pub(in crate::scalar) struct CheckedProjectedGenericCohort {
     pub(in crate::scalar) mode: ScalarReferenceMutability,
     pub(in crate::scalar) instances: Vec<Vec<ScalarType>>,
-    pub(in crate::scalar) receivers: Vec<(BodyKey, usize, CheckedProjectedReceiver, usize)>,
+    pub(in crate::scalar) receivers: Vec<(BodyKey, usize, ProjectedCheckedUse, usize, usize)>,
     pub(in crate::scalar) relays: BTreeMap<BodyKey, usize>,
 }
 
@@ -6645,6 +6654,47 @@ fn checked_projected_receiver_uses(
     let call = caller.cfg.primary_call_point(occurrence)?;
     if target_body(declarations, caller.cfg, call)? != producer { return None; }
     exact_checked_projected_receiver_uses(caller, occurrence, call, None, None, false, ScalarReferenceMutability::Shared)
+}
+
+// Store the exact caller action once. Moving/copying its checked scalar
+// never substitutes a different physical allocation or a later exit.
+fn install_closed_projected_use(
+    body: &mut ClosedBody, ordinal: usize, used: ProjectedCheckedUse, root: usize, mode: ScalarReferenceMutability,
+) {
+    match used {
+        ProjectedCheckedUse::Binding(receipt) => {
+            body.projected_checked_receivers.insert(ordinal, receipt);
+            if receipt.0.0 != root {
+                body.projected_checked_exits.entry(receipt.0.0).or_default().insert(receipt.0.1, ordinal);
+            }
+            if mode == ScalarReferenceMutability::Mutable { body.projected_checked_mutable_receivers.insert(ordinal); }
+        }
+        ProjectedCheckedUse::Discard(optional) => { body.projected_checked_discards.insert(ordinal, optional); }
+        ProjectedCheckedUse::ImmediateRead(place, optional) => {
+            body.projected_checked_immediate_reads.insert(ordinal, (place, optional));
+        }
+    }
+}
+
+fn classify_closed_projected_use<'a>(
+    caller: &Body<'a>, occurrence: OccurrenceOrdinal, call: CfgPointId,
+    index: Option<&CheckedReceiverUseIndex>,
+    aliases: &std::cell::OnceCell<CheckedReceiverAliasRows<'a>>,
+    mode: ScalarReferenceMutability,
+) -> Option<ProjectedCheckedUse> {
+    exact_checked_projected_receiver_uses(caller, occurrence, call, index, Some(aliases), true, mode)
+        .map(|(position, _)| ProjectedCheckedUse::Binding(position))
+        .or_else(|| checked_projected_result_discard(caller, occurrence, call, index, mode)
+            .map(ProjectedCheckedUse::Discard))
+        .or_else(|| checked_projected_immediate_read(caller, occurrence, call, index, mode)
+            .map(|(place, optional)| ProjectedCheckedUse::ImmediateRead(place, optional)))
+}
+
+fn selected_receiver_index(caller: &Body<'_>) -> Option<CheckedReceiverUseIndex> {
+    CheckedReceiverUseIndex::build(caller, caller.sites.call_occurrences.iter()
+        .map(|entry| entry.ordinal).filter(|&ordinal| caller.cfg.primary_call_point(ordinal)
+            .and_then(|call| caller.cfg.points.get(call.0))
+            .is_some_and(|point| point.possible_origins.is_some())))
 }
 
 struct CheckedReceiverUseIndex {
@@ -9746,19 +9796,10 @@ fn closed_aggregates<'a>(
                         let use_point = found.filter(|&point| target_body(&declarations, caller.cfg, point) == Some(current))
                             .and_then(|point| {
                                 let index = if body_sites.call_occurrences.len() > 1 {
-                                    receiver_indices.entry(site.body).or_insert_with(||
-                                        CheckedReceiverUseIndex::build(&caller, body_sites.call_occurrences.iter()
-                                            .map(|entry| entry.ordinal).filter(|&ordinal| caller.cfg.primary_call_point(ordinal)
-                                                .and_then(|call| caller.cfg.points.get(call.0))
-                                                .is_some_and(|point| point.possible_origins.is_some())))).as_ref()
+                                    receiver_indices.entry(site.body).or_insert_with(|| selected_receiver_index(&caller)).as_ref()
                                 } else { None };
                                 let aliases = receiver_aliases.entry(site.body).or_insert_with(std::cell::OnceCell::new);
-                                exact_checked_projected_receiver_uses(&caller, site.occurrence, point, index, Some(aliases), true, mode)
-                                    .map(|(position, _)| ProjectedCheckedUse::Binding(position))
-                                    .or_else(|| checked_projected_result_discard(&caller, site.occurrence, point, index, mode)
-                                        .map(ProjectedCheckedUse::Discard))
-                                    .or_else(|| checked_projected_immediate_read(&caller, site.occurrence, point, index, mode)
-                                        .map(|(place, optional)| ProjectedCheckedUse::ImmediateRead(place, optional)))
+                                classify_closed_projected_use(&caller, site.occurrence, point, index, aliases, mode)
                             });
                         if let Some(receive) = use_point {
                             if plan.checked_indexed_alternatives.as_ref().is_some_and(|choice| !choice.nulls.is_empty())
@@ -9829,17 +9870,7 @@ fn closed_aggregates<'a>(
                 }
                 for (caller, call, receive, root) in receivers {
                     let body = result.bodies.entry(caller).or_default();
-                    match receive {
-                        ProjectedCheckedUse::Binding(receipt) => {
-                            body.projected_checked_receivers.insert(call, receipt);
-                            if receipt.0.0 != root {
-                                body.projected_checked_exits.entry(receipt.0.0).or_default().insert(receipt.0.1, call);
-                            }
-                            if mode == ScalarReferenceMutability::Mutable { body.projected_checked_mutable_receivers.insert(call); }
-                        }
-                        ProjectedCheckedUse::Discard(optional) => { body.projected_checked_discards.insert(call, optional); }
-                        ProjectedCheckedUse::ImmediateRead(place, optional) => { body.projected_checked_immediate_reads.insert(call, (place, optional)); }
-                    }
+                    install_closed_projected_use(body, call, receive, root, mode);
                 }
             }
         }
@@ -12553,6 +12584,8 @@ impl ProjectReferenceResults {
         }
         let uses = IndexedTreeCallableCensus::collect(&reservations, &module_at, &declarations,
             calls.modules.iter().filter_map(|module| Some(&module.as_ref().ok()?.initialization)))?;
+        let mut receiver_indices = BTreeMap::new();
+        let mut receiver_aliases = BTreeMap::new();
         Some(candidates.into_iter().filter_map(|(key, mode)| {
             // Initializers don't yet have this lexical checked owner
             // transport. Do not hide any selected use or alter its ABI.
@@ -12582,10 +12615,12 @@ impl ProjectReferenceResults {
                     source: input.source, is_monomorphic: true, supports_input_result: false };
                 let primary = caller.cfg.primary_call_point(call.occurrence)?;
                 if target_body(&declarations, caller.cfg, primary) != Some(target) { return None; }
-                if let Some((receipt, _)) = exact_checked_projected_receiver_uses(
-                    &caller, call.occurrence, primary, None, None, false, mode)
-                {
-                    receivers.push((call.body, call.occurrence.0, receipt, variant));
+                let index = if sites.call_occurrences.len() > 1 {
+                    receiver_indices.entry(call.body).or_insert_with(|| selected_receiver_index(&caller)).as_ref()
+                } else { None };
+                let aliases = receiver_aliases.entry(call.body).or_insert_with(std::cell::OnceCell::new);
+                if let Some(receipt) = classify_closed_projected_use(&caller, call.occurrence, primary, index, aliases, mode) {
+                    receivers.push((call.body, call.occurrence.0, receipt, sites.structure.root.0, variant));
                     continue;
                 }
                 let ScalarItem::Function(function) = input.items.get(call.body.1)? else { return None; };

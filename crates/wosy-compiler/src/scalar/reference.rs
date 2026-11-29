@@ -4892,8 +4892,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
 
     fn exact_prepared_checked_read(&self, operand: &ScalarExpression, ordinal: OccurrenceOrdinal) -> bool {
         if self.call_sites.local_checked_result_families.contains_key(&ordinal.0) { return true; }
-        let ScalarExpression::Call { name, type_arguments, .. } = operand else { return false; };
-        if !type_arguments.is_empty() || !super::typecheck::is_module_private_name(name) { return false; }
+        let ScalarExpression::Call { name, .. } = operand else { return false; };
+        if !super::typecheck::is_module_private_name(name) { return false; }
         if !matches!(self.call_target(operand, ordinal), Ok(ResolvedCallTarget::ModuleCallable {
             concrete: ConcreteCallSelection::Declaration, ..
         })) { return false; }

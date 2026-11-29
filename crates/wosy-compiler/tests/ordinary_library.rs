@@ -4650,6 +4650,54 @@ define i64 @wosy_checked_projected_observe16(i64 %count, i64 %index) {{
     }
 }
 
+#[test]
+fn checked_projected_reference_seals_actual_generic_unbound_and_nested_uses() {
+    let text = include_str!("fixtures/projected-owner-returned-indexed-reference.w")
+        .replace("*u64(u64,u64) _make = fn(count,index) {",
+            "generic T;\n*u64(u64,u64,T) _make = fn(count,index,tag) {\n    T exact = tag;\n    exact;")
+        .replace("*u64 result = _make(count,index);\n    if (result == null) { 0 } else { *result }",
+            "_make<u8>(count,index,7); u64 before = 0; if (count != 0) { *u64 early = _make<u16>(count+1,index,300); before = *early; }; *(_make<u8>(count+2,index,7)) + before");
+    let optional = text.replace("&root[0].tips[0].payload[index]",
+        "if (index == count) { null } else { &root[0].tips[0].payload[index] }");
+    let source = source("checked-generic-unbound-nested", "src/main.w");
+    for (nullable, text) in [(false, text.as_str()), (true, optional.as_str())] {
+        for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            let prepared = prepare_scalar_project_with_access(vec![(declarations(&source, &text), Vec::new())],
+                vec![source.clone()], ScalarPreparationInputs { target_layout },
+                Some(wosy_stdlib_source::CheckedAccessComponent::linked()))
+                .unwrap_or_else(|failure| panic!("{target_layout:?}: {:?}", failure.diagnostics));
+            let build = analyze_scalar_build(&prepared);
+            assert!(build.diagnostics().is_empty(), "{target_layout:?}: {:?}", build.diagnostics());
+            let ir = emit_scalar_build_project_llvm(&build).unwrap_or_else(|failure| panic!("{target_layout:?}: {failure}")).to_text();
+            let relevant = ir.lines().filter(|line| line.contains("checked_backing_call") && line.contains(" = call ")
+                || line.contains("call void @__wosy_core_free(ptr %checked_backing_base")).collect::<Vec<_>>();
+            assert_eq!(relevant.len(), 6, "{relevant:?}");
+            if !nullable {
+                assert!(relevant.chunks_exact(2).all(|pair| pair[0].contains(" = call ") && pair[1].contains("@__wosy_core_free")), "{relevant:?}");
+            }
+            assert_eq!(relevant.iter().filter(|line| line.contains("@__wosy_core_free")).count(), 3);
+            assert_eq!(ir.contains("checked_projected_present"), nullable, "exact optional owner retirement");
+            let context = Context::create();
+            let module = context.create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
+                ir.as_bytes(), "exact generic discarded, nested and immediate receivers")).unwrap();
+            module.verify().unwrap();
+            let observer = function_with_suffix(&module, "observe");
+            if let Some(dir) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
+                let layout = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+                let ir = ir.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
+                let adapter = format!(r#"
+define i64 @wosy_checked_projected_observe(i64 %count, i64 %index) {{
+    %result = call i64 @{observer}(i64 %count, i64 %index)
+    ret i64 %result
+}}
+    "#);
+                std::fs::write(std::path::PathBuf::from(dir).join(format!("{layout}-checked-generic-unbound-nested{}.ll", if nullable { "-null" } else { "" })),
+                    format!("{ir}{adapter}")).unwrap();
+            }
+        }
+    }
+}
+
 fn authored_inline_checked_table() -> String {
     include_str!("fixtures/projected-owner-inline-tree.w")
         .replace("Branch[](u64)", "*u64(u64)")

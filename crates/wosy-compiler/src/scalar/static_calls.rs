@@ -617,7 +617,7 @@ pub struct ScalarBuildValidation<'a> {
     concrete_tree_receivers: BTreeMap<reference::aggregate::BodyKey, Vec<(Vec<ScalarType>, CheckedConcreteBody)>>,
     concrete_tree_producers: BTreeMap<reference::aggregate::BodyKey, Vec<(Vec<ScalarType>, CheckedConcreteBody)>>,
     concrete_checked_producers: BTreeMap<reference::aggregate::BodyKey, HashMap<Vec<ScalarTypeIdentity>, CheckedConcreteBody>>,
-    generic_checked_receivers: Vec<(reference::aggregate::BodyKey, usize, reference::aggregate::CheckedProjectedReceiver, super::ScalarReferenceMutability)>,
+    generic_checked_receivers: Vec<reference::aggregate::CheckedGenericReceiver>,
     generic_checked_relays: BTreeMap<reference::aggregate::BodyKey, usize>,
     diagnostics: Vec<Diagnostic>,
 }
@@ -1300,9 +1300,9 @@ fn analyze_scalar_build_mode(
                     .is_some_and(|choice| !choice.nulls.is_empty()));
                 Some((arguments.iter().map(scalar_type_identity).collect::<Vec<_>>(), concrete))
             }).collect::<Option<HashMap<_, _>>>() else { continue; };
-            let Some(receivers) = cohort.receivers.into_iter().map(|(body, call, (binding, candidate), variant)| {
+            let Some(receivers) = cohort.receivers.into_iter().map(|(body, call, used, root, variant)| {
                 let optional = *optional.get(variant)?;
-                (!optional || candidate).then_some((body, call, (binding, optional), cohort.mode))
+                (!optional || used.optional()).then_some((body, call, used.with_optional(optional), root, cohort.mode))
             }).collect::<Option<Vec<_>>>() else { continue; };
             if cohort.relays.iter().any(|(body, ordinal)| validation.generic_checked_relays.get(body)
                 .is_some_and(|prior| prior != ordinal))
