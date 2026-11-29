@@ -29963,6 +29963,61 @@ unit(u8) parent = fn(a) {
         for name in ["publish_actuators","upload_actuators","advance_fixed"] {
             assert!(!owner.independent_entries().contains(&entry(name)));
         }
+
+        // This explicitly executes only the existing Wosy getter against
+        // controlled provider rows. It never dispatches the JS import or
+        // uses these rows as a claim about an actual host invocation.
+        let getter = entry("scenery_motion");
+        assert!(owner.independent_entries().contains(&getter));
+        let body = calls.function_body(getter.0, getter.1, None).unwrap();
+        assert!(body.assignments.is_empty() && body.callable_escapes.is_empty());
+        assert!(body.call_occurrences.iter().all(|call| matches!(
+            body.resolved_call_site(call.ordinal).map(|site| &site.target),
+            Some(ResolvedCallTarget::Core(super::super::CoreOperationId::IntExtend)),
+        )));
+        let binding = |name: &str| project.modules[module].items.iter().find_map(|item| match item {
+            ScalarItem::Binding(value) if value.name == name =>
+                Some((wosy_syntax::SourceSpan::new(source.clone(),value.name_span),&value.declared_type)),
+            _ => None,
+        }).unwrap();
+        let (first,first_ty) = binding("motion_first");
+        let (size,size_ty) = binding("motion_size");
+        let (base,base_ty) = binding("motion_base");
+        let (partial,partial_ty) = binding("room_partial");
+        let visits = vec![InitializationVisit::Completed; project.modules.len()];
+        let mut dispatch = stateful_provider::Dispatch::default();
+        let ind = |value: i32| ObservedExactValue::Integer(ScalarType::I32,value.into());
+        for epoch in [0i32,100] {
+            let mut row = super::super::checker_flow::ProjectedStorage::default();
+            for (decl, ty, multiplier) in [(&first,first_ty,3),(&size,size_ty,6),(&base,base_ty,9)] {
+                let cells: Vec<BigInt> = (0..5).map(|i| BigInt::from(epoch+multiplier*(i+1))).collect();
+                row.observe_array((*decl).clone(),ty,cells.iter());
+                assert!(row.has_observed_flat_array(decl),"exact typed test array must be present");
+            }
+            row.observe_scalar(partial.clone(),partial_ty,&(epoch+2).into());
+            let original = row.clone();
+            for (field, expected, expected_read) in (0..5).flat_map(|id| [
+                (2*id, 8*(epoch+3*(id+1)), Some((&first,id as u64))),
+                (2*id+1, 8*(epoch+6*(id+1)), Some((&size,id as u64))),
+                (11+id, epoch+9*(id+1), Some((&base,id as u64))),
+            ]).chain([(10,epoch+2,None)]) {
+                let reads=std::cell::RefCell::new(Vec::new());
+                let (value, _, _, failure) = stateful_provider::run(
+                    project,calls,getter,vec![ind(field)],&mut row,false,&mut dispatch,&HashMap::new(),
+                    &visits,false,&std::cell::Cell::new(false),
+                    |storage,cell,ty| {
+                        reads.borrow_mut().push((cell.declaration.clone(),*cell.indices.first()?));
+                        storage.observed_flat_integer(cell,ty)
+                            .map(|value|(ObservedExactValue::Integer(ty.clone(),value.clone()),1))
+                    },|_,_,_|None,
+                ).unwrap_or_else(||panic!("original getter field {field}, row {epoch}"));
+                assert_eq!(value,Some(ind(expected)));
+                assert!(failure.is_none() && dispatch.take_stop().is_none());
+                assert_eq!(reads.into_inner(),expected_read.iter().map(|(decl,idx)|((**decl).clone(),*idx)).collect::<Vec<_>>());
+                assert_eq!(row,original,"scenery getter must not mutate the modeled row");
+            }
+        }
+
         // Ingress exists, but no known calling row covers the whole package.
         // The same actual callee still refuses an independent finite history
         // before a provider transaction/host evaluation is attempted.
