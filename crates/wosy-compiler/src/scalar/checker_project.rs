@@ -26800,6 +26800,79 @@ i32(i32) transform=fn(x) { x };
     }
 
 
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    fn declared_dispatch_observes_fresh_guarded_mutable_scalar_without_granting_other_callback() {
+        use super::super::checker_flow::ProjectedStorage;
+        let app=source("src/main.w","declared-wrapper-guarded-mutable-input");
+        let text=r#"%%start
+            unit(i32) render = fn(value) {
+                core.require(value >= 6 && value <= 9,
+                    {.stdout="";.stderr="render range";.code=81;.files=[];});
+            };
+            unit(i32) unrelated = fn(value) {
+                core.require(value >= 6 && value <= 9,
+                    {.stdout="";.stderr="other range";.code=82;.files=[];});
+            };
+            unit(i32) authorized = fn(input) {
+                i32 live=input;
+                live=live+1;
+                if(live>=6 && live<=9) { render(live); };
+            };
+        %%end"#;
+        let selection=std::collections::BTreeMap::from([("browser_entry".into(),"authorized".into())]);
+        let configured=prepare_loaded_scalar_ordered_local_proof_contexts(
+            vec![(declarations(&app,text),Vec::new())],[],vec![app.clone()],
+            ScalarPreparationInputs {target_layout:ScalarTargetLayout::WASM32},
+            ScalarCheckerScope::CurrentPackage,Vec::new(),
+        ).unwrap().with_declared_wasm_dispatch(&app,&selection).unwrap();
+        let PreparedConfiguredCheck::Plain { owner,.. }=&configured.owner else {panic!("declared ordinary scope");};
+        let (project,calls)=owner.parts();
+        let callable=|name:&str| (0,project.modules[0].items.iter().position(|item|
+            matches!(item,ScalarItem::Function(f) if f.name==name)).unwrap());
+        let root=callable("authorized");
+        let sibling=callable("unrelated");
+        assert_eq!(owner.independent_entries(),HashSet::from([root]));
+        assert!(owner.may_enter_independently(root));
+        assert!(!owner.may_enter_independently(sibling));
+        let span=|start:usize| {
+            let end=start+text[start..].find(");").unwrap()+1;
+            wosy_syntax::SourceSpan::new(app.clone(),ByteSpan::new(start as u32,end as u32))
+        };
+        let first=text.find("core.require(").unwrap();
+        let second=text[first+1..].find("core.require(").unwrap()+first+1;
+        let primary=span(first);
+        let negative=span(second);
+        let mut state=ProjectedStorage::default();
+        let before=state.clone();
+        let dispatch=RefCell::new(stateful_provider::Dispatch::default());
+        stateful_provider::take_requirement_results();
+        let expected=|ordinal,value| match ordinal {
+            0 => vec![(primary.clone(),value)], _=>vec![(negative.clone(),value)],
+        };
+        let run=|target,input,state:&mut ProjectedStorage| {
+            stateful_provider::run(project,calls,target,vec![ObservedExactValue::Integer(ScalarType::I32,BigInt::from(input))],
+                state,true,&mut dispatch.borrow_mut(),&HashMap::new(),&[InitializationVisit::Completed],
+                false,&std::cell::Cell::new(false),|_,_,_|None,|_,_,_|None)
+        };
+        for (input,checked) in [(5,true),(8,true),(4,false),(9,false)] {
+            let (_,trace,_,failure)=run(root,input,&mut state).expect("actual authored wrapper body");
+            assert!(failure.is_none() && dispatch.borrow_mut().take_stop().is_none());
+            assert_eq!(stateful_provider::take_requirement_results(),if checked {expected(0,true)} else {Vec::new()});
+            let trace=trace.unwrap();
+            assert_eq!(trace.verified_requirements.as_ref().map_or(0,|proof|proof.spans().count()),usize::from(checked));
+            assert_eq!(state,before);
+        }
+        assert!(run(sibling,5,&mut state).is_none());
+        let Some(stateful_provider::ProviderStop::RefutedRow {directive,verified_prefix,..})=dispatch.borrow_mut().take_stop()
+            else {panic!("the unrelated original callback has no incoming guard proof");};
+        assert_eq!(directive,negative);
+        assert_eq!(verified_prefix.spans().count(),0);
+        assert_eq!(stateful_provider::take_requirement_results(),expected(1,false));
+        assert_eq!(state,before);
+    }
+
     #[cfg(feature = "internal-checker")]
     #[test]
     fn declared_dispatch_authenticates_identity_not_equal_signature_or_opaque_neighbors() {
