@@ -5569,6 +5569,90 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %selector) {{
 }
 
 #[test]
+fn checked_projected_mixed_return_uses_both_actual_named_generic_instances_and_inline_backing() {
+    let text = authored_inline_checked_table()
+        .replace("u64(u64,u64) observe = fn(count,selector)", "*u64(u64,u64) _choose = fn(count,selector)")
+        .replace("    *u64(u64) selected = slots[selector];\n    *u64 chosen = selected(count);\n    if (chosen == null) { 0 } else { *chosen }",
+            r#"    if (selector == 0) { slots[0](count) } else { if (selector == 1) {
+        _generic<u8>(count+1,7)
+    } else {
+        _generic<u16>(count+2,300)
+    } }"#)
+        .replace("%%end", r#"
+generic T;
+*u64(u64,T) _generic = fn(count,tag) {
+    T exact = tag;
+    exact;
+    Branch[count+1] root;
+    Leaf[count+2] leaves;
+    u64[] selected = [second_factory; count+1];
+    u64[] sibling = [first_factory; count+3];
+    leaves[0].payload = selected;
+    leaves[1].payload = sibling;
+    root[0].tips = leaves;
+    &root[0].tips[0].payload[1]
+};
+u64(u64,u64) observe = fn(count,selector) { *u64 result = _choose(count,selector); if (result == null) { 0 } else { *result } };
+%%end"#);
+    let absent_named_late = text.replace("    &root[0].tips[0].payload[1]\n};\nu64(u64,u64) observe",
+        "    if (count == 1) { null } else { &root[0].tips[0].payload[1] }\n};\nu64(u64,u64) observe");
+    let absent_named = text.replace("    exact;\n    Branch", "    exact;\n    if (count == 1) { null } else {\n    Branch")
+        .replace("    &root[0].tips[0].payload[1]\n};\nu64(u64,u64) observe",
+            "    &root[0].tips[0].payload[1]\n    }\n};\nu64(u64,u64) observe");
+    let absent_inline = nullable_inline_checked_table(&text);
+    assert_ne!(text, absent_named);
+    assert_ne!(text, absent_inline);
+    let source = source("checked-anonymous-result-mixed-generic-instances", "src/main.w");
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepare = |text: &str| prepare_scalar_project_with_access(vec![(declarations(&source, text), Vec::new())],
+            vec![source.clone()], ScalarPreparationInputs { target_layout }, Some(wosy_stdlib_source::CheckedAccessComponent::linked()));
+        for (kind, text) in [("", &text), ("-named-null", &absent_named),
+            ("-named-null-late", &absent_named_late), ("-inline-null", &absent_inline)] {
+            let prepared = prepare(text).unwrap_or_else(|failure| panic!("{target_layout:?}/{kind}: {:?}", failure.diagnostics));
+            let build = analyze_scalar_build(&prepared);
+            assert!(build.diagnostics().is_empty(), "{target_layout:?}/{kind}: {:?}", build.diagnostics());
+            let ir = emit_scalar_build_project_llvm(&build).unwrap_or_else(|failure| panic!("{target_layout:?}/{kind}: {failure}")).to_text();
+            let context = Context::create();
+            let module = context.create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
+                ir.as_bytes(), "two concrete generic receipts and one selected anonymous receipt")).unwrap();
+            module.verify().unwrap();
+            let caller = module.get_function(&function_with_suffix(&module, "_choose")).unwrap();
+            let mut selected = caller.get_basic_blocks().into_iter().flat_map(|block| block.get_instructions())
+                .filter(|row| row.get_name().is_some_and(|name| name.to_bytes().starts_with(b"checked_backing_call")))
+                .filter_map(|row| CallSiteValue::try_from(row).ok()?.get_called_fn_value());
+            let width = |callee: inkwell::values::FunctionValue<'_>| {
+                assert_eq!(callee.count_params(), 3);
+                assert!(callee.get_nth_param(2).unwrap().is_pointer_value());
+                callee.get_nth_param(1).unwrap().into_int_value().get_type().get_bit_width()
+            };
+            let mut widths = [width(selected.next().unwrap()), width(selected.next().unwrap())];
+            widths.sort();
+            assert_eq!(widths, [8, 16]);
+            assert!(selected.next().is_none());
+            assert_eq!(ir.lines().filter(|line| line.contains("call void @__wosy_core_free(ptr %checked_backing_base")).count(), 1);
+            if let Some(dir) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
+                let layout = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+                let observer = function_with_suffix(&module, "observe");
+                let ir = ir.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
+                let adapter = format!(r#"
+define i64 @wosy_checked_projected_observe(i64 %count, i64 %selector) {{
+    %result = call i64 @{observer}(i64 %count, i64 %selector)
+    ret i64 %result
+}}
+"#);
+                std::fs::write(std::path::PathBuf::from(dir).join(format!("{layout}-checked-anonymous-result-mixed-generic-instances{kind}.ll")),
+                    format!("{ir}{adapter}")).unwrap();
+            }
+        }
+        let public = text.replace("_choose", "choose");
+        let prepared = prepare(&public).unwrap_or_else(|failure| panic!("escaping mixed candidate must reach typed analysis: {:?}", failure.diagnostics));
+        let build = analyze_scalar_build(&prepared);
+        assert!(!build.diagnostics().is_empty() || emit_scalar_build_project_llvm(&build).is_err(),
+            "independently qualified generic receipts cannot authorize an escaping mixed wrapper");
+    }
+}
+
+#[test]
 fn checked_projected_reference_from_selected_anonymous_callable_keeps_its_actual_backing() {
     let text = authored_inline_checked_table();
     let nullable = nullable_inline_checked_table(&text);

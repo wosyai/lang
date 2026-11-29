@@ -3754,6 +3754,8 @@ impl ClosedAggregates {
         &mut self, project: &ScalarProject, calls: &ProjectCallSiteResults,
         tables: &crate::scalar::anonymous_callable::InlineCheckedCalls,
         references: &ProjectReferenceResults, reservations: &AggregateReservations,
+        generic_relays: &BTreeMap<BodyKey, BTreeSet<usize>>,
+        actual_concrete_checked: impl Fn(BodyKey, &[ScalarTypeIdentity]) -> bool,
     ) -> Result<(), String> {
         let module_at = |module: usize| {
             let row = project.modules.get(module)?;
@@ -3851,6 +3853,16 @@ impl ClosedAggregates {
                         let producer = target_body(declarations, caller.cfg, point)
                             .filter(|target| *target != body)
                             .ok_or("inline return changed its direct producer")?;
+                        if let CfgPointKind::Call { expression: ScalarExpression::Call { type_arguments, .. }, .. } =
+                            &caller.cfg.points[point.0].kind {
+                            if !type_arguments.is_empty() {
+                                let actual = type_arguments.iter().map(|argument| scalar_type_identity(&argument.ty)).collect::<Vec<_>>();
+                                if generic_relays.get(&body).is_none_or(|calls| !calls.contains(&branch))
+                                    || !actual_concrete_checked(producer, &actual)
+                                { return Err("mixed checked return has no exact committed instance at this call".into()); }
+                                continue;
+                            }
+                        }
                         // Close both directions: every selected named output
                         // must reach a physical original and every authorized
                         // ABI change must include all observed callers.
@@ -3983,16 +3995,20 @@ impl ClosedAggregates {
                         None => Some(declaration),
                     }.ok_or("missing exact enclosing inline callable arm")?;
                     if let Some(prior) = plan.checked_backing_wrapper {
-                        let tree = plan.projected_tree.as_ref()
-                            .ok_or("inline result overlaps a non-indexed checked backing wrapper")?;
                         let prior_calls = if plan.checked_backing_return_leaves.is_empty() {
                             BTreeSet::from([prior])
                         } else { plan.checked_backing_return_leaves.clone() };
-                        if tree.forwarded_checked != prior_calls
-                            || tree.forwarded_checked.iter().any(|call| !selected.contains(call) || uses.calls.contains_key(call)
-                                || !tree.tree_handoffs.contains_key(call))
-                            || selected.iter().any(|call| tree.tree_handoffs.contains_key(call) && !tree.forwarded_checked.contains(call))
-                        { return Err("mixed forward changed its exact prior owning handoff occurrences".into()); }
+                        if prior_calls.iter().any(|call| !selected.contains(call) || uses.calls.contains_key(call)) {
+                            return Err("mixed checked output changed a prior named forwarding occurrence".into());
+                        }
+                        if let Some(tree) = plan.projected_tree.as_ref() {
+                            if tree.forwarded_checked != prior_calls
+                                || tree.forwarded_checked.iter().any(|call| !tree.tree_handoffs.contains_key(call))
+                                || selected.iter().any(|call| tree.tree_handoffs.contains_key(call) && !tree.forwarded_checked.contains(call))
+                            { return Err("mixed forward changed its exact prior owning handoff occurrences".into()); }
+                        } else if generic_relays.get(&body) != Some(&prior_calls) {
+                            return Err("inline result overlaps an unverified named checked backing wrapper".into());
+                        }
                     }
                     if authored.body.unsafe_context
                         || !crate::scalar::typecheck::is_module_private_name(&declaration.name)
@@ -4101,10 +4117,12 @@ impl ClosedAggregates {
                 || plan.projected_checked_discards.contains_key(&ordinal)
                 || plan.projected_checked_immediate_reads.contains_key(&ordinal)
             {
-                if !same_projected_checked_use(plan, ordinal, use_, root, mode) {
+                if same_projected_checked_use(plan, ordinal, use_, root, mode) { continue; }
+                if !use_.optional() || !same_projected_checked_use(plan, ordinal, use_.with_optional(false), root, mode) {
                     return Err("duplicate ordinary receiver changed its exact generated cleanup action".into());
                 }
-                continue;
+                // The additional authored alternative can be absent even
+                // when the prior independent physical producer is not.
             }
             install_closed_projected_use(plan, ordinal, use_, root, mode);
         }
@@ -13111,6 +13129,7 @@ impl ProjectReferenceResults {
 
     pub(in crate::scalar) fn checked_projected_generic_cohorts(
         &self, project: &ScalarProject, calls: &ProjectCallSiteResults,
+        inline_calls: &crate::scalar::anonymous_callable::InlineCheckedCalls,
     ) -> Option<Vec<CheckedProjectedGenericCohort>> {
         let module_at = |module: usize| {
             let row = project.modules.get(module)?;
@@ -13253,7 +13272,16 @@ impl ProjectReferenceResults {
                 let relay = match relays.entry(call.body) {
                     std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::btree_map::Entry::Vacant(entry) => {
-                        let leaves = if call.body != target && closed_checked_projected_forward(&caller, call.occurrence, target, &declarations, mode, Some(project)).is_some() {
+                        let mixed = inline_calls.get(&call.body).and_then(|table| {
+                            let (mut selected, _) = exact_inline_conditional_return_leaves(
+                                &caller, call.body, table, project, self, &declarations, mode)?;
+                            let had_inline = selected.iter().any(|leaf| table.calls.contains_key(leaf));
+                            selected.retain(|leaf| !table.calls.contains_key(leaf));
+                            had_inline.then_some(selected)
+                        });
+                        let leaves = if let Some(mixed) = mixed {
+                            mixed
+                        } else if call.body != target && closed_checked_projected_forward(&caller, call.occurrence, target, &declarations, mode, Some(project)).is_some() {
                             BTreeSet::from([call.occurrence.0])
                         } else {
                             let exact = self.projected_array_extents(call.body.0, call.body.1, call.body.2)?;

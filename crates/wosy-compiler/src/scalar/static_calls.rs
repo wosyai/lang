@@ -635,7 +635,8 @@ impl<'a> ScalarBuildValidation<'a> {
         result.install_generic_projected_receivers(&self.generic_checked_receivers, &self.generic_checked_relays,
             &self.mixed_checked_producers, reservations)?;
         result.install_inline_checked_receivers(&self.prepared.project, &self.prepared.calls,
-            &self.prepared.inline_checked_calls, &self.results, reservations)?;
+            &self.prepared.inline_checked_calls, &self.results, reservations, &self.generic_checked_relays,
+            |body, actual| self.concrete_checked_producers.get(&body).is_some_and(|variants| variants.contains_key(actual)))?;
         Ok(result)
     }
 
@@ -1293,7 +1294,7 @@ fn analyze_scalar_build_mode(
         }
     }
     if projected_owners && prepared.checked_access.is_some() && validation.diagnostics.is_empty() {
-        let cohorts = validation.results.checked_projected_generic_cohorts(&prepared.project, &prepared.calls).unwrap_or_default();
+        let cohorts = validation.results.checked_projected_generic_cohorts(&prepared.project, &prepared.calls, &prepared.inline_checked_calls).unwrap_or_default();
         for cohort in cohorts {
             let mut optional_by_recipe: BTreeMap<_, Vec<_>> = cohort.ordinary_producers.iter().map(|(&key, plan)|
                 (key, vec![plan.checked_indexed_alternatives.as_ref().is_some_and(|choice| !choice.nulls.is_empty())])).collect();
