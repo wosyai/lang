@@ -4515,6 +4515,32 @@ fn checked_projected_reference_null_arm_keeps_all_originals_for_local_cleanup() 
 }
 
 #[test]
+fn checked_projected_reference_that_allocates_only_in_the_nonnull_arm() {
+    let source = include_str!("fixtures/projected-owner-returned-indexed-reference.w")
+        .replace("_make = fn(count,index) {
+", "_make = fn(count,index) {
+    if (index == count) { null } else {
+")
+        .replace("&root[0].tips[0].payload[index]
+", "&root[0].tips[0].payload[index]
+    }
+");
+    verify_indexed_checked_result_artifact(&source, false, "arm-local-null-");
+}
+
+#[test]
+fn checked_projected_reference_cleans_distinct_lexical_owner_trees_in_both_arms() {
+    let base = include_str!("fixtures/projected-owner-returned-indexed-reference.w");
+    let (head, body) = base.split_once("_make = fn(count,index) {\n").unwrap();
+    let (body, tail) = body.split_once("\n};\nu64(u64,u64) observe").unwrap();
+    let other = body.replace("selected = [factory;", "selected = [alternate_factory;");
+    let expanded = format!(
+        "{head}_make = fn(count,index) {{\n    if (index == 0) {{ {body} }} else {{ {other} }}\n}};\nu64(u64,u64) observe{tail}")
+        .replace("u64(u64) factory", "u64(u64) alternate_factory = fn(index) { index + 100 };\nu64(u64) factory");
+    verify_indexed_checked_result_artifact(&expanded, false, "arm-local-choices-");
+}
+
+#[test]
 fn checked_projected_reference_returns_an_interior_copy_row_field() {
     let source_text = include_str!("fixtures/projected-owner-returned-indexed-reference.w")
         .replace("struct Leaf { u64[] payload; }",
@@ -6549,11 +6575,15 @@ fn verify_indexed_checked_result_artifact(source_text: &str, branch: bool, artif
         let caller_name = function_with_suffix(&module, "observe");
         let caller = module.get_function(&caller_name).unwrap()
             .print_to_string().to_string();
-        assert_eq!(producer.matches("call ptr @__wosy_core_alloc(").count(), if branch { 5 } else { 4 }, "{producer}");
+        assert_eq!(producer.matches("call ptr @__wosy_core_alloc(").count(), if artifact == "arm-local-choices-" { 8 } else if branch { 5 } else { 4 }, "{producer}");
         assert_eq!(producer.matches("call void @__wosy_core_free(").count(),
-            if artifact.starts_with("direct-join-") { 4 } else { 3 }, "{producer}");
+            if artifact == "arm-local-choices-" { 6 } else if artifact.starts_with("direct-join-") { 4 } else { 3 }, "{producer}");
         assert_eq!(caller.matches("call void @__wosy_core_free(ptr %checked_backing_base)").count(), 1, "{caller}");
-        if artifact.starts_with("direct-join-null") {
+        if artifact.starts_with("arm-local-") {
+            assert!(!producer.contains("projected_array_pair"),
+                "an inventory retired wholly within its authored arm must not spill a cross-arm pointer/extent pair");
+        }
+        if artifact.contains("-null-") {
             assert!(caller.contains("icmp ne ptr %checked_backing_base, null"), "{caller}");
             let helper = function_with_suffix(&module, "check_non_null_address");
             assert!(caller.contains(&format!("call void @{helper}(")), "D-0033 must guard the checked dereference");

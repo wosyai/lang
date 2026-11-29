@@ -1637,10 +1637,13 @@ pub(super) fn release_root<'ctx>(
     let Some(nodes) = state.body_call_nodes else { return Ok(()); };
     let root_block = nodes.is_root_block(block);
     let received = !frame.plan.received_trees.is_empty() || !frame.plan.formal_trees.is_empty();
-    if !root_block && !received { return Ok(()); }
-    let local = nodes.block_ordinal(block).and_then(|block| frame.plan.received_block_releases.get(&block));
+    let local = nodes.block_ordinal(block).and_then(|block| if received {
+        frame.plan.received_block_releases.get(&block)
+    } else {
+        frame.plan.indexed_branch_releases.get(&block)
+    });
     if !root_block && local.is_none() { return Ok(()); }
-    let direct = if received { local.cloned().unwrap_or_default() } else {
+    let direct = if received || !root_block { local.cloned().unwrap_or_default() } else {
         frame.plan.indexed_plain_releases.iter().map(|(owner, element)| (owner.clone(), element.clone())).collect()
     };
     let mut frame = state.projected_owner.take().expect("projected root cleanup");

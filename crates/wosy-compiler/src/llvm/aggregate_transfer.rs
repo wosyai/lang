@@ -2829,7 +2829,8 @@ pub(super) fn holds_registered_return(state: &EmitState<'_, '_>, output: &Scalar
     let ordinal = state.body_call_nodes.and_then(|nodes| nodes.expression_ordinal(output));
     if aggregate.plan.projected_checked_return.as_ref().is_some_and(|plan|
         plan.returning.as_ref().is_some_and(|result| ordinal == Some(result.ordinal))
-            || plan.checked_indexed_alternatives.as_ref().is_some_and(|result| ordinal == Some(result.ordinal)))
+            || plan.checked_indexed_alternatives.as_ref().is_some_and(|result| ordinal.is_some_and(|ordinal|
+                result.ordinal == ordinal || result.addresses.contains(&ordinal) || result.nulls.contains(&ordinal))))
     {
         return true;
     }

@@ -117,6 +117,7 @@ pub(crate) struct CheckedIndexedAlternatives {
     output: CfgPointId,
     arms: BTreeMap<CfgPointId, EmittableIndexedCheckedResult>,
     pub(crate) places: BTreeMap<usize, CfgPointId>,
+    pub(crate) addresses: BTreeSet<usize>,
     pub(crate) nulls: BTreeSet<usize>,
 }
 
@@ -308,6 +309,7 @@ pub(crate) struct ClosedProjectedOwner {
     pub(crate) tree_handoff_inputs: BTreeSet<super::projected_tree::IndexedTreeInputKey>,
     pub(crate) conditional_handoff_inputs: BTreeMap<ReferenceBindingId, super::projected_tree::IndexedTreeInputKey>,
     pub(crate) received_block_releases: BTreeMap<usize, Vec<(ReferenceBindingId, ScalarType)>>,
+    pub(crate) indexed_branch_releases: BTreeMap<usize, Vec<(ReferenceBindingId, ScalarType)>>,
     pub(crate) recover_standard_origin: bool,
     pub(crate) indexed_plain_releases: BTreeMap<ReferenceBindingId, ScalarType>,
     pub(crate) detached_releases: BTreeMap<ProjectedFieldLane, ReferenceBindingId>,
@@ -1792,6 +1794,7 @@ impl<'a> ProjectedExtents<'a> {
     ) -> Option<CheckedIndexedAlternatives> {
         let mut arms = BTreeMap::new();
         let mut places = BTreeMap::new();
+        let mut addresses = BTreeSet::new();
         let mut nulls = BTreeSet::new();
         let output = self.authenticated_checked_return_leaves(ordinal, |point, origins| {
             if let Some(null) = self.facts.indexed_result_nulls.get(&point.id) {
@@ -1812,13 +1815,14 @@ impl<'a> ProjectedExtents<'a> {
             let indexed = self.indexed_checked_result(point.id)?;
             if &indexed.pointee != pointee || &indexed.backing.owner != owner || &indexed.backing.field != field
                 || indexed.backing.mode != crate::scalar::ScalarReferenceMutability::Shared
-                || places.insert(indexed.element_place, point.id).is_some() || arms.insert(point.id, indexed).is_some()
+                || places.insert(indexed.element_place, point.id).is_some() || !addresses.insert(receipt.address.0)
+                || arms.insert(point.id, indexed).is_some()
             { return None; }
             origins.insert(origin);
             Some(())
         })?;
         (!arms.is_empty() && (arms.len() > 1 || !nulls.is_empty()))
-            .then_some(CheckedIndexedAlternatives { ordinal: ordinal.0, output, arms, places, nulls })
+            .then_some(CheckedIndexedAlternatives { ordinal: ordinal.0, output, arms, places, addresses, nulls })
     }
 
     pub(in crate::scalar) fn closed_indexed_checked_alternatives(
@@ -2283,12 +2287,72 @@ impl<'a> ProjectedExtents<'a> {
             roots.push(Probe::Before(point, &access.owner, &[]));
             local_accesses.insert(point, &access.owner);
         }
+        // A local result arm can create an exclusively owned tree that
+        // does not exist in the other paths at all. Its exact lexical exit
+        // must close the remaining inventory before that arm joins.
+        let mut branch_endpoints = BTreeMap::new();
+        let mut indexed_branch_releases: BTreeMap<usize, Vec<(ReferenceBindingId, ScalarType)>> = BTreeMap::new();
+        let mut branch_roots = BTreeSet::new();
+        if checked_indexed_alternatives.is_some() {
+            let exits = self.facts.scope_exit_bindings.as_ref()?;
+            let mut named_endpoints = BTreeMap::new();
+            for (&end, leaving) in exits {
+                for owner in leaving.iter().filter(|owner| indexed_plain_releases.contains_key(*owner)) {
+                    if named_endpoints.insert(owner, end).is_some() { return None; }
+                }
+            }
+            for (&(block, _, _), definition) in &self.facts.definitions {
+                let bind = match *definition { BindingDefinition::Allocation { bind } | BindingDefinition::Initialized { bind, .. } => bind };
+                let point = self.cfg.points.get(bind.0)?;
+                let K::Bind { binding: owner } = &point.kind else { continue; };
+                if !indexed_plain_releases.contains_key(owner) { continue; }
+                let &end = named_endpoints.get(owner)?;
+                if end == exit { continue; }
+                let endpoint = self.cfg.points.get(end.0)?;
+                if end <= bind || endpoint.scope != point.scope || !matches!(endpoint.kind, K::ScopeExit)
+                    || branch_endpoints.insert(owner, end).is_some()
+                { return None; }
+                indexed_branch_releases.entry(block.0).or_default().push((owner.clone(), indexed_plain_releases.get(owner)?.clone()));
+                branch_roots.insert(owner.clone());
+            }
+        }
+        let mut indexed_branch_exits = BTreeMap::<CfgPointId, Vec<&ReferenceBindingId>>::new();
+        for (&owner, &end) in &branch_endpoints {
+            indexed_branch_exits.entry(end).or_default().push(owner);
+        }
+        let mut scoped_inventory = BTreeMap::new();
+        if !branch_endpoints.is_empty() {
+            let binding_scopes: BTreeMap<_, _> = self.cfg.points.iter().filter_map(|point| {
+                let K::Bind { binding } = &point.kind else { return None; };
+                Some((binding, point.scope))
+            }).collect();
+            let mut parents = BTreeMap::<_, Option<_>>::new();
+            let mut direct = BTreeMap::<_, BTreeSet<_>>::new();
+            for site in self.facts.indexed_owner_installs.values().filter(|receipt| receipt.populated_child) {
+                let parent = self.indexed_root(&site.owner);
+                let child = self.indexed_root(&site.child);
+                let candidate = parents.entry(child).or_insert(Some(parent));
+                if *candidate != Some(parent) { *candidate = None; }
+                direct.entry(parent).or_default().insert(child);
+            }
+            let mut work: Vec<_> = branch_endpoints.iter().map(|(&owner, &end)|
+                self.cfg.points.get(end.0).map(|point| (self.indexed_root(owner), point.scope)))
+                .collect::<Option<_>>()?;
+            while let Some((root, scope)) = work.pop() {
+                if scoped_inventory.insert(root, scope).is_some_and(|prior| prior != scope) { return None; }
+                for &child in direct.get(root).into_iter().flatten() {
+                    if parents.get(child) == Some(&Some(root)) && binding_scopes.get(child) == Some(&scope)
+                        && !scoped_inventory.contains_key(child)
+                    { work.push((child, scope)); }
+                }
+            }
+        }
         for owner in indexed_plain_releases.keys() {
             if let Some(output) = tree_output.as_ref().filter(|output| &output.owner == owner) {
                 roots.push(Probe::Before(output.read, owner, &[]));
                 transfers.insert(output.moved);
             } else {
-                roots.push(Probe::Before(exit, owner, &[]));
+                roots.push(Probe::Before(branch_endpoints.get(owner).copied().unwrap_or(exit), owner, &[]));
             }
         }
         if tree_output.as_ref().is_some_and(|output| !transfers.contains(&output.moved)) { return None; }
@@ -2333,7 +2397,7 @@ impl<'a> ProjectedExtents<'a> {
         let mut carrier_flow = IndexedCarrierFlow::default();
         let (retirements, indexed_replacements, detached_releases, vacant_releases, conditional_children, branch_children,
             absent_join_points, explicit_roots, conditional_root_releases) = self.verify_closed_owner_flow(&transitions, exit, &releases, &indexed_plain_releases, &borrows, &indexed_loans, (&index_release_at, &indexed_releases),
-                (&root_release_at, &mut indexed_root_releases), returning.as_ref(), tree_output.as_ref(), checked_indexed_alternatives.as_ref(), &local_accesses, &mut carrier_flow)?;
+                (&root_release_at, &mut indexed_root_releases), returning.as_ref(), tree_output.as_ref(), checked_indexed_alternatives.as_ref(), &indexed_branch_exits, &branch_roots, &scoped_inventory, &local_accesses, &mut carrier_flow)?;
         // These are compile-time inventory keys for mutually exclusive
         // physical roots, never an authority to use a second lexical owner.
         let mut subtree_choices = BTreeMap::<ReferenceBindingId, ReferenceBindingId>::new();
@@ -2595,6 +2659,7 @@ impl<'a> ProjectedExtents<'a> {
             if indexed_plain_releases.insert(owner, lanes.get(&former)?.clone()).is_some() { return None; }
         }
         indexed_plain_releases.retain(|owner, _| !explicit_roots.contains(owner));
+        for owner in branch_roots { indexed_plain_releases.remove(&owner)?; }
         let returning_tree = if let Some(output) = tree_output {
             indexed_plain_releases.remove(&output.owner)?;
             Some((output.owner, output.ordinal, carrier_flow.returned_tree.take()?))
@@ -2604,7 +2669,7 @@ impl<'a> ProjectedExtents<'a> {
             indexed_root_release_points: root_release_at.into_keys().collect(), conditional_root_releases, conditional_children, branch_children, initially_absent_children, absent_child_joins,
             indexed_release_points: index_release_at.into_keys().collect(), indexed_borrows: indexed_loans.borrows,
             indexed_accesses: indexed_loans.reads, replacements, accesses, borrows,
-            elements: lanes.clone(), releases, returning, returning_tree, inline_tree_abi: None, forwarded_tree: None, forwarded_checked: BTreeSet::new(), checked_indexed_alternatives, received_trees: BTreeMap::new(), formal_trees: BTreeMap::new(), tree_handoffs: BTreeMap::new(), tree_handoff_inputs: BTreeSet::new(), conditional_handoff_inputs: BTreeMap::new(), received_block_releases: BTreeMap::new(), recover_standard_origin, indexed_plain_releases, detached_releases, vacant_releases })
+            elements: lanes.clone(), releases, returning, returning_tree, inline_tree_abi: None, forwarded_tree: None, forwarded_checked: BTreeSet::new(), checked_indexed_alternatives, received_trees: BTreeMap::new(), formal_trees: BTreeMap::new(), tree_handoffs: BTreeMap::new(), tree_handoff_inputs: BTreeSet::new(), conditional_handoff_inputs: BTreeMap::new(), received_block_releases: BTreeMap::new(), indexed_branch_releases, recover_standard_origin, indexed_plain_releases, detached_releases, vacant_releases })
     }
 
     fn verify_closed_owner_flow<'b>(
@@ -2618,6 +2683,9 @@ impl<'a> ProjectedExtents<'a> {
         returning: Option<&'b EmittableProjectedReturn>,
         tree_output: Option<&'b IndexedTreeOutput>,
         checked_indexed_alternatives: Option<&'b CheckedIndexedAlternatives>,
+        indexed_branch_exits: &'b BTreeMap<CfgPointId, Vec<&'b ReferenceBindingId>>,
+        branch_roots: &BTreeSet<ReferenceBindingId>,
+        scoped_inventory: &BTreeMap<&ReferenceBindingId, crate::scalar::ReferenceScopeId>,
         local_accesses: &BTreeMap<CfgPointId, &'b ReferenceBindingId>,
         carrier_flow: &mut IndexedCarrierFlow,
     ) -> Option<(BTreeMap<CfgPointId, bool>, BTreeMap<CfgPointId, IndexedChildPresence>, BTreeMap<ProjectedFieldLane, ReferenceBindingId>,
@@ -3112,7 +3180,10 @@ impl<'a> ProjectedExtents<'a> {
                         .any(|(_, &presence)| presence != IndexedChildPresence::Released),
                 };
                 if has_conflict { return None; }
-                if point.scope != crate::scalar::ReferenceScopeId(0) {
+                if point.scope != crate::scalar::ReferenceScopeId(0) && scoped_inventory.get(owner) != Some(&point.scope) {
+                    // Only stores that cross the owning scope's join need
+                    // a selected pair slot. Locally retired trees can use
+                    // the exact dominating allocation directly.
                     // Each reaching branch must carry this exact key.
                     // LLVM stores into one slot even when no prior install
                     // dominates both branches.
@@ -3152,22 +3223,38 @@ impl<'a> ProjectedExtents<'a> {
                 if !live.pending.is_empty()
                     || leaving.is_some_and(|leaving| live.loans.keys().any(|(owner, _)| leaving.contains(owner)))
                 { return None; }
+                let mut retirement = |owner: &ReferenceBindingId, rows: ChildRows<'b>| {
+                    for (field, indexes) in rows {
+                        for (index, presence) in indexes {
+                            let key = (owner.clone(), index.clone(), field.clone());
+                            for table in [&mut conditional_children, &mut branch_children] {
+                                if let Some(terminal) = table.get_mut(&key) {
+                                    *terminal = presence;
+                                }
+                            }
+                        }
+                    }
+                };
+                if let Some(owners) = indexed_branch_exits.get(&point.id) {
+                    let leaving = leaving?;
+                    for &owner in owners {
+                        let root = root_of(&live.aliases, owner);
+                        if !leaving.contains(owner) || !live.owners.remove(&(owner, None))
+                            || live.indexed_loans.iter().any(|issue| {
+                                let loan = &indexed_loans.borrows[&indexed_loans.issuances[issue]];
+                                root_of(&live.aliases, &loan.owner) == root
+                            })
+                        { return None; }
+                        for (root, rows) in drain(root, &mut live.children, &mut live.nested, &mut live.nested_owners)? {
+                            retirement(root, rows);
+                        }
+                        live.aliases.remove(owner);
+                    }
+                }
                 if point.id == release {
                     if (returning.is_some() || checked_indexed_alternatives.is_some()) && !live.transferred_result { return None; }
                     if !live.loans.is_empty() || !live.indexed_loans.is_empty() { return None; }
                     let leaving = leaving?;
-                    let mut retirement = |owner: &ReferenceBindingId, rows: ChildRows<'b>| {
-                        for (field, indexes) in rows {
-                            for (index, presence) in indexes {
-                                let key = (owner.clone(), index.clone(), field.clone());
-                                for table in [&mut conditional_children, &mut branch_children] {
-                                    if let Some(terminal) = table.get_mut(&key) {
-                                        *terminal = presence;
-                                    }
-                                }
-                            }
-                        }
-                    };
                     for (owner, former) in std::mem::take(&mut live.standalone) {
                         if !leaving.contains(owner) || !live.owners.remove(&(owner, None)) {
                             return None;
@@ -3179,6 +3266,7 @@ impl<'a> ProjectedExtents<'a> {
                         }
                     }
                     for owner in indexed_plain_releases.keys() {
+                        if branch_roots.contains(owner) { continue; }
                         if tree_output.is_some_and(|result| &result.owner == owner) { continue; }
                         if !leaving.contains(owner) { return None; }
                         let root = root_of(&live.aliases, owner);
