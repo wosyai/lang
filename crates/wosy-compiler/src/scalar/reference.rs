@@ -525,6 +525,7 @@ enum CheckedReadSource<'a> {
     PreparedMember {
         binding: &'a ReferenceBindingId,
         ty: &'a ScalarType,
+        ordinal: OccurrenceOrdinal,
     },
 }
 
@@ -3160,7 +3161,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             ));
                         }
                         let ty = self.checked_member_type(ordinal, span)?;
-                        Some((field, CheckedReadSource::PreparedMember { binding, ty }))
+                        Some((field, CheckedReadSource::PreparedMember { binding, ty, ordinal }))
                     }
                     Some(PreparedMemberIdentity::Other) => None,
                     None => match self
@@ -4225,6 +4226,20 @@ impl<'a> ReferenceFlowBuilder<'a> {
             (CfgPointKind::Assign { target, rhs_point, .. }, Some(rhs)) if *rhs_point == rhs => &target.place,
             _ => return,
         };
+        if let ScalarPlace::Field { base, field: ScalarFieldReference::Resolved(field), .. } = place {
+            let types = &self.call_sites.structure.checked_types;
+            let root = self.place_ordinal(OccurrenceParent::Place(ordinal), OccurrenceEdge::PlaceBase);
+            if let ScalarPlace::Name { span, .. } = base.as_ref() {
+                if let Ok(Some(PreparedPlaceRoot::Lexical(owner))) = self.prepared_place_root(root, *span) {
+                    if types.places.get(&ordinal).is_some_and(aggregate::ordinary_value)
+                        && matches!(types.places.get(&root), Some(ScalarType::Struct(id)) if id == &field.structure)
+                        && self.proof_points.indexed_carrier_roots.keys().any(|(carrier, _)| carrier == owner)
+                    {
+                        self.proof_points.carrier_scalar_members.insert(point, (owner.clone(), field.clone(), ordinal));
+                    }
+                }
+            }
+        }
         let ScalarPlace::Index { base, .. } = place else { return; };
         let base_ordinal = self.place_ordinal(OccurrenceParent::Place(ordinal), OccurrenceEdge::PlaceBase);
         let checked = &self.call_sites.structure.checked_types;
@@ -4479,6 +4494,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
             if matches!(place, ScalarPlace::Field { .. }) {
                 let canonical = self.proof_place(place, ordinal).into_owned();
                 self.record_runtime_array_field_site(point, ordinal, &canonical, None);
+                if pointer_point.is_none() && !self.proof_points.indexed_carrier_roots.is_empty() {
+                    self.record_projected_array_access(point, ordinal, None);
+                }
             } else if pointer_point.is_none() && matches!(place, ScalarPlace::Index { base, .. }
                 if matches!(base.as_ref(), ScalarPlace::Field { .. })
                     || ((!self.proof_points.detached_projected_arrays.is_empty()
@@ -4486,6 +4504,21 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         && matches!(base.as_ref(), ScalarPlace::Name { .. })))
             {
                 self.record_projected_array_access(point, ordinal, None);
+            }
+        }
+        if let CheckedReadSource::PreparedMember { binding, ty, ordinal } = source {
+            if self.capture_call_points && self.capture_projected_owners && pointer_point.is_none()
+                && aggregate::ordinary_value(ty)
+                && self.proof_points.indexed_carrier_roots.keys().any(|(carrier, _)| carrier == binding)
+            {
+                if let CfgPointKind::ReadPlace { place: ScalarPlace::Field {
+                    base, field: ScalarFieldReference::Resolved(field), ..
+                }, .. } = &self.cfg.points[point.0].kind
+                {
+                    if matches!(base.as_ref(), ScalarPlace::Name { .. }) {
+                        self.proof_points.carrier_scalar_members.insert(point, (binding.clone(), field.clone(), ordinal));
+                    }
+                }
             }
         }
         if checked_pointee && pointer_point.is_some() {
@@ -7520,6 +7553,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
             {
                 let canonical = self.proof_place(&target.place, slot.destination).into_owned();
                 self.record_runtime_array_field_site(install, slot.destination, &canonical, None);
+                if !self.proof_points.indexed_carrier_roots.is_empty() {
+                    self.record_projected_array_access(install, slot.destination, Some(rhs_point));
+                }
                 if let Some(value) = primary_array_producer {
                     self.record_indexed_owner_install(install, slot.destination, rhs_point, value);
                 }

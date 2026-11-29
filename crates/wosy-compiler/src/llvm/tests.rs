@@ -23518,12 +23518,18 @@ run(true,3,5,7,6);
         assert!(diagnostics.iter().any(|error| error.code == "B0003"), "{diagnostics:?}");
         let composed = text.replace("*(u64[]) view = &restored[0].child;",
             "Row[] ending = restored; *(u64[]) view = &ending[0].child;");
+        let retained = text.replace("struct Carrier { Row[] storage; }", "struct Carrier { Row[] storage; u64 stamp; }")
+            .replace(".storage = rows; };", ".storage = rows; .stamp = 11; };")
+            .replace("Row[] restored = lifted.storage;
+    *(u64[]) view = &restored[0].child;
+    (*view)[index]",
+                "lifted.stamp = index; lifted.stamp");
         for (candidate, fixture) in [(text, "indexed-carrier-move"),
-            (composed.as_str(), "indexed-carrier-composed")] {
+            (composed.as_str(), "indexed-carrier-composed"), (retained.as_str(), "indexed-carrier-retained")] {
             let prepared = prepare(candidate).unwrap_or_else(|failure| panic!("{:?}", failure.into_ordered_diagnostics()));
             let build = analyze_scalar_build(&prepared);
             assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
-            let ir = emit_scalar_build_project_llvm(&build).unwrap().to_text();
+            let ir = emit_scalar_build_project_llvm(&build).unwrap_or_else(|error| panic!("{fixture}: {error}")).to_text();
             let run = project_function_name(&source, "run");
             let caller = self_tail_test_body(&ir, "i64", &run);
             assert_eq!(caller.matches("call ptr @__wosy_core_alloc").count(), 3, "{caller}");

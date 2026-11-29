@@ -724,6 +724,23 @@ impl<'a> ProjectedExtents<'a> {
         if !matches!(self.cfg.points.get(exit.0)?.kind, K::ScopeExit) { return None; }
         let mut neutral = BTreeSet::new();
         if let Some((output, _)) = plain_scalar_tail { neutral.insert(output); }
+        let mut scalar_members = BTreeSet::new();
+        for (&point, (owner, field, ordinal)) in &self.facts.carrier_scalar_members {
+            if lanes.contains_key(field) { return None; }
+            let matches_place = |place: &ReferencePlaceId| place.binding == *owner
+                && matches!(place.projections.as_slice(), [ReferencePlaceProjection::Field(crate::scalar::ScalarFieldReference::Resolved(actual))]
+                    if actual == field);
+            let exact = match &self.cfg.points.get(point.0)?.kind {
+                K::ReadPlace { candidates, pointer_point: None, reads_origin: false, .. } =>
+                    matches!(candidates.as_slice(), [place] if matches_place(place)),
+                K::Assign { target, rhs_point, .. } => matches_place(target)
+                    && self.facts.installs.get(ordinal) == Some(&FrozenInstall { rhs: *rhs_point, install: point })
+                    && self.installed.get(&point).copied().flatten().map(|(_, rhs)| rhs) == Some(*rhs_point),
+                _ => false,
+            };
+            if !exact { return None; }
+            scalar_members.insert(point);
+        }
         let mut typed_effects = scalar_calls.clone();
         let mut accesses = HashMap::new();
         for &point in self.facts.projected_array_accesses.keys() {
@@ -1104,12 +1121,13 @@ impl<'a> ProjectedExtents<'a> {
                 K::Bind { binding } if owners.contains(binding) =>
                     if !installs.contains(&point.id) { return None; },
                 K::Assign { target, .. } if owners.contains(&target.binding) =>
-                    if !assign.contains(&point.id) && !self.facts.projected_array_accesses.contains_key(&point.id) {
+                    if !assign.contains(&point.id) && !self.facts.projected_array_accesses.contains_key(&point.id)
+                        && !scalar_members.contains(&point.id) {
                         return None;
                     },
                 K::ReadPlace { candidates, .. } if candidates.iter().any(|place| owners.contains(&place.binding)) =>
                     if !self.facts.projected_array_accesses.contains_key(&point.id)
-                        && !typed_effects.contains(&point.id)
+                        && !scalar_members.contains(&point.id) && !typed_effects.contains(&point.id)
                         && !point_of_exact_move(self.cfg, point.id).is_some_and(|moved| exact_detaches.contains(&moved))
                     { return None; },
                 K::ReturnOutput { .. } if returning.as_ref().is_some_and(|result| result.output == point.id) => {},
