@@ -1250,7 +1250,17 @@ pub(super) fn bind_tree_input<'ctx>(
             flags.insert(slot, entry_alloca(state, context.bool_type().into(), "tree_received_live_flag")?);
         }
     }
+    let root_live = if state.projected_owner.as_ref().is_some_and(|frame|
+        frame.plan.conditional_root_releases.contains(&input.owner))
+    {
+        let flag = entry_alloca(state, context.bool_type().into(), "tree_received_root_live")?;
+        set_indexed_live(context, state, flag, true)?;
+        Some(flag)
+    } else { None };
     let frame = state.projected_owner.as_mut().ok_or("missing indexed tree binding frame")?;
+    if root_live.is_some_and(|flag| frame.live_roots.insert(input.owner.clone(), flag).is_some()) {
+        return Err("duplicate conditional received tree owner".into());
+    }
     let backing = frame.pending_trees.remove(&call).ok_or("indexed tree binding lacks call receipt")?;
     let mut pairs = backing.into_iter();
     let IndexedTreeRecord { pair: root, .. } = pairs.next().ok_or("indexed tree binding lacks root descriptor")?;

@@ -4573,6 +4573,29 @@ fn indexed_tree_result_uses_only_the_exact_authored_overload_arm() {
     verify_entire_indexed_tree_result(&receiving_arm, "-overload-receiver");
 }
 
+#[test]
+fn received_indexed_tree_can_be_explicitly_retired_once_at_the_sealed_owner() {
+    let source_text = include_str!("fixtures/projected-owner-returned-indexed-tree.w")
+        .replace("Branch[] incoming = _build(count);", "Branch[] original = _build(count);\n    Branch[] incoming = original;")
+        .replace("(*first)[index] + (*second)[0]", r#"u64 result = (*first)[index] + (*second)[0];
+    unsafe { core.free(&incoming); };
+    result"#);
+    verify_entire_indexed_tree_result(&source_text, "-early");
+    let conditional = source_text
+        .replace("    u64 sibling_count = count + 3;\n    u64[] sibling = [factory; sibling_count];\n", "")
+        .replace("    leaves[1].payload = sibling;", r#"
+    if (count != 1) {
+        u64 sibling_count = count + 3;
+        u64[] sibling = [factory; sibling_count];
+        leaves[1].payload = sibling;
+    } else {};
+"#)
+        .replace("    *(u64[]) second = &incoming[0].tips[1].payload;\n", "")
+        .replace(" + (*second)[0]", "")
+        .replace("unsafe { core.free(&incoming); };", "if (index != 0) { unsafe { core.free(&incoming); }; } else {};");
+    verify_entire_indexed_tree_result(&conditional, "-early-conditional");
+}
+
 fn verify_entire_indexed_tree_result(source_text: &str, qualifier: &str) {
     let src = source("projected_indexed_tree_return", "src/main.w");
     for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
@@ -4633,7 +4656,7 @@ fn verify_entire_indexed_tree_result(source_text: &str, qualifier: &str) {
                 assert_eq!(calls[0].get_operand(2).unwrap().value(), function.get_last_param(), "{ir}");
             }
         }
-        assert_eq!(caller.matches("call void @__wosy_core_free(").count(), if qualifier == "-multi" { 8 } else { 4 }, "{caller}");
+        assert_eq!(caller.matches("call void @__wosy_core_free(").count(), if ["-multi", "-early-conditional"].contains(&qualifier) { 8 } else { 4 }, "{caller}");
         if let Some(dir) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
             let layout = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
             let llvm = llvm.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
@@ -4655,6 +4678,9 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %index) {{
                 "-sequential" => source_text.replace("    u64 prior = (*prior_view)[index];\n", "")
                     .replace("+ prior", "+ (*prior_view)[index]"),
                 "-move" => source_text.replacen("first = &final_owner", "first = &incoming", 1),
+                "-early" => source_text.replace("unsafe { core.free(&incoming); };",
+                    "unsafe { core.free(&incoming); core.free(&incoming); };"),
+                "-early-conditional" => source_text.replace(" else {};\n    result", " else {};\n    unsafe { core.free(&incoming); };\n    result"),
                 _ => source_text.replace("tips[1].payload", "tips[2].payload"),
             },
             source_text.replace("_build = ", "exported_build = ").replace("_build(", "exported_build("),

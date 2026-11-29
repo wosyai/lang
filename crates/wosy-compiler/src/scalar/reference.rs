@@ -4175,7 +4175,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
         arguments: &[ScalarExpression],
     ) -> Option<super::control::IndexedOwnerRootRelease> {
         if !self.capture_call_points || !self.capture_projected_owners
-            || self.proof_points.indexed_owner_installs.is_empty() { return None; }
+            || (self.proof_points.indexed_owner_installs.is_empty()
+                && self.proof_points.indexed_tree_call_receivers.is_empty()) { return None; }
         let [ScalarExpression::CheckedAddress { place: ScalarPlace::Name { .. }, mutability, .. }] = arguments
             else { return None; };
         let issued = self.cfg.points.get(address.0)?;
@@ -4185,7 +4186,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
         { return None; }
         let moves = &self.proof_points.indexed_owner_moves;
         let original = moves.get(&place.binding).map_or(&place.binding, |receipt| &receipt.root);
-        if !self.proof_points.indexed_populated_roots.contains(original) { return None; }
+        if !self.proof_points.indexed_populated_roots.contains(original)
+            && !self.proof_points.indexed_tree_call_receivers.contains_key(original)
+        { return None; }
         let address_ordinal = self.expression_ordinal(OccurrenceParent::Expression(call), OccurrenceEdge::CallArgument(0));
         let checked = self.place_ordinal(OccurrenceParent::Expression(address_ordinal), OccurrenceEdge::ExpressionPlace);
         let ScalarType::RuntimeArray { element, .. } = self.call_sites.structure.checked_types.places.get(&checked)?

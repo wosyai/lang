@@ -836,6 +836,72 @@ impl<'a> ProjectedExtents<'a> {
                 }]).is_some()
             { return None; }
         }
+        let mut mandatory = BTreeSet::new();
+        if !self.facts.indexed_owner_root_releases.is_empty() {
+            // In the forward authored graph, an edge skipping a point
+            // witnesses an execution not taking that retirement.
+            let mut farthest = CfgPointId(0);
+            for point in &self.cfg.points {
+                if point.successors.iter().any(|next| *next <= point.id)
+                    || (point.successors.is_empty() && point.id != self.cfg.points.last()?.id)
+                { return None; }
+                if farthest <= point.id { mandatory.insert(point.id); }
+                if let Some(next) = point.successors.iter().max() { farthest = farthest.max(*next); }
+            }
+        }
+        let mut indexed_root_releases = HashMap::new();
+        let mut conditional_root_releases = BTreeSet::new();
+        let mut release_points = BTreeSet::new();
+        let mut release_addresses = BTreeSet::new();
+        for (&invocation, event) in &self.facts.indexed_owner_root_releases {
+            let occurrence = *by_owner.get(&event.owner)?;
+            let input = received_trees.get(&occurrence)?;
+            let issued = self.cfg.points.get(event.address.0)?;
+            let retired = self.cfg.points.get(event.release.0)?;
+            let invoked = self.cfg.points.get(invocation.0)?;
+            let K::Borrow { place, loan } = &issued.kind else { return None; };
+            let K::Release { target: crate::scalar::ReleaseTarget::Checked { address_point, candidates, .. } } =
+                &retired.kind else { return None; };
+            if event.element != input.shape.root_element
+                || issued.scope != retired.scope || invoked.scope != retired.scope
+                || place.binding != event.owner || !place.projections.is_empty() || loan.parent.is_some()
+                || loan.origin_place != *place || loan.mode != event.mode
+                || *address_point != event.address
+                || !matches!(candidates.as_slice(), [candidate] if candidate.origin == event.origin
+                    && candidate.place == *place && candidate.loan == *loan)
+                || issued.successors.as_slice() != [event.release] || retired.successors.as_slice() != [invocation]
+                || self.facts.evaluations.get(&event.address_ordinal) != Some(&event.address)
+                || self.cfg.primary_call_point(event.call) != Some(invocation)
+                || !matches!(&invoked.kind, K::Call {
+                    target: crate::scalar::ResolvedCallTarget::Core(crate::scalar::CoreOperationId::Free),
+                    output: 0, argument_points, ..
+                } if argument_points.as_slice() == [event.address])
+                || !call_points.insert(invocation) || !release_addresses.insert(event.address)
+                || !release_points.insert(event.release) || !indexed_plain_releases.contains_key(&event.owner)
+                || *owner_start.get(&event.owner)? >= event.address
+                || owner_end.insert(&event.owner, event.address).is_some()
+            { return None; }
+            if mandatory.contains(&event.release) {
+                indexed_plain_releases.remove(&event.owner)?;
+            } else if !conditional_root_releases.insert(input.owner.clone()) {
+                return None;
+            }
+            let mut children = BTreeMap::new();
+            for (slot, node) in input.shape.nodes.iter().enumerate() {
+                let parent = match node.parent {
+                    Some(parent) if parent < slot => input.subtree_identity(parent)?,
+                    Some(_) => return None,
+                    None => input.owner.clone(),
+                };
+                if children.insert((parent, node.row.clone(), node.field.clone()), node.presence).is_some() {
+                    return None;
+                }
+            }
+            if indexed_root_releases.insert(event.call.0, EmittableIndexedRootRelease {
+                owner: event.owner.clone(), element: event.element.clone(), address: event.address_ordinal.0,
+                place: event.place.0, mode: event.mode, children,
+            }).is_some() { return None; }
+        }
         let mut routes = BTreeMap::new();
         for (&occurrence, input) in &received_trees {
             let mut paths = BTreeMap::new();
@@ -880,13 +946,14 @@ impl<'a> ProjectedExtents<'a> {
         }).collect();
         if self.cfg.points.iter().any(|point| match &point.kind {
             K::Call { .. } => !call_points.contains(&point.id),
-            K::Borrow { .. } => !loans.issuances.contains_key(&point.id),
+            K::Borrow { .. } => !loans.issuances.contains_key(&point.id) && !release_addresses.contains(&point.id),
             K::ReadPlace { candidates, .. } => !candidates.is_empty() && !read_points.contains(&point.id),
             K::AssignThrough { .. } => !writes.contains(&point.id),
             K::Move { .. } => !moved.contains(&point.id),
+            K::Release { .. } => !release_points.contains(&point.id),
             K::Assign { .. } | K::MoveThrough { .. }
             | K::DeferredMove { .. } | K::DeferredMoveThrough { .. } | K::DeferredArrayElement { .. }
-            | K::Release { .. } | K::Invalidate { .. } | K::ReborrowThrough { .. } => true,
+            | K::Invalidate { .. } | K::ReborrowThrough { .. } => true,
             K::Read { binding } => by_owner.contains_key(binding) && !transfer_reads.contains(&point.id),
             K::ReturnOutput { checked, .. } => *checked,
             K::Evaluate(ScalarExpression::RawAddress { .. } | ScalarExpression::GeneratedArray { .. }
@@ -898,6 +965,7 @@ impl<'a> ProjectedExtents<'a> {
         Some(ClosedProjectedOwner {
             bindings: events, received_trees, conditional_children, indexed_move_roots, indexed_plain_releases,
             indexed_borrows: loans.borrows, indexed_accesses: loans.reads,
+            indexed_root_releases, indexed_root_release_points: release_points, conditional_root_releases,
             ..Default::default()
         })
     }
