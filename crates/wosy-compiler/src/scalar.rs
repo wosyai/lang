@@ -1721,7 +1721,7 @@ fn scalar_type_equal(left: &ScalarType, right: &ScalarType) -> bool {
     }
 }
 
-fn substitute_type(ty: &ScalarType, substitutions: &BTreeMap<String, ScalarType>) -> ScalarType {
+pub(crate) fn substitute_type(ty: &ScalarType, substitutions: &BTreeMap<String, ScalarType>) -> ScalarType {
     match ty {
         ScalarType::Named { name, .. } => substitutions
             .get(name)
@@ -1743,6 +1743,10 @@ fn substitute_type(ty: &ScalarType, substitutions: &BTreeMap<String, ScalarType>
             element: Box::new(substitute_type(element, substitutions)),
             length: *length,
             length_span: *length_span,
+            span: *span,
+        },
+        ScalarType::RuntimeArray { element, span } => ScalarType::RuntimeArray {
+            element: Box::new(substitute_type(element, substitutions)),
             span: *span,
         },
         ScalarType::Callable {
@@ -1833,6 +1837,10 @@ fn infer_overload_substitutions(
         ) if pattern_length == actual_length => {
             infer_overload_substitutions(pattern_element, actual_element, parameters, substitutions)
         }
+        (
+            ScalarType::RuntimeArray { element: pattern, .. },
+            ScalarType::RuntimeArray { element: actual, .. },
+        ) => infer_overload_substitutions(pattern, actual, parameters, substitutions),
         (
             ScalarType::Callable {
                 outputs: pattern_outputs,

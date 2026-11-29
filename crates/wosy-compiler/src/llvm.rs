@@ -1508,6 +1508,9 @@ fn emit_project_llvm<'a>(
         project_function_name,
         prepared_render,
     )?;
+    if let Some(build) = project_build {
+        reserve_checked_body_generics(build, &ordered_modules, &mut prepared_specializations)?;
+    }
     let mut project_overloads = Vec::new();
     let mut prepared_overloads = prepared_initializer_overloads(
         initializer_nodes
@@ -6585,6 +6588,54 @@ fn generic_specializations<'a>(
     }
     Ok(specializations)
 }
+// Ordinary prepared Build reserves from actual validated body calls, not a
+// raw declaration spelling, and never treats symbolic template arguments as
+// concrete rows.
+fn reserve_checked_body_generics<'a>(
+    build: &crate::scalar::ScalarBuildValidation<'_>,
+    modules: &[(usize, &'a ScalarModule)],
+    specializations: &mut BTreeMap<usize, BTreeMap<String, LlvmSpecialization<'a>>>,
+) -> Result<(), String> {
+    let mut declarations = HashMap::new();
+    for &(module, row) in modules {
+        for (item, candidate) in row.items.iter().enumerate() {
+            if let ScalarItem::Function(fun) = candidate {
+                if !fun.generic_parameters.is_empty() && fun.overload_arms.is_empty() {
+                    declarations.insert((&row.source, fun.name_span), (module, item, fun));
+                }
+            }
+        }
+    }
+    for &(module, row) in modules {
+        for (item, candidate) in row.items.iter().enumerate() {
+            let ScalarItem::Function(fun) = candidate else { continue; };
+            for (arm, body) in std::iter::once((None, fun))
+                .chain(fun.overload_arms.iter().enumerate().map(|(i, arm)| (Some(i), arm)))
+            {
+                if !body.generic_parameters.is_empty() || !body.overload_arms.is_empty() { continue; }
+                let Some(cfg) = build.reference_cfg(module, item, arm) else { continue; };
+                for call in &cfg.initial_points {
+                    let CfgPointKind::Call {
+                        output: 0, expression: ScalarExpression::Call { type_arguments, .. },
+                        target: ResolvedCallTarget::ModuleCallable {
+                            source, declaration_span, concrete: crate::scalar::ConcreteCallSelection::Declaration,
+                        }, ..
+                    } = &call.kind else { continue; };
+                    if type_arguments.is_empty() { continue; }
+                    let &(target_module, target_item, template) = declarations.get(&(source, *declaration_span))
+                        .ok_or("validated generic body call does not resolve to a reserved template")?;
+                    let arguments = type_arguments.iter().map(|row| row.ty.clone()).collect::<Vec<_>>();
+                    insert_generic_specialization(
+                        specializations.get_mut(&target_module).ok_or("missing generic body reservation module")?,
+                        template, target_item, &arguments, &project_function_name(source, &template.name),
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn insert_generic_specialization<'a>(
     specializations: &mut BTreeMap<String, LlvmSpecialization<'a>>,
     function: &'a ScalarFunction,
@@ -6708,50 +6759,8 @@ fn substitute_generic_type(
     ty: &ScalarType,
     substitutions: &BTreeMap<&str, &ScalarType>,
 ) -> ScalarType {
-    match ty {
-        ScalarType::Named { name, .. } => substitutions
-            .get(name.as_str())
-            .map_or_else(|| ty.clone(), |replacement| (*replacement).clone()),
-        ScalarType::RawPointer(inner) => {
-            ScalarType::RawPointer(Box::new(substitute_generic_type(inner, substitutions)))
-        }
-        ScalarType::CheckedReference { mutability, inner } => ScalarType::CheckedReference {
-            mutability: *mutability,
-            inner: Box::new(substitute_generic_type(inner, substitutions)),
-        },
-        ScalarType::Array {
-            element,
-            length,
-            length_span,
-            span,
-        } => ScalarType::Array {
-            element: Box::new(substitute_generic_type(element, substitutions)),
-            length: *length,
-            length_span: *length_span,
-            span: *span,
-        },
-        ScalarType::Callable {
-            outputs,
-            parameters,
-        } => ScalarType::Callable {
-            outputs: crate::ScalarOutputSequence {
-                outputs: outputs
-                    .outputs
-                    .iter()
-                    .map(|output| crate::ScalarOutput {
-                        ty: substitute_generic_type(&output.ty, substitutions),
-                        span: output.span,
-                    })
-                    .collect(),
-                span: outputs.span,
-            },
-            parameters: parameters
-                .iter()
-                .map(|parameter| substitute_generic_type(parameter, substitutions))
-                .collect(),
-        },
-        _ => ty.clone(),
-    }
+    let substitutions = substitutions.iter().map(|(name, ty)| (name.to_string(), (*ty).clone())).collect();
+    crate::scalar::substitute_type(ty, &substitutions)
 }
 
 fn specialization_lookup_key(
