@@ -4418,11 +4418,11 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     self.aggregate_result.ordinary_array_index_demands.insert(*root);
                 }
                 let Some((source, field)) = self.proof_points.detached_projected_arrays.get(owner) else {
-                    if let (Some(rhs), Some(&evaluated_index)) = (store_rhs, self.proof_points.evaluations.get(&index)) {
+                    if let Some(&evaluated_index) = self.proof_points.evaluations.get(&index) {
                         if self.cfg.allocations.contains(owner) {
-                            self.proof_points.local_indexed_scalar_stores.insert(point,
-                                super::control::LocalIndexedScalarStore {
-                                    owner: owner.clone(), place: ordinal, index, evaluated_index, rhs,
+                            self.proof_points.local_indexed_scalar_accesses.insert(point,
+                                super::control::LocalIndexedScalarAccess {
+                                    owner: owner.clone(), place: ordinal, index, evaluated_index, store_rhs,
                                 });
                         }
                     }
@@ -4664,10 +4664,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     self.record_projected_array_access(point, ordinal, None);
                 }
             } else if pointer_point.is_none() && matches!(place, ScalarPlace::Index { base, .. }
-                if matches!(base.as_ref(), ScalarPlace::Field { .. })
-                    || ((!self.proof_points.detached_projected_arrays.is_empty()
-                        || !self.proof_points.ordinary_array_receivers.is_empty())
-                        && matches!(base.as_ref(), ScalarPlace::Name { .. })))
+                if matches!(base.as_ref(), ScalarPlace::Field { .. } | ScalarPlace::Name { .. }))
             {
                 self.record_projected_array_access(point, ordinal, None);
             }

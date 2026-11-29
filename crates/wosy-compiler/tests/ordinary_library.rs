@@ -4772,6 +4772,15 @@ u64(u64,u64) observe_both = fn(count,index) {
     u64 right = _read(second,index);
     left + right
 };
+u64(u64,u64) observe_branch = fn(count,index) {
+    if (index == 0) {
+        Branch[] primary = _build(count);
+        _read(primary,index)
+    } else {
+        Branch[] alternate = _alternate(count);
+        _read(alternate,index)
+    }
+};
 %%end"#;
     let fixture = format!("{declarations_and_first}u64(u64) alternate_factory = fn(index) {{ index + 29 }};\nBranch[](u64) _alternate{other}{footer}");
     let src = source("projected_indexed_tree_sparse_formal", "src/main.w");
@@ -4801,7 +4810,8 @@ u64(u64,u64) observe_both = fn(count,index) {
             CallSiteValue::try_from(*instruction).ok().and_then(|site| site.get_called_fn_value()) == Some(read)).collect();
         let [first, second] = calls.as_slice() else { panic!("exact private callee must handle two owning occurrences"); };
         assert_ne!(first.get_operand(2).unwrap().value(), second.get_operand(2).unwrap().value());
-        for name in [&observer_a, &observer_b, &observer_both] {
+        let observer_branch = function_with_suffix(&module, "observe_branch");
+        for name in [&observer_a, &observer_b, &observer_both, &observer_branch] {
             let output = module.get_function(name).unwrap().print_to_string().to_string();
             assert!(output.contains("tree_handoff_liveness"), "{output}");
             assert!(!output.contains("call void @__wosy_core_free("), "{output}");
@@ -4823,6 +4833,12 @@ u64(u64,u64) observe_both = fn(count,index) {
             let adapter = format!(r#"
 define i64 @wosy_checked_projected_observe(i64 %count, i64 %index, i64 %which) {{
 entry:
+    %use_branch = icmp eq i64 %which, 3
+    br i1 %use_branch, label %scoped, label %straight
+scoped:
+    %choice = call i64 @{observer_branch}(i64 %count, i64 %index)
+    ret i64 %choice
+straight:
     %both = icmp eq i64 %which, 2
     br i1 %both, label %combined, label %single
 combined:
@@ -5394,7 +5410,7 @@ fn received_indexed_tree_allows_exclusive_mutation_of_an_independent_owned_child
 fn indexed_tree_local_descendants_keep_authored_stores_through_handoff() {
     let fixture = include_str!("fixtures/projected-owner-returned-indexed-tree.w")
         .replace("u64[] selected = [factory; count];", "u64[count] selected;\n    selected[count - 1] = 41;")
-        .replace("u64[] sibling = [factory; sibling_count];", "u64[sibling_count] sibling;\n    sibling[0] = 17;");
+        .replace("u64[] sibling = [factory; sibling_count];", "u64[sibling_count] sibling;\n    u64 existing = selected[count - 1];\n    sibling[0] = existing - 24;");
     verify_entire_indexed_tree_result(&fixture, "-local-stores");
     let after_move = fixture.replace("leaves[0].payload = selected;",
         "leaves[0].payload = selected;\n    selected[count - 1] = 43;");

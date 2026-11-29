@@ -940,16 +940,19 @@ impl<'a> ProjectedExtents<'a> {
     // If ordinary evaluation continues after the ownership transfer, the
     // call declaration alone does not guarantee the move occurs. Prove that
     // no actual function exit is reachable when the chosen event is removed.
-    fn indexed_tree_handoff_is_mandatory(&self, handoff: CfgPointId) -> Option<()> {
-        let entry = self.cfg.points.first()?.id;
-        let mut pending = vec![entry];
+    fn indexed_tree_handoff_is_mandatory(&self, start: CfgPointId, handoff: CfgPointId,
+        owner: &ReferenceBindingId,
+    ) -> Option<()> {
+        let leaving = self.facts.scope_exit_bindings.as_ref()?;
+        let leaves_owner = |cursor| leaving.get(&cursor).is_some_and(|bindings| bindings.contains(owner));
+        let mut pending = vec![start];
         let mut seen = BTreeSet::new();
         let mut removed_edge = false;
         while let Some(cursor) = pending.pop() {
             if cursor == handoff { removed_edge = true; continue; }
             if !seen.insert(cursor) { continue; }
             let point = self.cfg.points.get(cursor.0)?;
-            if point.successors.is_empty() { return None; }
+            if point.successors.is_empty() || leaves_owner(cursor) { return None; }
             pending.extend(point.successors.iter().copied());
         }
         if !removed_edge { return None; }
@@ -959,7 +962,7 @@ impl<'a> ProjectedExtents<'a> {
         pending.extend(self.cfg.points.get(handoff.0)?.successors.iter().copied());
         while let Some(cursor) = pending.pop() {
             if cursor == handoff { return None; }
-            if !seen.insert(cursor) { continue; }
+            if !seen.insert(cursor) || leaves_owner(cursor) { continue; }
             pending.extend(self.cfg.points.get(cursor.0)?.successors.iter().copied());
         }
         Some(())
@@ -1129,11 +1132,7 @@ impl<'a> ProjectedExtents<'a> {
             let K::Call { output: 0, argument_points, .. } = &self.cfg.points.get(point.0)?.kind
                 else { return None; };
             let [_] = self.cfg.points.get(point.0)?.successors.as_slice() else { return None; };
-            match &forward_mandatory {
-                Some(points) if !points.contains(&point) => return None,
-                Some(_) => {}
-                None => self.indexed_tree_handoff_is_mandatory(point)?,
-            }
+            let all_paths = forward_mandatory.as_ref().is_some_and(|points| points.contains(&point));
             let mut lanes = BTreeMap::new();
             for (formal, &argument) in argument_points.iter().enumerate() {
                 let K::Read { binding: owner } = &self.cfg.points.get(argument.0)?.kind else { continue; };
@@ -1148,6 +1147,11 @@ impl<'a> ProjectedExtents<'a> {
                     || owner_end.insert(owner, transfer).is_some()
                     || indexed_plain_releases.remove(owner).is_none()
                 { return None; }
+                if !all_paths {
+                    // A branch-local owner need not exist on a bypassing
+                    // path. Its own binding/scope still must reach this move.
+                    self.indexed_tree_handoff_is_mandatory(*owner_start.get(&input.owner)?, point, &input.owner)?;
+                }
                 lanes.insert(formal, IndexedTreeHandoffLane {
                     receipt: key, owner: owner.clone(), input: input.clone(), retired: BTreeSet::new(),
                     cohort_conditions: BTreeSet::new(),
@@ -1899,21 +1903,32 @@ impl<'a> ProjectedExtents<'a> {
         }
         let installed_children = self.facts.indexed_owner_installs.values()
             .map(|receipt| &receipt.child).collect::<BTreeSet<_>>();
-        let mut local_stores = BTreeMap::new();
-        for (&point, store) in &self.facts.local_indexed_scalar_stores {
-            if !installed_children.contains(&store.owner) { continue; }
-            let K::Assign { target, rhs_point, .. } = &self.cfg.points.get(point.0)?.kind else { return None; };
-            if target.binding != store.owner || *rhs_point != store.rhs
+        let mut local_accesses = BTreeMap::new();
+        for (&point, access) in &self.facts.local_indexed_scalar_accesses {
+            if !installed_children.contains(&access.owner) { continue; }
+            let target = match (&self.cfg.points.get(point.0)?.kind, access.store_rhs) {
+                (K::Assign { target, rhs_point, .. }, Some(rhs)) if *rhs_point == rhs
+                    && self.facts.installs.get(&access.place) == Some(&FrozenInstall { rhs, install: point })
+                    && self.installed.get(&point).copied().flatten().map(|(_, rhs)| rhs) == Some(rhs) =>
+                {
+                    self.install_corridor(rhs, access.evaluated_index, &[])?;
+                    if !neutral.insert(point) || !assign.insert(point) { return None; }
+                    target
+                }
+                (K::ReadPlace { candidates, pointer_point: None, reads_origin: false, .. }, None) => {
+                    let [place] = candidates.as_slice() else { return None; };
+                    if !typed_effects.insert(point) { return None; }
+                    place
+                }
+                _ => return None,
+            };
+            if target.binding != access.owner
                 || !matches!(target.projections.as_slice(), [ReferencePlaceProjection::Index(_)])
-                || self.facts.installs.get(&store.place) != Some(&FrozenInstall { rhs: store.rhs, install: point })
-                || self.installed.get(&point).copied().flatten().map(|(_, rhs)| rhs) != Some(store.rhs)
-                || self.facts.evaluations.get(&store.index) != Some(&store.evaluated_index)
-                || !neutral.insert(point) || !assign.insert(point)
+                || self.facts.evaluations.get(&access.index) != Some(&access.evaluated_index)
             { return None; }
-            self.install_corridor(store.rhs, store.evaluated_index, &[])?;
-            self.install_corridor(store.evaluated_index, point, &[])?;
-            roots.push(Probe::Before(point, &store.owner, &[]));
-            local_stores.insert(point, &store.owner);
+            self.install_corridor(access.evaluated_index, point, &[])?;
+            roots.push(Probe::Before(point, &access.owner, &[]));
+            local_accesses.insert(point, &access.owner);
         }
         for owner in indexed_plain_releases.keys() {
             if let Some(output) = tree_output.as_ref().filter(|output| &output.owner == owner) {
@@ -1965,7 +1980,7 @@ impl<'a> ProjectedExtents<'a> {
         let mut carrier_flow = IndexedCarrierFlow::default();
         let (retirements, indexed_replacements, detached_releases, vacant_releases, conditional_children, branch_children,
             absent_join_points, explicit_roots, conditional_root_releases) = self.verify_closed_owner_flow(&transitions, exit, &releases, &indexed_plain_releases, &borrows, &indexed_loans, (&index_release_at, &indexed_releases),
-                (&root_release_at, &mut indexed_root_releases), returning.as_ref(), tree_output.as_ref(), &local_stores, &mut carrier_flow)?;
+                (&root_release_at, &mut indexed_root_releases), returning.as_ref(), tree_output.as_ref(), &local_accesses, &mut carrier_flow)?;
         // These are compile-time inventory keys for mutually exclusive
         // physical roots, never an authority to use a second lexical owner.
         let mut subtree_choices = BTreeMap::<ReferenceBindingId, ReferenceBindingId>::new();
@@ -2247,7 +2262,7 @@ impl<'a> ProjectedExtents<'a> {
         root_releases: (&BTreeMap<CfgPointId, usize>, &mut HashMap<usize, EmittableIndexedRootRelease>),
         returning: Option<&'b EmittableProjectedReturn>,
         tree_output: Option<&'b IndexedTreeOutput>,
-        local_stores: &BTreeMap<CfgPointId, &'b ReferenceBindingId>,
+        local_accesses: &BTreeMap<CfgPointId, &'b ReferenceBindingId>,
         carrier_flow: &mut IndexedCarrierFlow,
     ) -> Option<(BTreeMap<CfgPointId, bool>, BTreeMap<CfgPointId, IndexedChildPresence>, BTreeMap<ProjectedFieldLane, ReferenceBindingId>,
         BTreeSet<ProjectedFieldLane>, BTreeMap<IndexedChildKey, IndexedChildPresence>,
@@ -2417,7 +2432,7 @@ impl<'a> ProjectedExtents<'a> {
         *entries.first_mut()? = Some(Live::default());
         for point in &self.cfg.points {
             let mut live = entries.get_mut(point.id.0)?.take()?;
-            if let Some(&owner) = local_stores.get(&point.id) {
+            if let Some(&owner) = local_accesses.get(&point.id) {
                 let lane = (owner, None);
                 if !live.owners.contains(&lane) || live.loans.contains_key(&lane)
                     || live.indexed_loans.iter().any(|issue| {
