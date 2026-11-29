@@ -5569,6 +5569,111 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %selector) {{
 }
 
 #[test]
+fn checked_projected_mixed_return_joins_tree_input_concrete_recipe_and_inline_owner() {
+    let text = authored_inline_checked_table()
+        .replace("u64(u64,u64) observe = fn(count,selector)", "*u64(u64,u64) _choose = fn(count,selector)")
+        .replace("    *u64(u64) selected = slots[selector];\n    *u64 chosen = selected(count);\n    if (chosen == null) { 0 } else { *chosen }",
+            r#"    if (selector == 0) { slots[0](count) } else {
+        Branch[] source = _owned_make(count+1);
+        _owned_extract(source)
+    }"#)
+        .replace("%%end", r#"
+Branch[](u64) _owned_make = fn(count) {
+    Branch[count+1] root;
+    Leaf[count+2] leaves;
+    u64[] selected = [second_factory; count+1];
+    u64[] sibling = [first_factory; count+3];
+    leaves[0].payload = selected;
+    leaves[1].payload = sibling;
+    root[0].tips = leaves;
+    root
+};
+*u64(Branch[]) _owned_extract = fn(incoming) {
+    &incoming[0].tips[0].payload[0]
+};
+u64(u64,u64) observe = fn(count,selector) { *u64 result = _choose(count,selector); *result };
+%%end"#);
+    let text = text.replace("    if (selector == 0) { slots[0](count) } else {",
+        "    if (selector == 0) { slots[0](count) } else { if (selector == 1) {")
+        .replace("_owned_extract(source)\n    }", "_owned_extract(source)\n    } else { _generic<u16>(count+2,300) } }")
+        .replace("%%end", r#"
+generic T;
+*u64(u64,T) _generic = fn(count,tag) {
+    T exact = tag;
+    exact;
+    Branch[count+1] root;
+    Leaf[count+2] leaves;
+    u64[] selected = [second_factory; count+1];
+    u64[] sibling = [first_factory; count+3];
+    leaves[0].payload = selected;
+    leaves[1].payload = sibling;
+    root[0].tips = leaves;
+    &root[0].tips[0].payload[1]
+};
+%%end"#);
+    let nullable = nullable_inline_checked_table(&text)
+        .replace("if (selector == 1) {\n        Branch[] source", "if (selector == 1) { if (count == 0) { null } else {\n        Branch[] source")
+        .replace("_owned_extract(source)\n    } else", "_owned_extract(source)\n    } } else")
+        .replace("    exact;\n    Branch", "    exact;\n    if (count == 2) { null } else {\n    Branch")
+        .replace("    &root[0].tips[0].payload[1]\n};\n%%end", "    &root[0].tips[0].payload[1]\n    }\n};\n%%end")
+        .replace("; *result };", "; if (result == null) { 0 } else { *result } };");
+    let exclusive = |text: &str| text.replace("*u64(", "*!u64(").replace("*u64 result", "*!u64 result")
+        .replace("&root[0].tips[0].payload[", "&!root[0].tips[0].payload[")
+        .replace("&incoming[0].tips[0].payload[0]", "&!incoming[0].tips[0].payload[0]")
+        .replace("; *result };", "; *result = 37; *result };")
+        .replace("else { *result }", "else { *result = 37; *result }");
+    let exclusive_required = exclusive(&text);
+    let exclusive_nullable = exclusive(&nullable);
+    let source = source("checked-anonymous-result-mixed-three-protocols", "src/main.w");
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepare = |text: &str| prepare_scalar_project_with_access(vec![(declarations(&source, text), Vec::new())],
+            vec![source.clone()], ScalarPreparationInputs { target_layout }, Some(wosy_stdlib_source::CheckedAccessComponent::linked()));
+        for (suffix, text) in [("", &text), ("-null", &nullable), ("-exclusive", &exclusive_required), ("-exclusive-null", &exclusive_nullable)] {
+            let prepared = prepare(text).unwrap_or_else(|failure| panic!("{target_layout:?}/{suffix} prepare: {:?}", failure.diagnostics));
+            let build = analyze_scalar_build(&prepared);
+            assert!(build.diagnostics().is_empty(), "{target_layout:?}/{suffix} analysis: {:?}", build.diagnostics());
+            let ir = emit_scalar_build_project_llvm(&build).unwrap_or_else(|failure| panic!("{target_layout:?}/{suffix} emission: {failure}")).to_text();
+            let context = Context::create();
+            let module = context.create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
+                ir.as_bytes(), "actual tree receipt, concrete generic receipt, and selected anonymous receipt")).unwrap();
+            module.verify().unwrap();
+            use inkwell::values::AnyValue;
+            let caller = module.get_function(&function_with_suffix(&module, "_choose")).unwrap();
+            let consume = module.get_function(&function_with_suffix(&module, "_owned_extract")).unwrap();
+            let named = caller.get_basic_blocks().into_iter().flat_map(|block| block.get_instructions())
+                .filter(|row| row.get_name().is_some_and(|name| name.to_bytes().starts_with(b"checked_backing_call")))
+                .filter_map(|row| CallSiteValue::try_from(row).ok()?.get_called_fn_value()).collect::<Vec<_>>();
+            assert_eq!(named.len(), 2);
+            assert!(named.contains(&consume));
+            let generic = named.iter().find(|&&callee| callee != consume).unwrap();
+            assert_eq!(generic.get_nth_param(1).unwrap().into_int_value().get_type().get_bit_width(), 16);
+            assert!(caller.print_to_string().to_string().contains("inline_checked_backing_call"));
+            assert_eq!(ir.lines().filter(|line| line.contains("call void @__wosy_core_free(ptr %checked_backing_base")).count(), 1);
+            if let Some(dir) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
+                let layout = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+                let observer = function_with_suffix(&module, "observe");
+                let ir = ir.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
+                let adapter = format!(r#"
+define i64 @wosy_checked_projected_observe(i64 %count, i64 %selector) {{
+    %result = call i64 @{observer}(i64 %count, i64 %selector)
+    ret i64 %result
+}}
+"#);
+                std::fs::write(std::path::PathBuf::from(dir).join(format!("{layout}-checked-anonymous-result-mixed-three-protocols{suffix}.ll")),
+                    format!("{ir}{adapter}")).unwrap();
+            }
+        }
+        for escaped in [text.replace("_owned_extract", "owned_extract"), text.replace("_generic", "generic_public")] {
+            let prepared = prepare(&escaped)
+                .unwrap_or_else(|failure| panic!("escape must reach checked analysis: {:?}", failure.diagnostics));
+            let build = analyze_scalar_build(&prepared);
+            assert!(!build.diagnostics().is_empty() || emit_scalar_build_project_llvm(&build).is_err(),
+                "one complete route cannot authorize another producer outside the private scope");
+        }
+    }
+}
+
+#[test]
 fn checked_projected_mixed_return_uses_both_actual_named_generic_instances_and_inline_backing() {
     let text = authored_inline_checked_table()
         .replace("u64(u64,u64) observe = fn(count,selector)", "*u64(u64,u64) _choose = fn(count,selector)")

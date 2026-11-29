@@ -1293,8 +1293,15 @@ fn analyze_scalar_build_mode(
             if !checked.is_empty() { validation.concrete_tree_producers.insert(key, checked); }
         }
     }
+    let shapes = validation.concrete_tree_producers.iter().map(|(&key, instances)| (key,
+        instances.iter().map(|(args, body)| (args.clone(), body.plan.projected_tree.as_ref()
+            .expect("concrete producer tree").clone())).collect())).collect();
+    let (plans, pending_errors) = validation.results.finalize_private_runtime_reads(
+        &prepared.project, &prepared.calls, prepared.checked_access.is_some(), projected_owners, &shapes, &prepared.inline_tree_calls, &prepared.inline_checked_calls,
+    );
     if projected_owners && prepared.checked_access.is_some() && validation.diagnostics.is_empty() {
-        let cohorts = validation.results.checked_projected_generic_cohorts(&prepared.project, &prepared.calls, &prepared.inline_checked_calls).unwrap_or_default();
+        let cohorts = validation.results.checked_projected_generic_cohorts(&prepared.project, &prepared.calls,
+            &prepared.inline_checked_calls, &plans.projected).unwrap_or_default();
         for cohort in cohorts {
             let mut optional_by_recipe: BTreeMap<_, Vec<_>> = cohort.ordinary_producers.iter().map(|(&key, plan)|
                 (key, vec![plan.checked_indexed_alternatives.as_ref().is_some_and(|choice| !choice.nulls.is_empty())])).collect();
@@ -1325,12 +1332,6 @@ fn analyze_scalar_build_mode(
             validation.concrete_checked_producers.extend(qualified);
         }
     }
-    let shapes = validation.concrete_tree_producers.iter().map(|(&key, instances)| (key,
-        instances.iter().map(|(args, body)| (args.clone(), body.plan.projected_tree.as_ref()
-            .expect("concrete producer tree").clone())).collect())).collect();
-    let (plans, pending_errors) = validation.results.finalize_private_runtime_reads(
-        &prepared.project, &prepared.calls, prepared.checked_access.is_some(), projected_owners, &shapes, &prepared.inline_tree_calls, &prepared.inline_checked_calls,
-    );
     for (&body, uses) in &prepared.inline_tree_calls {
         if let Some(occurrence) = uses.calls.keys().find(|occurrence| !plans.projected.get(&body)
             .is_some_and(|plan| plan.received_trees.contains_key(occurrence)))

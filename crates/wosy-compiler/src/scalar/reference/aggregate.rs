@@ -3730,11 +3730,23 @@ impl ClosedAggregates {
                 return Err("generic checked result lacks an exact forwarding reservation".into());
             }
             let plan = self.bodies.entry(body).or_default();
-            if plan.checked_backing_wrapper.replace(representative).is_some()
-                || !plan.checked_backing_return_leaves.is_empty()
-                || plan.projected_checked_return.is_some()
-            { return Err("generic checked result overlaps another forwarding authority".into()); }
-            plan.checked_backing_return_leaves = leaves.clone();
+            if plan.projected_checked_return.is_some() { return Err("generic relay cannot be another physical original".into()); }
+            let mut committed = leaves.clone();
+            if let Some(prior) = plan.checked_backing_wrapper {
+                let tree = plan.projected_tree.as_ref()
+                    .ok_or("generic checked result overlaps an unproved forwarding authority")?;
+                let prior_calls = if plan.checked_backing_return_leaves.is_empty() {
+                    BTreeSet::from([prior])
+                } else { plan.checked_backing_return_leaves.clone() };
+                if prior_calls != tree.forwarded_checked || !leaves.is_disjoint(&prior_calls)
+                    || !leaves.is_subset(&tree.forwarded_other_checked)
+                { return Err("generic and owning forwarding authorities disagree on exact alternatives".into()); }
+                committed.extend(prior_calls);
+            } else if !plan.checked_backing_return_leaves.is_empty() {
+                return Err("generic checked result found stale forwarding occurrences".into());
+            }
+            plan.checked_backing_wrapper = Some(representative);
+            plan.checked_backing_return_leaves = committed;
         }
         for &(body, ordinal, use_, root, mode) in receipts {
             if reservations.bodies.get(&body) != Some(&true) {
@@ -3744,7 +3756,14 @@ impl ClosedAggregates {
             if plan.projected_checked_receivers.contains_key(&ordinal)
                 || plan.projected_checked_discards.contains_key(&ordinal)
                 || plan.projected_checked_immediate_reads.contains_key(&ordinal)
-            { return Err("duplicate generic checked caller occurrence".into()); }
+            {
+                if same_projected_checked_use(plan, ordinal, use_, root, mode)
+                    || !use_.optional() && same_projected_checked_use(plan, ordinal, use_.with_optional(true), root, mode)
+                { continue; }
+                if !use_.optional() || !same_projected_checked_use(plan, ordinal, use_.with_optional(false), root, mode) {
+                    return Err("generic checked caller changed a competing cleanup action".into());
+                }
+            }
             install_closed_projected_use(plan, ordinal, use_, root, mode);
         }
         Ok(())
@@ -4002,9 +4021,12 @@ impl ClosedAggregates {
                             return Err("mixed checked output changed a prior named forwarding occurrence".into());
                         }
                         if let Some(tree) = plan.projected_tree.as_ref() {
-                            if tree.forwarded_checked != prior_calls
+                            let expected = tree.forwarded_checked.iter()
+                                .chain(generic_relays.get(&body).into_iter().flatten()).copied().collect::<BTreeSet<_>>();
+                            if expected != prior_calls
                                 || tree.forwarded_checked.iter().any(|call| !tree.tree_handoffs.contains_key(call))
                                 || selected.iter().any(|call| tree.tree_handoffs.contains_key(call) && !tree.forwarded_checked.contains(call))
+                                || !tree.forwarded_checked.union(&tree.forwarded_other_checked).eq(selected.iter())
                             { return Err("mixed forward changed its exact prior owning handoff occurrences".into()); }
                         } else if generic_relays.get(&body) != Some(&prior_calls) {
                             return Err("inline result overlaps an unverified named checked backing wrapper".into());
@@ -13130,6 +13152,7 @@ impl ProjectReferenceResults {
     pub(in crate::scalar) fn checked_projected_generic_cohorts(
         &self, project: &ScalarProject, calls: &ProjectCallSiteResults,
         inline_calls: &crate::scalar::anonymous_callable::InlineCheckedCalls,
+        tree_plans: &BTreeMap<BodyKey, crate::scalar::control::ClosedProjectedOwner>,
     ) -> Option<Vec<CheckedProjectedGenericCohort>> {
         let module_at = |module: usize| {
             let row = project.modules.get(module)?;
@@ -13277,6 +13300,10 @@ impl ProjectReferenceResults {
                                 &caller, call.body, table, project, self, &declarations, mode)?;
                             let had_inline = selected.iter().any(|leaf| table.calls.contains_key(leaf));
                             selected.retain(|leaf| !table.calls.contains_key(leaf));
+                            if let Some(tree) = tree_plans.get(&call.body) {
+                                if !tree.forwarded_checked.is_subset(&selected) { return None; }
+                                selected.retain(|leaf| !tree.forwarded_checked.contains(leaf));
+                            }
                             had_inline.then_some(selected)
                         });
                         let leaves = if let Some(mixed) = mixed {
@@ -13817,18 +13844,52 @@ impl ProjectReferenceResults {
                         }
                     }
                 }
-                let mut selected_inline = BTreeSet::new();
+                let mut extra_generic = BTreeMap::new();
+                if !inline_handoffs.is_empty() {
+                    // These calls cannot receive, move or lend the tracked
+                    // tree. This static nomination only covers independent
+                    // effects; the ABI must still be authorized later by
+                    // the actually prepared concrete checked instance.
+                    for site in &sites.call_occurrences {
+                        let occurrence = site.ordinal;
+                        let Some(point) = caller_result.cfg.primary_call_point(occurrence) else { continue; };
+                        let CfgPointKind::Call { expression: ScalarExpression::Call { type_arguments, .. }, output: 0, .. } =
+                            &caller_result.cfg.points.get(point.0)?.kind else { continue; };
+                        if type_arguments.is_empty() { continue; }
+                        let Some(target) = target_body(&declarations, &caller_result.cfg, point) else { continue; };
+                        let Some(target_module) = module_at(target.0) else { continue; };
+                        let Some(ScalarItem::Function(function)) = target_module.items.get(target.1) else { continue; };
+                        if target.2.is_some() || function.body.unsafe_context || function.generic_parameters.is_empty()
+                            || !crate::scalar::typecheck::is_module_private_name(&function.name)
+                        { continue; }
+                        let signature = sites.checked_call_signatures.get(&occurrence)?;
+                        if !signature.parameters.iter().all(|ty| passive_checked_relay_argument(project, ty))
+                            || !matches!(signature.outputs.outputs.as_slice(), [output] if checked_mode(&output.ty).is_some())
+                        { continue; }
+                        if checked_handoffs.insert(point, occurrence.0).is_some()
+                            || extra_generic.insert(occurrence.0, point).is_some() { return None; }
+                    }
+                }
+                let mut independent = BTreeMap::new();
+                let mut selected_inline = false;
                 let checked_forward = checked_output.and_then(|(ordinal, _, mode)| {
                     if inline_handoffs.is_empty() {
                         return query.checked_forward_leaves_for_mode(ordinal, &checked_handoffs, mode);
                     }
                     let (mut calls, absent, output) = query.checked_forward_leaves_with_absence(
                         ordinal, &checked_handoffs, mode, true)?;
-                    calls.retain(|call| {
-                        if let Some(&point) = inline_handoffs.get(call) { selected_inline.insert(point); false } else { true }
-                    });
-                    (!calls.is_empty() && (absent.is_empty() || !selected_inline.is_empty())).then_some((calls, output))
+                    for &call in &calls {
+                        if let Some(&point) = inline_handoffs.get(&call) {
+                            independent.insert(call, point);
+                            selected_inline = true;
+                        } else if let Some(&point) = extra_generic.get(&call) {
+                            independent.insert(call, point);
+                        }
+                    }
+                    calls.retain(|call| !independent.contains_key(call));
+                    (!calls.is_empty() && (selected_inline || absent.is_empty() && independent.is_empty())).then_some((calls, output))
                 });
+                if checked_forward.is_none() { independent.clear(); selected_inline = false; }
                 if !checked_targets.is_empty() {
                     let caller = self.function_result(module, item, arm)?;
                     let body = Body { facts: Some(&caller.aggregate), cfg: &caller.cfg, sites, source: input.source,
@@ -13841,11 +13902,11 @@ impl ProjectReferenceResults {
                 }
                 let empty = BTreeSet::new();
                 let table_operations = inline_calls.get(&site).map_or(&empty, |uses| &uses.table_operations);
-                let inline_operations = (!selected_inline.is_empty()).then(||
+                let inline_operations = selected_inline.then(||
                     checked_inline_calls.get(&site).map(|uses| &uses.table_operations)).flatten();
                 query.indexed_tree_receiver(&selected, formals, sites.structure.root.0, &handoffs,
                     table_operations.iter().chain(inline_operations.into_iter().flatten()),
-                    checked_output, checked_forward, &checked_uses, &selected_inline)
+                    checked_output, checked_forward, &checked_uses, &independent, selected_inline)
             };
             let body_plans = receivers.iter().filter(|site| !exact_generics.contains_key(site) && !formal_targets.contains(site))
                 .map(|&site| Some((site, build_receiver(site, &BTreeMap::new())?))).collect::<Option<BTreeMap<_, _>>>();

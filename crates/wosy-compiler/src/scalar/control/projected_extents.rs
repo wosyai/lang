@@ -303,6 +303,7 @@ pub(crate) struct ClosedProjectedOwner {
     pub(crate) inline_tree_abi: Option<super::projected_tree::IndexedTreeAbiProjection>,
     pub(crate) forwarded_tree: Option<super::projected_tree::IndexedTreeForward>,
     pub(crate) forwarded_checked: BTreeSet<usize>,
+    pub(crate) forwarded_other_checked: BTreeSet<usize>,
     pub(crate) checked_indexed_alternatives: Option<CheckedIndexedAlternatives>,
     pub(crate) received_trees: BTreeMap<usize, super::projected_tree::IndexedTreeInput>,
     pub(crate) formal_trees: BTreeMap<usize, super::projected_tree::IndexedTreeInput>,
@@ -1188,7 +1189,8 @@ impl<'a> ProjectedExtents<'a> {
         root_block: usize, handoffs: &BTreeMap<usize, CfgPointId>,
         table_operations: impl IntoIterator<Item = &'table usize>,
         checked_output: Option<(OccurrenceOrdinal, &ScalarType, crate::scalar::ScalarReferenceMutability)>, checked_forward: Option<(BTreeSet<usize>, CfgPointId)>,
-        checked_uses: &BTreeSet<CfgPointId>, inline_checked_calls: &BTreeSet<CfgPointId>,
+        checked_uses: &BTreeSet<CfgPointId>, independent_checked_calls: &BTreeMap<usize, CfgPointId>,
+        has_inline_checked_branch: bool,
     ) -> Option<ClosedProjectedOwner> {
         use CfgPointKind as K;
         use super::projected_tree::{IndexedTreeHandoff, IndexedTreeHandoffLane, IndexedTreeInput, IndexedTreeInputKey, IndexedTreeInputOrigin};
@@ -1196,7 +1198,7 @@ impl<'a> ProjectedExtents<'a> {
         let mut formal_trees = BTreeMap::new();
         let mut conditional_children = BTreeMap::new();
         let mut indexed_plain_releases = BTreeMap::new();
-        let mut call_points = inline_checked_calls.clone();
+        let mut call_points: BTreeSet<_> = independent_checked_calls.values().copied().collect();
         let mut by_owner = BTreeMap::new();
         let mut owner_start = BTreeMap::new();
         for (owner, (call, occurrence, ty)) in &self.facts.indexed_tree_call_receivers {
@@ -1657,7 +1659,7 @@ impl<'a> ProjectedExtents<'a> {
             for &call in calls {
                 let handoff = tree_handoffs.get(&call)?;
                 if formal_trees.is_empty() {
-                    if inline_checked_calls.is_empty() || handoff.lanes.is_empty() || !handoff.lanes.values().all(|lane|
+                    if !has_inline_checked_branch || handoff.lanes.is_empty() || !handoff.lanes.values().all(|lane|
                         matches!(lane.receipt, IndexedTreeInputKey::Call(_))) { return None; }
                     continue;
                 }
@@ -1846,6 +1848,7 @@ impl<'a> ProjectedExtents<'a> {
         Some(ClosedProjectedOwner {
             bindings: events, received_trees, formal_trees, tree_handoffs, tree_handoff_inputs: inputs_moved, conditional_handoff_inputs, conditional_children, indexed_move_roots,
             received_block_releases, returning, checked_indexed_alternatives, forwarded_checked: checked_forward.map(|(calls, _)| calls).unwrap_or_default(),
+            forwarded_other_checked: independent_checked_calls.keys().copied().collect(),
             indexed_borrows: loans.borrows, indexed_accesses: loans.reads,
             indexed_root_releases, indexed_root_release_points: release_points, conditional_root_releases,
             indexed_releases, indexed_release_points,
@@ -2767,7 +2770,7 @@ impl<'a> ProjectedExtents<'a> {
             indexed_root_release_points: root_release_at.into_keys().collect(), conditional_root_releases, conditional_children, branch_children, initially_absent_children, absent_child_joins,
             indexed_release_points: index_release_at.into_keys().collect(), indexed_borrows: indexed_loans.borrows,
             indexed_accesses: indexed_loans.reads, replacements, accesses, borrows,
-            elements: lanes.clone(), releases, returning, returning_tree, inline_tree_abi: None, forwarded_tree: None, forwarded_checked: BTreeSet::new(), checked_indexed_alternatives, received_trees: BTreeMap::new(), formal_trees: BTreeMap::new(), tree_handoffs: BTreeMap::new(), tree_handoff_inputs: BTreeSet::new(), conditional_handoff_inputs: BTreeMap::new(), received_block_releases: BTreeMap::new(), indexed_branch_releases, recover_standard_origin, indexed_plain_releases, detached_releases, vacant_releases })
+            elements: lanes.clone(), releases, returning, returning_tree, inline_tree_abi: None, forwarded_tree: None, forwarded_checked: BTreeSet::new(), forwarded_other_checked: BTreeSet::new(), checked_indexed_alternatives, received_trees: BTreeMap::new(), formal_trees: BTreeMap::new(), tree_handoffs: BTreeMap::new(), tree_handoff_inputs: BTreeSet::new(), conditional_handoff_inputs: BTreeMap::new(), received_block_releases: BTreeMap::new(), indexed_branch_releases, recover_standard_origin, indexed_plain_releases, detached_releases, vacant_releases })
     }
 
     fn verify_closed_owner_flow<'b>(

@@ -408,9 +408,9 @@ pub(super) fn uses_ordinary_cleanup(plan: Option<&crate::scalar::ClosedBody>) ->
                 // locally received tree; callable-table arms are disjoint.
                 !tree.received_trees.is_empty() && !plan.inline_checked_uses.is_empty()
                     && plan.checked_backing_return_leaves.contains(&call)
-                    && tree.forwarded_checked.is_subset(&plan.checked_backing_return_leaves)
-                    && plan.checked_backing_return_leaves.iter().all(|call|
-                        tree.forwarded_checked.contains(call) ^ plan.inline_checked_uses.contains(call))
+                    && tree.forwarded_checked.is_disjoint(&tree.forwarded_other_checked)
+                    && tree.forwarded_checked.union(&tree.forwarded_other_checked).eq(plan.checked_backing_return_leaves.iter())
+                    && plan.inline_checked_uses.iter().any(|call| tree.forwarded_other_checked.contains(call))
             }))
             && plan.checked_backing_consumer.is_none() && !plan.guarded_array_descriptor_leaf
             && !plan.array_descriptor_identity
