@@ -204,6 +204,11 @@ fn indexed_root<'a>(plan: &'a ClosedProjectedOwner, owner: &'a ReferenceBindingI
     plan.indexed_move_roots.get(owner).unwrap_or(owner)
 }
 
+fn indexed_inventory_root<'a>(plan: &'a ClosedProjectedOwner, owner: &'a ReferenceBindingId) -> &'a ReferenceBindingId {
+    let actual = indexed_root(plan, owner);
+    plan.subtree_choices.get(actual).unwrap_or(actual)
+}
+
 pub(super) struct ProjectedOwnerEmitter<'ctx> {
     plan: ClosedProjectedOwner,
     branch_child_slots: BTreeMap<IndexedChildKey, BranchChildSlot<'ctx>>,
@@ -786,7 +791,7 @@ pub(super) fn install_indexed_owner<'ctx>(
     memory::check_release_index(state, selected, outer.pair.extent)?;
     let child = take_generated(state, &mut frame, &install.child, &install.element)?;
     let key = (install.index, install.field);
-    let root = indexed_root(&frame.plan, &install.owner).clone();
+    let root = indexed_inventory_root(&frame.plan, &install.owner).clone();
     let planned_key = (root.clone(), key.0.clone(), key.1.clone());
     let tracked = frame.plan.conditional_children.contains_key(&planned_key);
     let selected = frame.plan.branch_children.contains_key(&planned_key);
@@ -837,10 +842,11 @@ pub(super) fn install_indexed_owner<'ctx>(
         IndexedChildStorage::Dominating(child)
     };
     if let Some(flag) = flag { set_indexed_live(context, state, flag, true)?; }
-    if install.subtree.as_ref().is_some_and(|root| !frame.children.contains_key(root)) {
+    let subtree = install.subtree.map(|actual| frame.plan.subtree_choices.get(&actual).cloned().unwrap_or(actual));
+    if subtree.as_ref().is_some_and(|root| !frame.children.contains_key(root)) {
         return Err("indexed installed child lacks its verified descendants".into());
     }
-    frame.children.entry(root).or_default().insert(key, IndexedChild { subtree: install.subtree, storage, flag });
+    frame.children.entry(root).or_default().insert(key, IndexedChild { subtree, storage, flag });
     state.projected_owner = Some(frame);
     Ok(true)
 }
@@ -970,7 +976,7 @@ fn matches_borrow_path(
 fn borrow_parent<'a, 'ctx>(
     frame: &'a ProjectedOwnerEmitter<'ctx>, layout: ScalarTargetLayout, borrow: &'a EmittableIndexedOwnerBorrow,
 ) -> Result<&'a ReferenceBindingId, String> {
-    let mut root = indexed_root(&frame.plan, &borrow.owner);
+    let mut root = indexed_inventory_root(&frame.plan, &borrow.owner);
     for step in &borrow.prefix {
         let child = frame.children.get(root).and_then(|children| children.get(&(step.row.clone(), step.field.clone())))
             .ok_or("indexed child borrow lost an enclosing allocation")?;

@@ -217,6 +217,7 @@ struct IndexedCarrierFlow {
     aliases: BTreeMap<ReferenceBindingId, ReferenceBindingId>,
     standalone: BTreeMap<ReferenceBindingId, ScalarStructFieldId>,
     nested_installs: BTreeMap<CfgPointId, ReferenceBindingId>,
+    subtree_choices: BTreeMap<ReferenceBindingId, ReferenceBindingId>,
     terminal: BTreeMap<ProjectedFieldLane, ReferenceBindingId>,
     replacement: BTreeMap<CfgPointId, (ReferenceBindingId, BTreeMap<(IndexedOwnerRow, ScalarStructFieldId), IndexedChildPresence>)>,
 }
@@ -238,6 +239,7 @@ pub(crate) struct ClosedProjectedOwner {
     pub(crate) indexed_accesses: HashMap<usize, EmittableIndexedOwnerAccess>,
     pub(crate) indexed_installs: HashMap<usize, EmittableIndexedOwnerInstall>,
     pub(crate) indexed_move_roots: BTreeMap<ReferenceBindingId, ReferenceBindingId>,
+    pub(crate) subtree_choices: BTreeMap<ReferenceBindingId, ReferenceBindingId>,
     pub(crate) indexed_carrier_roots: BTreeMap<(ReferenceBindingId, ScalarStructFieldId), ReferenceBindingId>,
     pub(crate) replacements: HashMap<usize, EmittableProjectedReplacement>,
     pub(crate) accesses: HashMap<usize, EmittableProjectedAccess>,
@@ -1005,6 +1007,22 @@ impl<'a> ProjectedExtents<'a> {
         let (retirements, indexed_replacements, detached_releases, vacant_releases, conditional_children, branch_children,
             absent_join_points, explicit_roots, conditional_root_releases) = self.verify_closed_owner_flow(&transitions, exit, &releases, &indexed_plain_releases, &borrows, &indexed_loans, (&index_release_at, &indexed_releases),
                 (&root_release_at, &mut indexed_root_releases), returning.as_ref(), &mut carrier_flow)?;
+        // These are compile-time inventory keys for mutually exclusive
+        // physical roots, never an authority to use a second lexical owner.
+        let mut subtree_choices = BTreeMap::new();
+        for alternate in carrier_flow.subtree_choices.keys() {
+            let mut root = alternate;
+            let mut traversed = BTreeSet::new();
+            while let Some(next) = carrier_flow.subtree_choices.get(root) {
+                if !traversed.insert(root) { return None; }
+                root = next;
+            }
+            subtree_choices.extend(traversed.into_iter().map(|source| (source.clone(), root.clone())));
+        }
+        let logical_key = |(root, row, field): IndexedChildKey|
+            (subtree_choices.get(&root).cloned().unwrap_or(root), row, field);
+        let conditional_children = conditional_children.into_iter().map(|(key, presence)| (logical_key(key), presence)).collect();
+        let branch_children = branch_children.into_iter().map(|(key, presence)| (logical_key(key), presence)).collect();
         // Hold each absence grant against the exact authored conditional,
         // not against another join involving the same lexical child.
         let mut absent_child_joins = HashMap::new();
@@ -1017,6 +1035,7 @@ impl<'a> ProjectedExtents<'a> {
                 }
             }
             for (point, keys) in absent_join_points {
+                let keys: BTreeSet<_> = keys.into_iter().map(logical_key).collect();
                 initially_absent_children.extend(keys.iter().cloned());
                 absent_child_joins.insert(occurrences.get(&point)?.0, keys);
             }
@@ -1197,7 +1216,7 @@ impl<'a> ProjectedExtents<'a> {
             if indexed_plain_releases.insert(owner, lanes.get(&former)?.clone()).is_some() { return None; }
         }
         indexed_plain_releases.retain(|owner, _| !explicit_roots.contains(owner));
-        Some(ClosedProjectedOwner { bindings, indexed_installs, indexed_move_roots,
+        Some(ClosedProjectedOwner { bindings, indexed_installs, indexed_move_roots, subtree_choices,
             indexed_carrier_roots: carrier_flow.terminal, indexed_releases, indexed_root_releases,
             indexed_root_release_points: root_release_at.into_keys().collect(), conditional_root_releases, conditional_children, branch_children, initially_absent_children, absent_child_joins,
             indexed_release_points: index_release_at.into_keys().collect(), indexed_borrows: indexed_loans.borrows,
@@ -1748,6 +1767,62 @@ impl<'a> ProjectedExtents<'a> {
                                     conditional_root_releases.insert(self.indexed_root(owner).clone());
                                 }
                             }
+                        }
+                        if existing.nested != flow.nested {
+                            if !matches!(self.cfg.points.get(successor.0)?.kind, K::Join | K::ConditionalOutput { .. }) {
+                                return None;
+                            }
+                            let roots = |branch: &Live<'b>| branch.nested.keys()
+                                .filter(|root| !branch.nested_owners.contains(*root))
+                                .copied().collect::<Vec<_>>();
+                            let left_roots = roots(existing);
+                            let right_roots = roots(&flow);
+                            if left_roots != right_roots { return None; }
+                            let mut work: Vec<_> = left_roots.into_iter().map(|root| (root, root)).collect();
+                            let mut replacements = BTreeMap::new();
+                            let mut seen = BTreeSet::new();
+                            while let Some((left, right)) = work.pop() {
+                                if !seen.insert((left, right)) { return None; }
+                                if left != right {
+                                    if !existing.nested_owners.contains(left) || !flow.nested_owners.contains(right)
+                                        || replacements.insert(right, left).is_some()
+                                        || existing.children.get(left) != flow.children.get(right)
+                                    { return None; }
+                                }
+                                let prior = existing.nested.get(left);
+                                let next = flow.nested.get(right);
+                                match (prior, next) {
+                                    (Some(prior), Some(next)) if prior.keys().eq(next.keys()) => {
+                                        for ((row, field), a) in prior {
+                                            let b = next.get(&(*row, *field))?;
+                                            if a != b && !branch_children.contains_key(&(left.clone(), (*row).clone(), (*field).clone()))
+                                                && !branch_children.contains_key(&(right.clone(), (*row).clone(), (*field).clone()))
+                                            { return None; }
+                                            work.push((*a, *b));
+                                        }
+                                    }
+                                    (None, None) => {}
+                                    _ => return None,
+                                }
+                            }
+                            let normalize = |root| replacements.get(root).copied().unwrap_or(root);
+                            for (alternate, primary) in &replacements {
+                                if carrier_flow.subtree_choices.insert((*alternate).clone(), (*primary).clone())
+                                    .is_some_and(|prior| prior != **primary) { return None; }
+                            }
+                            let mut rewritten = BTreeMap::new();
+                            for (owner, contents) in std::mem::take(&mut flow.children) {
+                                if rewritten.insert(normalize(owner), contents).is_some() { return None; }
+                            }
+                            flow.children = rewritten;
+                            let mut nested = BTreeMap::new();
+                            for (owner, contents) in std::mem::take(&mut flow.nested) {
+                                if nested.insert(normalize(owner), contents.into_iter()
+                                    .map(|(key, root)| (key, normalize(root))).collect()).is_some()
+                                { return None; }
+                            }
+                            flow.nested = nested;
+                            flow.nested_owners = std::mem::take(&mut flow.nested_owners).into_iter().map(normalize).collect();
                         }
                         let incoming_children = std::mem::take(&mut flow.children);
                         let mut combined = std::mem::take(&mut existing.children);

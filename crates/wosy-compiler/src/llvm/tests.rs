@@ -23775,6 +23775,67 @@ run(3,5,7,4);
 }
 
 #[test]
+fn projected_owner_joined_distinct_subtrees_read_the_selected_leaf_and_extent() {
+    let text = "%%start
+struct Bottom { u64 mark; u64[] payload; }
+struct Top { u64 mark; Bottom[] lower; }
+u64(u64,u64,u64,u64) run = fn(rows,count,top,index) {
+    Top[top] upper;
+    if (rows == 3) {
+        Bottom[rows] left;
+        u64[count] payload;
+        left[0].payload = payload;
+        upper[0].lower = left;
+    } else {
+        Bottom[rows + 1] right;
+        u64[count + 2] payload;
+        right[0].payload = payload;
+        upper[0].lower = right;
+    };
+    *(u64[]) observed = &upper[0].lower[0].payload;
+    (*observed)[index]
+};
+run(3,5,7,4);
+%%end";
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let source = SourceIdentity::new("project".into(), "package".into(), "src/projected-indexed-selected-tree.w".into(), "r1".into());
+        let prepare = |text: &str| {
+            let parsed = parse_source(source.clone(), text.to_owned(), &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            crate::prepare_scalar_project_with_access(
+                vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+                vec![source.clone()], ScalarPreparationInputs { target_layout: layout },
+                Some(wosy_stdlib_source::CheckedAccessComponent::linked()))
+        };
+        let missing_on_right = text.replace("right[0].payload", "right[1].payload");
+        let diagnostics = match prepare(&missing_on_right) {
+            Ok(prepared) => analyze_scalar_build(&prepared).diagnostics().to_vec(),
+            Err(failure) => failure.into_ordered_diagnostics(),
+        };
+        assert!(diagnostics.iter().any(|error| error.code == "B0003"), "{diagnostics:?}");
+        let prepared = prepare(text).unwrap_or_else(|failure| panic!("{:?}", failure.into_ordered_diagnostics()));
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        let ir = emit_scalar_build_project_llvm(&build).unwrap_or_else(|error| panic!("{error}")).to_text();
+        let run = project_function_name(&source, "run");
+        let caller = self_tail_test_body(&ir, "i64", &run);
+        assert_eq!(caller.matches("call ptr @__wosy_core_alloc").count(), 5, "{caller}");
+        assert_eq!(caller.matches("call void @__wosy_core_free").count(), 3, "{caller}");
+        assert_eq!(caller.matches("store { ptr, i64 }").count(), 4, "{caller}");
+        if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
+            let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+            let adapter = format!(r#"
+define i64 @wosy_indexed_selected_tree(i64 %rows, i64 %count, i64 %top, i64 %i) {{
+    %value = call i64 @"{run}"(i64 %rows, i64 %count, i64 %top, i64 %i)
+    ret i64 %value
+}}
+"#);
+            write_projected_owner_qualification(out, target, "indexed-selected-tree", &ir, &adapter);
+        }
+    }
+}
+
+#[test]
 fn projected_owner_nested_copy_return_tracks_actual_width_and_last_use() {
     for (payload, width) in [("u32", "i32"), ("u64", "i64")] {
         let text = format!("%%start
