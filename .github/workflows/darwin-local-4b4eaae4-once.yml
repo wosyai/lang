@@ -339,4 +339,13 @@ jobs:
           WOSY_PART
           /usr/bin/base64 -D < "$payload/script.b64" | /usr/bin/gzip -dc > "$payload/qualify.sh"
           printf '%s  %s\n' 'cdb34b4e944257e0442356c76db8f15698a35971962ab426bb743bf86592f820' "$payload/qualify.sh" | shasum -a 256 -c -
-          /bin/bash "$payload/qualify.sh"
+          set +e
+          /bin/bash "$payload/qualify.sh" 2>&1 | tee "$payload/result.log"
+          result="${PIPESTATUS[0]}"
+          set -e
+          if (( result != 0 )); then
+            failure="$(awk '/error\[E[0-9]+\]:|panicked at |error: test failed/ { print; if (getline > 0) print; exit }' "$payload/result.log" | tr '\n' ' ' | cut -b 1-500)"
+            failure="${failure//%/%25}"
+            printf '::error title=Darwin native diagnostic::%s\n' "${failure:-Named native qualification failed before a Rust diagnostic}"
+            exit "$result"
+          fi
