@@ -814,8 +814,7 @@ impl<'a> ScalarBuildValidation<'a> {
             return Some(owner.clone());
         }
         let facts = self.results.callable_point_facts(module, item, arm)?;
-        let access = facts.projected_array_accesses.values().next()?;
-        let lanes = projected_fields(&self.prepared.project, &access.field)?;
+        let lanes = projected_field_lanes(&self.prepared.project, facts.projected_array_accesses.values().map(|access| &access.field))?;
         let extents = self.results.projected_array_extents(module, item, arm)?;
         if unit { extents.closed_owners(&lanes, HashMap::new()) }
         else { extents.closed_plain_scalar_owner(&lanes, scalar_calls) }
@@ -855,6 +854,21 @@ impl<'a> ScalarBuildValidation<'a> {
     ) -> Option<&control::CallablePointFacts> {
         self.results.callable_point_facts(module, item, arm)
     }
+}
+
+pub(super) fn projected_field_lanes<'a>(
+    project: &ScalarProject, fields: impl IntoIterator<Item = &'a ScalarStructFieldId>,
+) -> Option<BTreeMap<ScalarStructFieldId, ScalarType>> {
+    let mut lanes = BTreeMap::new();
+    let mut visited = BTreeSet::new();
+    for field in fields {
+        if visited.insert(&field.structure) {
+            lanes.extend(projected_fields(project, field)?);
+        } else if !lanes.contains_key(field) {
+            return None;
+        }
+    }
+    (!lanes.is_empty()).then_some(lanes)
 }
 
 pub(super) fn projected_fields(

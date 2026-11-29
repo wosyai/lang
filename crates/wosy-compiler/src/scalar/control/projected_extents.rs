@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 #[cfg(test)]
 use std::{cell::RefCell, rc::Rc};
 use crate::scalar::{CfgPointId, CfgPointKind, ReferenceBindingId, ReferencePlaceId,
-    ReferencePlaceProjection, ScalarExpression, ScalarReferenceCfg};
+    ReferencePlaceProjection, ScalarExpression, ScalarReferenceCfg, ScalarStructId};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::scalar) struct PreparedExtent {
@@ -369,9 +369,9 @@ impl<'a> ProjectedExtents<'a> {
     // The same aggregate before and after relocation identifies one
     // retirement, while different aggregates keep separate field lanes.
     fn retirement_owners<'b>(
-        &'b self, exit: CfgPointId, field: &ScalarStructFieldId,
-        anchors: impl IntoIterator<Item = &'b ReferenceBindingId>,
-    ) -> Option<BTreeSet<&'b ReferenceBindingId>> {
+        &'b self, exit: CfgPointId,
+        anchors: impl IntoIterator<Item = (&'b ScalarStructId, &'b ReferenceBindingId)>,
+    ) -> Option<BTreeSet<(&'b ScalarStructId, &'b ReferenceBindingId)>> {
         use CfgPointKind as K;
         let leaving = self.facts.scope_exit_bindings.as_ref()?.get(&exit)?;
         let mut successors = BTreeMap::new();
@@ -380,20 +380,20 @@ impl<'a> ProjectedExtents<'a> {
             let Some(moved) = point_of_exact_move(self.cfg, value) else { continue; };
             let K::Move { owner: source, place, ty: ScalarType::Struct(structure), .. } =
                 &self.cfg.points.get(moved.0)?.kind else { continue; };
-            if structure != &field.structure || !place.projections.is_empty() { continue; }
+            if !place.projections.is_empty() { continue; }
             let K::Bind { binding: destination } = &self.cfg.points.get(bind.0)?.kind else { continue; };
             // This index only nominates the exit binding. closed_lineage
             // checks the actual frozen install corridor for each reached move.
-            successors.entry(source).and_modify(|entry| *entry = None)
+            successors.entry((structure, source)).and_modify(|entry| *entry = None)
                 .or_insert((source != destination && moved < bind).then_some(destination));
         }
 
         let mut terminals = BTreeSet::new();
         let mut memo = BTreeMap::new();
-        for mut owner in anchors {
+        for (structure, mut owner) in anchors {
             let mut pending = BTreeSet::new();
-            while let Some(successor) = successors.get(owner) {
-                if let Some(&known) = memo.get(owner) {
+            while let Some(successor) = successors.get(&(structure, owner)) {
+                if let Some(&known) = memo.get(&(structure, owner)) {
                     owner = known;
                     break;
                 }
@@ -401,8 +401,8 @@ impl<'a> ProjectedExtents<'a> {
                 owner = (*successor)?;
             }
             if !leaving.contains(owner) { return None; }
-            terminals.insert(owner);
-            memo.extend(pending.into_iter().map(|source| (source, owner)));
+            terminals.insert((structure, owner));
+            memo.extend(pending.into_iter().map(|source| ((structure, source), owner)));
         }
         (!terminals.is_empty()).then_some(terminals)
     }
@@ -530,11 +530,15 @@ impl<'a> ProjectedExtents<'a> {
         let mut crossed_detaches = BTreeSet::new();
         let mut exact_detaches = BTreeSet::new();
         let anchors = self.facts.projected_array_accesses.values()
-            .map(|access| access.detached_from.as_ref().unwrap_or(&access.owner))
-            .chain(borrows.values().map(|loan| &loan.owner))
-            .chain(returning.as_ref().map(|output| &output.source))
+            .map(|access| (&access.field.structure, access.detached_from.as_ref().unwrap_or(&access.owner)))
+            .chain(borrows.values().map(|loan| (&loan.field.structure, &loan.owner)))
+            .chain(returning.as_ref().map(|output| (&output.field.structure, &output.source)))
             .collect::<BTreeSet<_>>();
-        let terminals = self.retirement_owners(exit, lanes.keys().next()?, anchors)?;
+        let terminals = self.retirement_owners(exit, anchors)?;
+        let mut groups = BTreeMap::<_, Vec<_>>::new();
+        for field in lanes.keys() {
+            groups.entry(&field.structure).or_default().push(field);
+        }
         let mut roots = Vec::new();
         for (&point, access) in &self.facts.projected_array_accesses {
             let requested = if access.detached_from.is_some() { &[][..] }
@@ -544,8 +548,8 @@ impl<'a> ProjectedExtents<'a> {
         for loan in borrows.values() {
             roots.push(Probe::Before(loan.issuance, &loan.owner, std::slice::from_ref(&loan.field)));
         }
-        for terminal in terminals {
-            for field in lanes.keys() {
+        for (structure, terminal) in terminals {
+            for &field in groups.get(structure)? {
                 let path = std::slice::from_ref(field);
                 if let Some(output) = returning.as_ref().filter(|output| &output.field == field && terminal == &output.source) {
                     roots.push(Probe::Before(output.read, &output.owner, &[]));
@@ -663,10 +667,11 @@ impl<'a> ProjectedExtents<'a> {
             }).collect();
             if planned.is_empty() {
                 if events.len() != 1 { return None; }
-            } else if planned.len() != events.len() || planned.len() != lanes.len()
-                || !lanes.keys().all(|field| planned.contains(field))
-            {
-                return None;
+            } else {
+                let expected = groups.get(&planned.first()?.structure)?;
+                if planned.len() != events.len() || planned.len() != expected.len()
+                    || !expected.iter().all(|field| planned.contains(field))
+                { return None; }
             }
         }
         // All lanes validate their own source and retirement. The shared census

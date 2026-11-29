@@ -22390,3 +22390,65 @@ define void @wosy_multiple_callees(i64 %count, i64 %index) {{
         }
     }
 }
+
+#[test]
+fn projected_owner_keeps_independent_nominal_carriers_in_one_body() {
+    let text = "%%start
+struct First { u8[] channel; }
+struct Second { u64[] channel; }
+generic T;
+unit(*!(T[]),u64,T) poke = fn(view,index,value) { (*view)[index] = value; };
+unit(u64,u64,u64,u64) run = fn(bytes,words,byte_index,word_index) {
+    u8[bytes] first_backing;
+    u64[words] second_backing;
+    First first = { .channel = first_backing; };
+    First live_first = first;
+    Second second = { .channel = second_backing; };
+    Second live_second = second;
+    poke<u8>(&!live_first.channel,byte_index,17);
+    poke<u64>(&!live_second.channel,word_index,101);
+    live_first.channel[byte_index];
+    live_second.channel[word_index];
+};
+run(9,6,8,5);
+%%end";
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let source = SourceIdentity::new("project".into(), "package".into(), "src/projected-two-nominal-carriers.w".into(), "r1".into());
+        let prepare = |text: &str| {
+            let parsed = parse_source(source.clone(), text.to_owned(), &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            crate::prepare_scalar_project_with_access(
+                vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+                vec![source.clone()], ScalarPreparationInputs { target_layout: layout },
+                Some(wosy_stdlib_source::CheckedAccessComponent::linked()))
+        };
+        let prepared = prepare(text).unwrap_or_else(|failure| panic!("{:?}", failure.into_ordered_diagnostics()));
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        let ir = emit_scalar_build_project_llvm(&build).unwrap().to_text();
+        let run = project_function_name(&source, "run");
+        let caller = self_tail_test_body(&ir, "void", &run);
+        assert_eq!(caller.matches("call ptr @__wosy_core_alloc").count(), 2, "{caller}");
+        assert_eq!(caller.matches("call void @__wosy_core_free").count(), 2, "{caller}");
+        assert_eq!(caller.matches("alloca { ptr, i64 }").count(), 2, "{caller}");
+        for abi in ["getelementptr inbounds i8, ptr", "getelementptr inbounds i64, ptr"] {
+            assert!(caller.contains(abi), "{caller}");
+        }
+        let invalid = text.replace("poke<u8>(&!live_first.channel", "poke<u8>(&!first.channel");
+        let errors = match prepare(&invalid) {
+            Ok(prepared) => analyze_scalar_build(&prepared).diagnostics().to_vec(),
+            Err(failure) => failure.into_ordered_diagnostics(),
+        };
+        assert!(errors.iter().any(|error| error.code == "B0003"), "{errors:?}");
+        if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
+            let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+            let adapter = format!(r#"
+define void @wosy_two_nominal_carriers(i64 %bytes, i64 %words, i64 %b, i64 %w) {{
+    call void @{run}(i64 %bytes, i64 %words, i64 %b, i64 %w)
+    ret void
+}}
+"#);
+            write_projected_owner_qualification(out, target, "projected-two-nominal-carriers", &ir, &adapter);
+        }
+    }
+}

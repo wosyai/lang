@@ -11953,9 +11953,9 @@ impl ProjectReferenceResults {
         }
         let mut certified_projected = BTreeMap::new();
         for (caller, candidates) in projected_candidates {
-            let Some((_, origin)) = candidates.values().next() else { continue; };
             let targets: BTreeSet<_> = candidates.values().map(|(site, _)| site.target).collect();
-            let Some(lanes) = crate::scalar::static_calls::projected_fields(project, &origin.field)
+            let Some(lanes) = crate::scalar::static_calls::projected_field_lanes(project,
+                candidates.values().map(|(_, origin)| &origin.field))
                 else { continue; };
             let Some(query) = self.projected_array_extents(caller.0, caller.1, caller.2) else { continue; };
             let borrows = candidates.iter().map(|(&call, (_, borrow))| (call, borrow.clone())).collect();
