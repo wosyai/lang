@@ -5,7 +5,7 @@ $root=Join-Path $ScratchParent ('rename-'+[guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($root)
 $oldTemp=$env:TEMP;$oldTmp=$env:TMP
 $env:TEMP=$ScratchParent;$env:TMP=$ScratchParent
-$phase='compile-api';$caseId='none'
+$phase='compile-api';$caseId='none';$caseFailure=$false
 try {
 Add-Type -TypeDefinition @"
 using System;
@@ -106,31 +106,55 @@ foreach($flags in @([uint32]3,[uint32]0)){
    if($sourceId -ceq $targetId){throw 'unexpected alias'}
    $phase='rename'
    $code=[FreshRename]::Rename($source,$targetHandle,'outer',$flags)
+   Write-Output "rename $caseId $code"
+   $phase='id-held'
    if([FreshRename]::Id($source) -cne $sourceId -or [FreshRename]::Id($targetHandle) -cne $targetId){throw 'held identity changed'}
    if([FreshRename]::Id($pinHandle) -cne $pinHandleId -or [FreshRename]::Id($ancestor) -cne $ancestorId){throw 'pin/ancestor changed'}
   }finally{$source.Dispose();$targetHandle.Dispose();$pinHandle.Dispose();$ancestor.Dispose()}
+  $phase='incumbent'
   if($incumbent){
    if($code -notin 80,183 -or [IO.File]::ReadAllText((Join-Path $published 'incumbent')) -cne 'leave untouched'){throw 'no-replace overwrote incumbent or returned unexpected error'}
    $old=[FreshRename]::Open($published,$attrs,7)
    try{if([FreshRename]::Id($old) -cne $oldId){throw 'incumbent identity changed'}}finally{$old.Dispose()}
   }
-  $phase='verify'
+  $phase='namespace'
   if($code -eq 0){$chosen=$published;$absent=$from}else{$chosen=$from;$absent=$published}
-  if((!$incumbent -and (Test-Path -LiteralPath $absent)) -or @(Get-ChildItem -LiteralPath $chosen -Force).Count -ne 1 -or
-      (Get-FileHash -LiteralPath (Join-Path $chosen 'library.w')).Hash -cne $contentHash -or
-      (Get-FileHash -LiteralPath $pinfile).Hash -cne $pinHash -or
-      (Get-Acl -LiteralPath $chosen).Sddl -cne $origAcl -or (Get-Acl -LiteralPath $target).Sddl -cne $targetAcl){throw 'namespace, empty child or ACL changed'}
+  $sourcePresent=[int](Test-Path -LiteralPath $from -PathType Container)
+  $targetPresent=[int](Test-Path -LiteralPath $published -PathType Container)
+  Write-Output "presence $caseId $sourcePresent $targetPresent"
+  if(!(Test-Path -LiteralPath $chosen -PathType Container) -or (!$incumbent -and (Test-Path -LiteralPath $absent))){throw 'namespace'}
+  $phase='tree-shape'
+  $count=@(Get-ChildItem -LiteralPath $chosen -Force).Count
+  Write-Output "cardinality $caseId $([Math]::Min($count,2))"
+  if($count -ne 1){throw 'unexpected cardinality'}
+  $phase='git-bytes'
+  if((Get-FileHash -LiteralPath (Join-Path $chosen 'library.w')).Hash -cne $contentHash){throw 'committed bytes'}
+  $phase='pin-bytes'
+  if((Get-FileHash -LiteralPath $pinfile).Hash -cne $pinHash){throw 'pin bytes'}
+  $phase='acl-source'
+  if((Get-Acl -LiteralPath $chosen).Sddl -cne $origAcl){throw 'source ACL'}
+  $phase='acl-target'
+  if((Get-Acl -LiteralPath $target).Sddl -cne $targetAcl){throw 'target ACL'}
+  $phase='id-reopen'
   $a=[FreshRename]::Open($chosen,$attrs,7);$b=[FreshRename]::Open($target,$attrs,7)
   try{if([FreshRename]::Id($a) -cne $sourceId -or [FreshRename]::Id($b) -cne $targetId){throw 'reopened identity differs'}}finally{$a.Dispose();$b.Dispose()}
-  Write-Output "RenameEx flags=$flags destination_DELETE=$d incumbent=$incumbent Win32=$code source/target identities unchanged; committed checkout bytes, retained pin, and ACL exact"
+  Write-Output "verified $caseId"
  }
 }
-Write-Output "OS $([Environment]::OSVersion.VersionString); PS $($PSVersionTable.PSVersion)"
 }catch{
+ $caseFailure=$true
+ Write-Output "failed $phase $caseId"
  throw "WOSY-CANARY $phase $caseId"
 }finally{
  [Environment]::SetEnvironmentVariable('TEMP',$oldTemp,'Process')
  [Environment]::SetEnvironmentVariable('TMP',$oldTmp,'Process')
+ try {
  if((Split-Path -Parent $root) -cne $ScratchParent -or (Split-Path -Leaf $root) -cnotmatch '^rename-[a-f0-9]{32}$' -or ((Get-Item -LiteralPath $root).Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'scratch custody'}
  Remove-Item -LiteralPath $root -Recurse -Force
+ if(Test-Path -LiteralPath $root){throw 'probe cleanup incomplete'}
+ Write-Output 'probe-cleanup ok'
+ }catch{
+  Write-Output 'probe-cleanup failed'
+  if(!$caseFailure){throw 'WOSY-CANARY cleanup none'}
+ }
 }
