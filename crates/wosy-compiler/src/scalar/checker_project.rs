@@ -19,7 +19,7 @@ mod pointer_proof;
 #[cfg(feature = "internal-checker")]
 mod ranked;
 #[cfg(feature = "internal-checker")]
-mod ranked_float;
+pub(super) mod ranked_float;
 #[cfg(feature = "internal-checker")]
 mod independent_guard;
 #[cfg(feature = "internal-checker")]
@@ -3019,7 +3019,7 @@ fn check_initializer_sequence<const COLLECT: bool, const PRIVATE_NESTED_SCALAR: 
 #[cfg(feature = "internal-checker")]
 fn startup_trace_atomic(predicate: &InitializerPredicate) -> bool {
     matches!(predicate, InitializerPredicate::Boolean(_) | InitializerPredicate::BooleanStorage(_)
-        | InitializerPredicate::IntegerComparison { .. })
+        | InitializerPredicate::IntegerComparison { .. } | InitializerPredicate::FloatComparison { .. })
 }
 
 #[cfg(feature = "internal-checker")]
@@ -3937,6 +3937,19 @@ fn evaluate_initializer_predicate(
             InitializerValue::Boolean(value) => Some(*value),
             _ => None,
         },
+        #[cfg(feature = "internal-checker")]
+        InitializerPredicate::FloatComparison { relation, operands } => {
+            use super::checker_directive::InitializerFloatOperand as Operand;
+            let atom = |operand: &Operand| match operand {
+                Operand::Literal(atom) => Some(*atom),
+                Operand::Storage(span) => match storage.get(span)? {
+                    InitializerValue::PassiveFloat { _atom } => Some(*_atom),
+                    _ => None,
+                },
+            };
+            let [left, right] = operands.as_ref();
+            Some(relation.accepts(atom(left)?.compare(atom(right)?)?))
+        }
         InitializerPredicate::IntegerComparison { relation, operands } => {
             fn integer<'a>(
                 operand: &'a InitializerIntegerOperand,

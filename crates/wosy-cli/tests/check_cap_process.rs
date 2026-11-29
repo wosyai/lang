@@ -1054,3 +1054,47 @@ fn pinned_ferry_cli_proves_and_refutes_the_actual_independent_route_query() {
         }
     }
 }
+
+#[test]
+fn check_cap_process_proves_and_refutes_projected_startup_float_values() {
+    for layout in ["native", "wasm-wasip1"] {
+        let project = Fixture::new();
+        let bindings = r#"
+            struct copy Sample { f32 reading; }
+            Sample record = {.reading=0.5 + 0.25;};
+            f32 field = record.reading;
+            f64[2] readings = [0.5 + 0.25, -0.0];
+            f64 sample = readings[0];
+            f64 signed = readings[1];
+        "#;
+        let failure = require("float", 13, "float.txt");
+        let program = |relation: &str| format!("%%start {bindings}\n{} %%end", failure.replacen("false", relation, 1));
+        project.package("", layout, "dev", "", &program("sample == 0.75"));
+        for (relation, good) in [
+            ("sample == 0.75", true),
+            ("sample < 0.75", false),
+            ("field == 0.75", true),
+            ("field != 0.75", false),
+            ("signed == 0.0", true),
+        ] {
+            fs::write(project.0.join("src/main.w"), program(relation)).unwrap();
+            for scope in ["--main-flow-only", "--declared-package"] {
+                for mode in [&[][..], &["--all-errors"][..]] {
+                    let mut flags = vec![scope];
+                    flags.extend(mode);
+                    let result = project.run(&flags);
+                    assert_eq!(result.status.code(), Some(if good { 0 } else { 13 }),
+                        "{layout} {scope} {relation}: {}", String::from_utf8_lossy(&result.stderr));
+                    if good {
+                        assert_terminal(&result, 0, b"", b"");
+                        assert!(!project.output().exists());
+                    } else {
+                        assert_terminal(&result, 13, b"float", b"[float]");
+                        assert_eq!(fs::read(project.output().join("float.txt")).unwrap(), b"float");
+                        project.clear();
+                    }
+                }
+            }
+        }
+    }
+}

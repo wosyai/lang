@@ -10,7 +10,7 @@ pub(in super::super) enum Atom {
 }
 
 impl Atom {
-    pub(super) fn literal(expr: &ScalarExpression, ty: &ScalarType) -> Option<Self> {
+    pub(in super::super) fn literal(expr: &ScalarExpression, ty: &ScalarType) -> Option<Self> {
         let value = match expr {
             ScalarExpression::Float { value, .. } => *value,
             ScalarExpression::Unary { operator: UnaryOperator::Negate, operand, .. } => {

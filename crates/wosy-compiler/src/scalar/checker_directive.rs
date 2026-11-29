@@ -37,6 +37,11 @@ pub(super) enum InitializerPredicate {
         relation: IntegerRelation,
         operands: Box<[InitializerIntegerOperand; 2]>,
     },
+    #[cfg(feature = "internal-checker")]
+    FloatComparison {
+        relation: IntegerRelation,
+        operands: Box<[InitializerFloatOperand; 2]>,
+    },
 }
 
 #[cfg(feature = "internal-checker")]
@@ -53,6 +58,13 @@ pub(super) enum InitializerLogic {
 pub(super) enum InitializerIntegerOperand {
     Storage(ByteSpan),
     Literal(BigInt),
+}
+
+#[cfg(feature = "internal-checker")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum InitializerFloatOperand {
+    Storage(ByteSpan),
+    Literal(super::checker_project::ranked_float::Atom),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

@@ -8489,6 +8489,28 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
         if let Some(span) = storage(expression) {
             return Some(InitializerPredicate::BooleanStorage(span));
         }
+        #[cfg(feature = "internal-checker")]
+        if let ScalarExpression::Binary { operator, left, right, .. } = expression {
+            let ty = self.occurrence_typing.checked_expression_type(left)?;
+            if matches!(ty, ScalarType::F32 | ScalarType::F64) {
+                use super::{
+                    checker_directive::InitializerFloatOperand as Operand,
+                    checker_project::ranked_float::Atom,
+                    symbolic_integer::IntegerRelation,
+                };
+                if self.occurrence_typing.checked_expression_type(right)? != ty { return None; }
+                let relation = IntegerRelation::from_operator(operator)?;
+                let operand = |expression: &ScalarExpression| {
+                    if let Some(value) = Atom::literal(expression, ty) {
+                        Some(Operand::Literal(value))
+                    } else {
+                        storage(expression).map(Operand::Storage)
+                    }
+                };
+                let operands = Box::new([operand(left)?, operand(right)?]);
+                return Some(InitializerPredicate::FloatComparison { relation, operands });
+            }
+        }
         let (relation, left, right) = self.checked_initializer_comparison(expression)?;
         let left_literal = concrete_integer_literal(left);
         let right_literal = concrete_integer_literal(right);
