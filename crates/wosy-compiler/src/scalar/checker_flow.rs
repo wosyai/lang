@@ -9051,30 +9051,41 @@ fn closed_pair_requirement_domain(
     { return None; }
     let mut criteria = Vec::<Cow<'_,B>>::new();
     let mut has_branch = false;
-    for (block_no, block) in structure.blocks.iter().enumerate() {
+    for block in &structure.blocks {
         if block.unsafe_context { return None; }
         for item in &block.items {
-            let BlockItemKind::Evaluation { expression } = item.kind else {
-                let BlockItemKind::FinalOutput(slot) = item.kind else { return None; };
-                if block_no != structure.root.0 || slot.output != 0
-                    || !structure.checker_literal_float_outputs.contains(&slot.expression)
-                { return None; }
-                continue;
-            };
-            let (site, predicate) = if let Some(directive) = structure.checker_directives.get(&expression) {
-                if directive.operation != CheckerOperation::Require || directive.output.has_module_values
-                    || !directive.output.state_files.is_empty() || directive.output.code_value.literal().is_none()
-                { return None; }
-                (expression, directive.predicate.as_ref())
-            } else {
-                let condition = match calls.conditionals.get(&expression)? {
-                    ConditionalRegion::Unit { condition, .. } => *condition,
-                    ConditionalRegion::Value { condition, .. }
-                        if structure.checked_types.expressions.get(&expression) == Some(&ScalarType::Unit) => *condition,
-                    _ => return None,
-                };
-                has_branch = true;
-                (condition, structure.checker_branches.get(&condition))
+            let (site, predicate) = match item.kind {
+                BlockItemKind::Evaluation { expression } => {
+                    if let Some(directive) = structure.checker_directives.get(&expression) {
+                        if directive.operation != CheckerOperation::Require || directive.output.has_module_values
+                            || !directive.output.state_files.is_empty() || directive.output.code_value.literal().is_none()
+                        { return None; }
+                        (expression, directive.predicate.as_ref())
+                    } else {
+                        let condition = match calls.conditionals.get(&expression)? {
+                            ConditionalRegion::Unit { condition, .. } => *condition,
+                            ConditionalRegion::Value { condition, .. }
+                                if structure.checked_types.expressions.get(&expression) == Some(&ScalarType::Unit) => *condition,
+                            _ => return None,
+                        };
+                        has_branch = true;
+                        (condition, structure.checker_branches.get(&condition))
+                    }
+                }
+                BlockItemKind::FinalOutput(slot) => {
+                    if slot.output != 0 || !matches!(structure.checked_types.expressions.get(&slot.expression),
+                        Some(ScalarType::F32 | ScalarType::F64))
+                    { return None; }
+                    if structure.checker_literal_float_outputs.contains(&slot.expression) { continue; }
+                    let ConditionalRegion::Value { condition, resume, .. } =
+                        calls.conditionals.get(&slot.expression)? else { return None; };
+                    if *resume != slot.expression { return None; }
+                    // Each terminal leaf has a literal result. A result
+                    // already declared unobserved cannot export a sample.
+                    has_branch = true;
+                    (*condition, structure.checker_branches.get(condition))
+                }
+                _ => return None,
             };
             let prepared = if let Some(tree) = structure.checker_ordinary_booleans.get(&site) {
                 Cow::Borrowed(tree)
@@ -9092,7 +9103,7 @@ fn closed_pair_requirement_domain(
     }
     if !has_branch { return None; }
     // Only exact pattern-equivalent cells enter a proof-only body that
-    // cannot export symbolic state or return a nonconstant result. Keep
+    // cannot export symbolic state or supply results to another modeled call. Keep
     // walking the original CFG to record each actual path and diagnostic.
     let (axes, literals) = compound_terminal_pair(criteria.iter().map(Cow::as_ref), roots)?;
     terminal_pair_partition(entry, axes, literals, &mut 0)

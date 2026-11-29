@@ -2897,15 +2897,18 @@ fn isolated_full_width_pair_branches_keep_real_paths_and_diagnostics() {
         "local".into(), "app".into(), "src/main.w".into(), "full-width-pair-branches".into());
     for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         for (ty, floor) in [("u128","0".to_owned()),("i128",i128::MIN.to_string())] {
-            let query=|guard:&str, expected:&str| {
+            let query=|guard:&str, expected:&str, piecewise:bool| {
+                let (then_value,else_value,continuation) = if piecewise { ("1.0","2.0","") }
+                    else { ("","","; 1.0") };
                 let text = format!(r#"%%start
                     f32({ty},{ty}) query = fn(left,right) {{
                         if ({guard}) {{
                             core.require(left <= right, {{.stdout="";.stderr="strict branch";.code=70;.files=[];}});
+                            {then_value}
                         }} else {{
                             core.require({expected}, {{.stdout="";.stderr="complementary branch";.code=71;.files=[];}});
-                        }};
-                        1.0
+                            {else_value}
+                        }} {continuation}
                     }};
                 %%end"#);
                 let parse = parse_source(owner.clone(),text.clone(),&[]);
@@ -2927,17 +2930,26 @@ fn isolated_full_width_pair_branches_keep_real_paths_and_diagnostics() {
                 }
                 symbolic
             };
-            let proved = query("left < right","left >= right");
+            let proved = query("left < right","left >= right",false);
             assert!(proved.active && proved.directives.is_empty());
-            let failed = query("left < right","left > right");
+            let failed = query("left < right","left > right",false);
             let [only] = failed.directives.as_slice() else { panic!("only the real equality path can fail"); };
             assert_eq!(only.code().to_string(),"71");
             for axis in [0,1] {
                 assert!(only.witness.intervals_at(0,axis).unwrap().map(|(lo,hi)| (lo.to_string(),hi.to_string()))
                     .eq([(floor.clone(),floor.clone())]));
             }
-            let offset = query("left < right && right > 0","left >= right || right <= 0");
+            let offset = query("left < right && right > 0","left >= right || right <= 0",false);
             assert!(offset.active && offset.directives.is_empty());
+            let piecewise = query("left < right","left >= right",true);
+            assert!(piecewise.active && piecewise.directives.is_empty());
+            let piecewise_failed = query("left < right","left > right",true);
+            let [only] = piecewise_failed.directives.as_slice() else { panic!("entire selected tail still has one false region"); };
+            assert_eq!(only.code().to_string(),"71");
+            for axis in [0,1] {
+                assert!(only.witness.intervals_at(0,axis).unwrap().map(|(lo,hi)| (lo.to_string(),hi.to_string()))
+                    .eq([(floor.clone(),floor.clone())]));
+            }
         }
     }
 }
