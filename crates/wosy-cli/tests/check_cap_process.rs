@@ -1935,6 +1935,8 @@ fn signed_radix_lexical_requirements_select_actual_correlated_keys() {
         prove("key >= 0", "key > residue", Some(0));
         prove("key <= -500", "key < quotient", None);
         prove("key <= -500", "key > quotient", Some(i32::MIN));
+        prove("key <= -500", "key < quotient && quotient < residue", None);
+        prove("key <= -500", "key > quotient || quotient > residue", Some(i32::MIN));
     }
 }
 
@@ -2776,5 +2778,56 @@ fn deep_authored_lent_cell_predicate_never_confuses_the_original_typed_branch() 
                 assert!(verify(delta, Some((!selected, exit)), scope).1.is_err(), "cannot use the opposite effect");
             }
         }
+    }
+}
+
+#[test]
+fn unsigned_radix_lexical_requirements_keep_full_width_native_keys_exact() {
+    use wosy_compiler::{
+        derive_scalar_declarations_from_cst, parse_source, prepare_loaded_scalar_ordered_local_proof_contexts,
+        ScalarCheckerScope, ScalarPreparationInputs, ScalarTargetLayout,
+    };
+    let owner = wosy_syntax::SourceIdentity::new(
+        "local".into(), "app".into(), "src/main.w".into(), "actual-unsigned-radix-relations".into());
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prove = |ty, region: &str, claim: &str, expected: &[u128]| {
+            let text = format!(r#"%%start
+                f32({ty}) query = fn(key) {{
+                    {ty} quotient = key / 7;
+                    {ty} residue = key % 7;
+                    if ({region}) {{
+                        core.require({claim}, {{.stdout="";.stderr="unsigned radix";.code=13;.files=[];}});
+                        1.0
+                    }} else {{ 0.0 }}
+                }};
+            %%end"#);
+            let prepare = || {
+                let parsed = parse_source(owner.clone(), text.clone(), &[]);
+                assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+                prepare_loaded_scalar_ordered_local_proof_contexts(
+                    vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
+                    [], vec![owner.clone()], ScalarPreparationInputs { target_layout }, ScalarCheckerScope::CurrentPackage, Vec::new(),
+                ).unwrap()
+            };
+            let first = prepare().run_private_authored_root(std::num::NonZeroUsize::MIN).unwrap_or_else(|error| panic!("{ty} {region} / {claim} (capped): {error:?}")).0;
+            let all = prepare().run().unwrap_or_else(|error| panic!("{ty} {region} / {claim} (uncapped): {error:?}"));
+            assert!(first.active && all.active);
+            assert_eq!(first.directives, all.directives[..all.directives.len().min(1)]);
+            assert_eq!(all.directives.len(), expected.len(), "{ty} {region} / {claim}");
+            for (failure, expected) in all.directives.iter().zip(expected) {
+                assert_eq!(&text[failure.condition.start as usize..failure.condition.end as usize], claim);
+                let expected = expected.to_string();
+                assert!(failure.witness.intervals_at(0, 0).unwrap()
+                    .map(|(lo, hi)| (lo.to_string(), hi.to_string())).eq([(expected.clone(), expected)]));
+            }
+        };
+        prove("u64", "key >= 500", "quotient > residue", &[]);
+        prove("u64", "key >= 500", "quotient < residue", &[500]);
+        prove("u128", "key <= 500", "key > residue && quotient > residue", &[0, 8]);
+        prove("u128", "key >= 0", "key >= residue && key >= quotient", &[]);
+        let first = u128::MAX - 2;
+        let region = format!("key >= {first}");
+        prove("u128", &region, "key > quotient && quotient > residue", &[]);
+        prove("u128", &region, "key < quotient && quotient < residue", &[first]);
     }
 }

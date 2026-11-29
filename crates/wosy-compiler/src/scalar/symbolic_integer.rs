@@ -1531,3 +1531,95 @@ fn signed_radix_projection_matches_exact_signed_pairs() {
     }
     assert!(signed_radix_projection(&input, &quotient, &residue, &BigInt::from(-1), &mut 0).is_none());
 }
+
+// A radix triple has finitely many orders even when its coordinates span
+// i128/u128. On each sign half, radix > 1 makes x a strict extreme except
+// when q=0 (x=r), and x=q only at zero. Solve the exact residual q/r order
+// in each algebraic lane rather than enumerating any numeric input domain.
+#[cfg(feature = "internal-checker")]
+pub(super) fn signed_radix_order_representatives(
+    input: &IntegerSet, quotient: &IntegerSet, remainder: &IntegerSet, radix: &BigInt, work: &mut usize,
+) -> Option<Vec<[BigInt; 3]>> {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    use super::checker_flow::charge_call_work;
+    if radix <= &BigInt::from(1u8) { return None; }
+    let zero = BigInt::default();
+    let equal = IntegerRelation::from_operator(&BinaryOperator::Equal)?;
+    let mut representatives = std::collections::BTreeMap::new();
+    for (sign, domain_relation, axis_relation) in [
+        (Greater, BinaryOperator::GreaterEqual, BinaryOperator::Greater),
+        (Less, BinaryOperator::Less, BinaryOperator::Less),
+    ] {
+        charge_call_work(work, input.interval_count())?;
+        let sign_domain = input.keep_relation(IntegerRelation::from_operator(&domain_relation)?, &zero);
+        if sign_domain.is_empty() { continue; }
+        let nonzero = IntegerRelation::from_operator(&axis_relation)?;
+        for zero_q in [true, false] {
+            charge_call_work(work, quotient.interval_count())?;
+            let q = quotient.keep_relation(if zero_q { equal } else { nonzero }, &zero);
+            if q.is_empty() { continue; }
+            for zero_r in [true, false] {
+                charge_call_work(work, remainder.interval_count())?;
+                let r = remainder.keep_relation(if zero_r { equal } else { nonzero }, &zero);
+                if r.is_empty() { continue; }
+                let input_q = if zero_q && zero_r { Equal } else { sign };
+                let input_r = if zero_q { Equal } else { sign };
+                for (q_r, relation) in [(Less, BinaryOperator::Less), (Equal, BinaryOperator::Equal),
+                    (Greater, BinaryOperator::Greater)] {
+                    charge_call_work(work, 1)?;
+                    if let Some(point) = signed_radix_order_witness(&sign_domain, &q, &r, radix, [1, 2],
+                        IntegerRelation::from_operator(&relation)?, work)?
+                    {
+                        representatives.entry([input_q, input_r, q_r])
+                            .and_modify(|prior: &mut [BigInt; 3]| if point[0] < prior[0] { *prior = point.clone(); })
+                            .or_insert(point);
+                    }
+                }
+            }
+        }
+    }
+    let mut result = representatives.into_values().collect::<Vec<_>>();
+    result.sort_unstable_by(|left, right| left[0].cmp(&right[0]));
+    Some(result)
+}
+
+#[cfg(all(test, feature = "internal-checker"))]
+#[test]
+fn exact_radix_compound_order_representatives_match_sparse_point_oracle() {
+    let range = |low: i32, high: i32| IntegerSet::closed_interval(low.into(), high.into()).unwrap();
+    let x = range(-70, -21).join(range(-17, 4)).join(range(9, 83));
+    let q = range(-50, -7).join(range(-5, 11)).join(range(14, 70));
+    let r = range(-13, -4).join(range(-2, 2)).join(range(4, 15));
+    for radix in 2i32..=17 {
+        let mut expected = std::collections::BTreeMap::new();
+        for input in -70i32..=83 {
+            let quotient = input / radix;
+            let remainder = input % radix;
+            if x.contains(&input.into()) && q.contains(&quotient.into()) && r.contains(&remainder.into()) {
+                expected.entry([input.cmp(&quotient), input.cmp(&remainder), quotient.cmp(&remainder)])
+                    .or_insert([input, quotient, remainder].map(BigInt::from));
+            }
+        }
+        let mut expected = expected.into_values().collect::<Vec<_>>();
+        expected.sort_unstable_by(|left, right| left[0].cmp(&right[0]));
+        let mut work = 0;
+        let found = signed_radix_order_representatives(&x, &q, &r, &radix.into(), &mut work).unwrap();
+        assert_eq!(found, expected, "radix {radix}");
+    }
+}
+
+#[cfg(all(test, feature = "internal-checker"))]
+#[test]
+fn exact_radix_compound_orders_have_bounded_work_per_typed_axis_shape() {
+    let mut used = Vec::new();
+    for width in [8usize, 16, 32, 64, 128] {
+        let top = (BigInt::from(1u8) << width) - 1u8;
+        let set = IntegerSet::closed_interval(BigInt::default(), top).unwrap();
+        let mut work = 0;
+        let representatives = signed_radix_order_representatives(&set, &set, &set, &7u8.into(), &mut work).unwrap();
+        assert_eq!(representatives.iter().map(|row| row[0].to_string()).collect::<Vec<_>>(),
+            ["0", "1", "7", "8", "9"]);
+        used.push(work);
+    }
+    assert!(used.iter().copied().max().unwrap() < 1_024, "{used:?}");
+}

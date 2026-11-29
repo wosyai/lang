@@ -8905,6 +8905,63 @@ pub(super) fn single_lexical_requirement(
 }
 
 #[cfg(feature = "internal-checker")]
+fn radix_lexical_operands(
+    tree: &super::reference::CheckerOrdinaryBoolean, roots: &IntegerRoots<'_>,
+) -> Option<Vec<[usize; 2]>> {
+    use super::reference::CheckerOrdinaryBoolean as B;
+    let mut pending = vec![tree];
+    let mut operands = Vec::new();
+    while let Some(node) = pending.pop() {
+        match node {
+            B::And(children) | B::Or(children) => pending.extend(children.iter()),
+            B::Not(inner) => pending.push(inner),
+            B::Constant(_) => {}
+            B::Lexical(comparison) => operands.push(prepared_comparison_axes(roots, comparison)?),
+            _ => return None,
+        }
+    }
+    (operands.len() > 1).then_some(operands)
+}
+
+// Every predicate in this fragment depends only on the orders of the same
+// three authenticated coordinates. The ordinary evaluator still records
+// each original short-circuit occurrence on the selected real triples.
+#[cfg(feature = "internal-checker")]
+fn radix_lexical_representatives(
+    before: &IntegerInputs, operands: &[[usize; 2]], work: &mut usize,
+) -> Option<IntegerInputs> {
+    let mut scoped = Vec::new();
+    for row in &before.0 {
+        let Some(relation) = row.closed_radix.as_ref() else {
+            charge_call_work(work, row.len())?;
+            scoped.push(row.clone());
+            continue;
+        };
+        if !operands.iter().all(|axes| radix_order_endpoints(row, *axes).is_some()) { return None; }
+        let original = [Some(relation.input), relation.quotient, relation.remainder];
+        let read = |axis: Option<usize>| match axis {
+            Some(axis) => row.get(axis).map(Rc::as_ref),
+            None => Some(relation.domain.as_ref()),
+        };
+        let representatives = super::symbolic_integer::signed_radix_order_representatives(
+            read(original[0])?, read(original[1])?, read(original[2])?, &relation.radix, work)?;
+        for point in representatives {
+            charge_call_work(work, row.len())?;
+            let mut witness = row.clone();
+            witness.closed_radix = None;
+            for (axis, value) in original.into_iter().zip(&point) {
+                if let Some(axis) = axis {
+                    witness.charge_affine_replacement(axis, 1, work)?;
+                    witness.replace_domain(axis, Rc::new(IntegerSet::singleton(value)));
+                }
+            }
+            scoped.push(witness);
+        }
+    }
+    Some(IntegerInputs(scoped))
+}
+
+#[cfg(feature = "internal-checker")]
 fn project_callable_compound_directive<'a>(
     calls: &'a FunctionCallSites, roots: &mut IntegerRoots<'a>, path: &mut IntegerInputs,
     site: OccurrenceOrdinal, tree: Option<&super::reference::CheckerOrdinaryBoolean>,
@@ -8959,7 +9016,14 @@ fn project_callable_compound_directive<'a>(
                 work = tracker.borrow().work.get();
                 [failed, IntegerInputs::default()]
             } else {
-                before.ordinary_boolean(tree, roots, [require, !require],
+                let representatives;
+                let domain = if require && carries_radix {
+                    if let Some(operands) = radix_lexical_operands(tree, roots) {
+                        representatives = radix_lexical_representatives(&before, &operands, &mut work)?;
+                        &representatives
+                    } else { &before }
+                } else { &before };
+                domain.ordinary_boolean(tree, roots, [require, !require],
                     &mut work, Some((calls, *condition, tracker)))?
             }
         } else {
@@ -9511,6 +9575,14 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                                         Some(tree), directive.operation, failures)?;
                                     continue;
                                 }
+                            }
+                            if radix_lexical_operands(tree, roots).is_some_and(|operands| path.0.iter()
+                                .all(|row| !row.has_closed_radix()
+                                    || operands.iter().all(|axes| radix_order_endpoints(row, *axes).is_some())))
+                            {
+                                project_callable_compound_directive(calls, roots, &mut path, expression,
+                                    Some(tree), directive.operation, failures)?;
+                                continue;
                             }
                         }
                     }
@@ -11125,8 +11197,10 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                                         && matches!(operation, AuthoredIntegerOperation::Divide | AuthoredIntegerOperation::Remainder)
                                         && left.1.is_some_and(|axis| axis < roots.parameters)
                                         && right.0.is_some_and(|value| value.sign() == num_bigint::Sign::Plus)
-                                        && matches!(receiver.ty, ScalarType::I8 | ScalarType::I16 | ScalarType::I32 | ScalarType::I64 | ScalarType::I128)
+                                        && is_integer_type(&receiver.ty)
                                     {
+                                        // The same exact relation applies on unsigned lanes:
+                                        // their declared type admits only the nonnegative half.
                                         path = path.bind_closed_radix(operation, left.1?, right.0?, &receiver.ty, work)?;
                                     } else {
                                         path = path.finite_ordinary_calculation(operation, left, right, &receiver.ty, work)?;
