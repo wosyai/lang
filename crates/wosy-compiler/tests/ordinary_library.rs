@@ -4789,6 +4789,34 @@ u64(u64,u64) observe_exclusive = fn(count,index) {
         _read(owner,index) + 2
     }
 };
+u64(u64,u64) observe_optional = fn(count,index) {
+    Branch[] owner = _build(count);
+    if (index == 0) {
+        _read(owner,index)
+    } else {
+        *(u64[]) retained = &owner[0].tips[0].payload;
+        (*retained)[index] + 40
+    }
+};
+u64(u64,u64) observe_explicit = fn(count,index) {
+    Branch[] directly_owned = _build(count);
+    if (index == 0) {
+        _read(directly_owned,index)
+    } else {
+        unsafe { core.free(&directly_owned); };
+        index + 70
+    }
+};
+u64(Branch[],u64) _carry_sparse = fn(owned,index) { _read(owned,index) };
+u64(u64,u64) observe_sparse_relay = fn(count,index) {
+    if (index == 0) {
+        Branch[] short = _build(count);
+        _carry_sparse(short,index)
+    } else {
+        Branch[] long = _alternate(count);
+        _carry_sparse(long,index)
+    }
+};
 %%end"#;
     let fixture = format!("{declarations_and_first}u64(u64) alternate_factory = fn(index) {{ index + 29 }};\nBranch[](u64) _alternate{other}{footer}");
     let src = source("projected_indexed_tree_sparse_formal", "src/main.w");
@@ -4819,6 +4847,19 @@ u64(u64,u64) observe_exclusive = fn(count,index) {
         let [first, second] = calls.as_slice() else { panic!("exact private callee must handle two owning occurrences"); };
         assert_ne!(first.get_operand(2).unwrap().value(), second.get_operand(2).unwrap().value());
         let observer_branch = function_with_suffix(&module, "observe_branch");
+        let observer_optional = function_with_suffix(&module, "observe_optional");
+        let optional = module.get_function(&observer_optional).unwrap().print_to_string().to_string();
+        assert!(optional.contains("indexed_root_cleanup") && optional.contains("tree_received_root_live"), "{optional}");
+        assert_eq!(optional.matches("call void @__wosy_core_free(").count(), 4, "{optional}");
+        let observer_explicit = function_with_suffix(&module, "observe_explicit");
+        let explicit = module.get_function(&observer_explicit).unwrap().print_to_string().to_string();
+        assert!(explicit.contains("indexed_root_cleanup"), "{explicit}");
+        let observer_sparse_relay = function_with_suffix(&module, "observe_sparse_relay");
+        let sparse = module.get_function(&function_with_suffix(&module, "_carry_sparse")).unwrap();
+        assert_eq!(sparse.get_linkage(), inkwell::module::Linkage::Internal);
+        assert_eq!(sparse.count_params(), 3);
+        let sparse_ir = sparse.print_to_string().to_string();
+        assert!(!sparse_ir.contains("__wosy_core_free") && !sparse_ir.contains("__wosy_core_alloc"), "{sparse_ir}");
         let observer_exclusive = function_with_suffix(&module, "observe_exclusive");
         for name in [&observer_a, &observer_b, &observer_both, &observer_branch, &observer_exclusive] {
             let output = module.get_function(name).unwrap().print_to_string().to_string();
@@ -4837,8 +4878,24 @@ u64(u64,u64) observe_exclusive = fn(count,index) {
         _read(owner,index) + 2
     };
     result + _read(owner,index)"#);
+        let stale_optional = fixture.replace(r#"    if (index == 0) {
+        _read(owner,index)
+    } else {
+        *(u64[]) retained = &owner[0].tips[0].payload;
+        (*retained)[index] + 40
+    }"#, r#"    u64 value = if (index == 0) {
+        _read(owner,index)
+    } else {
+        index + 50
+    };
+    *(u64[]) invalid = &owner[0].tips[0].payload;
+    value + (*invalid)[index]"#);
+        let explicit_then_transfer = fixture.replace("        index + 70",
+            "        _read(directly_owned,index) + 70");
         for (label, invalid) in [("read a child absent in a real input", absence),
-            ("consume the root again after either exclusive handoff", repeat)] {
+            ("consume the root again after either exclusive handoff", repeat),
+            ("read an owner after a join where it might have moved", stale_optional),
+            ("consume the same allocation after explicit retirement", explicit_then_transfer)] {
             let result = match prepare_scalar_project_with_access(
                 vec![(declarations(&src, &invalid), Vec::new())], vec![src.clone()],
                 ScalarPreparationInputs { target_layout }, Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
@@ -4855,6 +4912,24 @@ u64(u64,u64) observe_exclusive = fn(count,index) {
             let adapter = format!(r#"
 define i64 @wosy_checked_projected_observe(i64 %count, i64 %index, i64 %which) {{
 entry:
+    %use_relay = icmp eq i64 %which, 7
+    br i1 %use_relay, label %relay, label %try_explicit
+relay:
+    %through = call i64 @{observer_sparse_relay}(i64 %count, i64 %index)
+    ret i64 %through
+try_explicit:
+    %use_explicit = icmp eq i64 %which, 6
+    br i1 %use_explicit, label %explicit, label %try_optional
+explicit:
+    %retired = call i64 @{observer_explicit}(i64 %count, i64 %index)
+    ret i64 %retired
+try_optional:
+    %use_optional = icmp eq i64 %which, 5
+    br i1 %use_optional, label %optional, label %choose
+optional:
+    %maybe = call i64 @{observer_optional}(i64 %count, i64 %index)
+    ret i64 %maybe
+choose:
     %use_exclusive = icmp eq i64 %which, 4
     br i1 %use_exclusive, label %exclusive, label %distinct
 exclusive:

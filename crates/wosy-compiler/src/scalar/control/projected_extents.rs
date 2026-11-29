@@ -279,6 +279,7 @@ pub(crate) struct ClosedProjectedOwner {
     pub(crate) formal_trees: BTreeMap<usize, super::projected_tree::IndexedTreeInput>,
     pub(crate) tree_handoffs: BTreeMap<usize, super::projected_tree::IndexedTreeHandoff>,
     pub(crate) tree_handoff_inputs: BTreeSet<super::projected_tree::IndexedTreeInputKey>,
+    pub(crate) conditional_handoff_inputs: BTreeMap<ReferenceBindingId, super::projected_tree::IndexedTreeInputKey>,
     pub(crate) received_block_releases: BTreeMap<usize, Vec<(ReferenceBindingId, ScalarType)>>,
     pub(crate) recover_standard_origin: bool,
     pub(crate) indexed_plain_releases: BTreeMap<ReferenceBindingId, ScalarType>,
@@ -939,17 +940,19 @@ impl<'a> ProjectedExtents<'a> {
     }
 
     // Follow the exact authored CFG from the first owned binding. On
-    // every path out of that scope exactly one certified call consumes it.
+    // a departing path at most one certified call consumes it. Preserve
+    // whether any predecessor retains the root for lexical cleanup.
     // Track pre/post-consumption separately: a merge must not inherit the
     // proof from only one predecessor.
-    fn indexed_tree_handoffs_exact_once(&self, start: CfgPointId, handoffs: &BTreeSet<CfgPointId>,
+    fn indexed_tree_handoff_coverage(&self, start: CfgPointId, handoffs: &BTreeSet<CfgPointId>,
         owner: &ReferenceBindingId,
-    ) -> Option<()> {
+    ) -> Option<bool> {
         let leaving = self.facts.scope_exit_bindings.as_ref()?;
         let leaves_owner = |cursor| leaving.get(&cursor).is_some_and(|bindings| bindings.contains(owner));
         let mut pending = vec![(start, false)];
         let mut seen = BTreeSet::new();
         let mut observed = BTreeSet::new();
+        let mut retained = false;
         while let Some((cursor, mut transferred)) = pending.pop() {
             if !seen.insert((cursor, transferred)) { continue; }
             if handoffs.contains(&cursor) {
@@ -959,12 +962,12 @@ impl<'a> ProjectedExtents<'a> {
             }
             let point = self.cfg.points.get(cursor.0)?;
             if leaves_owner(cursor) || point.successors.is_empty() {
-                if !transferred { return None; }
+                retained |= !transferred;
             } else {
                 pending.extend(point.successors.iter().map(|&next| (next, transferred)));
             }
         }
-        (&observed == handoffs).then_some(())
+        (&observed == handoffs).then_some(retained)
     }
 
     pub(in crate::scalar) fn indexed_tree_receiver(
@@ -1104,6 +1107,7 @@ impl<'a> ProjectedExtents<'a> {
         }
         let mut tree_handoffs = BTreeMap::new();
         let mut inputs_moved = BTreeSet::new();
+        let mut conditional_handoff_inputs = BTreeMap::new();
         let mut handoff_paths = BTreeMap::<IndexedTreeInputKey, (&ReferenceBindingId, BTreeSet<CfgPointId>)>::new();
         let mut handoff_ends = BTreeMap::<&ReferenceBindingId, BTreeSet<CfgPointId>>::new();
         // A finite forward graph proves its mandatory points in one scan.
@@ -1126,8 +1130,7 @@ impl<'a> ProjectedExtents<'a> {
             mandatory
         });
         for (&occurrence, &point) in handoffs {
-            if !self.facts.indexed_owner_root_releases.is_empty()
-                || self.cfg.primary_call_point(OccurrenceOrdinal(occurrence)) != Some(point)
+            if self.cfg.primary_call_point(OccurrenceOrdinal(occurrence)) != Some(point)
                 || !call_points.insert(point)
             { return None; }
             let K::Call { output: 0, argument_points, .. } = &self.cfg.points.get(point.0)?.kind
@@ -1161,10 +1164,16 @@ impl<'a> ProjectedExtents<'a> {
         }
         for (key, (owner, calls)) in handoff_paths {
             let source = *inputs.get(&key)?;
-            if calls.len() != 1 || !forward_mandatory.as_ref().is_some_and(|points| points.contains(calls.first().expect("collected call"))) {
-                self.indexed_tree_handoffs_exact_once(*owner_start.get(&source.owner)?, &calls, &source.owner)?;
-            }
-            if indexed_plain_releases.remove(owner).is_none() || !inputs_moved.insert(key) { return None; }
+            let all_paths = calls.len() == 1 && forward_mandatory.as_ref().is_some_and(|points|
+                points.contains(calls.first().expect("collected call")));
+            let may_retain = !all_paths
+                && self.indexed_tree_handoff_coverage(*owner_start.get(&source.owner)?, &calls, &source.owner)?;
+            if may_retain {
+                if !indexed_plain_releases.contains_key(owner)
+                    || conditional_handoff_inputs.insert(source.owner.clone(), key).is_some()
+                { return None; }
+            } else if indexed_plain_releases.remove(owner).is_none() { return None; }
+            if !inputs_moved.insert(key) { return None; }
         }
         let forward_graph = self.cfg.points.iter().all(|point| point.successors.iter().all(|next| *next > point.id));
         let mut mandatory = BTreeSet::new();
@@ -1195,7 +1204,7 @@ impl<'a> ProjectedExtents<'a> {
             false
         };
         let mut indexed_root_releases = HashMap::new();
-        let mut conditional_root_releases = BTreeSet::new();
+        let mut conditional_root_releases = conditional_handoff_inputs.keys().cloned().collect::<BTreeSet<_>>();
         let mut root_retirements = BTreeMap::<_, BTreeSet<_>>::new();
         let mut release_points = BTreeSet::new();
         let mut release_addresses = BTreeSet::new();
@@ -1226,6 +1235,9 @@ impl<'a> ProjectedExtents<'a> {
                 || !release_points.insert(event.release) || !indexed_plain_releases.contains_key(&event.owner)
                 || *owner_start.get(&event.owner)? >= event.address
                 || owner_end.contains_key(&event.owner)
+                || handoff_ends.get(&event.owner).is_some_and(|ends| ends.iter().any(|&end|
+                    has_reachable(end, event.address, &mut |next| next == event.address)
+                        || has_reachable(event.address, end, &mut |next| next == end)))
             { return None; }
             if mandatory.contains(&event.release) {
                 indexed_plain_releases.remove(&event.owner)?;
@@ -1479,7 +1491,7 @@ impl<'a> ProjectedExtents<'a> {
             received_block_releases.entry(*owner_scopes.get(&owner)?).or_default().push((owner, element));
         }
         Some(ClosedProjectedOwner {
-            bindings: events, received_trees, formal_trees, tree_handoffs, tree_handoff_inputs: inputs_moved, conditional_children, indexed_move_roots,
+            bindings: events, received_trees, formal_trees, tree_handoffs, tree_handoff_inputs: inputs_moved, conditional_handoff_inputs, conditional_children, indexed_move_roots,
             received_block_releases,
             indexed_borrows: loans.borrows, indexed_accesses: loans.reads,
             indexed_root_releases, indexed_root_release_points: release_points, conditional_root_releases,
@@ -2269,7 +2281,7 @@ impl<'a> ProjectedExtents<'a> {
             indexed_root_release_points: root_release_at.into_keys().collect(), conditional_root_releases, conditional_children, branch_children, initially_absent_children, absent_child_joins,
             indexed_release_points: index_release_at.into_keys().collect(), indexed_borrows: indexed_loans.borrows,
             indexed_accesses: indexed_loans.reads, replacements, accesses, borrows,
-            elements: lanes.clone(), releases, returning, returning_tree, inline_tree_abi: None, forwarded_tree: None, received_trees: BTreeMap::new(), formal_trees: BTreeMap::new(), tree_handoffs: BTreeMap::new(), tree_handoff_inputs: BTreeSet::new(), received_block_releases: BTreeMap::new(), recover_standard_origin, indexed_plain_releases, detached_releases, vacant_releases })
+            elements: lanes.clone(), releases, returning, returning_tree, inline_tree_abi: None, forwarded_tree: None, received_trees: BTreeMap::new(), formal_trees: BTreeMap::new(), tree_handoffs: BTreeMap::new(), tree_handoff_inputs: BTreeSet::new(), conditional_handoff_inputs: BTreeMap::new(), received_block_releases: BTreeMap::new(), recover_standard_origin, indexed_plain_releases, detached_releases, vacant_releases })
     }
 
     fn verify_closed_owner_flow<'b>(

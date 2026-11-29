@@ -475,17 +475,22 @@ fn take_generated<'ctx>(
 ) -> Result<ProjectedArrayPair<'ctx>, String> {
     let NamedPair { name, pair } = frame.generated.remove(source)
         .ok_or("missing exclusive projected allocation source")?;
-    let Some((backing, ScalarType::RuntimeArray { element: actual, .. })) = state.storage.get(&name) else {
+    verify_generated_pair(state, &name, &pair, element)?;
+    state.runtime_array_owners.insert(name, false);
+    Ok(pair)
+}
+
+fn verify_generated_pair(
+    state: &EmitState<'_, '_>, name: &str, pair: &ProjectedArrayPair<'_>, element: &ScalarType,
+) -> Result<(), String> {
+    let Some((backing, ScalarType::RuntimeArray { element: actual, .. })) = state.storage.get(name) else {
         return Err("projected move lost its ordinary lexical allocation".into());
     };
     if *backing != pair.backing || actual.as_ref() != element
-        || state.runtime_array_allocations.get(&name) != Some(&true)
-        || state.runtime_array_owners.get(&name) != Some(&true)
-    {
-        return Err("projected move source differs from its canonical backing".into());
-    }
-    state.runtime_array_owners.insert(name, false);
-    Ok(pair)
+        || state.runtime_array_allocations.get(name) != Some(&true)
+        || state.runtime_array_owners.get(name) != Some(&true)
+    { return Err("projected move source differs from its canonical backing".into()); }
+    Ok(())
 }
 
 pub(super) fn finish_binding<'ctx>(
@@ -1516,14 +1521,24 @@ pub(super) fn take_tree_handoff<'ctx>(
     }
     let mut sidecars = Vec::with_capacity(handoff.lanes.len());
     for (&slot, lane) in &handoff.lanes {
+        let conditional = frame.plan.conditional_handoff_inputs.get(&lane.input.owner) == Some(&lane.receipt);
         if indexed_root(&frame.plan, &lane.owner) != &lane.input.owner
-            || frame.live_roots.contains_key(&lane.input.owner)
+            || frame.live_roots.contains_key(&lane.input.owner) != conditional
         { return Err("indexed tree handoff changed original custody".into()); }
-        let root = take_generated(state, &mut frame, &lane.owner, &lane.input.shape.root_element)?;
+        let root = if conditional {
+            let NamedPair { name, pair } = frame.generated.get(&lane.owner).ok_or("conditional handoff lost its original backing")?;
+            verify_generated_pair(state, name, pair, &lane.input.shape.root_element)?;
+            set_indexed_live(context, state, frame.live_roots[&lane.input.owner], false)?;
+            pair.clone()
+        } else {
+            take_generated(state, &mut frame, &lane.owner, &lane.input.shape.root_element)?
+        };
         if !matches!(arguments.get(slot), Some(BasicMetadataValueEnum::PointerValue(pointer)) if *pointer == root.backing()) {
             return Err("indexed tree handoff used a different root argument".into());
         }
-        let original = frame.handoff_sidecars.remove(&lane.receipt).ok_or("indexed tree handoff lost its original sidecar")?;
+        let original = if conditional { frame.handoff_sidecars.get(&lane.receipt).copied() }
+            else { frame.handoff_sidecars.remove(&lane.receipt) }
+            .ok_or("indexed tree handoff lost its original sidecar")?;
         let needs_repack = lane.cohort_projection.is_some() || !lane.retired.is_empty() || (!lane.cohort_conditions.is_empty()
             && lane.forwarded_shape().nodes.iter().zip(&lane.input.shape.nodes)
                 .any(|(out, old)| out.presence != old.presence));
@@ -1546,8 +1561,10 @@ pub(super) fn take_tree_handoff<'ctx>(
         for parent in lane.input.shape.nodes.iter().filter_map(|node| node.parent) {
             parents.insert(lane.input.subtree_identity(parent).ok_or("nonrepresentable handoff subtree")?);
         }
-        for parent in parents {
-            frame.children.remove(&parent).ok_or("indexed tree handoff lost child inventory")?;
+        if !conditional {
+            for parent in parents {
+                frame.children.remove(&parent).ok_or("indexed tree handoff lost child inventory")?;
+            }
         }
         sidecars.push(sidecar);
     }
@@ -1571,6 +1588,9 @@ pub(super) fn release_root<'ctx>(
     let mut frame = state.projected_owner.take().expect("projected root cleanup");
     for (owner, element) in direct {
         let root = indexed_root(&frame.plan, &owner);
+        if let Some(key) = frame.plan.conditional_handoff_inputs.get(root) {
+            frame.handoff_sidecars.remove(key).ok_or("conditional cleanup lost its alternate handoff sidecar")?;
+        }
         let resume = if let Some(flag) = frame.live_roots.remove(root) {
             let active = state.builder.build_load(context.bool_type(), flag, "indexed_root_live")
                 .map_err(builder_error)?.into_int_value();
