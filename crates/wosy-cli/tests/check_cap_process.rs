@@ -3476,3 +3476,29 @@ fn finite_float_symbolic_calls_require_exact_declared_unary_effects() {
         }
     }
 }
+
+#[test]
+fn readonly_numeric_reuse_authenticates_current_seed_not_just_same_arguments() {
+    for layout in ["native","wasm-wasip1"] {
+        let original=r#"%%start
+            i32 seed=0;
+            i32(i32) sample=fn(x){ x+seed };
+            unit() verify=fn {
+                seed=1;
+                i32 a=sample(4);
+                i32 b=sample(4);
+                seed=2;
+                i32 c=sample(4);
+                core.require(a==5 && b==5 && c==6,
+                    {.stdout="S";.stderr="[current-seed]";.code=115;.files=[];});
+            };
+        %%end"#;
+        for flags in [&["--declared-package"][..],&["--declared-package","--all-errors"][..]] {
+            let fixture=Fixture::new();
+            fixture.package("",layout,"dev","",original);
+            assert_terminal(&fixture.run(flags),0,b"",b"");
+            fixture.package("",layout,"dev","",&original.replace("seed=2;","seed=3;"));
+            assert!(!fixture.run(flags).status.success(),"the earlier seed cannot authenticate stale data");
+        }
+    }
+}

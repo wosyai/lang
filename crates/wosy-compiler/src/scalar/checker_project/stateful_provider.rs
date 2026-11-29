@@ -854,12 +854,17 @@ pub(super) enum ProviderStop {
     },
 }
 
+#[derive(PartialEq,Eq)]
+struct ReadonlyValueKey { arguments:Vec<ExactValue>, reads:Vec<ExactValue> }
+
 #[derive(Default)]
 pub(super) struct Dispatch<'a> {
     stop: Option<ProviderStop>,
     declarations:HashMap<PreparedCallable,(&'a ScalarFunction,&'a FunctionCallSites,ScalarType)>,
-    pure_plans:HashMap<PreparedCallable,Option<(ordered_float_prefix::PrefixCertificate,ordered_float_prefix::FunctionEffects)>>,
-    latest_pure:HashMap<PreparedCallable,(Vec<u32>,ExactValue,Option<Rc<ObservedTrace>>)>,
+    pure_plans:HashMap<PreparedCallable,Option<ordered_float_prefix::ReadonlyValuePlan>>,
+    latest_pure:HashMap<PreparedCallable,(ReadonlyValueKey,ExactValue,Option<Rc<ObservedTrace>>)>,
+    #[cfg(test)]
+    readonly_hits:usize,
     range_ranks:HashMap<PreparedCallable,Option<RangeRank>>,
     counter_ranks:HashMap<PreparedCallable,Option<ModuleCounterRank>>,
     field_population_ranks:HashMap<PreparedCallable,Option<FieldPopulationRank>>,
@@ -867,6 +872,12 @@ pub(super) struct Dispatch<'a> {
 }
 
 impl Dispatch<'_> {
+    #[cfg(test)]
+    pub(super) fn readonly_memo_evidence(&self,target:PreparedCallable)->Option<(usize,&[ExactValue],&ExactValue)> {
+        let (key,value,_)=self.latest_pure.get(&target)?;
+        Some((self.readonly_hits,&key.reads,value))
+    }
+
     pub(super) fn take_stop(&mut self) -> Option<ProviderStop> {
         self.stop.take()
     }
@@ -1374,39 +1385,53 @@ pub(super) fn run<'a>(
                 if child.0!=frame.target.0 && !completed_namespace_owner(owner,&project.modules.get(child.0)?.source,child.0,Some(visits)) {
                     return None;
                 }
-                // Reuse the independently sealed pure engine for precisely
-                // scoped F32-input functions. Its certificate forbids all
-                // state reads/writes and opaque calls; never try it for find.
-                let pure=if child!=frame.target && !args.is_empty()
-                    && signature.parameters.iter().all(|ty| *ty==ScalarType::F32) && out.ty!=ScalarType::Unit {
+                // Read-only calls can be accelerated only when every
+                // dependency matches the current exact typed storage value.
+                // An unobservable or unsupported row is not a fast result.
+                let readonly=if child!=frame.target && !args.is_empty()
+                    && signature.parameters.iter().all(|ty| matches!(ty,ScalarType::F32|ScalarType::F64) || is_integer_type(ty))
+                    && out.ty!=ScalarType::Unit {
                     dispatch.pure_plans.entry(child).or_insert_with(||
-                        ordered_float_prefix::plan_observed_math_call(project,calls,child)).as_ref()
+                        ordered_float_prefix::plan_readonly_value_call(project,calls,child)).as_ref()
                 } else { None };
-                // A declined pure certificate is not a result. Only the
-                // ordinary interpreter below may observe its actual effects.
-                if let Some((plan,function))=pure {
-                    charge_call_work(&mut work,n)?;
-                    let bits=args.iter().map(|value| match value { ExactValue::F32(v)=>Some(v.0),_=>None })
-                        .collect::<Option<Vec<_>>>()?;
-                    let cached=dispatch.latest_pure.get(&child).filter(|(key,_,_)| !evaluating_requirement && key==&bits)
-                        .map(|(_,value,trace)| (value.clone(),trace.clone()));
-                    let (value,inner)=if let Some(cached)=cached { cached } else {
-                        let locals=function.formals.iter().zip(args).map(|((id,_),value)| (id.clone(),value)).collect();
-                        let (mut returned,inner)=ordered_float_prefix::evaluate_observed_prefix(plan,Some(function),locals,
-                            |_,_,_| None,trace && !evaluating_requirement,&mut work,|func,at| {
-                                if func.0!=child.0 { return None; }
-                                let owner_body=calls.function_body(func.0,func.1,None)?;
-                                let source=&project.modules.get(func.0)?.source;
-                                Some(SourceSpan::new(source.clone(),owner_body.occurrences.get(at.0)?.span))
-                            })?;
-                        if returned.len()!=1 { return None; }
-                        let value=returned.pop()?;
-                        let inner=inner.map(Rc::new);
-                        if !evaluating_requirement {
-                            dispatch.latest_pure.insert(child,(bits,value.clone(),inner.clone()));
+                let projected=readonly.and_then(|plan| {
+                    let snapshot=plan.reads.iter().map(|(source,ty)| {
+                        let value=storage.observed_atom(source)?;
+                        (value.ty()==*ty).then_some(value)
+                    }).collect::<Option<Vec<_>>>()?;
+                    let key=ReadonlyValueKey {arguments:args.clone(),reads:snapshot};
+                    charge_call_work(&mut work,n.saturating_add(plan.reads.len()))?;
+                    if !evaluating_requirement {
+                        if let Some((_,value,inner))=dispatch.latest_pure.get(&child)
+                            .filter(|(known,_,inner)|known==&key && (!trace || inner.is_some())) {
+                            #[cfg(test)]
+                            { dispatch.readonly_hits+=1; }
+                            return Some((value.clone(),inner.clone()));
                         }
-                        (value,inner)
-                    };
+                    }
+                    let locals=plan.function.formals.iter().zip(args.iter().cloned())
+                        .map(|((id,_),value)|(id.clone(),value)).collect();
+                    let (mut returned,inner)=ordered_float_prefix::evaluate_observed_prefix(
+                        &plan.certificate,Some(&plan.function),locals,|source,index,field| {
+                            if index.is_some() || field.is_some() {return None;}
+                            let index=plan.reads.binary_search_by_key(&(source.range.start,source.range.end),
+                                |(decl,_)|(decl.range.start,decl.range.end)).ok()?;
+                            (plan.reads[index].0==*source).then(||key.reads[index].clone())
+                        },trace && !evaluating_requirement,&mut work,|func,at| {
+                            if func.0!=child.0 {return None;}
+                            let owner_body=calls.function_body(func.0,func.1,None)?;
+                            let source=&project.modules.get(func.0)?.source;
+                            Some(SourceSpan::new(source.clone(),owner_body.occurrences.get(at.0)?.span))
+                        })?;
+                    if returned.len()!=1 {return None;}
+                    let value=returned.pop()?;
+                    let inner=inner.map(Rc::new);
+                    if !evaluating_requirement {
+                        dispatch.latest_pure.insert(child,(key,value.clone(),inner.clone()));
+                    }
+                    Some((value,inner))
+                });
+                if let Some((value,inner))=projected {
                     if value.ty()!=out.ty { return None; }
                     if let (Some(stacks),Some(inner))=(&mut traces,inner) {
                         let nested=if let Some((_,id))=latest_segment.get(&child).filter(|(known,_)| Rc::ptr_eq(known,&inner)) {

@@ -40138,6 +40138,54 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
 
     #[cfg(feature = "internal-checker")]
     #[test]
+    fn readonly_value_reuse_keys_include_original_direct_storage_reads() {
+        let app=source("src/main.w","seed-sensitive-readonly-call");
+        let code=r#"%%start
+            i32 seed=0;
+            i32(i32) sample=fn(x){x+seed};
+            i32() verify=fn{
+                seed=1;
+                i32 a=sample(4);
+                i32 b=sample(4);
+                seed=2;
+                i32 c=sample(4);
+                a+b+c
+            };
+        %%end"#;
+        for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+            let owner=prepare_checker_project(vec![(declarations(&app,code),Vec::new())],vec![app.clone()],
+                ScalarPreparationInputs{target_layout}).unwrap();
+            let (project,calls)=owner.parts();
+            let module=&project.modules[0];
+            let function=|name| (0,module.items.iter().position(|item|
+                matches!(item,ScalarItem::Function(f) if f.name==name)).unwrap());
+            let sample=function("sample");
+            let seed=module.items.iter().find_map(|item| match item {
+                ScalarItem::Binding(binding) if binding.name=="seed" =>
+                    Some(wosy_syntax::SourceSpan::new(app.clone(),binding.name_span)),
+                _=>None,
+            }).unwrap();
+            let plan=ordered_float_prefix::plan_readonly_value_call(project,calls,sample).unwrap();
+            assert_eq!(plan.reads,vec![(seed.clone(),ScalarType::I32)]);
+            assert!(ordered_float_prefix::plan_observed_math_call(project,calls,sample).is_none());
+            let mut state=super::super::checker_flow::ProjectedStorage::default();
+            state.observe_scalar(seed,&ScalarType::I32,&0.into());
+            let mut dispatch=stateful_provider::Dispatch::default();
+            let mut verify_nontraced=std::cell::Cell::new(false);
+            let actual=stateful_provider::run(project,calls,function("verify"),Vec::new(),&mut state,false,
+                &mut dispatch,&HashMap::new(),&[InitializationVisit::Started],false,&mut verify_nontraced,
+                |_,_,_|None,|_,_,_|None).unwrap();
+            let int=|value|ObservedExactValue::Integer(ScalarType::I32,BigInt::from(value));
+            assert_eq!(actual.0,Some(int(16)));
+            let (hits,reads,cached)=dispatch.readonly_memo_evidence(sample).unwrap();
+            assert_eq!(hits,1);
+            assert_eq!(reads,&[int(2)]);
+            assert_eq!(cached,&int(6));
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
     fn direct_package_api_preserves_first_typed_finite_refutation_without_collector() {
         let app=source("src/main.w","direct-finite-package-check");
         let input=r#"%%start

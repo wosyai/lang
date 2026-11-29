@@ -92,6 +92,7 @@ struct Planner<'a> {
     calls: &'a ProjectCallSiteResults,
     owner: usize,
     exact_mixed: bool,
+    exact_integer_ops: bool,
     certificate: PrefixCertificate,
 }
 
@@ -122,7 +123,7 @@ fn prepare_prefix<const GUARDED: bool>(
 pub(super) fn plan_prefix<const GUARDED: bool>(
     project: &ScalarProject, calls: &ProjectCallSiteResults, target: PreparedCallable,
 ) -> Option<PrefixCertificate> {
-    let mut planner = Planner { project, calls, owner: target.0, exact_mixed: false, certificate: PrefixCertificate::default() };
+    let mut planner = Planner { project, calls, owner: target.0, exact_mixed: false, exact_integer_ops:false, certificate: PrefixCertificate::default() };
     let frame = planner.frame(target)?;
     let mut locals = frame.formals()?;
     let checked = frame.prepared.structure.blocks.get(frame.prepared.structure.root.0)?;
@@ -163,7 +164,7 @@ pub(super) fn readonly_boolean_leaf(
     project: &ScalarProject, calls: &ProjectCallSiteResults, target: PreparedCallable,
     work: &mut usize,
 ) -> Option<()> {
-    let mut planner = Planner { project, calls, owner: target.0, exact_mixed: false, certificate: PrefixCertificate::default() };
+    let mut planner = Planner { project, calls, owner: target.0, exact_mixed: false, exact_integer_ops:false, certificate: PrefixCertificate::default() };
     let frame = planner.frame(target)?;
     let body = frame.prepared;
     let structure = &body.structure;
@@ -438,6 +439,9 @@ impl<'a> Planner<'a> {
                                 Less | LessEqual | Greater | GreaterEqual
                                     if *ty == ScalarType::Bool && (is_integer_type(kind) || float_type(kind)) => Work::Sequence(at, 2, SequenceKind::Binary(operator.clone())),
                                 Add | Subtract | Multiply | Divide if float_type(ty) && kind == ty => Work::Sequence(at, 2, SequenceKind::Binary(operator.clone())),
+                                Add | Subtract | Multiply | Divide | Remainder | BitAnd | BitXor | BitOr | ShiftLeft | ShiftRight
+                                    if self.exact_integer_ops && is_integer_type(ty) && kind==ty =>
+                                    Work::Sequence(at,2,SequenceKind::Binary(operator.clone())),
                                 BitAnd | BitXor | Multiply if self.exact_mixed && *ty == ScalarType::I64 && kind == ty =>
                                     Work::Sequence(at, 2, SequenceKind::Binary(operator.clone())),
                                 _ => return None,
@@ -449,7 +453,8 @@ impl<'a> Planner<'a> {
                         }
                         ScalarExpression::Unary { operator, operand, .. }
                             if (*operator == UnaryOperator::LogicalNot && *ty == ScalarType::Bool)
-                                || (*operator == UnaryOperator::Negate && float_type(ty)) =>
+                                || (*operator == UnaryOperator::Negate
+                                    && (float_type(ty) || self.exact_integer_ops && is_signed_integer(ty))) =>
                         {
                             let operand_at = child(at, OccurrenceEdge::UnaryOperand)?;
                             if structure.checked_types.expressions.get(&operand_at)? != ty { return None; }
@@ -696,18 +701,50 @@ impl From<&ExactValue> for MemoValue {
 
 type ObservedResult = (Vec<ExactValue>, Option<ObservedTrace>);
 
-pub(super) fn plan_observed_math_call(project: &ScalarProject, calls: &ProjectCallSiteResults, target: PreparedCallable)
-    -> Option<(PrefixCertificate, FunctionEffects)> {
-    let mut planner = Planner { project, calls, owner: target.0, exact_mixed: true, certificate: PrefixCertificate::default() };
+pub(super) struct ReadonlyValuePlan {
+    pub(super) certificate: PrefixCertificate,
+    pub(super) function: FunctionEffects,
+    pub(super) reads: Vec<(SourceSpan,ScalarType)>,
+}
+
+pub(super) fn plan_readonly_value_call(project: &ScalarProject, calls: &ProjectCallSiteResults, target: PreparedCallable)
+    -> Option<ReadonlyValuePlan> {
+    plan_readonly_value_call_mode(project,calls,target,true)
+}
+
+fn plan_readonly_value_call_mode(project:&ScalarProject,calls:&ProjectCallSiteResults,target:PreparedCallable,exact_integer_ops:bool)
+    -> Option<ReadonlyValuePlan> {
+    let mut planner = Planner { project, calls, owner: target.0, exact_mixed: true, exact_integer_ops, certificate: PrefixCertificate::default() };
     let mut installed = Vec::new();
     planner.seal_dependencies(vec![target], &mut installed)?;
-    // This math callback has no mutable/snapshot dependencies: even a typed
-    // module read is rejected here and may not be equated to a constant.
-    if planner.certificate.effects.iter().any(|effect| matches!(effect.operation, Effect::Read { .. } | Effect::Field { .. })) {
-        return None;
+    // The fast call is observationally pure, not necessarily independent
+    // of storage. Only explicitly typed direct scalar reads can be keyed by
+    // a current row; pointer/array/field effects do not enter this witness.
+    let mut reads=HashMap::new();
+    for effect in &planner.certificate.effects {
+        match &effect.operation {
+            Effect::Read {at,declaration,index:None,projected:false,..}=>{
+                let owner=&project.modules.get(effect.owner.0)?.source;
+                if owner!=&declaration.source || effect.owner.0!=target.0 {return None;}
+                let body=calls.function_body(effect.owner.0,effect.owner.1,None)?;
+                let ty=body.structure.checked_types.expressions.get(at)?;
+                if !matches!(ty,ScalarType::F32|ScalarType::F64|ScalarType::Bool) && !is_integer_type(ty) {return None;}
+                if reads.insert(declaration.clone(),ty.clone()).is_some_and(|prior|&prior!=ty) {return None;}
+            }
+            Effect::Read {..} | Effect::Field {..} => return None,
+            _=>{}
+        }
     }
-    let root = planner.certificate.callees.remove(&target)?;
-    Some((planner.certificate, root))
+    let mut reads=reads.into_iter().collect::<Vec<_>>();
+    reads.sort_unstable_by_key(|(source,_)|(source.range.start,source.range.end));
+    let function = planner.certificate.callees.remove(&target)?;
+    Some(ReadonlyValuePlan {certificate:planner.certificate,function,reads})
+}
+
+pub(super) fn plan_observed_math_call(project:&ScalarProject,calls:&ProjectCallSiteResults,target:PreparedCallable)
+    -> Option<(PrefixCertificate,FunctionEffects)> {
+    let ReadonlyValuePlan {certificate,function,reads}=plan_readonly_value_call_mode(project,calls,target,false)?;
+    reads.is_empty().then_some((certificate,function))
 }
 
 pub(super) fn evaluate_observed_prefix(
@@ -759,13 +796,27 @@ pub(super) fn evaluate_observed_prefix(
             }
             (SequenceKind::Unary(UnaryOperator::LogicalNot), [Boolean(value)]) => Boolean(!value),
             (SequenceKind::Unary(UnaryOperator::Negate), [F32(value)]) => F32(value.negate()),
+            (SequenceKind::Unary(UnaryOperator::Negate), [F64(bits)]) if f64::from_bits(*bits).is_finite() =>
+                F64(bits^(1u64<<63)),
+            (SequenceKind::Unary(UnaryOperator::Negate), [Integer(ty,value)]) if is_signed_integer(ty) => {
+                let (low,high)=super::super::typecheck::integer_bounds(ty)?;
+                let result=-value;
+                if result<low || result>high {return None;}
+                Integer(ty.clone(),result)
+            },
             (SequenceKind::Binary(op @ (BinaryOperator::Add | BinaryOperator::Subtract | BinaryOperator::Multiply | BinaryOperator::Divide)),
                 [F32(left), F32(right)]) => F32(left.binary(op, *right)?),
             (SequenceKind::Binary(op), [F32(left), F32(right)]) => Boolean(
                 super::super::symbolic_integer::IntegerRelation::from_operator(op)?
                     .accepts(f32::from_bits(left.0).partial_cmp(&f32::from_bits(right.0))?)),
-            (SequenceKind::Binary(op), [Integer(left_ty, left), Integer(right_ty, right)]) if left_ty == right_ty =>
-                Boolean(super::super::symbolic_integer::IntegerRelation::from_operator(op)?.accepts(left.cmp(right))),
+            (SequenceKind::Binary(op), [Integer(left_ty,left),Integer(right_ty,right)]) if left_ty==right_ty => {
+                if let Some(relation)=super::super::symbolic_integer::IntegerRelation::from_operator(op) {
+                    Boolean(relation.accepts(left.cmp(right)))
+                } else {
+                    Integer(left_ty.clone(),super::super::checker_flow::apply_observed_integer_operator(
+                        left_ty,op,left.clone(),right.clone())?)
+                }
+            }
             _ => return None,
         })
     }
