@@ -35,7 +35,7 @@ If the Windows executable reports a missing MSVC runtime DLL, install the [Micro
 
 On Ubuntu 24.04, install native tools with `sudo apt install clang build-essential`; add `git` or `lld` only if needed. On macOS, use `xcode-select --install` for Clang, the linker, and SDK. On Windows, use LLVM Clang and Visual Studio C++ Build Tools with a Windows SDK.
 
-The Windows x64 and macOS arm64 candidates passed offline installation and a native `init` ├ö├Ñ├å `build` ├ö├Ñ├å `run` smoke. Their generated scripts use PowerShell and `sh`, respectively, without Python. These checks do not qualify WASM or publish a release.
+The Windows x64 and macOS arm64 candidates passed offline installation and a native `init` ÔåÆ `build` ÔåÆ `run` smoke. Their generated scripts use PowerShell and `sh`, respectively, without Python. These checks do not qualify WASM or publish a release.
 
 ## Release assets
 
