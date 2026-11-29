@@ -1,0 +1,102 @@
+diff --git a/crates/wosy-project/src/packages/init_windows.rs b/crates/wosy-project/src/packages/init_windows.rs
+index 73633d57b8f5cf09d2706f3cd5fd16e64699c5fb..1195a90d0a76a19d2475e5071e4cca9bf725b942 100644
+--- a/crates/wosy-project/src/packages/init_windows.rs
++++ b/crates/wosy-project/src/packages/init_windows.rs
+@@ -631,6 +631,97 @@ mod tests {
+         assert!(final_dir.is_ok() && final_file.is_ok(), "explicit protected stage did not restore exact final inheritance");
+     }
+ 
++    // Empty-fixture comparison only. SetSecurityInfo takes a PACL and
++    // constructs/propagates a new descriptor; this submits the original
++    // independent self-relative descriptor to the existing native layer.
++    fn restore_empty_native_descriptor(file: &File, descriptor: &[u8]) -> io::Result<()> {
++        use std::os::windows::io::AsRawHandle;
++        use windows_sys::{
++            Wdk::Storage::FileSystem::NtSetSecurityObject,
++            Win32::Security::{DACL_SECURITY_INFORMATION, UNPROTECTED_DACL_SECURITY_INFORMATION},
++        };
++        let intended = InitSecurity::parse(descriptor)?;
++        if intended.control & 0x1000 != 0 || intended.dacl.is_none() {
++            return Err(io::Error::other("empty probe requires a concrete unprotected direct-control DACL"));
++        }
++        // Allocate aligned storage without changing any descriptor bytes.
++        let mut aligned = vec![0u32; descriptor.len().div_ceil(4)];
++        for (word, chunk) in aligned.iter_mut().zip(descriptor.chunks(4)) {
++            let mut bytes = [0; 4];
++            bytes[..chunk.len()].copy_from_slice(chunk);
++            *word = u32::from_le_bytes(bytes);
++        }
++        // SAFETY: a live WRITE_DAC handle to the test's empty object and a
++        // structurally validated, original self-relative descriptor from the
++        // independently created direct control. No original owner/group edits.
++        let status = unsafe { NtSetSecurityObject(file.as_raw_handle(),
++            DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
++            aligned.as_mut_ptr().cast()) };
++        crate::packages::windows_fs::nt_result(status)
++    }
++
++    #[test]
++    fn init_empty_subtree_native_descriptor_control_round_trip_windows() {
++        use windows_sys::Win32::Storage::FileSystem::WRITE_DAC;
++        let scratch = Scratch::new();
++        let held = open_root_with_access(scratch.path(), ACCESS | READ_CONTROL).unwrap();
++        let stage = InitStage::create(&held, "explicit_stage").unwrap();
++        let dir = |parent: &File, name| child(parent, name, GENERIC_READ | DELETE
++            | WRITE_DAC | FILE_ADD_FILE, 0, FILE_CREATE, FILE_DIRECTORY_FILE).unwrap();
++        let file = |parent: &File, disposition| child(parent, "empty.w", GENERIC_READ | DELETE
++            | WRITE_DAC, 0, disposition, FILE_NON_DIRECTORY_FILE).unwrap();
++        let dir_control = dir(&held, "direct_control");
++        let file_control = file(&dir_control, FILE_CREATE);
++        let intended_dir_raw = security(&dir_control).unwrap();
++        let intended_dir = InitSecurity::parse(&intended_dir_raw).unwrap();
++        let intended_file_raw = security(&file_control).unwrap();
++        let intended_file = InitSecurity::parse(&intended_file_raw).unwrap();
++        // This case is inherited policy, not arbitrary explicit protected DACL.
++        assert_eq!(intended_dir.control & 0x1000, 0);
++        assert_eq!(intended_file.control & 0x1000, 0);
++        let moving = dir(&held, "moving");
++        let dir_id = identity(&moving).unwrap();
++        intended_dir.require_same(&InitSecurity::read(&moving).unwrap()).unwrap();
++        rename_owned_no_replace(&moving, stage.file(), "moving").unwrap();
++        native_empty_acl(&moving, &owner_system_only(&intended_dir.owner, true), true).unwrap();
++        let staged = file(&moving, FILE_CREATE);
++        let file_id = identity(&staged).unwrap();
++        native_empty_acl(&staged, &owner_system_only(&intended_file.owner, false), true).unwrap();
++        let private_parent = InitSecurity::read(stage.file()).unwrap();
++        let private_dir = InitSecurity::read(&moving).unwrap();
++        let private_file = InitSecurity::read(&staged).unwrap();
++        private_allow_principals(&private_parent, &intended_dir.owner, true).unwrap();
++        private_allow_principals(&private_dir, &intended_dir.owner, true).unwrap();
++        private_allow_principals(&private_file, &intended_file.owner, true).unwrap();
++        println!("explicit private phase PASS directory and leaf");
++        assert_eq!(identity(&moving).unwrap(), dir_id);
++        assert_eq!(staged.metadata().unwrap().len(), 0);
++        drop(staged);
++
++        // No real content, and the manifest is never made visible. This is an
++        // experiment in the return transition, not a production two-step publish.
++        rename_owned_no_replace(&moving, &held, "returned").unwrap();
++        assert_eq!(identity(&moving).unwrap(), dir_id);
++        let returned = file(&moving, FILE_OPEN);
++        assert_eq!(identity(&returned).unwrap(), file_id);
++        println!("explicit outbound natural directory={:?}; child={:?}",
++            intended_dir.require_same(&InitSecurity::read(&moving).unwrap()),
++            intended_file.require_same(&InitSecurity::read(&returned).unwrap()));
++        let restored_dir = restore_empty_native_descriptor(&moving, &intended_dir_raw);
++        let restored_file = restore_empty_native_descriptor(&returned, &intended_file_raw);
++        println!("native full-descriptor setter directory={restored_dir:?}; child={restored_file:?}");
++        let final_dir = intended_dir.require_same(&InitSecurity::read(&moving).unwrap());
++        let final_file = intended_file.require_same(&InitSecurity::read(&returned).unwrap());
++        println!("native outbound full descriptor directory={final_dir:?}; child={final_file:?}");
++        assert_eq!(returned.metadata().unwrap().len(), 0);
++        for owned in [returned, file_control, moving, dir_control] {
++            remove_owned(&owned).unwrap();
++            drop(owned);
++        }
++        stage.remove_empty(&held, "explicit_stage").unwrap();
++        assert!(restored_dir.is_ok() && restored_file.is_ok() && final_dir.is_ok() && final_file.is_ok(), "explicit protected stage did not restore exact final inheritance");
++    }
++
+     // Compare old/new target handles on the native OS. A newer kernel may
+     // accept legacy; it must never overwrite, and the new case must pass.
+     #[test]

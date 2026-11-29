@@ -33,6 +33,7 @@ jobs:
             'init-security.patch' = '3af1b31deca0de21b4097b59454cfe781a1dfdf513e998ea3f0b5c77464ec13f'
             'init-stage-ace-diagnostic.patch' = 'e6eb4b4da71ebbae44eae72990bd5abbbf3b505f1908f97f63d806401bb1d9d4'
             'init-explicit-empty.patch' = '63e74046ab32542bb30c5fa5c0c9b415c76a21b7207cfa4f1468703832afe8b4'
+            'init-native-descriptor.patch' = 'af29b647bc0bd8af298e0d873e85a67569042cad8b06b8387736201de068887b'
             'init-private-policy-final.patch' = '138507c220b5b32166a7e1fa98529b9a25bd9ab7ec79d296d25753cac5a85e28'
             'init-empty-subtree.patch' = 'd9b300a6612593f99a09b754b9695e2796df497bc271ee8942e43a448e8a5681'
             'init-empty-roundtrip.patch' = '08ab5a24cebe3571ad1496f4ffd238374724a8d903bd962c9529f7e56520d058'
@@ -88,7 +89,8 @@ jobs:
           Write-Host "PASS exact private-contract source tree $tree"
           $pending = @(
             @('init-stage-ace-diagnostic.patch','3dc6d0ee071076c22b95ed8e45a24ffb77d8edc5'),
-            @('init-explicit-empty.patch','fa831c79c618d9e29e46c73a3d4b23a0914df4d7')
+            @('init-explicit-empty.patch','fa831c79c618d9e29e46c73a3d4b23a0914df4d7'),
+            @('init-native-descriptor.patch','52c81f608964b43780ea5bb5335bf395c8cc7f93')
           )
           foreach ($candidate in $pending) {
             & $git -C $source apply --index (Join-Path $sealed $candidate[0])
@@ -118,14 +120,14 @@ jobs:
           Push-Location -LiteralPath $source
           try {
             $env:GIT_ALLOW_PROTOCOL = 'file'
-            $filter = 'packages::init::windows::tests::init_empty_subtree_explicit_private_acl_then_exact_inheritance_windows'
+            $filter = 'packages::init::windows::tests::init_empty_subtree_native_descriptor_control_round_trip_windows'
             $log = Join-Path $env:RUNNER_TEMP ('wosy-nested-test-' + $env:GITHUB_RUN_ID + '.log')
             Write-Host "BEGIN nested ACL round trip; OS $([Environment]::OSVersion)"
             & $cargo test --offline --locked -p wosy-project --lib --jobs 2 $filter -- --exact --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $log
             $result = $LASTEXITCODE
             if ($result -ne 0) { throw "The nested test returned $result; inspect both ACL phases above" }
             $output = Get-Content -LiteralPath $log -Raw
-            foreach ($evidence in @('test result: ok. 1 passed; 0 failed; 0 ignored;', 'explicit private phase PASS directory and leaf', 'explicit outbound restored directory=Ok(()); child=Ok(())')) {
+            foreach ($evidence in @('test result: ok. 1 passed; 0 failed; 0 ignored;', 'explicit private phase PASS directory and leaf', 'native outbound full descriptor directory=Ok(()); child=Ok(())')) {
               if (!$output.Contains($evidence)) { throw "Missing required evidence: $evidence" }
             }
           } finally {
