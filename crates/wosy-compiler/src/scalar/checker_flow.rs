@@ -4855,7 +4855,9 @@ fn collect_ordered_root_literal_proof_with_imports<'a, const TOTAL: bool>(
     let (imported_binding, imported_relation_work) = if imports.is_empty() {
         (None, matches!(goal, OrderedReturnedGoal::Quantified(_)).then(|| std::cell::RefCell::new(0)))
     } else {
-        if imports.len() > 4 || imports.iter().any(Option::is_none) { return None; }
+        // Each exact typed import is consumed once in source order. The
+        // final import supplies the observation binding, not a work ceiling.
+        if imports.iter().any(Option::is_none) { return None; }
         let last = imports.last()?.as_ref()?;
         let relational = matches!(last.values, ImportedIntegerValues::Shared {
             result: ImportedVerifiedReturn::EntryAlias(_) | ImportedVerifiedReturn::EntryAffine { .. }, ..

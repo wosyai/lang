@@ -703,6 +703,46 @@ fn check_cap_process_preserves_the_existing_declared_dormant_fallback_proof() {
 }
 
 #[test]
+fn check_cap_process_composes_more_than_four_qualified_return_occurrences() {
+    for layout in ["native", "wasm-wasip1"] {
+        let project = Fixture::new();
+        project.package("", layout, "dev", "", r#"%%start
+            joined = namespace app "compose.w";
+            unit() run = fn() {
+                u8 seen = joined.compose(7);
+                core.require(seen == 24, { .stdout = ""; .stderr = "ordered import"; .code = 68; .files = []; });
+            };
+        %%end"#);
+        let mut wrapper = String::from(r#"%%start
+            provider = namespace app "provider.w";
+            u8(u8) compose = fn(input) {
+        "#);
+        let mut previous = String::from("input");
+        for step in 0..17 {
+            let local = format!("value_{step}");
+            wrapper.push_str(&format!("u8 {local}=provider.shift({previous});"));
+            previous = local;
+        }
+        wrapper.push_str(&format!(
+            "{previous} }}; proof composition for compose(input) -> (out) where (input <= 7) ensures (out == core.old(input) + 17) {{}} %%end"
+        ));
+        fs::write(project.0.join("src/provider.w"), r#"%%start
+            u8(u8) shift = fn(input) { u8 next = input + 1; next };
+            proof shifted for shift(input) -> (out) where (input <= 254) ensures (out == core.old(input) + 1) {}
+        %%end"#).unwrap();
+        let path = project.0.join("src/compose.w");
+        for limit in [["--declared-package", "--all-errors"]] {
+            fs::write(&path, &wrapper).unwrap();
+            assert_terminal(&project.run(&limit), 0, b"", b"");
+            fs::write(&path, wrapper.replace("core.old(input) + 17", "core.old(input) + 18")).unwrap();
+            let error = project.run(&limit);
+            assert_eq!(error.status.code(), Some(1), "{layout}: {error:?}");
+            assert!(String::from_utf8_lossy(&error.stderr).contains("symbolic call can return 17"), "{layout}: {error:?}");
+        }
+    }
+}
+
+#[test]
 fn check_cap_process_walks_actual_nested_unit_frames_in_prepared_owners() {
     let a = require("a", 5, "a.txt");
     let b = require("b", 7, "b.txt");

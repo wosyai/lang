@@ -701,6 +701,35 @@ mod tests {
             let wide = increment.replace("input <= 7", "input <= 8");
             let valid = run(main, wrapper, increment, &wide, package).unwrap();
             assert!(valid.active && valid.directives.is_empty() && valid.symbolic_diagnostic.is_none());
+            // These are distinct authenticated occurrences in one returning
+            // function, not a deep call chain or fabricated proof values.
+            for count in [4, 5, 17, 65] {
+                let mut source = String::from(r#"%%start
+                    second = namespace package "src/right.w";
+                    u8(u8) compose = fn(input) {
+                "#);
+                let mut previous = String::from("input");
+                for step in 0..count {
+                    let local = format!("value_{step}");
+                    source.push_str(&format!("u8 {local} = second.shift({previous});"));
+                    previous = local;
+                }
+                source.push_str(&format!(
+                    "{previous} }}; proof composition for compose(input) -> (out) where (input <= 7) ensures (out == core.old(input) + {count}) {{}} %%end"
+                ));
+                let provider = increment.replace("input <= 7", "input <= 254");
+                let caller = main.replace("seen == 2", &format!("seen == {count}"))
+                    .replace("seen == 9", &format!("seen == {}", count + 7));
+                let report = run(&caller, &source, increment, &provider, package).unwrap();
+                assert!(report.active && report.directives.is_empty() && report.symbolic_diagnostic.is_none(), "{target_layout:?}: {count}");
+                let wrong = source.replace(&format!("core.old(input) + {count}"), &format!("core.old(input) + {}", count + 1));
+                let report = run(&caller, &wrong, increment, &provider, package).unwrap();
+                let diagnostic = report.symbolic_diagnostic.unwrap();
+                assert_eq!(diagnostic.proof.source, hub);
+                assert_eq!(diagnostic.returned, BigInt::from(count));
+                let wrong_guard = increment.replace("input <= 7", &format!("input <= {}", count + 5));
+                assert!(matches!(run(&caller, &source, increment, &wrong_guard, package), Err(ScalarOrderedCheckerOutcome::Unsupported)));
+            }
             let bad = main.replace("seen == 9", "seen == 8");
             let failure = run(&bad, wrapper, increment, &wide, package).unwrap();
             let [directive] = failure.directives.as_slice() else { panic!("one actual result"); };
