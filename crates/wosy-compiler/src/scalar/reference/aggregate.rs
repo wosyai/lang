@@ -10619,23 +10619,53 @@ pub(crate) fn private_runtime_copy_read_signature(parameters: &[ScalarType], out
         && matches!(outputs, [output] if ordinary_value(&output.ty))
 }
 
-/// A generic declaration whose reference contract is invariant under
-/// specialization: every parameter and the single authored store are
-/// concrete. The type parameter cannot alter any operand or control edge.
-/// This only nominates the body; a closed call census seals each instance.
+/// The checked write contract does not vary with specialization: all
+/// formals are concrete, and the body has only scalar expressions and
+/// stores through the exact array formal. The closed use census still
+/// has to seal every concrete invocation.
 pub(in crate::scalar) fn projected_generic_writer_candidate(function: &ScalarFunction) -> bool {
     if function.generic_parameters.is_empty() || !function.overload_arms.is_empty()
-        || function.body.unsafe_context || !matches!(&function.signature, ScalarType::Callable { parameters, outputs }
+        || !matches!(&function.signature, ScalarType::Callable { parameters, outputs }
             if private_runtime_write_signature(parameters, &outputs.outputs))
     { return false; }
     let [parameter, index, value] = function.parameters.as_slice() else { return false; };
-    let [ScalarBlockItem::Assignment(assignment)] = function.body.items.as_slice() else { return false; };
-    let ([target], [ScalarExpression::Name { name: rhs, .. }]) =
-        (assignment.targets.as_slice(), assignment.values.as_slice()) else { return false; };
-    let ScalarPlace::Index { base, index: selector, .. } = &target.place else { return false; };
-    let ScalarPlace::Dereference { pointer, .. } = base.as_ref() else { return false; };
-    matches!(pointer.as_ref(), ScalarExpression::Name { name, .. } if name == parameter)
-        && matches!(selector.as_ref(), ScalarExpression::Name { name, .. } if name == index) && rhs == value
+    let scalar_expression = |root: &ScalarExpression| {
+        let mut pending = vec![root];
+        while let Some(expr) = pending.pop() {
+            match expr {
+                ScalarExpression::Name { name, .. } if name == index || name == value => {}
+                ScalarExpression::Integer { .. } | ScalarExpression::Boolean { .. } => {}
+                ScalarExpression::Unary { operand, .. } => pending.push(operand),
+                ScalarExpression::Binary { left, right, .. } => pending.extend([left.as_ref(), right.as_ref()]),
+                _ => return false,
+            }
+        }
+        true
+    };
+    let mut blocks = vec![&function.body];
+    let mut has_write = false;
+    while let Some(block) = blocks.pop() {
+        if block.unsafe_context { return false; }
+        for item in &block.items {
+            match item {
+                ScalarBlockItem::Assignment(assignment) => {
+                    let ([target], [rhs]) = (assignment.targets.as_slice(), assignment.values.as_slice()) else { return false; };
+                    let ScalarPlace::Index { base, index: selector, .. } = &target.place else { return false; };
+                    let ScalarPlace::Dereference { pointer, .. } = base.as_ref() else { return false; };
+                    if !matches!(pointer.as_ref(), ScalarExpression::Name { name, .. } if name == parameter)
+                        || !scalar_expression(selector) || !scalar_expression(rhs)
+                    { return false; }
+                    has_write = true;
+                }
+                ScalarBlockItem::Expression(ScalarExpression::UnitIf { condition, then_branch, .. })
+                    if scalar_expression(condition) => blocks.push(then_branch),
+                ScalarBlockItem::Expression(ScalarExpression::If { condition, then_branch, else_branch, .. })
+                    if scalar_expression(condition) => blocks.extend([then_branch, else_branch]),
+                _ => return false,
+            }
+        }
+    }
+    has_write
 }
 
 pub(crate) fn private_runtime_write_signature(parameters: &[ScalarType], outputs: &[ScalarOutput]) -> bool {

@@ -21766,7 +21766,7 @@ unit(bool,u64,u64,u64) inspect = fn(take,first,second,index) {
 inspect(true,4,9,3);
 inspect(false,4,9,3);
 %%end";
-    let lib = "%%start\ngeneric T;\nunit(*!(u64[]),u64,u64) write = fn(view,index,value) { (*view)[index] = value; };\n%%end";
+    let lib = "%%start\ngeneric T;\nunit(*!(u64[]),u64,u64) write = fn(view,index,value) { (*view)[0] = 31; (*view)[index] = value; };\n%%end";
     let root = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
     let peer = SourceIdentity::new("project".into(), "package".into(), "peer.w".into(), "r1".into());
     for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
@@ -21801,7 +21801,7 @@ inspect(false,4,9,3);
             assert!(caller.contains(&format!("call void @{writer}")), "{caller}");
             assert!(ir.contains(&format!("define internal void @{writer}")));
             assert!(ir.split(&format!("define internal void @{writer}")).nth(1).unwrap()
-                .split_once("\n}").unwrap().0.contains(&helper));
+                .split_once("\n}").unwrap().0.matches(&helper).count() == 2);
         }
 
         let wrong_origin = text.replace("peer.write<u8>(&!live.storage", "peer.write<u8>(&!initial.storage");
