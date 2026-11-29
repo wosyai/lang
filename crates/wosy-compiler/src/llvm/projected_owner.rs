@@ -157,7 +157,11 @@ impl<'ctx> IndexedChild<'ctx> {
     }
 
     fn same_receipt(&self, other: &Self) -> bool {
-        self.subtree == other.subtree && self.flag == other.flag && match (&self.storage, &other.storage) {
+        self.subtree == other.subtree && self.same_pair(other)
+    }
+
+    fn same_pair(&self, other: &Self) -> bool {
+        self.flag == other.flag && match (&self.storage, &other.storage) {
             (IndexedChildStorage::Dominating(left), IndexedChildStorage::Dominating(right)) =>
                 left.backing == right.backing && left.extent == right.extent,
             (IndexedChildStorage::Selected(left), IndexedChildStorage::Selected(right)) => left.pair == right.pair,
@@ -301,8 +305,9 @@ pub(super) fn join_arms<'ctx>(
                 .eq(other.generated.iter().map(|(key, entry)| (key, &entry.name, entry.pair.backing, entry.pair.extent)))
         { return Err(mismatch.into()); }
 
-        let absent = state.body_call_nodes.and_then(|nodes| nodes.expression_ordinal(expression))
-            .and_then(|expression| frame.plan.absent_child_joins.get(&expression));
+        let occurrence = state.body_call_nodes.and_then(|nodes| nodes.expression_ordinal(expression));
+        let absent = occurrence.and_then(|expression| frame.plan.absent_child_joins.get(&expression));
+        let optional_subtrees = occurrence.and_then(|expression| frame.plan.optional_subtrees.get(&expression));
         let authorized_absence = |owner: &ReferenceBindingId, row: &IndexedOwnerRow,
                                   field: &ScalarStructFieldId, receipt: &IndexedChild<'ctx>| {
             let key = (owner.clone(), row.clone(), field.clone());
@@ -322,6 +327,14 @@ pub(super) fn join_arms<'ctx>(
             for ((row, field), other) in children {
                 match current.entry((row.clone(), field.clone())) {
                     std::collections::btree_map::Entry::Occupied(entry) if entry.get().same_receipt(&other) => {},
+                    std::collections::btree_map::Entry::Occupied(mut entry) if entry.get().same_pair(&other) => {
+                        let key = (owner.clone(), row.clone(), field.clone());
+                        let expected = optional_subtrees.and_then(|subtrees| subtrees.get(&key)).ok_or(mismatch)?;
+                        if entry.get().subtree.as_ref().is_some_and(|actual| actual != expected)
+                            || other.subtree.as_ref().is_some_and(|actual| actual != expected)
+                        { return Err(mismatch.into()); }
+                        entry.get_mut().subtree = Some(expected.clone());
+                    },
                     std::collections::btree_map::Entry::Vacant(entry) if authorized_absence(&owner, &row, &field, &other) => {
                         entry.insert(other);
                     }

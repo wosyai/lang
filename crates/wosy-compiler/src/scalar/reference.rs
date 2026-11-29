@@ -4244,7 +4244,10 @@ impl<'a> ReferenceFlowBuilder<'a> {
             let root = moves.get(child).map_or(child, |receipt| &receipt.root);
             let populated_child = matches!(element.as_ref(), ScalarType::Struct(_))
                 && self.proof_points.indexed_populated_roots.contains(root);
-            if !inline && !populated_child { return None; }
+            // An exact newly allocated nominal row array can also be
+            // empty: the closed owner must prove no tracked child is
+            // left at its source before admitting the transfer.
+            if !inline && !matches!(element.as_ref(), ScalarType::Struct(_)) { return None; }
             Some(super::control::IndexedOwnerInstall {
                 owner: target.binding.clone(), carrier,
                 child_field: child_field.clone(), child: child.clone(), populated_child,

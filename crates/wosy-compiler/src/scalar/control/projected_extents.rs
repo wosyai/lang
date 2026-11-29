@@ -218,6 +218,7 @@ struct IndexedCarrierFlow {
     standalone: BTreeMap<ReferenceBindingId, ScalarStructFieldId>,
     nested_installs: BTreeMap<CfgPointId, ReferenceBindingId>,
     subtree_choices: BTreeMap<ReferenceBindingId, ReferenceBindingId>,
+    optional_subtrees: BTreeMap<CfgPointId, BTreeMap<IndexedChildKey, ReferenceBindingId>>,
     terminal: BTreeMap<ProjectedFieldLane, ReferenceBindingId>,
     replacement: BTreeMap<CfgPointId, (ReferenceBindingId, BTreeMap<(IndexedOwnerRow, ScalarStructFieldId), IndexedChildPresence>)>,
 }
@@ -240,6 +241,7 @@ pub(crate) struct ClosedProjectedOwner {
     pub(crate) indexed_installs: HashMap<usize, EmittableIndexedOwnerInstall>,
     pub(crate) indexed_move_roots: BTreeMap<ReferenceBindingId, ReferenceBindingId>,
     pub(crate) subtree_choices: BTreeMap<ReferenceBindingId, ReferenceBindingId>,
+    pub(crate) optional_subtrees: HashMap<usize, BTreeMap<IndexedChildKey, ReferenceBindingId>>,
     pub(crate) indexed_carrier_roots: BTreeMap<(ReferenceBindingId, ScalarStructFieldId), ReferenceBindingId>,
     pub(crate) replacements: HashMap<usize, EmittableProjectedReplacement>,
     pub(crate) accesses: HashMap<usize, EmittableProjectedAccess>,
@@ -1037,6 +1039,25 @@ impl<'a> ProjectedExtents<'a> {
             }
             merged
         };
+        let mut optional_subtrees = HashMap::new();
+        if !carrier_flow.optional_subtrees.is_empty() {
+            let mut occurrences = BTreeMap::new();
+            for (&ordinal, &point) in &self.facts.evaluations {
+                if carrier_flow.optional_subtrees.contains_key(&point)
+                    && occurrences.insert(point, ordinal).is_some()
+                { return None; }
+            }
+            for (point, choices) in carrier_flow.optional_subtrees {
+                let mut selected = BTreeMap::new();
+                for (key, root) in choices {
+                    let root = subtree_choices.get(&root).cloned().unwrap_or(root);
+                    if selected.insert(logical_key(key), root.clone()).is_some_and(|prior| prior != root) {
+                        return None;
+                    }
+                }
+                optional_subtrees.insert(occurrences.get(&point)?.0, selected);
+            }
+        }
         let conditional_children = logical_presence(conditional_children);
         let branch_children = logical_presence(branch_children);
         // Hold each absence grant against the exact authored conditional,
@@ -1232,7 +1253,7 @@ impl<'a> ProjectedExtents<'a> {
             if indexed_plain_releases.insert(owner, lanes.get(&former)?.clone()).is_some() { return None; }
         }
         indexed_plain_releases.retain(|owner, _| !explicit_roots.contains(owner));
-        Some(ClosedProjectedOwner { bindings, indexed_installs, indexed_move_roots, subtree_choices,
+        Some(ClosedProjectedOwner { bindings, indexed_installs, indexed_move_roots, subtree_choices, optional_subtrees,
             indexed_carrier_roots: carrier_flow.terminal, indexed_releases, indexed_root_releases,
             indexed_root_release_points: root_release_at.into_keys().collect(), conditional_root_releases, conditional_children, branch_children, initially_absent_children, absent_child_joins,
             indexed_release_points: index_release_at.into_keys().collect(), indexed_borrows: indexed_loans.borrows,
@@ -1816,12 +1837,18 @@ impl<'a> ProjectedExtents<'a> {
                             let roots = |branch: &Live<'b>| {
                                 let carried: BTreeSet<_> = branch.carried.values().copied().collect();
                                 branch.nested.keys().filter(|root| !branch.nested_owners.contains(*root)
-                                    && !carried.contains(*root)).copied().collect::<Vec<_>>()
+                                    && !carried.contains(*root)).copied().collect::<BTreeSet<_>>()
                             };
                             let left_roots = roots(existing);
                             let right_roots = roots(&flow);
-                            if left_roots != right_roots { return None; }
-                            let mut work: Vec<_> = left_roots.into_iter().map(|root| (root, root))
+                            let owns_root = |branch: &Live<'b>, root| branch.owners.iter().any(
+                                |&(owner, field)| field.is_none() && root_of(&branch.aliases, owner) == root);
+                            // No indexed descendant is needed to keep the shared
+                            // outer allocation live on the simpler incoming arm.
+                            if left_roots.difference(&right_roots).any(|&root| !owns_root(&flow, root))
+                                || right_roots.difference(&left_roots).any(|&root| !owns_root(existing, root))
+                            { return None; }
+                            let mut work: Vec<_> = left_roots.union(&right_roots).map(|&root| (root, root))
                                 .chain(direct_pairs.iter().copied()).collect();
                             let mut replacements = BTreeMap::new();
                             let mut seen = BTreeSet::new();
@@ -1853,19 +1880,25 @@ impl<'a> ProjectedExtents<'a> {
                                             { return None; }
                                             work.push((*a, *b));
                                         }
-                                        (Some(_), None) => {
-                                            if !branch_children.contains_key(&(left.clone(), row.clone(), field.clone()))
-                                                || flow.children.get(right).and_then(|fields| fields.get(field))
-                                                    .and_then(|rows| rows.get(row)).is_some_and(|presence|
-                                                        *presence != IndexedChildPresence::Released)
-                                            { return None; }
-                                        }
-                                        (None, Some(_)) => {
-                                            if !branch_children.contains_key(&(right.clone(), row.clone(), field.clone()))
-                                                || existing.children.get(left).and_then(|fields| fields.get(field))
-                                                    .and_then(|rows| rows.get(row)).is_some_and(|presence|
-                                                        *presence != IndexedChildPresence::Released)
-                                            { return None; }
+                                        (Some(root), None) | (None, Some(root)) => {
+                                            let left_present = a.is_some();
+                                            let left_key = (left.clone(), row.clone(), field.clone());
+                                            let right_key = (right.clone(), row.clone(), field.clone());
+                                            if !branch_children.contains_key(if left_present { &left_key } else { &right_key }) {
+                                                return None;
+                                            }
+                                            let other = if left_present { flow.children.get(right) }
+                                                else { existing.children.get(left) };
+                                            match other.and_then(|fields| fields.get(field)).and_then(|rows| rows.get(row)) {
+                                                Some(IndexedChildPresence::Conditional) => return None,
+                                                Some(IndexedChildPresence::Live) => {
+                                                    if !branch_children.contains_key(if left_present { &right_key } else { &left_key })
+                                                        || carrier_flow.optional_subtrees.entry(successor).or_default().insert(left_key, (*root).clone())
+                                                            .is_some_and(|prior| prior != **root)
+                                                    { return None; }
+                                                }
+                                                _ => {}
+                                            }
                                         }
                                         (None, None) => return None,
                                     }
