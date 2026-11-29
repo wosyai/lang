@@ -5176,11 +5176,19 @@ fn checked_projected_reference_forwards_a_selected_anonymous_original_to_its_cal
     let mixed_exclusive = mixed.replace("*u64(", "*!u64(").replace("*u64 result", "*!u64 result")
         .replace("&root[0].tips[0].payload[0]", "&!root[0].tips[0].payload[0]")
         .replace("; *result };", "; *result = 37; *result };");
+    let mixed_sibling = mixed.replace("%%end", r#"u64(u64) observe_sibling = fn(count) {
+    *u64 value = _direct(count+1);
+    *value
+};
+%%end"#);
+    let mixed_sibling_discard = mixed_sibling.replace("*u64 value = _direct(count+1);\n    *value", "_direct(count+1);\n    20");
+    let mixed_sibling_immediate = mixed_sibling.replace("*u64 value = _direct(count+1);\n    *value", "*(_direct(count+1))");
     let source = source("checked-anonymous-result-forward", "src/main.w");
     for (suffix, text) in [("", &text), ("-relayed", &relayed), ("-null", &optional), ("-exclusive", &exclusive),
         ("-lexical", &lexical), ("-lexical-exclusive", &lexical_exclusive),
         ("-conditional", &branch), ("-conditional-null", &branch_null), ("-conditional-exclusive", &branch_exclusive),
-        ("-mixed", &mixed), ("-mixed-null", &mixed_nullable), ("-mixed-named-null", &mixed_named_nullable), ("-mixed-exclusive", &mixed_exclusive)] {
+        ("-mixed", &mixed), ("-mixed-null", &mixed_nullable), ("-mixed-named-null", &mixed_named_nullable), ("-mixed-exclusive", &mixed_exclusive), ("-mixed-sibling", &mixed_sibling),
+        ("-mixed-sibling-discard", &mixed_sibling_discard), ("-mixed-sibling-immediate", &mixed_sibling_immediate)] {
         for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
             let prepared = prepare_scalar_project_with_access(vec![(declarations(&source, &text), Vec::new())],
                 vec![source.clone()], ScalarPreparationInputs { target_layout }, Some(wosy_stdlib_source::CheckedAccessComponent::linked()))
@@ -5204,7 +5212,8 @@ fn checked_projected_reference_forwards_a_selected_anonymous_original_to_its_cal
                 let producer = module.get_function(&function_with_suffix(&module, "_direct")).unwrap();
                 assert_eq!(producer.count_params(), 2);
             }
-            assert_eq!(ir.lines().filter(|line| line.contains("call void @__wosy_core_free(ptr %checked_backing_base")).count(), 1);
+            assert_eq!(ir.lines().filter(|line| line.contains("call void @__wosy_core_free(ptr %checked_backing_base")).count(),
+                if suffix.starts_with("-mixed-sibling") { 2 } else { 1 });
             let observer = function_with_suffix(&module, "observe");
             if let Some(dir) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
                 let layout = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
@@ -5215,8 +5224,27 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %selector) {{
     ret i64 %result
 }}
     "#);
-                std::fs::write(std::path::PathBuf::from(dir).join(format!("{layout}-checked-anonymous-result-forward{suffix}.ll")),
+                let dir = std::path::PathBuf::from(dir);
+                std::fs::write(dir.join(format!("{layout}-checked-anonymous-result-forward{suffix}.ll")),
                     format!("{ir}{adapter}")).unwrap();
+                if suffix.starts_with("-mixed-sibling") {
+                    let sibling = function_with_suffix(&module, "observe_sibling");
+                    let adapter = format!(r#"
+define i64 @wosy_checked_projected_observe(i64 %count, i64 %selector) {{
+ entry:
+    %left = icmp eq i64 %selector, 0
+    br i1 %left, label %mixed, label %ordinary
+ mixed:
+    %by_table = call i64 @{observer}(i64 %count, i64 %selector)
+    ret i64 %by_table
+ ordinary:
+    %by_name = call i64 @{sibling}(i64 %count)
+    ret i64 %by_name
+}}
+"#);
+                    std::fs::write(dir.join(format!("{layout}-checked-anonymous-result-forward{suffix}-actual.ll")),
+                        format!("{ir}{adapter}")).unwrap();
+                }
             }
             if suffix == "-mixed" {
                 let escaped = text.replace("_direct", "direct");

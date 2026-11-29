@@ -3839,10 +3839,31 @@ impl ClosedAggregates {
                         { return Err("mixed checked return would change an unclosed producer ABI".into()); }
                         let incoming = census.consumers.get(&producer)
                             .filter(|incoming| !incoming.is_empty()).ok_or("unobserved mixed checked producer")?;
-                        if incoming.iter().any(|site| site.body != body || !site.closed || !selected.contains(&site.occurrence.0)) {
-                            return Err("mixed inline return does not own all uses of its direct producer".into());
-                        }
                         if !named_sources.contains_key(&producer) {
+                            for &CheckedBackingUse { body: other, occurrence, closed } in incoming {
+                                if !closed { return Err("mixed direct producer has an unclosed caller".into()); }
+                                if other == body && selected.contains(&occurrence.0) { continue; }
+                                let input = module_at(other.0).ok_or("missing sibling checked receiver module")?;
+                                let sites = input.calls.function_body(other.1, other.2)
+                                    .ok_or("missing typed sibling checked receiver")?;
+                                let exact = references.function_result(other.0, other.1, other.2)
+                                    .ok_or("missing sibling checked receiver flow")?;
+                                let sibling = Body { facts: Some(&exact.aggregate), cfg: &exact.cfg, sites,
+                                    source: input.source, is_monomorphic: true, supports_input_result: false };
+                                let actual = sibling.cfg.primary_call_point(occurrence)
+                                    .filter(|&actual| target_body(declarations, sibling.cfg, actual) == Some(producer))
+                                    .ok_or("sibling no longer names the direct producer at this occurrence")?;
+                                let index = if sites.call_occurrences.len() > 1 {
+                                    receiver_indices.entry(other).or_insert_with(|| selected_receiver_index(&sibling)).as_ref()
+                                } else { None };
+                                let aliases = receiver_aliases.entry(other).or_insert_with(std::cell::OnceCell::new);
+                                let use_ = classify_closed_projected_use(&sibling, occurrence, actual, index, aliases, mode)
+                                    .ok_or("another caller would escape the selected direct original")?;
+                                let (_, nullable) = checked_projected_call_origins(&sibling, actual, mode)
+                                    .ok_or("sibling no longer receives the same projected original")?;
+                                if nullable && !use_.optional() { return Err("sibling lost its actual nullable original".into()); }
+                                receivers.push((other, occurrence.0, use_.with_optional(nullable), sites.structure.root.0, mode));
+                            }
                             let input = module_at(producer.0).ok_or("missing direct checked producer module")?;
                             let ScalarItem::Function(declared) = input.items.get(producer.1)
                                 .ok_or("missing declared checked producer")?
