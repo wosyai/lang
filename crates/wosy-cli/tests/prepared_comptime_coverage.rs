@@ -1260,7 +1260,12 @@ u32 different = solve(7, 13);
         // A budget that admits the first slot but not both writes neither.
         let denied = client.stage_pending_pair_wasip1(&binding, "dev", limits, &private, first.bytes().len(),
             || trusted(&owner)).err().unwrap();
-        assert!(denied.to_string().contains("exceeds byte budget"));
+        assert_eq!(
+            denied.downcast_ref::<std::io::Error>().map(|error| error.kind()),
+            Some(std::io::ErrorKind::Other),
+            "{denied}",
+        );
+        assert_eq!(denied.to_string(), "selected comptime evaluator IR exceeds requested budget");
         assert_eq!(fs::read_dir(&private).unwrap().count(), 2);
 
         fs::write(&entry, &source).unwrap();
