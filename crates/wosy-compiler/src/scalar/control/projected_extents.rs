@@ -1285,6 +1285,7 @@ impl<'a> ProjectedExtents<'a> {
         let mut child_events = BTreeMap::<_, BTreeSet<_>>::new();
         let mut child_effect_points = BTreeMap::new();
         let mut retired_at = BTreeMap::<_, BTreeSet<_>>::new();
+        let mut indexed_children = BTreeMap::<IndexedTreeInputKey, Vec<(Option<usize>, Option<usize>)>>::new();
         for (&invocation, event) in &self.facts.indexed_owner_releases {
             let receipt = self.facts.indexed_owner_borrows.get(&event.address)?;
             let occurrence = *by_owner.get(&receipt.owner)?;
@@ -1330,13 +1331,36 @@ impl<'a> ProjectedExtents<'a> {
                 Some(parent) => input.subtree_identity(parent)?,
                 None => input.owner.clone(),
             };
+            let children = match indexed_children.entry(occurrence) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    // One first-child/next-sibling index per actual input. A
+                    // release does not rescan unrelated siblings or allocate
+                    // a per-candidate set to rediscover its own descendants.
+                    let mut links = vec![(None, None); input.shape.nodes.len()];
+                    for (child, node) in input.shape.nodes.iter().enumerate().rev() {
+                        let Some(parent) = node.parent else { continue; };
+                        if parent >= child { return None; }
+                        links[child].1 = links[parent].0.replace(child);
+                    }
+                    entry.insert(links)
+                }
+            };
             let mut descendants = BTreeMap::new();
-            let mut retired_slots = BTreeSet::from([slot]);
-            for (child_slot, child) in input.shape.nodes.iter().enumerate().skip(slot + 1) {
-                let Some(parent) = child.parent else { continue; };
-                if !retired_slots.contains(&parent) { continue; }
-                retired_slots.insert(child_slot);
-                descendants.insert((input.subtree_identity(parent)?, child.row.clone(), child.field.clone()), child.presence);
+            let mut next = children.get(slot)?.0;
+            while let Some(child_slot) = next {
+                let child = input.shape.nodes.get(child_slot)?;
+                descendants.insert((input.subtree_identity(child.parent?)?, child.row.clone(), child.field.clone()), child.presence);
+                if let Some(first) = children.get(child_slot)?.0 {
+                    next = Some(first);
+                    continue;
+                }
+                let mut ancestor = child_slot;
+                loop {
+                    if ancestor == slot { next = None; break; }
+                    if let Some(sibling) = children.get(ancestor)?.1 { next = Some(sibling); break; }
+                    ancestor = input.shape.nodes.get(ancestor)?.parent?;
+                }
             }
             let key = (identity, node.row.clone(), node.field.clone());
             retired_at.entry(key.clone()).or_default().insert(event.release);
@@ -1348,20 +1372,29 @@ impl<'a> ProjectedExtents<'a> {
                 }).is_some()
             { return None; }
         }
+        let mut retirement_cone = Vec::new();
         for handoff in tree_handoffs.values_mut().filter(|_| !child_events.is_empty()) {
-            // Child retirement already requires a forward authored graph.
-            // Compute the exact reverse cone once, not a new walk per slot.
+            // Only addresses from this handoff's actual input receipts can
+            // affect its inventory. A forward CFG cannot reach a point
+            // before the earliest of those addresses from any of them.
             let entry = handoff.point.0;
-            let mut reaches_handoff = vec![false; entry.checked_add(1)?];
-            reaches_handoff[entry] = true;
-            for point in self.cfg.points.get(..entry)?.iter().rev() {
-                reaches_handoff[point.id.0] = point.successors.iter().any(|next|
-                    reaches_handoff.get(next.0).copied().unwrap_or(false));
+            let Some(first) = handoff.lanes.values().flat_map(|lane| {
+                child_events.range((lane.receipt, 0)..=(lane.receipt, usize::MAX))
+                    .filter_map(|(_, addresses)| addresses.first().map(|point| point.0))
+            }).filter(|&point| point < entry).min() else { continue; };
+            retirement_cone.clear();
+            retirement_cone.resize(entry.checked_sub(first)?.checked_add(1)?, false);
+            *retirement_cone.last_mut()? = true;
+            for point in self.cfg.points.get(first..entry)?.iter().rev() {
+                retirement_cone[point.id.0 - first] = point.successors.iter().any(|next|
+                    next.0.checked_sub(first).and_then(|offset| retirement_cone.get(offset)) == Some(&true));
             }
             for lane in handoff.lanes.values_mut() {
                 let key = lane.receipt;
                 for (&(_, slot), addresses) in child_events.range((key, 0)..=(key, usize::MAX)) {
-                    if addresses.iter().any(|address| reaches_handoff.get(address.0) == Some(&true)) {
+                    if addresses.iter().any(|address| address.0.checked_sub(first)
+                        .and_then(|offset| retirement_cone.get(offset)) == Some(&true))
+                    {
                         lane.retired.insert(slot);
                     }
                 }

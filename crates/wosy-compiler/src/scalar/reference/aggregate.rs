@@ -11855,12 +11855,23 @@ impl ProjectReferenceResults {
             for (arm, body) in std::iter::once((None, declaration)).chain(
                 declaration.arms.iter().enumerate().map(|(arm, result)| (Some(arm), result)))
             {
+                let closed = plans.projected.get(&(module, item, arm));
+                for (point, receipt) in body.proof_points.indexed_input_checked_results() {
+                    if !closed.and_then(|plan| plan.returning.as_ref()).is_some_and(|returned|
+                        returned.checked_reference && returned.ordinal == receipt.address.0
+                            && returned.owner == receipt.owner && returned.field == receipt.field)
+                    {
+                        errors.push(ReferenceAnalysisError::MissingContext {
+                            source_span: body.cfg.points[point.0].source_span.clone(),
+                            reason: ReferenceAnalysisErrorReason::MissingDereferencedArrayExtent,
+                        });
+                    }
+                }
                 if body.proof_points.deferred_indexed_owner_releases.is_empty()
                     && body.proof_points.deferred_indexed_owner_accesses.is_empty() { continue; }
                 // A real instantiated body re-derives all local obligations.
                 // The template does not claim a layout, origin or release.
                 if plans.generic_tree_receivers.contains_key(&(module, item, arm)) { continue; }
-                let closed = plans.projected.get(&(module, item, arm));
                 for &(point, whole) in &body.proof_points.deferred_indexed_owner_releases {
                     if !closed.is_some_and(|closed| if whole { closed.indexed_root_release_points.contains(&point) }
                         else { closed.indexed_release_points.contains(&point) }) {

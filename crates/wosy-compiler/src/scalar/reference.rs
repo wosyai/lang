@@ -18995,9 +18995,11 @@ fn derive_module_reference_cohort(
                 || !result.proof_points.deferred_indexed_owner_releases.is_empty()
                 || !result.proof_points.deferred_indexed_owner_accesses.is_empty()
                 || !result.proof_points.indexed_tree_call_receivers.is_empty()
+                || result.proof_points.indexed_input_checked_results().next().is_some()
                 || result.arms.iter().any(|arm| !arm.proof_points.deferred_indexed_owner_releases.is_empty()
                     || !arm.proof_points.deferred_indexed_owner_accesses.is_empty()
-                    || !arm.proof_points.indexed_tree_call_receivers.is_empty())
+                    || !arm.proof_points.indexed_tree_call_receivers.is_empty()
+                    || arm.proof_points.indexed_input_checked_results().next().is_some())
             ) {
                 pending_runtime_read(index);
             }

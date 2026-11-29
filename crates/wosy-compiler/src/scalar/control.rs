@@ -148,6 +148,16 @@ pub(crate) struct CallablePointFacts {
 }
 
 impl CallablePointFacts {
+    // A typed result rooted in a supplied tree is not an independent
+    // local allocation. Its exact incoming cohort must prove custody.
+    pub(super) fn indexed_input_checked_results(&self) -> impl Iterator<Item = (super::CfgPointId, &IndexedOwnerBorrow)> {
+        self.indexed_checked_result_addresses.iter().filter_map(|(&point, (receipt, _))| {
+            let origin = self.indexed_owner_moves.get(&receipt.owner).map_or(&receipt.owner, |moved| &moved.root);
+            (self.indexed_tree_formals.contains_key(origin) || self.indexed_tree_call_receivers.contains_key(origin))
+                .then_some((point, receipt))
+        })
+    }
+
     pub(super) fn record_guarded_allocation(
         &mut self,
         branch: super::CfgPointId,

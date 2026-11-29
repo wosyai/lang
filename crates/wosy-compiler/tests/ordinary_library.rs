@@ -4562,8 +4562,8 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %index) {{
             );
             if let Ok(invalid) = invalid {
                 let invalid = analyze_scalar_build(&invalid);
-                assert!(!invalid.diagnostics().is_empty() || emit_scalar_build_project_llvm(&invalid).is_err(),
-                    "{target_layout:?} accepted an absent member or competing original root release");
+                assert!(!invalid.diagnostics().is_empty(),
+                    "{target_layout:?} deferred an unsupported incoming result custody to LLVM");
             }
         }
     }
