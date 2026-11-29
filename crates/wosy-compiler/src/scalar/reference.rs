@@ -18474,7 +18474,9 @@ fn derive_module_reference_cohort(
                 || !result.proof_points.private_runtime_formal_stores.is_empty()
                 || !result.proof_points.private_runtime_formal_copy_borrows.is_empty()
                 || !result.proof_points.deferred_indexed_owner_releases.is_empty()
-                || result.arms.iter().any(|arm| !arm.proof_points.deferred_indexed_owner_releases.is_empty())
+                || !result.proof_points.deferred_indexed_owner_accesses.is_empty()
+                || result.arms.iter().any(|arm| !arm.proof_points.deferred_indexed_owner_releases.is_empty()
+                    || !arm.proof_points.deferred_indexed_owner_accesses.is_empty())
             ) {
                 pending_runtime_read(index);
             }
@@ -20326,15 +20328,17 @@ fn build_function_reference_cfg(
             } else { return None; };
             Some(plan.indexed_accesses.into_values().map(|read| read.point).collect::<HashSet<_>>())
         })();
-        if sealed_indexed.is_none() && !builder.proof_points.indexed_owner_releases.is_empty() {
-            // A closed borrower may still be missing its cross-body callee
-            // certificate during local flow. Keep the exact release pending
-            // for finalization, which must match it to a whole caller plan.
-            let has_candidate = builder.capture_private_runtime_reads && builder.cfg.points.iter().any(|point|
-                matches!(&point.kind, CfgPointKind::Call {
-                    target: ResolvedCallTarget::ModuleCallable { .. }, argument_points, ..
-                } if argument_points.first().is_some_and(|first|
-                    builder.proof_points.indexed_owner_borrows.contains_key(first))));
+        // Local custody can be incomplete until the callee protocol is
+        // sealed. Only actual indexed operations are allowed to wait for
+        // that exact cross-body candidate; finalization must cover all IDs.
+        let has_candidate = sealed_indexed.is_none()
+            && builder.capture_private_runtime_reads && !builder.proof_points.indexed_owner_borrows.is_empty()
+            && (!builder.proof_points.indexed_owner_releases.is_empty() || !builder.proof_points.indexed_owner_accesses.is_empty())
+            && builder.cfg.points.iter().any(|point| matches!(&point.kind, CfgPointKind::Call {
+                target: ResolvedCallTarget::ModuleCallable { .. }, argument_points, ..
+            } if argument_points.first().is_some_and(|first|
+                builder.proof_points.indexed_owner_borrows.contains_key(first))));
+        if sealed_indexed.is_none() {
             for release in builder.proof_points.indexed_owner_releases.values() {
                 if has_candidate {
                     builder.proof_points.deferred_indexed_owner_releases.push(release.release);
@@ -20353,6 +20357,10 @@ fn build_function_reference_cfg(
             .collect();
         rejected_runtime_reads.sort_unstable();
         for point in rejected_runtime_reads {
+            if has_candidate && builder.proof_points.indexed_owner_accesses.contains_key(&point) {
+                builder.proof_points.deferred_indexed_owner_accesses.push(point);
+                continue;
+            }
             errors.push(ReferenceAnalysisError::MissingContext {
                 source_span: builder.cfg.points[point.0].source_span.clone(),
                 reason: ReferenceAnalysisErrorReason::MissingDereferencedArrayExtent,
@@ -20362,6 +20370,10 @@ fn build_function_reference_cfg(
             if !builder.cfg.runtime_array_read_sites.contains_key(&point)
                 && !sealed_indexed.as_ref().is_some_and(|reads| reads.contains(&point))
             {
+                if has_candidate {
+                    builder.proof_points.deferred_indexed_owner_accesses.push(point);
+                    continue;
+                }
                 errors.push(ReferenceAnalysisError::MissingContext {
                     source_span: builder.cfg.points[point.0].source_span.clone(),
                     reason: if access.write { ReferenceAnalysisErrorReason::MissingDereferencedArrayWriteExtent }

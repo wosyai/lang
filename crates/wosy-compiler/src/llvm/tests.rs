@@ -23148,6 +23148,9 @@ run(3,5,7,4,97);
     let scalar = text.replace("unit(u64,u64,u64,u64,u64) run", "u64(u64,u64,u64,u64,u64) run")
         .replace("_write(&!rows[1].child, index, observed);",
             "_write(&!rows[1].child, index, observed); _read(&rows[1].child, index)");
+    let mixed = scalar.replace("_write(&!rows[0].child, index, sentinel);",
+        "*!(u64[]) local_write = &!rows[0].child; (*local_write)[index] = sentinel;")
+        .replace("_read(&rows[1].child, index)", "*(u64[]) local_read = &rows[1].child; (*local_read)[index]");
     let qualified = scalar.replace("struct Row", "peer = namespace package \"indexed-peer.w\"; struct Row")
         .replace("unit(*!(u64[]),u64,u64) _write = fn(view,index,value) { (*view)[index] = value; };", "")
         .replace("_write(&!rows[0].child", "peer.write<u8>(&!rows[0].child")
@@ -23188,8 +23191,27 @@ unit(*!(u64[]),u64,u64) write = fn(view,index,value) { (*view)[index] = value; }
             Err(failure) => failure.into_ordered_diagnostics(),
         };
         assert!(diagnostics.iter().any(|error| error.code == "B0003"), "{diagnostics:?}");
+        let unsealed = "%%start
+struct Row { u64 marker; u64[] child; }
+unit(*(u64[])) opaque = fn(view) { view; };
+u64(u64,u64,u64) run = fn(count,extent,index) {
+    Row[count] rows;
+    u64[extent] owner;
+    rows[0].child = owner;
+    opaque(&rows[0].child);
+    *(u64[]) local_view = &rows[0].child;
+    (*local_view)[index]
+};
+run(3,5,4);
+%%end";
+        let diagnostics = match prepare(unsealed) {
+            Ok(prepared) => analyze_scalar_build(&prepared).diagnostics().to_vec(),
+            Err(failure) => failure.into_ordered_diagnostics(),
+        };
+        assert!(diagnostics.iter().any(|error| error.message.contains("extent of the dereferenced backing")), "{diagnostics:?}");
         let ordinary = [(text, "void", "projected-child-calls"), (scalar.as_str(), "i64", "projected-child-calls-return"),
-            (qualified.as_str(), "i64", "projected-child-calls-qualified")];
+            (qualified.as_str(), "i64", "projected-child-calls-qualified"),
+            (mixed.as_str(), "i64", "projected-child-calls-local")];
         for (candidate, result, suffix) in ordinary {
             let prepared = prepare(candidate).unwrap_or_else(|failure| panic!("{:?}", failure.into_ordered_diagnostics()));
             let build = analyze_scalar_build(&prepared);

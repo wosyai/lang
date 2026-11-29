@@ -73,6 +73,7 @@ pub(crate) struct CallablePointFacts {
     pub(super) projected_array_accesses: HashMap<super::CfgPointId, ProjectedArrayAccess>,
     pub(super) indexed_owner_releases: HashMap<super::CfgPointId, IndexedOwnerRelease>,
     pub(super) deferred_indexed_owner_releases: Vec<super::CfgPointId>,
+    pub(super) deferred_indexed_owner_accesses: Vec<super::CfgPointId>,
     pub(super) indexed_owner_accesses: HashMap<super::CfgPointId, IndexedOwnerAccess>,
     pub(super) indexed_owner_origins: HashSet<super::ReferenceOriginId>,
     pub(super) indexed_owner_borrows: HashMap<super::CfgPointId, IndexedOwnerBorrow>,

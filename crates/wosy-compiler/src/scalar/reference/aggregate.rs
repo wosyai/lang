@@ -11514,21 +11514,35 @@ impl ProjectReferenceResults {
             ..Default::default() })
     }
 
-    fn validate_deferred_indexed_releases(&self, plans: &PrivateRuntimeReadPlans, errors: &mut Vec<ReferenceAnalysisError>) {
-        // A deferred release is never accepted from a typed candidate
+    fn validate_deferred_indexed_ownership(&self, plans: &PrivateRuntimeReadPlans, errors: &mut Vec<ReferenceAnalysisError>) {
+        // No deferred operation is accepted from a typed candidate
         // alone. Only the exact completed caller protocol owns its point.
         for &(module, item) in &self.pending_runtime_reads {
             let Some(declaration) = self.function_result(module, item, None) else { continue; };
             for (arm, body) in std::iter::once((None, declaration)).chain(
                 declaration.arms.iter().enumerate().map(|(arm, result)| (Some(arm), result)))
             {
-                if body.proof_points.deferred_indexed_owner_releases.is_empty() { continue; }
+                if body.proof_points.deferred_indexed_owner_releases.is_empty()
+                    && body.proof_points.deferred_indexed_owner_accesses.is_empty() { continue; }
                 let closed = plans.projected.get(&(module, item, arm));
                 for &point in &body.proof_points.deferred_indexed_owner_releases {
                     if !closed.is_some_and(|closed| closed.indexed_release_points.contains(&point)) {
                         errors.push(ReferenceAnalysisError::MissingContext {
                             source_span: body.cfg.points[point.0].source_span.clone(),
                             reason: ReferenceAnalysisErrorReason::UnprovedIndexedChildRelease,
+                        });
+                    }
+                }
+                if !body.proof_points.deferred_indexed_owner_accesses.is_empty() {
+                    let access_points: HashSet<_> = closed.into_iter()
+                        .flat_map(|closed| closed.indexed_accesses.values().map(|access| access.point)).collect();
+                    for &point in &body.proof_points.deferred_indexed_owner_accesses {
+                        if access_points.contains(&point) { continue; }
+                        let write = body.proof_points.indexed_owner_accesses[&point].write;
+                        errors.push(ReferenceAnalysisError::MissingContext {
+                            source_span: body.cfg.points[point.0].source_span.clone(),
+                            reason: if write { ReferenceAnalysisErrorReason::MissingDereferencedArrayWriteExtent }
+                                else { ReferenceAnalysisErrorReason::MissingDereferencedArrayExtent },
                         });
                     }
                 }
@@ -11561,7 +11575,7 @@ impl ProjectReferenceResults {
         }).collect();
         if pending.is_empty() && pending_writes.is_empty() && pending_borrows.is_empty() {
             let mut errors = Vec::new();
-            self.validate_deferred_indexed_releases(&plans, &mut errors);
+            self.validate_deferred_indexed_ownership(&plans, &mut errors);
             return (plans, errors);
         }
         let module_at = |module: usize| {
@@ -12209,7 +12223,7 @@ impl ProjectReferenceResults {
                 }
             }
         }
-        self.validate_deferred_indexed_releases(&plans, &mut errors);
+        self.validate_deferred_indexed_ownership(&plans, &mut errors);
         (plans, errors)
     }
 }
