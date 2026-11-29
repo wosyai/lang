@@ -4541,6 +4541,20 @@ fn checked_projected_reference_cleans_distinct_lexical_owner_trees_in_both_arms(
 }
 
 #[test]
+fn checked_projected_reference_seals_only_its_exact_authored_overload_arm() {
+    let source = include_str!("fixtures/projected-owner-returned-indexed-reference.w")
+        .replace("*u64(u64,u64) _make = fn(count,index)",
+            "_make = overload { u64() => fn() { 73 }; *u64(u64,u64) => fn(count,index)")
+        .replace("&root[0].tips[0].payload[index]\n};", "&root[0].tips[0].payload[index]\n};\n};\nu64 scalar_initializer = _make();")
+        .replace("%%end", "u64() sibling_call = fn() { _make() };\n%%end");
+    verify_indexed_checked_result_artifact(&source, false, "checked-overload-");
+    let receiver = source.replace("u64(u64,u64) observe = fn(count,index)",
+        "_inspect = overload { u64() => fn() { 17 }; u64(u64,u64) => fn(count,index)")
+        .replace("u64() sibling_call", "};\nu64(u64,u64) observe = fn(count,index) { _inspect(count,index) };\nu64() sibling_call");
+    verify_indexed_checked_result_artifact(&receiver, false, "checked-overload-receiver-");
+}
+
+#[test]
 fn checked_projected_reference_returns_an_interior_copy_row_field() {
     let source_text = include_str!("fixtures/projected-owner-returned-indexed-reference.w")
         .replace("struct Leaf { u64[] payload; }",
@@ -6570,11 +6584,35 @@ fn verify_indexed_checked_result_artifact(source_text: &str, branch: bool, artif
         let module = context.create_module_from_ir(buffer).unwrap();
         module.verify().unwrap();
         use inkwell::values::AnyValue;
-        let producer = module.get_function(&function_with_suffix(&module, "_make")).unwrap()
-            .print_to_string().to_string();
+        let producer = if artifact.starts_with("checked-overload-") {
+            let mut arms = module.get_functions().filter(|body|
+                body.print_to_string().to_string().matches("call ptr @__wosy_core_alloc(").count() == 4);
+            let selected = arms.next().expect("only the selected checked arm creates original array storage");
+            assert!(arms.next().is_none());
+            assert_eq!(selected.count_params(), 3, "two authored inputs and the actual backing result");
+            assert_eq!(selected.get_linkage(), inkwell::module::Linkage::Internal);
+            let sibling = module.get_function(&function_with_suffix(&module, "sibling_call")).unwrap();
+            let sibling = sibling.get_basic_blocks().into_iter().flat_map(|block| block.get_instructions())
+                .find(|instruction| instruction.get_opcode() == InstructionOpcode::Call).unwrap();
+            let sibling = CallSiteValue::try_from(sibling).unwrap().get_called_fn_value().unwrap();
+            assert_eq!(sibling.count_params(), 0);
+            assert!(sibling.print_to_string().to_string().contains("ret i64 73"));
+            selected.print_to_string().to_string()
+        } else {
+            module.get_function(&function_with_suffix(&module, "_make")).unwrap().print_to_string().to_string()
+        };
         let caller_name = function_with_suffix(&module, "observe");
-        let caller = module.get_function(&caller_name).unwrap()
-            .print_to_string().to_string();
+        let caller = if artifact == "checked-overload-receiver-" {
+            let mut callers = module.get_functions().filter_map(|body| {
+                let ir = body.print_to_string().to_string();
+                ir.contains("call void @__wosy_core_free(ptr %checked_backing_base)").then_some(ir)
+            });
+            let selected = callers.next().expect("only the selected receiver arm discharges the original");
+            assert!(callers.next().is_none());
+            selected
+        } else {
+            module.get_function(&caller_name).unwrap().print_to_string().to_string()
+        };
         assert_eq!(producer.matches("call ptr @__wosy_core_alloc(").count(), if artifact == "arm-local-choices-" { 8 } else if branch { 5 } else { 4 }, "{producer}");
         assert_eq!(producer.matches("call void @__wosy_core_free(").count(),
             if artifact == "arm-local-choices-" { 6 } else if artifact.starts_with("direct-join-") { 4 } else { 3 }, "{producer}");

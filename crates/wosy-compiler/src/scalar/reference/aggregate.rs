@@ -6294,10 +6294,20 @@ struct CheckedBackingUse {
     closed: bool,
 }
 
+fn exact_concrete_body(identity: (usize, usize), concrete: &ConcreteCallSelection) -> (BodyKey, bool) {
+    let (arm, exact) = match concrete {
+        ConcreteCallSelection::Declaration => (None, true),
+        ConcreteCallSelection::Overload(selection) =>
+            (Some(selection.arm_index), selection.substitutions.is_empty()),
+    };
+    ((identity.0, identity.1, arm), exact)
+}
+
 #[derive(Default)]
 struct CheckedBackingUseCensus {
     excluded: BTreeSet<(usize, usize)>,
-    consumers: BTreeMap<(usize, usize), Vec<CheckedBackingUse>>,
+    exact_external_uses: BTreeSet<BodyKey>,
+    consumers: BTreeMap<BodyKey, Vec<CheckedBackingUse>>,
     opaque: bool,
 }
 
@@ -6315,16 +6325,18 @@ impl CheckedBackingUseCensus {
             let sites = input.calls.function_body(item, arm).ok_or("missing checked backing user body")?;
             census.excluded.extend(sites.callable_escapes.iter().filter_map(|decl| identity(&decl.source, decl.range)));
             for target in sites.allocation_length_call_targets.values() {
-                if let ResolvedCallTarget::ModuleCallable { source, declaration_span, .. } = target {
-                    census.excluded.extend(identity(source, *declaration_span));
+                if let ResolvedCallTarget::ModuleCallable { source, declaration_span, concrete } = target {
+                    if let Some(target) = identity(source, *declaration_span) {
+                        census.exact_external_uses.insert(exact_concrete_body(target, concrete).0);
+                    }
                 }
             }
             for call in &sites.call_occurrences {
                 let Some(site) = sites.sites.get(call.site) else { census.opaque = true; continue; };
                 let ResolvedCallTarget::ModuleCallable { source, declaration_span, concrete } = &site.target else { continue };
                 let Some(target) = identity(source, *declaration_span) else { continue; };
-                let closed = monomorphic && arm.is_none() && sites.allocation_length_call_targets.is_empty()
-                    && matches!(concrete, ConcreteCallSelection::Declaration);
+                let (target, exact) = exact_concrete_body(target, concrete);
+                let closed = monomorphic && sites.allocation_length_call_targets.is_empty() && exact;
                 census.consumers.entry(target).or_default().push(CheckedBackingUse {
                     body, occurrence: call.ordinal, closed,
                 });
@@ -6338,8 +6350,12 @@ impl CheckedBackingUseCensus {
             census.excluded.extend(topology.callable_escapes.iter().filter_map(|decl| identity(&decl.source, decl.range)));
             for call in &topology.calls {
                 match region.call_target(*call) {
-                    Some(ModuleInitializationCallTarget::Direct { declaration, .. }
-                        | ModuleInitializationCallTarget::Generic { declaration, .. }) => {
+                    Some(ModuleInitializationCallTarget::Direct { declaration, concrete }) => {
+                        if let Some(target) = identity(&declaration.source, declaration.range) {
+                            census.exact_external_uses.insert(exact_concrete_body(target, concrete).0);
+                        }
+                    }
+                    Some(ModuleInitializationCallTarget::Generic { declaration, .. }) => {
                         census.excluded.extend(identity(&declaration.source, declaration.range));
                     }
                     None => census.opaque = true,
@@ -6368,14 +6384,6 @@ impl IndexedTreeCallableCensus {
     ) -> Option<Self> {
         let mut census = Self::default();
         let identity = |source, span| declarations.get(&(source, span)).copied();
-        let selected = |(module, item), concrete: &ConcreteCallSelection| {
-            let (arm, authored) = match concrete {
-                ConcreteCallSelection::Declaration => (None, true),
-                ConcreteCallSelection::Overload(selection) =>
-                    (Some(selection.arm_index), selection.substitutions.is_empty()),
-            };
-            ((module, item, arm), authored)
-        };
         for (&body @ (module, item, arm), &authored) in &reservations.bodies {
             let input = module_at(module)?;
             let sites = input.calls.function_body(item, arm)?;
@@ -6383,7 +6391,7 @@ impl IndexedTreeCallableCensus {
             for target in sites.allocation_length_call_targets.values() {
                 if let ResolvedCallTarget::ModuleCallable { source, declaration_span, concrete } = target {
                     if let Some(origin) = identity(source, *declaration_span) {
-                        census.exact_external_uses.insert(selected(origin, concrete).0);
+                        census.exact_external_uses.insert(exact_concrete_body(origin, concrete).0);
                     }
                 }
             }
@@ -6391,7 +6399,7 @@ impl IndexedTreeCallableCensus {
                 let site = sites.sites.get(call.site)?;
                 let ResolvedCallTarget::ModuleCallable { source, declaration_span, concrete } = &site.target else { continue; };
                 let Some(origin) = identity(source, *declaration_span) else { continue; };
-                let (target, target_authored) = selected(origin, concrete);
+                let (target, target_authored) = exact_concrete_body(origin, concrete);
                 census.consumers.entry(target).or_default().push(CheckedBackingUse {
                     body, occurrence: call.ordinal, closed: authored && target_authored,
                 });
@@ -6404,7 +6412,7 @@ impl IndexedTreeCallableCensus {
                 match region.call_target(*call)? {
                     ModuleInitializationCallTarget::Direct { declaration, concrete } => {
                         if let Some(origin) = identity(&declaration.source, declaration.range) {
-                            census.exact_external_uses.insert(selected(origin, concrete).0);
+                            census.exact_external_uses.insert(exact_concrete_body(origin, concrete).0);
                         }
                     }
                     ModuleInitializationCallTarget::Generic { declaration, type_arguments } => {
@@ -6427,8 +6435,10 @@ fn closed_checked_backing_consumers(
     producer: BodyKey,
 ) -> Option<Vec<(BodyKey, CheckedBackingIncoming)>> {
     let identity = (producer.0, producer.1);
-    if census.opaque || census.excluded.contains(&identity) { return None; }
-    let sites = census.consumers.get(&identity)?;
+    if census.opaque || census.excluded.contains(&identity) || census.exact_external_uses.contains(&producer) {
+        return None;
+    }
+    let sites = census.consumers.get(&producer)?;
     let mut receivers = Vec::with_capacity(sites.len());
     for &CheckedBackingUse { body: key, occurrence, closed } in sites {
         if !closed || key == producer { return None; }
@@ -9261,8 +9271,10 @@ fn closed_aggregates<'a>(
                 let mut receivers = Vec::new();
                 while let Some(current) = pending.pop() {
                     let identity = (current.0, current.1);
-                    if uses.opaque || uses.excluded.contains(&identity) { continue 'projected; }
-                    let Some(sites) = uses.consumers.get(&identity) else { continue 'projected; };
+                    if uses.opaque || uses.excluded.contains(&identity) || uses.exact_external_uses.contains(&current) {
+                        continue 'projected;
+                    }
+                    let Some(sites) = uses.consumers.get(&current) else { continue 'projected; };
                     for site in sites {
                         if !site.closed || projected_checked_returns.contains_key(&site.body) {
                             continue 'projected;
@@ -13296,28 +13308,35 @@ impl ProjectReferenceResults {
             }
             for (&key @ (module, item, arm), &ordinary) in &reservations.bodies {
                 if projected_checked_returns.contains_key(&key) { continue; }
-                if !ordinary || arm.is_some() { continue; }
+                if !ordinary { continue; }
                 let Some(ScalarItem::Function(function)) = project.modules.get(module).and_then(|row| row.items.get(item))
                     else { continue; };
                 if !crate::scalar::typecheck::is_module_private_name(&function.name)
-                    || function.body.unsafe_context || !function.generic_parameters.is_empty() || !function.overload_arms.is_empty()
+                    || !function.generic_parameters.is_empty()
                 { continue; }
-                let ScalarType::Callable { parameters, outputs } = &function.signature else { continue; };
+                let authored = match arm {
+                    Some(arm) => function.overload_arms.get(arm),
+                    None if function.overload_arms.is_empty() => Some(function),
+                    None => None,
+                };
+                let Some(authored) = authored.filter(|body| !body.body.unsafe_context && body.generic_parameters.is_empty())
+                    else { continue; };
+                let ScalarType::Callable { parameters, outputs } = &authored.signature else { continue; };
                 let [returned] = outputs.outputs.as_slice() else { continue; };
-                let array = matches!(returned.ty, ScalarType::RuntimeArray { .. })
+                let array = arm.is_none() && matches!(returned.ty, ScalarType::RuntimeArray { .. })
                     && parameters.as_slice() == [ScalarType::U64];
                 let checked = matches!(&returned.ty, ScalarType::CheckedReference {
                     mutability: ScalarReferenceMutability::Shared, inner,
                 } if ordinary_value(inner)) && parameters.iter().all(ordinary_value);
                 if !array && !checked { continue; }
                 let Some(sites) = calls.modules.get(module).and_then(|sites| sites.as_ref().ok())
-                    .and_then(|sites| sites.function_body(item, None)) else { continue; };
+                    .and_then(|sites| sites.function_body(item, arm)) else { continue; };
                 if !sites.declared_unsafe_calls.is_empty() { continue; }
                 let Some(root) = sites.structure.blocks.get(sites.structure.root.0) else { continue; };
                 let mut outputs = root.final_outputs();
                 let Some(output) = outputs.next().filter(|slot| slot.output == 0) else { continue; };
                 if outputs.next().is_some() { continue; }
-                let Some(query) = self.projected_array_extents(module, item, None) else { continue; };
+                let Some(query) = self.projected_array_extents(module, item, arm) else { continue; };
                 if checked {
                     let plan = if let Some((_, _, _, field)) = query.checked_returned_backing(output.expression) {
                         crate::scalar::static_calls::projected_fields(project, field)
