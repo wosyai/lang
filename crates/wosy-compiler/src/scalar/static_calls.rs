@@ -572,11 +572,33 @@ impl<'a> ProjectedCheckedIndexBody<'a> {
     }
 }
 
+pub(crate) struct ConcreteRuntimeWriter {
+    prepared: PreparedScalarProject,
+    results: reference::ProjectReferenceResults,
+    plan: crate::scalar::ClosedBody,
+}
+
+impl ConcreteRuntimeWriter {
+    pub(crate) fn function(&self) -> &ScalarFunction {
+        let ScalarItem::Function(body) = &self.prepared.project.modules[0].items[0]
+            else { unreachable!("checked specialized writer") };
+        body
+    }
+    pub(crate) fn plan(&self) -> &crate::scalar::ClosedBody { &self.plan }
+    pub(crate) fn cfg(&self) -> &ScalarReferenceCfg {
+        self.results.reference_cfg(0, 0, None).expect("concrete writer CFG")
+    }
+    pub(crate) fn nodes(&self) -> Result<control::CallableBodyCallNodes<'_>, String> {
+        self.prepared.bind_callable_body_call_nodes(0, 0, None, &self.function().body)
+    }
+}
+
 pub struct ScalarBuildValidation<'a> {
     projected_owner_lowering: bool,
     prepared: &'a PreparedScalarProject,
     results: reference::ProjectReferenceResults,
     private_runtime_reads: reference::aggregate::PrivateRuntimeReadPlans,
+    concrete_runtime_writers: BTreeMap<reference::aggregate::BodyKey, Vec<(Vec<ScalarType>, ConcreteRuntimeWriter)>>,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -650,6 +672,55 @@ impl<'a> ScalarBuildValidation<'a> {
         } else {
             Err("generic runtime writer specialization is outside the sealed call census".into())
         }
+    }
+
+    pub(crate) fn concrete_runtime_writer(
+        &self, key: crate::scalar::reference::aggregate::BodyKey,
+        substitutions: &BTreeMap<String, ScalarType>,
+    ) -> Result<Option<&ConcreteRuntimeWriter>, String> {
+        if !self.requires_generic_runtime_writer(key, substitutions)? { return Ok(None); }
+        let ScalarItem::Function(template) = &self.prepared.project.modules[key.0].items[key.1]
+            else { return Err("generic writer declaration".into()); };
+        let concrete = template.generic_parameters.iter().map(|param| scalar_type_identity(&substitutions[&param.name]))
+            .collect::<Vec<_>>();
+        self.concrete_runtime_writers.get(&key).into_iter().flatten().find_map(|(args, writer)|
+            args.iter().map(scalar_type_identity).eq(concrete.iter().cloned()).then_some(Some(writer)))
+            .ok_or_else(|| "missing checked concrete runtime writer".into())
+    }
+
+    fn prepare_concrete_runtime_writer(
+        &self, key: crate::scalar::reference::aggregate::BodyKey,
+        substitutions: &BTreeMap<String, ScalarType>,
+    ) -> Result<ConcreteRuntimeWriter, String> {
+        let source = self.prepared.project.modules.get(key.0).ok_or("generic writer source")?;
+        let Some(ScalarItem::Function(template)) = source.items.get(key.1) else { return Err("generic writer declaration".into()); };
+        let error = || format!("could not prove the concrete projected runtime writer {}", template.name);
+        let mut function = template.clone();
+        function.name = "_checked_projected_runtime_writer".into();
+        function.generic_parameters.clear();
+        function.signature = substitute_type(&function.signature, substitutions);
+        super::resolution::substitute_projected_body_types(&mut function.body, substitutions);
+        let ScalarType::Callable { parameters, outputs } = &function.signature else { return Err(error()); };
+        if !reference::aggregate::private_runtime_write_signature(parameters, &outputs.outputs) {
+            return Err(error());
+        }
+        let mut module = ScalarModule::new(source.source.clone(), vec![ScalarItem::Function(function)], Vec::new());
+        module.target_layout = source.target_layout;
+        module.layouts = ScalarTargetLayouts::new(source.target_layout);
+        let prepared = PreparedScalarProject::new_with_access(
+            ScalarProject::new(vec![module], vec![source.source.clone()]),
+            Some((wosy_stdlib_source::CheckedAccessComponent::linked(), source.target_layout)),
+        ).map_err(|_| error())?;
+        let original = self.prepared.checked_access().ok_or_else(error)?;
+        let actual = prepared.checked_access().ok_or_else(error)?;
+        if original.source != actual.source || original.in_extent != actual.in_extent ||
+            original.non_null != actual.non_null { return Err(error()); }
+        let results = reference::analyze_project_references_with_call_points(
+            &prepared.project.modules, &prepared.calls,
+            reference::ReferenceCapture { call_points: true, private_runtime_reads: true, projected_owners: false },
+        );
+        let plan = results.concrete_runtime_writer_plan().ok_or_else(error)?;
+        Ok(ConcreteRuntimeWriter { prepared, results, plan })
     }
 
     pub(crate) fn projected_owner_lowering_enabled(&self) -> bool {
@@ -771,13 +842,37 @@ fn analyze_scalar_build_mode(
     );
     let diagnostics = results.errors().iter().chain(&pending_errors)
         .map(ReferenceAnalysisError::diagnostic).collect();
-    ScalarBuildValidation {
+    let mut validation = ScalarBuildValidation {
         projected_owner_lowering: projected_owners,
         prepared,
         results,
         private_runtime_reads,
+        concrete_runtime_writers: BTreeMap::new(),
         diagnostics,
+    };
+    if validation.diagnostics.is_empty() {
+        for (&key, instances) in &validation.private_runtime_reads.generic_writers {
+            let row = &prepared.project.modules[key.0];
+            let ScalarItem::Function(template) = &row.items[key.1] else { unreachable!("generic writer declaration") };
+            for arguments in instances {
+                let substitutions = template.generic_parameters.iter().zip(arguments)
+                    .map(|(formal, actual)| (formal.name.clone(), actual.clone())).collect();
+                match validation.prepare_concrete_runtime_writer(key, &substitutions) {
+                    Ok(writer) => validation.concrete_runtime_writers.entry(key).or_default().push((arguments.clone(), writer)),
+                    Err(message) => validation.diagnostics.push(Diagnostic {
+                        code: "B0003".into(), severity: crate::DiagnosticSeverity::Error,
+                        labels: vec![crate::DiagnosticLabel {
+                            kind: crate::DiagnosticLabelKind::Primary,
+                            span: SourceSpan::new(row.source.clone(), template.name_span),
+                            message: message.clone(),
+                        }],
+                        message, notes: Vec::new(),
+                    }),
+                }
+            }
+        }
     }
+    validation
 }
 
 #[cfg(test)]

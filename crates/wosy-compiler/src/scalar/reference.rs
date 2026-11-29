@@ -5438,7 +5438,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
         let ScalarType::CheckedReference { mutability: ScalarReferenceMutability::Mutable, inner } = &formal.ty
             else { return None; };
         let ScalarType::RuntimeArray { element, .. } = inner.as_ref() else { return None; };
-        if !aggregate::ordinary_value(value_type) { return None; }
+        if !aggregate::ordinary_value(value_type) && !matches!(value_type, ScalarType::Named { name, .. }
+            if field.is_none() && self.generic_parameters.contains(name) && scalar_type_equal(&value.ty, value_type))
+        { return None; }
         if let Some(field) = field {
             let ScalarType::Struct(id) = element.as_ref() else { return None; };
             if id != &field.structure || selector.ty != ScalarType::U64 || &value.ty != value_type
@@ -5446,7 +5448,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 || !*self.copy_runtime_field_structs.get_or_insert_with(HashMap::new).entry(id.clone())
                     .or_insert_with(|| self.structs.iter().any(|item| item.id == *id && item.copy_policy == CopyPolicy::Copy))
             { return None; }
-        } else if element.as_ref() != value_type { return None; }
+        } else if !scalar_type_equal(element, value_type) { return None; }
         let CfgPointKind::Read { binding } = &self.cfg.points[pointer_point.0].kind else { return None; };
         if binding.declaration_span != formal.span { return None; }
         let base = self.place_ordinal(OccurrenceParent::Place(prefix), OccurrenceEdge::PlaceBase);
@@ -5454,7 +5456,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
         let index = self.expression_ordinal(OccurrenceParent::Place(prefix), OccurrenceEdge::PlaceIndex);
         let checked = &self.call_sites.structure.checked_types;
         (matches!(self.call_sites.prepared_plain_name(pointer), Some(PlainNameIdentity::Lexical(exact)) if exact == binding)
-            && checked.places.get(&destination) == Some(value_type)
+            && checked.places.get(&destination).is_some_and(|actual| scalar_type_equal(actual, value_type))
             && checked.expressions.get(&index) == Some(&ScalarType::U64))
             .then(|| (prefix, field.cloned()))
     }

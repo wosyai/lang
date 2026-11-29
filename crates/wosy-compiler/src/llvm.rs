@@ -1550,14 +1550,19 @@ fn emit_project_llvm<'a>(
     for &(ordinal, _, _, _, _, item, arm) in &definitions {
         reservations.bodies.insert((ordinal, item, arm), true);
     }
+    let mut concrete_runtime_writers = BTreeMap::new();
     for (&ordinal, rows) in prepared_specializations.iter().chain(&overload_reservations) {
         for specialization in rows.values() {
             let key = (ordinal, specialization.item_ordinal, specialization.arm_index);
             reservations.bodies.insert(key, matches!(specialization.function, Cow::Borrowed(_)));
-            if project_build.map_or(Ok(false), |build|
-                build.requires_generic_runtime_writer(key, &specialization.substitutions))?
+            if let Some(writer) = project_build.map_or(Ok(None), |build|
+                build.concrete_runtime_writer(key, &specialization.substitutions))?
             {
+                if writer.function().signature != specialization.function.signature {
+                    return Err("concrete runtime writer changed its reserved signature".into());
+                }
                 reservations.generic_runtime_writers.insert(key);
+                concrete_runtime_writers.insert(specialization.name.clone(), writer);
             }
         }
     }
@@ -1658,7 +1663,8 @@ fn emit_project_llvm<'a>(
             } = specialization;
             if !substitutions.is_empty() { concrete_types.insert(name.clone(), substitutions); }
             let cfg = require_cfg(module_ordinal, item_ordinal, arm_index, template)?;
-            let plan = aggregates.body(module_ordinal, item_ordinal, arm_index);
+            let plan = concrete_runtime_writers.get(&name).map(|writer| writer.plan())
+                .or_else(|| aggregates.body(module_ordinal, item_ordinal, arm_index));
             let value = module.add_function(
                 &name,
                 aggregate_transfer::definition_type(&context, &function, cfg, target_layout, &inline_results, &layouts, plan)?,
@@ -1933,6 +1939,17 @@ fn emit_project_llvm<'a>(
                 }),
         )
     {
+        if let Some(writer) = concrete_runtime_writers.get(name) {
+            let nodes = writer.nodes()?;
+            emit_project_function(
+                true, Some(writer.plan()), None, &context, &builder, &functions,
+                &call_targets, &signatures, &runtime_array_results, &dynamic_owner_outputs,
+                writer.function(), writer.cfg(), Some(&nodes), &initializer_symbols,
+                source_module, &modules, &globals, &names, &names.scopes[ordered_positions[ordinal]],
+                name, &module, &all_structs, &layouts, target_layout, Default::default(),
+            )?;
+            continue;
+        }
         if !original {
             if let Some(concrete) = checked_specializations.get(name.as_str()) {
                 let nodes = concrete.typed_nodes()?;

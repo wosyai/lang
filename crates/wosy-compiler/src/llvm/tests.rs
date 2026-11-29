@@ -21827,3 +21827,88 @@ define void @wosy_qualified_loan(i64 %take, i64 %first, i64 %second, i64 %index)
         }
     }
 }
+
+#[test]
+fn qualified_generic_projected_writer_rechecks_the_concrete_element_stride() {
+    let text = "%%start
+peer = namespace package \"peer.w\";
+struct Bytes { u8[] storage; }
+struct Words { u64[] storage; }
+unit(u64,u64) bytes = fn(count,index) {
+    u8[count] backing;
+    Bytes old = { .storage = backing; };
+    Bytes live = old;
+    peer.write<u8>(&!live.storage,index,17);
+    live.storage[index];
+};
+unit(u64,u64) words = fn(count,index) {
+    u64[count] backing;
+    Words old = { .storage = backing; };
+    Words live = old;
+    peer.write<u64>(&!live.storage,index,101);
+    live.storage[index];
+};
+bytes(9,8);
+words(5,4);
+%%end";
+    let lib = "%%start\ngeneric T;\nunit(*!(T[]),u64,T) write = fn(view,index,value) { (*view)[index] = value; };\n%%end";
+    let root = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
+    let peer = SourceIdentity::new("project".into(), "package".into(), "peer.w".into(), "r1".into());
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let declarations = |source, text: &str| {
+            let parsed = parse_source(source, text.to_owned(), &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            derive_scalar_declarations_from_cst(parsed.result.canonical_cst())
+        };
+        let prepare = |authored: &str| {
+            let main = declarations(root.clone(), authored);
+            let ns = main.namespaces().map(|ns| ScalarNamespaceBinding {
+                binding: ns.binding.clone(), target: peer.clone(), span: ns.binding_span,
+            }).collect();
+            crate::prepare_scalar_project_with_access(
+                vec![(main, ns), (declarations(peer.clone(), lib), vec![])],
+                vec![peer.clone(), root.clone()], ScalarPreparationInputs { target_layout: layout },
+                Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+            )
+        };
+        let prepared = prepare(text).unwrap_or_else(|failure| panic!("{:?}", failure.into_ordered_diagnostics()));
+        let checked = analyze_scalar_build(&prepared);
+        assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
+        let ir = emit_scalar_build_project_llvm(&checked).unwrap().to_text();
+        for (function, ty, width) in [("bytes",ScalarType::U8,"i8"), ("words",ScalarType::U64,"i64")] {
+            let symbol = super::generic_specialization_name(&project_function_name(&peer, "write"), &[ty]);
+            let caller = self_tail_test_body(&ir, "void", &project_function_name(&root, function));
+            assert!(caller.contains(&format!("call void @{symbol}")) && caller.contains("projected_array_pair"), "{caller}");
+            let body = ir.split(&format!("define internal void @{symbol}")).nth(1).unwrap().split_once("\n}").unwrap().0;
+            assert!(body.contains(&format!("getelementptr inbounds {width}, ptr")), "{body}");
+            assert!(body.contains(&format!("store {width}")), "{body}");
+        }
+        let wrong_origin = text.replace("peer.write<u8>(&!live.storage", "peer.write<u8>(&!old.storage");
+        let wrong_type = text.replace("peer.write<u8>(&!live.storage", "peer.write<u64>(&!live.storage");
+        for invalid in [wrong_origin, wrong_type] {
+            let errors = match prepare(&invalid) {
+                Err(failure) => failure.into_ordered_diagnostics(),
+                Ok(prepared) => analyze_scalar_build(&prepared).diagnostics().to_vec(),
+            };
+            assert!(errors.iter().any(|d| d.code == "B0003"), "{errors:?}");
+        }
+        if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
+            let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+            let bytes = project_function_name(&root, "bytes");
+            let words = project_function_name(&root, "words");
+            let adapter = format!(r#"
+define void @wosy_typed_writer(i64 %use_words, i64 %count, i64 %index) {{
+    %wide = icmp ne i64 %use_words, 0
+    br i1 %wide, label %words, label %bytes
+words:
+    call void @{words}(i64 %count, i64 %index)
+    ret void
+bytes:
+    call void @{bytes}(i64 %count, i64 %index)
+    ret void
+}}
+"#);
+            write_projected_owner_qualification(out, target, "typed-generic-loan", &ir, &adapter);
+        }
+    }
+}

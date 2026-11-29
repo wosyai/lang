@@ -10619,14 +10619,25 @@ pub(crate) fn private_runtime_copy_read_signature(parameters: &[ScalarType], out
         && matches!(outputs, [output] if ordinary_value(&output.ty))
 }
 
-/// The checked write contract does not vary with specialization: all
-/// formals are concrete, and the body has only scalar expressions and
-/// stores through the exact array formal. The closed use census still
-/// has to seal every concrete invocation.
+pub(in crate::scalar) fn projected_generic_writer_element(
+    function: &ScalarFunction,
+) -> Option<&ScalarType> {
+    let ScalarType::Callable { parameters, outputs } = &function.signature else { return None; };
+    let [ScalarType::CheckedReference { mutability: ScalarReferenceMutability::Mutable, inner },
+        ScalarType::U64, value] = parameters.as_slice() else { return None; };
+    let ScalarType::RuntimeArray { element, .. } = inner.as_ref() else { return None; };
+    if !(outputs.outputs.is_empty() || matches!(outputs.outputs.as_slice(), [out] if out.ty == ScalarType::Unit))
+        || !scalar_type_equal(element, value)
+    { return None; }
+    (ordinary_value(value) || matches!(value, ScalarType::Named { name, .. }
+        if function.generic_parameters.iter().any(|param| param.name == *name))).then_some(value)
+}
+
+/// Nominate an exact authored store shape. A symbolic element grants no
+/// ABI permission: the concrete writer is checked again before lowering.
 pub(in crate::scalar) fn projected_generic_writer_candidate(function: &ScalarFunction) -> bool {
     if function.generic_parameters.is_empty() || !function.overload_arms.is_empty()
-        || !matches!(&function.signature, ScalarType::Callable { parameters, outputs }
-            if private_runtime_write_signature(parameters, &outputs.outputs))
+        || projected_generic_writer_element(function).is_none()
     { return false; }
     let [parameter, index, value] = function.parameters.as_slice() else { return false; };
     let scalar_expression = |root: &ScalarExpression| {
@@ -11296,6 +11307,33 @@ fn exact_exclusive_runtime_relay(
 }
 
 impl ProjectReferenceResults {
+    pub(in crate::scalar) fn concrete_runtime_writer_plan(&self) -> Option<ClosedBody> {
+        if !self.errors().is_empty() { return None; }
+        let result = self.function_result(0, 0, None)?;
+        let stores = &result.proof_points.private_runtime_formal_stores;
+        if stores.is_empty() || !result.proof_points.private_runtime_formal_copy_stores.is_empty()
+            || !result.proof_points.raw_address_exposures.is_empty()
+        { return None; }
+        let formal = result.cfg.points.iter().find_map(|point| {
+            let CfgPointKind::AssignThrough { pointer_point, .. } = point.kind else { return None; };
+            if !stores.contains_key(&point.id) { return None; }
+            let CfgPointKind::Read { binding } = &result.cfg.points.get(pointer_point.0)?.kind else { return None; };
+            Some(binding.declaration_span)
+        })?;
+        let allowed = stores.keys().map(|&site|
+            exclusive_runtime_store_origin(&result.cfg, site, formal, None)).collect::<Option<HashSet<_>>>()?;
+        if result.cfg.points.iter().any(|point| match &point.kind {
+            CfgPointKind::Read { binding } if binding.declaration_span == formal => !allowed.contains(&point.id),
+            CfgPointKind::AssignThrough { .. } => !stores.contains_key(&point.id),
+            CfgPointKind::Call { .. } | CfgPointKind::Release { .. } | CfgPointKind::Invalidate { .. }
+            | CfgPointKind::ReborrowThrough { .. } | CfgPointKind::Borrow { .. } => true,
+            _ => false,
+        }) { return None; }
+        Some(ClosedBody { private_runtime_access_formal: Some(formal),
+            private_runtime_writes: stores.values().map(|occurrence| occurrence.0).collect(),
+            ..Default::default() })
+    }
+
     pub(in crate::scalar) fn finalize_private_runtime_reads(
         &self, project: &ScalarProject, calls: &ProjectCallSiteResults, checked_access: bool,
         projected_owners: bool,
@@ -11411,7 +11449,7 @@ impl ProjectReferenceResults {
                 let sealed_generic = projected_owners && projected_generic_writer_candidate(function);
                 if arm.is_some() || !(sealed_generic || (normal(function)
                     && crate::scalar::typecheck::is_module_private_name(&function.name)))
-                    || !(private_runtime_write_signature(parameters, &outputs.outputs)
+                    || !(sealed_generic || private_runtime_write_signature(parameters, &outputs.outputs)
                         || private_runtime_copy_write_signature(parameters, &outputs.outputs))
                 { continue; }
                 let Some(result) = self.function_result(module, item, arm) else { continue };
@@ -11420,6 +11458,13 @@ impl ProjectReferenceResults {
                     continue;
                 }
                 let Some(formal) = sites.boundary.parameters.first().map(|slot| slot.span) else { continue; };
+                if sealed_generic && !private_runtime_write_signature(parameters, &outputs.outputs) {
+                    // The template only supplies a nomination and call
+                    // census. Do not reuse symbolic store flow for codegen.
+                    routes.insert(key, PrivateRuntimeAccessRoute::Write(formal));
+                    census.transport_uses.insert(key, Some(Vec::new()));
+                    continue;
+                }
                 let cfg = &result.cfg;
                 let copy = private_runtime_copy_write_signature(parameters, &outputs.outputs);
                 let field_stores = &result.proof_points.private_runtime_formal_copy_stores;
@@ -11527,7 +11572,7 @@ impl ProjectReferenceResults {
                         || private_runtime_copy_read_signature(&signature.parameters, &signature.outputs.outputs)
                 };
                 if !exact_signature
-                    || !signature.parameters.iter().map(scalar_type_identity).eq(target_parameters.iter().map(scalar_type_identity))
+                    || (!generic_writer && !signature.parameters.iter().map(scalar_type_identity).eq(target_parameters.iter().map(scalar_type_identity)))
                     || !signature.outputs.outputs.iter().map(|output| &output.ty).eq(target_outputs.outputs.iter().map(|output| &output.ty))
                 { return None; }
                 let call = cfg.primary_call_point(ordinal)?;
@@ -11602,6 +11647,12 @@ impl ProjectReferenceResults {
                         if generic_writer {
                             if type_arguments.len() != target_function.generic_parameters.len() { return None; }
                             let arguments: Vec<_> = type_arguments.iter().map(|argument| argument.ty.clone()).collect();
+                            let substitutions = target_function.generic_parameters.iter().zip(&arguments)
+                                .map(|(formal, concrete)| (formal.name.clone(), concrete.clone())).collect();
+                            if !target_parameters.iter().map(|parameter| scalar_type_identity(
+                                &crate::scalar::substitute_type(parameter, &substitutions)))
+                                .eq(signature.parameters.iter().map(scalar_type_identity))
+                            { return None; }
                             let variants = generic_instances.entry(target).or_default();
                             if !variants.iter().any(|existing|
                                 existing.iter().map(scalar_type_identity).eq(arguments.iter().map(scalar_type_identity)))
