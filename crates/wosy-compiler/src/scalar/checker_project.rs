@@ -1964,8 +1964,15 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                 prepared_passive_enum_tag(topology, outputs.primary, expected).map(|tag| (expected, tag))
             });
             #[cfg(feature = "internal-checker")]
+            let passive_boolean = passive_receiver
+                .filter(|receiver| receiver.ty == ScalarType::Bool
+                    && actual.permits_authored_startup_scalars()
+                    && structure.checked_types.expressions.get(&outputs.primary) == Some(&ScalarType::Bool))
+                .and_then(|_| topology.initializer_predicates.get(&outputs.primary))
+                .and_then(|predicate| evaluate_initializer_predicate(predicate, storage, true));
+            #[cfg(feature = "internal-checker")]
             let passive_scalar = passive_integer.is_some() || passive_float.is_some() || passive_enum.is_some()
-                || passive_receiver.is_some_and(|receiver| matches!((&receiver.ty, &binding.value),
+                || passive_boolean.is_some() || passive_receiver.is_some_and(|receiver| matches!((&receiver.ty, &binding.value),
                     (ScalarType::Bool, ScalarExpression::Boolean { .. })
                     | (ScalarType::Char, ScalarExpression::Char { .. })));
             #[cfg(feature = "internal-checker")]
@@ -2008,7 +2015,7 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
             #[cfg(feature = "internal-checker")]
             if startup_trace_requested(failures) && !passive_literal && passive_return.is_none() && passive_import.is_none()
                 && passive_float.is_none() && passive_integer.is_none() && passive_enum.is_none()
-                && !matches!(binding.value, ScalarExpression::Boolean { .. } | ScalarExpression::Char { .. })
+                && passive_boolean.is_none() && !matches!(binding.value, ScalarExpression::Boolean { .. } | ScalarExpression::Char { .. })
                 && !(matches!(binding.value, ScalarExpression::If { .. }) && startup_ordinary_scalars_requested(failures))
                 && !(matches!(binding.value, ScalarExpression::Call { .. }) && failures.as_ref()
                     .and_then(|effects| effects.startup_search.as_ref())
@@ -2123,10 +2130,7 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                 (ScalarType::Bool, expression) if !matches!(expression, ScalarExpression::Call { .. })
                     && COLLECT && actual.permits_authored_startup_scalars() =>
                 {
-                    let value = topology.initializer_predicates.get(&outputs.primary)
-                        .and_then(|predicate| evaluate_initializer_predicate(predicate, storage, true))
-                        .ok_or(ProjectCheck::Unsupported)?;
-                    InitializerValue::Boolean(value)
+                    InitializerValue::Boolean(passive_boolean.ok_or(ProjectCheck::Unsupported)?)
                 }
                 #[cfg(feature = "internal-checker")]
                 (ty @ ScalarType::Array { .. }, ScalarExpression::Call { .. })

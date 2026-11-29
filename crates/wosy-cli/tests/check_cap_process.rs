@@ -1114,17 +1114,27 @@ fn check_cap_process_uses_the_reached_atoms_of_large_startup_predicates() {
     let failure = require("logic", 13, "logic.txt");
     for layout in ["native", "wasm-wasip1"] {
         let project = Fixture::new();
-        let program = |last: &str| format!(
-            "%%start bool seed = true; bool(bool) identity = fn(value) {{ value }}; {} %%end",
-            failure.replacen("false", &format!("{} && ({last})", layer[0]), 1)
-        );
-        project.package("", layout, "dev", "", &program("true || identity(seed)"));
-        for (last, expected) in [
-            ("true || identity(seed)", 0),
-            ("false && identity(seed)", 13),
-            ("false || identity(seed)", 2),
+        let program = |last: &str, bind: bool| {
+            let mut source = "%%start bool seed = true; bool(bool) identity = fn(value) { value }; ".to_owned();
+            let condition = format!("{} && ({last})", layer[0]);
+            if bind {
+                source.push_str(&format!("bool known_state = {condition}; "));
+            }
+            let requirement = failure.replacen("false", if bind { "known_state" } else { &condition }, 1);
+            source.push_str(&requirement);
+            source.push_str(" %%end");
+            source
+        };
+        project.package("", layout, "dev", "", &program("true || identity(seed)", false));
+        for (last, expected, bind) in [
+            ("true || identity(seed)", 0, false),
+            ("false && identity(seed)", 13, false),
+            ("false || identity(seed)", 2, false),
+            ("true || identity(seed)", 0, true),
+            ("false && identity(seed)", 13, true),
+            ("false || identity(seed)", 2, true),
         ] {
-            fs::write(project.0.join("src/main.w"), program(last)).unwrap();
+            fs::write(project.0.join("src/main.w"), program(last, bind)).unwrap();
             for scope in ["--main-flow-only", "--declared-package"] {
                 for mode in [&[][..], &["--all-errors"][..]] {
                     let mut flags = vec![scope];
