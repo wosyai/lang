@@ -6712,10 +6712,40 @@ fn reserve_checked_body_generics<'a>(
             }
         }
     }
-    // A finite substitution worklist: an outgoing edge may pass through
-    // an existing concrete argument or introduce an authored closed type.
-    // This never expands the type of an existing argument. Deduplication
-    // reaches all such edges, including mutually recursive ones.
+    if specializations.values().all(BTreeMap::is_empty) { return Ok(()); }
+    // Positive constructor edges in a parameter cycle generate increasingly
+    // nested types. Detect that semantic condition before expanding concrete
+    // rows rather than imposing a depth or specialization-count limit.
+    let mut parameter_edges = HashMap::new();
+    let mut growing_edges = Vec::new();
+    for &(module, item, template) in declarations.values() {
+        let Some(cfg) = build.reference_cfg(module, item, None) else { continue; };
+        for point in &cfg.initial_points {
+            let CfgPointKind::Call {
+                output: 0, expression: ScalarExpression::Call { type_arguments, .. },
+                target: ResolvedCallTarget::ModuleCallable { source, declaration_span,
+                    concrete: crate::scalar::ConcreteCallSelection::Declaration }, ..
+            } = &point.kind else { continue; };
+            let Some(&(target_module, target_item, _)) = declarations.get(&(source, *declaration_span)) else { continue; };
+            for (parameter, argument) in type_arguments.iter().enumerate() {
+                for (from_parameter, formal) in template.generic_parameters.iter().enumerate() {
+                    if let Some(grows) = generic_argument_occurrence(&argument.ty, &formal.name, false) {
+                        let from = (module, item, from_parameter);
+                        let to = (target_module, target_item, parameter);
+                        parameter_edges.entry(from).or_insert_with(Vec::new).push(to);
+                        if grows { growing_edges.push((from, to, (module, item, point.id))); }
+                    }
+                }
+            }
+        }
+    }
+    let expands: std::collections::HashSet<_> = if growing_edges.is_empty() {
+        Default::default()
+    } else {
+        let components = generic_parameter_components(&parameter_edges);
+        growing_edges.into_iter().filter_map(|(from, to, call)|
+            (components.get(&from) == components.get(&to)).then_some(call)).collect()
+    };
     let mut pending: Vec<_> = specializations.iter().flat_map(|(&module, rows)|
         rows.values().map(move |specialization| (
             module, specialization.item_ordinal, specialization.substitutions.clone()
@@ -6732,6 +6762,10 @@ fn reserve_checked_body_generics<'a>(
             if type_arguments.is_empty() { continue; }
             let Some(&(target_module, target_item, template)) = declarations.get(&(source, *declaration_span))
                 else { continue; };
+            if expands.contains(&(module, item, call.id)) {
+                return Err(format!("recursive call expands its own generic type: {} at {}..{}",
+                    template.name, call.source_span.range.start, call.source_span.range.end));
+            }
             let Some(arguments) = type_arguments.iter().map(|arg|
                 finite_generic_argument(&arg.ty, &substitutions)).collect::<Option<Vec<_>>>() else { continue; };
             let base = project_function_name(source, &template.name);
@@ -6744,6 +6778,40 @@ fn reserve_checked_body_generics<'a>(
         }
     }
     Ok(())
+}
+
+fn generic_parameter_components<K: Copy + Eq + std::hash::Hash>(
+    successors: &HashMap<K, Vec<K>>,
+) -> HashMap<K, usize> {
+    use std::collections::HashSet;
+    let mut predecessor = HashMap::<K, Vec<K>>::new();
+    for (&node, children) in successors {
+        for &child in children { predecessor.entry(child).or_default().push(node); }
+    }
+    let mut order = Vec::new();
+    let mut visited = HashSet::new();
+    for &root in successors.keys() {
+        let mut stack = vec![(root, false)];
+        while let Some((node, finishing)) = stack.pop() {
+            if finishing {
+                order.push(node);
+            } else if visited.insert(node) {
+                stack.push((node, true));
+                stack.extend(successors.get(&node).into_iter().flatten().map(|child| (*child, false)));
+            }
+        }
+    }
+    let mut components = HashMap::new();
+    for (component, root) in order.into_iter().rev().enumerate() {
+        let mut pending = vec![root];
+        while let Some(node) = pending.pop() {
+            if let std::collections::hash_map::Entry::Vacant(entry) = components.entry(node) {
+                entry.insert(component);
+                pending.extend(predecessor.get(&node).into_iter().flatten().copied());
+            }
+        }
+    }
+    components
 }
 
 fn finite_generic_argument(
@@ -6759,9 +6827,19 @@ fn finite_generic_argument(
             _ => true,
         }
     }
-    match argument {
-        ScalarType::Named { name, .. } => substitutions.get(name).filter(|arg| closed(arg)).cloned(),
-        ty if closed(ty) => Some(ty.clone()),
+    let concrete = crate::scalar::substitute_type(argument, substitutions);
+    closed(&concrete).then_some(concrete)
+}
+
+fn generic_argument_occurrence(ty: &ScalarType, name: &str, nested: bool) -> Option<bool> {
+    match ty {
+        ScalarType::Named { name: actual, .. } => (actual == name).then_some(nested),
+        ScalarType::RawPointer(inner) | ScalarType::CheckedReference { inner, .. } |
+        ScalarType::Array { element: inner, .. } | ScalarType::RuntimeArray { element: inner, .. } =>
+            generic_argument_occurrence(inner, name, true),
+        ScalarType::Callable { parameters, outputs } => parameters.iter()
+            .chain(outputs.outputs.iter().map(|output| &output.ty))
+            .filter_map(|part| generic_argument_occurrence(part, name, true)).max(),
         _ => None,
     }
 }

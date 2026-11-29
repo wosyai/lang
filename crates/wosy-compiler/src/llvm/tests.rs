@@ -21681,3 +21681,65 @@ define i64 @wosy_generic_recursion(i64 %count, i64 %index, i64 %depth) {{
         }
     }
 }
+
+#[test]
+fn real_projected_generic_constructor_is_finite_unless_a_parameter_cycle_expands() {
+    let text = "%%start
+struct Envelope { u64[] storage; }
+generic T;
+u64(T,u64,u64) first = fn(input,count,index) {
+    T local = input;
+    local;
+    u64[count] backing;
+    Envelope owner = { .storage = backing; };
+    owner.storage[index] = 19;
+    u64 result = second<T[2]>(count,index);
+    result + owner.storage[index]
+};
+generic U;
+u64(u64,u64) second = fn(count,index) {
+    u64[count] backing;
+    Envelope owner = { .storage = backing; };
+    owner.storage[index] = 19;
+    owner.storage[index]
+};
+if (first<u8>(7,4,3) != 38) { core.system_panic(); };
+%%end";
+    let identity = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepare = |authored: &str| {
+            let parsed = parse_source(identity.clone(), authored.to_owned(), &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            crate::prepare_scalar_project_with_access(
+                vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
+                vec![identity.clone()], ScalarPreparationInputs { target_layout: layout },
+                Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+            )
+        };
+        let emit = |authored| {
+            let prepared = prepare(authored).unwrap_or_else(|e| panic!("{:?}", e.diagnostics));
+            let checked = analyze_scalar_build(&prepared);
+            assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
+            emit_scalar_build_project_llvm(&checked).map(|ir| ir.to_text())
+        };
+        let ir = emit(text).unwrap();
+        let span = ByteSpan::new(0, 0);
+        let array = ScalarType::Array { element: Box::new(ScalarType::U8), length: 2, length_span: span, span };
+        let second = super::generic_specialization_name(&project_function_name(&identity, "second"), &[array]);
+        let first = super::generic_specialization_name(&project_function_name(&identity, "first"), &[ScalarType::U8]);
+        assert!(self_tail_test_body(&ir, "i64", &first).contains(&format!("call i64 @{second}")));
+        assert!(self_tail_test_body(&ir, "i64", &second).contains("projected_array_pair"));
+        if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
+            let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+            let adapter = format!(r#"
+define i64 @wosy_generic_recursion(i64 %count, i64 %index, i64 %depth) {{
+    %sum = call i64 @{first}(i8 7, i64 %count, i64 %index)
+    ret i64 %sum
+}}
+"#);
+            write_projected_owner_qualification(out, target, "generic-constructor", &ir, &adapter);
+        }
+        let growing = text.replace("    owner.storage[index]\n};", "    owner.storage[index] + second<U[2]>(count,index)\n};");
+        assert!(matches!(emit(&growing), Err(error) if error.contains("expands its own generic type")));
+    }
+}
