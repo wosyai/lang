@@ -1007,7 +1007,7 @@ fn repeated_selected_edits_retire_sqlite_payloads_without_discarding_live_reacha
         let next=local.stage("app").unwrap();
         let pending=local.replay("app",ReplaySource::Pending).unwrap().unwrap();
         assert_eq!(next.root,pending.source.root);
-        let held=local.retire_unreferenced_local_source(&[previous]).unwrap();
+        let held=local.retire_unreferenced_local_source(&[previous, previous, first.root]).unwrap();
         assert!((2..=3).contains(&held.retained_roots));
         assert_eq!(local.replay("app",ReplaySource::Pending).unwrap().unwrap().source.delta.nodes,pending.source.delta.nodes);
         assert!(local.acknowledge("app",next.pending.unwrap()).unwrap());
