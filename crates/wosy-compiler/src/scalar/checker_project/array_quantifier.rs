@@ -126,17 +126,14 @@ impl<'a> ArrayProof<'a> {
         };
         let (relation, expected) = checked_claim(&claim(&goal_node)?)?;
         let block = child(proof, SyntaxKind::Block)?;
-        if block.descendants().take(MAX_ACTUAL_CALL_DEPTH + 1).count() > MAX_ACTUAL_CALL_DEPTH {
-            return Err(ProjectCheck::Unsupported);
-        }
-        let steps = derive_block(&block);
-        if existential && witness_split(&steps).is_some() {
+        if existential && witness_split(&block).is_some() {
             if inputs.len() != 1 { return Err(ProjectCheck::Unsupported); }
             let mut branches = Vec::new();
             let mut active = entry_filter.unwrap_or_default();
-            compile_witness_branches(&steps, &inputs, body, &mut active, array_work, 0,
+            compile_witness_branches(block.clone(), &inputs, body, &mut active, array_work,
                 &mut |leaf, filter, work| {
-                    let argument = authored_witness_argument(leaf)?;
+                    let leaf = derive_witness_leaf(leaf)?;
+                    let argument = authored_witness_argument(&leaf)?;
                     let (image, quantifier, shifted_witness) = if let Some((universal, target)) = &witness_dependency {
                         let (image, shift) = dependent_witness_image(argument, universal, &domain, target, work)?;
                         check_array_index_domain(&image, *length)?;
@@ -153,13 +150,17 @@ impl<'a> ArrayProof<'a> {
                         .ok_or(ProjectCheck::Unsupported)?;
                     branches.push(Self {
                         proof, source, owner: &owner.source, target, goal: wosy_syntax::byte_span(&goal_node),
-                        failed_step: Some(witness_step_span(leaf)?), shifted_witness, entry_filter: Some(filter.to_vec()),
+                        failed_step: Some(witness_step_span(&leaf)?), shifted_witness, entry_filter: Some(filter.to_vec()),
                         domain: image.into_owned(), quantifier, relation, expected: expected.clone(), body, result: &output.ty,
                     });
                     Ok(())
                 })?;
             return Ok(branches);
         }
+        if block.descendants().take(MAX_ACTUAL_CALL_DEPTH + 1).count() > MAX_ACTUAL_CALL_DEPTH {
+            return Err(ProjectCheck::Unsupported);
+        }
+        let steps = derive_block(&block);
         let mut failed_step = None;
         let mut shifted_witness = None;
         let quantifier_kind = if let Some((universal, target_domain)) = witness_dependency {
@@ -226,34 +227,87 @@ impl<'a> ArrayProof<'a> {
 
 }
 
-fn witness_split(steps: &ScalarBlock) -> Option<(&ScalarExpression, &ScalarBlock, &ScalarBlock)> {
-    let [ScalarBlockItem::Expression(ScalarExpression::If { condition, then_branch, else_branch, .. })]
-        = steps.items.as_slice() else { return None; };
-    (steps.terminated_items == [false] && !steps.unsafe_context)
-        .then_some((condition, then_branch, else_branch))
+/// Admit only the same single unterminated value expression as the
+/// prepared witness form. Keep each arm as its original CST handle so a
+/// descendant branch is never recursively derived or copied by its parent.
+fn witness_split(block: &CstNode) -> Option<(CstNode, CstNode, CstNode)> {
+    let mut children = block.children();
+    let item = children.next()?;
+    if children.next().is_some() { return None; }
+    let expression = match item.kind() {
+        SyntaxKind::BlockItem if !item.children_with_tokens().any(|node|
+            node.into_token().is_some_and(|token| token.kind() == SyntaxKind::Punctuation && token.text() == ";")) =>
+                child(&item, SyntaxKind::Expression).ok()?,
+        SyntaxKind::FinalOutputList => {
+            let outputs = child(&item, SyntaxKind::OutputList).ok()?;
+            let mut slots = outputs.children().filter(|node| node.kind() == SyntaxKind::Expression);
+            let slot = slots.next()?;
+            if slots.next().is_some() { return None; }
+            slot
+        }
+        _ => return None,
+    };
+    let branch = child(&expression, SyntaxKind::IfExpr).ok()?;
+    let mut parts = branch.children();
+    let [condition, yes, no] = [parts.next()?, parts.next()?, parts.next()?];
+    (condition.kind() == SyntaxKind::Expression && yes.kind() == SyntaxKind::Block
+        && no.kind() == SyntaxKind::Block && parts.next().is_none()).then_some((condition, yes, no))
+}
+
+fn derive_witness_leaf(leaf: &CstNode) -> Result<ScalarBlock, ProjectCheck> {
+    // Existing scalar translation is retained only for an individual
+    // currently supported witness step, not for the enclosing proof tree.
+    let mut items = leaf.children();
+    let item = items.next().ok_or(ProjectCheck::Unsupported)?;
+    if item.kind() != SyntaxKind::BlockItem || items.next().is_some()
+        || item.descendants().take(MAX_ACTUAL_CALL_DEPTH + 1).count() > MAX_ACTUAL_CALL_DEPTH
+    {
+        return Err(ProjectCheck::Unsupported);
+    }
+    Ok(derive_block(leaf))
 }
 
 fn compile_witness_branches(
-    steps: &ScalarBlock, inputs: &[String], body: &FunctionCallSites, active: &mut Vec<CheckerPredicate>,
-    work: &mut usize, depth: usize,
-    emit: &mut impl FnMut(&ScalarBlock, &[CheckerPredicate], &mut usize) -> Result<(), ProjectCheck>,
+    steps: CstNode, inputs: &[String], body: &FunctionCallSites, active: &mut Vec<CheckerPredicate>,
+    work: &mut usize,
+    emit: &mut impl FnMut(&CstNode, &[CheckerPredicate], &mut usize) -> Result<(), ProjectCheck>,
 ) -> Result<(), ProjectCheck> {
-    if depth >= MAX_ACTUAL_CALL_DEPTH { return Err(ProjectCheck::Unsupported); }
-    charge_call_work(work, 1).ok_or(ProjectCheck::Unsupported)?;
-    if let Some((condition, yes, no)) = witness_split(steps) {
-        for (branch, negated) in [(yes, false), (no, true)] {
-            active.push(proof_input_condition::<true>(condition, inputs, body, negated)?);
-            compile_witness_branches(branch, inputs, body, active, work, depth + 1, emit)?;
-            active.pop();
-        }
-        return Ok(());
+    enum Work {
+        Start(CstNode),
+        Finish,
+        Enter(CstNode, CheckerPredicate),
     }
-    let cost = active.iter().try_fold(1usize, |total, filter| total.checked_add(match filter {
-        CheckerPredicate::EntryDomain { values, .. } => values.interval_count().saturating_add(1),
-        _ => 1,
-    })).ok_or(ProjectCheck::Unsupported)?;
-    charge_call_work(work, cost).ok_or(ProjectCheck::Unsupported)?;
-    emit(steps, active, work)
+    let mut pending = vec![Work::Start(steps)];
+    while let Some(next) = pending.pop() {
+        charge_call_work(work, 1).ok_or(ProjectCheck::Unsupported)?;
+        let step = match next {
+            Work::Finish => { active.pop().ok_or(ProjectCheck::Unsupported)?; continue; }
+            Work::Enter(step, criterion) => {
+                active.push(criterion);
+                pending.push(Work::Finish);
+                step
+            }
+            Work::Start(step) => step,
+        };
+        if let Some((condition, yes, no)) = witness_split(&step) {
+            if condition.descendants().take(MAX_ACTUAL_CALL_DEPTH + 1).count() > MAX_ACTUAL_CALL_DEPTH {
+                return Err(ProjectCheck::Unsupported);
+            }
+            let expression = derive_expression(&condition);
+            let passing = proof_input_condition::<true>(&expression, inputs, body, false)?;
+            let failing = proof_input_condition::<true>(&expression, inputs, body, true)?;
+            pending.push(Work::Enter(no, failing));
+            pending.push(Work::Enter(yes, passing));
+        } else {
+            let cost = active.iter().try_fold(1usize, |total, filter| total.checked_add(match filter {
+                CheckerPredicate::EntryDomain { values, .. } => values.interval_count().saturating_add(1),
+                _ => 1,
+            })).ok_or(ProjectCheck::Unsupported)?;
+            charge_call_work(work, cost).ok_or(ProjectCheck::Unsupported)?;
+            emit(&step, active, work)?;
+        }
+    }
+    Ok(())
 }
 
 fn witness_step_span(steps: &ScalarBlock) -> Result<ByteSpan, ProjectCheck> {

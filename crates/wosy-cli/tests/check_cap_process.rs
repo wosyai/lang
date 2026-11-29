@@ -1599,3 +1599,52 @@ fn check_cap_process_keeps_short_circuit_order_through_nested_typed_continuation
         }
     }
 }
+
+#[test]
+fn wide_authored_array_witness_tree_keeps_its_deepest_real_cell_diagnostic() {
+    use wosy_compiler::{
+        check_loaded_scalar_ordered_local_proof_contexts, parse_proof_source,
+        ScalarCheckerScope, ScalarPreparationInputs, ScalarTargetLayout,
+    };
+    let owner = wosy_syntax::SourceIdentity::new("local".into(), "app".into(), "src/main.w".into(),
+        "wide-authored-array-witness-tree".into());
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        for scope in [ScalarCheckerScope::CurrentPackage, ScalarCheckerScope::MainFlowOnly] {
+            for index in [0, 1] {
+                let depth = 26;
+                let tree = (0..depth).rev().fold(format!("core.witness({index});"), |tail, entry| {
+                    format!("if (entry == {entry}) {{ core.witness(0); }} else {{ {tail} }}")
+                });
+                let invocation = if scope == ScalarCheckerScope::MainFlowOnly {
+                    "u8[2] result = make(26);"
+                } else { "" };
+                let text = format!(r#"%%start
+                    u8[2](u8) make = fn(value) {{ if (value <= 26) {{ [7, 0] }} else {{ [0, 0] }} }};
+                    proof cells for make(entry) -> (items)
+                        where (entry <= 26)
+                        ensures (exists (u64 i where i < 2) {{ items[i] == 7 }})
+                    {{ {tree} }}
+                    {invocation}
+                %%end"#);
+                let (_, catalog) = parse_proof_source(owner.clone(), text.clone(), &[]).ok().unwrap();
+                let report = check_loaded_scalar_ordered_local_proof_contexts(
+                    Vec::new(), [(catalog, Vec::new())], vec![owner.clone()],
+                    ScalarPreparationInputs { target_layout: layout }, scope, Vec::new(),
+                ).unwrap();
+                assert!(report.active);
+                if index == 0 {
+                    assert!(report.aggregate_diagnostics.is_empty());
+                } else {
+                    let [failed] = report.aggregate_diagnostics.as_slice() else { panic!("one real failing cell") };
+                    let exact = failed.failed_step.as_ref().unwrap().range;
+                    assert_eq!(&text[exact.start as usize..exact.end as usize], "core.witness(1)");
+                    let cell = failed.cell.as_ref().unwrap();
+                    assert_eq!((cell.index.to_string(), cell.value.to_string()), ("1".into(), "0".into()));
+                    assert!(failed.witness.intervals_at(0, 0).unwrap()
+                        .map(|(lo, hi)| (lo.to_string(), hi.to_string()))
+                        .eq([("26".into(), "26".into())]));
+                }
+            }
+        }
+    }
+}
