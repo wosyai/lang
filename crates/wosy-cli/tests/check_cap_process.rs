@@ -3447,3 +3447,32 @@ fn finite_float_pure_terminal_results_preserve_obligations_in_selected_value_bra
         }
     }
 }
+
+#[test]
+fn finite_float_symbolic_calls_require_exact_declared_unary_effects() {
+    for layout in ["native","wasm-wasip1"] {
+        for ty in ["f32","f64"] {
+            let original=r#"%%start
+                TYPE(TYPE) mirror=fn(v){ -v };
+                TYPE(TYPE) identify=fn(v){ v };
+                unit(TYPE,TYPE) compare=fn(a,b) {
+                    TYPE fa=identify(a);
+                    TYPE fb=identify(mirror(b));
+                    if (fa<=b && fa<=fb && fa>=0.0) {
+                        core.require(fa==0.0 && fb==0.0,
+                            {.stdout="H";.stderr="[resolved-helper]";.code=112;.files=[];});
+                    };
+                };
+            %%end"#.replace("TYPE",ty);
+            for manifest in ["",OPAQUE_CHECK_BUILDER] {
+                let fixture=Fixture::new();
+                for flags in [&["--declared-package"][..],&["--declared-package","--all-errors"][..]] {
+                    fixture.package("",layout,"dev",manifest,&original);
+                    assert_terminal(&fixture.run(flags),0,b"",b"");
+                    fixture.package("",layout,"dev",manifest,&original.replace("mirror=fn(v){ -v }","mirror=fn(v){ v }"));
+                    assert_terminal(&fixture.run(flags),112,b"H",b"[resolved-helper]");
+                }
+            }
+        }
+    }
+}

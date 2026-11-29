@@ -1,4 +1,4 @@
-//! Exact ordering cells for readonly pairs of finite IEEE scalar arguments.
+//! Exact ordering cells for read-only finite IEEE scalar relations.
 //! Numeric keys preserve every representable finite value; signed zeros share a key.
 use super::*;
 use super::super::{
@@ -138,8 +138,74 @@ pub(super) struct Plan {
     paired:bool,
 }
 
+fn pure_unary_return(helper:&FunctionCallSites,ty:&ScalarType)->Option<bool> {
+    let [formal]=helper.boundary.parameters.as_slice() else {return None;};
+    let [binding]=helper.boundary.checker_parameter_bindings.as_deref()? else {return None;};
+    let [result]=helper.boundary.results.as_slice() else {return None;};
+    if &formal.ty!=ty || &result.ty!=ty || !helper.checker_closed_calling_frame()
+        || helper.contextual_formal().is_some() || !helper.call_occurrences.is_empty()
+        || !helper.callable_escapes.is_empty() || !helper.structure.module_storage_uses.is_empty()
+        || !helper.structure.checker_directives.is_empty() {return None;}
+    let [root]=helper.structure.blocks.as_slice() else {return None;};
+    let [item]=root.items.as_slice() else {return None;};
+    let BlockItemKind::FinalOutput(output)=item.kind else {return None;};
+    if output.output!=0 || root.unsafe_context || root.final_outputs().count()!=1 {return None;}
+    let mut at=output.expression;
+    let mut negate=false;
+    loop {
+        if helper.structure.checked_types.expressions.get(&at)!=Some(ty) {return None;}
+        if let Some(&operand)=if *ty==ScalarType::F32 {
+            helper.structure.observed_f32_negations.get(&at)
+        } else {helper.structure.observed_f64_negations.get(&at)} {
+            negate=!negate;
+            at=operand;
+            continue;
+        }
+        return matches!(helper.prepared_plain_name(at),Some(PlainNameIdentity::Lexical(id)) if id==binding)
+            .then_some(negate);
+    }
+}
+
+fn original_unary_calls(
+    project:&ScalarProject,calls:&ProjectCallSiteResults,body:&FunctionCallSites,ty:&ScalarType,
+)->Option<HashMap<OccurrenceOrdinal,(OccurrenceOrdinal,bool)>> {
+    let st=&body.structure;
+    let mut known=HashMap::new();
+    let mut site_map=HashMap::new();
+    for call in &body.call_occurrences {
+        let at=call.ordinal;
+        let ResolvedCallTarget::ModuleCallable {source,declaration_span,concrete:ConcreteCallSelection::Declaration}=
+            &body.resolved_call_site(at)?.target else {return None;};
+        let &(module,item)=st.checker_direct_targets.get(&at)?;
+        let owner=project.modules.get(module)?;
+        let ScalarItem::Function(function)=owner.items.get(item)? else {return None;};
+        if source!=&owner.source || *declaration_span!=function.name_span
+            || !function.generic_parameters.is_empty() || !function.overload_arms.is_empty() {return None;}
+        let signature=body.checked_call_signatures.get(&at)?;
+        let [input]=signature.parameters.as_slice() else {return None;};
+        let [result]=signature.outputs.outputs.as_slice() else {return None;};
+        if input!=ty || &result.ty!=ty || signature.overload.is_some() || signature.overload_origin.is_some() {
+            return None;
+        }
+        let OccurrenceNode::Expression(argument)=*st.edges.get(&(
+            OccurrenceParent::Expression(at),OccurrenceEdge::CallArgument(0),
+        ))? else {return None;};
+        if [at,argument].iter().any(|site|st.checked_types.expressions.get(site)!=Some(ty)) {return None;}
+        let negate=match known.get(&(module,item)) {
+            Some(&negate)=>negate,
+            None=>{
+                let negate=pure_unary_return(calls.function_body(module,item,None)?,ty)?;
+                known.insert((module,item),negate);
+                negate
+            }
+        };
+        if site_map.insert(at,(argument,negate)).is_some() {return None;}
+    }
+    Some(site_map)
+}
+
 impl Plan {
-    pub(super) fn new(body:&FunctionCallSites)->Option<Self> {
+    pub(super) fn new(project:&ScalarProject,calls:&ProjectCallSiteResults,body:&FunctionCallSites)->Option<Self> {
         let (left,rest)=body.boundary.parameters.split_first()?;
         let (first,ids)=body.boundary.checker_parameter_bindings.as_deref()?.split_first()?;
         let second=match (rest,ids) {
@@ -154,13 +220,14 @@ impl Plan {
         if !matches!(ty,ScalarType::F32|ScalarType::F64)
             || !(*result==ScalarType::Unit || *result==ScalarType::Bool || result==ty)
             || !body.checker_closed_calling_frame()
-            || body.contextual_formal().is_some() || !body.call_occurrences.is_empty()
+            || body.contextual_formal().is_some()
             || !body.callable_escapes.is_empty() || !st.module_storage_uses.is_empty()
             || st.checker_directives.is_empty() {return None;}
         let (sign,largest)=if *ty==ScalarType::F32 {
             (1u64<<31,0x7f7f_ffff)
         } else {(1u64<<63,0x7fef_ffff_ffff_ffff)};
         let extent=Range {low:sign-largest,high:sign+largest};
+        let unary_calls=original_unary_calls(project,calls,body,ty)?;
         let identities=if *ty==ScalarType::F32 {&st.projected_f32_locals} else {&st.observed_f64_locals};
         let mut locals=HashMap::new();
         for (ordinal,block) in st.blocks.iter().enumerate() {
@@ -192,6 +259,11 @@ impl Plan {
                 } else {st.observed_f64_negations.get(&at)} {
                     trail.push((at,true));
                     at=next;
+                    continue;
+                }
+                if let Some(&(argument,negation))=unary_calls.get(&at) {
+                    trail.push((at,negation));
+                    at=argument;
                     continue;
                 }
                 if let Some(PlainNameIdentity::Lexical(id))=body.prepared_plain_name(at) {

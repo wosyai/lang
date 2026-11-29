@@ -1475,7 +1475,7 @@ fn check_unused_module<const COLLECT: bool, const ENTRY_EVIDENCE: bool, Proof: S
         }
         #[cfg(feature = "internal-checker")]
         if COLLECT && !Proof::ENABLED {
-            if let Some(plan)=finite_float_pairs::Plan::new(body) {
+            if let Some(plan)=finite_float_pairs::Plan::new(project,calls,body) {
                 let effects=failures.as_deref_mut().ok_or(ProjectCheck::Unsupported)?;
                 let plan=plan.search(|failure,_| {effects.push_callable(body,&module.source,failure);Some(false)})
                     .ok_or(ProjectCheck::Unsupported)?;
@@ -13150,7 +13150,7 @@ fn plan_closed_authored_roots(
             continue;
         }
         let symbolic_initialized = module < startup_count && !owner.may_enter_independently((module,item));
-        if allow_startup_scalars && (finite_float_pairs::Plan::new(body).is_some()
+        if allow_startup_scalars && (finite_float_pairs::Plan::new(project,calls,body).is_some()
             || mixed_guard_plan(project, calls, (module, item), body, symbolic_initialized).is_some()
             // Only terminal read identities, dimensions and types enter this
             // plan. No value from initialized storage is substituted.
@@ -14136,7 +14136,7 @@ fn collect_unreached_authored_paths(
         let graph = ClosedAuthoredHistories { project, calls, visits: symbolic_visits, work: &work,
             observed: &nested_active, record: &record, callbacks:owner.callable_value_graph() };
         let body = calls.function_body(ordinal, item, None).ok_or(ProjectCheck::Unsupported)?;
-        if let Some(plan)=finite_float_pairs::Plan::new(body) {
+        if let Some(plan)=finite_float_pairs::Plan::new(project,calls,body) {
             match plan.search(|failure,steps| record((ordinal,item),failure,&[],steps))
                 .ok_or(ProjectCheck::Unsupported)? {
                 CallableHistoryCompletion::Exhausted(observed)=>active|=observed,
@@ -40125,6 +40125,48 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
         }
         let missing = false_proof.replace("%%end", "unchanged(); %%end");
         assert!(matches!(run(&missing, ScalarCheckerScope::CurrentPackage), Err(ScalarOrderedCheckerOutcome::Unsupported)));
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    fn finite_unary_callee_projection_refuses_mutation_or_unexamined_obligations() {
+        let app=source("src/main.w","finite-pure-unary-exact-callee");
+        let input=r#"%%start
+            i32 activity=0;
+            TYPE(TYPE) mirror=fn(v){ -v };
+            TYPE(TYPE) writing=fn(v){ activity=1; -v };
+            TYPE(TYPE) requiring=fn(v){
+                core.require(v==v,{.stdout="";.stderr="callee";.code=83;.files=[];});
+                -v
+            };
+            unit(TYPE) pure=fn(v){
+                TYPE opposite=mirror(v);
+                core.require(opposite== -v,{.stdout="";.stderr="caller";.code=84;.files=[];});
+            };
+            unit(TYPE) writes=fn(v){
+                TYPE opposite=writing(v);
+                core.require(opposite== -v,{.stdout="";.stderr="caller";.code=84;.files=[];});
+            };
+            unit(TYPE) requires=fn(v){
+                TYPE opposite=requiring(v);
+                core.require(opposite== -v,{.stdout="";.stderr="caller";.code=84;.files=[];});
+            };
+        %%end"#;
+        for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+            for ty in ["f32","f64"] {
+                let owner=prepare_checker_project(
+                    vec![(declarations(&app,&input.replace("TYPE",ty)),Vec::new())],vec![app.clone()],
+                    ScalarPreparationInputs {target_layout},
+                ).unwrap();
+                let (project,calls)=owner.parts();
+                for (name,permitted) in [("pure",true),("writes",false),("requires",false)] {
+                    let item=project.modules[0].items.iter().position(|item|
+                        matches!(item,ScalarItem::Function(f) if f.name==name)).unwrap();
+                    let body=calls.function_body(0,item,None).unwrap();
+                    assert_eq!(finite_float_pairs::Plan::new(project,calls,body).is_some(),permitted,"{name} {ty}");
+                }
+            }
+        }
     }
 
     #[cfg(feature = "internal-checker")]
