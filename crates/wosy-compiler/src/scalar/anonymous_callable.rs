@@ -570,6 +570,11 @@ fn isolated_scalar_dependencies(
     Some(selected)
 }
 
+fn exact_specialization_arguments(actual: &[ScalarTypeArgument], expected: &[ScalarType]) -> bool {
+    actual.len() == expected.len() && actual.iter().zip(expected).all(|(a, e)|
+        scalar_type_identity(&a.ty) == scalar_type_identity(e))
+}
+
 fn check_isolated_definition(
     source: &SourceIdentity, arm: ScalarFunction, target: ScalarTargetLayout,
     structs: &[ScalarStruct], access: Option<&static_calls::CheckedAccessDeclarations>, require_projection: bool,
@@ -606,9 +611,7 @@ fn check_isolated_definition(
                     // same checked plan executes in every recursive frame.
                     (dependencies.calls.contains(&site) ||
                         dependencies.same_specialization.as_ref().is_some_and(|(target, expected)| {
-                            *target == site && type_arguments.len() == expected.len()
-                                && type_arguments.iter().zip(expected).all(|(actual, concrete)|
-                                    scalar_type_equal(&actual.ty, concrete))
+                            *target == site && exact_specialization_arguments(type_arguments, expected)
                         })).then_some(point.id)
                 }).collect();
                 checked.closed_projected_owner_with_calls(0, 0, None, &nodes, &calls)
@@ -714,4 +717,19 @@ unit() owner = fn {
         assert!(derive_scalar_declarations_from_cst(canonical).diagnostics.is_empty());
         assert_eq!(pool.outer.inline_arms().count(), 3);
     }
+}
+
+
+#[cfg(test)]
+#[test]
+fn recursive_call_does_not_equate_fixed_and_runtime_generic_arguments() {
+    let span = ByteSpan::new(0, 0);
+    let fixed = ScalarType::Array {
+        element: Box::new(ScalarType::U64), length: 8, length_span: span, span,
+    };
+    let runtime = ScalarType::RuntimeArray { element: Box::new(ScalarType::U64), span };
+    assert!(scalar_type_equal(&fixed, &runtime), "assignment compatibility is intentionally wider");
+    let args = [ScalarTypeArgument { ty: fixed.clone(), span }];
+    assert!(exact_specialization_arguments(&args, &[fixed]));
+    assert!(!exact_specialization_arguments(&args, &[runtime]));
 }
