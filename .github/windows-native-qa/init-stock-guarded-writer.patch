@@ -1,0 +1,141 @@
+diff --git a/crates/wosy-project/src/packages/init_windows.rs b/crates/wosy-project/src/packages/init_windows.rs
+index c120cd3ae6be1bb4f7984794542a3d41ecaeb6bf..12453392c9d0a80739320a9fb2a077dcfbdf224c 100644
+--- a/crates/wosy-project/src/packages/init_windows.rs
++++ b/crates/wosy-project/src/packages/init_windows.rs
+@@ -886,6 +886,136 @@ mod tests {
+         }
+     }
+ 
++    // Narrow private factory seam: native placement/rollback is qualified
++    // separately. This exercises the complete stock write-authorization barrier
++    // over real, independently received empty final handles.
++    struct ScaffoldPlan(Vec<(&'static str, String)>);
++
++    impl ScaffoldPlan {
++        fn memory_only() -> Self {
++            let mut files = scaffold_files("qualified_stock", ScaffoldHost::Windows);
++            let manifest = files.iter().position(|(path, _)| *path == "wosy.toml").unwrap();
++            let manifest = files.remove(manifest);
++            files.push(manifest);
++            Self(files)
++        }
++    }
++
++    struct EmptyFinal {
++        path: &'static str,
++        handle: File,
++        identity: (u64, [u8; 16]),
++        natural: InitSecurity,
++    }
++
++    struct AuthorizedEmpty<'a> {
++        plan: &'a ScaffoldPlan,
++        files: &'a mut [EmptyFinal],
++    }
++
++    impl<'a> AuthorizedEmpty<'a> {
++        fn authorize(plan: &'a ScaffoldPlan, files: &'a mut [EmptyFinal],
++            dirs: &[(&File, InitSecurity, (u64, [u8; 16]))]) -> io::Result<Self> {
++            if dirs.len() != 3 { return Err(io::Error::other("incomplete directory receipts")); }
++            for (handle, policy, expected_id) in dirs {
++                if identity(handle)? != *expected_id { return Err(io::Error::other("final directory identity changed")); }
++                policy.require_same(&InitSecurity::read(handle)?)?;
++            }
++            if plan.0.len() != files.len() { return Err(io::Error::other("incomplete final receipts")); }
++            for ((path, _), target) in plan.0.iter().zip(files.iter()) {
++                if *path != target.path || target.identity != identity(&target.handle)?
++                    || target.handle.metadata()?.len() != 0 {
++                    return Err(io::Error::other(format!("empty final identity/extent mismatch at {path}")));
++                }
++                target.natural.require_same(&InitSecurity::read(&target.handle)?)?;
++            }
++            Ok(Self { plan, files })
++        }
++
++        fn write_all_then_manifest(self) -> io::Result<()> {
++            use std::io::{Seek, SeekFrom};
++            // The constructor is the only gate and no bytes are exposed to
++            // this routine until every target has been checked.
++            for ((path, contents), target) in self.plan.0.iter().zip(self.files.iter_mut()) {
++                target.handle.write_all(contents.as_bytes())?;
++                target.handle.sync_all()?;
++                target.handle.seek(SeekFrom::Start(0))?;
++                let mut observed = Vec::new();
++                (&target.handle).take(contents.len() as u64 + 1).read_to_end(&mut observed)?;
++                if observed != contents.as_bytes() || identity(&target.handle)? != target.identity {
++                    return Err(io::Error::other(format!("held output differs at {path}")));
++                }
++                target.natural.require_same(&InitSecurity::read(&target.handle)?)?;
++            }
++            Ok(())
++        }
++    }
++
++    #[test]
++    fn init_authorizes_all_stock_finals_before_writing_windows() {
++        use windows_sys::Win32::Storage::FileSystem::WRITE_DAC;
++        let scratch = Scratch::new();
++        let root = open_root_with_access(scratch.path(), ACCESS | READ_CONTROL).unwrap();
++        let plan = ScaffoldPlan::memory_only();
++        assert_eq!(plan.0.len(), 11);
++        assert_eq!(plan.0.last().unwrap().0, "wosy.toml");
++        assert!(ROOT_ENTRIES.iter().all(|entry| plan.0.iter().any(|(path, _)|
++            path == entry || path.strip_prefix(*entry).is_some_and(|relative| relative.starts_with('/')))));
++        let open_dir = |name| child(&root, name, GENERIC_READ | DELETE | FILE_ADD_FILE,
++            0, FILE_CREATE, FILE_DIRECTORY_FILE).unwrap();
++        let src = open_dir("src");
++        let scripts = open_dir("scripts");
++        let ref_src = open_dir("control_src");
++        let ref_scripts = open_dir("control_scripts");
++        InitSecurity::read(&ref_src).unwrap().require_same(&InitSecurity::read(&src).unwrap()).unwrap();
++        InitSecurity::read(&ref_scripts).unwrap().require_same(&InitSecurity::read(&scripts).unwrap()).unwrap();
++        let root_before = InitSecurity::read(&root).unwrap();
++        let mut files = Vec::new();
++        let mut controls = Vec::new();
++        for (index, (path, _)) in plan.0.iter().enumerate() {
++            let (parent, reference, name) = if let Some(name) = path.strip_prefix("src/") {
++                (&src, &ref_src, name)
++            } else if let Some(name) = path.strip_prefix("scripts/") {
++                (&scripts, &ref_scripts, name)
++            } else { (&root, &root, *path) };
++            let reference_name = format!("reference_{index}");
++            let control = child(reference, &reference_name, GENERIC_READ | DELETE, 0,
++                FILE_CREATE, FILE_NON_DIRECTORY_FILE).unwrap();
++            let natural = InitSecurity::read(&control).unwrap();
++            let handle = child(parent, name, GENERIC_READ | GENERIC_WRITE | DELETE | WRITE_DAC,
++                0, FILE_CREATE, FILE_NON_DIRECTORY_FILE).unwrap();
++            files.push(EmptyFinal { path: *path, identity: identity(&handle).unwrap(), handle, natural });
++            controls.push(control);
++        }
++        let dirs = [
++            (&root, root_before, identity(&root).unwrap()),
++            (&src, InitSecurity::read(&ref_src).unwrap(), identity(&src).unwrap()),
++            (&scripts, InitSecurity::read(&ref_scripts).unwrap(), identity(&scripts).unwrap()),
++        ];
++        let last = files.len() - 1;
++        assert!(AuthorizedEmpty::authorize(&plan, &mut files[..last], &dirs).is_err());
++        files[last].natural.control ^= 0x0400;
++        assert!(AuthorizedEmpty::authorize(&plan, &mut files, &dirs).is_err());
++        assert!(files.iter().all(|file| file.handle.metadata().unwrap().len() == 0));
++        println!("stock empty receipt failure PASS: 11 handles write-free");
++        files[last].natural.control ^= 0x0400;
++        AuthorizedEmpty::authorize(&plan, &mut files, &dirs).unwrap().write_all_then_manifest().unwrap();
++        let manifest = files.pop().unwrap();
++        let manifest_identity = manifest.identity;
++        drop(files);
++        let independent_read = || child(&root, "wosy.toml", GENERIC_READ, FILE_SHARE_READ,
++            FILE_OPEN, FILE_NON_DIRECTORY_FILE);
++        assert_eq!(independent_read().unwrap_err().raw_os_error(), Some(32));
++        drop(manifest);
++        let opened = independent_read().unwrap();
++        assert_eq!(identity(&opened).unwrap(), manifest_identity);
++        assert_eq!(opened.metadata().unwrap().len(), plan.0.last().unwrap().1.len() as u64);
++        for (path, content) in &plan.0 {
++            assert_eq!(std::fs::read(scratch.path().join(path)).unwrap(), content.as_bytes());
++        }
++        println!("full stock guarded writer PASS: all files exact and manifest released last");
++    }
++
+     // Compare old/new target handles on the native OS. A newer kernel may
+     // accept legacy; it must never overwrite, and the new case must pass.
+     #[test]
