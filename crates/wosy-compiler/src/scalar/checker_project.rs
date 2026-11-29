@@ -1427,6 +1427,8 @@ fn check_unused_module<const COLLECT: bool, const ENTRY_EVIDENCE: bool, Proof: S
         }
         // An independently callable entry cannot borrow initialization
         // state solely from an observed startup activation.
+        #[cfg(feature = "internal-checker")]
+        let terminal_storage_exists = completed_visits.and_then(|visits| visits.get(ordinal)) == Some(&InitializationVisit::Completed);
         let completed_visits = completed_visits.filter(|_| !prepared.may_enter_independently((ordinal,item)));
         let body = calls.function_body(ordinal, item, None).ok_or(ProjectCheck::MissingRootOccurrences)?;
         if !function.generic_parameters.is_empty() || !function.overload_arms.is_empty() {
@@ -1446,7 +1448,7 @@ fn check_unused_module<const COLLECT: bool, const ENTRY_EVIDENCE: bool, Proof: S
         }
         #[cfg(feature = "internal-checker")]
         if let Some(plan) = (!Proof::ENABLED).then(|| closed_dormant_float_plan(project, calls, (ordinal, item), body,
-            completed_visits.and_then(|visits| visits.get(ordinal)) == Some(&InitializationVisit::Completed))).flatten() {
+            terminal_storage_exists)).flatten() {
             let work = std::cell::Cell::new(0);
             let mut first = None;
             let completion = search_closed_dormant_float(body, &plan, &work, |failure, _steps| {
@@ -12576,7 +12578,9 @@ fn plan_closed_authored_roots(
         }
         let symbolic_initialized = module < startup_count && !owner.may_enter_independently((module,item));
         if allow_startup_scalars && (mixed_guard_plan(project, calls, (module, item), body, symbolic_initialized).is_some()
-            || closed_dormant_float_plan(project, calls, (module, item), body, symbolic_initialized).is_some()) {
+            // Only terminal read identities, dimensions and types enter this
+            // plan. No value from initialized storage is substituted.
+            || closed_dormant_float_plan(project, calls, (module, item), body, module < startup_count).is_some()) {
             super::checker_flow::charge_call_work(&mut history_work, body.occurrences.len()).ok_or(ProjectCheck::Unsupported)?;
         } else if !body.checker_returns_unit() || plan_finite_projected_history(project, calls, (module, item), &mut planned_histories, &mut history_work, owner.callable_value_graph()).is_none() {
             return Err(ProjectCheck::Unsupported);
@@ -13497,7 +13501,7 @@ fn collect_unreached_authored_paths(
         {
             super::checker_flow::search_mixed_float_guard_root(body, &plan, &work)
         } else if let Some(plan) = closed_dormant_float_plan(project, calls, (ordinal, item), body,
-            !independent_entry && expected == InitializationVisit::Completed) {
+            expected == InitializationVisit::Completed) {
             search_closed_dormant_float(body, &plan, &work, |failure, steps| record((ordinal, item), failure, &[], steps))
         } else {
             graph.visit_unit((ordinal, item))
@@ -24162,6 +24166,42 @@ i32(i32) transform=fn(x) { x };
             assert_eq!(main_only, [first]);
             assert_eq!(check_package_roots(&prepared), Err(main_only.into_iter().next().unwrap()));
         }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    fn independent_float_entry_discards_terminal_read_but_not_guard_or_witness() {
+        let app=source("src/main.w","independent-float-output");
+        let template=format!(r#"%%start
+            f32 brightness=0.5;
+            unit(f32) change_brightness=fn(value){{brightness=value;}};
+            f32(i32) sample=fn(mode) {{
+                if (mode >= 0) {{
+                    core.require(PREDICATE,{OUTPUT});
+                    brightness
+                }} else {{ 0.0 }}
+            }};
+        %%end"#);
+        let requested=std::collections::BTreeMap::from([("external_sample".into(),"sample".into()),
+            ("write_brightness".into(),"change_brightness".into())]);
+        let prepare=|program:&str| prepare_loaded_scalar_ordered_local_proof_contexts(
+            vec![(declarations(&app,program),Vec::new())],[],vec![app.clone()],
+            ScalarPreparationInputs{target_layout:ScalarTargetLayout::WASM32},ScalarCheckerScope::CurrentPackage,Vec::new(),
+        ).unwrap().with_selected_wasm_entries(&app,&requested).unwrap();
+        for (claim, valid) in [("mode >= 0",true),("mode > 0",false)] {
+            let program=template.replace("PREDICATE",claim);
+            let (r,_)=prepare(&program).run_private_authored_root(std::num::NonZeroUsize::MIN).unwrap();
+            assert_eq!(r.directives,prepare(&program).run().unwrap().directives);
+            assert_eq!(r.directives.is_empty(),valid);
+            if !valid {
+                let [error]=r.directives.as_slice() else {panic!("missing original requirement")};
+                let zero=BigInt::ZERO;
+                assert!(error.witness.intervals_at(0,0).unwrap().eq([(&zero,&zero)]));
+            }
+        }
+        let unknowable=template.replace("PREDICATE","brightness == 0.5");
+        assert!(!matches!(prepare(&unknowable).run_private_authored_root(std::num::NonZeroUsize::MIN),
+            Ok((receipt,_)) if receipt.directives.is_empty()));
     }
 
     #[cfg(feature = "internal-checker")]
