@@ -772,23 +772,23 @@ impl<'a> PreparedEnvelopes<'a> {
         self.direct_edge_envelopes_with_unknown_places(owner,callee,input,false)
     }
 
-    /// Range of one independently initialized typed formal on paths to
-    /// this actual expression. A false path is not an affirmative witness.
-    pub(super) fn integer_axis_at_expression(
-        &mut self,target:PreparedCallable,site:OccurrenceOrdinal,axis:usize,
-    )->Option<Option<Envelope>> {
+    /// Ranges for independently initialized typed formals on paths to
+    /// the actual expressions. Structural parents and a refined branch
+    /// prefix are shared across demands from this activation.
+    pub(super) fn integer_axes_at_expressions(
+        &mut self,target:PreparedCallable,sites:&[(OccurrenceOrdinal,usize)],
+        parents:&HashMap<OccurrenceParent,(OccurrenceParent,OccurrenceEdge)>,
+    )->Option<Vec<Option<Envelope>>> {
         let mut frame=self.frame_without_formal_mutation(target)?;
         frame.arrival=true;
         let initial=initial_requirement_inputs(frame.body)?;
-        initial.get(axis)?.as_ref()?;
-        let parents=occurrence_parents(frame.body)?;
+        for (_,axis) in sites { initial.get(*axis)?.as_ref()?; }
         let mut known=HashMap::from([(
             OccurrenceParent::Block(frame.body.structure.root),Some(Rc::new(initial.into())))]);
-        let row=self.refine_at_site(frame,site,&parents,&mut known)?;
-        match row {
-            Some(row)=>Some(Some(row.get(axis)?.as_ref()?.clone())),
+        sites.iter().map(|(site,axis)| match self.refine_at_site(frame,*site,parents,&mut known)? {
+            Some(row)=>Some(Some(row.get(*axis)?.as_ref()?.clone())),
             None=>Some(None),
-        }
+        }).collect()
     }
 
     pub(super) fn all_symbolic_arrival_integer_axes(
@@ -914,10 +914,143 @@ impl<'a> PreparedEnvelopes<'a> {
         for (&expression,directive) in &st.checker_directives {
             if directive.operation != CheckerOperation::Require { return None; }
             let inputs = self.refine_at_site(frame,expression,&parents,&mut known)??;
-            self.requirement_accepts(frame,expression,inputs)?;
+            self.requirement_accepts(frame,expression,Rc::clone(&inputs))
+                .or_else(||self.relational_requirement(frame,expression,&parents,&inputs))?;
             covered.push(b.occurrences.get(expression.0)?.span);
         }
         Some(covered)
+    }
+
+    /// Exact difference bounds for guards shared by an authenticated
+    /// activation. Unlike materialized branch splitting this retains
+    /// the relation among all values in the same state.
+    fn relational_requirement(
+        &mut self,frame:Frame<'a>,site:OccurrenceOrdinal,
+        parents:&HashMap<OccurrenceParent,(OccurrenceParent,OccurrenceEdge)>,
+        input:&Rc<RangeRow>,
+    )->Option<()> {
+        let b=frame.body;
+        let st=&b.structure;
+        let directive=st.checker_directives.get(&site)?;
+        let OccurrenceNode::Expression(condition)=*st.edges.get(&(
+            OccurrenceParent::Expression(site),OccurrenceEdge::CallArgument(0)))? else {return None;};
+        if st.checked_types.expressions.get(&condition)!=Some(&ScalarType::Bool)
+            || b.occurrences.get(condition.0)?.span!=directive.condition {return None;}
+        let mut graph=DifferenceBounds::default();
+        let mut cursor=OccurrenceParent::Expression(site);
+        let mut pending=Vec::new();
+        while let Some(&(parent,edge))=parents.get(&cursor){
+            if let OccurrenceParent::Expression(at)=parent {
+                match edge {
+                    OccurrenceEdge::ThenBranch | OccurrenceEdge::ElseBranch=>{
+                        let (ConditionalRegion::Unit{condition,..}|ConditionalRegion::Value{condition,..})=
+                            b.conditionals.get(&at)?;
+                        pending.push((*condition,edge==OccurrenceEdge::ThenBranch));
+                    }
+                    OccurrenceEdge::BinaryRight=>{
+                        if let Some(cut)=b.short_circuits.get(&at) {
+                            pending.push((cut.left,cut.evaluate_right_when));
+                        }
+                    }
+                    _=>{}
+                }
+            }
+            cursor=parent;
+        }
+        while let Some((at,want))=pending.pop(){
+            if let Some(operand)=st.observed_bool_negations.get(&at){
+                pending.push((*operand,!want));
+                continue;
+            }
+            if let Some(cut)=b.short_circuits.get(&at) {
+                if cut.join==at && cut.evaluate_right_when==want && cut.bypass!=want {
+                    pending.extend([(cut.right,want),(cut.left,want)]);
+                }
+                continue;
+            }
+            let Some((left,op,right))=st.prepared_range_binary.get(&at) else {continue;};
+            let Some(relation)=IntegerRelation::from_operator(op) else {continue;};
+            let Some((left,right))=self.difference_pair(frame,*left,*right,None,input) else {continue;};
+            for axis in [left.axis,right.axis].into_iter().flatten() {
+                graph.bound(axis,input.get(axis)?.as_ref()?);
+            }
+            graph.assume(&left,&right,if want{relation}else{relation.complement()});
+        }
+        if graph.constraints.is_empty(){return None;}
+        let mut goal=vec![condition];
+        let mut pairs=Vec::new();
+        while let Some(at)=goal.pop(){
+            if let Some(cut)=b.short_circuits.get(&at) {
+                if cut.join!=at || !cut.evaluate_right_when || cut.bypass{return None;}
+                goal.extend([cut.right,cut.left]);
+                continue;
+            }
+            let (left,op,right)=st.prepared_range_binary.get(&at)?;
+            let relation=IntegerRelation::from_operator(op)?;
+            let (left,right)=self.difference_pair(frame,*left,*right,Some(&mut graph),input)?;
+            pairs.push((left,right,relation));
+        }
+        (!pairs.is_empty()&&pairs.iter().all(|(a,b,relation)|graph.proves(a,b,*relation))).then_some(())
+    }
+
+    /// Normalize only same-width integer formals, checked constants,
+    /// and immutable locals built by typed additions/subtractions that
+    /// are representable on every reaching state. Do not substitute
+    /// an arithmetic source when it may have wrapped.
+    fn difference_pair(
+        &mut self,frame:Frame<'a>,left:OccurrenceOrdinal,right:OccurrenceOrdinal,
+        mut graph:Option<&mut DifferenceBounds>,input:&Rc<RangeRow>,
+    )->Option<(DifferenceTerm,DifferenceTerm)> {
+        let st=&frame.body.structure;
+        let ty=st.checked_types.expressions.get(&left)?;
+        if st.checked_types.expressions.get(&right)!=Some(ty){return None;}
+        let full=Envelope::whole(ty)?;
+        let mut normalize=|mut at:OccurrenceOrdinal,mut graph:Option<&mut DifferenceBounds>| {
+            let mut adjustments=Vec::new();
+            let mut visited=HashSet::new();
+            let mut result=loop{
+                if !visited.insert(at) || st.checked_types.expressions.get(&at)!=Some(ty){return None;}
+                if let Some(value)=st.prepared_range_literals.get(&at) {
+                    if value<&full.low || value>&full.high{return None;}
+                    break DifferenceTerm{axis:None,offset:value.clone()};
+                }
+                if let Some(PlainNameIdentity::Lexical(id))=frame.body.prepared_plain_name(at){
+                    if let Some(axis)=frame.ids.iter().position(|formal|formal==id) {
+                        if &frame.body.boundary.parameters.get(axis)?.ty!=ty{return None;}
+                        if let Some(g)=graph.as_deref_mut(){g.bound(axis,input.get(axis)?.as_ref()?);}
+                        break DifferenceTerm{axis:Some(axis),offset:BigInt::from(0)};
+                    }
+                    // When building branch constraints use raw formals
+                    // only; an opaque local may have needed that guard.
+                    if graph.is_none(){return None;}
+                    at=self.snapshot(frame,id,at,ty)?;
+                    continue;
+                }
+                graph.as_ref()?;
+                let (lhs,op,rhs)=st.prepared_range_binary.get(&at)?;
+                if st.checked_types.expressions.get(lhs)!=Some(ty)
+                    || st.checked_types.expressions.get(rhs)!=Some(ty) {return None;}
+                let adjust=match op {
+                    BinaryOperator::Add=>if let Some(constant)=st.prepared_range_literals.get(rhs){
+                        (*lhs,constant.clone())
+                    }else{(*rhs,st.prepared_range_literals.get(lhs)?.clone())},
+                    BinaryOperator::Subtract=>(*lhs,-st.prepared_range_literals.get(rhs)?),
+                    _=>return None,
+                };
+                adjustments.push(adjust.1);
+                at=adjust.0;
+            };
+            for adjustment in adjustments.into_iter().rev(){
+                result.offset+=adjustment;
+                if let Some(g)=graph.as_deref_mut(){
+                    if !g.represents(&result,&full){return None;}
+                }
+            }
+            Some(result)
+        };
+        let left=normalize(left,graph.as_deref_mut())?;
+        let right=normalize(right,graph)?;
+        Some((left,right))
     }
 
     fn requirement_accepts(&mut self, frame: Frame<'a>, site: OccurrenceOrdinal, input: Rc<RangeRow>) -> Option<()> {
@@ -1141,6 +1274,95 @@ pub(super) fn occurrence_parents(body:&FunctionCallSites) -> Option<HashMap<Occu
         if parents.insert(child,(parent,edge)).is_some() { return None; }
     }
     Some(parents)
+}
+
+#[derive(Clone)]
+struct DifferenceTerm {
+    axis:Option<usize>, // None is the exact zero origin.
+    offset:BigInt,
+}
+
+type DifferenceNode=Option<usize>;
+type DistanceMap=HashMap<DifferenceNode,BigInt>;
+
+#[derive(Default)]
+struct DifferenceBounds {
+    constraints:HashMap<(DifferenceNode,DifferenceNode),BigInt>,
+    distance:std::cell::RefCell<HashMap<DifferenceNode,Option<DistanceMap>>>,
+}
+
+impl DifferenceBounds {
+    fn add(&mut self,from:DifferenceNode,to:DifferenceNode,bound:BigInt) {
+        let slot=self.constraints.entry((from,to));
+        match slot {
+            std::collections::hash_map::Entry::Vacant(slot)=>{slot.insert(bound);}
+            std::collections::hash_map::Entry::Occupied(mut slot) if &bound<slot.get()=>{slot.insert(bound);}
+            _=>return,
+        }
+        self.distance.get_mut().clear();
+    }
+
+    fn bound(&mut self,axis:usize,bounds:&Envelope){
+        self.add(None,Some(axis),bounds.high.clone());
+        self.add(Some(axis),None,-&bounds.low);
+    }
+
+    fn assume(&mut self,left:&DifferenceTerm,right:&DifferenceTerm,relation:IntegerRelation) {
+        use std::cmp::Ordering::*;
+        let equal=relation.accepts(Equal);
+        let strict=BigInt::from(u8::from(!equal));
+        if !relation.accepts(Greater) {
+            self.add(right.axis,left.axis,&right.offset-&left.offset-&strict);
+        }
+        if !relation.accepts(Less) {
+            self.add(left.axis,right.axis,&left.offset-&right.offset-&strict);
+        }
+    }
+
+    fn shortest(&self,source:DifferenceNode)->Option<DistanceMap> {
+        let nodes=self.constraints.keys().flat_map(|&(a,b)|[a,b]).chain([source]).collect::<HashSet<_>>();
+        let mut distances=HashMap::from([(source,BigInt::from(0))]);
+        // Shortest simple path has at most |vertices|-1 edges. The
+        // final relaxation detects inconsistent model constraints instead
+        // of manufacturing a proof from a solver iteration ceiling.
+        for round in 0..nodes.len(){
+            let mut changed=false;
+            for (&(from,to),limit) in &self.constraints {
+                let Some(prior)=distances.get(&from) else{continue;};
+                let best=prior+limit;
+                if distances.get(&to).is_none_or(|known|&best<known){
+                    if round+1==nodes.len(){return None;}
+                    distances.insert(to,best);
+                    changed=true;
+                }
+            }
+            if !changed{break;}
+        }
+        Some(distances)
+    }
+
+    fn difference(&self,left:&DifferenceTerm,right:&DifferenceTerm)->Option<BigInt>{
+        let mut cache=self.distance.borrow_mut();
+        let distances=cache.entry(right.axis).or_insert_with(||self.shortest(right.axis)).as_ref()?;
+        Some(distances.get(&left.axis)?+&left.offset-&right.offset)
+    }
+
+    fn proves(&self,left:&DifferenceTerm,right:&DifferenceTerm,relation:IntegerRelation)->bool {
+        use std::cmp::Ordering::*;
+        let lr=self.difference(left,right);
+        let rl=self.difference(right,left);
+        let zero=BigInt::from(0);
+        (relation.accepts(Less)||rl.as_ref().is_some_and(|v|v<=&zero))
+            && (relation.accepts(Greater)||lr.as_ref().is_some_and(|v|v<=&zero))
+            && (relation.accepts(Equal)||lr.as_ref().is_some_and(|v|v<&zero)||rl.as_ref().is_some_and(|v|v<&zero))
+    }
+
+    fn represents(&self,term:&DifferenceTerm,ty:&Envelope)->bool{
+        let min=DifferenceTerm{axis:None,offset:ty.low.clone()};
+        let max=DifferenceTerm{axis:None,offset:ty.high.clone()};
+        self.difference(&min,term).is_some_and(|v|v.sign()!=num_bigint::Sign::Plus)
+           && self.difference(term,&max).is_some_and(|v|v.sign()!=num_bigint::Sign::Plus)
+    }
 }
 
 fn contained(outer: &Inputs, inner: &Inputs) -> bool {

@@ -22926,6 +22926,59 @@ i32(i32) transform=fn(x) { x };
 
     #[cfg(feature = "internal-checker")]
     #[test]
+    fn same_activation_difference_guards_close_broad_adjusted_integer_obligations() {
+        let id=source("src/main.w","broad-typed-difference-guards");
+        let program=|ceiling,condition,offset| format!(r#"%%start
+            unit(u8,u8) test=fn(x,y){{
+                if (x<{ceiling} && y<{ceiling}) {{
+                    if ({condition}) {{
+                        u8 next=x+{offset};
+                        core.require(next<=y,{OUTPUT});
+                    }} else {{core.require(y<=x,{OUTPUT});}};
+                }};
+            }};
+        %%end"#);
+        let ladder=format!(r#"%%start
+            unit(u8,u8,u8) test=fn(x,mid,y){{
+                if (x<mid && mid<y) {{
+                    u8 next=x+2;
+                    core.require(next<=y,{OUTPUT});
+                }};
+            }};
+        %%end"#);
+        let unresolved_wrap=format!(r#"%%start
+            unit(u8,u8) test=fn(x,y){{
+                if (x<=y) {{
+                    u8 next=x+1;
+                    core.require(next>x,{OUTPUT});
+                }};
+            }};
+        %%end"#);
+        for layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+            for (text,expected) in [
+                (program(16,"x<y",1),true),
+                (program(17,"x<y",1),true),
+                (program(127,"x<y",1),true),
+                (ladder.clone(),true),
+                (program(127,"x<y",2),false),
+                (program(127,"x<=y",1),false),
+                (program(127,"x<y || x==y",1),false),
+                (ladder.replace("mid<y","mid<=y"),false),
+                (unresolved_wrap.clone(),false),
+            ] {
+                let prepared=prepare_checker_project(vec![(declarations(&id,&text),Vec::new())],
+                    vec![id.clone()],ScalarPreparationInputs{target_layout:layout}).unwrap();
+                let (project,calls)=prepared.parts();
+                let target=(0,project.modules[0].items.iter().position(|item|
+                    matches!(item,ScalarItem::Function(f) if f.name=="test")).unwrap());
+                let mut envelopes=range_envelopes::PreparedEnvelopes::new(project,calls);
+                assert_eq!(envelopes.close_guarded_formals(target).is_some(),expected,"{layout:?}: {text}");
+            }
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
     fn a_closed_source_pair_proves_every_independent_guarded_writer() {
         let id=source("src/main.w","guarded-affine-cell-pair");
         let canonical=r#"%%start

@@ -3617,3 +3617,32 @@ fn a_closed_affine_cell_pair_keeps_every_typed_writer_under_the_required_bound()
         }
     }
 }
+
+#[test]
+fn typed_comparison_guards_close_beyond_the_old_enumeration_boundary() {
+    let source=|end,condition,offset|format!(r#"%%start
+        unit(u8,u8) verify=fn(x,y) {{
+            if (x<{end} && y<{end}) {{
+                if ({condition}) {{
+                    u8 successor=x+{offset};
+                    core.require(successor<=y,{{.stdout="";.stderr="successor must stay below y";.code=83;.files=[];}});
+                }} else {{
+                    core.require(y<=x,{{.stdout="";.stderr="opposite guard";.code=84;.files=[];}});
+                }};
+            }};
+        }};
+    %%end"#);
+    for target in ["native","wasm-wasip1"] {
+        let fixture=Fixture::new();
+        for flags in [&["--declared-package"][..],&["--declared-package","--all-errors"][..]] {
+            for end in [16,17,127] {
+                fixture.package("",target,"dev","",&source(end,"x<y",1));
+                assert_terminal(&fixture.run(flags),0,b"",b"");
+            }
+            for (condition,offset) in [("x<y",2),("x<=y",1),("x<y || x==y",1)] {
+                fixture.package("",target,"dev","",&source(127,condition,offset));
+                assert!(!fixture.run(flags).status.success(),"a false candidate must not become a proof");
+            }
+        }
+    }
+}

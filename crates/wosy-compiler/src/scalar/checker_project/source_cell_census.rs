@@ -1145,30 +1145,41 @@ pub(super) fn prove_closed_affine_cell_pair(
     let mut writes=HashMap::<PreparedCallable,Vec<&Access>>::new();
     for access in &uses {
         if matches!(access.kind,AccessKind::Write{..}) {
-            let frame=calls.function_body(access.owner.0,access.owner.1,None)?;
-            let selector=immutable_selector_formals(frame,&access.indices)?;
-            let [(axis,dimension)]=selector.as_slice() else {return None;};
-            if dimension!=extent||frame.structure.checked_types.places.get(&access.place)!=Some(ty){return None;}
-            let (_,_,rhs)=single_cell_store_value(frame,access)?;
-            // Check the source guard in every possible independently
-            // analyzed typed context. No source call inventory is used
-            // to omit a currently unused source root's symbolic inputs.
-            let bound=envelopes.integer_axis_at_expression(access.owner,rhs,*axis)??;
-            if bound.low<zero || bound.high>=BigInt::from(*extent){return None;}
             writes.entry(access.owner).or_default().push(access);
         }
     }
     let mut confirmed=false;
+    let upper=BigInt::from(*extent);
     for (callable,mut stores) in writes {
+        // The certificate covers an adjacent pair or one upper-cell
+        // write per frame. Reject any other shape before preparing
+        // roots/guards; the ordinary checker still owns the general case.
+        if !matches!(stores.len(),1|2){return None;}
         let frame=calls.function_body(callable.0,callable.1,None)?;
         stores.sort_by_key(|access|match access.kind {
             AccessKind::Write{block,item,..}=>(block.0,item),_=>unreachable!(),
         });
+        let (sites,keys):(Vec<_>,Vec<_>)=stores.iter().map(|access| {
+            let selector=immutable_selector_formals(frame,&access.indices)?;
+            let [(axis,dimension)]=selector.as_slice() else {return None;};
+            if dimension!=extent||frame.structure.checked_types.places.get(&access.place)!=Some(ty){return None;}
+            let (_,_,rhs)=single_cell_store_value(frame,access)?;
+            Some(((rhs,*axis),selector))
+        }).collect::<Option<Vec<_>>>()?.into_iter().unzip();
+        let owned_parents;
+        let frame_parents=if callable==target{&parents}
+            else {owned_parents=super::range_envelopes::occurrence_parents(frame)?;&owned_parents};
+        // Even an otherwise-unused writer owns its arbitrary typed
+        // arguments; prove the guard for every eligible source context.
+        let bounds=envelopes.integer_axes_at_expressions(callable,&sites,frame_parents)?;
+        if bounds.into_iter().any(|bound|bound.is_none_or(|bound|bound.low<zero||bound.high>=upper)){
+            return None;
+        }
         let next_cell=|a:&Access,b:&Access| {
             let (a_block,a_item,_)=single_cell_store_value(frame,a)?;
             let (b_block,b_item,_)=single_cell_store_value(frame,b)?;
             (a_block==b_block && a_item.checked_add(1)?==b_item
-                && immutable_selector_formals(frame,&a.indices)?==immutable_selector_formals(frame,&b.indices)?).then_some(())
+                && keys.first()?==keys.get(1)?).then_some(())
         };
         let literal=|access:&Access|frame.structure.prepared_range_literals.get(&single_cell_store_value(frame,access)?.2);
         let upper_delta=|access:&Access|{
