@@ -243,11 +243,22 @@ pub(super) fn supports_staged_requirements(body:&FunctionCallSites) -> bool {
 #[cfg(test)]
 thread_local! {
     static REQUIREMENT_RESULTS: RefCell<Vec<(SourceSpan,bool)>> = const { RefCell::new(Vec::new()) };
+    static CAPTURE_BEFORE_HOST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
 pub(super) fn take_requirement_results() -> Vec<(SourceSpan,bool)> {
     REQUIREMENT_RESULTS.with(|log| std::mem::take(&mut *log.borrow_mut()))
+}
+
+#[cfg(test)]
+pub(super) fn capture_pre_host_row<T>(f: impl FnOnce() -> T) -> T {
+    struct Exit(bool);
+    impl Drop for Exit {
+        fn drop(&mut self) { CAPTURE_BEFORE_HOST.with(|flag| flag.set(self.0)); }
+    }
+    let _exit=Exit(CAPTURE_BEFORE_HOST.with(|flag| flag.replace(true)));
+    f()
 }
 
 pub(super) struct SelectedRequirement {
@@ -694,6 +705,10 @@ pub(super) struct PendingExternalCall {
     pub(super) invocation: Vec<SourceSpan>,
     pub(super) argument_sites: Vec<SourceSpan>,
     pub(super) operand_prefix: Vec<ForeignOperand>,
+    // Diagnostic-only observation of the model before the host starts.
+    // Never returned as a continuation or written into caller state.
+    #[cfg(test)]
+    pub(super) pre_host_observation: Option<ProjectedStorage>,
     // Actual requirements proved on this single observed prefix. These are
     // not entry summaries and say nothing about post-call state.
     pub(super) verified_prefix: VerifiedRequirePrefix,
@@ -837,6 +852,8 @@ fn pending_external_call(
         signature: signature.clone(),
         invocation: Vec::new(),
         argument_sites, operand_prefix,
+        #[cfg(test)]
+        pre_host_observation: CAPTURE_BEFORE_HOST.with(|flag| flag.get()).then(|| storage.clone()),
         verified_prefix: VerifiedRequirePrefix::default(),
     })
 }

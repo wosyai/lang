@@ -30767,6 +30767,7 @@ unit(u8) parent = fn(a) {
             let end=start+engine[start..].find(until).unwrap();
             &engine[start..end]
         };
+        let getter=fragment("i32(i32) scenery_motion=fn", "unit(i32,i32) index_range=");
         let mesh=fragment("f32[8] vertex =", "f32[38] state =");
         let range=fragment("unit(i32,i32) index_range=", "unit(i32,i32) static_partition=");
         let moving=fragment("unit(i32) moving_partition=", "i32(i32,i32) pack_moving=");
@@ -30783,6 +30784,7 @@ unit(u8) parent = fn(a) {
             i32[5] motion_size=[3,0,0,0,0];
             i32[5] motion_base=[37,0,0,0,0];
             i32[5] motion_unique=[0,0,0,0,0];
+            {getter}
             {pt}
             {range}
             {moving}
@@ -30828,7 +30830,9 @@ unit(u8) parent = fn(a) {
             assert_eq!(failure.stderr(),b"Orbital indexed actuator span");
             assert!(trace.call_paths().iter().flatten().any(|site| site==&upload_call));
             assert!(!trace.contains_return(&upload_call));
-            let Err(ProjectCheck::ProviderStopped(stop,_)) = prepare(&passing).search_startup_authored_path(NonZeroUsize::MIN)
+            let positive=prepare(&passing);
+            let Err(ProjectCheck::ProviderStopped(stop,_)) = stateful_provider::capture_pre_host_row(||
+                positive.search_startup_authored_path(NonZeroUsize::MIN))
                 else { panic!("typed prepared indexed call must be pending, not executed"); };
             let stateful_provider::ProviderStop::External(pending)=*stop else { panic!("expected indexed boundary"); };
             assert_eq!(outcomes(),[(authored.clone(),true)]);
@@ -30850,6 +30854,33 @@ unit(u8) parent = fn(a) {
             assert_eq!(&*positions.indices,&[0,0,2,5,0]);
             assert_eq!(&*indices.indices,&[1,0,0,2]);
             assert_eq!([nf,ni,kind,fv,fi].map(|n|i32::try_from(n).unwrap()),[16,3,2,37,4098]);
+            // Cross-check the real callback selector calculations against
+            // the producer's captured row before any external call. This
+            // deliberately proves no effect or return of the JS host.
+            let replay=prepare(&passing);
+            let PreparedConfiguredCheck::Plain { owner, .. }=&replay.owner else { panic!("pinned plain owner"); };
+            let (project,calls)=owner.parts();
+            let getter=(0,project.modules[0].items.iter().position(|item|
+                matches!(item,ScalarItem::Function(f) if f.name=="scenery_motion")).unwrap());
+            let mut observation=pending.pre_host_observation.clone().expect("authorized pre-host test snapshot");
+            let before_getters=observation.clone();
+            let id=i32::try_from(kind).unwrap()-2;
+            let number=|n:i32| ObservedExactValue::Integer(ScalarType::I32,n.into());
+            let mut dispatch=stateful_provider::Dispatch::default();
+            for (field,expected) in [
+                (11+id,i32::try_from(fv).unwrap()), (2*id,8*i32::try_from(fi).unwrap()),
+                (2*id+1,8*i32::try_from(ni).unwrap()), (10,id+1),
+            ] {
+                let (value,_,_,failure)=stateful_provider::run(project,calls,getter,vec![number(field)],
+                    &mut observation,false,&mut dispatch,&HashMap::new(),
+                    &[InitializationVisit::Started,InitializationVisit::Completed],false,&std::cell::Cell::new(false),
+                    |row,cell,ty| row.observed_flat_integer(cell,ty)
+                        .map(|n|(ObservedExactValue::Integer(ty.clone(),n.clone()),1)), |_,_,_|None,
+                ).unwrap_or_else(|| panic!("authored scenery getter {field} on pre-host producer row"));
+                assert_eq!(value,Some(number(expected)));
+                assert!(failure.is_none() && dispatch.take_stop().is_none());
+                assert_eq!(observation,before_getters,"a queried getter cannot modify the producer row");
+            }
             // Mutation control: argument two is itself a foreign call. No
             // further arguments may be presented as evaluated in this row.
             let unknown=packing.replacen("unsafe unit(","unsafe i32() sample; unsafe unit(",1)
