@@ -4534,20 +4534,26 @@ fn checked_projected_reference_accepts_authored_native_rows_above_u32_without_al
 
 #[test]
 fn checked_projected_reference_preserves_a_consumed_formals_original_member_backing() {
-    verify_consumed_formal_member_result(0, false);
+    verify_consumed_formal_member_result(0, false, None);
 }
 
 #[test]
 fn checked_projected_reference_preserves_original_member_through_owning_formal_relays() {
-    verify_consumed_formal_member_result(2, false);
+    verify_consumed_formal_member_result(2, false, None);
 }
 
 #[test]
 fn checked_projected_reference_tracks_distinct_original_member_backings_at_relay_join() {
-    verify_consumed_formal_member_result(2, true);
+    verify_consumed_formal_member_result(2, true, None);
 }
 
-fn verify_consumed_formal_member_result(relays: usize, conditional: bool) {
+#[test]
+fn checked_projected_reference_survives_sibling_retirement_but_not_its_own() {
+    verify_consumed_formal_member_result(0, false, Some(false));
+    verify_consumed_formal_member_result(2, false, Some(true));
+}
+
+fn verify_consumed_formal_member_result(relays: usize, conditional: bool, retirement: Option<bool>) {
     let fixture = include_str!("fixtures/projected-owner-returned-indexed-reference.w")
         .replace("struct Leaf { u64[] payload; }",
             "struct copy Sample { u64 guard; u64 value; }\nstruct Leaf { Sample[] payload; }")
@@ -4560,6 +4566,13 @@ fn verify_consumed_formal_member_result(relays: usize, conditional: bool) {
 };
 u64(u64,u64) observe"#)
         .replace("*u64 result = _make(count,index);", "Branch[] original = _build(count);\n    *u64 result = _extract(original,index);");
+    let retire = "unsafe { core.free(&incoming[0].tips[1].payload); };";
+    let original = "&incoming[0].tips[0].payload[index].value";
+    let fixture = match retirement {
+        Some(false) => fixture.replace(original, &format!("{retire}\n    {original}")),
+        Some(true) => fixture.replace(original, &format!("if (index == 0) {{ {retire} }};\n    {original}")),
+        None => fixture,
+    };
     let mut declarations_for_relays = String::new();
     if conditional {
         declarations_for_relays.push_str(r#"
@@ -4581,7 +4594,13 @@ u64(u64,u64) observe"#)
     }
     let fixture = fixture.replace("u64(u64,u64) observe", &format!("{declarations_for_relays}u64(u64,u64) observe"))
         .replace("_extract(original,index)", &format!("{last}(original,index)"));
-    let artifact = if conditional { "branch-" } else if relays == 0 { "" } else { "relay-" };
+    let artifact = match retirement {
+        Some(false) => "retire-",
+        Some(true) => "retire-branch-",
+        None if conditional => "branch-",
+        None if relays != 0 => "relay-",
+        None => "",
+    };
     let src = source("checked_owned_formal_member_return", "src/main.w");
     for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         let prepared = prepare_scalar_project_with_access(
@@ -4603,7 +4622,9 @@ u64(u64,u64) observe"#)
         let target = module.get_function(&target_name).unwrap();
         let caller = module.get_function(&caller_name).unwrap();
         assert_eq!(target.count_params(), 4, "authored root/index + independent tree input/result backing");
-        assert_eq!(target.print_to_string().to_string().matches("call void @__wosy_core_free(").count(), 3);
+        let target_ir = target.print_to_string().to_string();
+        assert_eq!(target_ir.matches("call void @__wosy_core_free(").count(),
+            if retirement.is_some() { 4 } else { 3 }, "{target_ir}");
         for relay in 0..relays {
             let wrapper = module.get_function(&function_with_suffix(&module, &format!("_relay_{relay}"))).unwrap();
             assert_eq!(wrapper.count_params(), 4, "exact incoming tree and forwarded result sidecars");
@@ -4625,11 +4646,16 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %index) {{
             std::fs::write(std::path::PathBuf::from(dir).join(
                 format!("{layout}-projected-indexed-formal-member-{artifact}checked-return.ll")), format!("{llvm}{adapter}")).unwrap();
         }
-        for rejected in [
+        let mut rejected = vec![
             fixture.replace("tips[0].payload[index].value", "tips[2].payload[index].value"),
             fixture.replace(&format!("*u64 result = {last}(original,index);"),
                 &format!("*u64 result = {last}(original,index);\n    core.free(&original);")),
-        ] {
+        ];
+        if retirement.is_some() {
+            rejected.push(fixture.replace(retire, "unsafe { core.free(&incoming[0].tips[0].payload); };"));
+            rejected.push(fixture.replace(retire, "unsafe { core.free(&incoming[0].tips); };"));
+        }
+        for rejected in rejected {
             assert_ne!(rejected, fixture);
             let invalid = prepare_scalar_project_with_access(
                 vec![(declarations(&src, &rejected), Vec::new())], vec![src.clone()],
