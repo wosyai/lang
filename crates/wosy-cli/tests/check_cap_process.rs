@@ -1187,3 +1187,48 @@ fn check_cap_process_preserves_exact_values_beyond_former_passive_nesting_ceilin
         }
     }
 }
+
+#[test]
+fn check_cap_process_continues_across_more_than_sixty_four_exact_call_frames() {
+    let exact = require("frame", 13, "frame.txt");
+    let render = |condition: &str, wrappers: usize| {
+        let mut text = format!("%%start\nunit(u8) descend = fn(n) {{ if (n == 1) {{ descend(0); }}; {} }};\n",
+            exact.replacen("false", condition, 1));
+        for index in 0..wrappers {
+            let call = if index == 0 { "descend(1);".to_owned() } else { format!("wrapper{}();", index - 1) };
+            text.push_str(&format!("unit() wrapper{index} = fn {{ {call} }};\n"));
+        }
+        text.push_str(&format!("wrapper{}();\n%%end", wrappers - 1));
+        text
+    };
+    for layout in ["native", "wasm-wasip1"] {
+        let project = Fixture::new();
+        project.package("", layout, "dev", "", &render("n <= 1", 72));
+        for (condition, expected) in [("n <= 1", 0), ("n != 0", 13)] {
+            fs::write(project.0.join("src/main.w"), render(condition, 72)).unwrap();
+            for mode in [&[][..], &["--all-errors"][..]] {
+                let mut flags = vec!["--main-flow-only"];
+                flags.extend(mode);
+                let result = project.run(&flags);
+                assert_eq!(result.status.code(), Some(expected),
+                    "{layout} {condition}: {}", String::from_utf8_lossy(&result.stderr));
+                if expected == 13 {
+                    assert_terminal(&result, 13, b"frame", b"[frame]");
+                    assert_eq!(fs::read(project.output().join("frame.txt")).unwrap(), b"frame");
+                    project.clear();
+                } else {
+                    assert!(!project.output().exists());
+                }
+            }
+        }
+        // Initial caller arguments do not establish this property for a
+        // separately callable body. Package scope already declines the
+        // shallow case; more stack frames do not add caller authority.
+        for wrappers in [2, 72] {
+            fs::write(project.0.join("src/main.w"), render("n <= 1", wrappers)).unwrap();
+            assert_terminal(&project.run(&["--declared-package"]), 2, b"",
+                b"wosy: check: unsupported analysis; no result published\n");
+            assert!(!project.output().exists());
+        }
+    }
+}

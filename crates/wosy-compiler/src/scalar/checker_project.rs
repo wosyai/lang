@@ -5587,7 +5587,9 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
         collection: Option<OrderedCallCollection<'_, '_>>,
         #[cfg_attr(not(feature = "internal-checker"), allow(unused_variables))] routed_unit: bool,
     ) -> Result<ExactCallActivation<'project>, ProjectCheck> {
-        if self.active_depth == MAX_ACTUAL_CALL_DEPTH { return Err(ProjectCheck::Unsupported); }
+        // These activations are appended to run_call_cursor's explicit work
+        // stack. Admit every typed edge that satisfies the cycle/progress
+        // rules below; stack length alone is not evidence of divergence.
         let caller = parent.body;
         let call = effect.occurrence();
         let expected = effect.expected();
@@ -43845,17 +43847,17 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
             text.push_str(&format!("f{}();\n%%end", wrappers - 1));
             text
         };
-        for (frames, admitted) in [(MAX_ACTUAL_CALL_DEPTH, true), (MAX_ACTUAL_CALL_DEPTH + 1, false)] {
+        for frames in [64, 65, 96] {
             let file = source("src/main.w", &format!("exact-self-frame-{frames}"));
             let prepared = prepare_proof_target(&file, &program(frames - 2)).unwrap();
-            let result = run_closed_without_named_proofs(&prepared, ScalarCheckerScope::MainFlowOnly, 1);
-            if admitted {
-                let result = result.unwrap();
-                assert!(result.active && result.directives.is_empty());
-            } else {
-                assert!(matches!(result, Err(ProjectCheck::Unsupported)));
-            }
+            let result = run_closed_without_named_proofs(&prepared, ScalarCheckerScope::MainFlowOnly, 1).unwrap();
+            assert!(result.active && result.directives.is_empty());
         }
+        let non_progress = program(70).replace("descend(0);", "descend(n);");
+        let file = source("src/main.w", "exact-self-stalled-after-many-frames");
+        let prepared = prepare_proof_target(&file, &non_progress).unwrap();
+        assert!(matches!(run_closed_without_named_proofs(&prepared, ScalarCheckerScope::MainFlowOnly, 1),
+            Err(ProjectCheck::Unsupported)));
     }
 
     #[cfg(feature = "internal-checker")]
@@ -43896,20 +43898,15 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
             ("literal", literal_branches.as_str()),
             ("computed", "if (n > 0) { descend(n - 1); };"),
         ] {
-            for (frames, admitted) in [(MAX_ACTUAL_CALL_DEPTH, true), (MAX_ACTUAL_CALL_DEPTH + 1, false)] {
+            for frames in [64, 65] {
                 let file = source("src/main.w", &format!("exact-{kind}-self-frame-{frames}"));
                 let program = format!(r#"%%start
                     unit(u8) descend = fn(n) {{ {branches} core.require(n <= 64, {OUTPUT}); }};
                     descend({});
                 %%end"#, frames - 1);
                 let prepared = prepare_proof_target(&file, &program).unwrap();
-                let result = run_closed_without_named_proofs(&prepared, ScalarCheckerScope::MainFlowOnly, 1);
-                if admitted {
-                    let result = result.unwrap();
-                    assert!(result.active && result.directives.is_empty(), "{kind}");
-                } else {
-                    assert!(matches!(result, Err(ProjectCheck::Unsupported)), "{kind}");
-                }
+                let result = run_closed_without_named_proofs(&prepared, ScalarCheckerScope::MainFlowOnly, 1).unwrap();
+                assert!(result.active && result.directives.is_empty(), "{kind}");
             }
         }
     }
