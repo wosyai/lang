@@ -9,13 +9,12 @@ if ($PSVersionTable.PSEdition -ne 'Desktop' -or $PSVersionTable.PSVersion.Major 
     [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64') { throw 'Requires native Windows x64 PowerShell 5.1' }
 $Source = (Resolve-Path -LiteralPath $Source).ProviderPath
 $GitExe = (Resolve-Path -LiteralPath $GitExe).ProviderPath
-$Installer = Join-Path $Source 'install.ps1'
 $expectedTree = '6acb61ce183fcd7b338b85f52ea4a4ab4d36c9a8'
 $tree = & $GitExe -C $Source rev-parse 'HEAD^{tree}'
 if ($LASTEXITCODE -or $tree -cne $expectedTree) { throw 'Unexpected private source tree' }
 $dirty = & $GitExe -C $Source status --porcelain --untracked-files=all
 if ($LASTEXITCODE -or $dirty) { throw 'Unexpected edits in private source' }
-$installerBlob = & $GitExe hash-object --no-filters -- $Installer
+$installerBlob = & $GitExe -C $Source rev-parse 'HEAD:install.ps1'
 if ($LASTEXITCODE -or $installerBlob -cne '32a3657b7c3cdd5725e48ed57c755d5afd85b502') { throw 'Unexpected install.ps1 bytes' }
 $userPath = [Environment]::GetEnvironmentVariable('PATH','User')
 $processPath = $env:PATH
@@ -94,6 +93,21 @@ try {
     try { [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip,$ReleaseExe,'wosy.exe') }
     finally { $zip.Dispose() }
     Put $checksum ((Hash $asset) + [Environment]::NewLine)
+    # Extract the tracked blob as bytes; runner core.autocrlf may change checkout bytes.
+    $Installer = Join-Path $root 'install.ps1'
+    $start = [Diagnostics.ProcessStartInfo]::new($GitExe, 'cat-file blob HEAD:install.ps1')
+    $start.WorkingDirectory = $Source
+    $start.UseShellExecute = $false
+    $start.RedirectStandardOutput = $true
+    $process = [Diagnostics.Process]::Start($start)
+    try {
+        $output = [IO.File]::Open($Installer,[IO.FileMode]::CreateNew)
+        try { $process.StandardOutput.BaseStream.CopyTo($output) } finally { $output.Dispose() }
+        $process.WaitForExit()
+        if ($process.ExitCode) { throw 'Cannot extract exact installer blob' }
+    } finally { $process.Dispose() }
+    $copiedBlob = & $GitExe hash-object --no-filters -- $Installer
+    if ($LASTEXITCODE -or $copiedBlob -cne $installerBlob) { throw 'Exact extracted installer bytes mismatch' }
     & $Installer -InstallDir $install
     if ((Hash $wosy) -ne $ReviewedReleaseHash) { throw 'Installed executable hash mismatch' }
     & $Installer -InstallDir $install
