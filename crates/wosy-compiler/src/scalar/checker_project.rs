@@ -3908,23 +3908,30 @@ fn evaluate_initializer_predicate(
 ) -> Option<bool> {
     match predicate {
         #[cfg(feature = "internal-checker")]
-        InitializerPredicate::And(operands) if allow_logic => {
-            let [left, right] = operands.as_ref();
-            Some(evaluate_initializer_predicate(left, storage, true)?
-                && evaluate_initializer_predicate(right, storage, true)?)
+        InitializerPredicate::Logic(nodes) => {
+            use super::checker_directive::InitializerLogic as Logic;
+            if !allow_logic { return None; }
+            enum Work { Visit(usize), Not, Then { on: bool, next: usize } }
+            let mut work = vec![Work::Visit(0)];
+            let mut value = false;
+            while let Some(step) = work.pop() {
+                match step {
+                    Work::Visit(index) => match nodes.get(index)? {
+                        Logic::Opaque => return None,
+                        Logic::Atom(atom) => value = evaluate_initializer_predicate(atom, storage, false)?,
+                        Logic::And(left, right) | Logic::Or(left, right) => {
+                            let on = matches!(nodes[index], Logic::And(..));
+                            work.extend([Work::Then { on, next: *right }, Work::Visit(*left)]);
+                        }
+                        Logic::Not(child) => work.extend([Work::Not, Work::Visit(*child)]),
+                    },
+                    Work::Not => value = !value,
+                    Work::Then { on, next } if value == on => work.push(Work::Visit(next)),
+                    Work::Then { .. } => {},
+                }
+            }
+            Some(value)
         }
-        #[cfg(feature = "internal-checker")]
-        InitializerPredicate::Or(operands) if allow_logic => {
-            let [left, right] = operands.as_ref();
-            Some(evaluate_initializer_predicate(left, storage, true)?
-                || evaluate_initializer_predicate(right, storage, true)?)
-        }
-        #[cfg(feature = "internal-checker")]
-        InitializerPredicate::Not(operand) if allow_logic =>
-            Some(!evaluate_initializer_predicate(operand, storage, true)?),
-        #[cfg(feature = "internal-checker")]
-        InitializerPredicate::And(_) | InitializerPredicate::Or(_) | InitializerPredicate::Not(_)
-            | InitializerPredicate::Opaque => None,
         InitializerPredicate::Boolean(value) => Some(*value),
         InitializerPredicate::BooleanStorage(span) => match storage.get(span)? {
             InitializerValue::Boolean(value) => Some(*value),
@@ -29155,17 +29162,34 @@ core.require(false, {leaf_output});
             };
             core.require(false, { .stdout = ""; .stderr = "unreachable"; .code = 17; .files = []; });
         %%end"#;
-        for scope in [ScalarCheckerScope::MainFlowOnly, ScalarCheckerScope::CurrentPackage] {
-            let prepared = prepare_proof_target(&app, program).unwrap();
-            let receipt = run_closed_without_named_proofs(&prepared, scope, 1).unwrap();
-            let [failure] = receipt.directives.as_slice() else { panic!("only selected Narrow may report"); };
-            assert_eq!(failure.code(), &BigInt::from(37));
-            assert_eq!(failure.witness.axes().len(), 0);
-            assert_eq!(failure.files()[0].text.as_ref(), b"{\"type\":{\"kind\":\"bool\"},\"value\":true}\n");
+        // More than 32 successful storage reads precede the decisive atom.
+        // A balanced source shape isolates this gate from the frontend's
+        // separate recursive parse/type/lower path for very deep expressions.
+        let mut layer = vec!["ready".to_owned(); 64];
+        while layer.len() > 1 {
+            layer = layer.chunks_exact(2).map(|pair| format!("({} && {})", pair[0], pair[1])).collect();
+        }
+        let deep = program.replace("if (ready &&", &format!("if ({} && ready &&", layer[0]));
+        for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            let prepare = |text: &str| prepare_checker_project(
+                vec![(declarations(&app, text), Vec::new())],
+                vec![app.clone()],
+                ScalarPreparationInputs { target_layout: layout },
+            ).unwrap();
+            for program in [program, deep.as_str()] {
+                for scope in [ScalarCheckerScope::MainFlowOnly, ScalarCheckerScope::CurrentPackage] {
+                    let prepared = prepare(program);
+                    let receipt = run_closed_without_named_proofs(&prepared, scope, 1).unwrap();
+                    let [failure] = receipt.directives.as_slice() else { panic!("only selected Narrow may report"); };
+                    assert_eq!(failure.code(), &BigInt::from(37));
+                    assert_eq!(failure.witness.axes().len(), 0);
+                    assert_eq!(failure.files()[0].text.as_ref(), b"{\"type\":{\"kind\":\"bool\"},\"value\":true}\n");
 
-            let live = program.replace("(ready || truth(ready)", "(!ready || truth(ready)");
-            let prepared = prepare_proof_target(&app, &live).unwrap();
-            assert!(matches!(run_closed_without_named_proofs(&prepared, scope, 1), Err(ProjectCheck::Unsupported)));
+                    let live = program.replace("(ready || truth(ready)", "(!ready || truth(ready)");
+                    let prepared = prepare(&live);
+                    assert!(matches!(run_closed_without_named_proofs(&prepared, scope, 1), Err(ProjectCheck::Unsupported)));
+                }
+            }
         }
     }
 

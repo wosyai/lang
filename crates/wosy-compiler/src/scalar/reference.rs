@@ -8398,9 +8398,7 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
             ScalarExpression::Binary { operator: BinaryOperator::And | BinaryOperator::Or, .. }
                 | ScalarExpression::Unary { operator: super::UnaryOperator::LogicalNot, .. })
         {
-            // Startup evaluates a source initializer only once. Bound both
-            // preparation and runtime work for each logical expression.
-            return Some(self.prepare_initializer_logic(expression, names, &mut 32));
+            return Some(self.prepare_initializer_logic(expression, names));
         }
         self.checked_initializer_predicate_atom(expression, names)
     }
@@ -8410,22 +8408,38 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
         &self,
         expression: &ScalarExpression,
         names: &BTreeMap<String, WalkBinding>,
-        remaining: &mut usize,
     ) -> super::checker_directive::InitializerPredicate {
-        use super::checker_directive::InitializerPredicate as Predicate;
-        if *remaining == 0 { return Predicate::Opaque; }
-        *remaining -= 1;
-        match expression {
-            ScalarExpression::Binary { operator: operator @ (BinaryOperator::And | BinaryOperator::Or), left, right, .. } => {
-                let left = self.prepare_initializer_logic(left, names, remaining);
-                let right = self.prepare_initializer_logic(right, names, remaining);
-                let operands = Box::new([left, right]);
-                if *operator == BinaryOperator::And { Predicate::And(operands) } else { Predicate::Or(operands) }
-            }
-            ScalarExpression::Unary { operator: super::UnaryOperator::LogicalNot, operand, .. } =>
-                Predicate::Not(Box::new(self.prepare_initializer_logic(operand, names, remaining))),
-            _ => self.checked_initializer_predicate_atom(expression, names).unwrap_or(Predicate::Opaque),
+        use super::checker_directive::{InitializerLogic as Logic, InitializerPredicate};
+        // Use a flat source-indexed arena: preparation, evaluation, and drop do
+        // not need a depth limit or a native stack frame per connective.
+        let mut nodes = vec![Logic::Opaque];
+        let mut pending = vec![(0, expression)];
+        while let Some((index, expression)) = pending.pop() {
+            nodes[index] = match expression {
+                ScalarExpression::Binary {
+                    operator: operator @ (BinaryOperator::And | BinaryOperator::Or), left, right, ..
+                } => {
+                    let left_index = nodes.len();
+                    let right_index = left_index + 1;
+                    nodes.extend([Logic::Opaque, Logic::Opaque]);
+                    pending.extend([(right_index, right.as_ref()), (left_index, left.as_ref())]);
+                    if *operator == BinaryOperator::And {
+                        Logic::And(left_index, right_index)
+                    } else {
+                        Logic::Or(left_index, right_index)
+                    }
+                }
+                ScalarExpression::Unary { operator: super::UnaryOperator::LogicalNot, operand, .. } => {
+                    let child = nodes.len();
+                    nodes.push(Logic::Opaque);
+                    pending.push((child, operand.as_ref()));
+                    Logic::Not(child)
+                }
+                _ => self.checked_initializer_predicate_atom(expression, names)
+                    .map_or(Logic::Opaque, Logic::Atom),
+            };
         }
+        InitializerPredicate::Logic(nodes)
     }
 
     #[cfg(any(test, feature = "internal-checker"))]

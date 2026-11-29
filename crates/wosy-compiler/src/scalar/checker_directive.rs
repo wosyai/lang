@@ -30,19 +30,23 @@ pub(super) struct PreparedCheckerDirective {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum InitializerPredicate {
     #[cfg(feature = "internal-checker")]
-    Opaque,
-    #[cfg(feature = "internal-checker")]
-    And(Box<[Self; 2]>),
-    #[cfg(feature = "internal-checker")]
-    Or(Box<[Self; 2]>),
-    #[cfg(feature = "internal-checker")]
-    Not(Box<Self>),
+    Logic(Vec<InitializerLogic>),
     Boolean(bool),
     BooleanStorage(ByteSpan),
     IntegerComparison {
         relation: IntegerRelation,
         operands: Box<[InitializerIntegerOperand; 2]>,
     },
+}
+
+#[cfg(feature = "internal-checker")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum InitializerLogic {
+    Opaque,
+    Atom(InitializerPredicate),
+    And(usize, usize),
+    Or(usize, usize),
+    Not(usize),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
