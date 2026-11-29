@@ -6930,15 +6930,15 @@ fn checked_projected_immediate_read(
     safe.then_some((place.0, optional))
 }
 
-type CheckedReceiverAliasRows<'a> = HashMap<(ByteSpan, ByteSpan), Option<&'a ReferenceBindingId>>;
+type CheckedReceiverAliasRows<'a> =
+    HashMap<(ByteSpan, ByteSpan), Option<(&'a ReferenceBindingId, ScalarReferenceMutability)>>;
 
 fn exact_receiver_alias_rows<'a>(caller: &Body<'a>) -> CheckedReceiverAliasRows<'a> {
     let mut rows = HashMap::new();
     for region in &caller.sites.structure.blocks {
         for (source, declaration, _, mode) in region.items.iter().filter_map(exact_checked_receiver_item) {
-            if mode != ScalarReferenceMutability::Shared { continue; }
             let Some(PlainNameIdentity::Lexical(binding)) = caller.sites.prepared_plain_name(source) else { continue; };
-            rows.entry((region.span, declaration)).and_modify(|found| *found = None).or_insert(Some(binding));
+            rows.entry((region.span, declaration)).and_modify(|found| *found = None).or_insert(Some((binding, mode)));
         }
     }
     rows
@@ -6953,7 +6953,10 @@ fn validate_checked_receiver_uses<'a, 'b>(
     let mut uses = BTreeSet::new();
     let mut loaded_outputs = BTreeSet::new();
     let mut aliases = HashSet::new();
+    let mut moved_holders = HashSet::new();
     let mut alias_binds = HashSet::new();
+    let is_exclusive_holder = |actual: &ReferenceBindingId, moved: &HashSet<&ReferenceBindingId>|
+        mode == ScalarReferenceMutability::Mutable && (actual == binding || moved.contains(actual));
     for point in points {
         if point.id == call || point.id == bind { continue; }
         let Some(actual_origins) = point.possible_origins.as_ref().filter(|actual| !actual.is_disjoint(origins))
@@ -6971,7 +6974,7 @@ fn validate_checked_receiver_uses<'a, 'b>(
                 || !actual_origins.iter().all(|id| caller.cfg.facts.get(id.0).and_then(projected_shared_child_parent)
                     .is_some_and(|(parent, _, _)| parent == call)) { return None; }
             let read = caller.cfg.points.get(pointer_point.0)?;
-            if !matches!(&read.kind, CfgPointKind::Read { binding: actual } if actual == binding)
+            if !matches!(&read.kind, CfgPointKind::Read { binding: actual } if is_exclusive_holder(actual, &moved_holders))
                 || read.successors.as_slice() != [point.id] || read.scope != point.scope { return None; }
             let [next] = point.successors.as_slice() else { return None; };
             let next = caller.cfg.points.get(next.0)?;
@@ -7017,8 +7020,7 @@ fn validate_checked_receiver_uses<'a, 'b>(
         }
         if let CfgPointKind::AssignThrough { place: ScalarPlace::Dereference { .. }, pointer_point, rhs_point, .. } = &point.kind {
             let read = caller.cfg.points.get(pointer_point.0)?;
-            if mode != ScalarReferenceMutability::Mutable
-                || !matches!(&read.kind, CfgPointKind::Read { binding: actual } if actual == binding)
+            if !matches!(&read.kind, CfgPointKind::Read { binding: actual } if is_exclusive_holder(actual, &moved_holders))
                 || read.successors.as_slice() != [point.id]
                 || caller.cfg.points.get(rhs_point.0)?.possible_origins.as_ref().is_some_and(|origins| !origins.is_empty())
             { return None; }
@@ -7028,17 +7030,31 @@ fn validate_checked_receiver_uses<'a, 'b>(
         if actual != binding && !aliases.contains(actual) { return None; }
         let [next] = point.successors.as_slice() else { return None; };
         let next = caller.cfg.points.get(next.0)?;
-        if let CfgPointKind::Bind { binding: alias } = &next.kind {
-            let rows = alias_rows?.get_or_init(|| exact_receiver_alias_rows(caller));
-            if (mode == ScalarReferenceMutability::Mutable && actual == binding) || alias.kind != ReferenceBindingKind::Declared
-                || alias.source != binding.source || alias.function_span != binding.function_span
-                || alias.block_span.start < binding.block_span.start || alias.block_span.end > binding.block_span.end
-                || next.possible_origins.as_ref() != Some(actual_origins)
-                || rows.get(&(alias.block_span, alias.declaration_span)).copied().flatten() != Some(actual)
-                || !aliases.insert(alias) || !alias_binds.insert(next.id)
+        let move_destination = if let CfgPointKind::Move { place, ty, owner } = &next.kind {
+            if !is_exclusive_holder(actual, &moved_holders) || place.binding != *actual || owner != actual
+                || !place.projections.is_empty() || next.scope != point.scope
+                || !matches!(ty, ScalarType::CheckedReference { inner, mutability: ScalarReferenceMutability::Mutable } if ordinary_value(inner))
+                || !actual_origins.is_subset(originals)
             { return None; }
+            let [destination] = next.successors.as_slice() else { return None; };
+            Some(caller.cfg.points.get(destination.0)?)
+        } else { None };
+        let alias_point = move_destination.unwrap_or(next);
+        if let CfgPointKind::Bind { binding: alias } = &alias_point.kind {
+            let rows = alias_rows?.get_or_init(|| exact_receiver_alias_rows(caller));
+            let expected_mode = if move_destination.is_some() { ScalarReferenceMutability::Mutable } else { ScalarReferenceMutability::Shared };
+            if move_destination.is_none() && is_exclusive_holder(actual, &moved_holders)
+                || alias.kind != ReferenceBindingKind::Declared || alias.source != binding.source
+                || alias.function_span != binding.function_span
+                || alias.block_span.start < binding.block_span.start || alias.block_span.end > binding.block_span.end
+                || alias_point.scope != point.scope || alias_point.possible_origins.as_ref() != Some(actual_origins)
+                || rows.get(&(alias.block_span, alias.declaration_span)).copied().flatten() != Some((actual, expected_mode))
+                || !aliases.insert(alias) || !alias_binds.insert(alias_point.id)
+            { return None; }
+            if move_destination.is_some() { moved_holders.insert(alias); }
             continue;
         }
+        if move_destination.is_some() { return None; }
         if matches!(&next.kind, CfgPointKind::ReadPlace { pointer_point: Some(pointer), reads_origin: false, .. } if *pointer == point.id)
             || mode == ScalarReferenceMutability::Mutable
                 && (matches!(&next.kind, CfgPointKind::AssignThrough { pointer_point, .. } if *pointer_point == point.id)
@@ -9736,9 +9752,8 @@ fn closed_aggregates<'a>(
                                                 .and_then(|call| caller.cfg.points.get(call.0))
                                                 .is_some_and(|point| point.possible_origins.is_some())))).as_ref()
                                 } else { None };
-                                let aliases = (mode == ScalarReferenceMutability::Shared)
-                                    .then(|| receiver_aliases.entry(site.body).or_insert_with(std::cell::OnceCell::new));
-                                exact_checked_projected_receiver_uses(&caller, site.occurrence, point, index, aliases.as_deref(), true, mode)
+                                let aliases = receiver_aliases.entry(site.body).or_insert_with(std::cell::OnceCell::new);
+                                exact_checked_projected_receiver_uses(&caller, site.occurrence, point, index, Some(aliases), true, mode)
                                     .map(|(position, _)| ProjectedCheckedUse::Binding(position))
                                     .or_else(|| checked_projected_result_discard(&caller, site.occurrence, point, index, mode)
                                         .map(ProjectedCheckedUse::Discard))
