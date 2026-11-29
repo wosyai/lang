@@ -6,12 +6,7 @@ See the [installation requirements by workflow](installation.md).
 
 ## Create a project
 
-On Linux:
-
-```sh
-mkdir my_app && cd my_app
-wosy init
-```
+Create an empty directory named `my_app`, enter it, and run `wosy init`. On Windows, use PowerShell; on Linux or macOS, use your shell. See [host requirements](cli.md#wosy-init).
 
 Use `--profile wasm` on both build and run for WASI Preview 1.
 
@@ -41,7 +36,7 @@ To verify proofs or checker directives, see [`wosy check`](cli.md#wosy-check).
 
 ## Example
 
-Reads one line from stdin, parses it as `u64`, and prints `even`, `odd`, or `invalid`:
+Use this in a project where `std` is already available. Reads one line from stdin, parses it as `u64`, and prints `even`, `odd`, or `invalid`:
 
 ```wosy
 %%start

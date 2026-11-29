@@ -215,7 +215,7 @@ impl GitDirectory {
         Ok((Self { windows_stage: Some(lease.clone()), ..dir }, lease))
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn entry_names(
         &self,
     ) -> io::Result<impl Iterator<Item = io::Result<std::ffi::OsString>>> {
@@ -225,6 +225,29 @@ impl GitDirectory {
     pub(super) fn mkdir(&self, name: &Path) -> io::Result<()> {
         one_component(name)?;
         platform::mkdir(&self.file, name, 0o777)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn create_private_file(&self, name: &Path) -> io::Result<File> {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::ffi::OsStrExt;
+        one_component(name)?;
+        let name = CString::new(name.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
+        // SAFETY: the held directory and C basename are live; an initial file
+        // must be created exclusively, never reopened or followed.
+        // Darwin mode_t is u16 and is promoted to C int for openat varargs.
+        let mode = 0o666 as libc::c_int;
+        let fd = unsafe {
+            libc::openat(self.file.as_raw_fd(), name.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                mode)
+        };
+        if fd < 0 { Err(io::Error::last_os_error()) } else {
+            // SAFETY: openat created a fresh descriptor that we own.
+            Ok(unsafe { File::from_raw_fd(fd) })
+        }
     }
 
     pub(super) fn mkdir_private(&self, name: &Path) -> io::Result<()> {
@@ -464,7 +487,11 @@ mod platform {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+#[path = "anchored_darwin.rs"]
+mod platform;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod platform {
     use super::*;
     fn unsupported<T>() -> io::Result<T> {

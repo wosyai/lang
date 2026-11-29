@@ -20,18 +20,22 @@ Invoke-WebRequest -UseBasicParsing https://raw.githubusercontent.com/wosyai/lang
 
 Default: `%LOCALAPPDATA%\Wosy\bin\wosy.exe`. Add that `bin` directory to your user `PATH` if needed. Pass a release tag as `sh install.sh vX.Y.Z` or `.\install.ps1 -Version vX.Y.Z` to pin the download.
 
+If the Windows executable reports a missing MSVC runtime DLL, install the [Microsoft Visual C++ v14 Redistributable for x64](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist/). The Wosy installer does not install the runtime.
+
 ## Additional tools
 
 | Task | Install only if needed |
 | --- | --- |
-| Parse or check without Git dependencies | Nothing else |
-| Fetch or sync Git dependencies | Git |
+| Parse or check without Git dependencies | No compiler toolchain beyond Wosy and its host runtime |
+| Fetch or sync Git dependencies | Git on a supported host; see [Git dependencies by host](cli.md#git-dependencies-by-host) |
 | Build native programs | Clang, system linker and development SDK |
 | Build WASM | Clang and `wasm-ld` |
 | Run WASI locally | Wasmtime |
 | Build Wosy itself from source | Rust and LLVM 18.1 development libraries |
 
-On Ubuntu 24.04, install native tools with `sudo apt install clang build-essential`. Add `git` for Git dependencies or `lld` for `wasm-ld`. On macOS, `xcode-select --install` installs the system Clang, linker, SDK and Git. For Windows, use LLVM Clang and the Visual Studio C++ Build Tools with a Windows SDK. Windows and macOS are not yet validated. Python is not required by the default Linux scaffold.
+On Ubuntu 24.04, install native tools with `sudo apt install clang build-essential`; add `git` or `lld` only if needed. On macOS, use `xcode-select --install` for Clang, the linker, and SDK. On Windows, use LLVM Clang and Visual Studio C++ Build Tools with a Windows SDK.
+
+The Windows x64 and macOS arm64 candidates passed offline installation and a native `init` ├ö├Ñ├å `build` ├ö├Ñ├å `run` smoke. Their generated scripts use PowerShell and `sh`, respectively, without Python. These checks do not qualify WASM or publish a release.
 
 ## Release assets
 
