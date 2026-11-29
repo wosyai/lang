@@ -745,6 +745,7 @@ impl<'a> ProjectedExtents<'a> {
         let mut indexed_plain_releases = BTreeMap::new();
         let mut call_points = BTreeSet::new();
         let mut by_owner = BTreeMap::new();
+        let mut owner_start = BTreeMap::new();
         for (owner, (call, occurrence, ty)) in &self.facts.indexed_tree_call_receivers {
             let shape = *selected.get(&occurrence.0)?;
             if self.cfg.primary_call_point(*occurrence) != Some(*call)
@@ -757,6 +758,7 @@ impl<'a> ProjectedExtents<'a> {
                 || self.initialized.get(bind).copied().flatten() != Some(*call)
                 || !call_points.insert(*call) || by_owner.insert(owner, occurrence.0).is_some()
             { return None; }
+            owner_start.insert(owner, *bind);
             let mut input = super::projected_tree::IndexedTreeInput { owner: owner.clone(), call: *call, shape: shape.clone() };
             let formal_rows = std::mem::take(&mut input.shape.formal_rows);
             let mut remapped_rows = BTreeMap::new();
@@ -801,6 +803,39 @@ impl<'a> ProjectedExtents<'a> {
             received_trees.insert(occurrence.0, input);
         }
         if received_trees.is_empty() || received_trees.len() != selected.len() { return None; }
+        let positions: BTreeMap<_, _> = self.facts.definitions.iter().filter_map(|(&(block, item, lane), definition)|
+            match *definition {
+                BindingDefinition::Initialized { bind, value } => Some((bind, (block.0, item, lane, value))),
+                _ => None,
+            }).collect();
+        let mut events = HashMap::new();
+        let mut indexed_move_roots = BTreeMap::new();
+        let mut owner_end = BTreeMap::new();
+        let mut moved = BTreeSet::new();
+        let mut transfer_reads = BTreeSet::new();
+        let mut candidates: Vec<_> = self.facts.indexed_owner_moves.iter().collect();
+        candidates.sort_unstable_by_key(|(_, receipt)| receipt.moved);
+        for (destination, receipt) in candidates {
+            let Some(&occurrence) = by_owner.get(&receipt.source) else { continue; };
+            let input = received_trees.get(&occurrence)?;
+            let &(block, item, lane, value) = positions.get(&receipt.bind)?;
+            if input.owner != receipt.root || input.shape.root_element != receipt.element || lane != 0
+                || value != receipt.value || *owner_start.get(&receipt.source)? >= receipt.value
+                || self.facts.evaluations.get(&receipt.rhs) != Some(&receipt.value)
+                || point_of_exact_move(self.cfg, receipt.value) != Some(receipt.moved)
+                || owner_end.insert(&receipt.source, receipt.moved).is_some()
+                || by_owner.insert(destination, occurrence).is_some()
+                || owner_start.insert(destination, receipt.bind).is_some()
+                || !moved.insert(receipt.moved) || !transfer_reads.insert(receipt.value)
+                || indexed_plain_releases.remove(&receipt.source).is_none()
+                || indexed_plain_releases.insert(destination.clone(), receipt.element.clone()).is_some()
+                || indexed_move_roots.insert(destination.clone(), receipt.root.clone()).is_some()
+                || events.insert((block, item, lane), vec![EmittableProjectedBindingEvent {
+                    owner: destination.clone(), element: receipt.element.clone(),
+                    kind: EmittableProjectedBinding::IndexedMove { source: receipt.source.clone(), rhs: receipt.rhs.0 },
+                }]).is_some()
+            { return None; }
+        }
         let mut routes = BTreeMap::new();
         for (&occurrence, input) in &received_trees {
             let mut paths = BTreeMap::new();
@@ -826,6 +861,9 @@ impl<'a> ProjectedExtents<'a> {
         // subtree does not overlap or neither loan is exclusive.
         for (&issue, region) in &loans.region {
             let loan = loans.borrows.get(loans.issuances.get(&issue)?)?;
+            if *owner_start.get(&loan.owner)? >= issue
+                || owner_end.get(&loan.owner).is_some_and(|moved| region.last().is_some_and(|last| last >= moved))
+            { return None; }
             for &point in region {
                 if point == issue { continue; }
                 let Some(other) = loans.issuances.get(&point).and_then(|address| loans.borrows.get(address))
@@ -845,10 +883,11 @@ impl<'a> ProjectedExtents<'a> {
             K::Borrow { .. } => !loans.issuances.contains_key(&point.id),
             K::ReadPlace { candidates, .. } => !candidates.is_empty() && !read_points.contains(&point.id),
             K::AssignThrough { .. } => !writes.contains(&point.id),
-            K::Assign { .. } | K::Move { .. } | K::MoveThrough { .. }
+            K::Move { .. } => !moved.contains(&point.id),
+            K::Assign { .. } | K::MoveThrough { .. }
             | K::DeferredMove { .. } | K::DeferredMoveThrough { .. } | K::DeferredArrayElement { .. }
             | K::Release { .. } | K::Invalidate { .. } | K::ReborrowThrough { .. } => true,
-            K::Read { binding } => by_owner.contains_key(binding),
+            K::Read { binding } => by_owner.contains_key(binding) && !transfer_reads.contains(&point.id),
             K::ReturnOutput { checked, .. } => *checked,
             K::Evaluate(ScalarExpression::RawAddress { .. } | ScalarExpression::GeneratedArray { .. }
                 | ScalarExpression::IndexedInvoke { .. } | ScalarExpression::AnonymousCallable { .. }) => true,
@@ -857,7 +896,8 @@ impl<'a> ProjectedExtents<'a> {
         let leaving = self.facts.scope_exit_bindings.as_ref()?;
         if by_owner.keys().any(|owner| !leaving.values().any(|bindings| bindings.contains(*owner))) { return None; }
         Some(ClosedProjectedOwner {
-            received_trees, conditional_children, indexed_plain_releases, indexed_borrows: loans.borrows, indexed_accesses: loans.reads,
+            bindings: events, received_trees, conditional_children, indexed_move_roots, indexed_plain_releases,
+            indexed_borrows: loans.borrows, indexed_accesses: loans.reads,
             ..Default::default()
         })
     }

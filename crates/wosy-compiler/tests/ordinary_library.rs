@@ -4547,6 +4547,19 @@ fn received_indexed_tree_allows_exclusive_mutation_of_an_independent_owned_child
     verify_entire_indexed_tree_result(&sequential, "-sequential");
 }
 
+#[test]
+fn received_indexed_tree_keeps_original_descendants_across_lexical_moves() {
+    let source_text = include_str!("fixtures/projected-owner-returned-indexed-tree.w")
+        .replace("incoming[0].tips", "final_owner[0].tips")
+        .replace("    *(u64[]) first", r#"    *(u64[]) prior_view = &incoming[0].tips[0].payload;
+    u64 prior = (*prior_view)[index];
+    Branch[] relayed = incoming;
+    Branch[] final_owner = relayed;
+    *(u64[]) first"#)
+        .replace("(*first)[index] + (*second)[0]", "(*first)[index] + (*second)[0] + prior");
+    verify_entire_indexed_tree_result(&source_text, "-move");
+}
+
 fn verify_entire_indexed_tree_result(source_text: &str, qualifier: &str) {
     let src = source("projected_indexed_tree_return", "src/main.w");
     for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
@@ -4605,6 +4618,7 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %index) {{
                 "-exclusive" => source_text.replace("tips[1].payload", "tips[0].payload"),
                 "-sequential" => source_text.replace("    u64 prior = (*prior_view)[index];\n", "")
                     .replace("+ prior", "+ (*prior_view)[index]"),
+                "-move" => source_text.replacen("first = &final_owner", "first = &incoming", 1),
                 _ => source_text.replace("tips[1].payload", "tips[2].payload"),
             },
             source_text.replace(" _build ", " exported_build ").replace("_build(", "exported_build("),
