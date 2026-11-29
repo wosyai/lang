@@ -6135,7 +6135,11 @@ fn writable_path_type_in_module(
             match base_type {
                 ScalarType::RuntimeArray { ref element, .. } if matches!(base.as_ref(), ScalarPlace::Dereference { .. })
                     && !inference.allows_private_runtime_write_candidate(base.as_ref())
-                    && !inference.nominates_local_runtime_write(base, index, &index_type, element, scope) => {
+                    && !inference.nominates_local_runtime_write(base, index, &index_type, element,
+                        matches!(element.as_ref(), ScalarType::Struct(id) if modules.iter()
+                            .find(|candidate| candidate.source == &id.source)
+                            .and_then(|owner| owner.structs.iter().find(|row| row.id == *id))
+                            .is_some_and(|row| row.copy_policy == CopyPolicy::Copy)), scope) => {
                     diagnostics.push(module_diagnostic(module, "B0003",
                         "checked runtime array write requires the extent of the dereferenced backing", *span));
                     ScalarType::Error

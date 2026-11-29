@@ -4826,15 +4826,28 @@ u64(u64,u64) observe_exclusive = fn(count,index) {
             assert!(!output.contains("call void @__wosy_core_free("), "{output}");
         }
 
-        let unsupported = fixture.replace("&tree[0].tips[0].payload", "&tree[0].tips[1].payload");
-        let result = match prepare_scalar_project_with_access(
-            vec![(declarations(&src, &unsupported), Vec::new())], vec![src.clone()],
-            ScalarPreparationInputs { target_layout }, Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
-        ) {
-            Ok(prepared) => analyze_scalar_build(&prepared).diagnostics().to_vec(),
-            Err(failure) => failure.diagnostics.clone(),
-        };
-        assert!(!result.is_empty(), "{target_layout:?} let the common callee read a child absent in a real input");
+        let absence = fixture.replace("&tree[0].tips[0].payload", "&tree[0].tips[1].payload");
+        let repeat = fixture.replace(r#"    if (index == 0) {
+        _read(owner,index)
+    } else {
+        _read(owner,index) + 2
+    }"#, r#"    u64 result = if (index == 0) {
+        _read(owner,index)
+    } else {
+        _read(owner,index) + 2
+    };
+    result + _read(owner,index)"#);
+        for (label, invalid) in [("read a child absent in a real input", absence),
+            ("consume the root again after either exclusive handoff", repeat)] {
+            let result = match prepare_scalar_project_with_access(
+                vec![(declarations(&src, &invalid), Vec::new())], vec![src.clone()],
+                ScalarPreparationInputs { target_layout }, Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+            ) {
+                Ok(prepared) => analyze_scalar_build(&prepared).diagnostics().to_vec(),
+                Err(failure) => failure.diagnostics.clone(),
+            };
+            assert!(!result.is_empty(), "{target_layout:?} let the common callee {label}");
+        }
 
         if let Some(path) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
             let layout = if target_layout == ScalarTargetLayout::NATIVE64 { "native64" } else { "wasm32" };
@@ -5450,8 +5463,32 @@ fn indexed_tree_local_nominal_rows_keep_exact_scalar_fields_through_handoff() {
         .replace("u64[] selected = [factory; count];", "Sample[count] selected;\n    selected[count-1].value = 41;")
         .replace("u64[] sibling = [factory; sibling_count];", "Sample[sibling_count] sibling;\n    u64 prior = selected[count-1].value;\n    sibling[0].other = prior+1;")
         .replace("*(u64[])", "*(Sample[])")
-        .replace("(*first)[index] + (*second)[0]", "(*first)[index].value + (*second)[0].other");
+        .replace("(*first)[index] + (*second)[0]",
+            "*(Sample[]) alias = first;\n    (*alias)[index].value + (*second)[0].other");
     verify_entire_indexed_tree_result(&fixture, "-local-row-fields");
+    let mutable = fixture.replace("*(Sample[]) first = &incoming", "*!(Sample[]) first = &!incoming")
+        .replace("*(Sample[]) alias = first;\n    (*alias)[index].value",
+            "(*first)[index].value = 59;\n    (*first)[index].value");
+    verify_entire_indexed_tree_result(&mutable, "-local-row-fields-mutable");
+    let overlapping = mutable.replace("    *!(Sample[]) first", r#"    *(Sample[]) shared = &incoming[0].tips[0].payload;
+    *!(Sample[]) first"#)
+        .replace("+ (*second)[0].other", "+ (*second)[0].other + (*shared)[index].value");
+    let stale = fixture.replace("    (*alias)[index].value",
+        "    unsafe { core.free(&incoming[0].tips[0].payload); };\n    (*alias)[index].value");
+    let src = source("projected_copy_row_alias_after_release", "src/main.w");
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        for (reason, invalid) in [("a copied row loan after owner retirement", &stale),
+            ("overlapping shared and exclusive Copy-row loans", &overlapping)] {
+            let diagnostics = match prepare_scalar_project_with_access(
+                vec![(declarations(&src, invalid), Vec::new())], vec![src.clone()],
+                ScalarPreparationInputs { target_layout }, Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+            ) {
+                Ok(prepared) => analyze_scalar_build(&prepared).diagnostics().to_vec(),
+                Err(failure) => failure.diagnostics.clone(),
+            };
+            assert!(!diagnostics.is_empty(), "{target_layout:?} accepted {reason}");
+        }
+    }
 }
 
 #[test]

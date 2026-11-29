@@ -4212,10 +4212,11 @@ impl<'a> ReferenceFlowBuilder<'a> {
     }
 
     fn indexed_owner_read_handle(&self, handle: &ReferenceBindingId) -> bool {
-        self.capture_projected_owners && self.proof_points.indexed_owner_borrows.keys().any(|issue| {
-            let [bind] = self.cfg.points[issue.0].successors.as_slice() else { return false; };
-            matches!(&self.cfg.points[bind.0].kind, CfgPointKind::Bind { binding } if binding == handle)
-        })
+        // A local name can copy this shared loan, but it cannot create
+        // the original receipt. The CFG proof validates each copy and use.
+        self.capture_projected_owners && self.origins.get(handle).is_some_and(|origins|
+            origins.len() == 1 && origins.first().is_some_and(|origin|
+                self.proof_points.indexed_owner_origins.contains(origin)))
     }
 
     fn record_indexed_owner_access(
@@ -4232,9 +4233,10 @@ impl<'a> ReferenceFlowBuilder<'a> {
             || self.call_sites.structure.checked_types.expressions.get(&selector) != Some(&ScalarType::U64)
             || !self.call_sites.structure.checked_types.places.get(&field.as_ref()
                 .map_or(access, |(leaf, _)| OccurrenceOrdinal(*leaf))).is_some_and(aggregate::ordinary_value)
-            || field.as_ref().is_some_and(|(_, field)| write ||
+            || field.as_ref().is_some_and(|(_, field)|
                 !matches!(self.call_sites.structure.checked_types.places.get(&access),
-                    Some(ScalarType::Struct(actual)) if actual == &field.structure))
+                    Some(ScalarType::Struct(actual)) if actual == &field.structure)
+                || !self.structs.iter().any(|row| row.id == field.structure && row.copy_policy == CopyPolicy::Copy))
         { return false; }
         // Candidate only: the terminated-flow solver later proves actual
         // reaching loan, custody, liveness and all uses of this handle.
@@ -4562,8 +4564,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
             if let ScalarType::RuntimeArray { element, .. } = inner.as_ref() {
                 let eligible = (|| {
                     let CheckedReadSource::Place(access) = source else { return None };
-                    if *mutability == ScalarReferenceMutability::Mutable {
-                        if projected.is_none() && prepared && aggregate::ordinary_value(element)
+                    if *mutability == ScalarReferenceMutability::Mutable && projected.is_none() {
+                        if prepared && aggregate::ordinary_value(element)
                             && self.local_runtime_exclusive_place(place, access).is_some()
                         {
                             runtime_exclusive_read = Some(access);
@@ -4571,7 +4573,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         }
                         return None;
                     }
-                    if !prepared || *mutability != ScalarReferenceMutability::Shared { return None; }
+                    if !prepared || (*mutability != ScalarReferenceMutability::Shared && projected.is_none()) { return None; }
                     let ScalarPlace::Dereference { pointer, .. } = base.as_ref() else { return None; };
                     let field = if let Some((_, field)) = projected {
                         let ScalarType::Struct(id) = element.as_ref() else { return None; };
@@ -4596,7 +4598,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     match self.call_sites.prepared_plain_name(pointer)? {
                         PlainNameIdentity::Lexical(handle) => {
                             if field.is_some() && !self.indexed_owner_read_handle(handle) && (
-                                self.call_sites.boundary.parameters.first().is_none_or(|slot| slot.span != handle.declaration_span)
+                                *mutability != ScalarReferenceMutability::Shared
+                                || self.call_sites.boundary.parameters.first().is_none_or(|slot| slot.span != handle.declaration_span)
                                 || !matches!(self.call_sites.boundary.parameters.as_slice(), [_, selector] if selector.ty == ScalarType::U64)
                                 || !matches!(self.call_sites.boundary.results.as_slice(), [output] if aggregate::ordinary_value(&output.ty)))
                             { None }
@@ -7805,12 +7808,24 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 if runtime_writer {
                     let ordinary_store = capture.is_none()
                         && assignment.targets.len() == 1 && assignment.values.len() == 1 && position == 0;
-                    let local = !field_store && ordinary_store && block.terminated_items.get(item_index) == Some(&true)
-                        && group.projected_outputs().len() == 0
+                    let frozen_store = ordinary_store && block.terminated_items.get(item_index) == Some(&true)
+                        && group.projected_outputs().len() == 0;
+                    let local = !field_store && frozen_store
                         && self.local_runtime_exclusive_place(&target.place, slot.destination).is_some();
+                    let projected_local = (field_store && frozen_store && matches!(&self.cfg.points[pointer_point.0].kind,
+                        CfgPointKind::Read { binding } if self.indexed_owner_read_handle(binding))).then(|| {
+                        let canonical = self.proof_place(&target.place, slot.destination);
+                        let ScalarPlace::Field { field: ScalarFieldReference::Resolved(field), .. } = canonical.as_ref()
+                            else { return None; };
+                        let prefix = self.place_ordinal(OccurrenceParent::Place(slot.destination), OccurrenceEdge::PlaceBase);
+                        Some((prefix, (slot.destination.0, field.clone())))
+                    }).flatten();
                     if let Some(site) = local.then(|| self.local_runtime_exclusive_site(pointer_point, slot.destination)).flatten() {
                         self.cfg.runtime_array_exclusive_sites.insert(install, site);
-                    } else if local && self.record_indexed_owner_access(install, pointer_point, slot.destination, true, None) {
+                    } else if (local && self.record_indexed_owner_access(install, pointer_point, slot.destination, true, None))
+                        || projected_local.is_some_and(|(prefix, field)|
+                            self.record_indexed_owner_access(install, pointer_point, prefix, true, Some(field)))
+                    {
                         // Candidate for the full indexed loan proof; an
                         // unsealed occurrence is rejected before lowering.
                     } else if let Some((prefix, field)) = (self.capture_private_runtime_reads && ordinary_store

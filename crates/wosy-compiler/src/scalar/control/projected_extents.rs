@@ -1638,10 +1638,13 @@ impl<'a> ProjectedExtents<'a> {
             if possible.len() != 1 || (read.write && receipt.mode != crate::scalar::ScalarReferenceMutability::Mutable)
                 || handles.get(handle) != Some(&issue)
                 || self.facts.evaluations.get(&read.handle) != Some(&pointer)
-                || read.field.as_ref().is_some_and(|(_, field)| read.write ||
+                || read.field.as_ref().is_some_and(|(_, field)|
                     !matches!(&receipt.element, ScalarType::Struct(row) if row == &field.structure)
                     || !matches!(&candidate.kind, K::ReadPlace { place: crate::ScalarPlace::Field {
-                        field: crate::scalar::ScalarFieldReference::Resolved(actual), .. }, .. } if actual == field))
+                        field: crate::scalar::ScalarFieldReference::Resolved(actual), .. }, .. }
+                        | K::AssignThrough { place: crate::ScalarPlace::Field {
+                            field: crate::scalar::ScalarFieldReference::Resolved(actual), .. }, .. }
+                        if actual == field))
                 || !used_holders.insert(pointer)
                 || loans.uses.insert(point, issue).is_some()
                 || loans.reads.insert(read.access.0, EmittableIndexedOwnerAccess {

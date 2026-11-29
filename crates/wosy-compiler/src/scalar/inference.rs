@@ -571,10 +571,11 @@ impl<'a> ScalarInferenceBuilder<'a> {
     // and a solved unchanged extent receipt on every incoming edge.
     pub(super) fn nominates_local_runtime_write(
         &self, base: &ScalarPlace, index: &ScalarExpression, index_ty: &ScalarType,
-        element: &ScalarType, scope: &BTreeMap<String, ScalarType>,
+        element: &ScalarType, copy_row: bool, scope: &BTreeMap<String, ScalarType>,
     ) -> bool {
         if !self.nominate_local_runtime_write || self.suppress_checked_occurrences
-            || *index_ty != ScalarType::U64 || !super::reference::aggregate::ordinary_value(element)
+            || *index_ty != ScalarType::U64
+            || !(copy_row && matches!(element, ScalarType::Struct(_)) || super::reference::aggregate::ordinary_value(element))
         { return false; }
         let ScalarPlace::Dereference { pointer, .. } = base else { return false; };
         let ScalarExpression::Name { name, .. } = pointer.as_ref() else { return false; };
