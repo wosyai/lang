@@ -43995,6 +43995,7 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
         let ix=engine.lines().find(|line|line.starts_with("u64(i32) ix =")).unwrap();
         let append=piece("unit(f32,f32) nav_add","bool(f32,f32,f32,f32,f32,f32,f32,bool,i32) nav_curve");
         let trace=piece("bool(i32,bool) nav_trace","i32(f32,f32,i32) nav_find_goal");
+        let choose=piece("i32(i32,i32,f32) nav_lowest","unit(i32,i32,bool) nav_relax");
         let phone=piece("f32 phone_x = 3.80;","f32 phone_z = -1.60;").to_owned()+"f32 phone_z = -1.60;";
         let authored=engine.lines().find(|line|line.contains("Ferry initial street route must end at the phone objective")).unwrap();
         let output=&authored[authored.find("{.stdout").unwrap()..];
@@ -44021,7 +44022,7 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
                 // result. The endpoint claim has the same authored output
                 // and compares the actual last coordinates to the objective.
                 let code=format!(r#"%%start
-                  {globals}{access}{ix}{selected_append}{phone}
+                  {globals}{access}{ix}{selected_append}{phone}{choose}
                   bool(i32,i32,bool) nav_junction=fn(before,after,draw){{
                     core.system_panic(); draw && before==after
                   }};
@@ -44050,6 +44051,8 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
                 let cell=|name:&str,i:&[u64]| Cell{declaration:decl(name),indices:i.into()};
                 let edge=root.structs.iter().find(|ty|ty.name=="NavEdgeState").unwrap();
                 let next=edge.fields.iter().position(|f|f.name=="next").unwrap();
+                let closed=edge.fields.iter().position(|f|f.name=="closed").unwrap();
+                let cost=edge.fields.iter().position(|f|f.name=="cost").unwrap();
                 let row=|first:Option<i32>| {
                     let mut state=ProjectedStorage::default();
                     for name in ["nav_nodes","nav_links","nav_edge","nav_points"] {
@@ -44098,6 +44101,24 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
                 };
                 if variant!="no_progress" {
                     let mut state=row(Some(84));
+                    let number=|x:f32| ObservedExactValue::F32(ExactF32(x.to_bits()));
+                    let far=1_000_000.0f32;
+                    let mut ranked=state.clone();
+                    ranked.observe_scalar(decl("nav_edges"),&ScalarType::I32,&136.into());
+                    for link in 0..136 {
+                        ranked.overwrite_integer_field(ObservedNominalCell {cell:cell("nav_edge",&[link]),
+                            structure:edge.id.clone(),field:closed},ScalarType::I32,0).unwrap();
+                        ranked.overwrite_observed_field(super::super::checker_flow::FloatFieldCell { declaration:decl("nav_edge"),
+                            indices:Some(link).into(),structure:edge.id.clone(),field:cost },
+                            ExactF32((if link==82 {40.0f32} else if link==84 {20.0} else {far}).to_bits())).unwrap();
+                    }
+                    for (expected,close) in [(84,84),(82,82),(-1,82)] {
+                        let (result,stop)=run("nav_lowest",&mut ranked,vec![int(0),int(-1),number(far)]);
+                        assert!(stop.is_none());
+                        assert_eq!(result.and_then(|(value,_,_,_)|value),Some(int(expected)));
+                        ranked.overwrite_integer_field(ObservedNominalCell {cell:cell("nav_edge",&[close]),
+                            structure:edge.id.clone(),field:closed},ScalarType::I32,1).unwrap();
+                    }
                     let (result,stop)=run("nav_trace",&mut state,vec![int(82),bool_value(false)]);
                     assert!(stop.is_none());
                     let Some((Some(result),_,_,_))=result else { panic!("actual walking route returns a result"); };
