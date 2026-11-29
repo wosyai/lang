@@ -1255,11 +1255,20 @@ impl<'a> ProjectedExtents<'a> {
                 }).is_some()
             { return None; }
         }
-        if let Some(handoff) = &mut tree_handoff {
+        if let Some(handoff) = tree_handoff.as_mut().filter(|_| !child_events.is_empty()) {
+            // Child retirement already requires a forward authored graph.
+            // Compute the exact reverse cone once, not a new walk per slot.
+            let entry = handoff.point.0;
+            let mut reaches_handoff = vec![false; entry.checked_add(1)?];
+            reaches_handoff[entry] = true;
+            for point in self.cfg.points.get(..entry)?.iter().rev() {
+                reaches_handoff[point.id.0] = point.successors.iter().any(|next|
+                    reaches_handoff.get(next.0).copied().unwrap_or(false));
+            }
             for lane in handoff.lanes.values_mut() {
                 let key = IndexedTreeInputKey::Call(lane.receipt);
                 for (&(_, slot), addresses) in child_events.range((key, 0)..=(key, usize::MAX)) {
-                    if addresses.iter().any(|&address| has_reachable(address, handoff.point, &mut |next| next == handoff.point)) {
+                    if addresses.iter().any(|address| reaches_handoff.get(address.0) == Some(&true)) {
                         lane.retired.insert(slot);
                     }
                 }

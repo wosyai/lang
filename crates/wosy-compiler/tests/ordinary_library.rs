@@ -4656,7 +4656,7 @@ u64(u64,u64) observe = fn(count,index) {"#)
     _read(incoming,index)");
     let src = source("projected_indexed_tree_retired_handoff", "src/main.w");
     for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
-        for variant in ["mandatory", "conditional", "cohort"] {
+        for variant in ["mandatory", "conditional", "cohort", "subtree"] {
             let conditional = variant != "mandatory";
             let mut fixture = if conditional {
                 source_text.replace("    unsafe { core.free(&incoming[0].tips[1].payload); };",
@@ -4668,6 +4668,15 @@ u64(u64,u64) observe = fn(count,index) {"#)
     _read(incoming,index)
 };
 %%end"#);
+            }
+            if variant == "subtree" {
+                fixture = fixture.replace("    root[0].tips = leaves;", r#"    root[0].tips = leaves;
+    Leaf[count + 1] other;
+    u64 alternate_count = count + 4;
+    u64[] alternate = [factory; alternate_count];
+    other[0].payload = alternate;
+    root[1].tips = other;"#)
+                    .replace("core.free(&incoming[0].tips[1].payload)", "core.free(&incoming[1].tips)");
             }
             let prepare = |fixture| prepare_scalar_project_with_access(
                 vec![(declarations(&src, fixture), Vec::new())], vec![src.clone()],
@@ -4692,7 +4701,8 @@ u64(u64,u64) observe = fn(count,index) {"#)
             let caller_name = function_with_suffix(&module, "observe");
             let caller = module.get_function(&caller_name).unwrap().print_to_string().to_string();
             assert!(caller.contains("tree_handoff_liveness") && caller.contains("tree_handoff_retained_child"), "{caller}");
-            assert_eq!(caller.matches("call void @__wosy_core_free(").count(), 1, "{caller}");
+            assert_eq!(caller.matches("call void @__wosy_core_free(").count(),
+                if variant == "subtree" { 2 } else { 1 }, "{caller}");
             let clean = if variant == "cohort" {
                 let name = function_with_suffix(&module, "observe_clean");
                 let ir = module.get_function(&name).unwrap().print_to_string().to_string();
@@ -4720,7 +4730,9 @@ define i64 @wosy_checked_projected_observe_clean(i64 %count, i64 %index) {{
                 std::fs::write(std::path::Path::new(&path).join(format!("indexed-tree-retired-handoff-{variant}-{layout}.ll")),
                     format!("{llvm}{adapter}")).unwrap();
             }
-            let wrong = fixture.replace("first = &incoming[0].tips[0].payload", "first = &incoming[0].tips[1].payload");
+            let wrong = fixture.replace("first = &incoming[0].tips[0].payload",
+                if variant == "subtree" { "first = &incoming[1].tips[0].payload" }
+                else { "first = &incoming[0].tips[1].payload" });
             let invalid = prepare(&wrong);
             let checked = analyze_scalar_build(&invalid);
             assert!(checked.diagnostics().iter().any(|diagnostic| diagnostic.code == "B0003"),
