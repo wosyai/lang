@@ -227,7 +227,10 @@ impl<'ctx, 'plan> AggregateEmitter<'ctx, 'plan> {
                 .map(|value| value.into_pointer_value())).transpose()?;
         let mut projected_tree_inputs = BTreeMap::new();
         if let Some(tree) = plan.projected_tree.as_ref().filter(|tree| !tree.formal_trees.is_empty()) {
-            if definition.count_params() as usize != parameter_count + tree.formal_trees.len() {
+            let checked_result = usize::from(plan.projected_checked_return.is_some());
+            if definition.count_params() as usize != parameter_count + tree.formal_trees.len() + checked_result
+                || !plan.inputs.is_empty() || projected_tree_output.is_some()
+            {
                 return Err("indexed tree owning formals overlap another ABI".into());
             }
             for (offset, slot) in tree.formal_trees.keys().copied().enumerate() {
@@ -2066,6 +2069,10 @@ pub(super) fn emit_call<'ctx, 'module>(
     }
     if let Some(handoff) = aggregate.plan.projected_tree.as_ref().and_then(|tree| tree.tree_handoffs.get(&ordinal)).cloned()
     {
+        if aggregate.plan.projected_checked_receivers.contains_key(&ordinal) {
+            return emit_checked_backing_call(context, state, expression, arguments, project,
+                false, Some(ordinal), Some(&handoff)).map(Some);
+        }
         return super::projected_tree_transfer::emit_handoff(context, state, expression, arguments, project, &handoff).map(Some);
     }
     if aggregate.plan.projected_tree.as_ref().is_some_and(|tree| tree.received_trees.contains_key(&ordinal)) {
@@ -2077,7 +2084,7 @@ pub(super) fn emit_call<'ctx, 'module>(
     let forwards = aggregate.plan.checked_backing_wrapper == Some(ordinal);
     let projected = aggregate.plan.projected_checked_receivers.contains_key(&ordinal).then_some(ordinal);
     if forwards || projected.is_some() || aggregate.plan.checked_backing_consumer.is_some_and(|(_, call)| ordinal == call) {
-        return emit_checked_backing_call(context, state, expression, arguments, project, forwards, projected).map(Some);
+        return emit_checked_backing_call(context, state, expression, arguments, project, forwards, projected, None).map(Some);
     }
     if let Some(value) = try_emit_witnessed_ordinary_call(context, state, expression, arguments, project, ordinal)? {
         return Ok(Some(value));
@@ -2121,6 +2128,7 @@ fn emit_checked_backing_call<'ctx, 'module>(
     project: Option<(&ScalarModule, &[&ScalarModule])>,
     forwards: bool,
     projected: Option<usize>,
+    handoff: Option<&crate::scalar::control::projected_tree::IndexedTreeHandoff>,
 ) -> Result<EmitValue<'ctx>, String> {
     let symbol = state.direct_aggregate_symbol(expression, None)?;
     let function = *state.functions.get(symbol).ok_or_else(|| "missing checked backing definition".to_owned())?;
@@ -2128,8 +2136,20 @@ fn emit_checked_backing_call<'ctx, 'module>(
         return Err("missing checked backing signature".into());
     };
     let flags = state.dynamic_owner_outputs.get(symbol).ok_or_else(|| "missing checked backing owner outputs".to_owned())?;
-    if arguments.len() != parameters.len() || function.count_params() as usize != arguments.len() + flags.len() + 1 {
+    let tree_slots = handoff.map_or(0, |tree| tree.lanes.len());
+    if arguments.len() != parameters.len() || function.count_params() as usize != arguments.len() + flags.len() + tree_slots + 1 {
         return Err("invalid private checked backing call arity".into());
+    }
+    if let Some(tree) = handoff {
+        let nodes = state.body_call_nodes.ok_or("checked projected handoff lacks typed occurrences")?;
+        if forwards || projected.is_none() || !flags.is_empty() || function.get_linkage() != Linkage::Internal
+            || !matches!(outputs.outputs.as_slice(), [output] if matches!(output.ty,
+                ScalarType::CheckedReference { mutability: crate::scalar::ScalarReferenceMutability::Shared, .. }))
+            || tree.lanes.iter().any(|(&slot, lane)|
+                !matches!(parameters.get(slot), Some(ScalarType::RuntimeArray { element, .. })
+                    if element.as_ref() == &lane.input.shape.root_element)
+                || arguments.get(slot).and_then(|value| nodes.lexical_expression_binding(value)) != Some(&lane.owner))
+        { return Err("checked projected handoff changed its exact callable protocol".into()); }
     }
     let mut operands = Vec::new();
     for (argument, parameter) in arguments.iter().zip(parameters) {
@@ -2140,6 +2160,10 @@ fn emit_checked_backing_call<'ctx, 'module>(
         operands.push(BasicMetadataValueEnum::from(take_basic(value)?));
     }
     let owner_slots = super::expression::stage_checked_return_sidecars(context, state, flags, &mut operands)?;
+    if let Some(tree) = handoff {
+        operands.extend(super::projected_owner::take_tree_handoff(context, state, tree, &operands)?
+            .into_iter().map(BasicMetadataValueEnum::from));
+    }
     let pointer = context.ptr_type(AddressSpace::default());
     let slot = if forwards {
         state.aggregate.as_ref().and_then(|aggregate| aggregate.checked_backing_output)

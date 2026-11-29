@@ -977,6 +977,7 @@ impl<'a> ProjectedExtents<'a> {
         formals: &BTreeMap<usize, super::projected_tree::IndexedTreeShape>,
         root_block: usize, handoffs: &BTreeMap<usize, CfgPointId>,
         table_operations: &BTreeSet<usize>,
+        checked_output: Option<OccurrenceOrdinal>, checked_uses: &BTreeSet<CfgPointId>,
     ) -> Option<ClosedProjectedOwner> {
         use CfgPointKind as K;
         use super::projected_tree::{IndexedTreeHandoff, IndexedTreeHandoffLane, IndexedTreeInput, IndexedTreeInputKey, IndexedTreeInputOrigin};
@@ -1404,6 +1405,42 @@ impl<'a> ProjectedExtents<'a> {
         for event in self.facts.indexed_owner_root_releases.values() {
             presence_at(&mut indexed_root_releases.get_mut(&event.call.0)?.children, event.release);
         }
+        // The result is a checked loan of the exact surviving child. It
+        // transfers that child's physical allocation, never the incoming
+        // root, a sibling or the interior address used to access it.
+        let returning = if let Some(ordinal) = checked_output {
+            let (issue, output, source, field) = self.checked_returned_backing(ordinal)?;
+            let indexed = self.indexed_checked_result(issue)?;
+            if &indexed.backing.owner != source || &indexed.backing.field != field
+                || *owner_start.get(source)? >= issue
+                || !indexed_plain_releases.contains_key(source)
+                || owner_end.get(source).into_iter().copied()
+                    .chain(handoff_ends.get(source).into_iter().flatten().copied())
+                    .chain(root_retirements.get(source).into_iter().flatten().copied())
+                    .any(|end| has_reachable(end, issue, &mut |point| point == issue))
+            { return None; }
+            let occurrence = *by_owner.get(source)?;
+            let paths = routes.get(&occurrence)?;
+            let mut parent = None;
+            for step in &indexed.backing.prefix {
+                let &(slot, node) = paths.get(&(parent, &step.row, &step.field))?;
+                if node.element != step.element || node.presence != IndexedChildPresence::Live { return None; }
+                parent = Some(slot);
+            }
+            let &(slot, node) = paths.get(&(parent, &indexed.backing.row, &indexed.backing.field))?;
+            if node.element != indexed.backing.element || node.presence != IndexedChildPresence::Live
+                || inputs.get(&occurrence)?.shape.nodes.iter().any(|node| node.parent == Some(slot))
+            { return None; }
+            for (&(root, child), retirements) in &child_events {
+                if root == occurrence && (overlaps(root, slot, child)? || overlaps(root, child, slot)?)
+                    && retirements.iter().any(|&end| has_reachable(end, issue, &mut |point| point == issue))
+                { return None; }
+            }
+            Some(EmittableProjectedReturn {
+                owner: source.clone(), source: source.clone(), field: field.clone(),
+                ordinal: ordinal.0, checked_reference: true, indexed: Some(indexed), read: issue, moved: output, output,
+            })
+        } else { None };
         let loans = self.indexed_loans(&consumed, &HashMap::new())?;
         let mut crosses_end = |end, region: &BTreeSet<CfgPointId>| -> bool {
             region.last().is_some_and(|&last| (!forward_graph || last >= end)
@@ -1456,9 +1493,10 @@ impl<'a> ProjectedExtents<'a> {
             self.facts.evaluations.get(&OccurrenceOrdinal(ordinal)).copied()).collect();
         if self.cfg.points.iter().any(|point| match &point.kind {
             K::Call { .. } => !call_points.contains(&point.id),
-            K::Borrow { .. } => !loans.issuances.contains_key(&point.id) && !release_addresses.contains(&point.id),
+            K::Borrow { .. } => !loans.issuances.contains_key(&point.id) && !release_addresses.contains(&point.id)
+                && !returning.as_ref().is_some_and(|output| output.read == point.id),
             K::ReadPlace { candidates, .. } => !candidates.is_empty() && !read_points.contains(&point.id)
-                && !table_points.contains(&point.id),
+                && !table_points.contains(&point.id) && !checked_uses.contains(&point.id),
             K::AssignThrough { .. } => !writes.contains(&point.id),
             K::Move { .. } => !moved.contains(&point.id),
             K::Release { .. } => !release_points.contains(&point.id) && !indexed_release_points.contains(&point.id),
@@ -1466,7 +1504,8 @@ impl<'a> ProjectedExtents<'a> {
             | K::DeferredMove { .. } | K::DeferredMoveThrough { .. } | K::DeferredArrayElement { .. }
             | K::Invalidate { .. } | K::ReborrowThrough { .. } => true,
             K::Read { binding } => by_owner.contains_key(binding) && !transfer_reads.contains(&point.id),
-            K::ReturnOutput { checked, .. } => *checked,
+            K::ReturnOutput { checked, .. } => *checked
+                && !returning.as_ref().is_some_and(|output| output.output == point.id),
             K::Evaluate(ScalarExpression::AnonymousCallable { .. }) => !table_points.contains(&point.id),
             K::Evaluate(ScalarExpression::RawAddress { .. } | ScalarExpression::GeneratedArray { .. }
                 | ScalarExpression::IndexedInvoke { .. }) => true,
@@ -1494,7 +1533,7 @@ impl<'a> ProjectedExtents<'a> {
         }
         Some(ClosedProjectedOwner {
             bindings: events, received_trees, formal_trees, tree_handoffs, tree_handoff_inputs: inputs_moved, conditional_handoff_inputs, conditional_children, indexed_move_roots,
-            received_block_releases,
+            received_block_releases, returning,
             indexed_borrows: loans.borrows, indexed_accesses: loans.reads,
             indexed_root_releases, indexed_root_release_points: release_points, conditional_root_releases,
             indexed_releases, indexed_release_points,
@@ -1502,12 +1541,8 @@ impl<'a> ProjectedExtents<'a> {
         })
     }
 
-    pub(in crate::scalar) fn closed_checked_returned_owner(
-        &self, lanes: &BTreeMap<ScalarStructFieldId, ScalarType>, ordinal: OccurrenceOrdinal,
-    ) -> Option<ClosedProjectedOwner> {
-        let (read, output, source, field) = self.checked_returned_backing(ordinal)?;
-        if !lanes.contains_key(field) { return None; }
-        let indexed = self.facts.indexed_checked_result_addresses.get(&read)
+    fn indexed_checked_result(&self, issue: CfgPointId) -> Option<EmittableIndexedCheckedResult> {
+        self.facts.indexed_checked_result_addresses.get(&issue)
             .map(|(receipt, place)| EmittableIndexedCheckedResult {
                 backing: EmittableIndexedOwnerBorrow {
                     owner: receipt.owner.clone(), prefix: receipt.prefix.clone(), field: receipt.field.clone(),
@@ -1517,7 +1552,15 @@ impl<'a> ProjectedExtents<'a> {
                 element_place: place.element.0, element_selector: place.selector.0,
                 member: place.member.as_ref().map(|(ordinal, field)| (ordinal.0, field.clone())),
                 pointee: place.pointee.clone(),
-            });
+            })
+    }
+
+    pub(in crate::scalar) fn closed_checked_returned_owner(
+        &self, lanes: &BTreeMap<ScalarStructFieldId, ScalarType>, ordinal: OccurrenceOrdinal,
+    ) -> Option<ClosedProjectedOwner> {
+        let (read, output, source, field) = self.checked_returned_backing(ordinal)?;
+        if !lanes.contains_key(field) { return None; }
+        let indexed = self.indexed_checked_result(read);
         let owner = if indexed.is_some() { source } else { &self.facts.projected_array_accesses.get(&read)?.owner };
         self.closed_owners_with_return(lanes, HashMap::new(), Some(EmittableProjectedReturn {
             owner: owner.clone(), source: source.clone(), field: field.clone(),

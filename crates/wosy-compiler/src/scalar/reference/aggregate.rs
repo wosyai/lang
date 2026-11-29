@@ -6504,6 +6504,13 @@ fn closed_checked_projected_receiver(
     caller: &Body<'_>, occurrence: OccurrenceOrdinal,
     producer: BodyKey, declarations: &HashMap<(&SourceIdentity, ByteSpan), (usize, usize)>,
 ) -> Option<(usize, usize)> {
+    checked_projected_receiver_uses(caller, occurrence, producer, declarations).map(|(position, _)| position)
+}
+
+fn checked_projected_receiver_uses(
+    caller: &Body<'_>, occurrence: OccurrenceOrdinal,
+    producer: BodyKey, declarations: &HashMap<(&SourceIdentity, ByteSpan), (usize, usize)>,
+) -> Option<((usize, usize), BTreeSet<CfgPointId>)> {
     // A raw address could be retained without a checked-origin use. The
     // local receiver transport requires an entirely checked read scope.
     if !caller.sites.declared_unsafe_calls.is_empty()
@@ -6536,6 +6543,7 @@ fn closed_checked_projected_receiver(
     // Include every use of the authenticated fresh result. An escaped
     // interior address needs a more general owner transport, never a
     // cleanup lowered as though the address itself were the allocation.
+    let mut uses = BTreeSet::new();
     for point in &caller.cfg.points {
         if !point.possible_origins.as_ref().is_some_and(|origins| origins.contains(&origin))
             || point.id == at.id || point.id == *bind
@@ -6545,6 +6553,7 @@ fn closed_checked_projected_receiver(
             if !matches!(&read.kind, CfgPointKind::Read { binding: actual } if actual == binding)
                 || read.successors.as_slice() != [point.id]
             { return None; }
+            uses.insert(point.id);
             continue;
         }
         let CfgPointKind::Read { binding: actual } = &point.kind else { return None; };
@@ -6564,7 +6573,7 @@ fn closed_checked_projected_receiver(
                 if expression_span(left) == point.source_span.range && expression_span(right) == next.source_span.range)
         { return None; }
     }
-    Some((root.0, item))
+    Some(((root.0, item), uses))
 }
 
 #[derive(Clone, Copy)]
@@ -10898,9 +10907,10 @@ impl ClosedAggregates {
                 return Err("closed indexed tree lost its precise reserved body".into());
             }
             let body = self.bodies.entry(key).or_default();
-            if body.projected_tree.replace(plan.clone()).is_some() || body.projected_array_return.is_some()
-                || body.projected_checked_return.is_some()
-            { return Err("competing indexed tree ownership protocol".into()); }
+            let composed = plan.returning.as_ref().is_some_and(|returned| returned.checked_reference);
+            if composed != body.projected_checked_return.is_some()
+                || body.projected_tree.replace(plan.clone()).is_some() || body.projected_array_return.is_some()
+            { return Err("competing or unsealed indexed tree ownership protocol".into()); }
         }
         for (&key, plan) in &plans.bodies {
             if reservations.bodies.get(&key) != Some(&true)
@@ -12319,9 +12329,19 @@ impl ProjectReferenceResults {
             let build_receiver = |site @ (module, item, arm), formals: &BTreeMap<usize, crate::scalar::control::projected_tree::IndexedTreeShape>| {
                 let input = module_at(module)?;
                 let sites = input.calls.function_body(item, arm)?;
-                if !sites.declared_unsafe_calls.is_empty() || !sites.structure.module_storage_uses.is_empty()
-                    || !matches!(sites.boundary.root_outputs.as_slice(), [output] if ordinary_value(&output.ty))
-                { return None; }
+                if !sites.declared_unsafe_calls.is_empty() || !sites.structure.module_storage_uses.is_empty() { return None; }
+                let [output] = sites.boundary.root_outputs.as_slice() else { return None; };
+                let checked_scalar = |ty: &ScalarType| matches!(ty, ScalarType::CheckedReference {
+                    mutability: ScalarReferenceMutability::Shared, inner,
+                } if ordinary_value(inner));
+                let checked_output = if checked_scalar(&output.ty) {
+                    let root = sites.structure.blocks.get(sites.structure.root.0)?;
+                    let mut outputs = root.final_outputs();
+                    let output = outputs.next().filter(|output| output.output == 0)?;
+                    if outputs.next().is_some() { return None; }
+                    Some(output.expression)
+                } else if ordinary_value(&output.ty) { None }
+                else { return None; };
                 let selected: BTreeMap<_, _> = reverse.get(&site).into_iter().flat_map(|calls| calls.iter()).map(|(&call, options)| {
                     let mut options = options.iter();
                     let only = options.next()?;
@@ -12329,11 +12349,23 @@ impl ProjectReferenceResults {
                     Some((call, inline_shape(*only).or_else(|| producers.get(only)?.result_tree_shape())?))
                 }).collect::<Option<_>>()?;
                 let query = self.projected_array_extents(module, item, arm)?;
-                let handoffs = handoff_uses.get(&site).into_iter().flat_map(|calls| calls.iter())
-                    .map(|(&call, &(_, point))| (call, point)).collect::<BTreeMap<_, _>>();
+                let mut handoffs = BTreeMap::new();
+                let mut checked_uses = BTreeSet::new();
+                for (&call, &(target, point)) in handoff_uses.get(&site).into_iter().flat_map(|calls| calls.iter()) {
+                    let target_sites = module_at(target.0)?.calls.function_body(target.1, target.2)?;
+                    if matches!(target_sites.boundary.root_outputs.as_slice(), [output] if checked_scalar(&output.ty)) {
+                        let caller = self.function_result(module, item, arm)?;
+                        let body = Body { facts: Some(&caller.aggregate), cfg: &caller.cfg, sites, source: input.source,
+                            is_monomorphic: true, supports_input_result: false };
+                        let (_, reads) = checked_projected_receiver_uses(&body, OccurrenceOrdinal(call), target, &declarations)?;
+                        checked_uses.extend(reads);
+                    }
+                    handoffs.insert(call, point);
+                }
                 let empty = BTreeSet::new();
                 let table_operations = inline_calls.get(&site).map_or(&empty, |uses| &uses.table_operations);
-                query.indexed_tree_receiver(&selected, formals, sites.structure.root.0, &handoffs, table_operations)
+                query.indexed_tree_receiver(&selected, formals, sites.structure.root.0, &handoffs, table_operations,
+                    checked_output, &checked_uses)
             };
             let body_plans = receivers.iter().filter(|site| !exact_generics.contains_key(site) && !formal_targets.contains(site))
                 .map(|&site| Some((site, build_receiver(site, &BTreeMap::new())?))).collect::<Option<BTreeMap<_, _>>>();
@@ -13150,11 +13182,18 @@ impl ProjectReferenceResults {
         calls: &ProjectCallSiteResults,
         reservations: &AggregateReservations,
         enable_projected_returns: bool,
+        composed_indexed: &BTreeMap<BodyKey, crate::scalar::control::ClosedProjectedOwner>,
     ) -> Result<ClosedAggregates, String> {
         let mut projected_returns = BTreeMap::new();
         let mut projected_checked_returns = BTreeMap::new();
         if enable_projected_returns && reservations.checked_access {
+            for (&key, plan) in composed_indexed {
+                if plan.returning.as_ref().is_some_and(|returned| returned.checked_reference) {
+                    projected_checked_returns.insert(key, plan.clone());
+                }
+            }
             for (&key @ (module, item, arm), &ordinary) in &reservations.bodies {
+                if projected_checked_returns.contains_key(&key) { continue; }
                 if !ordinary || arm.is_some() { continue; }
                 let Some(ScalarItem::Function(function)) = project.modules.get(module).and_then(|row| row.items.get(item))
                     else { continue; };

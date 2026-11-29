@@ -4501,6 +4501,75 @@ fn checked_projected_reference_returns_an_interior_copy_row_field() {
 }
 
 #[test]
+fn checked_projected_reference_preserves_a_consumed_formals_original_member_backing() {
+    let fixture = include_str!("fixtures/projected-owner-returned-indexed-reference.w")
+        .replace("struct Leaf { u64[] payload; }",
+            "struct copy Sample { u64 guard; u64 value; }\nstruct Leaf { Sample[] payload; }")
+        .replace("u64[] selected = [factory; count];", "Sample[count] selected;\n    selected[count-1].value = 41;")
+        .replace("u64[] sibling = [factory; sibling_count];", "Sample[sibling_count] sibling;")
+        .replace("*u64(u64,u64) _make = fn(count,index)", "Branch[](u64) _build = fn(count)")
+        .replace("&root[0].tips[0].payload[index]", "root")
+        .replace("u64(u64,u64) observe", r#"*u64(Branch[],u64) _extract = fn(incoming,index) {
+    &incoming[0].tips[0].payload[index].value
+};
+u64(u64,u64) observe"#)
+        .replace("*u64 result = _make(count,index);", "Branch[] original = _build(count);\n    *u64 result = _extract(original,index);");
+    let src = source("checked_owned_formal_member_return", "src/main.w");
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_scalar_project_with_access(
+            vec![(declarations(&src, &fixture), Vec::new())], vec![src.clone()],
+            ScalarPreparationInputs { target_layout },
+            Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+        ).unwrap_or_else(|failure| panic!("{target_layout:?}: {:?}", failure.diagnostics));
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{target_layout:?}: {:?}", build.diagnostics());
+        let llvm = emit_scalar_build_project_llvm(&build)
+            .unwrap_or_else(|cause| panic!("{target_layout:?}: {cause}")).to_text();
+        let context = Context::create();
+        let buffer = MemoryBuffer::create_from_memory_range_copy(llvm.as_bytes(), "checked formal carries original member backing");
+        let module = context.create_module_from_ir(buffer).unwrap();
+        module.verify().unwrap();
+        use inkwell::values::AnyValue;
+        let target_name = function_with_suffix(&module, "_extract");
+        let caller_name = function_with_suffix(&module, "observe");
+        let target = module.get_function(&target_name).unwrap();
+        let caller = module.get_function(&caller_name).unwrap();
+        assert_eq!(target.count_params(), 4, "authored root/index + independent tree input/result backing");
+        assert_eq!(target.print_to_string().to_string().matches("call void @__wosy_core_free(").count(), 3);
+        assert_eq!(caller.print_to_string().to_string().matches("call void @__wosy_core_free(ptr %checked_backing_base)").count(), 1);
+        if let Some(dir) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
+            let layout = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+            let llvm = llvm.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
+            let adapter = format!(r#"
+define i64 @wosy_checked_projected_observe(i64 %count, i64 %index) {{
+    %value = call i64 @{caller_name}(i64 %count, i64 %index)
+    ret i64 %value
+}}
+"#);
+            std::fs::write(std::path::PathBuf::from(dir).join(
+                format!("{layout}-projected-indexed-formal-member-checked-return.ll")), format!("{llvm}{adapter}")).unwrap();
+        }
+        for rejected in [
+            fixture.replace("tips[0].payload[index].value", "tips[2].payload[index].value"),
+            fixture.replace("*u64 result = _extract(original,index);",
+                "*u64 result = _extract(original,index);\n    core.free(&original);"),
+        ] {
+            assert_ne!(rejected, fixture);
+            let invalid = prepare_scalar_project_with_access(
+                vec![(declarations(&src, &rejected), Vec::new())], vec![src.clone()],
+                ScalarPreparationInputs { target_layout },
+                Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+            );
+            if let Ok(invalid) = invalid {
+                let invalid = analyze_scalar_build(&invalid);
+                assert!(!invalid.diagnostics().is_empty() || emit_scalar_build_project_llvm(&invalid).is_err(),
+                    "{target_layout:?} accepted an absent member or competing original root release");
+            }
+        }
+    }
+}
+
+#[test]
 fn checked_projected_reference_escapes_the_reaching_branch_owner() {
     let source_text = include_str!("fixtures/projected-owner-returned-indexed-reference.w")
         .replace("u64(u64) factory", "u64(u64) other = fn(index) { index + 100 };\nu64(u64) factory")
