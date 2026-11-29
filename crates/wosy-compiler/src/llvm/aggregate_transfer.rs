@@ -2205,6 +2205,17 @@ fn emit_checked_backing_call<'ctx, 'module>(
     super::expression::ordinary_call_result(value.try_as_basic_value(), outputs)
 }
 
+pub(super) fn publish_indexed_checked_choice<'ctx>(
+    state: &mut EmitState<'ctx, '_>, backing: PointerValue<'ctx>,
+) -> Result<(), String> {
+    let output = state.aggregate.as_ref().filter(|aggregate| aggregate.plan.projected_checked_return
+        .as_ref().is_some_and(|projected| projected.checked_indexed_alternatives.is_some()))
+        .and_then(|aggregate| aggregate.checked_backing_output)
+        .ok_or("missing exact conditional projected output companion")?;
+    state.builder.build_store(output, backing).map_err(builder_error)?;
+    Ok(())
+}
+
 pub(super) fn publish_checked_backing_arm<'ctx>(
     state: &mut EmitState<'ctx, '_>,
     block: &ScalarBlock,
@@ -2806,8 +2817,10 @@ pub(super) fn forwarded_mixed_return(state: &EmitState<'_, '_>) -> bool {
 
 pub(super) fn holds_registered_return(state: &EmitState<'_, '_>, output: &ScalarExpression) -> bool {
     let Some(aggregate) = state.aggregate.as_ref() else { return false };
-    if aggregate.plan.projected_checked_return.as_ref().and_then(|plan| plan.returning.as_ref())
-        .is_some_and(|result| state.body_call_nodes.and_then(|nodes| nodes.expression_ordinal(output)) == Some(result.ordinal))
+    let ordinal = state.body_call_nodes.and_then(|nodes| nodes.expression_ordinal(output));
+    if aggregate.plan.projected_checked_return.as_ref().is_some_and(|plan|
+        plan.returning.as_ref().is_some_and(|result| ordinal == Some(result.ordinal))
+            || plan.checked_indexed_alternatives.as_ref().is_some_and(|result| ordinal == Some(result.ordinal)))
     {
         return true;
     }
@@ -2987,13 +3000,16 @@ pub(super) fn commit_return<'ctx>(
         );
     }
     if state.aggregate.as_ref().is_some_and(|frame| frame.plan.projected_checked_return.is_some()) {
-        let backing = super::projected_owner::capture_checked_return(context, state, block, result, outputs)?;
+        let joined = super::projected_owner::finish_indexed_checked_choice(state, block, result, outputs)?;
+        let backing = if joined { None } else {
+            Some(super::projected_owner::capture_checked_return(context, state, block, result, outputs)?)
+        };
         let frame = state.aggregate.as_mut().expect("checked projected return");
         let output = frame.checked_backing_output.ok_or("missing checked projected return ABI slot")?;
         if std::mem::replace(&mut frame.projected_checked_sent, true) {
             return Err("duplicate checked projected return".into());
         }
-        state.builder.build_store(output, backing).map_err(builder_error)?;
+        if let Some(backing) = backing { state.builder.build_store(output, backing).map_err(builder_error)?; }
         return Ok(());
     }
     if state.aggregate.as_ref().is_some_and(|frame| frame.plan.projected_array_return.is_some()) {

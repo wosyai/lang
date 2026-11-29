@@ -422,6 +422,7 @@ pub(super) struct ReferenceFlowBuilder<'a> {
     independent_checked_query: bool,
     checked_scalar_storage: BTreeSet<ReferenceBindingId>,
     checked_result_origins: BTreeSet<ReferenceOriginId>,
+    projected_root_result_candidates: HashSet<OccurrenceOrdinal>,
     proof_points: CallablePointFacts,
     short_circuit_presence: Option<(OccurrenceOrdinal, ReferenceBindingId, bool)>,
     has_projected_child: bool,
@@ -584,6 +585,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             independent_checked_query: aggregate::checked_scalar_output(&call_sites.boundary.root_outputs),
             checked_scalar_storage: BTreeSet::new(),
             checked_result_origins: BTreeSet::new(),
+            projected_root_result_candidates: call_sites.projected_root_result_candidates(),
             short_circuit_presence: None,
             proof_points: CallablePointFacts {
                 has_grouped_assignment_capture: Some(false),
@@ -3731,12 +3733,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         BTreeSet::from([id]),
                     );
                     if parent_id.is_none() && *mutability == ScalarReferenceMutability::Shared
-                        && self.call_sites.structure.blocks.get(self.call_sites.structure.root.0)
-                            .is_some_and(|root| {
-                                let mut outputs = root.final_outputs();
-                                outputs.next().is_some_and(|output| output.output == 0 && output.expression == ordinal)
-                                    && outputs.next().is_none()
-                            })
+                        && self.projected_root_result_candidates.contains(&ordinal)
                     {
                         self.record_projected_array_access(borrow, place_ordinal, None);
                         if self.proof_points.projected_array_accesses.contains_key(&borrow) {
@@ -15700,6 +15697,35 @@ pub(super) struct OccurrenceStructure {
     pub(super) synthetic_expressions: HashMap<OccurrenceOrdinal, SyntheticOccurrence>,
     pub(super) conditional_output_projections:
         HashMap<OccurrenceOrdinal, ConditionalOutputProjection>,
+}
+
+impl FunctionCallSites {
+    // Enrollment is not authorization: use only actual final-output positions
+    // of the root and of its own value-producing conditionals. The typed CFG
+    // later checks real origin equality and exactly one reached terminal.
+    fn projected_root_result_candidates(&self) -> HashSet<OccurrenceOrdinal> {
+        let mut result = HashSet::new();
+        let root_ty = matches!(self.boundary.root_outputs.as_slice(), [slot] if matches!(slot.ty,
+            ScalarType::CheckedReference { mutability: ScalarReferenceMutability::Shared, .. }));
+        if !root_ty { return result; }
+        let one_result = |block: BlockOrdinal| {
+            let mut values = self.structure.blocks.get(block.0)?.final_outputs();
+            let value = values.next()?;
+            (value.output == 0 && values.next().is_none()).then_some(value.expression)
+        };
+        let Some(root) = one_result(self.structure.root) else { return result; };
+        let mut pending = vec![root];
+        while let Some(expression) = pending.pop() {
+            let Some(ConditionalRegion::Value { then_block, else_block, .. }) = self.conditionals.get(&expression) else {
+                result.insert(expression);
+                continue;
+            };
+            let Some((then_result, else_result)) = one_result(*then_block).zip(one_result(*else_block))
+                else { return HashSet::new(); };
+            pending.extend([then_result, else_result]);
+        }
+        result
+    }
 }
 
 impl OccurrenceStructure {

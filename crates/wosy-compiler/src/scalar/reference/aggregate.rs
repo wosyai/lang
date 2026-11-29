@@ -13282,11 +13282,13 @@ impl ProjectReferenceResults {
                 if outputs.next().is_some() { continue; }
                 let Some(query) = self.projected_array_extents(module, item, None) else { continue; };
                 if checked {
-                    let Some((_, _, _, field)) = query.checked_returned_backing(output.expression) else { continue; };
-                    let Some(lanes) = crate::scalar::static_calls::projected_fields(project, field) else { continue; };
-                    if let Some(plan) = query.closed_checked_returned_owner(&lanes, output.expression) {
-                        projected_checked_returns.insert(key, plan);
-                    }
+                    let plan = if let Some((_, _, _, field)) = query.checked_returned_backing(output.expression) {
+                        crate::scalar::static_calls::projected_fields(project, field)
+                            .and_then(|lanes| query.closed_checked_returned_owner(&lanes, output.expression))
+                    } else if let ScalarType::CheckedReference { inner, .. } = &returned.ty {
+                        query.closed_indexed_checked_alternatives(project, output.expression, inner)
+                    } else { None };
+                    if let Some(plan) = plan { projected_checked_returns.insert(key, plan); }
                 } else {
                     let Some(field) = query.detached_return_field(output.expression) else { continue; };
                     let Some(lanes) = crate::scalar::static_calls::projected_fields(project, field) else { continue; };

@@ -731,8 +731,8 @@ fn require_runtime_field_extent(
     if !state.require_release_checked_access { return Ok(()); }
     let ScalarPlace::Index { base: owner, index, .. } = base else { return Ok(()); };
     let nodes = state.body_call_nodes;
-    if let Some(result) = state.projected_owner.as_ref().and_then(|frame| frame.indexed_result())
-        .filter(|result| nodes.and_then(|nodes| nodes.place_ordinal(base)) == Some(result.element_place))
+    if let Some(result) = state.projected_owner.as_ref()
+        .and_then(|frame| frame.indexed_result(nodes?.place_ordinal(base)?))
     {
         let nodes = nodes.ok_or("indexed checked result member lacks prepared places")?;
         if !result.member.as_ref().is_some_and(|(ordinal, actual)|

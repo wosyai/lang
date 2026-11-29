@@ -4490,6 +4490,20 @@ fn checked_projected_reference_retires_only_unescaped_indexed_siblings() {
 }
 
 #[test]
+fn checked_projected_reference_selects_an_authored_local_backing_at_the_return_join() {
+    let base = include_str!("fixtures/projected-owner-returned-indexed-reference.w")
+        .replace("u64(u64) factory", "u64(u64) alternate_factory = fn(index) { index + 100 };\nu64(u64) factory")
+        .replace("sibling = [factory;", "sibling = [alternate_factory;");
+    let left = "&root[0].tips[0].payload[index]";
+    let right = "&root[0].tips[1].payload[index]";
+    let direct = base.replace(left, &format!("if (index == 0) {{ {left} }} else {{ {right} }}"));
+    verify_indexed_checked_result_artifact(&direct, false, "direct-join-");
+    let nested = base.replace(left, &format!(
+        "if (index == 0) {{ {left} }} else {{ if (index == 1) {{ {right} }} else {{ {left} }} }}"));
+    verify_indexed_checked_result_artifact(&nested, false, "direct-join-nested-");
+}
+
+#[test]
 fn checked_projected_reference_returns_an_interior_copy_row_field() {
     let source_text = include_str!("fixtures/projected-owner-returned-indexed-reference.w")
         .replace("struct Leaf { u64[] payload; }",
@@ -6491,7 +6505,8 @@ fn verify_indexed_checked_result_artifact(source_text: &str, branch: bool, artif
         let caller = module.get_function(&caller_name).unwrap()
             .print_to_string().to_string();
         assert_eq!(producer.matches("call ptr @__wosy_core_alloc(").count(), if branch { 5 } else { 4 }, "{producer}");
-        assert_eq!(producer.matches("call void @__wosy_core_free(").count(), 3, "{producer}");
+        assert_eq!(producer.matches("call void @__wosy_core_free(").count(),
+            if artifact.starts_with("direct-join-") { 4 } else { 3 }, "{producer}");
         assert_eq!(caller.matches("call void @__wosy_core_free(ptr %checked_backing_base)").count(), 1, "{caller}");
         if let Some(dir) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
             let layout = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
@@ -6505,16 +6520,23 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %index) {{
             std::fs::write(std::path::PathBuf::from(dir).join(format!("{layout}-projected-indexed-{artifact}checked-return.ll")),
                 format!("{llvm}{adapter}")).unwrap();
         }
-        let missing = source_text.replace("tips[0].payload[index]", "tips[2].payload[index]");
-        let invalid = prepare_scalar_project_with_access(
-            vec![(declarations(&src, &missing), Vec::new())], vec![src.clone()],
-            ScalarPreparationInputs { target_layout },
-            Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
-        );
-        if let Ok(invalid) = invalid {
-            let invalid = analyze_scalar_build(&invalid);
-            assert!(emit_scalar_build_project_llvm(&invalid).is_err(),
-                "an absent row must not borrow the selected sibling's backing");
+        let primary_missing = source_text.replace("tips[0].payload[index]", "tips[2].payload[index]");
+        let mut negatives = vec![primary_missing];
+        if artifact.starts_with("direct-join-") {
+            negatives.push(source_text.replace("tips[1].payload[index]", "tips[2].payload[index]"));
+        }
+        for missing in negatives {
+            assert_ne!(missing, source_text);
+            let invalid = prepare_scalar_project_with_access(
+                vec![(declarations(&src, &missing), Vec::new())], vec![src.clone()],
+                ScalarPreparationInputs { target_layout },
+                Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+            );
+            if let Ok(invalid) = invalid {
+                let invalid = analyze_scalar_build(&invalid);
+                assert!(emit_scalar_build_project_llvm(&invalid).is_err(),
+                    "an absent row must not borrow the selected sibling's backing");
+            }
         }
     }
 }

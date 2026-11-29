@@ -254,6 +254,7 @@ pub(super) struct ProjectedOwnerEmitter<'ctx> {
     accesses: BTreeSet<usize>,
     borrows: BTreeSet<usize>,
     indexed_return_base: Option<PointerValue<'ctx>>,
+    indexed_return_arms: BTreeSet<usize>,
     pending_trees: BTreeMap<usize, Vec<IndexedTreeRecord<'ctx>>>,
     received_trees: BTreeSet<usize>,
     tree_formals: BTreeSet<usize>,
@@ -270,17 +271,18 @@ impl<'ctx> ProjectedOwnerEmitter<'ctx> {
             Some((*rhs, (field.clone(), source.clone())))
         }).collect();
         Self { plan, branch_child_slots: BTreeMap::new(), live_roots: BTreeMap::new(), literal_members, generated: BTreeMap::new(), children: BTreeMap::new(), vacant: BTreeSet::new(), fields: BTreeMap::new(), bindings: BTreeSet::new(),
-            indexed_releases: BTreeSet::new(), indexed_root_releases: BTreeSet::new(), indexed_accesses: BTreeSet::new(), indexed_borrows: BTreeSet::new(), indexed_installs: BTreeSet::new(), replacements: BTreeSet::new(), accesses: BTreeSet::new(), borrows: BTreeSet::new(), indexed_return_base: None,
+            indexed_releases: BTreeSet::new(), indexed_root_releases: BTreeSet::new(), indexed_accesses: BTreeSet::new(), indexed_borrows: BTreeSet::new(), indexed_installs: BTreeSet::new(), replacements: BTreeSet::new(), accesses: BTreeSet::new(), borrows: BTreeSet::new(), indexed_return_base: None, indexed_return_arms: BTreeSet::new(),
             pending_trees: BTreeMap::new(), received_trees: BTreeSet::new(), tree_formals: BTreeSet::new(),
             handoff_sidecars: BTreeMap::new(), handed_off_trees: BTreeSet::new(), released: false, returned: false }
     }
 
-    pub(super) fn indexed_result(&self) -> Option<&crate::scalar::control::EmittableIndexedCheckedResult> {
-        self.plan.returning.as_ref()?.indexed.as_ref()
+    pub(super) fn indexed_result(&self, at: usize) -> Option<&crate::scalar::control::EmittableIndexedCheckedResult> {
+        self.plan.checked_indexed_alternatives.as_ref().and_then(|choice| choice.at_place(at))
+            .or_else(|| self.plan.returning.as_ref()?.indexed.as_ref().filter(|result| result.element_place == at))
     }
 
     pub(super) fn finish(self) -> Result<(), String> {
-        if !self.released || self.returned != (self.plan.returning.is_some() || self.plan.returning_tree.is_some())
+        if !self.released || self.returned != (self.plan.returning.is_some() || self.plan.returning_tree.is_some() || self.plan.checked_indexed_alternatives.is_some())
             || !self.pending_trees.is_empty() || self.received_trees.len() != self.plan.received_trees.len() || !self.generated.is_empty() || !self.fields.is_empty() || !self.vacant.is_empty()
             || self.tree_formals.len() != self.plan.formal_trees.len()
             || !self.handed_off_trees.iter().eq(self.plan.tree_handoffs.keys()) || !self.handoff_sidecars.is_empty()
@@ -1095,9 +1097,8 @@ pub(super) fn capture_index<'ctx>(
     let Some(frame) = state.projected_owner.as_mut() else { return Ok(None); };
     let nodes = state.body_call_nodes.ok_or("projected index lacks canonical nodes")?;
     let Some(ordinal) = nodes.place_ordinal(place) else { return Ok(None); };
-    if let Some(indexed) = frame.plan.returning.as_ref().and_then(|returned| returned.indexed.as_ref())
-        .filter(|indexed| indexed.element_place == ordinal)
-    {
+    if let Some(indexed) = frame.indexed_result(ordinal) {
+        let joined = frame.plan.checked_indexed_alternatives.is_some();
         let crate::ScalarPlace::Index { base, index, .. } = place
             else { return Err("indexed checked result lost its element selector".into()); };
         if !matches_borrow_path(nodes, base, &indexed.backing)
@@ -1106,11 +1107,22 @@ pub(super) fn capture_index<'ctx>(
         { return Err("indexed checked result changed its original array occurrence".into()); }
         let child = borrow_child(frame, state.target_layout, &indexed.backing)?;
         if child.subtree.is_some() { return Err("checked element result would omit a nested owner".into()); }
+        let flag = child.flag;
         let pair = child.current(context, state)?;
         if !pair.matches(state.target_layout, element) {
             return Err("indexed checked result changed its element domain".into());
         }
-        state.projected_owner.as_mut().ok_or("missing indexed result owner")?.indexed_return_base = Some(pair.backing());
+        let frame = state.projected_owner.as_mut().ok_or("missing indexed result owner")?;
+        if joined {
+            if !frame.indexed_return_arms.insert(ordinal) {
+                return Err("duplicate authored indexed result arm".into());
+            }
+            let flag = flag.ok_or("selectable indexed result lost exact remaining-custody bit")?;
+            set_indexed_live(context, state, flag, false)?;
+            super::aggregate_transfer::publish_indexed_checked_choice(state, pair.backing())?;
+        } else {
+            frame.indexed_return_base = Some(pair.backing());
+        }
         return Ok(Some(pair));
     }
     if let Some(read) = frame.plan.indexed_accesses.get(&ordinal) {
@@ -1448,6 +1460,28 @@ pub(super) fn move_indexed_tree_out<'ctx>(
     frame.returned = true;
     state.projected_owner = Some(frame);
     Ok(pairs)
+}
+
+pub(super) fn finish_indexed_checked_choice(
+    state: &mut EmitState<'_, '_>, block: &ScalarBlock,
+    result: &EmitValue<'_>, outputs: &crate::ScalarOutputSequence,
+) -> Result<bool, String> {
+    let Some(frame) = state.projected_owner.as_mut() else { return Ok(false); };
+    let Some(choice) = &frame.plan.checked_indexed_alternatives else { return Ok(false); };
+    let nodes = state.body_call_nodes.ok_or("missing exact authored checked join")?;
+    let mut authored = block.final_expressions();
+    let Some((expression, _)) = authored.next() else { return Err("missing checked join expression".into()); };
+    let first = choice.places.first_key_value().and_then(|(&place, _)| choice.at_place(place));
+    if frame.returned || !nodes.is_root_block(block) || authored.next().is_some()
+        || nodes.expression_ordinal(expression) != Some(choice.ordinal)
+        || !frame.indexed_return_arms.iter().eq(choice.places.keys())
+        || !matches!(outputs.outputs.as_slice(), [output] if matches!(&output.ty,
+            ScalarType::CheckedReference { inner, mutability: crate::scalar::ScalarReferenceMutability::Shared }
+                if first.is_some_and(|arm| inner.as_ref() == &arm.pointee)))
+        || !matches!(result, EmitValue::Basic(BasicValueEnum::IntValue(_)))
+    { return Err("checked return join lost an authored original backing alternative".into()); }
+    frame.returned = true;
+    Ok(true)
 }
 
 pub(super) fn capture_checked_return<'ctx>(
