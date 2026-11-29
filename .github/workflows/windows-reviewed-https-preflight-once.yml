@@ -1,4 +1,4 @@
-name: Windows exact LLVM archive diagnosis (one-off)
+name: Windows exact LLVM archive selective extraction (one-off)
 on:
   push:
     branches: [test/windows-reviewed-https-preflight-once]
@@ -9,19 +9,20 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 15
     steps:
-      - name: Establish PowerShell startup
-        shell: pwsh
-        run: Write-Host 'BEGIN bounded archive-only diagnostic'
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Download and verify the pinned native LLVM archive
+      - name: Verify pinned archive with runner-provided 7-Zip
         shell: pwsh
-        env:
-          GIT_TERMINAL_PROMPT: '0'
         run: |
           $ErrorActionPreference = 'Stop'
-          Write-Host 'BEGIN verify diagnostic contents'
-          $script = '.github/wosy-win-llvm-archive-diagnostic.ps1'
-          if ((Get-FileHash -LiteralPath $script).Hash -ne 'a6d06655126da7824480446d03633609a42d6d2e648219231ba26a65f521e814') { throw 'Diagnostic script integrity failure' }
+          Write-Host 'BEGIN exact native SDK and archive-only qualification'
+          $script = '.github/wosy-win-llvm-archive-7zip.ps1'
+          if ((Get-FileHash -LiteralPath $script).Hash -ne '19db1c7c4b68bbfc6412eed54335d3ee00273607bbdd9011f2a05e1f8d85bd36') { throw 'Diagnostic script integrity failure' }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
+          if (!$vs) { throw 'Runner lacks exact native x64 C++ tools' }
+          Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          if (!$env:LIB) { throw 'Runner did not provide x64 MSVC/SDK LIB' }
           & $script
