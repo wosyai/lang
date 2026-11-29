@@ -185,6 +185,7 @@ pub(crate) type ProjectedFieldLane = (ReferenceBindingId, ScalarStructFieldId);
 #[derive(Default)]
 struct IndexedCarrierFlow {
     aliases: BTreeMap<ReferenceBindingId, ReferenceBindingId>,
+    standalone: BTreeMap<ReferenceBindingId, ScalarStructFieldId>,
     terminal: BTreeMap<ProjectedFieldLane, ReferenceBindingId>,
     replacement: BTreeMap<CfgPointId, (ReferenceBindingId, BTreeMap<(IndexedOwnerRow, ScalarStructFieldId), IndexedChildPresence>)>,
 }
@@ -1155,6 +1156,9 @@ impl<'a> ProjectedExtents<'a> {
                 _ => {}
             }
         }
+        for (owner, former) in carrier_flow.standalone {
+            if indexed_plain_releases.insert(owner, lanes.get(&former)?.clone()).is_some() { return None; }
+        }
         indexed_plain_releases.retain(|owner, _| !explicit_roots.contains(owner));
         Some(ClosedProjectedOwner { bindings, indexed_installs, indexed_move_roots,
             indexed_carrier_roots: carrier_flow.terminal, indexed_releases, indexed_root_releases,
@@ -1194,6 +1198,10 @@ impl<'a> ProjectedExtents<'a> {
             // original declaration roots. Must agree at ordinary CFG joins.
             carried: BTreeMap<Owner<'a>, &'a ReferenceBindingId>,
             aliases: BTreeMap<&'a ReferenceBindingId, &'a ReferenceBindingId>,
+            // An old detached array can remain independently owned after
+            // its former carrier is filled by another array.
+            standalone: BTreeMap<&'a ReferenceBindingId, &'a ScalarStructFieldId>,
+
 
             // No dynamic alias or implicit release is assumed for rows:
             // reaching paths must agree on exactly which children they own.
@@ -1317,6 +1325,9 @@ impl<'a> ProjectedExtents<'a> {
                             if live.aliases.insert(owner, root).is_some()
                                 || carrier_flow.aliases.insert((*owner).clone(), root.clone()).is_some() { return None; }
                         }
+                        if let Some(field) = live.standalone.remove(source) {
+                            if live.standalone.insert(owner, field).is_some() { return None; }
+                        }
                         // A vacant carrier is not a second owner. Its
                         // cleanup obligation follows the one actual local
                         // owner after another complete array move.
@@ -1330,6 +1341,7 @@ impl<'a> ProjectedExtents<'a> {
                         }
                         if self.facts.indexed_carrier_roots.contains_key(&((*owner).clone(), (*field).clone())) {
                             let root = live.aliases.remove(source).unwrap_or_else(|| self.indexed_root(source));
+                            live.standalone.remove(source);
                             if live.carried.insert((owner, Some(field)), root).is_some() { return None; }
                         }
                     }
@@ -1362,6 +1374,7 @@ impl<'a> ProjectedExtents<'a> {
                                 || nominal != self.indexed_root(source)
                             { return None; }
                             let incoming = live.aliases.remove(source).unwrap_or(nominal);
+                            live.standalone.remove(source);
                             if retire {
                                 let old = live.carried.remove(&lane)?;
                                 if old == incoming || live.indexed_loans.iter().any(|issue|
@@ -1372,8 +1385,14 @@ impl<'a> ProjectedExtents<'a> {
                                     for (row, presence) in rows { inventory.insert((row.clone(), field.clone()), presence); }
                                 }
                                 if carrier_flow.replacement.insert(point.id, (old.clone(), inventory)).is_some() { return None; }
-                            } else if live.vacant.get(&lane) != Some(&Some(*source)) {
-                                return None;
+                            } else {
+                                let previous = live.vacant.get(&lane).copied().flatten()?;
+                                if previous != *source {
+                                    if !live.owners.contains(&(previous, None))
+                                        || root_of(&live.aliases, previous) == incoming
+                                        || live.standalone.insert(previous, field).is_some()
+                                    { return None; }
+                                }
                             }
                             if live.carried.insert(lane, incoming).is_some() { return None; }
                         } else if source_field.is_some_and(|field| live.carried.contains_key(&(*source, Some(field)))) {
@@ -1504,6 +1523,16 @@ impl<'a> ProjectedExtents<'a> {
                             }
                         }
                     };
+                    for (owner, former) in std::mem::take(&mut live.standalone) {
+                        if !leaving.contains(owner) || !live.owners.remove(&(owner, None)) {
+                            return None;
+                        }
+                        let root = live.aliases.remove(owner)?;
+                        retirement(root, live.children.remove(root)?);
+                        if carrier_flow.standalone.insert(owner.clone(), former.clone()).is_some() {
+                            return None;
+                        }
+                    }
                     for owner in indexed_plain_releases.keys() {
                         if !leaving.contains(owner) { return None; }
                         let root = root_of(&live.aliases, owner);
@@ -1540,7 +1569,7 @@ impl<'a> ProjectedExtents<'a> {
                 { return None; }
             }
             if point.successors.is_empty() && (!live.owners.is_empty() || !live.pending.is_empty()
-                || !live.vacant.is_empty() || !live.carried.is_empty() || !live.aliases.is_empty() || !live.children.is_empty() || !live.root_retired.is_empty()
+                || !live.vacant.is_empty() || !live.carried.is_empty() || !live.aliases.is_empty() || !live.standalone.is_empty() || !live.children.is_empty() || !live.root_retired.is_empty()
                 || !live.maybe_root_retired.is_empty()) {
                 return None;
             }

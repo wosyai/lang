@@ -23540,10 +23540,21 @@ run(true,3,5,7,6);
             .replace("lifted.stamp = index;", "lifted.storage = next; lifted.stamp = index;");
         let replaced_and_read = replaced.replace("lifted.stamp = index; lifted.stamp",
             "Row[] successor = lifted.storage; Row[] endpoint = successor; *(u64[]) actual = &endpoint[0].child; lifted.stamp = index; (*actual)[lifted.stamp]");
+        let filled_with_other = replaced.replace("lifted.storage = next; lifted.stamp = index; lifted.stamp",
+            "Row[] old = lifted.storage; Row[] kept = old; *(u64[]) held = &kept[0].child; lifted.storage = next; lifted.stamp = index; (*held)[lifted.stamp]");
+        let borrowed_new = filled_with_other.replace("lifted.storage = next;",
+            "*(u64[]) held_next = &next[0].child; lifted.storage = next;")
+            .replace("(*held)[lifted.stamp]", "(*held)[lifted.stamp] ^ (*held_next)[index]");
+        let diagnostics = match prepare(&borrowed_new) {
+            Ok(prepared) => analyze_scalar_build(&prepared).diagnostics().to_vec(),
+            Err(failure) => failure.into_ordered_diagnostics(),
+        };
+        assert!(diagnostics.iter().any(|error| error.code == "B0003"), "{diagnostics:?}");
         for (candidate, fixture) in [(text, "indexed-carrier-move"),
             (composed.as_str(), "indexed-carrier-composed"), (retained.as_str(), "indexed-carrier-retained"),
             (reattached.as_str(), "indexed-carrier-reattached"), (replaced.as_str(), "indexed-carrier-replaced"),
-            (replaced_and_read.as_str(), "indexed-carrier-replaced-detached")] {
+            (replaced_and_read.as_str(), "indexed-carrier-replaced-detached"),
+            (filled_with_other.as_str(), "indexed-carrier-replaced-vacant")] {
             let prepared = prepare(candidate).unwrap_or_else(|failure| panic!("{:?}", failure.into_ordered_diagnostics()));
             let build = analyze_scalar_build(&prepared);
             assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
