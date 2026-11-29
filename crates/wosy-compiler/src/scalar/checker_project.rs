@@ -4623,6 +4623,71 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
         Ok(previous - decrement)
     }
 
+    // A nullary Unit body containing exactly one prepared, unconditional
+    // same-source Unit call has no state of its own to replay. Collapse the
+    // *physical Rust stack*, not the Wosy call identities: keep these
+    // activations in the existing cycle and reached rosters until the same
+    // ordinary terminal body has been checked.
+    fn folded_plain_unit_chain(
+        &mut self, root: PreparedCallable, source: &'project SourceIdentity,
+        body: &'project FunctionCallSites, collection: Option<OrderedCallCollection<'_, '_>>,
+    ) -> Option<Result<ActualCallResult, ProjectCheck>> {
+        let eligible = |body: &FunctionCallSites| {
+            if !body.checker_returns_unit() || !body.boundary.parameters.is_empty()
+                || !body.assignments.is_empty() || !body.arms.is_empty()
+                || !body.allocation_length_calls.is_empty() || !body.callable_escapes.is_empty()
+                || !body.structure.checker_directives.is_empty() || body.contextual_formal().is_some()
+                || body.structure.blocks.len() != 1
+            {
+                return None;
+            }
+            let block = body.structure.blocks.get(body.structure.root.0)?;
+            if block.unsafe_context { return None; }
+            let ([item], [call]) = (block.items.as_slice(), body.call_occurrences.as_slice()) else { return None; };
+            let BlockItemKind::Evaluation { expression } = item.kind else { return None; };
+            if expression != call.ordinal || body.contextual_argument(call.ordinal).is_some() { return None; }
+            Some(call.ordinal)
+        };
+        eligible(body)?;
+        let mut current = body;
+        let mut chain = Vec::new();
+        let result = (|| {
+            while let Some(site) = eligible(current) {
+                let signature = current.checked_call_signatures.get(&site).ok_or(ProjectCheck::MissingRootOccurrences)?;
+                if !signature.parameters.is_empty()
+                    || !matches!(signature.outputs.outputs.as_slice(), [out] if out.ty == ScalarType::Unit)
+                { return Ok(None); }
+                let target = &current.resolved_call_site(site).ok_or(ProjectCheck::MissingRootOccurrences)?.target;
+                let ResolvedCallTarget::ModuleCallable { source: callee, declaration_span,
+                    concrete: ConcreteCallSelection::Declaration } = target else { return Ok(None); };
+                if callee != source { return Ok(None); }
+                let (selected, _, function, next) = self.validated_direct_body(
+                    &current.structure, site, callee, *declaration_span)?;
+                if selected.0 != root.0 || !function.generic_parameters.is_empty() || !function.overload_arms.is_empty()
+                    || !next.boundary.parameters.is_empty() || !next.checker_returns_unit()
+                    || next.contextual_formal().is_some()
+                { return Ok(None); }
+                if !self.active.insert(selected) { return Err(ProjectCheck::Unsupported); }
+                current = next;
+                chain.push(selected);
+            }
+            let result = if let Some(collection) = collection {
+                self.collect_requirements(current, source, IntegerRequirementEntry::Exact(&[]), collection)
+            } else {
+                self.requirements(current, source, Some(&[])).map(|active| {
+                    self.had_obligations |= active;
+                    ActualCallResult::Unit
+                })
+            }?;
+            Ok(Some(result))
+        })();
+        for target in chain.into_iter().rev() {
+            self.active.remove(&target);
+            if matches!(&result, Ok(Some(_))) { self.note_reached(target); }
+        }
+        result.transpose()
+    }
+
     fn requirements(
         &mut self,
         body: &FunctionCallSites,
@@ -6556,6 +6621,22 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
         } else if named_root.is_some() {
             self.run_exact_calls::<true>(body, &owner.source, exact, expected, collection, named_root, &[])
         } else if *expected == ScalarType::Unit {
+            // Ordered witness-search and named observers must keep each
+            // original call/return record. The legacy runner below needs
+            // only the exact reachable declarations.
+            #[cfg(feature = "internal-checker")]
+            let quiet = !Observer::ENABLED && !Observer::CONTEXTUAL && !metered_legacy_unit
+                && collection.is_none_or(|ordered| ordered.failures.borrow().startup_search.is_none());
+            #[cfg(not(feature = "internal-checker"))]
+            let quiet = collection.is_none() && !Observer::ENABLED && !Observer::CONTEXTUAL;
+            if quiet && exact.is_empty() {
+                if let Some(result) = self.folded_plain_unit_chain(target, &owner.source, body, collection) {
+                    self.active_depth -= 1;
+                    self.active.remove(&target);
+                    if result.is_ok() { self.note_reached(target); }
+                    return result;
+                }
+            }
             if !metered_legacy_unit && ACTUAL_STARTUP && !Observer::ENABLED && !Observer::CONTEXTUAL {
                 let result = self.run_exact_calls::<false>(body, &owner.source, exact, expected, collection, None, &[]);
                 self.active_depth -= 1;
@@ -44402,22 +44483,39 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
     }
 
     #[test]
-    fn actual_nested_acyclic_depth_is_bounded_privately() {
-        fn chain(count: usize) -> String {
-            let mut text = "%%start\nunit() f0 = fn {};\n".to_owned();
+    fn actual_nested_nullary_forwarders_keep_original_terminal_after_deep_calls() {
+        fn chain(count: usize, claim: bool) -> String {
+            let mut text = format!("%%start\nunit() f0 = fn {{ core.require({claim}, {OUTPUT}); }};\n");
             for index in 1..count {
                 text.push_str(&format!("unit() f{index} = fn {{ f{}(); }};\n", index - 1));
             }
             text.push_str(&format!("f{}();\n%%end", count - 1));
             text
         }
-        for (depth, expected) in [(MAX_ACTUAL_CALL_DEPTH, Ok(())), (MAX_ACTUAL_CALL_DEPTH + 1, Err(ProjectCheck::Unsupported))] {
-            let source = source("src/main.w", &format!("depth-{depth}"));
-            let prepared = prepare_proof_target(&source, &chain(depth)).unwrap();
-            assert_eq!(check_package_initialization(&prepared).map(drop), expected);
+        for depth in [1, MAX_ACTUAL_CALL_DEPTH + 1, 1024] {
+            let owner = source("src/main.w", &format!("depth-{depth}"));
+            let success = chain(depth, true);
+            let prepared = prepare_proof_target(&owner, &success).unwrap();
+            assert!(check_package_initialization(&prepared).is_ok());
+            let failure = chain(depth, false);
+            let prepared = prepare_proof_target(&owner, &failure).unwrap();
+            let Err(ProjectCheck::Failed { condition, .. }) = check_package_initialization(&prepared) else {
+                panic!("the original terminal, not physical depth, must refute");
+            };
+            assert_eq!(&failure[condition.start as usize..condition.end as usize], "false");
             #[cfg(feature = "internal-checker")]
-            assert_eq!(collect_package_startup_failures(&prepared).map(drop), expected);
+            {
+                let effects = collect_package_startup_failures(&prepared).unwrap();
+                let [ProjectCheck::Failed { source, condition, .. }] = effects.as_slice()
+                    else { panic!("one genuine original failure"); };
+                assert_eq!(source, &owner);
+                assert_eq!(&failure[condition.start as usize..condition.end as usize], "false");
+            }
         }
+        let owner = source("src/main.w", "nullary-forwarder-cycle");
+        let cycle = "%%start unit() first = fn { second(); }; unit() second = fn { first(); }; first(); %%end";
+        let prepared = prepare_proof_target(&owner, cycle).unwrap();
+        assert_eq!(check_package_initialization(&prepared).map(drop), Err(ProjectCheck::Unsupported));
     }
 
     #[test]
