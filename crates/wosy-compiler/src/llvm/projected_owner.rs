@@ -1,7 +1,7 @@
 //! Private paired geometric storage for closed projected-owner lowering.
 //! No lexical pointer/extent tables are consulted to mint a new pair.
 use super::*;
-use crate::scalar::control::{IndexedChildPresence, IndexedOwnerRow};
+use crate::scalar::control::{IndexedChildKey, IndexedChildPresence, IndexedOwnerRow};
 use inkwell::values::{IntValue, StructValue};
 
 #[derive(Clone)]
@@ -156,11 +156,20 @@ impl<'ctx> IndexedChild<'ctx> {
         }
     }
 }
+// Storage identity is per emitted function. A reservation does not grant
+// ownership and is not rolled back when compiling an alternate predecessor.
+#[derive(Clone)]
+struct BranchChildSlot<'ctx> {
+    slot: ProjectedPairSlot<'ctx>,
+    flag: Option<PointerValue<'ctx>>,
+}
+
 type IndexedChildOwners<'ctx> =
     BTreeMap<ReferenceBindingId, BTreeMap<(IndexedOwnerRow, ScalarStructFieldId), IndexedChild<'ctx>>>;
 
 pub(super) struct ProjectedOwnerEmitter<'ctx> {
     plan: ClosedProjectedOwner,
+    branch_child_slots: BTreeMap<IndexedChildKey, BranchChildSlot<'ctx>>,
     literal_members: BTreeMap<usize, (ScalarStructFieldId, ReferenceBindingId)>,
     generated: BTreeMap<ReferenceBindingId, NamedPair<'ctx>>,
     children: IndexedChildOwners<'ctx>,
@@ -184,14 +193,15 @@ impl<'ctx> ProjectedOwnerEmitter<'ctx> {
             let EmittableProjectedBinding::Literal { field, source, rhs } = &event.kind else { return None; };
             Some((*rhs, (field.clone(), source.clone())))
         }).collect();
-        Self { plan, literal_members, generated: BTreeMap::new(), children: BTreeMap::new(), vacant: BTreeSet::new(), fields: BTreeMap::new(), bindings: BTreeSet::new(),
+        Self { plan, branch_child_slots: BTreeMap::new(), literal_members, generated: BTreeMap::new(), children: BTreeMap::new(), vacant: BTreeSet::new(), fields: BTreeMap::new(), bindings: BTreeSet::new(),
             indexed_releases: BTreeSet::new(), indexed_accesses: BTreeSet::new(), indexed_borrows: BTreeSet::new(), indexed_installs: BTreeSet::new(), replacements: BTreeSet::new(), accesses: BTreeSet::new(), borrows: BTreeSet::new(), released: false, returned: false }
     }
 
     pub(super) fn finish(self) -> Result<(), String> {
         if !self.released || self.returned != self.plan.returning.is_some() || !self.generated.is_empty() || !self.fields.is_empty() || !self.vacant.is_empty()
             || self.bindings.len() != self.plan.bindings.len()
-            || !self.children.is_empty() || self.indexed_installs.len() != self.plan.indexed_installs.len()
+            || !self.children.is_empty() || self.branch_child_slots.len() != self.plan.branch_children.len()
+            || self.indexed_installs.len() != self.plan.indexed_installs.len()
             || self.indexed_releases.len() != self.plan.indexed_releases.len()
             || self.indexed_accesses.len() != self.plan.indexed_accesses.len()
             || self.indexed_borrows.len() != self.plan.indexed_borrows.len()
@@ -637,13 +647,24 @@ pub(super) fn install_indexed_owner<'ctx>(
         if install.previous != IndexedChildPresence::Released {
             return Err("indexed replacement lost its checked predecessor".into());
         }
-        let flag = if tracked {
-            Some(entry_alloca(state, context.bool_type().into(), "indexed_child_present")?)
-        } else { None };
-        let slot = if selected {
-            Some(ProjectedPairSlot::reserve(context, state, state.target_layout, &install.element)?)
-        } else { None };
-        (flag, slot)
+        if selected {
+            let reservation = match frame.branch_child_slots.entry(planned_key) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let slot = ProjectedPairSlot::reserve(context, state, state.target_layout, &install.element)?;
+                    let flag = if tracked {
+                        Some(entry_alloca(state, context.bool_type().into(), "indexed_child_present")?)
+                    } else { None };
+                    entry.insert(BranchChildSlot { slot, flag })
+                }
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            };
+            (reservation.flag, Some(reservation.slot.clone()))
+        } else {
+            let flag = if tracked {
+                Some(entry_alloca(state, context.bool_type().into(), "indexed_child_present")?)
+            } else { None };
+            (flag, None)
+        }
     };
     let storage = if let Some(slot) = slot {
         slot.publish(context, state, child)?;

@@ -10,7 +10,7 @@ use wosy_syntax::{ByteSpan, SourceIdentity, SourceSpan};
 
 mod initializer_call_nodes;
 pub(super) mod projected_extents;
-pub(crate) use projected_extents::{IndexedChildPresence, ClosedProjectedOwner, EmittableProjectedBinding, EmittableProjectedBindingEvent, EmittableProjectedBorrow};
+pub(crate) use projected_extents::{IndexedChildKey, IndexedChildPresence, ClosedProjectedOwner, EmittableProjectedBinding, EmittableProjectedBindingEvent, EmittableProjectedBorrow};
 
 pub(crate) use super::reference::{
     DirectDestinationIdentity, NamedPlaceRootIdentity, PlainNameIdentity,

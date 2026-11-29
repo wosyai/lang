@@ -1128,9 +1128,9 @@ impl<'a> ProjectedExtents<'a> {
                 };
                 if has_conflict { return None; }
                 if point.scope != crate::scalar::ReferenceScopeId(0) {
-                    // The paired slot must be initialized by a dominating
-                    // install before a branch may select a replacement.
-                    if !rows.contains_key(&receipt.index) { return None; }
+                    // Each reaching branch must carry this exact key.
+                    // LLVM stores into one slot even when no prior install
+                    // dominates both branches.
                     branch_children.insert((receipt.owner.clone(), receipt.index.clone(), receipt.child_field.clone()),
                         IndexedChildPresence::Live);
                 }
@@ -1211,9 +1211,9 @@ impl<'a> ProjectedExtents<'a> {
                 flow.indexed_loans.retain(|issue| indexed_loans.region[issue].contains(&successor));
                 match entry {
                     Some(existing) => {
-                        // Indexed acquisitions still dominate here, so the
-                        // descriptor key inventory does not change across a join.
-                        // Only their checked live/released state can disagree.
+                        // The descriptor inventory must be identical.
+                        // Both predecessors may initialize the same key,
+                        // but only the live/released state may disagree.
                         let incoming_children = std::mem::take(&mut flow.children);
                         let existing_children = std::mem::take(&mut existing.children);
                         if existing != &flow || existing_children.len() != incoming_children.len() {
