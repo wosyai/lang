@@ -990,3 +990,46 @@ mod native_check_boundary {
         });
     }
 }
+
+#[test]
+fn repeated_selected_edits_retire_sqlite_payloads_without_discarding_live_reachability(){
+    let fixture=project();
+    let mut local=client(&fixture.0);
+    let first=local.stage("app").unwrap();
+    let initial=local.replay("app",ReplaySource::Pending).unwrap().unwrap();
+    assert!(local.acknowledge("app",first.pending.unwrap()).unwrap());
+    let pin=local.pin_selected_source("app","anchor").unwrap();
+    let mut previous=first.root;
+    let mut maximum=0;
+    let mut removed=0;
+    for revision in 0..32{
+        fs::write(fixture.0.join("main.w"),INPUT.replace("café ☕",&format!("edição {revision:02}"))).unwrap();
+        let next=local.stage("app").unwrap();
+        let pending=local.replay("app",ReplaySource::Pending).unwrap().unwrap();
+        assert_eq!(next.root,pending.source.root);
+        let held=local.retire_unreferenced_local_source(&[previous]).unwrap();
+        assert!((2..=3).contains(&held.retained_roots));
+        assert_eq!(local.replay("app",ReplaySource::Pending).unwrap().unwrap().source.delta.nodes,pending.source.delta.nodes);
+        assert!(local.acknowledge("app",next.pending.unwrap()).unwrap());
+        let collected=local.retire_unreferenced_local_source(&[]).unwrap();
+        assert_eq!(collected.retained_roots,2);
+        assert_eq!(local.replay("app",ReplaySource::Selected).unwrap().unwrap().source.delta.nodes,pending.source.delta.nodes);
+        assert_eq!(local.replay_local_source_pin("anchor").unwrap().unwrap().replay.source.delta.nodes,initial.source.delta.nodes);
+        maximum=maximum.max(collected.retained_nodes);
+        removed+=collected.removed_nodes;
+        assert!(collected.retained_nodes<=initial.source.delta.nodes.len()+pending.source.delta.nodes.len());
+        previous=next.root;
+    }
+    assert!(removed>maximum,"repeated work must reclaim more than the held closure");
+    assert!(local.unpin_local_source(&pin).unwrap());
+    let collected=local.retire_unreferenced_local_source(&[]).unwrap();
+    assert_eq!(collected.retained_roots,1);
+    assert!(collected.removed_nodes>0);
+    assert!(local.replay_local_source_pin("anchor").unwrap().is_none());
+    assert!(local.source_pin_intent("anchor").unwrap().is_some(),"release witness remains durable");
+    let baseline=local.replay("app",ReplaySource::Selected).unwrap().unwrap();
+    assert!(local.retire_unreferenced_local_source(&[NodeId([0;32])]).is_err());
+    assert_eq!(local.replay("app",ReplaySource::Selected).unwrap().unwrap().source.delta.nodes,baseline.source.delta.nodes);
+    assert_eq!(local.retire_unreferenced_local_source(&[]).unwrap().removed_nodes,0);
+    eprintln!("32 exact SQLite edit cuts: max retained {maximum} nodes, reclaimed {removed} after publication");
+}

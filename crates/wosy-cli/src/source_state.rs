@@ -21,6 +21,8 @@ mod current_view;
 mod pending_comptime;
 mod pins;
 mod pin_reconciliation;
+mod source_retirement;
+pub use source_retirement::LocalSourceRetirement;
 pub use delta::{PendingBasePublication, PendingGitBaseProjection, ProjectedGitBaseFile};
 pub use pending_comptime::{PendingPairComptimeInputObservation, TrustedPreparedPairComptime};
 #[cfg(target_os = "linux")]
@@ -338,12 +340,15 @@ impl SqliteSourceState {
     /// A complete resubmission for a reopened client and an empty or reopened
     /// daemon cache. This does not read the live workspace or invoke a parser.
     pub fn replay(&self, target: &str, which: ReplaySource) -> Result<Option<SourceReplay>> {
-        let state = self.selection(target)?;
-        let (root, attempt) = match which {
-            ReplaySource::Selected => (state.selected, None),
-            ReplaySource::Pending => (state.pending.map(SourceAttempt::root), state.pending),
+        let tx=rusqlite::Transaction::new_unchecked(&self.db,TransactionBehavior::Deferred)?;
+        let state=read_selection(&tx,target)?;
+        let (root,attempt)=match which{
+            ReplaySource::Selected=>(state.selected,None),
+            ReplaySource::Pending=>(state.pending.map(SourceAttempt::root),state.pending),
         };
-        root.map(|root| self.load_root(target, root, attempt)).transpose()
+        let replay=root.map(|root|Self::load_root_from(&tx,&self.project,target,root,attempt,self.limits)).transpose()?;
+        tx.commit()?;
+        Ok(replay)
     }
 
     /// The caller passes the exact root acknowledged by the source store, not
@@ -366,10 +371,15 @@ impl SqliteSourceState {
     }
 
     fn load_root(&self, target: &str, root: NodeId, attempt: Option<SourceAttempt>) -> Result<SourceReplay> {
-        let mut read = StoredNodes::new(&self.db)?;
-        Self::header(&self.project, &mut read, target, root)?;
-        let (delta, usage) = read.closure(root, self.limits)?;
-        Ok(SourceReplay { source: PreparedSources { root, delta, parsed: 0, reused: 0 }, usage, attempt })
+        Self::load_root_from(&self.db,&self.project,target,root,attempt,self.limits)
+    }
+
+    fn load_root_from(db:&Connection,project:&Path,target:&str,root:NodeId,attempt:Option<SourceAttempt>,limits:ClientSourceLimits)
+        ->Result<SourceReplay>{
+        let mut read=StoredNodes::new(db)?;
+        Self::header(project,&mut read,target,root)?;
+        let (delta,usage)=read.closure(root,limits)?;
+        Ok(SourceReplay{source:PreparedSources{root,delta,parsed:0,reused:0},usage,attempt})
     }
 
     fn header(project: &Path, read: &mut StoredNodes<'_>, target: &str, root: NodeId) -> Result<(SourceConfig, Vec<NodeId>)> {

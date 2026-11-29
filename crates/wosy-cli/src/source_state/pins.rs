@@ -70,11 +70,14 @@ impl SqliteSourceState {
     /// Rebuild one named pin from immutable local bytes, using that pin's own
     /// target, even if the edit selected in this target or its manifest changed.
     pub fn replay_local_source_pin(&self, name: &str) -> Result<Option<PinnedSourceReplay>> {
-        let pin = read_retained_pin(&self.db, name)?;
-        pin.map(|pin| {
-            let replay = self.load_root(&pin.target, pin.root, None)?;
-            Ok(PinnedSourceReplay { pin, replay })
-        }).transpose()
+        let tx=Transaction::new_unchecked(&self.db,TransactionBehavior::Deferred)?;
+        let pin=read_retained_pin(&tx,name)?;
+        let result=pin.map(|pin| -> Result<_> {
+            let replay=Self::load_root_from(&tx,&self.project,&pin.target,pin.root,None,self.limits)?;
+            Ok(PinnedSourceReplay{pin,replay})
+        }).transpose()?;
+        tx.commit()?;
+        Ok(result)
     }
 
     /// Release only this exact local pin generation. Keep its name generation
