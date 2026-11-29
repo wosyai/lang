@@ -1474,14 +1474,23 @@ fn check_unused_module<const COLLECT: bool, const ENTRY_EVIDENCE: bool, Proof: S
             return Err(ProjectCheck::Unsupported);
         }
         #[cfg(feature = "internal-checker")]
-        if COLLECT && !Proof::ENABLED {
+        if !Proof::ENABLED {
             if let Some(plan)=finite_float_pairs::Plan::new(project,calls,body) {
-                let effects=failures.as_deref_mut().ok_or(ProjectCheck::Unsupported)?;
-                let plan=plan.search(|failure,_| {effects.push_callable(body,&module.source,failure);Some(false)})
-                    .ok_or(ProjectCheck::Unsupported)?;
-                let super::checker_flow::CallableHistoryCompletion::Exhausted(observed)=plan
-                    else {return Err(ProjectCheck::Unsupported);};
-                active|=observed;
+                let mut first=None;
+                match plan.search(|failure,_| {
+                    if COLLECT {
+                        let effects=failures.as_deref_mut()?;
+                        effects.push_callable(body,&module.source,failure);
+                        Some(false)
+                    } else {
+                        first=Some(project_failure(body,&module.source,failure));
+                        Some(true)
+                    }
+                }).ok_or(ProjectCheck::Unsupported)? {
+                    super::checker_flow::CallableHistoryCompletion::Exhausted(observed)=>active|=observed,
+                    super::checker_flow::CallableHistoryCompletion::LimitReached=>
+                        return Err(first.ok_or(ProjectCheck::Unsupported)?),
+                }
                 continue;
             }
         }
@@ -40125,6 +40134,38 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
         }
         let missing = false_proof.replace("%%end", "unchanged(); %%end");
         assert!(matches!(run(&missing, ScalarCheckerScope::CurrentPackage), Err(ScalarOrderedCheckerOutcome::Unsupported)));
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    fn direct_package_api_preserves_first_typed_finite_refutation_without_collector() {
+        let app=source("src/main.w","direct-finite-package-check");
+        let input=r#"%%start
+            TYPE(TYPE) mirror=fn(v){-v};
+            unit(TYPE,TYPE) verify=fn(a,b){
+                TYPE z=mirror(b);
+                if (a<=b && a<=z && a>=0.0) {
+                    core.require(a==0.0 && z==0.0,{.stdout="";.stderr="joint origin";.code=113;.files=[];});
+                };
+                core.require(a==a,{.stdout="";.stderr="later";.code=114;.files=[];});
+            };
+        %%end"#;
+        for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+            for ty in ["f32","f64"] {
+                let program=input.replace("TYPE",ty);
+                let run=|authored:&str,scope| check_scalar_package(
+                    vec![(declarations(&app,authored),Vec::new())],vec![app.clone()],
+                    ScalarPreparationInputs {target_layout},scope,
+                );
+                assert!(matches!(run(&program,ScalarCheckerScope::CurrentPackage),ScalarCheckerOutcome::Passed));
+                let altered=program.replace("z==0.0","z>0.0").replace("a==a,","a!=a,");
+                let ScalarCheckerOutcome::Failed(failure)=run(&altered,ScalarCheckerScope::CurrentPackage)
+                    else {panic!("admissible zero pair must report the original first requirement");};
+                assert_eq!(failure.code,BigInt::from(113));
+                assert_eq!(failure.stderr.as_ref(),b"joint origin");
+                assert!(matches!(run(&altered,ScalarCheckerScope::MainFlowOnly),ScalarCheckerOutcome::NoChecks));
+            }
+        }
     }
 
     #[cfg(feature = "internal-checker")]
