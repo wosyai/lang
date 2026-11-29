@@ -19,7 +19,6 @@ const PROTECTED: u8 = 1;
 const CANDIDATE: u8 = 2;
 const SHARED: u8 = PROTECTED | CANDIDATE;
 const MAX_BUILD_SESSIONS: usize = 64;
-const MAX_CENSUS_ENCODED_BYTES: usize = 64 << 20;
 const MAX_LIVE_BASE_PREPARATIONS: usize = 8;
 
 /// Direct reads and expiring client sessions share the existing read gate.
@@ -212,7 +211,7 @@ struct ReceiptScope {
 }
 
 /// One MVCC view meters encoded bytes before all Wosy graph/config decodes.
-/// The engine's raw fetch allocation and total RSS are not part of this cap.
+/// This cumulative accounting is not a cap on the engine's allocation or total RSS.
 struct CensusRead<'a> {
     tx: &'a Transaction,
     remaining_bytes: usize,
@@ -239,7 +238,10 @@ struct CensusRoot {
 
 impl<'a> CensusRead<'a> {
     fn new(tx: &'a Transaction, limit: usize) -> Self {
-        Self { tx, remaining_bytes: MAX_CENSUS_ENCODED_BYTES, remaining_profiles: limit,
+        // The caller supplies the record/profile census budget. Encoded
+        // byte accounting is checked for representation overflow, not a
+        // separate hidden limit on otherwise admitted storage.
+        Self { tx, remaining_bytes: usize::MAX, remaining_profiles: limit,
             configs: HashMap::new(), admitted_roots: HashMap::new() }
     }
 
@@ -1066,5 +1068,38 @@ mod lease_tests {
             assert_eq!(census().active_read_roots, 0);
             store.close().await.unwrap();
         });
+    }
+}
+
+#[cfg(test)]
+mod encoded_census_budget_tests {
+    use super::*;
+
+    #[test]
+    fn stored_record_reads_do_not_fail_at_the_removed_cumulative_byte_threshold() {
+        let path=std::env::temp_dir().join(format!("wosy-census-budget-{}-{}",std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&path).unwrap();
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let store=SourceStore::open(&path,8 << 20).unwrap();
+            let sample=Node{kind:Kind::Annotations,data:vec![b'x';1 << 20],children:vec![]};
+            let bytes=sample.encode();
+            let id=Node::id(&bytes);
+            let mut tx=store.tree.begin().unwrap();
+            tx.set(&key(crate::NODES,id),&bytes).unwrap();
+            tx.commit().await.unwrap();
+            let tx=store.tree.begin_with_mode(Mode::ReadOnly).unwrap();
+            let mut read=CensusRead::new(&tx,100);
+            for _ in 0..65 {
+                let fetched=read.verified(id).unwrap();
+                assert_eq!(fetched.data.len(),sample.data.len());
+            }
+            assert_eq!(usize::MAX-read.remaining_bytes,65*bytes.len());
+            assert_eq!(read.remaining_profiles,100,"the caller's separate profile accounting is unchanged");
+            drop(read);
+            drop(tx);
+            store.close().await.unwrap();
+        });
+        std::fs::remove_dir_all(path).unwrap();
     }
 }
