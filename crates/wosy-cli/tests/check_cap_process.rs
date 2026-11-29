@@ -3299,3 +3299,37 @@ fn finite_float_pair_boolean_paths_preserve_negation_short_circuit_and_fallthrou
         }
     }
 }
+
+#[test]
+fn finite_float_literal_thresholds_keep_pair_constraints_and_discrete_neighbors() {
+    for layout in ["native","wasm-wasip1"] {
+        for (ty,zeros,first,second) in [("f32",44,"14","28"),("f64",323,"49","99")] {
+            let minimum=format!("0.{}{first}","0".repeat(zeros));
+            let successor=format!("0.{}{second}","0".repeat(zeros));
+            let original=r#"%%start
+                unit(TYPE,TYPE) compare=fn(a,b){
+                    if (a>=1.0 && b<=1.0) {
+                        core.require(b<=a,{.stdout="P";.stderr="[pair-order]";.code=96;.files=[];});
+                    };
+                    if (a>=-0.0 && a<=0.0) {
+                        core.require(a==-0.0,{.stdout="Z";.stderr="[signed-zero]";.code=97;.files=[];});
+                    };
+                    if (a>0.0 && a<MINIMUM) {
+                        core.require(false,{.stdout="S";.stderr="[subnormal-neighbor]";.code=98;.files=[];});
+                    };
+                };
+            %%end"#.replace("TYPE",ty).replace("MINIMUM",&minimum);
+            for manifest in ["",OPAQUE_CHECK_BUILDER] {
+                let fixture=Fixture::new();
+                for flags in [&["--declared-package"][..],&["--declared-package","--all-errors"][..]] {
+                    fixture.package("",layout,"dev",manifest,&original);
+                    assert_terminal(&fixture.run(flags),0,b"",b"");
+                    fixture.package("",layout,"dev",manifest,&original.replace("b<=a,{","b<a,{"));
+                    assert_terminal(&fixture.run(flags),96,b"P",b"[pair-order]");
+                    fixture.package("",layout,"dev",manifest,&original.replace(&minimum,&successor));
+                    assert_terminal(&fixture.run(flags),98,b"S",b"[subnormal-neighbor]");
+                }
+            }
+        }
+    }
+}

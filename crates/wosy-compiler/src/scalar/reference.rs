@@ -8692,7 +8692,7 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                         let WalkMode::Callable(callable) = &self.mode else { return (false,false); };
                         match callable.target_resolver.plain_name(name, names) {
                             Some(PlainNameIdentity::ModuleValue(_)) => (true,false),
-                            Some(PlainNameIdentity::Lexical(_)) => (false,types.get(name)==Some(&ScalarType::F32)),
+                            Some(PlainNameIdentity::Lexical(_)) => (false,matches!(types.get(name),Some(ScalarType::F32|ScalarType::F64))),
                             _ => (false,false),
                         }
                     }))
@@ -12884,7 +12884,7 @@ fn is_candidate_retained_requirement_predicate(root:&ScalarExpression,
             _=>return false,
         }
     }
-    // A resolved local F32 can also be an exact VM operand. Keep only
+    // A resolved finite float may supply an exact projected operand. Keep only
     // its call-free tree; actual type, order and values remain obligations
     // of the provider, not facts established by this retention sieve.
     uses_storage || scalar_tree || (uses_float_local && !calls)
