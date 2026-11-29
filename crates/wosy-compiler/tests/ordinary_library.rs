@@ -4562,6 +4562,12 @@ fn checked_projected_reference_tracks_distinct_original_member_backings_at_relay
 }
 
 #[test]
+fn checked_projected_reference_joins_exact_owned_formal_member_addresses_directly() {
+    verify_consumed_formal_member_result(0, true, None);
+    verify_consumed_formal_member_result(0, true, Some(true));
+}
+
+#[test]
 fn checked_projected_reference_survives_sibling_retirement_but_not_its_own() {
     verify_consumed_formal_member_result(0, false, Some(false));
     verify_consumed_formal_member_result(2, false, Some(true));
@@ -4582,13 +4588,20 @@ u64(u64,u64) observe"#)
         .replace("*u64 result = _make(count,index);", "Branch[] original = _build(count);\n    *u64 result = _extract(original,index);");
     let retire = "unsafe { core.free(&incoming[0].tips[1].payload); };";
     let original = "&incoming[0].tips[0].payload[index].value";
+    let direct_conditional = conditional && relays == 0;
     let fixture = match retirement {
         Some(false) => fixture.replace(original, &format!("{retire}\n    {original}")),
-        Some(true) => fixture.replace(original, &format!("if (index == 0) {{ {retire} }};\n    {original}")),
-        None => fixture,
+        Some(true) if !direct_conditional => fixture.replace(original, &format!("if (index == 0) {{ {retire} }};\n    {original}")),
+        _ => fixture,
     };
+    let alternate = "&incoming[0].tips[1].payload[index].value";
+    let fixture = if direct_conditional {
+        let first_retire = if retirement == Some(true) { retire } else { "" };
+        fixture.replace(original, &format!(
+            "if (index == 0) {{ {first_retire} {original} }} else {{ {alternate} }}"))
+    } else { fixture };
     let mut declarations_for_relays = String::new();
-    if conditional {
+    if conditional && !direct_conditional {
         declarations_for_relays.push_str(r#"
 *u64(Branch[],u64) _extract_alt = fn(incoming,index) {
     &incoming[0].tips[1].payload[index].value
@@ -4609,8 +4622,10 @@ u64(u64,u64) observe"#)
     let fixture = fixture.replace("u64(u64,u64) observe", &format!("{declarations_for_relays}u64(u64,u64) observe"))
         .replace("_extract(original,index)", &format!("{last}(original,index)"));
     let artifact = match retirement {
+        Some(true) if direct_conditional => "direct-branch-retire-",
         Some(false) => "retire-",
         Some(true) => "retire-branch-",
+        None if direct_conditional => "direct-branch-",
         None if conditional => "branch-",
         None if relays != 0 => "relay-",
         None => "",
@@ -4638,7 +4653,7 @@ u64(u64,u64) observe"#)
         assert_eq!(target.count_params(), 4, "authored root/index + independent tree input/result backing");
         let target_ir = target.print_to_string().to_string();
         assert_eq!(target_ir.matches("call void @__wosy_core_free(").count(),
-            if retirement.is_some() { 4 } else { 3 }, "{target_ir}");
+            3 + usize::from(retirement.is_some()) + usize::from(direct_conditional), "{target_ir}");
         for relay in 0..relays {
             let wrapper = module.get_function(&function_with_suffix(&module, &format!("_relay_{relay}"))).unwrap();
             assert_eq!(wrapper.count_params(), 4, "exact incoming tree and forwarded result sidecars");
@@ -4665,6 +4680,13 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %index) {{
             fixture.replace(&format!("*u64 result = {last}(original,index);"),
                 &format!("*u64 result = {last}(original,index);\n    core.free(&original);")),
         ];
+        if direct_conditional {
+            rejected.push(fixture.replace("tips[1].payload[index].value", "tips[2].payload[index].value"));
+            if retirement == Some(true) {
+                rejected.push(fixture.replace(&format!("else {{ {alternate} }}"),
+                    &format!("else {{ {retire} {alternate} }}")));
+            }
+        }
         if retirement.is_some() {
             rejected.push(fixture.replace(retire, "unsafe { core.free(&incoming[0].tips[0].payload); };"));
             rejected.push(fixture.replace(retire, "unsafe { core.free(&incoming[0].tips); };"));

@@ -10949,7 +10949,8 @@ impl ClosedAggregates {
                 return Err("closed indexed tree lost its precise reserved body".into());
             }
             let body = self.bodies.entry(key).or_default();
-            let composed = plan.returning.as_ref().is_some_and(|returned| returned.checked_reference);
+            let composed = plan.returning.as_ref().is_some_and(|returned| returned.checked_reference)
+                || plan.checked_indexed_alternatives.is_some();
             if composed != body.projected_checked_return.is_some()
                 || (!plan.forwarded_checked.is_empty() && !body.checked_backing_wrapper.is_some_and(|call|
                     plan.forwarded_checked.contains(&call)))
@@ -11901,10 +11902,7 @@ impl ProjectReferenceResults {
             {
                 let closed = plans.projected.get(&(module, item, arm));
                 for (point, receipt) in body.proof_points.indexed_input_checked_results() {
-                    if !closed.and_then(|plan| plan.returning.as_ref()).is_some_and(|returned|
-                        returned.checked_reference && returned.ordinal == receipt.address.0
-                            && returned.owner == receipt.owner && returned.field == receipt.field)
-                    {
+                    if !closed.is_some_and(|plan| plan.owns_checked_input_result(point, receipt)) {
                         errors.push(ReferenceAnalysisError::MissingContext {
                             source_span: body.cfg.points[point.0].source_span.clone(),
                             reason: ReferenceAnalysisErrorReason::MissingDereferencedArrayExtent,
@@ -12392,9 +12390,10 @@ impl ProjectReferenceResults {
                 let checked_output = if checked_scalar(&output.ty) {
                     let root = sites.structure.blocks.get(sites.structure.root.0)?;
                     let mut outputs = root.final_outputs();
-                    let output = outputs.next().filter(|output| output.output == 0)?;
+                    let slot = outputs.next().filter(|output| output.output == 0)?;
                     if outputs.next().is_some() { return None; }
-                    Some(output.expression)
+                    let ScalarType::CheckedReference { inner, .. } = &output.ty else { return None; };
+                    Some((slot.expression, inner.as_ref()))
                 } else if ordinary_value(&output.ty) { None }
                 else { return None; };
                 let selected: BTreeMap<_, _> = reverse.get(&site).into_iter().flat_map(|calls| calls.iter()).map(|(&call, options)| {
@@ -12416,7 +12415,7 @@ impl ProjectReferenceResults {
                     }
                     handoffs.insert(call, point);
                 }
-                let checked_forward = checked_output.and_then(|ordinal| query.checked_forward_leaves(ordinal, &checked_handoffs));
+                let checked_forward = checked_output.and_then(|(ordinal, _)| query.checked_forward_leaves(ordinal, &checked_handoffs));
                 if !checked_targets.is_empty() {
                     let caller = self.function_result(module, item, arm)?;
                     let body = Body { facts: Some(&caller.aggregate), cfg: &caller.cfg, sites, source: input.source,
@@ -13253,7 +13252,7 @@ impl ProjectReferenceResults {
         let mut projected_checked_returns = BTreeMap::new();
         if enable_projected_returns && reservations.checked_access {
             for (&key, plan) in composed_indexed {
-                if plan.returning.as_ref().is_some_and(|returned| returned.checked_reference) {
+                if plan.returning.as_ref().is_some_and(|returned| returned.checked_reference) || plan.checked_indexed_alternatives.is_some() {
                     projected_checked_returns.insert(key, plan.clone());
                 }
             }

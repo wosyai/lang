@@ -314,6 +314,18 @@ pub(crate) struct ClosedProjectedOwner {
 }
 
 impl ClosedProjectedOwner {
+    pub(in crate::scalar) fn owns_checked_input_result(&self, point: CfgPointId, receipt: &super::IndexedOwnerBorrow) -> bool {
+        let planned = self.returning.as_ref().filter(|result| result.checked_reference && result.read == point)
+            .and_then(|result| result.indexed.as_ref())
+            .or_else(|| self.checked_indexed_alternatives.as_ref()?.arms.get(&point));
+        planned.is_some_and(|result| {
+            let actual = &result.backing;
+            actual.address == receipt.address.0 && actual.owner == receipt.owner && actual.field == receipt.field
+                && actual.element == receipt.element && actual.prefix == receipt.prefix && actual.row == receipt.row
+                && actual.place == receipt.issuance.0 && actual.selector == receipt.selector.0 && actual.mode == receipt.mode
+        })
+    }
+
     pub(crate) fn result_tree_shape(&self) -> Option<&super::projected_tree::IndexedTreeShape> {
         self.returning_tree.as_ref().map(|(_, _, shape)| shape)
             .or_else(|| self.forwarded_tree.as_ref().map(|tree| &tree.shape))
@@ -1087,7 +1099,7 @@ impl<'a> ProjectedExtents<'a> {
         formals: &BTreeMap<usize, super::projected_tree::IndexedTreeShape>,
         root_block: usize, handoffs: &BTreeMap<usize, CfgPointId>,
         table_operations: &BTreeSet<usize>,
-        checked_output: Option<OccurrenceOrdinal>, checked_forward: Option<(BTreeSet<usize>, CfgPointId)>,
+        checked_output: Option<(OccurrenceOrdinal, &ScalarType)>, checked_forward: Option<(BTreeSet<usize>, CfgPointId)>,
         checked_uses: &BTreeSet<CfgPointId>,
     ) -> Option<ClosedProjectedOwner> {
         use CfgPointKind as K;
@@ -1563,11 +1575,12 @@ impl<'a> ProjectedExtents<'a> {
                 if passed.len() != handoff.lanes.len() || !passed.iter().eq(formal_trees.keys()) { return None; }
             }
         }
-        let returning = if let Some(ordinal) = checked_output.filter(|_| checked_forward.is_none()) {
-            let (issue, output, source, field) = self.checked_returned_backing(ordinal)?;
-            let indexed = self.indexed_checked_result(issue)?;
-            if &indexed.backing.owner != source || &indexed.backing.field != field
-                || *owner_start.get(source)? >= issue
+        let subtree_parents: BTreeMap<_, BTreeSet<_>> = if checked_output.is_some() && checked_forward.is_none() {
+            inputs.iter().map(|(&key, input)| (key, input.shape.nodes.iter().filter_map(|node| node.parent).collect())).collect()
+        } else { BTreeMap::new() };
+        let mut validate_backing = |issue, indexed: &EmittableIndexedCheckedResult| {
+            let source = &indexed.backing.owner;
+            if *owner_start.get(source)? >= issue
                 || !indexed_plain_releases.contains_key(source)
                 || owner_end.get(source).into_iter().copied()
                     .chain(handoff_ends.get(source).into_iter().flatten().copied())
@@ -1584,7 +1597,7 @@ impl<'a> ProjectedExtents<'a> {
             }
             let &(slot, node) = paths.get(&(parent, &indexed.backing.row, &indexed.backing.field))?;
             if node.element != indexed.backing.element || node.presence != IndexedChildPresence::Live
-                || inputs.get(&occurrence)?.shape.nodes.iter().any(|node| node.parent == Some(slot))
+                || subtree_parents.get(&occurrence)?.contains(&slot)
             { return None; }
             // A result exports one leaf allocation, so only its own slot or
             // an ancestor can retire its backing. Don't revisit sibling or
@@ -1600,10 +1613,34 @@ impl<'a> ProjectedExtents<'a> {
                 if parent.is_some_and(|parent| parent >= child) { return None; }
                 covering = parent;
             }
-            Some(EmittableProjectedReturn {
-                owner: source.clone(), source: source.clone(), field: field.clone(),
-                ordinal: ordinal.0, checked_reference: true, indexed: Some(indexed), read: issue, moved: output, output,
-            })
+            let input = inputs.get(&occurrence)?;
+            let holder = match parent {
+                Some(parent) => input.subtree_identity(parent)?,
+                None => input.owner.clone(),
+            };
+            Some((holder, node.row.clone(), node.field.clone()))
+        };
+        let mut checked_indexed_alternatives = None;
+        let returning = if let Some((ordinal, pointee)) = checked_output.filter(|_| checked_forward.is_none()) {
+            if let Some((issue, output, source, field)) = self.checked_returned_backing(ordinal) {
+                let indexed = self.indexed_checked_result(issue)?;
+                if &indexed.backing.owner != source || &indexed.backing.field != field || &indexed.pointee != pointee {
+                    return None;
+                }
+                validate_backing(issue, &indexed)?;
+                Some(EmittableProjectedReturn {
+                    owner: source.clone(), source: source.clone(), field: field.clone(),
+                    ordinal: ordinal.0, checked_reference: true, indexed: Some(indexed), read: issue, moved: output, output,
+                })
+            } else {
+                let choice = self.indexed_checked_alternatives(ordinal, pointee)?;
+                for (&issue, indexed) in &choice.arms {
+                    let key = validate_backing(issue, indexed)?;
+                    conditional_children.insert(key, IndexedChildPresence::Conditional);
+                }
+                checked_indexed_alternatives = Some(choice);
+                None
+            }
         } else { None };
         let loans = self.indexed_loans(&consumed, &HashMap::new())?;
         let mut crosses_end = |end, region: &BTreeSet<CfgPointId>| -> bool {
@@ -1612,6 +1649,19 @@ impl<'a> ProjectedExtents<'a> {
         };
         for (&issue, region) in &loans.region {
             let loan = loans.borrows.get(loans.issuances.get(&issue)?)?;
+            // The exact selected child leaves this receipt at its authored
+            // return address. No live alias of either kind can remain in
+            // the consumer's ownership frame at that transfer.
+            let reaches_single = returning.as_ref().is_some_and(|output|
+                region.contains(&output.read) && output.indexed.as_ref().is_some_and(|indexed| loan.overlaps(&indexed.backing)));
+            let reaches_alternative = checked_indexed_alternatives.as_ref().is_some_and(|choice| {
+                if region.len() <= choice.arms.len() {
+                    region.iter().filter_map(|at| choice.arms.get(at)).any(|indexed| loan.overlaps(&indexed.backing))
+                } else {
+                    choice.arms.iter().any(|(at, indexed)| region.contains(at) && loan.overlaps(&indexed.backing))
+                }
+            });
+            if reaches_single || reaches_alternative { return None; }
             let occurrence = *by_owner.get(&loan.owner)?;
             let paths = routes.get(&occurrence)?;
             let mut parent = None;
@@ -1658,7 +1708,8 @@ impl<'a> ProjectedExtents<'a> {
         if self.cfg.points.iter().any(|point| match &point.kind {
             K::Call { .. } => !call_points.contains(&point.id),
             K::Borrow { .. } => !loans.issuances.contains_key(&point.id) && !release_addresses.contains(&point.id)
-                && !returning.as_ref().is_some_and(|output| output.read == point.id),
+                && !returning.as_ref().is_some_and(|output| output.read == point.id)
+                && !checked_indexed_alternatives.as_ref().is_some_and(|choice| choice.arms.contains_key(&point.id)),
             K::ReadPlace { candidates, .. } => (!candidates.is_empty() || opaque_empty_place_read(point))
                 && !read_points.contains(&point.id) && !table_points.contains(&point.id)
                 && !checked_uses.contains(&point.id),
@@ -1671,6 +1722,7 @@ impl<'a> ProjectedExtents<'a> {
             K::Read { binding } => by_owner.contains_key(binding) && !transfer_reads.contains(&point.id),
             K::ReturnOutput { checked, .. } => *checked
                 && !returning.as_ref().is_some_and(|output| output.output == point.id)
+                && !checked_indexed_alternatives.as_ref().is_some_and(|choice| choice.output == point.id)
                 && !checked_forward.as_ref().is_some_and(|(_, output)| *output == point.id),
             K::Evaluate(ScalarExpression::AnonymousCallable { .. }) => !table_points.contains(&point.id),
             K::Evaluate(ScalarExpression::RawAddress { .. } | ScalarExpression::GeneratedArray { .. }
@@ -1699,7 +1751,7 @@ impl<'a> ProjectedExtents<'a> {
         }
         Some(ClosedProjectedOwner {
             bindings: events, received_trees, formal_trees, tree_handoffs, tree_handoff_inputs: inputs_moved, conditional_handoff_inputs, conditional_children, indexed_move_roots,
-            received_block_releases, returning, forwarded_checked: checked_forward.map(|(calls, _)| calls).unwrap_or_default(),
+            received_block_releases, returning, checked_indexed_alternatives, forwarded_checked: checked_forward.map(|(calls, _)| calls).unwrap_or_default(),
             indexed_borrows: loans.borrows, indexed_accesses: loans.reads,
             indexed_root_releases, indexed_root_release_points: release_points, conditional_root_releases,
             indexed_releases, indexed_release_points,
@@ -1734,13 +1786,11 @@ impl<'a> ProjectedExtents<'a> {
         }), None, None, None, &BTreeSet::new())
     }
 
-    pub(in crate::scalar) fn closed_indexed_checked_alternatives(
-        &self, project: &crate::scalar::ScalarProject, ordinal: OccurrenceOrdinal, pointee: &ScalarType,
-    ) -> Option<ClosedProjectedOwner> {
+    fn indexed_checked_alternatives(
+        &self, ordinal: OccurrenceOrdinal, pointee: &ScalarType,
+    ) -> Option<CheckedIndexedAlternatives> {
         let mut arms = BTreeMap::new();
         let mut places = BTreeMap::new();
-        let mut lane_structures = BTreeSet::new();
-        let mut lanes = BTreeMap::new();
         let output = self.authenticated_checked_return_leaves(ordinal, |point, origins| {
             let (receipt, _) = self.facts.indexed_checked_result_addresses.get(&point.id)?;
             if self.facts.evaluations.get(&receipt.address) != Some(&point.id) { return None; }
@@ -1750,6 +1800,20 @@ impl<'a> ProjectedExtents<'a> {
                 || indexed.backing.mode != crate::scalar::ScalarReferenceMutability::Shared
                 || places.insert(indexed.element_place, point.id).is_some() || arms.insert(point.id, indexed).is_some()
             { return None; }
+            origins.insert(origin);
+            Some(())
+        })?;
+        (arms.len() >= 2).then_some(CheckedIndexedAlternatives { ordinal: ordinal.0, output, arms, places })
+    }
+
+    pub(in crate::scalar) fn closed_indexed_checked_alternatives(
+        &self, project: &crate::scalar::ScalarProject, ordinal: OccurrenceOrdinal, pointee: &ScalarType,
+    ) -> Option<ClosedProjectedOwner> {
+        let choice = self.indexed_checked_alternatives(ordinal, pointee)?;
+        let mut lane_structures = BTreeSet::new();
+        let mut lanes = BTreeMap::new();
+        for indexed in choice.arms.values() {
+            let field = &indexed.backing.field;
             // An arm may use another struct, but never a different
             // interpretation of the same nominal allocation field.
             if lane_structures.insert(&field.structure) {
@@ -1757,12 +1821,8 @@ impl<'a> ProjectedExtents<'a> {
                     if lanes.insert(field, element).is_some() { return None; }
                 }
             }
-            origins.insert(origin);
-            Some(())
-        })?;
-        if arms.len() < 2 { return None; }
-        self.closed_owners_with_return(&lanes, HashMap::new(), None, None,
-            Some(CheckedIndexedAlternatives { ordinal: ordinal.0, output, arms, places }), None, &BTreeSet::new())
+        }
+        self.closed_owners_with_return(&lanes, HashMap::new(), None, None, Some(choice), None, &BTreeSet::new())
     }
 
     // The caller has matched an ordinary non-owning scalar output against
