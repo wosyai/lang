@@ -1357,7 +1357,7 @@ pub(super) fn emit_place_value_in_project<'ctx, 'module>(
             .ok_or_else(|| "unknown LLVM indexed place type".to_owned())?,
     };
     let value = load_place_value(context, state, pointer, &ty)?;
-    super::aggregate_transfer::retire_inline_checked_immediate(context, state, place)?;
+    super::aggregate_transfer::retire_projected_checked_immediate(context, state, place)?;
     Ok(value)
 }
 

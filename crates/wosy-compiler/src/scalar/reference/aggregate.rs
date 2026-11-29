@@ -3550,10 +3550,10 @@ pub(crate) struct ClosedBody {
     pub(crate) projected_tree: Option<crate::scalar::control::ClosedProjectedOwner>,
     pub(crate) projected_checked_return: Option<crate::scalar::control::ClosedProjectedOwner>,
     pub(crate) projected_checked_receivers: BTreeMap<usize, CheckedProjectedReceiver>,
-    pub(crate) inline_checked_receivers: BTreeSet<usize>,
+    pub(crate) inline_checked_uses: BTreeSet<usize>,
     pub(crate) projected_checked_mutable_receivers: BTreeSet<usize>,
-    pub(crate) inline_checked_discards: BTreeMap<usize, bool>,
-    pub(crate) inline_checked_immediate_reads: BTreeMap<usize, (usize, bool)>,
+    pub(crate) projected_checked_discards: BTreeMap<usize, bool>,
+    pub(crate) projected_checked_immediate_reads: BTreeMap<usize, (usize, bool)>,
     pub(crate) projected_checked_exits: BTreeMap<usize, BTreeMap<usize, usize>>,
     pub(crate) guarded_array_descriptor_leaf: bool,
     pub(crate) guarded_array_descriptor_forward: Option<usize>,
@@ -3725,8 +3725,7 @@ impl ClosedAggregates {
                 }).ok_or("inline checked result has no exact owned output mode")?;
                 let optional = origins.iter().any(|origin| matches!(origin, ReferenceOrigin::Null { .. }));
                 if let Some((receipt, _)) = exact_checked_projected_receiver_uses(&caller, occurrence, point, index.as_ref(), Some(&alias_rows), true, mode) {
-                    if receipt.1 != optional || plan.projected_checked_receivers.insert(ordinal, receipt).is_some()
-                        || !plan.inline_checked_receivers.insert(ordinal) {
+                    if receipt.1 != optional || plan.projected_checked_receivers.insert(ordinal, receipt).is_some() {
                         return Err("inline checked result changed its caller receipt".into());
                     }
                     if mode == ScalarReferenceMutability::Mutable {
@@ -3736,16 +3735,17 @@ impl ClosedAggregates {
                         plan.projected_checked_exits.entry(receipt.0.0).or_default().insert(receipt.0.1, ordinal);
                     }
                 } else if checked_projected_result_discard(&caller, occurrence, point, index.as_ref(), mode) == Some(optional) {
-                    if plan.inline_checked_discards.insert(ordinal, optional).is_some() {
+                    if plan.projected_checked_discards.insert(ordinal, optional).is_some() {
                         return Err("duplicate inline checked receipt at discarded occurrence".into());
                     }
                 } else if let Some((place, inferred)) = checked_projected_immediate_read(&caller, occurrence, point, index.as_ref(), mode) {
-                    if inferred != optional || plan.inline_checked_immediate_reads.insert(ordinal, (place, optional)).is_some() {
+                    if inferred != optional || plan.projected_checked_immediate_reads.insert(ordinal, (place, optional)).is_some() {
                         return Err("inline checked result changed its immediate read receipt".into());
                     }
                 } else {
                     return Err("inline checked result lacks a sealed exact receiver or immediate use".into());
                 }
+                if !plan.inline_checked_uses.insert(ordinal) { return Err("duplicate inline checked call occurrence".into()); }
             }
         }
         Ok(())
@@ -6607,6 +6607,20 @@ pub(in crate::scalar) fn private_mutable_projected_return_candidate(function: &S
 }
 
 pub(in crate::scalar) type CheckedProjectedReceiver = ((usize, usize), bool);
+
+#[derive(Clone, Copy)]
+enum ProjectedCheckedUse {
+    Binding(CheckedProjectedReceiver),
+    Discard(bool),
+    ImmediateRead(usize, bool),
+}
+impl ProjectedCheckedUse {
+    fn optional(self) -> bool {
+        match self {
+            Self::Binding((_, optional)) | Self::Discard(optional) | Self::ImmediateRead(_, optional) => optional,
+        }
+    }
+}
 
 pub(in crate::scalar) struct CheckedProjectedGenericCohort {
     pub(in crate::scalar) instances: Vec<Vec<ScalarType>>,
@@ -9709,7 +9723,7 @@ fn closed_aggregates<'a>(
                         let caller = Body { facts, cfg, sites: body_sites, source: input.source,
                             is_monomorphic: true, supports_input_result: false };
                         let found = caller.cfg.primary_call_point(site.occurrence);
-                        let receive = found.filter(|&point| target_body(&declarations, caller.cfg, point) == Some(current))
+                        let use_point = found.filter(|&point| target_body(&declarations, caller.cfg, point) == Some(current))
                             .and_then(|point| {
                                 let index = if body_sites.call_occurrences.len() > 1 {
                                     receiver_indices.entry(site.body).or_insert_with(||
@@ -9719,11 +9733,15 @@ fn closed_aggregates<'a>(
                                                 .is_some_and(|point| point.possible_origins.is_some())))).as_ref()
                                 } else { None };
                                 exact_checked_projected_receiver_uses(&caller, site.occurrence, point, index, None, true, mode)
-                            })
-                            .map(|(position, _)| position);
-                        if let Some(receive) = receive {
+                                    .map(|(position, _)| ProjectedCheckedUse::Binding(position))
+                                    .or_else(|| checked_projected_result_discard(&caller, site.occurrence, point, index, mode)
+                                        .map(ProjectedCheckedUse::Discard))
+                                    .or_else(|| checked_projected_immediate_read(&caller, site.occurrence, point, index, mode)
+                                        .map(|(place, optional)| ProjectedCheckedUse::ImmediateRead(place, optional)))
+                            });
+                        if let Some(receive) = use_point {
                             if plan.checked_indexed_alternatives.as_ref().is_some_and(|choice| !choice.nulls.is_empty())
-                                && !receive.1
+                                && !receive.optional()
                             { continue 'projected; }
                             receivers.push((site.body, site.occurrence.0, receive, body_sites.structure.root.0));
                         } else if crate::scalar::typecheck::is_module_private_name(&function.name) && !function.body.unsafe_context
@@ -9739,8 +9757,14 @@ fn closed_aggregates<'a>(
                     }
                 }
                 if receivers.is_empty() || receivers.iter().any(|(caller, call, receive, _)|
-                    result.bodies.get(caller).and_then(|body| body.projected_checked_receivers.get(call))
-                        .is_some_and(|previous| previous != receive))
+                    result.bodies.get(caller).is_some_and(|body| match receive {
+                        ProjectedCheckedUse::Binding(receipt) =>
+                            body.projected_checked_receivers.get(call).is_some_and(|previous| previous != receipt),
+                        ProjectedCheckedUse::Discard(_) | ProjectedCheckedUse::ImmediateRead(..) =>
+                            body.projected_checked_receivers.contains_key(call)
+                                || body.projected_checked_discards.contains_key(call)
+                                || body.projected_checked_immediate_reads.contains_key(call),
+                    }))
                 { continue; }
                 let index = routes.len();
                 for (&wrapper, calls) in &wrappers {
@@ -9784,11 +9808,17 @@ fn closed_aggregates<'a>(
                 }
                 for (caller, call, receive, root) in receivers {
                     let body = result.bodies.entry(caller).or_default();
-                    body.projected_checked_receivers.insert(call, receive);
-                    if receive.0.0 != root {
-                        body.projected_checked_exits.entry(receive.0.0).or_default().insert(receive.0.1, call);
+                    match receive {
+                        ProjectedCheckedUse::Binding(receipt) => {
+                            body.projected_checked_receivers.insert(call, receipt);
+                            if receipt.0.0 != root {
+                                body.projected_checked_exits.entry(receipt.0.0).or_default().insert(receipt.0.1, call);
+                            }
+                            if mode == ScalarReferenceMutability::Mutable { body.projected_checked_mutable_receivers.insert(call); }
+                        }
+                        ProjectedCheckedUse::Discard(optional) => { body.projected_checked_discards.insert(call, optional); }
+                        ProjectedCheckedUse::ImmediateRead(place, optional) => { body.projected_checked_immediate_reads.insert(call, (place, optional)); }
                     }
-                    if mode == ScalarReferenceMutability::Mutable { body.projected_checked_mutable_receivers.insert(call); }
                 }
             }
         }
