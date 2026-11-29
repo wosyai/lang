@@ -2083,3 +2083,59 @@ fn cross_axis_array_entry_alternatives_preserve_author_selection() {
         }
     }
 }
+
+#[test]
+fn wide_joint_result_proofs_keep_the_real_first_typed_pair_witness() {
+    use wosy_compiler::{
+        check_loaded_scalar_ordered_local_proof_contexts, parse_proof_source,
+        ScalarCheckerScope, ScalarPreparationInputs, ScalarTargetLayout,
+    };
+    let owner = wosy_syntax::SourceIdentity::new("local".into(), "app".into(), "src/main.w".into(),
+        "wide-authored-result-pair".into());
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        for scope in [ScalarCheckerScope::CurrentPackage, ScalarCheckerScope::MainFlowOnly] {
+            for (disproved, written) in [(false, false), (true, false), (false, true), (true, true)] {
+                let relation = if disproved { "!=" } else { "==" };
+                let nots = "!".repeat(72);
+                let reached = if scope == ScalarCheckerScope::MainFlowOnly {
+                    r#"u8 first, u8 second = echo(3);
+                       core.require(first == second, {.stdout="";.stderr="startup pair";.code=9;.files=[];});"#
+                } else { "" };
+                let claim = format!("({nots}(left {relation} right) && left >= 3) || right == 15");
+                let proof_steps = if written { format!("{{ core.show({claim}); }}") } else { "{}".into() };
+                let text = format!(r#"%%start
+                    (u8, u8)(u8) echo = fn(value) {{ value, value }};
+                    proof agreement for echo(entry) -> (left,right) where (entry == 3 || entry == 9)
+                        ensures ({claim}) {proof_steps}
+                    {reached}
+                %%end"#);
+                let (_, catalog) = parse_proof_source(owner.clone(), text, &[]).ok().unwrap();
+                let report = check_loaded_scalar_ordered_local_proof_contexts(
+                    Vec::new(), [(catalog, Vec::new())], vec![owner.clone()],
+                    ScalarPreparationInputs { target_layout }, scope, Vec::new(),
+                ).unwrap();
+                assert!(report.active);
+                if scope == ScalarCheckerScope::CurrentPackage {
+                    assert!(report.diagnostics.is_empty());
+                    if disproved {
+                        let failed = report.symbolic_diagnostic.unwrap();
+                        assert_eq!(failed.failed_step.is_some(), written);
+                        assert!(failed.witness.intervals_at(0, 0).unwrap()
+                            .map(|(lo, hi)| (lo.to_string(), hi.to_string()))
+                            .eq([("3".into(), "3".into())]));
+                        let pair = failed.returned_pair.unwrap();
+                        assert_eq!(pair.map(|(value, _)| value.to_string()), ["3", "3"]);
+                    } else { assert!(report.symbolic_diagnostic.is_none()); }
+                } else {
+                    assert!(report.symbolic_diagnostic.is_none());
+                    if disproved {
+                        let [failure] = report.diagnostics.as_slice() else { panic!("one entered pair should fail"); };
+                        assert_eq!(failure.failed_step.is_some(), written);
+                        assert_eq!(failure.invocation.returned_pair.as_ref().unwrap()
+                            .each_ref().map(|(value, _)| value.to_string()), ["3", "3"]);
+                    } else { assert!(report.diagnostics.is_empty()); }
+                }
+            }
+        }
+    }
+}

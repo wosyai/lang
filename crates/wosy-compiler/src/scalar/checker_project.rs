@@ -19098,7 +19098,7 @@ fn pure_literal_proof_leaf(body: &FunctionCallSites, leaf: ProofLiteralType) -> 
 fn compile_result_pair_clause(
     expression: &ScalarExpression, outputs: [(&str, &ScalarType); 2],
 ) -> Result<super::checker_flow::ResultPairClause, ProjectCheck> {
-    use super::checker_flow::{ResultPairBoolean as Boolean, ResultPairClause, ResultPairTerm as Term, ResultSlotLiteral};
+    use super::checker_flow::{charge_call_work, ResultPairBoolean, ResultPairClause, ResultPairExit as Exit, ResultPairTerm as Term, ResultSlotLiteral};
     // Keep the old literal IR, not a Boolean tree, for previously admitted
     // claims. They use the same batched return checker, including its fast
     // failure witness and prepaid actual comparison.
@@ -19117,13 +19117,9 @@ fn compile_result_pair_clause(
             return Ok(ResultPairClause::Literal(ResultSlotLiteral { slot, relation, bound }));
         }
     }
-    fn compile(
-        expression: &ScalarExpression, outputs: [(&str, &ScalarType); 2], work: &mut usize,
-    ) -> Result<(Boolean, u8), ProjectCheck> {
-        // Stop before allocating a tree beyond the same bounded proof-step
-        // budget. Each recursive edge descends through this charged plan.
-        *work = work.checked_add(1).ok_or(ProjectCheck::Unsupported)?;
-        if *work > MAX_ACTUAL_CALL_DEPTH { return Err(ProjectCheck::Unsupported); }
+    fn compile_atom(
+        expression: &ScalarExpression, outputs: [(&str, &ScalarType); 2],
+    ) -> Result<([Term; 2], IntegerRelation, u8), ProjectCheck> {
         let slot = |value: &ScalarExpression| match value {
             ScalarExpression::Name { name, .. } if !is_null_literal_name(name) =>
                 outputs.iter().position(|(known, _)| name == known),
@@ -19131,24 +19127,11 @@ fn compile_result_pair_clause(
         };
         let relation = |operator| IntegerRelation::from_operator(operator).ok_or(ProjectCheck::Unsupported);
         match expression {
-            ScalarExpression::Boolean { value, .. } => Ok((Boolean::Constant(*value), 0)),
             value @ ScalarExpression::Name { .. } => {
                 let index = slot(value).ok_or(ProjectCheck::Unsupported)?;
                 if *outputs[index].1 != ScalarType::Bool { return Err(ProjectCheck::Unsupported); }
-                Ok((Boolean::Compare {
-                    operands: [Term::Slot(index), Term::Literal(1u8.into())],
-                    relation: relation(&BinaryOperator::Equal)?,
-                }, 1 << index))
-            }
-            ScalarExpression::Unary { operator: UnaryOperator::LogicalNot, operand, .. } => {
-                let (value, slots) = compile(operand, outputs, work)?;
-                Ok((Boolean::Not(Box::new(value)), slots))
-            }
-            ScalarExpression::Binary { operator: operator @ (BinaryOperator::And | BinaryOperator::Or), left, right, .. } => {
-                let (left, left_slots) = compile(left, outputs, work)?;
-                let (right, right_slots) = compile(right, outputs, work)?;
-                Ok((Boolean::Binary { and: *operator == BinaryOperator::And, operands: Box::new([left, right]) },
-                    left_slots | right_slots))
+                Ok(([Term::Slot(index), Term::Literal(1u8.into())],
+                    relation(&BinaryOperator::Equal)?, 1 << index))
             }
             ScalarExpression::Binary { operator, left, right, .. } => {
                 let left_slot = slot(left);
@@ -19174,15 +19157,50 @@ fn compile_result_pair_clause(
                     };
                     Ok(Term::Literal(literal))
                 };
-                Ok((Boolean::Compare {
-                    operands: [term(left.as_ref(), left_slot)?, term(right.as_ref(), right_slot)?],
-                    relation: relation(operator)?,
-                }, left_slot.into_iter().chain(right_slot).fold(0, |used, slot| used | (1 << slot))))
+                Ok(([term(left.as_ref(), left_slot)?, term(right.as_ref(), right_slot)?],
+                    relation(operator)?, left_slot.into_iter().chain(right_slot).fold(0, |used, slot| used | (1 << slot))))
             }
             _ => Err(ProjectCheck::Unsupported),
         }
     }
-    let (predicate, slots) = compile(expression, outputs, &mut 0)?;
+    // Build continuations backwards; the resulting program evaluates
+    // left before right and keeps both operations on one narrowed row.
+    enum Step<'a> {
+        Inspect(&'a ScalarExpression, [Exit; 2]),
+        Left(&'a ScalarExpression, [Exit; 2], usize),
+    }
+    let mut stack = vec![Step::Inspect(expression, [Exit::Boolean(false), Exit::Boolean(true)])];
+    let mut predicate = ResultPairBoolean::new();
+    let mut current = None;
+    let mut slots = 0;
+    let mut work = 0;
+    while let Some(step) = stack.pop() {
+        charge_call_work(&mut work, 1).ok_or(ProjectCheck::Unsupported)?;
+        match step {
+            Step::Left(expression, mut exits, carry) => {
+                exits[carry] = current.take().ok_or(ProjectCheck::Unsupported)?;
+                stack.push(Step::Inspect(expression, exits));
+            }
+            Step::Inspect(ScalarExpression::Boolean { value, .. }, exits) =>
+                current = Some(exits[usize::from(*value)]),
+            Step::Inspect(ScalarExpression::Unary { operator: UnaryOperator::LogicalNot, operand, .. }, mut exits) => {
+                exits.swap(0, 1);
+                stack.push(Step::Inspect(operand, exits));
+            }
+            Step::Inspect(ScalarExpression::Binary { operator, left, right, .. }, exits)
+                if matches!(operator, BinaryOperator::And | BinaryOperator::Or) =>
+            {
+                stack.push(Step::Left(left, exits, usize::from(*operator == BinaryOperator::And)));
+                stack.push(Step::Inspect(right, exits));
+            }
+            Step::Inspect(expression, exits) => {
+                let (operands, relation, used) = compile_atom(expression, outputs)?;
+                slots |= used;
+                current = Some(predicate.push(operands, relation, exits).ok_or(ProjectCheck::Unsupported)?);
+            }
+        }
+    }
+    predicate.set_entry(current.ok_or(ProjectCheck::Unsupported)?);
     Ok(ResultPairClause::Joint { predicate, slot: match slots { 1 => Some(0), 2 => Some(1), _ => None } })
 }
 
@@ -19256,9 +19274,6 @@ fn typed_proof_postcondition<'a, const AUDIT_INDUCTION: bool, const DEFER_OUTPUT
                 || !pure_result_pair_proof(body)
             { return Err(ProjectCheck::Unsupported); }
             let expression = child(&ensures_node, SyntaxKind::Expression)?;
-            if expression.descendants().take(MAX_ACTUAL_CALL_DEPTH + 1).count() > MAX_ACTUAL_CALL_DEPTH {
-                return Err(ProjectCheck::Unsupported);
-            }
             let [left, right] = boundary.results.as_slice() else { return Err(ProjectCheck::Unsupported); };
             let [first, second] = output_names.as_slice() else { return Err(ProjectCheck::InvalidProof); };
             let outputs = [(first.as_str(), &left.ty), (second.as_str(), &right.ty)];

@@ -6981,11 +6981,150 @@ pub(super) enum ResultPairTerm {
 }
 
 #[cfg(feature = "internal-checker")]
-pub(super) enum ResultPairBoolean {
-    Constant(bool),
-    Compare { operands: [ResultPairTerm; 2], relation: IntegerRelation },
-    Not(Box<Self>),
-    Binary { and: bool, operands: Box<[Self; 2]> },
+#[derive(Clone, Copy)]
+pub(super) enum ResultPairExit {
+    Boolean(bool),
+    Test(usize),
+}
+
+#[cfg(feature = "internal-checker")]
+struct ResultPairTest {
+    operands: [ResultPairTerm; 2],
+    relation: IntegerRelation,
+    exits: [ResultPairExit; 2],
+    possible: u8,
+}
+
+#[cfg(feature = "internal-checker")]
+pub(super) struct ResultPairBoolean {
+    entry: ResultPairExit,
+    tests: Vec<ResultPairTest>,
+}
+
+#[cfg(feature = "internal-checker")]
+impl ResultPairBoolean {
+    pub(super) fn new() -> Self {
+        Self { entry: ResultPairExit::Boolean(false), tests: Vec::new() }
+    }
+
+    pub(super) fn set_entry(&mut self, entry: ResultPairExit) { self.entry = entry; }
+
+    pub(super) fn push(
+        &mut self, operands: [ResultPairTerm; 2], relation: IntegerRelation, exits: [ResultPairExit; 2],
+    ) -> Option<ResultPairExit> {
+        let possible = self.possible(exits[0])? | self.possible(exits[1])?;
+        let id = self.tests.len();
+        self.tests.push(ResultPairTest { operands, relation, exits, possible });
+        Some(ResultPairExit::Test(id))
+    }
+
+    fn possible(&self, pc: ResultPairExit) -> Option<u8> {
+        Some(match pc {
+            ResultPairExit::Boolean(lane) => 1 << usize::from(lane),
+            ResultPairExit::Test(index) => self.tests.get(index)?.possible,
+        })
+    }
+
+    fn exact(&self, points: &[BigInt; 2], work: &mut usize) -> Option<bool> {
+        let mut next = self.entry;
+        loop {
+            charge_call_work(work, 1)?;
+            match next {
+                ResultPairExit::Boolean(value) => return Some(value),
+                ResultPairExit::Test(index) => {
+                    let node = self.tests.get(index)?;
+                    let [left, right] = node.operands.each_ref();
+                    let result = node.relation.accepts(left.exact(points)?.cmp(right.exact(points)?));
+                    next = node.exits[usize::from(result)];
+                }
+            }
+        }
+    }
+
+    // The terminal mask changes reachability only of the report, not the
+    // declaring proof. A condition and its continuation share the same row.
+    fn visit(
+        &self, row: &IntegerRow, outputs: &[PreparedPairValue<'_>; 2], selected: [bool; 2], work: &mut usize,
+        accept: &mut dyn FnMut(Cow<'_, IntegerRow>, usize, &mut usize) -> Option<bool>,
+    ) -> Option<bool> {
+        let terminal_mask = u8::from(selected[0]) | (u8::from(selected[1]) << 1);
+        let mut pending = vec![(Cow::Borrowed(row), self.entry)];
+        enum Projection {
+            Same,
+            Separate(IntegerRow),
+        }
+        let mut projected = Vec::new();
+        while let Some((row, pc)) = pending.pop() {
+            charge_call_work(work, 1)?;
+            let node = match pc {
+                ResultPairExit::Boolean(value) => {
+                    let lane = usize::from(value);
+                    if selected[lane] && accept(row, lane, work)? { return Some(true); }
+                    continue;
+                }
+                ResultPairExit::Test(index) => self.tests.get(index)?,
+            };
+            let [left, right] = node.operands.each_ref()
+                .map(|term| PreparedPairValue::resolve(term, outputs));
+            let atom = match (left?, right?) {
+                (PreparedPairValue::Literal(left), PreparedPairValue::Literal(right)) => {
+                    let lane = usize::from(node.relation.accepts(left.cmp(right)));
+                    pending.push((row, node.exits[lane]));
+                    continue;
+                }
+                (PreparedPairValue::Axis(axis), PreparedPairValue::Literal(bound)) =>
+                    OrdinaryIntegerAtom::Literal(axis, node.relation, bound),
+                (PreparedPairValue::Literal(bound), PreparedPairValue::Axis(axis)) =>
+                    OrdinaryIntegerAtom::Literal(axis, node.relation.reversed(), bound),
+                (PreparedPairValue::Axis(left), PreparedPairValue::Axis(right)) =>
+                    OrdinaryIntegerAtom::Lexical([left, right], node.relation),
+            };
+            let lanes = [terminal_mask & self.possible(node.exits[0])? != 0,
+                terminal_mask & self.possible(node.exits[1])? != 0];
+            if !lanes[0] && !lanes[1] { continue; }
+            let source = row.as_ref();
+            let interrupted = IntegerInputs::visit_ordinary_atom::<true>(source, &atom, lanes, work, &mut |candidate, lane, work| {
+                if projected.is_empty() {
+                    if let ResultPairExit::Boolean(value) = node.exits[lane] {
+                        let selected_lane = usize::from(value);
+                        return if selected[selected_lane] { accept(candidate, selected_lane, work) } else { Some(false) };
+                    }
+                }
+                charge_call_work(work, 1)?;
+                let projection = match candidate {
+                    Cow::Borrowed(original) if std::ptr::eq(original, source) => Projection::Same,
+                    Cow::Borrowed(other) => {
+                        charge_call_work(work, other.len())?;
+                        Projection::Separate(other.clone())
+                    }
+                    Cow::Owned(other) => Projection::Separate(other),
+                };
+                projected.push((projection, node.exits[lane]));
+                Some(false)
+            })?;
+            if interrupted { return Some(true); }
+            let mut source = Some(row);
+            let mut same = projected.iter().filter(|(row, _)| matches!(row, Projection::Same)).count();
+            // Reverse the staging push to keep the exact source visitor's
+            // first counterexample order across short-circuit decisions.
+            for (projection, next) in projected.drain(..).rev() {
+                let row = match projection {
+                    Projection::Separate(row) => Cow::Owned(row),
+                    Projection::Same => {
+                        same = same.checked_sub(1)?;
+                        if same == 0 { source.take()? }
+                        else {
+                            let original = source.as_ref()?;
+                            charge_call_work(work, original.len())?;
+                            (*original).clone()
+                        }
+                    }
+                };
+                pending.push((row, next));
+            }
+        }
+        Some(false)
+    }
 }
 
 #[cfg(feature = "internal-checker")]
@@ -7109,60 +7248,6 @@ impl ResultPairTerm {
         match self {
             Self::Slot(slot) => points.get(*slot),
             Self::Literal(value) => Some(value),
-        }
-    }
-}
-
-#[cfg(feature = "internal-checker")]
-impl ResultPairBoolean {
-    fn exact(&self, points: &[BigInt; 2], work: &mut usize) -> Option<bool> {
-        charge_call_work(work, 1)?;
-        Some(match self {
-            Self::Constant(value) => *value,
-            Self::Compare { operands, relation } => relation.accepts(operands[0].exact(points)?.cmp(operands[1].exact(points)?)),
-            Self::Not(value) => !value.exact(points, work)?,
-            Self::Binary { and, operands } => {
-                let left = operands[0].exact(points, work)?;
-                if left == *and { operands[1].exact(points, work)? } else { left }
-            }
-        })
-    }
-
-    // A visitor may stop on the first witnessed row. Left and right are
-    // checked on the same narrowed row, never on independent marginals.
-    fn visit(
-        &self, row: &IntegerRow, outputs: &[PreparedPairValue<'_>; 2], selected: [bool; 2], work: &mut usize,
-        accept: &mut dyn FnMut(Cow<'_, IntegerRow>, usize, &mut usize) -> Option<bool>,
-    ) -> Option<bool> {
-        charge_call_work(work, 1)?;
-        match self {
-            Self::Constant(value) => visit_pair_constant(row, *value, selected, work, accept),
-            Self::Compare { operands, relation } => {
-                let [left, right] = [PreparedPairValue::resolve(&operands[0], outputs)?,
-                    PreparedPairValue::resolve(&operands[1], outputs)?];
-                let atom = match (left, right) {
-                    (PreparedPairValue::Literal(left), PreparedPairValue::Literal(right)) =>
-                        return visit_pair_constant(row, relation.accepts(left.cmp(right)), selected, work, accept),
-                    (PreparedPairValue::Axis(axis), PreparedPairValue::Literal(bound)) =>
-                        OrdinaryIntegerAtom::Literal(axis, *relation, bound),
-                    (PreparedPairValue::Literal(bound), PreparedPairValue::Axis(axis)) =>
-                        OrdinaryIntegerAtom::Literal(axis, relation.reversed(), bound),
-                    (PreparedPairValue::Axis(left), PreparedPairValue::Axis(right)) =>
-                        OrdinaryIntegerAtom::Lexical([left, right], *relation),
-                };
-                IntegerInputs::visit_ordinary_atom::<true>(row, &atom, selected, work, &mut |row, lane, work| accept(row, lane, work))
-            }
-            Self::Not(value) => value.visit(row, outputs, [selected[1], selected[0]], work,
-                &mut |row, lane, work| accept(row, 1 - lane, work)),
-            Self::Binary { and, operands } => {
-                let continuing = usize::from(*and);
-                let mut left = selected;
-                left[continuing] = true;
-                operands[0].visit(row, outputs, left, work, &mut |row, lane, work| {
-                    if lane == continuing { operands[1].visit(&row, outputs, selected, work, accept) }
-                    else { accept(row, lane, work) }
-                })
-            }
         }
     }
 }
@@ -7319,9 +7404,10 @@ fn joint_result_proof_stops_before_budgeting_later_comparison_rows() {
     let mut exhaustive_work = 0;
     let _ = inputs.ordinary_comparison([0, 1], relation, [true, false], &mut exhaustive_work).unwrap();
     let mut work = FORMER_TRANSFER_CEILING - exhaustive_work + 1;
-    let predicate = ResultPairBoolean::Compare {
-        operands: [ResultPairTerm::Slot(0), ResultPairTerm::Slot(1)], relation,
-    };
+    let mut predicate = ResultPairBoolean::new();
+    let branch = predicate.push([ResultPairTerm::Slot(0), ResultPairTerm::Slot(1)], relation,
+        [ResultPairExit::Boolean(false), ResultPairExit::Boolean(true)]).unwrap();
+    predicate.set_entry(branch);
     let [row] = inputs.0.as_slice() else { panic!("one independent input row"); };
     let mut observed = 0;
     let stopped = predicate.visit(row, &[PreparedPairValue::Axis(0), PreparedPairValue::Axis(1)],
