@@ -3554,7 +3554,7 @@ pub(crate) struct ClosedBody {
     pub(crate) projected_checked_mutable_receivers: BTreeSet<usize>,
     pub(crate) inline_checked_discards: BTreeMap<usize, bool>,
     pub(crate) inline_checked_immediate_reads: BTreeMap<usize, (usize, bool)>,
-    pub(crate) inline_checked_exits: BTreeMap<usize, Vec<usize>>,
+    pub(crate) projected_checked_exits: BTreeMap<usize, BTreeMap<usize, usize>>,
     pub(crate) guarded_array_descriptor_leaf: bool,
     pub(crate) guarded_array_descriptor_forward: Option<usize>,
     pub(crate) guarded_array_descriptor_producer_choice: Option<usize>,
@@ -3724,7 +3724,7 @@ impl ClosedAggregates {
                     _ => None,
                 }).ok_or("inline checked result has no exact owned output mode")?;
                 let optional = origins.iter().any(|origin| matches!(origin, ReferenceOrigin::Null { .. }));
-                if let Some((receipt, _)) = exact_checked_projected_receiver_uses(&caller, occurrence, point, index.as_ref(), Some(&alias_rows), mode) {
+                if let Some((receipt, _)) = exact_checked_projected_receiver_uses(&caller, occurrence, point, index.as_ref(), Some(&alias_rows), true, mode) {
                     if receipt.1 != optional || plan.projected_checked_receivers.insert(ordinal, receipt).is_some()
                         || !plan.inline_checked_receivers.insert(ordinal) {
                         return Err("inline checked result changed its caller receipt".into());
@@ -3733,7 +3733,7 @@ impl ClosedAggregates {
                         plan.projected_checked_mutable_receivers.insert(ordinal);
                     }
                     if receipt.0.0 != caller.sites.structure.root.0 {
-                        plan.inline_checked_exits.entry(receipt.0.0).or_default().push(ordinal);
+                        plan.projected_checked_exits.entry(receipt.0.0).or_default().insert(receipt.0.1, ordinal);
                     }
                 } else if checked_projected_result_discard(&caller, occurrence, point, index.as_ref(), mode) == Some(optional) {
                     if plan.inline_checked_discards.insert(ordinal, optional).is_some() {
@@ -6627,7 +6627,7 @@ fn checked_projected_receiver_uses(
 ) -> Option<(((usize, usize), bool), BTreeSet<CfgPointId>)> {
     let call = caller.cfg.primary_call_point(occurrence)?;
     if target_body(declarations, caller.cfg, call)? != producer { return None; }
-    exact_checked_projected_receiver_uses(caller, occurrence, call, None, None, ScalarReferenceMutability::Shared)
+    exact_checked_projected_receiver_uses(caller, occurrence, call, None, None, false, ScalarReferenceMutability::Shared)
 }
 
 struct CheckedReceiverUseIndex {
@@ -6729,10 +6729,9 @@ fn inline_shared_child_parent(fact: &ReferenceOrigin) -> Option<(CfgPointId, &Re
 
 fn exact_checked_projected_receiver_uses<'a>(
     caller: &'a Body<'_>, occurrence: OccurrenceOrdinal, call: CfgPointId, uses: Option<&CheckedReceiverUseIndex>,
-    aliases: Option<&std::cell::OnceCell<CheckedReceiverAliasRows<'a>>>, mode: ScalarReferenceMutability,
+    aliases: Option<&std::cell::OnceCell<CheckedReceiverAliasRows<'a>>>,
+    allow_nested: bool, mode: ScalarReferenceMutability,
 ) -> Option<(((usize, usize), bool), BTreeSet<CfgPointId>)> {
-    // Only the selected inline protocol carries exact nested scope receipts.
-    let allow_nested = aliases.is_some();
     let at = caller.cfg.points.get(call.0)?;
     let [bind] = at.successors.as_slice() else { return None; };
     let bound = caller.cfg.points.get(bind.0)?;
@@ -9680,6 +9679,7 @@ fn closed_aggregates<'a>(
             let mut routes = Vec::new();
             let mut wrapper_claims = BTreeMap::<BodyKey, BTreeMap<usize, usize>>::new();
             let mut dependent_routes = BTreeMap::<BodyKey, Vec<usize>>::new();
+            let mut receiver_indices = BTreeMap::new();
             'projected: for (&producer, plan) in projected_checked_returns {
                 if result.bodies.contains_key(&producer) { continue; }
                 let Some(declaration) = module_at(producer.0).and_then(|row| row.calls.function_body(producer.1, producer.2))
@@ -9710,13 +9710,22 @@ fn closed_aggregates<'a>(
                             is_monomorphic: true, supports_input_result: false };
                         let found = caller.cfg.primary_call_point(site.occurrence);
                         let receive = found.filter(|&point| target_body(&declarations, caller.cfg, point) == Some(current))
-                            .and_then(|point| exact_checked_projected_receiver_uses(&caller, site.occurrence, point, None, None, mode))
+                            .and_then(|point| {
+                                let index = if body_sites.call_occurrences.len() > 1 {
+                                    receiver_indices.entry(site.body).or_insert_with(||
+                                        CheckedReceiverUseIndex::build(&caller, body_sites.call_occurrences.iter()
+                                            .map(|entry| entry.ordinal).filter(|&ordinal| caller.cfg.primary_call_point(ordinal)
+                                                .and_then(|call| caller.cfg.points.get(call.0))
+                                                .is_some_and(|point| point.possible_origins.is_some())))).as_ref()
+                                } else { None };
+                                exact_checked_projected_receiver_uses(&caller, site.occurrence, point, index, None, true, mode)
+                            })
                             .map(|(position, _)| position);
                         if let Some(receive) = receive {
                             if plan.checked_indexed_alternatives.as_ref().is_some_and(|choice| !choice.nulls.is_empty())
                                 && !receive.1
                             { continue 'projected; }
-                            receivers.push((site.body, site.occurrence.0, receive));
+                            receivers.push((site.body, site.occurrence.0, receive, body_sites.structure.root.0));
                         } else if crate::scalar::typecheck::is_module_private_name(&function.name) && !function.body.unsafe_context
                             && !result.bodies.contains_key(&site.body)
                             && current != site.body
@@ -9729,7 +9738,7 @@ fn closed_aggregates<'a>(
                         } else { continue 'projected; }
                     }
                 }
-                if receivers.is_empty() || receivers.iter().any(|(caller, call, receive)|
+                if receivers.is_empty() || receivers.iter().any(|(caller, call, receive, _)|
                     result.bodies.get(caller).and_then(|body| body.projected_checked_receivers.get(call))
                         .is_some_and(|previous| previous != receive))
                 { continue; }
@@ -9773,9 +9782,12 @@ fn closed_aggregates<'a>(
                     result.bodies.entry(wrapper).or_default().checked_backing_wrapper =
                         wrapper_claims[&wrapper].first_key_value().map(|(&call, _)| call);
                 }
-                for (caller, call, receive) in receivers {
+                for (caller, call, receive, root) in receivers {
                     let body = result.bodies.entry(caller).or_default();
                     body.projected_checked_receivers.insert(call, receive);
+                    if receive.0.0 != root {
+                        body.projected_checked_exits.entry(receive.0.0).or_default().insert(receive.0.1, call);
+                    }
                     if mode == ScalarReferenceMutability::Mutable { body.projected_checked_mutable_receivers.insert(call); }
                 }
             }

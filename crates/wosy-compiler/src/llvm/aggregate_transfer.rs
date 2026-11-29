@@ -2350,16 +2350,16 @@ pub(super) fn capture_projected_checked_receiver(
     Ok(true)
 }
 
-pub(super) fn release_inline_checked_scope<'ctx>(
+pub(super) fn release_projected_checked_scope<'ctx>(
     context: &'ctx Context, state: &mut EmitState<'ctx, '_>, block: &ScalarBlock,
 ) -> Result<(), String> {
     let Some(frame) = state.aggregate.as_mut() else { return Ok(()); };
-    if frame.plan.inline_checked_exits.is_empty() { return Ok(()); }
+    if frame.plan.projected_checked_exits.is_empty() { return Ok(()); }
     let ordinal = state.body_call_nodes.and_then(|nodes| nodes.block_ordinal(block))
-        .ok_or("anonymous checked cleanup lacks its exact lexical exit block")?;
-    let Some(calls) = frame.plan.inline_checked_exits.get(&ordinal) else { return Ok(()); };
-    let live = calls.iter().map(|call| frame.projected_checked_live.remove(call)
-        .ok_or("missing anonymous checked backing at lexical exit")).collect::<Result<Vec<_>, _>>()?;
+        .ok_or("projected checked cleanup lacks its exact lexical exit block")?;
+    let Some(calls) = frame.plan.projected_checked_exits.get(&ordinal) else { return Ok(()); };
+    let live = calls.values().map(|call| frame.projected_checked_live.remove(call)
+        .ok_or("missing projected checked backing at lexical exit")).collect::<Result<Vec<_>, _>>()?;
     frame.projected_checked_consumed += live.len();
     release_projected_checked_backings(context, state, live.into_iter().rev())
 }
@@ -2389,8 +2389,8 @@ pub(super) fn release_checked_backing<'ctx>(
     state: &mut EmitState<'ctx, '_>,
 ) -> Result<(), String> {
     let Some(aggregate) = &mut state.aggregate else { return Ok(()) };
-    if aggregate.plan.inline_checked_exits.values().flatten().any(|call| aggregate.projected_checked_live.contains_key(call)) {
-        return Err("anonymous checked backing escaped its planned lexical exit".into());
+    if aggregate.plan.projected_checked_exits.values().flat_map(|items| items.values()).any(|call| aggregate.projected_checked_live.contains_key(call)) {
+        return Err("projected checked backing escaped its planned lexical exit".into());
     }
     let live = std::mem::take(&mut aggregate.projected_checked_live);
     aggregate.projected_checked_consumed += live.len();

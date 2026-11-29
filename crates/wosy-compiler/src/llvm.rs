@@ -4541,7 +4541,7 @@ fn emit_block_at<'ctx, 'module>(
     ownership::release_guarded_scalar(context, state, block.span)?;
     aggregate_transfer::release_scope(context, state, block)?;
     release_scope_runtime_array_owners(context, state, &runtime_array_owners)?;
-    aggregate_transfer::release_inline_checked_scope(context, state, block)?;
+    aggregate_transfer::release_projected_checked_scope(context, state, block)?;
     if matches!(emission, BlockEmission::Return(_)) {
         aggregate_transfer::release_checked_backing(context, state)?;
     }
@@ -4645,7 +4645,7 @@ fn emit_project_block_at<'ctx, 'module>(
     aggregate_transfer::release_scope(context, state, block)?;
     projected_owner::release_root(context, state, block)?;
     release_scope_runtime_array_owners(context, state, &runtime_array_owners)?;
-    aggregate_transfer::release_inline_checked_scope(context, state, block)?;
+    aggregate_transfer::release_projected_checked_scope(context, state, block)?;
     if matches!(emission, BlockEmission::Return(_)) {
         aggregate_transfer::release_checked_backing(context, state)?;
     }
