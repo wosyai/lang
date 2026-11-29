@@ -22,6 +22,10 @@ pub(super) struct PreparedCheckerDirective {
     pub(super) operation: CheckerOperation,
     pub(super) condition: ByteSpan,
     pub(super) predicate: Option<CheckerPredicate>,
+    // The compact Integer predicate came from a bare lexical read,
+    // not a contextual place. No operand tree is retained for this form.
+    #[cfg(feature = "internal-checker")]
+    pub(super) compact_lexical_integer: bool,
     pub(super) initializer_predicate: Option<InitializerPredicate>,
     pub(super) call_signature: Option<CheckedCallSignature>,
     pub(super) output: CheckedLiteralOutput,

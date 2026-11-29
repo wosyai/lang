@@ -13068,6 +13068,77 @@ fn immutable_integer_join_requirements(body: &FunctionCallSites) -> Option<Vec<B
     (covered.len() == structure.checker_directives.len()).then_some(covered)
 }
 
+
+/// Re-establish an obligation from the live, typed branch immediately
+/// enclosing it. Do not carry any value, epoch, or side-effect assumption
+/// past an opaque call. This certificate covers this directive only; it
+/// neither models the enclosing unsafe operation nor its possible calls.
+#[cfg(feature = "internal-checker")]
+fn immediately_rechecked_integer_requirements(body: &FunctionCallSites) -> Option<Vec<ByteSpan>> {
+    use super::reference::{NamedPlaceRootIdentity, OccurrenceEdge, OccurrenceNode, OccurrenceParent, PlainNameIdentity};
+    let st = &body.structure;
+    if !body.arms.is_empty() || st.checker_directives.is_empty()
+        || !st.blocks.iter().any(|block| block.unsafe_context)
+    { return None; }
+    // A contextual identity is not an unexposed scalar.
+    let exposed = (0..body.occurrences.len()).filter_map(|at| match
+        body.prepared_named_place_root(OccurrenceOrdinal(at)) {
+            Some(NamedPlaceRootIdentity::Lexical(binding)) => Some(binding),
+            _ => None,
+    }).collect::<HashSet<_>>();
+    let read = |at, binding: &ReferenceBindingId, ty: &ScalarType| {
+        let Some(OccurrenceNode::Expression(value)) = st.edges.get(&(
+            OccurrenceParent::Expression(at),OccurrenceEdge::BinaryLeft)) else { return false; };
+        st.checked_types.expressions.get(value) == Some(ty)
+            && matches!(body.prepared_plain_name(*value),Some(PlainNameIdentity::Lexical(selected)) if selected==binding)
+    };
+    let mut covered = HashSet::new();
+    let mut spans = Vec::new();
+    for (&at, conditional) in &body.conditionals {
+        let (condition, yes, no) = match conditional {
+            ConditionalRegion::Unit { condition, then_block, fallthrough, .. } if *fallthrough == at =>
+                (*condition, *then_block, None),
+            ConditionalRegion::Value { condition, then_block, else_block, resume, .. } if *resume == at =>
+                (*condition, *then_block, Some(*else_block)),
+            _ => continue,
+        };
+        let Some(CheckerPredicate::Integer(gate)) = st.checker_branches.get(&condition) else { continue; };
+        if gate.binding.kind != super::ReferenceBindingKind::Declared || exposed.contains(&gate.binding)
+            || !read(condition,&gate.binding,&gate.ty)
+            || st.checked_types.expressions.get(&condition) != Some(&ScalarType::Bool)
+            || st.edges.get(&(OccurrenceParent::Expression(at),OccurrenceEdge::Condition))
+                != Some(&OccurrenceNode::Expression(condition))
+        { continue; }
+        let Some(relation) = IntegerRelation::from_operator(&gate.operator) else { continue; };
+        for (block,edge,accepted) in [(Some(yes),OccurrenceEdge::ThenBranch,true),
+            (no,OccurrenceEdge::ElseBranch,false)] {
+            let Some(block) = block else { continue; };
+            let region = st.blocks.get(block.0)?;
+            if region.unsafe_context || st.edges.get(&(OccurrenceParent::Expression(at),edge))
+                != Some(&OccurrenceNode::Block(block))
+            { continue; }
+            let Some(item) = region.items.first() else { continue; };
+            let BlockItemKind::Evaluation { expression: site } = item.kind else { continue; };
+            let Some(directive) = st.checker_directives.get(&site) else { continue; };
+            if directive.operation != CheckerOperation::Require
+                || st.edges.get(&(OccurrenceParent::Block(block),OccurrenceEdge::ExpressionItem { item: item.position }))
+                    != Some(&OccurrenceNode::Expression(site))
+            { continue; }
+            let Some(CheckerPredicate::Integer(required)) = &directive.predicate else { continue; };
+            if !directive.compact_lexical_integer || required.binding != gate.binding
+                || required.ty != gate.ty
+            { continue; }
+            let (lower,upper) = super::typecheck::integer_bounds(&gate.ty)?;
+            let gate_relation = if accepted { relation } else { relation.complement() };
+            let live = IntegerSet::closed_interval(lower,upper)?.keep_relation(gate_relation,&gate.bound);
+            if !live.every(IntegerRelation::from_operator(&required.operator)?,&required.bound) { continue; }
+            if !covered.insert(site) { return None; }
+            spans.push(body.occurrences.get(site.0)?.span);
+        }
+    }
+    (covered.len() == st.checker_directives.len()).then_some(spans)
+}
+
 #[cfg(feature = "internal-checker")]
 fn integer_literal_join_bounds<'a>(body: &'a FunctionCallSites, root: OccurrenceOrdinal, ty: &ScalarType)
     -> Option<(&'a BigInt, &'a BigInt)> {
@@ -13229,6 +13300,7 @@ fn prove_typed_local_roots(
             let body = calls.function_body(module, item, None).ok_or(ProjectCheck::MissingRootOccurrences)?;
             if let Some(sites) = literal_boolean_requirements(body)
                 .or_else(|| immutable_integer_join_requirements(body))
+                .or_else(|| immediately_rechecked_integer_requirements(body))
                 .or_else(|| envelopes.close_guarded_formals((module,item)))
                 .or_else(|| return_congruence::requirements_from_completed_readonly_calls(
                     project,calls,(module,item),body))
@@ -27076,6 +27148,52 @@ i32(i32) transform=fn(x) { x };
         }
     }
 
+
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    fn rechecked_requirement_borrows_no_pre_opaque_value_or_epoch() {
+        let app = source("src/main.w","recheck-after-opaque");
+        let make = |before: &str, inside: &str, relation: &str| format!(r#"%%start
+            host = extern wasm "host" {{ unsafe unit() action; unsafe unit(*?u8) expose; }};
+            unit(u8) independent = fn(value) {{
+                u8 current = value;
+                {before}
+                if (current >= 6) {{
+                    {inside}
+                    core.require(current {relation}, {OUTPUT});
+                }};
+            }};
+        %%end"#);
+        let opaque = "unsafe { host.action(); };";
+        for layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+            for (program, certified) in [
+                (make(opaque,"",">= 5"),true),
+                (make(opaque,"",">= 7"),false),
+                (make("",opaque,">= 5"),false),
+                (make("unsafe { host.expose(&?current); };","",">= 5"),false),
+            ] {
+                let prepare = || prepare_loaded_scalar_ordered_local_proof_contexts(
+                    vec![(declarations(&app,&program),Vec::new())],[],vec![app.clone()],
+                    ScalarPreparationInputs {target_layout:layout},ScalarCheckerScope::CurrentPackage,Vec::new(),
+                ).unwrap();
+                let configured=prepare();
+                let PreparedConfiguredCheck::Plain { owner, .. }=&configured.owner else {panic!("plain prepared project");};
+                let (project,calls)=owner.parts();
+                let target=project.modules[0].items.iter().position(|item|
+                    matches!(item,ScalarItem::Function(f) if f.name=="independent")).unwrap();
+                let body=calls.function_body(0,target,None).unwrap();
+                let evidence=immediately_rechecked_integer_requirements(body);
+                assert_eq!(evidence.as_ref().map(Vec::len),certified.then_some(1));
+                if certified {
+                    let [range]=evidence.as_deref().unwrap() else {unreachable!()};
+                    assert!(program[range.start as usize..range.end as usize].starts_with("core.require("));
+                    assert!(configured.run().unwrap().directives.is_empty());
+                    assert!(prepare().run_private_authored_root(std::num::NonZeroUsize::MIN).unwrap().0.directives.is_empty());
+                }
+            }
+        }
+    }
 
     #[cfg(feature = "internal-checker")]
     #[test]

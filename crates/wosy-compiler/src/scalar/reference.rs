@@ -8781,6 +8781,9 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                 PreparedCheckerDirective {
                     operation: marker.operation,
                     condition: expression_span(condition),
+                    #[cfg(feature = "internal-checker")]
+                    compact_lexical_integer: matches!(predicate, Some(super::checker_flow::CheckerPredicate::Integer(_)))
+                        && super::checker_flow::IntegerComparison::from_expression(condition).is_some(),
                     predicate,
                     initializer_predicate,
                     call_signature,

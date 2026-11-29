@@ -1098,6 +1098,41 @@ fn check_configured_opaque_builder_does_not_infer_no_escape_from_missing_exports
     }
 }
 
+
+#[test]
+fn check_reproves_an_immediate_private_guard_after_opaque_code() {
+    let app = |before: &str, inside: &str, bound: i32| format!(r#"%%start
+        host = extern wasm "host" {{ unsafe unit() action; }};
+        unit(i32) independent = fn(value) {{
+            {before}
+            if (value >= 6) {{
+                {inside}
+                core.require(value >= {bound},
+                    {{.stdout=""; .stderr="fresh guarded observation"; .code=47; .files=[];}});
+            }};
+        }};
+    %%end"#);
+    let builder_and_ffi = format!(r#"{OPAQUE_CHECK_BUILDER}
+[targets.app.ffi]
+allow_extern = [{{ package = "src", namespaces = ["host"] }}]
+allow_unsafe = ["src"]
+"#);
+    let host = "unsafe { host.action(); };";
+    let fixture = Fixture::new();
+    for (before, inside, bound, proved) in [(host,"",5,true), (host,"",7,false), ("",host,5,false)] {
+        fixture.package("", "wasm-wasip1", "dev", &builder_and_ffi, &app(before,inside,bound));
+        for flags in [vec!["--declared-package"], vec!["--declared-package", "--all-errors"]] {
+            let output = fixture.run(&flags);
+            if proved {
+                assert_terminal(&output, 0, b"", b"");
+            } else {
+                assert_terminal(&output, 2, b"", b"wosy: check: unsupported analysis; no result published\n");
+            }
+            assert!(!fixture.output().exists());
+        }
+    }
+}
+
 #[test]
 fn check_configured_opaque_builder_does_not_treat_invalid_exports_as_omitted() {
     let app = r#"%%start
