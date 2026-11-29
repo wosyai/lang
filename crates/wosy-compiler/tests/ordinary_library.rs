@@ -5183,12 +5183,23 @@ fn checked_projected_reference_forwards_a_selected_anonymous_original_to_its_cal
 %%end"#);
     let mixed_sibling_discard = mixed_sibling.replace("*u64 value = _direct(count+1);\n    *value", "_direct(count+1);\n    20");
     let mixed_sibling_immediate = mixed_sibling.replace("*u64 value = _direct(count+1);\n    *value", "*(_direct(count+1))");
+    let mixed_sibling_peers = mixed_sibling
+        .replace("*u64 value = _direct(count+1);", "*u64 value = _peer2(count+1);")
+        .replace("%%end", r#"*u64(u64) _peer1 = fn(count) { *u64 held = _direct(count); *u64 alias = held; alias };
+*u64(u64) _peer2 = fn(count) { _peer1(count) };
+%%end"#);
+    let mixed_sibling_peers_null = mixed_sibling_peers
+        .replace("_direct = fn(count) {", "_direct = fn(count) { if (count == 1) { null } else {")
+        .replace("    &root[0].tips[0].payload[0]\n};\nu64(u64) observe_sibling", "    &root[0].tips[0].payload[0]\n} };\nu64(u64) observe_sibling")
+        .replace("; *result };", "; if (result == null) { 0 } else { *result } };")
+        .replace("    *value\n};", "    if (value == null) { 0 } else { *value }\n};");
     let source = source("checked-anonymous-result-forward", "src/main.w");
     for (suffix, text) in [("", &text), ("-relayed", &relayed), ("-null", &optional), ("-exclusive", &exclusive),
         ("-lexical", &lexical), ("-lexical-exclusive", &lexical_exclusive),
         ("-conditional", &branch), ("-conditional-null", &branch_null), ("-conditional-exclusive", &branch_exclusive),
         ("-mixed", &mixed), ("-mixed-null", &mixed_nullable), ("-mixed-named-null", &mixed_named_nullable), ("-mixed-exclusive", &mixed_exclusive), ("-mixed-sibling", &mixed_sibling),
-        ("-mixed-sibling-discard", &mixed_sibling_discard), ("-mixed-sibling-immediate", &mixed_sibling_immediate)] {
+        ("-mixed-sibling-discard", &mixed_sibling_discard), ("-mixed-sibling-immediate", &mixed_sibling_immediate),
+        ("-mixed-sibling-peers", &mixed_sibling_peers), ("-mixed-sibling-peers-null", &mixed_sibling_peers_null)] {
         for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
             let prepared = prepare_scalar_project_with_access(vec![(declarations(&source, &text), Vec::new())],
                 vec![source.clone()], ScalarPreparationInputs { target_layout }, Some(wosy_stdlib_source::CheckedAccessComponent::linked()))
@@ -5211,6 +5222,15 @@ fn checked_projected_reference_forwards_a_selected_anonymous_original_to_its_cal
                     "named leaf and anonymous leaf must use the same output ABI: {body}");
                 let producer = module.get_function(&function_with_suffix(&module, "_direct")).unwrap();
                 assert_eq!(producer.count_params(), 2);
+            }
+            if suffix.contains("-peers") {
+                for name in ["_peer1", "_peer2"] {
+                    let peer = module.get_function(&function_with_suffix(&module, name)).unwrap();
+                    let ir = peer.print_to_string().to_string();
+                    assert_eq!(peer.count_params(), 2);
+                    assert!(ir.contains("checked_backing_call = call") && !ir.contains("alloca ptr")
+                        && !ir.contains("@__wosy_core_alloc") && !ir.contains("@__wosy_core_free"), "{ir}");
+                }
             }
             assert_eq!(ir.lines().filter(|line| line.contains("call void @__wosy_core_free(ptr %checked_backing_base")).count(),
                 if suffix.starts_with("-mixed-sibling") { 2 } else { 1 });
