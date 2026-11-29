@@ -16167,12 +16167,6 @@ impl PreparedProofModule {
         if variant_match.is_some() && !matches!(typed.goal, TypedProofGoal::Literal { .. }) {
             return Err(ProjectCheck::Unsupported);
         }
-        if !typed.is_result_pair() && matches!(typed.result_type, ScalarType::Bool | ScalarType::Char)
-            && proof.node.children().find(|node| node.kind() == SyntaxKind::ProofWhere)
-                .is_some_and(|clause| clause.descendants().take(MAX_ACTUAL_CALL_DEPTH + 1).count() > MAX_ACTUAL_CALL_DEPTH)
-        {
-            return Err(ProjectCheck::Unsupported);
-        }
         #[cfg(feature = "internal-checker")]
         let paired_formal_domain = allow_qualified_entry && proof_source == &proof.owner.source
             && configured_paired_formal_witness(typed.body, &typed.goal);
@@ -19005,11 +18999,9 @@ fn checked_affine_old_output(
 #[cfg(feature = "internal-checker")]
 fn checked_boolean_claim(expression: &ScalarExpression, name: &str) -> Option<bool> {
     if is_null_literal_name(name) { return None; }
+    let (expression, negated) = proof_literal_polarity(expression);
     let is_name = |expression: &ScalarExpression| matches!(expression, ScalarExpression::Name { name: known, .. } if known == name);
-    if is_name(expression) { return Some(true); }
-    if let ScalarExpression::Unary { operator: UnaryOperator::LogicalNot, operand, .. } = expression {
-        return is_name(operand).then_some(false);
-    }
+    if is_name(expression) { return Some(!negated); }
     let ScalarExpression::Binary { operator: operator @ (BinaryOperator::Equal | BinaryOperator::NotEqual), left, right, .. } = expression
         else { return None; };
     let literal = |term: &ScalarExpression| match term {
@@ -19017,7 +19009,17 @@ fn checked_boolean_claim(expression: &ScalarExpression, name: &str) -> Option<bo
         _ => None,
     };
     let value = if is_name(left) { literal(right)? } else if is_name(right) { literal(left)? } else { return None; };
-    Some(value != (*operator == BinaryOperator::NotEqual))
+    Some(value ^ (*operator == BinaryOperator::NotEqual) ^ negated)
+}
+
+#[cfg(feature = "internal-checker")]
+fn proof_literal_polarity(mut expression: &ScalarExpression) -> (&ScalarExpression, bool) {
+    let mut negated = false;
+    while let ScalarExpression::Unary { operator: UnaryOperator::LogicalNot, operand, .. } = expression {
+        negated = !negated;
+        expression = operand;
+    }
+    (expression, negated)
 }
 
 #[cfg(feature = "internal-checker")]
@@ -19071,6 +19073,7 @@ impl ProofLiteralType {
             Self::Boolean => Some((BinaryOperator::Equal, BigInt::from(u8::from(checked_boolean_claim(expression, name)?)))),
             Self::Character => {
                 if is_null_literal_name(name) { return None; }
+                let (expression, negated) = proof_literal_polarity(expression);
                 let ScalarExpression::Binary { operator: operator @ (BinaryOperator::Equal | BinaryOperator::NotEqual), left, right, .. } =
                     expression else { return None; };
                 let atom = match (left.as_ref(), right.as_ref()) {
@@ -19079,7 +19082,8 @@ impl ProofLiteralType {
                         if found == name => BigInt::from(u32::from(*value)),
                     _ => return None,
                 };
-                Some((operator.clone(), atom))
+                let equality = (*operator == BinaryOperator::Equal) ^ negated;
+                Some((if equality { BinaryOperator::Equal } else { BinaryOperator::NotEqual }, atom))
             }
         }
     }
@@ -19310,9 +19314,6 @@ fn typed_proof_postcondition<'a, const AUDIT_INDUCTION: bool, const DEFER_OUTPUT
                 return Err(ProjectCheck::Unsupported);
             }
             let expression = child(&ensures_node, SyntaxKind::Expression)?;
-            if expression.descendants().take(MAX_ACTUAL_CALL_DEPTH + 1).count() > MAX_ACTUAL_CALL_DEPTH {
-                return Err(ProjectCheck::Unsupported);
-            }
             let (operator, bound) = ProofLiteralType::of(&result.ty)
                 .and_then(|leaf| leaf.claim(&derive_expression(&expression), output)).ok_or(ProjectCheck::Unsupported)?;
             let relation = IntegerRelation::from_operator(&operator).ok_or(ProjectCheck::Unsupported)?;

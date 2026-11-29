@@ -2617,3 +2617,61 @@ fn authored_array_witness_branches_keep_deep_typed_unions_and_exact_complements(
         }
     }
 }
+
+#[test]
+fn deep_authored_literal_guards_preserve_boolean_and_unicode_counterexamples() {
+    use wosy_compiler::{
+        check_loaded_scalar_ordered_local_proof_contexts, parse_proof_source,
+        ScalarCheckerProofLiteral, ScalarCheckerScope, ScalarPreparationInputs, ScalarTargetLayout,
+    };
+    let owner = wosy_syntax::SourceIdentity::new(
+        "local".into(), "app".into(), "src/main.w".into(), "typed-atom-proof-polarity".into());
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        for scope in [ScalarCheckerScope::CurrentPackage, ScalarCheckerScope::MainFlowOnly] {
+            for (ty, selected, outside, atom) in [
+                ("bool", "true", "false", ScalarCheckerProofLiteral::Boolean(true)),
+                ("char", "'🦀'", "'β'", ScalarCheckerProofLiteral::Character('🦀')),
+            ] {
+                let verify = |depth, wrong: bool, unknown: bool| {
+                    let negated = "!".repeat(depth);
+                    let result = if unknown { "phantom" } else { "out" };
+                    let op = if wrong { "!=" } else { "==" };
+                    let guard = format!("{negated}(entry == {selected})");
+                    let goal = format!("{negated}({result} {op} {selected})");
+                    let invocations = if scope == ScalarCheckerScope::MainFlowOnly {
+                        format!("{ty} picked = identity({selected}); {ty} excluded = identity({outside});")
+                    } else { String::new() };
+                    let text = format!(r#"%%start
+                        {ty}({ty}) identity = fn(value) {{ value }};
+                        proof atom for identity(entry) -> (out) where ({guard}) ensures ({goal}) {{}}
+                        {invocations}
+                    %%end"#);
+                    let (_, proof) = parse_proof_source(owner.clone(), text.clone(), &[]).ok().unwrap();
+                    let report = check_loaded_scalar_ordered_local_proof_contexts(
+                        Vec::new(), [(proof, Vec::new())], vec![owner.clone()],
+                        ScalarPreparationInputs { target_layout }, scope, Vec::new(),
+                    );
+                    (text, goal, report)
+                };
+                for depth in [0, 72] {
+                    let good = verify(depth, false, false).2.unwrap();
+                    assert!(good.active && good.diagnostics.is_empty() && good.symbolic_diagnostic.is_none());
+                    let (source, goal, rejected) = verify(depth, true, false);
+                    let rejected = rejected.unwrap();
+                    if scope == ScalarCheckerScope::MainFlowOnly {
+                        let [error] = rejected.diagnostics.as_slice() else { panic!("only the admitted value refutes"); };
+                        let at = error.invocation.call.range;
+                        assert_eq!(&source[at.start as usize..at.end as usize], format!("identity({selected})"));
+                        assert_eq!(error.invocation.returned_literal, Some(atom));
+                    } else {
+                        let error = rejected.symbolic_diagnostic.unwrap();
+                        let at = error.goal.range;
+                        assert_eq!(&source[at.start as usize..at.end as usize], goal);
+                        assert_eq!(error.returned_literal, Some(atom));
+                    }
+                    assert!(verify(depth, false, true).2.is_err(), "only the real result may form the literal claim");
+                }
+            }
+        }
+    }
+}
