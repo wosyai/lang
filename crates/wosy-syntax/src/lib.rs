@@ -1110,6 +1110,25 @@ mod tests {
     }
 
     #[test]
+    fn checked_address_preserves_alternating_indexes_and_fields_in_source_order() {
+        let text = "%%start
+*u8 borrow = &rows[1].inner[2].payload[3].value;
+*!u8 mut_ref = &!rows[1].inner[2].payload[3].value;
+%%end";
+        let parsed = parse(identity(), text.into(), &[]);
+        assert!(parsed.is_valid(), "{:?}", parsed.errors);
+        assert_eq!(parsed.reconstruct(), text);
+        let places: Vec<_> = parsed.root.descendants().filter(|node| node.kind() == SyntaxKind::IndexedPlace).collect();
+        assert_eq!(places.len(), 2);
+        for place in places {
+            let suffixes: Vec<_> = place.children().map(|node| (node.kind(), node.text().to_string())).collect();
+            assert_eq!(suffixes, [(SyntaxKind::IndexSuffix, "[1]".into()), (SyntaxKind::IndexFieldSuffix, ".inner".into()),
+                (SyntaxKind::IndexSuffix, "[2]".into()), (SyntaxKind::IndexFieldSuffix, ".payload".into()),
+                (SyntaxKind::IndexSuffix, "[3]".into()), (SyntaxKind::IndexFieldSuffix, ".value".into())]);
+        }
+    }
+
+    #[test]
     fn named_field_chains_keep_lossless_suffixes_and_legacy_members() {
         let text = "%%start\nu8 x = map.finish # note: field\n .center.x;\nmap.home.x = x;\n*u8 v = &map.home.x;\nu8 y = map.home.x[0];\nu8 z = map.home;\nTag t = defs.Tag::up;\n%%end";
         let parsed = parse(identity(), text.into(), &["note".to_owned()]);
