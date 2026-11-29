@@ -7996,6 +7996,51 @@ fn comparison_domain_size(values: &IntegerSet, max: usize, work: &mut usize) -> 
 }
 
 #[cfg(feature = "internal-checker")]
+fn exact_comparison_cardinality(values: &IntegerSet, work: &mut usize) -> Option<BigInt> {
+    let mut size = BigInt::default();
+    for (first, last) in values.intervals() {
+        charge_call_work(work, 1)?;
+        size += (last - first) + 1u8;
+    }
+    Some(size)
+}
+
+// Existential projection of a comparison onto the coordinate we will
+// enumerate. It discards only coordinates that have no matching value on
+// the opposite axis; the actual accepted rows are still checked exactly.
+#[cfg(feature = "internal-checker")]
+fn comparison_candidate_points<'a>(
+    points: &'a IntegerSet, other: &IntegerSet, relation: IntegerRelation,
+    selected: [bool; 2], work: &mut usize,
+) -> Option<Cow<'a, IntegerSet>> {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    let truth = match selected {
+        [true, true] => return Some(Cow::Borrowed(points)),
+        [false, false] => return Some(Cow::Owned(IntegerSet::default())),
+        [_, yes] => yes,
+    };
+    charge_call_work(work, points.interval_count().saturating_add(other.interval_count()))?;
+    let (low, high) = other.extremes()?;
+    let keep = |operator, bound| -> Option<_> {
+        Some(Cow::Owned(points.keep_relation(IntegerRelation::from_operator(&operator)?, bound)))
+    };
+    match (relation.accepts(Less) == truth, relation.accepts(Equal) == truth, relation.accepts(Greater) == truth) {
+        (true, false, false) => keep(BinaryOperator::Greater, low),
+        (true, true, false) => keep(BinaryOperator::GreaterEqual, low),
+        (false, false, true) => keep(BinaryOperator::Less, high),
+        (false, true, true) => keep(BinaryOperator::LessEqual, high),
+        (false, true, false) => Some(match points.intersection(other) {
+            IntegerIntersection::Unchanged => Cow::Borrowed(points),
+            IntegerIntersection::Empty => Cow::Owned(IntegerSet::default()),
+            IntegerIntersection::Changed(changed) => Cow::Owned(changed),
+        }),
+        (true, false, true) if low == high => keep(BinaryOperator::NotEqual, low),
+        (true, false, true) | (true, true, true) => Some(Cow::Borrowed(points)),
+        (false, false, false) => Some(Cow::Owned(IntegerSet::default())),
+    }
+}
+
+#[cfg(feature = "internal-checker")]
 fn independent_uniform(
     left: &IntegerSet, right: &IntegerSet, relation: IntegerRelation, work: &mut usize,
 ) -> Option<Option<bool>> {
@@ -8103,18 +8148,30 @@ impl IntegerInputs {
         row: &IntegerRow, [left, right]: [usize; 2], relation: IntegerRelation, selected: [bool; 2], work: &mut usize,
         accept: &mut impl FnMut(Cow<'_, IntegerRow>, usize, &mut usize) -> Option<bool>,
     ) -> Option<bool> {
-        let left_size = comparison_domain_size(&row[left], MAX_INDEPENDENT_COMPARISON_POINTS, work)?;
-        let right_limit = left_size.map_or(MAX_INDEPENDENT_COMPARISON_POINTS, |size| size.saturating_sub(1));
-        let right_size = comparison_domain_size(&row[right], right_limit, work)?;
-        // Prefer source-left on a tie; enumerate only the smaller axis,
-        // in ascending order and never over unproved or oversized ranges.
-        let (small, broad, relation, count) = if let Some(size) = right_size {
-            (right, left, relation, size)
+        let (small, broad, relation) = if STOP_EARLY {
+            let left_size = exact_comparison_cardinality(&row[left], work)?;
+            let right_size = exact_comparison_cardinality(&row[right], work)?;
+            // Tie in favour of the source-left coordinate as before.
+            if right_size < left_size { (right, left, relation) }
+            else { (left, right, relation.reversed()) }
         } else {
-            (left, right, relation.reversed(), left_size?)
+            let left_size = comparison_domain_size(&row[left], MAX_INDEPENDENT_COMPARISON_POINTS, work)?;
+            let right_limit = left_size.map_or(MAX_INDEPENDENT_COMPARISON_POINTS, |size| size.saturating_sub(1));
+            let right_size = comparison_domain_size(&row[right], right_limit, work)?;
+            let (small, broad, relation, count) = if let Some(size) = right_size {
+                (right, left, relation, size)
+            } else {
+                (left, right, relation.reversed(), left_size?)
+            };
+            charge_call_work(work, count.saturating_add(row[small].interval_count()))?;
+            (small, broad, relation)
         };
-        if !STOP_EARLY { charge_call_work(work, count.saturating_add(row[small].interval_count()))?; }
-        for (first, last) in row[small].intervals() {
+        let candidates = if STOP_EARLY {
+            comparison_candidate_points(&row[small], &row[broad], relation, selected, work)?
+        } else {
+            Cow::Borrowed(row[small].as_ref())
+        };
+        for (first, last) in candidates.intervals() {
             if STOP_EARLY { charge_call_work(work, 1)?; }
             let mut point = first.clone();
             loop {
@@ -13842,6 +13899,59 @@ fn independent_domain_cardinality_short_circuits_at_the_admission_cap() {
     assert_eq!(comparison_domain_size(&safe, MAX_INDEPENDENT_COMPARISON_POINTS, &mut work), Some(Some(16)));
     assert_eq!(comparison_domain_size(&oversized, MAX_INDEPENDENT_COMPARISON_POINTS, &mut work), Some(None));
     assert_eq!(comparison_domain_size(&broad, MAX_INDEPENDENT_COMPARISON_POINTS, &mut work), Some(None));
+}
+
+#[cfg(feature = "internal-checker")]
+#[test]
+fn terminal_independent_comparison_skips_provably_empty_prefix_without_a_point_limit() {
+    let universe = IntegerSet::from_type(&ScalarType::I128).unwrap();
+    let edge = (BigInt::from(1u8) << 80usize) - 2u8;
+    let left = universe.keep(&BinaryOperator::GreaterEqual, &0.into()).unwrap()
+        .keep(&BinaryOperator::LessEqual, &(&edge + 2u8)).unwrap();
+    let right = universe.keep(&BinaryOperator::GreaterEqual, &edge).unwrap();
+    let relation = IntegerRelation::from_operator(&BinaryOperator::GreaterEqual).unwrap();
+    let row = IntegerRow::new(vec![Rc::new(left), Rc::new(right)]);
+    let mut work = 0;
+    assert!(IntegerInputs::visit_ordinary_atom::<true>(&row,
+        &OrdinaryIntegerAtom::Lexical([0,1], relation), [false, true], &mut work,
+        &mut |witness, lane, _| {
+            assert_eq!(lane, 1);
+            assert_eq!(witness[0].extremes(), Some((&edge, &edge)));
+            assert_eq!(witness[1].extremes(), Some((&edge, &edge)));
+            Some(true)
+        }).unwrap());
+    assert!(work < 128, "actual visit work should not depend on the empty numeric prefix: {work}");
+}
+
+#[cfg(feature = "internal-checker")]
+#[test]
+fn terminal_comparison_pruning_keeps_all_and_only_actual_bindings() {
+    let universe = IntegerSet::from_type(&ScalarType::I8).unwrap();
+    let left = universe.keep(&BinaryOperator::GreaterEqual, &(-3).into()).unwrap()
+        .keep(&BinaryOperator::LessEqual, &2.into()).unwrap()
+        .keep(&BinaryOperator::NotEqual, &(-1).into()).unwrap();
+    let right = universe.keep(&BinaryOperator::GreaterEqual, &(-1).into()).unwrap()
+        .keep(&BinaryOperator::LessEqual, &3.into()).unwrap()
+        .keep(&BinaryOperator::NotEqual, &0.into()).unwrap();
+    let input = IntegerRow::new(vec![Rc::new(left.clone()), Rc::new(right.clone())]);
+    for operator in [BinaryOperator::Less, BinaryOperator::LessEqual, BinaryOperator::Equal,
+        BinaryOperator::NotEqual, BinaryOperator::GreaterEqual, BinaryOperator::Greater] {
+        let relation = IntegerRelation::from_operator(&operator).unwrap();
+        for truth in [false, true] {
+            let mut work = 0;
+            let mut rows = IntegerInputs::default();
+            assert!(!IntegerInputs::visit_ordinary_atom::<true>(&input,
+                &OrdinaryIntegerAtom::Lexical([0,1], relation), [!truth, truth], &mut work,
+                &mut |row, lane, _| { assert_eq!(lane, usize::from(truth)); rows.0.push(row.into_owned()); Some(false) }).unwrap());
+            for l in -4i128..=4 {
+                for r in -4i128..=4 {
+                    let expected = left.contains(&l.into()) && right.contains(&r.into())
+                        && relation.accepts(l.cmp(&r)) == truth;
+                    assert_eq!(rows.includes_signed(&[l,r]), expected);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(feature = "internal-checker")]
