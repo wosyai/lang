@@ -5199,6 +5199,20 @@ fn checked_projected_reference_forwards_a_selected_anonymous_original_to_its_cal
         .replace("*u64(u64) _direct = fn(count) {", "_direct = overload { u64() => fn() { 73 }; *u64(u64) => fn(count) {")
         .replace("    &root[0].tips[0].payload[0]\n};\n%%end",
             "    &root[0].tips[0].payload[0]\n}; };\nu64() observe_scalar = fn() { _direct() };\n%%end");
+    let (before_choose, choose_tail) = mixed.split_once("*u64(u64,u64) _choose").unwrap();
+    let (choose_body, remaining) = choose_tail.split_once("*u64(u64,u64) _later").unwrap();
+    let two_mixed = format!("{before_choose}*u64(u64,u64) _choose{choose_body}*u64(u64,u64) _other{choose_body}*u64(u64,u64) _later{remaining}")
+        .replace("%%end", r#"u64(u64,u64) observe_other = fn(count,selector) {
+    *u64 result = _other(count,selector);
+    *result
+};
+%%end"#);
+    let two_mixed_nullable = two_mixed
+        .replace("_direct = fn(count) {", "_direct = fn(count) { if (count == 1) { null } else {")
+        .replace("    &root[0].tips[0].payload[0]\n};\nu64(u64,u64) observe_other",
+            "    &root[0].tips[0].payload[0]\n} };\nu64(u64,u64) observe_other")
+        .replace("; *result };", "; if (result == null) { 0 } else { *result } };")
+        .replace("    *result\n};", "    if (result == null) { 0 } else { *result }\n};");
     let source = source("checked-anonymous-result-forward", "src/main.w");
     for (suffix, text) in [("", &text), ("-relayed", &relayed), ("-null", &optional), ("-exclusive", &exclusive),
         ("-lexical", &lexical), ("-lexical-exclusive", &lexical_exclusive),
@@ -5206,7 +5220,7 @@ fn checked_projected_reference_forwards_a_selected_anonymous_original_to_its_cal
         ("-mixed", &mixed), ("-mixed-null", &mixed_nullable), ("-mixed-named-null", &mixed_named_nullable), ("-mixed-exclusive", &mixed_exclusive), ("-mixed-sibling", &mixed_sibling),
         ("-mixed-sibling-discard", &mixed_sibling_discard), ("-mixed-sibling-immediate", &mixed_sibling_immediate),
         ("-mixed-sibling-peers", &mixed_sibling_peers), ("-mixed-sibling-peers-null", &mixed_sibling_peers_null),
-        ("-mixed-overload", &mixed_overload)] {
+        ("-mixed-overload", &mixed_overload), ("-mixed-two-roots", &two_mixed), ("-mixed-two-roots-null", &two_mixed_nullable)] {
         for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
             let prepared = prepare_scalar_project_with_access(vec![(declarations(&source, &text), Vec::new())],
                 vec![source.clone()], ScalarPreparationInputs { target_layout }, Some(wosy_stdlib_source::CheckedAccessComponent::linked()))
@@ -5232,6 +5246,13 @@ fn checked_projected_reference_forwards_a_selected_anonymous_original_to_its_cal
                 let producer = direct.next().expect("named leaf and anonymous leaf must use the same output ABI");
                 assert!(direct.next().is_none());
                 assert_eq!(producer.count_params(), 2);
+                if suffix.starts_with("-mixed-two-roots") {
+                    let other = module.get_function(&function_with_suffix(&module, "_other")).unwrap();
+                    let actual = other.get_basic_blocks().into_iter().flat_map(|block| block.get_instructions())
+                        .filter(|row| row.get_name().is_some_and(|name| name.to_bytes().starts_with(b"checked_backing_call")))
+                        .find_map(|row| CallSiteValue::try_from(row).ok()?.get_called_fn_value());
+                    assert_eq!(actual, Some(producer), "both wrappers use exactly the same compiled declared original");
+                }
                 if suffix == "-mixed-overload" {
                     let observer = module.get_function(&function_with_suffix(&module, "observe_scalar")).unwrap();
                     let sibling = observer.get_basic_blocks().into_iter().flat_map(|block| block.get_instructions())
@@ -5240,6 +5261,12 @@ fn checked_projected_reference_forwards_a_selected_anonymous_original_to_its_cal
                     assert_eq!(sibling.count_params(), 0);
                     assert!(sibling.print_to_string().to_string().contains("ret i64 73"));
                 }
+            }
+            if suffix.starts_with("-mixed-two-roots") {
+                let other = module.get_function(&function_with_suffix(&module, "_other")).unwrap();
+                assert_eq!(other.count_params(), 3);
+                let other_ir = other.print_to_string().to_string();
+                assert!(other_ir.contains("inline_checked_backing_call") && other_ir.contains("%checked_backing_call = call"), "{other_ir}");
             }
             if suffix.contains("-peers") {
                 for name in ["_peer1", "_peer2"] {
@@ -5251,7 +5278,7 @@ fn checked_projected_reference_forwards_a_selected_anonymous_original_to_its_cal
                 }
             }
             assert_eq!(ir.lines().filter(|line| line.contains("call void @__wosy_core_free(ptr %checked_backing_base")).count(),
-                if suffix.starts_with("-mixed-sibling") { 2 } else { 1 });
+                if suffix.starts_with("-mixed-sibling") || suffix.starts_with("-mixed-two-roots") { 2 } else { 1 });
             let observer = function_with_suffix(&module, "observe");
             if let Some(dir) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
                 let layout = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
@@ -5269,6 +5296,13 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %selector) {{
                 } else { String::new() };
                 std::fs::write(dir.join(format!("{layout}-checked-anonymous-result-forward{suffix}.ll")),
                     format!("{ir}{adapter}{verify_scalar}")).unwrap();
+                if suffix.starts_with("-mixed-two-roots") {
+                    let other = function_with_suffix(&module, "observe_other");
+                    let actual = adapter.replace(&format!("@{observer}("), &format!("@{other}("));
+                    assert_ne!(adapter, actual);
+                    std::fs::write(dir.join(format!("{layout}-checked-anonymous-result-forward{suffix}-other.ll")),
+                        format!("{ir}{actual}")).unwrap();
+                }
                 if suffix.starts_with("-mixed-sibling") {
                     let sibling = function_with_suffix(&module, "observe_sibling");
                     let adapter = format!(r#"
@@ -5287,6 +5321,15 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %selector) {{
                     std::fs::write(dir.join(format!("{layout}-checked-anonymous-result-forward{suffix}-actual.ll")),
                         format!("{ir}{adapter}")).unwrap();
                 }
+            }
+            if suffix.starts_with("-mixed-two-roots") {
+                let escaped = text.replace("_other", "other");
+                let prepared = prepare_scalar_project_with_access(vec![(declarations(&source, &escaped), Vec::new())],
+                    vec![source.clone()], ScalarPreparationInputs { target_layout }, Some(wosy_stdlib_source::CheckedAccessComponent::linked()))
+                    .unwrap_or_else(|failure| panic!("escaping alternate wrapper must reach reference analysis: {:?}", failure.diagnostics));
+                let built = analyze_scalar_build(&prepared);
+                assert!(!built.diagnostics().is_empty() || emit_scalar_build_project_llvm(&built).is_err(),
+                    "an unresolved mixed caller cannot share another wrapper's sealed physical backing");
             }
             if suffix == "-mixed" {
                 let escaped = text.replace("_direct", "direct");

@@ -3733,6 +3733,9 @@ impl ClosedAggregates {
         let mut named_sources = BTreeMap::new();
         let mut receiver_indices = BTreeMap::new();
         let mut receiver_aliases = BTreeMap::new();
+        let mut candidate_mixed = BTreeMap::new();
+        let mut required_mixed = BTreeSet::new();
+        let mut realized_mixed = BTreeSet::new();
         for (&(module, item, arm), uses) in tables {
             let body = (module, item, arm);
             if reservations.bodies.get(&body) != Some(&true) { continue; }
@@ -3797,35 +3800,10 @@ impl ClosedAggregates {
                     let selected = if lexical_checked_forward_terminal(&caller, occurrence, point, mode, optional).is_some() {
                         BTreeSet::from([ordinal])
                     } else {
-                        if !wholly_checked_receiver_body(&caller) || !sites.structure.module_storage_uses.is_empty()
-                            || !sites.boundary.parameters.iter().all(|formal| ordinary_value(&formal.ty))
-                            || !matches!(sites.boundary.root_outputs.as_slice(),
-                                [RootOutputType { output: 0, ty: ScalarType::CheckedReference { mutability, inner } }]
-                                    if *mutability == mode && ordinary_value(inner))
-                        { return Err("inline checked conditional changes its declared return convention".into()); }
-                        let root = sites.structure.blocks.get(sites.structure.root.0)
-                            .ok_or("missing exact inline conditional root")?;
-                        let mut outputs = root.final_outputs();
-                        let returned = outputs.next().filter(|slot| slot.output == 0)
-                            .ok_or("missing inline conditional result slot")?;
-                        if outputs.next().is_some() { return Err("inline checked conditional has multiple results".into()); }
-                        let exact = references.projected_array_extents(module, item, arm)
-                            .ok_or("missing exact checked return flow")?;
-                        let mut allowed = uses.calls.keys().copied().map(|ordinal| {
-                            let point = caller.cfg.primary_call_point(OccurrenceOrdinal(ordinal))?;
-                            matches!(&caller.cfg.points.get(point.0)?.kind,
-                                CfgPointKind::Call { target: ResolvedCallTarget::LocalCallable(_), output: 0, .. })
-                                .then_some((point, ordinal))
-                        }).collect::<Option<BTreeMap<_, _>>>()
-                            .ok_or("inline conditional call changed its resolved target")?;
-                        for call in &sites.call_occurrences {
-                            let Some(point) = caller.cfg.primary_call_point(call.ordinal) else { continue; };
-                            if target_body(declarations, caller.cfg, point).is_some() {
-                                allowed.insert(point, call.ordinal.0);
-                            }
-                        }
-                        exact.checked_forward_leaves_for_mode(returned.expression, &allowed, mode)
-                            .filter(|(leaves, _)| leaves.contains(&ordinal)).map(|(leaves, _)| leaves)
+                        candidate_mixed.entry((body, mode == ScalarReferenceMutability::Mutable))
+                            .or_insert_with(|| exact_inline_conditional_return_leaves(
+                                &caller, body, uses, references, declarations, mode))
+                            .as_ref().filter(|leaves| leaves.contains(&ordinal)).cloned()
                             .ok_or("inline checked result lacks an exact single leaf on every return")?
                     };
                     for &branch in selected.iter().filter(|branch| !uses.calls.contains_key(branch)) {
@@ -3869,6 +3847,17 @@ impl ClosedAggregates {
                                         if nullable && !use_.optional() { return Err("sibling lost its actual nullable original".into()); }
                                         receivers.push((other, occurrence.0, use_.with_optional(nullable), sites.structure.root.0, mode));
                                         continue;
+                                    }
+                                    if let Some(other_inline) = tables.get(&other)
+                                        .filter(|_| reservations.bodies.get(&other) == Some(&true)) {
+                                        let protocol = candidate_mixed.entry((other, mode == ScalarReferenceMutability::Mutable))
+                                            .or_insert_with(|| exact_inline_conditional_return_leaves(
+                                                &sibling, other, other_inline, references, declarations, mode)
+                                                .filter(|leaves| leaves.iter().any(|leaf| other_inline.calls.contains_key(leaf))));
+                                        if protocol.as_ref().is_some_and(|leaves| leaves.contains(&occurrence.0)) {
+                                            required_mixed.insert((other, occurrence.0));
+                                            continue;
+                                        }
                                     }
                                     let ScalarItem::Function(wrapper) = input.items.get(other.1)
                                         .ok_or("missing declared sibling relay")?
@@ -3982,12 +3971,17 @@ impl ClosedAggregates {
                             if visited.insert(user) { pending.push(user); }
                         }
                     }
+                    realized_mixed.extend(selected.iter().filter(|leaf| !uses.calls.contains_key(leaf))
+                        .map(|&leaf| (body, leaf)));
                     plan.checked_backing_wrapper = selected.first().copied();
                     if selected.len() > 1 { plan.checked_backing_return_leaves = selected.clone(); }
                     forwarded = selected;
                 }
                 if !plan.inline_checked_uses.insert(ordinal) { return Err("duplicate inline checked call occurrence".into()); }
             }
+        }
+        if !required_mixed.is_subset(&realized_mixed) {
+            return Err("another mixed caller did not seal the promised exact backing".into());
         }
         for (body, source) in named_sources {
             let plan = self.bodies.entry(body).or_default();
@@ -7188,6 +7182,39 @@ fn checked_projected_call_origins<'a>(
     }
     if !fresh { return None; }
     Some((origins, optional))
+}
+
+fn exact_inline_conditional_return_leaves(
+    caller: &Body<'_>, body: BodyKey, uses: &crate::scalar::anonymous_callable::InlineCheckedBody,
+    references: &ProjectReferenceResults,
+    declarations: &HashMap<(&SourceIdentity, ByteSpan), (usize, usize)>,
+    mode: ScalarReferenceMutability,
+) -> Option<BTreeSet<usize>> {
+    let sites = caller.sites;
+    if !wholly_checked_receiver_body(caller) || !sites.structure.module_storage_uses.is_empty()
+        || !sites.boundary.parameters.iter().all(|formal| ordinary_value(&formal.ty))
+        || !matches!(sites.boundary.root_outputs.as_slice(),
+            [RootOutputType { output: 0, ty: ScalarType::CheckedReference { mutability, inner } }]
+                if *mutability == mode && ordinary_value(inner))
+    { return None; }
+    let root = sites.structure.blocks.get(sites.structure.root.0)?;
+    let mut outputs = root.final_outputs();
+    let returned = outputs.next().filter(|slot| slot.output == 0)?;
+    if outputs.next().is_some() { return None; }
+    let exact = references.projected_array_extents(body.0, body.1, body.2)?;
+    let mut allowed = uses.calls.keys().copied().map(|ordinal| {
+        let point = caller.cfg.primary_call_point(OccurrenceOrdinal(ordinal))?;
+        matches!(&caller.cfg.points.get(point.0)?.kind,
+            CfgPointKind::Call { target: ResolvedCallTarget::LocalCallable(_), output: 0, .. })
+            .then_some((point, ordinal))
+    }).collect::<Option<BTreeMap<_, _>>>()?;
+    for call in &sites.call_occurrences {
+        let Some(point) = caller.cfg.primary_call_point(call.ordinal) else { continue; };
+        if target_body(declarations, caller.cfg, point).is_some() {
+            allowed.insert(point, call.ordinal.0);
+        }
+    }
+    exact.checked_forward_leaves_for_mode(returned.expression, &allowed, mode).map(|(leaves, _)| leaves)
 }
 
 fn lexical_checked_forward_terminal(
