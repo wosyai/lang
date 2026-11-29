@@ -6530,7 +6530,7 @@ fn array_descriptor_route(body: &Body<'_>) -> Option<ArrayDescriptorRoute> {
     let facts = body.facts?;
     let ([formal], [output]) = (body.sites.boundary.parameters.as_slice(), body.sites.boundary.results.as_slice())
     else { return None };
-    if !body.is_monomorphic || body.cfg.initial_points.len() > 9
+    if !body.is_monomorphic
         || facts.array_formal_extent_required || facts.array_invalid
         || !same_runtime_array_type(&formal.ty, &output.ty) || facts.array_calls.len() != 1
     {
@@ -7150,7 +7150,7 @@ fn exact_borrowed_extent_forward(body: &Body<'_>, point: CfgPointId, call: Occur
     let points = &body.cfg.initial_points;
     let Some(signature) = body.sites.checked_call_signatures.get(&call) else { return false };
     let [ty] = signature.parameters.as_slice() else { return false };
-    if !body.is_monomorphic || points.len() > 8 || body.sites.declared_unsafe_calls.contains(&call.0)
+    if !body.is_monomorphic || body.sites.declared_unsafe_calls.contains(&call.0)
         || !matches!((&formal.ty, ty), (
             ScalarType::CheckedReference { mutability: ScalarReferenceMutability::Shared, inner: source },
             ScalarType::CheckedReference { mutability: ScalarReferenceMutability::Shared, inner: destination },
@@ -7176,7 +7176,7 @@ fn exact_borrowed_extent_forward(body: &Body<'_>, point: CfgPointId, call: Occur
 
 fn exact_borrowed_extent_observer(body: &Body<'_>, point: CfgPointId, call: OccurrenceOrdinal) -> bool {
     let [formal] = body.sites.boundary.parameters.as_slice() else { return false };
-    body.is_monomorphic && body.cfg.initial_points.len() <= 9
+    body.is_monomorphic
         && !body.sites.declared_unsafe_calls.contains(&call.0)
         && (|| {
             let points = &body.cfg.initial_points;
@@ -10826,7 +10826,6 @@ fn private_shared_index_forward(
     // A relay is a return of the very same two formal SSA values, not
     // a general fallthrough body or inference of a second lifetime.
     let points = &cfg.initial_points;
-    if points.len() > 10 { return None; }
     let (call_site, args) = points.iter().find_map(|point| match &point.kind {
         CfgPointKind::Call { output: 0, target: ResolvedCallTarget::ModuleCallable {
             concrete: ConcreteCallSelection::Declaration, .. }, argument_points, .. } =>
