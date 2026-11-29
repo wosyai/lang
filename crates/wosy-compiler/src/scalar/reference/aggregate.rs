@@ -6703,7 +6703,7 @@ impl CheckedReceiverUseIndex {
         }
         if !shared_descendants.is_empty() {
             for (offset, origin) in caller.cfg.facts.iter().enumerate() {
-                if let Some((call, _, _)) = inline_shared_child_parent(origin) {
+                if let Some((call, _, _)) = projected_shared_child_parent(origin) {
                     if let Some(descendants) = shared_descendants.get_mut(&call) {
                         let child = ReferenceOriginId(offset);
                         descendants.push(child);
@@ -6734,7 +6734,7 @@ impl CheckedReceiverUseIndex {
     }
 }
 
-fn inline_shared_child_parent(fact: &ReferenceOrigin) -> Option<(CfgPointId, &ReturnedAllocationId, &ReferenceLoanId)> {
+fn projected_shared_child_parent(fact: &ReferenceOrigin) -> Option<(CfgPointId, &ReturnedAllocationId, &ReferenceLoanId)> {
     let ReferenceOrigin::Fresh { allocation, loan } = fact else { return None; };
     if loan.mode != ScalarReferenceMutability::Shared { return None; }
     let parent = loan.parent.as_deref()?;
@@ -6745,7 +6745,7 @@ fn inline_shared_child_parent(fact: &ReferenceOrigin) -> Option<(CfgPointId, &Re
 }
 
 fn exact_checked_projected_receiver_uses<'a>(
-    caller: &'a Body<'_>, occurrence: OccurrenceOrdinal, call: CfgPointId, uses: Option<&CheckedReceiverUseIndex>,
+    caller: &Body<'a>, occurrence: OccurrenceOrdinal, call: CfgPointId, uses: Option<&CheckedReceiverUseIndex>,
     aliases: Option<&std::cell::OnceCell<CheckedReceiverAliasRows<'a>>>,
     allow_nested: bool, mode: ScalarReferenceMutability,
 ) -> Option<(((usize, usize), bool), BTreeSet<CfgPointId>)> {
@@ -6797,7 +6797,7 @@ fn exact_checked_projected_receiver_uses<'a>(
         std::borrow::Cow::Borrowed(index.shared_descendants.get(&call)?.as_slice())
     } else {
         std::borrow::Cow::Owned(caller.cfg.facts.iter().enumerate().filter_map(|(offset, fact)|
-            inline_shared_child_parent(fact).filter(|(owner, _, _)| *owner == call).map(|_| ReferenceOriginId(offset))).collect())
+            projected_shared_child_parent(fact).filter(|(owner, _, _)| *owner == call).map(|_| ReferenceOriginId(offset))).collect())
     };
     let mut joined = None;
     if !owned_descendants.is_empty() {
@@ -6808,7 +6808,7 @@ fn exact_checked_projected_receiver_uses<'a>(
             }
         }
         for &candidate in owned_descendants.iter() {
-            let (_, allocation, parent) = inline_shared_child_parent(caller.cfg.facts.get(candidate.0)?)?;
+            let (_, allocation, parent) = projected_shared_child_parent(caller.cfg.facts.get(candidate.0)?)?;
             if !parent_by_allocation.get(allocation).is_some_and(|loans| loans.contains(&parent)) { return None; }
             joined.get_or_insert_with(|| originals.clone()).insert(candidate);
         }
@@ -6932,7 +6932,7 @@ fn checked_projected_immediate_read(
 
 type CheckedReceiverAliasRows<'a> = HashMap<(ByteSpan, ByteSpan), Option<&'a ReferenceBindingId>>;
 
-fn exact_receiver_alias_rows<'a>(caller: &'a Body<'_>) -> CheckedReceiverAliasRows<'a> {
+fn exact_receiver_alias_rows<'a>(caller: &Body<'a>) -> CheckedReceiverAliasRows<'a> {
     let mut rows = HashMap::new();
     for region in &caller.sites.structure.blocks {
         for (source, declaration, _, mode) in region.items.iter().filter_map(exact_checked_receiver_item) {
@@ -6945,7 +6945,7 @@ fn exact_receiver_alias_rows<'a>(caller: &'a Body<'_>) -> CheckedReceiverAliasRo
 }
 
 fn validate_checked_receiver_uses<'a, 'b>(
-    caller: &'b Body<'_>, points: impl Iterator<Item = &'a ReferenceFlowPoint>,
+    caller: &Body<'b>, points: impl Iterator<Item = &'a ReferenceFlowPoint>,
     origins: &BTreeSet<ReferenceOriginId>, originals: &BTreeSet<ReferenceOriginId>, binding: &ReferenceBindingId, call: CfgPointId, bind: CfgPointId,
     enclosing: Option<ByteSpan>, alias_rows: Option<&std::cell::OnceCell<CheckedReceiverAliasRows<'b>>>,
     mode: ScalarReferenceMutability,
@@ -6968,7 +6968,7 @@ fn validate_checked_receiver_uses<'a, 'b>(
         if let CfgPointKind::ReborrowThrough { mode: ScalarReferenceMutability::Shared,
             place: ScalarPlace::Dereference { .. }, pointer_point } = &point.kind {
             if mode != ScalarReferenceMutability::Mutable || !actual_origins.is_disjoint(originals)
-                || !actual_origins.iter().all(|id| caller.cfg.facts.get(id.0).and_then(inline_shared_child_parent)
+                || !actual_origins.iter().all(|id| caller.cfg.facts.get(id.0).and_then(projected_shared_child_parent)
                     .is_some_and(|(parent, _, _)| parent == call)) { return None; }
             let read = caller.cfg.points.get(pointer_point.0)?;
             if !matches!(&read.kind, CfgPointKind::Read { binding: actual } if actual == binding)
@@ -9697,6 +9697,7 @@ fn closed_aggregates<'a>(
             let mut wrapper_claims = BTreeMap::<BodyKey, BTreeMap<usize, usize>>::new();
             let mut dependent_routes = BTreeMap::<BodyKey, Vec<usize>>::new();
             let mut receiver_indices = BTreeMap::new();
+            let mut receiver_aliases = BTreeMap::new();
             'projected: for (&producer, plan) in projected_checked_returns {
                 if result.bodies.contains_key(&producer) { continue; }
                 let Some(declaration) = module_at(producer.0).and_then(|row| row.calls.function_body(producer.1, producer.2))
@@ -9735,7 +9736,9 @@ fn closed_aggregates<'a>(
                                                 .and_then(|call| caller.cfg.points.get(call.0))
                                                 .is_some_and(|point| point.possible_origins.is_some())))).as_ref()
                                 } else { None };
-                                exact_checked_projected_receiver_uses(&caller, site.occurrence, point, index, None, true, mode)
+                                let aliases = (mode == ScalarReferenceMutability::Shared)
+                                    .then(|| receiver_aliases.entry(site.body).or_insert_with(std::cell::OnceCell::new));
+                                exact_checked_projected_receiver_uses(&caller, site.occurrence, point, index, aliases.as_deref(), true, mode)
                                     .map(|(position, _)| ProjectedCheckedUse::Binding(position))
                                     .or_else(|| checked_projected_result_discard(&caller, site.occurrence, point, index, mode)
                                         .map(ProjectedCheckedUse::Discard))

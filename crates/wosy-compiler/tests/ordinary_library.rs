@@ -5247,6 +5247,59 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %index) {{
 }
 
 #[test]
+fn checked_projected_reference_keeps_same_backing_for_exact_named_shared_copies() {
+    let text = include_str!("fixtures/projected-owner-returned-indexed-reference.w")
+        .replace("    if (result == null) { 0 } else { *result }",
+            "    *u64 local = result; *u64 again = local; if (again == null) { 0 } else { *again }");
+    verify_indexed_checked_result_artifact(&text, false, "named-checked-shared-copies-");
+}
+
+#[test]
+fn checked_projected_reference_resumes_named_mutable_result_only_after_shared_child_ends() {
+    let base = include_str!("fixtures/projected-owner-returned-indexed-reference.w")
+        .replace("*u64(u64,u64) _make", "*!u64(u64,u64) _make")
+        .replace("&root[0].tips[0].payload[index]", "&!root[0].tips[0].payload[index]")
+        .replace("*u64 result = _make", "*!u64 result = _make");
+    let text = base.replace("if (result == null) { 0 } else { *result }",
+        "u64 before = 0; if (count != 0) { *u64 view = &*result; before = *view; }; *result = 37; *result + before");
+    let conflict = base.replace("if (result == null) { 0 } else { *result }",
+        "*u64 view = &*result; *result = 37; *view");
+    let source = source("named-exclusive-shared-child", "src/main.w");
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepare = |text: &str| prepare_scalar_project_with_access(vec![(declarations(&source, text), Vec::new())],
+            vec![source.clone()], ScalarPreparationInputs { target_layout },
+            Some(wosy_stdlib_source::CheckedAccessComponent::linked()));
+        let prepared = prepare(&text).unwrap_or_else(|failure| panic!("{target_layout:?}: {:?}", failure.diagnostics));
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{target_layout:?}: {:?}", build.diagnostics());
+        let ir = emit_scalar_build_project_llvm(&build).unwrap_or_else(|failure| panic!("{target_layout:?}: {failure}")).to_text();
+        assert_eq!(ir.lines().filter(|line| line.contains("call void @__wosy_core_free(ptr %checked_backing_base")).count(), 1);
+        let context = Context::create();
+        let module = context.create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
+            ir.as_bytes(), "named exclusive result and scoped shared reborrow")).unwrap();
+        module.verify().unwrap();
+        let observer = function_with_suffix(&module, "observe");
+        if let Some(dir) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
+            let layout = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+            let ir = ir.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
+            let adapter = format!(r#"
+define i64 @wosy_checked_projected_observe(i64 %count, i64 %index) {{
+    %result = call i64 @{observer}(i64 %count, i64 %index)
+    ret i64 %result
+}}
+"#);
+            std::fs::write(std::path::PathBuf::from(dir).join(format!("{layout}-named-exclusive-shared-child.ll")),
+                format!("{ir}{adapter}")).unwrap();
+        }
+        let prepared = prepare(&conflict).unwrap_or_else(|failure| panic!("negative must reach typed flow: {:?}", failure.diagnostics));
+        let rejected = analyze_scalar_build(&prepared);
+        assert!(rejected.diagnostics().iter().any(|diagnostic| diagnostic.message.contains("unavailable place")
+            && diagnostic.labels.iter().any(|label| &conflict[label.span.range.start as usize..label.span.range.end as usize] == "&*result")),
+            "{target_layout:?}: expected conflict with the exact projected child: {:?}", rejected.diagnostics());
+    }
+}
+
+#[test]
 fn checked_projected_reference_retires_named_backing_at_owned_nested_scope() {
     let text = include_str!("fixtures/projected-owner-returned-indexed-reference.w")
         .replace("*u64(u64,u64) _make", "*!u64(u64,u64) _make")

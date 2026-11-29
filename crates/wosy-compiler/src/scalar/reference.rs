@@ -236,7 +236,7 @@ struct ReferenceOriginIndex {
 }
 
 impl ReferenceOriginIndex {
-    fn indexed_inline_children(facts: &[ReferenceOrigin]) -> Self {
+    fn indexed_projected_children(facts: &[ReferenceOrigin]) -> Self {
         let mut index = Self::default();
         for (offset, fact) in facts.iter().enumerate() {
             let ReferenceOrigin::Fresh { loan, .. } = fact else { continue; };
@@ -448,7 +448,7 @@ pub(super) struct ReferenceFlowBuilder<'a> {
     checked_result_origins: BTreeSet<ReferenceOriginId>,
     projected_root_result_candidates: HashSet<OccurrenceOrdinal>,
     private_mutable_projected_result: bool,
-    inline_exclusive_holders: Option<HashMap<ReferenceBindingId, CfgPointId>>,
+    projected_result_exclusive_holders: Option<HashMap<ReferenceBindingId, CfgPointId>>,
     proof_points: CallablePointFacts,
     short_circuit_presence: Option<(OccurrenceOrdinal, ReferenceBindingId, bool)>,
     has_projected_child: bool,
@@ -613,7 +613,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             checked_result_origins: BTreeSet::new(),
             projected_root_result_candidates: call_sites.projected_root_result_candidates(aggregate::private_mutable_projected_return_candidate(function)),
             private_mutable_projected_result: aggregate::private_mutable_projected_return_candidate(function),
-            inline_exclusive_holders: None,
+            projected_result_exclusive_holders: None,
             short_circuit_presence: None,
             proof_points: CallablePointFacts {
                 has_grouped_assignment_capture: Some(false),
@@ -3493,8 +3493,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             };
                             if matches!(place, ScalarPlace::Dereference { .. }) {
                                 let read = self.cursor.expect("named checked read");
-                                let exact_inline = self.inline_exclusive_holders.as_ref().and_then(|holders| holders.get(&binding)).copied();
-                                if let Some(parent) = exact_inline.filter(|_| *mutability == ScalarReferenceMutability::Shared) {
+                                let exact_return = self.projected_result_exclusive_holders.as_ref().and_then(|holders| holders.get(&binding)).copied();
+                                if let Some(parent) = exact_return.filter(|_| *mutability == ScalarReferenceMutability::Shared) {
                                     if !matches!(&self.cfg.points[read.0].kind,
                                         CfgPointKind::Read { binding: actual } if *actual == binding)
                                     { return Err(self.missing_context(span, ReferenceAnalysisErrorReason::MissingRequiredDereferenceOrigin)); }
@@ -3502,7 +3502,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                         CfgPointKind::ReborrowThrough { mode: *mutability, place: proof_place.clone().into_owned(), pointer_point: read },
                                         span, scope, None,
                                     );
-                                    self.proof_points.inline_shared_reborrows.insert(point, parent);
+                                    self.proof_points.projected_result_shared_reborrows.insert(point, parent);
                                     self.aggregate_facts.receipt_loan_sinks.insert(point, vec![read]);
                                     return Ok(ReferenceValue::Uncomputed);
                                 }
@@ -6941,11 +6941,11 @@ impl<'a> ReferenceFlowBuilder<'a> {
         if !block.unsafe_context && !binding.is_allocation && binding.fallible_assignment.is_none()
             && binding_region.receivers().len() == 1 && outputs.secondary.is_empty()
             && matches!(&receiver.ty, ScalarType::CheckedReference { inner, mutability: ScalarReferenceMutability::Mutable } if aggregate::ordinary_value(inner))
-            && calls.local_checked_result_families.contains_key(&primary_ordinal.0)
+            && self.exact_prepared_checked_read(primary, primary_ordinal)
         {
             if let Some(point) = self.cfg.primary_call_points.get(&primary_ordinal) {
                 if Some(*point) == initializer {
-                    self.inline_exclusive_holders.get_or_insert_with(HashMap::new).insert(id.clone(), *point);
+                    self.projected_result_exclusive_holders.get_or_insert_with(HashMap::new).insert(id.clone(), *point);
                 }
             }
         }
@@ -11176,7 +11176,7 @@ struct ReferenceTransferCfg<'a> {
     checked_shared_copy_installs: &'a [CfgPointId],
     resolved_checked_call_outputs: &'a [CfgPointId],
     inline_checked_origins: &'a [(CfgPointId, std::sync::Arc<[ReferenceOrigin]>)],
-    inline_shared_reborrows: Option<&'a BTreeMap<CfgPointId, CfgPointId>>,
+    projected_result_shared_reborrows: Option<&'a BTreeMap<CfgPointId, CfgPointId>>,
     checked_pointee_reads: &'a [CfgPointId],
     joined_reborrow_descendants: &'a [CfgPointId],
     joined_shared_aliases: &'a [(CfgPointId, CfgPointId)],
@@ -11230,7 +11230,7 @@ impl<'a> ReferenceTransferCfg<'a> {
             checked_shared_copy_installs: proof.map_or(&[], |proof| &proof.checked_shared_copy_installs),
             resolved_checked_call_outputs: proof.map_or(&[], |proof| &proof.resolved_checked_call_outputs),
             inline_checked_origins: &[],
-            inline_shared_reborrows: proof.map(|proof| &proof.inline_shared_reborrows).filter(|sites| !sites.is_empty()),
+            projected_result_shared_reborrows: proof.map(|proof| &proof.projected_result_shared_reborrows).filter(|sites| !sites.is_empty()),
             checked_pointee_reads: proof.map_or(&[], |proof| &proof.checked_pointee_reads),
             joined_reborrow_descendants: proof.map_or(&[], |proof| &proof.joined_reborrow_descendants),
             joined_shared_aliases: proof.map_or(&[], |proof| &proof.joined_shared_aliases),
@@ -12530,8 +12530,8 @@ fn transfer_reference_facts(
     mut descriptor: Option<&mut ScalarDescriptorReplay<'_>>,
 ) -> Vec<ReferenceAnalysisError> {
     let original_points = cfg.initial_points;
-    let mut inline_shared_children = None::<HashMap<(CfgPointId, ReferenceOriginId), ReferenceOriginId>>;
-    let mut inline_child_origins = None::<ReferenceOriginIndex>;
+    let mut projected_shared_children = None::<HashMap<(CfgPointId, ReferenceOriginId), ReferenceOriginId>>;
+    let mut projected_child_origins = None::<ReferenceOriginIndex>;
     let return_edges = checked_return_argument_edges(original_points, contracts, cfg.resolved_checked_call_outputs);
     if !deferred_policies.is_empty()
         || cfg.pending_named_reborrow.is_some_and(|pending| cfg.resolve_pending_named_reborrow
@@ -14561,13 +14561,20 @@ fn transfer_reference_facts(
                     rhs
                 }
                 CfgPointKind::ReborrowThrough { mode, place, pointer_point } => 'reborrow: {
-                    if let Some(&call) = cfg.inline_shared_reborrows.and_then(|sites| sites.get(&id)) {
+                    if let Some(&call) = cfg.projected_result_shared_reborrows.and_then(|sites| sites.get(&id)) {
                         // Before resolved-call replay the typed site has no
                         // dynamic parents yet. Never manufacture one from its type.
-                        if cfg.inline_checked_origins.is_empty() { break 'reborrow None; }
+                        let exact_parent_call = match original_points.get(call.0).map(|point| &point.kind) {
+                            Some(CfgPointKind::Call { target: ResolvedCallTarget::LocalCallable(_), output: 0, .. }) =>
+                                cfg.inline_checked_origins.binary_search_by_key(&call, |&(point, _)| point).is_ok(),
+                            Some(CfgPointKind::Call { target: ResolvedCallTarget::ModuleCallable {
+                                concrete: ConcreteCallSelection::Declaration, ..
+                            }, output: 0, .. }) => matches!(contracts.get(&call), Some(CallOriginTransfer::Explicit(_))),
+                            _ => false,
+                        };
+                        if !exact_parent_call { break 'reborrow None; }
                         let checked = (|| {
                             if *mode != ScalarReferenceMutability::Shared || !matches!(place, ScalarPlace::Dereference { .. })
-                                || cfg.inline_checked_origins.binary_search_by_key(&call, |&(point, _)| point).is_err()
                             { return None; }
                             let read = original_points.get(pointer_point.0)?;
                             let CfgPointKind::Read { binding } = &read.kind else { return None; };
@@ -14617,13 +14624,13 @@ fn transfer_reference_facts(
                                 });
                                 break 'reborrow None;
                             }
-                            let child = *inline_shared_children.get_or_insert_with(HashMap::new).entry((id, origin))
+                            let child = *projected_shared_children.get_or_insert_with(HashMap::new).entry((id, origin))
                                 .or_insert_with(|| {
                                     let child = deferred_reborrow_child(&cfg.facts[origin.0], loan);
                                     if let Some(index) = cfg.provisional_origin_index.as_deref_mut() {
                                         index.intern(cfg.facts, child)
                                     } else {
-                                        inline_child_origins.get_or_insert_with(|| ReferenceOriginIndex::indexed_inline_children(cfg.facts))
+                                        projected_child_origins.get_or_insert_with(|| ReferenceOriginIndex::indexed_projected_children(cfg.facts))
                                             .intern(cfg.facts, child)
                                     }
                                 });
@@ -20316,7 +20323,7 @@ fn derive_function_specialized_copy_policies<'a>(
                     checked_shared_copy_installs: &template_result.proof_points.checked_shared_copy_installs,
                     resolved_checked_call_outputs: &template_result.proof_points.resolved_checked_call_outputs,
                     inline_checked_origins: &[],
-                    inline_shared_reborrows: None,
+                    projected_result_shared_reborrows: None,
                     checked_pointee_reads: &template_result.proof_points.checked_pointee_reads,
                     joined_reborrow_descendants: &template_result.proof_points.joined_reborrow_descendants,
                     joined_shared_aliases: &template_result.proof_points.joined_shared_aliases,
