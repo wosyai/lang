@@ -4713,9 +4713,19 @@ u64(u64,u64) observe"#)
     let trapping = text.replace("&!root[0].tips[0].payload[index]",
         "if (index == count) { null } else { &!root[0].tips[0].payload[index] }");
     let optional = trapping.replace("*result = 37; *result", "if (result == null) { 0 } else { *result = 37; *result }");
+    let lexical = |source: &str| source.replace("{ _make<u8>(count,index,7) }",
+        "{ *!u64 original = _make<u8>(count,index,7); *!u64 moved = original; moved }")
+        .replace("{ _make<u16>(count+1,index,300) }",
+            "{ *!u64 original = _make<u16>(count+1,index,300); *!u64 moved = original; moved }");
+    let lexical_exact = lexical(&text);
+    let lexical_nullable = lexical(&optional);
+    let lexical_shared = lexical_exact.replace("*!u64", "*u64").replace("&!root", "&root")
+        .replace("_make<u16>(count+1,index,300)", "_make<u16>(count,index,300)")
+        .replace("*result = 37; *result", "*result");
     let source = source("checked-generic-joined-return", "src/main.w");
-    for (suffix, source_text) in [("", &text), ("-null", &optional), ("-trap", &trapping)] {
-        let nullable = !suffix.is_empty();
+    for (suffix, source_text) in [("", &text), ("-null", &optional), ("-trap", &trapping),
+        ("-lexical", &lexical_exact), ("-lexical-null", &lexical_nullable), ("-lexical-shared", &lexical_shared)] {
+        let nullable = matches!(suffix, "-null" | "-trap" | "-lexical-null");
         let text = source_text.as_str();
         for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
             let prepare = |text: &str| prepare_scalar_project_with_access(vec![(declarations(&source, text), Vec::new())],
@@ -4762,6 +4772,13 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %index) {{
             let built = analyze_scalar_build(&escaped);
             assert!(!built.diagnostics().is_empty() || emit_scalar_build_project_llvm(&built).is_err(),
                 "unclosed public branch cannot forward its private physical owner");
+            if suffix == "-lexical" {
+                let stale = text.replacen("*!u64 moved = original; moved", "*!u64 moved = original; *original; moved", 1);
+                let stale = prepare(&stale).unwrap_or_else(|failure|
+                    panic!("moved name negative should reach typed reference analysis: {:?}", failure.diagnostics));
+                assert!(!analyze_scalar_build(&stale).diagnostics().is_empty(),
+                    "an exclusive branch-local handle cannot be read after moving it");
+            }
         }
     }
 }

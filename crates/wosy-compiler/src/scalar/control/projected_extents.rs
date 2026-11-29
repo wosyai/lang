@@ -859,7 +859,9 @@ impl<'a> ProjectedExtents<'a> {
     ) -> Option<(BTreeSet<usize>, CfgPointId)> {
         use CfgPointKind as K;
         let mut by_occurrence = BTreeSet::new();
-        let output = self.authenticated_checked_return_leaves(ordinal, |_| {}, |value, origins| {
+        let output = self.authenticated_checked_return_leaves(ordinal, |_| {}, |point| {
+            self.exact_checked_lexical_forward_input(point, mode)
+        }, |value, origins| {
             let point = value.id;
             if !matches!(value.kind, K::Call { output: 0, .. }) || !by_occurrence.insert(*allowed.get(&point)?) {
                 return None;
@@ -879,11 +881,64 @@ impl<'a> ProjectedExtents<'a> {
         Some((by_occurrence, output))
     }
 
+    // A branch-local checked name transports only the checked address.
+    // Use the authored initializer and its exact predecessor edges: a
+    // type-compatible name or an assigned/reborrowed value is not a relay.
+    fn exact_checked_lexical_forward_input(
+        &self, value: &ReferenceFlowPoint, mode: crate::scalar::ScalarReferenceMutability,
+    ) -> Option<CfgPointId> {
+        use CfgPointKind as K;
+        let input = match &value.kind {
+            K::Evaluate(ScalarExpression::Block(_)) => {
+                let rows = &self.facts.checked_block_values;
+                let entry = rows.binary_search_by_key(&value.id, |&(wrapper, _)| wrapper).ok()?;
+                rows[entry].1
+            }
+            K::Read { binding } => {
+                let [bind] = self.predecessors.get(value.id.0)?.as_slice() else { return None; };
+                let bind_at = self.cfg.points.get(bind.0)?;
+                if *bind >= value.id || bind_at.scope != value.scope
+                    || binding.kind != crate::scalar::ReferenceBindingKind::Declared
+                    || !matches!(&bind_at.kind, K::Bind { binding: initialized } if initialized == binding)
+                    || bind_at.possible_origins != value.possible_origins
+                { return None; }
+                let rows = &self.facts.checked_binding_initializers;
+                let entry = rows.binary_search_by_key(bind, |&(bind, _)| bind).ok()?;
+                let input = rows[entry].1;
+                let [previous] = self.predecessors.get(bind.0)?.as_slice() else { return None; };
+                let input_at = self.cfg.points.get(input.0)?;
+                if input_at.scope != value.scope { return None; }
+                if *previous == input {
+                    if matches!(input_at.kind, K::Read { .. })
+                        && (mode != crate::scalar::ScalarReferenceMutability::Shared
+                            || self.facts.checked_shared_copy_installs.binary_search(bind).is_err())
+                    { return None; }
+                } else {
+                    let previous_at = self.cfg.points.get(previous.0)?;
+                    let K::Read { binding: moved } = &input_at.kind else { return None; };
+                    if !(input < *previous && *previous < *bind)
+                        || previous_at.scope != value.scope
+                        || self.predecessors.get(previous.0)?.as_slice() != [input]
+                        || !matches!(&previous_at.kind, K::Move { owner, place, ty }
+                            if owner == moved && place.binding == *moved && place.projections.is_empty()
+                                && matches!(ty, ScalarType::CheckedReference { mutability, .. } if *mutability == mode)
+                                && mode == crate::scalar::ScalarReferenceMutability::Mutable)
+                    { return None; }
+                }
+                input
+            }
+            _ => return None,
+        };
+        let from = self.cfg.points.get(input.0)?;
+        (input < value.id && from.possible_origins == value.possible_origins).then_some(input)
+    }
+
     // The join identifies value alternatives, while the CFG verifies that
     // exactly one leaf actually executed on every normal return. Neither a
     // type-compatible but unrelated loan nor an unvisited arm is evidence.
     fn authenticated_checked_return_leaves(
         &self, ordinal: OccurrenceOrdinal, mut choice: impl FnMut(CfgPointId),
+        relay: impl Fn(&ReferenceFlowPoint) -> Option<CfgPointId>,
         mut terminal: impl FnMut(&ReferenceFlowPoint, &mut BTreeSet<crate::scalar::ReferenceOriginId>) -> Option<()>,
     ) -> Option<CfgPointId> {
         use CfgPointKind as K;
@@ -919,6 +974,10 @@ impl<'a> ProjectedExtents<'a> {
                     work.push(value_point);
                 }
                 _ => {
+                    if let Some(from) = relay(value) {
+                        work.push(from);
+                        continue;
+                    }
                     terminal(value, &mut origins)?;
                     selected.insert(point);
                 }
@@ -1808,7 +1867,7 @@ impl<'a> ProjectedExtents<'a> {
         let mut addresses = BTreeSet::new();
         let mut nulls = BTreeSet::new();
         let mut choices = BTreeSet::new();
-        let output = self.authenticated_checked_return_leaves(ordinal, |at| { choices.insert(at); }, |point, origins| {
+        let output = self.authenticated_checked_return_leaves(ordinal, |at| { choices.insert(at); }, |_| None, |point, origins| {
             if let Some(null) = self.facts.indexed_result_nulls.get(&point.id) {
                 let possible = point.possible_origins.as_ref()?;
                 let &origin = possible.first()?;
