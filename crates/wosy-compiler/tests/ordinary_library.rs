@@ -4592,6 +4592,56 @@ u64(u64,u64) observe"#)
 }
 
 #[test]
+fn indexed_tree_owning_formal_receives_the_original_caller_sidecar() {
+    let original = include_str!("fixtures/projected-owner-returned-indexed-tree.w");
+    let fixture = original.replace("u64(u64,u64) observe = fn(count,index) {
+    Branch[] incoming = _build(count);",
+            "u64(Branch[],u64) _read = fn(incoming,index) {")
+        .replace("%%end", r#"u64(u64,u64) observe = fn(count,index) {
+    Branch[] incoming = _build(count);
+    _read(incoming,index)
+};
+%%end"#);
+    verify_entire_indexed_tree_result(&fixture, "-formal-handoff");
+    let moved = fixture.replace("_read(incoming,index)", "Branch[] moved = incoming;
+    _read(moved,index)")
+        .replace("Branch[](u64) _build = fn(count)", "Branch[](u64,u64) _build = fn(count,row)")
+        .replace("root[0].tips", "root[row].tips")
+        .replace("_build(count);", "_build(count,index);")
+        .replace("incoming[0].tips", "incoming[index].tips");
+    verify_entire_indexed_tree_result(&moved, "-formal-stable-handoff");
+    let prior_read = fixture.replace("_read(incoming,index)", r#"*(u64[]) before = &incoming[0].tips[0].payload;
+    u64 previous = (*before)[index];
+    _read(incoming,previous - 10)"#);
+    verify_entire_indexed_tree_result(&prior_read, "-formal-prior-read-handoff");
+    let moved_formal = fixture
+        .replace("fn(incoming,index) {", "fn(incoming,index) {
+    Branch[] moved = incoming;")
+        .replace("incoming[0].tips", "moved[0].tips");
+    verify_entire_indexed_tree_result(&moved_formal, "-formal-relayed-handoff");
+
+    let multiple = fixture.replace("u64(Branch[],u64) _read = fn(incoming,index)",
+        "u64(Branch[],u64,Branch[]) _read = fn(incoming,index,other)")
+        .replace("second = &incoming[0].tips", "second = &other[0].tips")
+        .replace("_read(incoming,index)", "Branch[] separate = _build(count+1);
+    _read(incoming,index,separate)");
+    verify_entire_indexed_tree_result(&multiple, "-multi-formal-handoff");
+
+    let start = fixture.find("Branch[](u64) _build").unwrap();
+    let end = fixture.find("u64(Branch[],u64) _read").unwrap();
+    let other = fixture[start..end].replace("_build", "_other")
+        .replace("[factory; ", "[other_factory; ");
+    let callers = format!("{}u64(u64) other_factory = fn(index) {{ index + 40 }};
+{other}{}",
+        &fixture[..end], &fixture[end..]).replace("%%end", r#"u64(u64,u64) alternate = fn(count,index) {
+    Branch[] incoming = _other(count);
+    _read(incoming,index)
+};
+%%end"#);
+    verify_entire_indexed_tree_result(&callers, "-formal-shared-callee-handoff");
+}
+
+#[test]
 fn received_indexed_tree_allows_exclusive_mutation_of_an_independent_owned_child() {
     let source_text = include_str!("fixtures/projected-owner-returned-indexed-tree.w")
         .replace("*(u64[]) first = &incoming", "*!(u64[]) first = &!incoming")
@@ -5151,16 +5201,66 @@ fn verify_entire_indexed_tree_result(source_text: &str, qualifier: &str) {
                 assert_eq!(calls[0].get_operand(2).unwrap().value(), function.get_last_param(), "{ir}");
             }
         }
-        assert_eq!(caller.matches("call void @__wosy_core_free(").count(), match qualifier { "-multi" | "-early-conditional" | "-branch-root-live" | "-nested-paired" => 8, "-early-child" | "-early-composed" | "-branch-child-live" => 5, "-early-subtree" => 7, "-alternative-root" => 12, "-alternative-child" => 6, _ => 4 }, "{caller}");
+        if qualifier.ends_with("formal-handoff") || qualifier.starts_with("-formal-") {
+            let multiple = qualifier == "-multi-formal-handoff";
+            let consumer = module.get_function(&function_with_suffix(&module, "_read")).unwrap();
+            assert_eq!(consumer.get_linkage(), inkwell::module::Linkage::Internal);
+            assert_eq!(consumer.count_params(), if multiple { 5 } else { 3 });
+            let body = consumer.print_to_string().to_string();
+            assert_eq!(body.matches("call void @__wosy_core_free(").count(), if multiple { 8 } else { 4 }, "{body}");
+            assert!(!body.contains("__wosy_core_alloc"), "{body}");
+            let observer = module.get_function(&caller_name).unwrap();
+            let producer_fn = module.get_function(&function_with_suffix(&module, "_build")).unwrap();
+            let calls: Vec<_> = observer.get_basic_blocks().into_iter().flat_map(|block| block.get_instructions())
+                .filter_map(|instruction| {
+                    let call = CallSiteValue::try_from(instruction).ok()?;
+                    let callee = call.get_called_fn_value()?;
+                    (callee == consumer || callee == producer_fn).then_some((instruction, callee))
+                }).collect();
+            let (read, callee) = calls.last().expect("formal consumer call");
+            assert_eq!(*callee, consumer);
+            assert_eq!(calls.len(), if multiple { 3 } else { 2 });
+            let sidecar = if qualifier == "-formal-stable-handoff" { 2 } else { 1 };
+            let source_arity = if multiple { 3_u32 } else { 2 };
+            for (offset, (produce, callee)) in calls[..calls.len() - 1].iter().enumerate() {
+                assert_eq!(*callee, producer_fn);
+                assert_eq!(produce.get_operand(sidecar).unwrap().value(),
+                    read.get_operand(source_arity + offset as u32).unwrap().value(), "{caller}");
+            }
+            if multiple {
+                assert_ne!(read.get_operand(3).unwrap().value(), read.get_operand(4).unwrap().value(), "{caller}");
+            }
+            if qualifier == "-formal-shared-callee-handoff" {
+                let alternate = module.get_function(&function_with_suffix(&module, "alternate")).unwrap();
+                let calls: Vec<_> = alternate.get_basic_blocks().into_iter().flat_map(|block| block.get_instructions())
+                    .filter(|instruction| instruction.get_opcode() == InstructionOpcode::Call).collect();
+                let [produce, read] = calls.as_slice() else { panic!("independent alternate caller"); };
+                assert_eq!(CallSiteValue::try_from(*read).unwrap().get_called_fn_value(), Some(consumer));
+                let provider = CallSiteValue::try_from(*produce).unwrap().get_called_fn_value().unwrap();
+                assert_ne!(provider, producer_fn);
+                assert_eq!(provider.get_linkage(), inkwell::module::Linkage::Internal);
+                assert_eq!(produce.get_operand(1).unwrap().value(), read.get_operand(2).unwrap().value());
+            }
+        }
+        assert_eq!(caller.matches("call void @__wosy_core_free(").count(), match qualifier { "-formal-handoff" | "-formal-stable-handoff" | "-formal-prior-read-handoff" | "-formal-relayed-handoff" | "-multi-formal-handoff" | "-formal-shared-callee-handoff" => 0, "-multi" | "-early-conditional" | "-branch-root-live" | "-nested-paired" => 8, "-early-child" | "-early-composed" | "-branch-child-live" => 5, "-early-subtree" => 7, "-alternative-root" => 12, "-alternative-child" => 6, _ => 4 }, "{caller}");
         if let Some(dir) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
             let layout = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
             let llvm = llvm.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
-            let adapter = format!(r#"
+            let mut adapter = format!(r#"
 define i64 @wosy_checked_projected_observe(i64 %count, i64 %index) {{
     %value = call i64 @{caller_name}(i64 %count, i64 %index)
     ret i64 %value
 }}
 "#);
+            if qualifier == "-formal-shared-callee-handoff" {
+                let alternate = function_with_suffix(&module, "alternate");
+                adapter.push_str(&format!(r#"
+define i64 @wosy_checked_projected_alternate(i64 %count, i64 %index) {{
+    %value = call i64 @{alternate}(i64 %count, i64 %index)
+    ret i64 %value
+}}
+"#));
+            }
             std::fs::write(std::path::PathBuf::from(dir).join(format!("{layout}-projected-entire-indexed-tree{qualifier}.ll")),
                 format!("{llvm}{adapter}")).unwrap();
         }
@@ -5186,6 +5286,17 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %index) {{
 "),
                 "-optional" => source_text.replace("tips[0].payload", "tips[1].payload"),
                 "-stable" | "-forward" => source_text.replace("incoming[index]", "incoming[count]"),
+                "-formal-handoff" => source_text.replace("_read = ", "public_read = ").replace("_read(", "public_read("),
+                "-formal-stable-handoff" => source_text.replace("incoming[index]", "incoming[index + 1]"),
+                "-formal-prior-read-handoff" => source_text.replace("    u64 previous = (*before)[index];
+", "")
+                    .replace("_read(incoming,previous - 10)", "_read(incoming,(*before)[index] - 10)"),
+                "-formal-relayed-handoff" => source_text.replace("moved[0].tips[1]", "moved[0].tips[2]"),
+                "-multi-formal-handoff" => source_text.replace("other[0].tips[1]", "other[0].tips[2]"),
+                "-formal-shared-callee-handoff" => source_text.replace("%%end", r#"u64(Branch[],u64) unknown = fn(external,index) {
+    _read(external,index)
+};
+%%end"#),
                 "-literal" => source_text.replace("_build(count,1)", "_build(count,0)"),
                 "-exclusive" => source_text.replace("tips[1].payload", "tips[0].payload"),
                 "-sequential" => source_text.replace("    u64 prior = (*prior_view)[index];\n", "")

@@ -76,6 +76,9 @@ pub(crate) struct CallablePointFacts {
         HashMap<super::CfgPointId, (OccurrenceOrdinal, super::ReferenceOriginId)>,
     pub(super) indexed_tree_call_receivers:
         HashMap<super::ReferenceBindingId, (super::CfgPointId, OccurrenceOrdinal, ScalarType)>,
+    // Private by-value formal nominations. They do not carry an extent or
+    // receive the hidden input receipt until the caller cohort is closed.
+    pub(super) indexed_tree_formals: HashMap<super::ReferenceBindingId, (usize, ScalarType)>,
     pub(super) indexed_checked_result_addresses:
         HashMap<super::CfgPointId, (IndexedOwnerBorrow, OccurrenceOrdinal, OccurrenceOrdinal)>,
     pub(super) indexed_owner_releases: HashMap<super::CfgPointId, IndexedOwnerRelease>,

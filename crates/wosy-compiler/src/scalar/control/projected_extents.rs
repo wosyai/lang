@@ -274,6 +274,8 @@ pub(crate) struct ClosedProjectedOwner {
     pub(crate) returning_tree: Option<(ReferenceBindingId, usize, super::projected_tree::IndexedTreeShape)>,
     pub(crate) forwarded_tree: Option<super::projected_tree::IndexedTreeForward>,
     pub(crate) received_trees: BTreeMap<usize, super::projected_tree::IndexedTreeInput>,
+    pub(crate) formal_trees: BTreeMap<usize, super::projected_tree::IndexedTreeInput>,
+    pub(crate) tree_handoff: Option<super::projected_tree::IndexedTreeHandoff>,
     pub(crate) received_block_releases: BTreeMap<usize, Vec<(ReferenceBindingId, ScalarType)>>,
     pub(crate) recover_standard_origin: bool,
     pub(crate) indexed_plain_releases: BTreeMap<ReferenceBindingId, ScalarType>,
@@ -882,11 +884,50 @@ impl<'a> ProjectedExtents<'a> {
         Some(shape)
     }
 
+    pub(in crate::scalar) fn indexed_handoff_shapes(
+        &self, handoff: &super::projected_tree::IndexedTreeHandoff, callee: &ProjectedExtents<'_>,
+    ) -> Option<BTreeMap<usize, super::projected_tree::IndexedTreeShape>> {
+        use CfgPointKind as K;
+        let K::Call { output: 0, argument_points, .. } = &self.cfg.points.get(handoff.point.0)?.kind
+            else { return None; };
+        let actual_scalar_formals: BTreeMap<_, _> = argument_points.iter().enumerate().filter_map(|(slot, point)|
+            match &self.cfg.points.get(point.0)?.kind {
+                K::Read { binding } => Some((binding, callee.facts.formals.get(&slot)?)),
+                _ => None,
+            }).collect();
+        let mut shapes = BTreeMap::new();
+        for (&formal, lane) in &handoff.lanes {
+            let callee_owner = callee.facts.formals.get(&formal)?;
+            let (slot, ty) = callee.facts.indexed_tree_formals.get(callee_owner)?;
+            if *slot != formal || !matches!(ty, ScalarType::RuntimeArray { element, .. }
+                if element.as_ref() == &lane.input.shape.root_element)
+            { return None; }
+            let mut shape = lane.input.shape.clone();
+            let mut opaque = BTreeMap::new();
+            let width = shape.nodes.len();
+            for (slot, node) in shape.nodes.iter_mut().enumerate() {
+                let IndexedOwnerRow::Stable(source) = &node.row else { continue; };
+                let mut unresolved_row = callee_owner.clone();
+                unresolved_row.kind = crate::scalar::ReferenceBindingKind::ProjectedTreeFormalLane {
+                    formal, lane: width.checked_add(slot)?.checked_add(1)?,
+                };
+                node.row = IndexedOwnerRow::Stable(actual_scalar_formals.get(source).map(|&binding| binding.clone())
+                    .unwrap_or_else(|| opaque.entry(source.clone()).or_insert(unresolved_row).clone()));
+            }
+            shapes.insert(formal, shape);
+        }
+        Some(shapes)
+    }
+
     pub(in crate::scalar) fn indexed_tree_receiver(
         &self, selected: &BTreeMap<usize, &super::projected_tree::IndexedTreeShape>,
+        formals: &BTreeMap<usize, super::projected_tree::IndexedTreeShape>,
+        root_block: usize, handoff: Option<(OccurrenceOrdinal, CfgPointId)>,
     ) -> Option<ClosedProjectedOwner> {
         use CfgPointKind as K;
+        use super::projected_tree::{IndexedTreeHandoff, IndexedTreeHandoffLane, IndexedTreeInput, IndexedTreeInputKey, IndexedTreeInputOrigin};
         let mut received_trees = BTreeMap::new();
+        let mut formal_trees = BTreeMap::new();
         let mut conditional_children = BTreeMap::new();
         let mut indexed_plain_releases = BTreeMap::new();
         let mut call_points = BTreeSet::new();
@@ -902,10 +943,12 @@ impl<'a> ProjectedExtents<'a> {
             let [bind] = at.successors.as_slice() else { return None; };
             if !matches!(&self.cfg.points.get(bind.0)?.kind, K::Bind { binding } if binding == owner)
                 || self.initialized.get(bind).copied().flatten() != Some(*call)
-                || !call_points.insert(*call) || by_owner.insert(owner, occurrence.0).is_some()
+                || !call_points.insert(*call) || by_owner.insert(owner, IndexedTreeInputKey::Call(occurrence.0)).is_some()
             { return None; }
             owner_start.insert(owner, *bind);
-            let mut input = super::projected_tree::IndexedTreeInput { owner: owner.clone(), call: *call, shape: shape.clone() };
+            let mut input = super::projected_tree::IndexedTreeInput {
+                owner: owner.clone(), origin: super::projected_tree::IndexedTreeInputOrigin::Call(*call), shape: shape.clone(),
+            };
             let formal_rows = std::mem::take(&mut input.shape.formal_rows);
             let mut remapped_rows = BTreeMap::new();
             for (slot, node) in input.shape.nodes.iter_mut().enumerate() {
@@ -948,7 +991,34 @@ impl<'a> ProjectedExtents<'a> {
             indexed_plain_releases.insert(owner.clone(), shape.root_element.clone());
             received_trees.insert(occurrence.0, input);
         }
-        if received_trees.is_empty() || received_trees.len() != selected.len() { return None; }
+        if received_trees.len() != selected.len() { return None; }
+        if !formals.is_empty() {
+            let entry = self.cfg.points.first().filter(|point| matches!(point.kind, K::Entry))?.id;
+            for (&formal, shape) in formals {
+                let owner = self.facts.formals.get(&formal)?;
+                let (slot, ty) = self.facts.indexed_tree_formals.get(owner)?;
+                if *slot != formal || !matches!(ty, ScalarType::RuntimeArray { element, .. } if element.as_ref() == &shape.root_element)
+                    || by_owner.insert(owner, IndexedTreeInputKey::Formal(formal)).is_some()
+                    || owner_start.insert(owner, entry).is_some()
+                    || indexed_plain_releases.insert(owner.clone(), shape.root_element.clone()).is_some()
+                { return None; }
+                let input = IndexedTreeInput { owner: owner.clone(), origin: IndexedTreeInputOrigin::Formal(formal), shape: shape.clone() };
+                for (slot, node) in input.shape.nodes.iter().enumerate() {
+                    let parent = match node.parent {
+                        Some(parent) if parent < slot => input.subtree_identity(parent)?,
+                        Some(_) => return None,
+                        None => owner.clone(),
+                    };
+                    if node.presence == IndexedChildPresence::Conditional
+                        && conditional_children.insert((parent, node.row.clone(), node.field.clone()), node.presence).is_some()
+                    { return None; }
+                }
+                formal_trees.insert(formal, input);
+            }
+        }
+        let inputs: BTreeMap<_, _> = received_trees.iter().map(|(&key, input)| (IndexedTreeInputKey::Call(key), input))
+            .chain(formal_trees.iter().map(|(&key, input)| (IndexedTreeInputKey::Formal(key), input))).collect();
+        if inputs.is_empty() { return None; }
         let positions: BTreeMap<_, _> = self.facts.definitions.iter().filter_map(|(&(block, item, lane), definition)|
             match *definition {
                 BindingDefinition::Initialized { bind, value } => Some((bind, (block.0, item, lane, value))),
@@ -963,7 +1033,7 @@ impl<'a> ProjectedExtents<'a> {
         candidates.sort_unstable_by_key(|(_, receipt)| receipt.moved);
         for (destination, receipt) in candidates {
             let Some(&occurrence) = by_owner.get(&receipt.source) else { continue; };
-            let input = received_trees.get(&occurrence)?;
+            let input = inputs.get(&occurrence)?;
             let &(block, item, lane, value) = positions.get(&receipt.bind)?;
             if input.owner != receipt.root || input.shape.root_element != receipt.element || lane != 0
                 || destination.block_span != receipt.source.block_span
@@ -982,6 +1052,41 @@ impl<'a> ProjectedExtents<'a> {
                     kind: EmittableProjectedBinding::IndexedMove { source: receipt.source.clone(), rhs: receipt.rhs.0 },
                 }]).is_some()
             { return None; }
+        }
+        let mut tree_handoff = None;
+        if let Some((occurrence, point)) = handoff {
+            if !formals.is_empty()
+                || !self.facts.indexed_owner_root_releases.is_empty()
+                || !self.facts.indexed_owner_releases.is_empty()
+                || self.cfg.primary_call_point(occurrence) != Some(point)
+                || !call_points.insert(point)
+            { return None; }
+            let K::Call { output: 0, argument_points, .. } = &self.cfg.points.get(point.0)?.kind
+                else { return None; };
+            let [returned] = self.cfg.points.get(point.0)?.successors.as_slice() else { return None; };
+            if !matches!(self.cfg.points.get(returned.0)?.kind,
+                K::ReturnOutput { output: 0, value_point, checked: false } if value_point == point)
+            { return None; }
+            let mut lanes = BTreeMap::new();
+            let mut inputs_moved = BTreeSet::new();
+            for (formal, &argument) in argument_points.iter().enumerate() {
+                let K::Read { binding: owner } = &self.cfg.points.get(argument.0)?.kind else { continue; };
+                let Some(&key) = by_owner.get(owner) else { continue; };
+                let IndexedTreeInputKey::Call(receipt) = key else { return None; };
+                let input = *inputs.get(&key)?;
+                let transfer = point_of_exact_move(self.cfg, argument)?;
+                let K::Move { ty: ScalarType::RuntimeArray { element, .. }, .. } = &self.cfg.points.get(transfer.0)?.kind
+                    else { return None; };
+                if element.as_ref() != &input.shape.root_element || point <= transfer
+                    || *owner_start.get(owner)? >= argument
+                    || !inputs_moved.insert(key) || !transfer_reads.insert(argument) || !moved.insert(transfer)
+                    || owner_end.insert(owner, transfer).is_some()
+                    || indexed_plain_releases.remove(owner).is_none()
+                { return None; }
+                lanes.insert(formal, IndexedTreeHandoffLane { receipt, owner: owner.clone(), input: input.clone() });
+            }
+            if lanes.is_empty() || inputs_moved.len() != inputs.len() { return None; }
+            tree_handoff = Some(IndexedTreeHandoff { call: occurrence.0, point, lanes });
         }
         let forward_graph = self.cfg.points.iter().all(|point| point.successors.iter().all(|next| *next > point.id));
         let mut mandatory = BTreeSet::new();
@@ -1018,7 +1123,7 @@ impl<'a> ProjectedExtents<'a> {
         let mut release_addresses = BTreeSet::new();
         for (&invocation, event) in &self.facts.indexed_owner_root_releases {
             let occurrence = *by_owner.get(&event.owner)?;
-            let input = received_trees.get(&occurrence)?;
+            let input = inputs.get(&occurrence)?;
             let issued = self.cfg.points.get(event.address.0)?;
             let retired = self.cfg.points.get(event.release.0)?;
             let invoked = self.cfg.points.get(invocation.0)?;
@@ -1074,7 +1179,7 @@ impl<'a> ProjectedExtents<'a> {
             }
         }
         let mut routes = BTreeMap::new();
-        for (&occurrence, input) in &received_trees {
+        for (&occurrence, input) in &inputs {
             let mut paths = BTreeMap::new();
             for (slot, node) in input.shape.nodes.iter().enumerate() {
                 if paths.insert((node.parent, &node.row, &node.field), (slot, node)).is_some() { return None; }
@@ -1090,7 +1195,7 @@ impl<'a> ProjectedExtents<'a> {
         for (&invocation, event) in &self.facts.indexed_owner_releases {
             let receipt = self.facts.indexed_owner_borrows.get(&event.address)?;
             let occurrence = *by_owner.get(&receipt.owner)?;
-            let input = received_trees.get(&occurrence)?;
+            let input = inputs.get(&occurrence)?;
             let paths = routes.get(&occurrence)?;
             let mut parent = None;
             for step in &receipt.prefix {
@@ -1149,7 +1254,7 @@ impl<'a> ProjectedExtents<'a> {
             { return None; }
         }
         let overlaps = |occurrence, mut first: usize, second| -> Option<bool> {
-            let nodes = &received_trees.get(&occurrence)?.shape.nodes;
+            let nodes = &inputs.get(&occurrence)?.shape.nodes;
             loop {
                 if first == second { return Some(true); }
                 let Some(parent) = nodes.get(first)?.parent else { return Some(false); };
@@ -1157,7 +1262,7 @@ impl<'a> ProjectedExtents<'a> {
             }
         };
         for (&(occurrence, slot), addresses) in &child_events {
-            let input = received_trees.get(&occurrence)?;
+            let input = inputs.get(&occurrence)?;
             for &address in addresses {
                 let mut cursor = Some(slot);
                 while let Some(ancestor) = cursor {
@@ -1255,7 +1360,9 @@ impl<'a> ProjectedExtents<'a> {
                 let Some(&start) = owner_start.get(owner) else { continue; };
                 let boundary = self.cfg.points.get(exit.0)?;
                 let scope = self.cfg.points.get(start.0)?.scope;
-                let &(block, _, _, _) = positions.get(&start)?;
+                let block = if self.facts.indexed_tree_formals.contains_key(owner)
+                    && matches!(by_owner[owner], IndexedTreeInputKey::Formal(_))
+                { root_block } else { positions.get(&start)?.0 };
                 if boundary.scope != scope || !matches!(&boundary.kind, K::ScopeExit)
                     || exit <= start || owner_scopes.insert(owner, block).is_some()
                 { return None; }
@@ -1267,7 +1374,7 @@ impl<'a> ProjectedExtents<'a> {
             received_block_releases.entry(*owner_scopes.get(&owner)?).or_default().push((owner, element));
         }
         Some(ClosedProjectedOwner {
-            bindings: events, received_trees, conditional_children, indexed_move_roots,
+            bindings: events, received_trees, formal_trees, tree_handoff, conditional_children, indexed_move_roots,
             received_block_releases,
             indexed_borrows: loans.borrows, indexed_accesses: loans.reads,
             indexed_root_releases, indexed_root_release_points: release_points, conditional_root_releases,
@@ -2016,7 +2123,7 @@ impl<'a> ProjectedExtents<'a> {
             indexed_root_release_points: root_release_at.into_keys().collect(), conditional_root_releases, conditional_children, branch_children, initially_absent_children, absent_child_joins,
             indexed_release_points: index_release_at.into_keys().collect(), indexed_borrows: indexed_loans.borrows,
             indexed_accesses: indexed_loans.reads, replacements, accesses, borrows,
-            elements: lanes.clone(), releases, returning, returning_tree, forwarded_tree: None, received_trees: BTreeMap::new(), received_block_releases: BTreeMap::new(), recover_standard_origin, indexed_plain_releases, detached_releases, vacant_releases })
+            elements: lanes.clone(), releases, returning, returning_tree, forwarded_tree: None, received_trees: BTreeMap::new(), formal_trees: BTreeMap::new(), tree_handoff: None, received_block_releases: BTreeMap::new(), recover_standard_origin, indexed_plain_releases, detached_releases, vacant_releases })
     }
 
     fn verify_closed_owner_flow<'b>(

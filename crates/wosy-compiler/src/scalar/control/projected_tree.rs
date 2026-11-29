@@ -41,21 +41,51 @@ pub(crate) struct IndexedTreeForward {
     pub(crate) shape: IndexedTreeShape,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum IndexedTreeInputOrigin {
+    Call(CfgPointId),
+    Formal(usize),
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum IndexedTreeInputKey {
+    Call(usize),
+    Formal(usize),
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct IndexedTreeInput {
     pub(crate) owner: ReferenceBindingId,
-    pub(crate) call: CfgPointId,
+    pub(crate) origin: IndexedTreeInputOrigin,
     pub(crate) shape: IndexedTreeShape,
 }
 
 impl IndexedTreeInput {
     pub(crate) fn subtree_identity(&self, slot: usize) -> Option<ReferenceBindingId> {
-        // Lane zero belongs to the authored root; descendants are compiler-
-        // internal inventory keys, confined to this exact call receipt.
+        // Lane zero belongs to the authored root. Descendants remain
+        // confined to the actual call result or typed incoming formal.
         let mut owner = self.owner.clone();
-        owner.kind = ReferenceBindingKind::CallOutput { point: self.call, output: slot.checked_add(1)? };
+        let lane = slot.checked_add(1)?;
+        owner.kind = match self.origin {
+            IndexedTreeInputOrigin::Call(point) => ReferenceBindingKind::CallOutput { point, output: lane },
+            IndexedTreeInputOrigin::Formal(formal) => ReferenceBindingKind::ProjectedTreeFormalLane { formal, lane },
+        };
         Some(owner)
     }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct IndexedTreeHandoffLane {
+    pub(crate) receipt: usize,
+    pub(crate) owner: ReferenceBindingId,
+    pub(crate) input: IndexedTreeInput,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct IndexedTreeHandoff {
+    pub(crate) call: usize,
+    pub(crate) point: CfgPointId,
+    pub(crate) lanes: BTreeMap<usize, IndexedTreeHandoffLane>,
 }
 
 pub(super) fn exact_shape<'a>(

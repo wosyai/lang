@@ -117,6 +117,7 @@ pub(super) struct AggregateEmitter<'ctx, 'plan> {
     committed: bool,
     scalar_descriptor_enrolled: bool,
     projected_tree_output: Option<PointerValue<'ctx>>,
+    projected_tree_inputs: BTreeMap<usize, PointerValue<'ctx>>,
     projected_tree_forwarded: BTreeMap<usize, PointerValue<'ctx>>,
     projected_tree_forwarded_bindings: BTreeSet<usize>,
     checked_backing_output: Option<PointerValue<'ctx>>,
@@ -224,6 +225,19 @@ impl<'ctx, 'plan> AggregateEmitter<'ctx, 'plan> {
         let projected_tree_output = plan.projected_tree.as_ref().is_some_and(|tree| tree.result_tree_shape().is_some())
             .then(|| definition.get_last_param().ok_or("missing indexed tree return sidecar")
                 .map(|value| value.into_pointer_value())).transpose()?;
+        let mut projected_tree_inputs = BTreeMap::new();
+        if let Some(tree) = plan.projected_tree.as_ref().filter(|tree| !tree.formal_trees.is_empty()) {
+            if definition.count_params() as usize != parameter_count + tree.formal_trees.len() {
+                return Err("indexed tree owning formals overlap another ABI".into());
+            }
+            for (offset, slot) in tree.formal_trees.keys().copied().enumerate() {
+                if slot >= parameter_count { return Err("indexed tree input outside authored signature".into()); }
+                let position = u32::try_from(parameter_count + offset).map_err(|_| "indexed tree formal parameter width")?;
+                let Some(BasicValueEnum::PointerValue(pointer)) = definition.get_nth_param(position)
+                else { return Err("indexed tree formal lacks its exact sidecar".into()); };
+                projected_tree_inputs.insert(slot, pointer);
+            }
+        }
         let checked_backing_output = (plan.checked_backing_producer.is_some() || plan.checked_backing_wrapper.is_some()
             || plan.projected_checked_return.is_some()).then(|| definition.get_nth_param(definition.count_params() - 1)
             .ok_or_else(|| "missing private checked backing output".to_owned())
@@ -275,6 +289,7 @@ impl<'ctx, 'plan> AggregateEmitter<'ctx, 'plan> {
             scalar_descriptor_enrolled: false,
             checked_backing_output,
             projected_tree_output,
+            projected_tree_inputs,
             projected_tree_forwarded: BTreeMap::new(),
             projected_tree_forwarded_bindings: Default::default(),
             checked_backing_base: None,
@@ -307,10 +322,16 @@ pub(super) fn fixed_view_result_destination<'ctx>(state: &EmitState<'ctx, '_>) -
         .ok_or_else(|| "fixed view wrapper lacks its caller-owned record".into())
 }
 
+pub(super) fn projected_tree_input<'ctx>(
+    state: &EmitState<'ctx, '_>, formal: usize,
+) -> Option<PointerValue<'ctx>> {
+    state.aggregate.as_ref()?.projected_tree_inputs.get(&formal).copied()
+}
+
 pub(super) fn linkage(plan: Option<&ClosedBody>) -> Option<Linkage> {
     plan.filter(|body| body.fixed_view_backing.is_some() || body.fallible_allocation_leaf || body.fallible_allocation_relay || body.returning.is_some() || !body.inputs.is_empty() || body.checked_backing_producer.is_some()
         || body.checked_backing_wrapper.is_some() || body.projected_checked_return.is_some()
-        || body.projected_tree.as_ref().is_some_and(|tree| tree.result_tree_shape().is_some())
+        || body.projected_tree.as_ref().is_some_and(|tree| tree.result_tree_shape().is_some() || !tree.formal_trees.is_empty())
         || body.ordinary_result || body.array_descriptor_return || body.array_descriptor_identity || body.grouped_owning_extent.is_some() || body.borrowed_extent_observer.is_some() || body.borrowed_extent_forward.is_some() || body.private_runtime_access_formal.is_some())
         .map(|_| Linkage::Internal)
 }
@@ -1069,13 +1090,14 @@ pub(super) fn definition_type<'ctx>(
     if plan.and_then(|body| body.returning).is_none() {
         if !plan.is_some_and(|body| !body.inputs.is_empty() || body.checked_backing_producer.is_some()
             || body.checked_backing_wrapper.is_some() || body.projected_checked_return.is_some()
-            || body.projected_tree.as_ref().is_some_and(|tree| tree.result_tree_shape().is_some())) {
+            || body.projected_tree.as_ref().is_some_and(|tree| tree.result_tree_shape().is_some() || !tree.formal_trees.is_empty())) {
             return definition_function_type(context, function, cfg, layout, inline_results, layouts);
         }
         let original = legacy_definition_function_type(context, function, cfg, layout)?;
         let mut parameters = original.get_param_types().into_iter().map(Into::into)
             .collect::<Vec<BasicMetadataTypeEnum<'ctx>>>();
-        let sidecars = plan.map_or(0, |body| body.inputs.len())
+        let sidecars = plan.map_or(0, |body| body.inputs.len()
+            + body.projected_tree.as_ref().map_or(0, |tree| tree.formal_trees.len()))
             + usize::from(plan.is_some_and(|body| body.checked_backing_producer.is_some()
                 || body.checked_backing_wrapper.is_some() || body.projected_checked_return.is_some()
                 || body.projected_tree.as_ref().is_some_and(|tree| tree.result_tree_shape().is_some())));
@@ -2041,6 +2063,11 @@ pub(super) fn emit_call<'ctx, 'module>(
             }
             return Ok(Some(EmitValue::Basic(backing.into())));
         }
+    }
+    if let Some(handoff) = aggregate.plan.projected_tree.as_ref().and_then(|tree| tree.tree_handoff.as_ref())
+        .filter(|handoff| handoff.call == ordinal).cloned()
+    {
+        return super::projected_tree_transfer::emit_handoff(context, state, expression, arguments, project, &handoff).map(Some);
     }
     if aggregate.plan.projected_tree.as_ref().is_some_and(|tree| tree.received_trees.contains_key(&ordinal)) {
         return super::projected_tree_transfer::emit_call(context, state, expression, arguments, project, ordinal).map(Some);

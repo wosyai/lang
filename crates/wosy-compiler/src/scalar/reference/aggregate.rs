@@ -10883,7 +10883,7 @@ impl ClosedAggregates {
         &mut self, plans: &PrivateRuntimeReadPlans, reservations: &AggregateReservations,
     ) -> Result<(), String> {
         for (&key, plan) in &plans.projected {
-            if plan.result_tree_shape().is_none() && plan.received_trees.is_empty() { continue; }
+            if plan.result_tree_shape().is_none() && plan.received_trees.is_empty() && plan.formal_trees.is_empty() { continue; }
             if reservations.bodies.get(&key) != Some(&true) {
                 return Err("closed indexed tree lost its precise reserved body".into());
             }
@@ -11980,12 +11980,33 @@ impl ProjectReferenceResults {
                 edges.entry(producer).or_default().insert(site.body);
             }
         }
+        // A caller can hand one or more exact local trees to a final
+        // private owner. Connect every candidate caller to the same
+        // component so a shared callee never receives a partial ABI.
+        let mut handoff_uses = BTreeMap::new();
+        let mut targets_to_callers = BTreeMap::<BodyKey, BTreeSet<BodyKey>>::new();
+        for &site @ (module, item, arm) in reverse.keys() {
+            let input = module_at(module)?;
+            let sites = input.calls.function_body(item, arm)?;
+            let mut outputs = sites.structure.blocks.get(sites.structure.root.0)?.final_outputs();
+            let Some(output) = outputs.next().filter(|output| output.output == 0) else { continue; };
+            if outputs.next().is_some() { continue; }
+            let cfg = self.reference_cfg(module, item, arm)?;
+            let Some(point) = cfg.primary_call_point(output.expression) else { continue; };
+            let Some(target) = target_body(&declarations, cfg, point) else { continue; };
+            if reservations.bodies.get(&target) != Some(&true) || !self.function_result(target.0, target.1, target.2)
+                .is_some_and(|target| !target.proof_points.indexed_tree_formals.is_empty())
+            { continue; }
+            handoff_uses.insert(site, (target, output.expression, point));
+            targets_to_callers.entry(target).or_default().insert(site);
+        }
         let mut seen = BTreeSet::new();
         for &start in producers.keys() {
             if !seen.insert(start) { continue; }
             let mut next = vec![start];
             let mut cohort = vec![start];
             let mut receivers = BTreeSet::new();
+            let mut formal_targets = BTreeSet::new();
             while let Some(producer) = next.pop() {
                 for &neighbor in forward_edges.get(&producer).into_iter().flatten() {
                     if seen.insert(neighbor) { cohort.push(neighbor); next.push(neighbor); }
@@ -11995,10 +12016,20 @@ impl ProjectReferenceResults {
                     for &neighbor in reverse.get(&site)?.values() {
                         if seen.insert(neighbor) { cohort.push(neighbor); next.push(neighbor); }
                     }
+                    if let Some(&(target, _, _)) = handoff_uses.get(&site) {
+                        if !formal_targets.insert(target) { continue; }
+                        for &caller in targets_to_callers.get(&target)? {
+                            for &neighbor in reverse.get(&caller)?.values() {
+                                if seen.insert(neighbor) { cohort.push(neighbor); next.push(neighbor); }
+                            }
+                        }
+                    }
                 }
             }
             if receivers.is_empty() || cohort.iter().any(|member| invalid.contains(member) || plans.projected.contains_key(member))
                 || receivers.iter().any(|site| plans.projected.contains_key(site))
+                || formal_targets.iter().any(|target| receivers.contains(target) || producers.contains_key(target)
+                    || plans.projected.contains_key(target))
             { continue; }
             let body_plans = receivers.iter().map(|&site @ (module, item, arm)| {
                 let input = module_at(module)?;
@@ -12009,11 +12040,35 @@ impl ProjectReferenceResults {
                 let selected: BTreeMap<_, _> = reverse.get(&site)?.iter().map(|(&call, producer)|
                     Some((call, producers.get(producer)?.result_tree_shape()?))).collect::<Option<_>>()?;
                 let query = self.projected_array_extents(module, item, arm)?;
-                Some((site, query.indexed_tree_receiver(&selected)?))
+                let handoff = handoff_uses.get(&site).map(|&(_, occurrence, point)| (occurrence, point));
+                Some((site, query.indexed_tree_receiver(&selected, &BTreeMap::new(), sites.structure.root.0, handoff)?))
+            }).collect::<Option<BTreeMap<_, _>>>();
+            let Some(body_plans) = body_plans else { continue; };
+            let formal_plans = formal_targets.iter().map(|&target @ (module, item, arm)| {
+                if uses.declaration_escapes.contains(&(module, item)) || uses.exact_external_uses.contains(&target) { return None; }
+                let target_sites = module_at(module)?.calls.function_body(item, arm)?;
+                if !target_sites.declared_unsafe_calls.is_empty() || !target_sites.structure.module_storage_uses.is_empty()
+                    || !matches!(target_sites.boundary.root_outputs.as_slice(), [output] if ordinary_value(&output.ty))
+                { return None; }
+                let target_query = self.projected_array_extents(module, item, arm)?;
+                let callers = uses.consumers.get(&target)?;
+                let mut common = None;
+                for caller in callers {
+                    let handoff = body_plans.get(&caller.body)?.tree_handoff.as_ref()?;
+                    if !caller.closed || handoff.call != caller.occurrence.0 || handoff_uses.get(&caller.body)?.0 != target { return None; }
+                    let source = self.projected_array_extents(caller.body.0, caller.body.1, caller.body.2)?;
+                    let selected = source.indexed_handoff_shapes(handoff, &target_query)?;
+                    if common.as_ref().is_some_and(|previous| previous != &selected) { return None; }
+                    common = Some(selected);
+                }
+                let plan = target_query.indexed_tree_receiver(
+                    &BTreeMap::new(), &common?, target_sites.structure.root.0, None)?;
+                Some((target, plan))
             }).collect::<Option<Vec<_>>>();
-            if let Some(body_plans) = body_plans {
+            if let Some(formal_plans) = formal_plans {
                 plans.projected.extend(cohort.into_iter().map(|member| (member, producers[&member].clone())));
                 plans.projected.extend(body_plans);
+                plans.projected.extend(formal_plans);
             }
         }
         Some(())

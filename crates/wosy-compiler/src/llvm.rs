@@ -3884,6 +3884,10 @@ fn emit_project_function<'ctx, 'module>(
             let argument = value
                 .get_nth_param(index as u32)
                 .ok_or_else(|| "missing function parameter".to_owned())?;
+            if let Some(sidecar) = aggregate_transfer::projected_tree_input(&state, index) {
+                projected_tree_transfer::bind_formal(context, &mut state, index, &function.parameters[index], parameter, argument, sidecar)?;
+                continue;
+            }
             let (storage, alignment) =
                 storage_type_and_alignment(context, parameter, layouts, target_layout)?;
             let slot = builder

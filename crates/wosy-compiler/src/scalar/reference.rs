@@ -4118,6 +4118,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             || (!self.proof_points.detached_projected_arrays.contains_key(&place.binding)
                 && !self.cfg.allocations.contains(&place.binding)
                 && !self.proof_points.indexed_tree_call_receivers.contains_key(&place.binding)
+                && !self.proof_points.indexed_tree_formals.contains_key(&place.binding)
                 && !self.proof_points.indexed_owner_moves.contains_key(&place.binding))
         { return None; }
         let types = &self.call_sites.structure.checked_types;
@@ -4180,7 +4181,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
     ) -> Option<super::control::IndexedOwnerRootRelease> {
         if !self.capture_call_points || !self.capture_projected_owners
             || (self.proof_points.indexed_owner_installs.is_empty()
-                && self.proof_points.indexed_tree_call_receivers.is_empty()) { return None; }
+                && self.proof_points.indexed_tree_call_receivers.is_empty()
+                && self.proof_points.indexed_tree_formals.is_empty()) { return None; }
         let [ScalarExpression::CheckedAddress { place: ScalarPlace::Name { .. }, mutability, .. }] = arguments
             else { return None; };
         let issued = self.cfg.points.get(address.0)?;
@@ -4192,6 +4194,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
         let original = moves.get(&place.binding).map_or(&place.binding, |receipt| &receipt.root);
         if !self.proof_points.indexed_populated_roots.contains(original)
             && !self.proof_points.indexed_tree_call_receivers.contains_key(original)
+            && !self.proof_points.indexed_tree_formals.contains_key(original)
         { return None; }
         let address_ordinal = self.expression_ordinal(OccurrenceParent::Expression(call), OccurrenceEdge::CallArgument(0));
         let checked = self.place_ordinal(OccurrenceParent::Expression(address_ordinal), OccurrenceEdge::ExpressionPlace);
@@ -7117,7 +7120,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 let root = self.proof_points.indexed_owner_moves.get(source).map(|receipt| receipt.root.clone())
                     .or_else(|| self.proof_points.indexed_detached_roots.get(source).cloned())
                     .or_else(|| (self.cfg.allocations.contains(source)
-                        || self.proof_points.indexed_tree_call_receivers.contains_key(source)).then(|| source.clone()))?;
+                        || self.proof_points.indexed_tree_call_receivers.contains_key(source)
+                        || self.proof_points.indexed_tree_formals.contains_key(source)).then(|| source.clone()))?;
                 if scope != ReferenceScopeId(0)
                     && (source.block_span != block.span || !self.proof_points.indexed_tree_call_receivers.contains_key(&root))
                 { return None; }
@@ -20547,6 +20551,13 @@ fn build_function_reference_cfg(
         builder
             .binding_types
             .record(builder.names[name].clone(), ty.clone(), None);
+        if builder.capture_call_points && builder.capture_projected_owners
+            && !function.body.unsafe_context && function.generic_parameters.is_empty()
+            && typecheck::is_module_private_name(&function.name)
+            && matches!(ty, ScalarType::RuntimeArray { element, .. } if matches!(element.as_ref(), ScalarType::Struct(_)))
+        {
+            builder.proof_points.indexed_tree_formals.insert(builder.names[name].clone(), (slot.ordinal, ty.clone()));
+        }
         if slot.ordinal == 0 && matches!(&call_sites.named_place_roots, NamedPlaceRootFacts::Prepared(_))
             && matches!(&function.signature, ScalarType::Callable { parameters, outputs }
             if aggregate::array_roundtrip_signature(parameters, outputs))
@@ -20774,7 +20785,8 @@ fn build_function_reference_cfg(
         // sealed. Only actual indexed operations are allowed to wait for
         // that exact cross-body candidate; finalization must cover all IDs.
         let selected_tree = builder.capture_projected_owners
-            && !builder.proof_points.indexed_tree_call_receivers.is_empty();
+            && (!builder.proof_points.indexed_tree_call_receivers.is_empty()
+                || !builder.proof_points.indexed_tree_formals.is_empty());
         let has_candidate = sealed_indexed.is_none()
             && (selected_tree || (builder.capture_private_runtime_reads
                 && !builder.proof_points.indexed_owner_borrows.is_empty()))

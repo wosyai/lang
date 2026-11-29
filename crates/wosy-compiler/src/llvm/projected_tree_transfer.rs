@@ -100,13 +100,28 @@ pub(super) fn emit_call<'ctx, 'module>(
     let storage = entry_alloca(state, record_ty.array_type(width).into(), "tree_result_receipts")?;
     operands.push(storage.into());
     state.builder.build_call(callee, &operands, "tree_owner_result").map_err(builder_error)?;
-    let mut result = Vec::with_capacity(width as usize);
-    for (index, element) in std::iter::once(&input.shape.root_element)
-        .chain(input.shape.nodes.iter().map(|node| &node.element)).enumerate() {
+    let result = read_tree_records(context, state, storage, &input.shape, None)?;
+    let backing = result.first().ok_or("indexed result omitted its root record")?.pair.backing();
+    super::projected_owner::stage_tree_input(state, occurrence, storage, result)?;
+    Ok(EmitValue::Basic(backing.as_basic_value_enum()))
+}
+
+fn read_tree_records<'ctx>(
+    context: &'ctx Context, state: &EmitState<'ctx, '_>, storage: PointerValue<'ctx>,
+    shape: &crate::scalar::control::projected_tree::IndexedTreeShape, formal_root: Option<PointerValue<'ctx>>,
+) -> Result<Vec<super::projected_owner::IndexedTreeRecord<'ctx>>, String> {
+    let conditional = shape.has_conditional_children();
+    let record_ty = record_type(context, conditional);
+    let mut result = Vec::with_capacity(shape.nodes.len() + 1);
+    for (index, element) in std::iter::once(&shape.root_element)
+        .chain(shape.nodes.iter().map(|node| &node.element)).enumerate() {
         let record: StructValue<'ctx> = state.builder.build_load(record_ty, slot(context, state, storage, record_ty, index)?,
             "tree_received_record").map_err(builder_error)?.into_struct_value();
-        let backing = state.builder.build_extract_value(record, 0, "tree_received_backing")
-            .map_err(builder_error)?.into_pointer_value();
+        let backing = match formal_root.filter(|_| index == 0) {
+            Some(pointer) => pointer,
+            None => state.builder.build_extract_value(record, 0, "tree_received_backing")
+                .map_err(builder_error)?.into_pointer_value(),
+        };
         let extent = state.builder.build_extract_value(record, 1, "tree_received_extent")
             .map_err(builder_error)?.into_int_value();
         let live = if conditional {
@@ -115,9 +130,56 @@ pub(super) fn emit_call<'ctx, 'module>(
         let pair = super::projected_owner::ProjectedArrayPair::from_closed_call(state, element, backing, extent)?;
         result.push(super::projected_owner::IndexedTreeRecord { pair, live });
     }
-    let backing = result.first().ok_or("indexed result omitted its root record")?.pair.backing();
-    super::projected_owner::stage_tree_input(state, occurrence, result)?;
-    Ok(EmitValue::Basic(backing.as_basic_value_enum()))
+    Ok(result)
+}
+
+pub(super) fn bind_formal<'ctx>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, '_>, formal: usize, name: &str, ty: &ScalarType,
+    argument: BasicValueEnum<'ctx>, storage: PointerValue<'ctx>,
+) -> Result<(), String> {
+    let input = super::projected_owner::expected_tree_formal(state, formal)?;
+    let BasicValueEnum::PointerValue(backing) = argument else { return Err("indexed tree input is not an owning array".into()); };
+    // Every emitter for this private symbol proves the actual argument is
+    // exactly the root paired with this same sidecar; no runtime comparison
+    // or duplicate allocation is needed in the callee.
+    let pairs = read_tree_records(context, state, storage, &input.shape, Some(backing))?;
+    super::projected_owner::bind_tree_formal(context, state, formal, name, ty, backing, input, pairs)
+}
+
+pub(super) fn emit_handoff<'ctx, 'module>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, 'module>,
+    expression: &ScalarExpression, arguments: &[ScalarExpression],
+    project: Option<(&ScalarModule, &[&ScalarModule])>,
+    handoff: &crate::scalar::control::projected_tree::IndexedTreeHandoff,
+) -> Result<EmitValue<'ctx>, String> {
+    let nodes = state.body_call_nodes.ok_or("indexed tree handoff lost its typed call")?;
+    let symbol = state.direct_aggregate_symbol(expression, None)?;
+    let callee = *state.functions.get(symbol).ok_or("missing indexed tree handoff target")?;
+    let Some(ScalarType::Callable { parameters, outputs }) = state.signatures.get(symbol) else {
+        return Err("missing indexed tree handoff signature".into());
+    };
+    if arguments.len() != parameters.len() || callee.count_params() as usize != arguments.len() + handoff.lanes.len()
+        || callee.get_linkage() != Linkage::Internal
+        || !state.dynamic_owner_outputs.get(symbol).is_some_and(|flags| flags.is_empty())
+    { return Err("indexed tree handoff changed its exact ABI".into()); }
+    for (&index, lane) in &handoff.lanes {
+        if !matches!(parameters.get(index), Some(ScalarType::RuntimeArray { element, .. })
+            if element.as_ref() == &lane.input.shape.root_element)
+            || arguments.get(index).and_then(|actual| nodes.lexical_expression_binding(actual)) != Some(&lane.owner)
+        { return Err("indexed tree handoff changed its typed originating argument".into()); }
+    }
+    let mut operands = Vec::with_capacity(arguments.len() + handoff.lanes.len());
+    for (argument, parameter) in arguments.iter().zip(parameters) {
+        let value = match project {
+            Some((module, modules)) => emit_project_typed_expression(context, state, argument, parameter, module, modules)?,
+            None => emit_typed_expression(context, state, argument, parameter)?,
+        };
+        operands.push(BasicMetadataValueEnum::from(take_basic(value)?));
+    }
+    operands.extend(super::projected_owner::take_tree_handoff(state, handoff, &operands)?
+        .into_iter().map(BasicMetadataValueEnum::from));
+    let result = state.builder.build_call(callee, &operands, "tree_consumer").map_err(builder_error)?;
+    super::expression::ordinary_call_result(result.try_as_basic_value(), outputs)
 }
 
 // The ordinary If emitter joins the real call pointers. Do not allow

@@ -255,6 +255,9 @@ pub(super) struct ProjectedOwnerEmitter<'ctx> {
     indexed_return_base: Option<PointerValue<'ctx>>,
     pending_trees: BTreeMap<usize, Vec<IndexedTreeRecord<'ctx>>>,
     received_trees: BTreeSet<usize>,
+    tree_formals: BTreeSet<usize>,
+    handoff_sidecars: BTreeMap<usize, PointerValue<'ctx>>,
+    handed_off_tree: bool,
     released: bool,
     returned: bool,
 }
@@ -267,12 +270,15 @@ impl<'ctx> ProjectedOwnerEmitter<'ctx> {
         }).collect();
         Self { plan, branch_child_slots: BTreeMap::new(), live_roots: BTreeMap::new(), literal_members, generated: BTreeMap::new(), children: BTreeMap::new(), vacant: BTreeSet::new(), fields: BTreeMap::new(), bindings: BTreeSet::new(),
             indexed_releases: BTreeSet::new(), indexed_root_releases: BTreeSet::new(), indexed_accesses: BTreeSet::new(), indexed_borrows: BTreeSet::new(), indexed_installs: BTreeSet::new(), replacements: BTreeSet::new(), accesses: BTreeSet::new(), borrows: BTreeSet::new(), indexed_return_base: None,
-            pending_trees: BTreeMap::new(), received_trees: BTreeSet::new(), released: false, returned: false }
+            pending_trees: BTreeMap::new(), received_trees: BTreeSet::new(), tree_formals: BTreeSet::new(),
+            handoff_sidecars: BTreeMap::new(), handed_off_tree: false, released: false, returned: false }
     }
 
     pub(super) fn finish(self) -> Result<(), String> {
         if !self.released || self.returned != (self.plan.returning.is_some() || self.plan.returning_tree.is_some())
             || !self.pending_trees.is_empty() || self.received_trees.len() != self.plan.received_trees.len() || !self.generated.is_empty() || !self.fields.is_empty() || !self.vacant.is_empty()
+            || self.tree_formals.len() != self.plan.formal_trees.len()
+            || self.handed_off_tree != self.plan.tree_handoff.is_some() || !self.handoff_sidecars.is_empty()
             || self.bindings.len() != self.plan.bindings.len()
             || !self.children.is_empty() || !self.live_roots.is_empty() || self.indexed_return_base.is_some()
             || self.branch_child_slots.len() != self.plan.branch_children.len()
@@ -1223,13 +1229,23 @@ pub(super) fn expected_tree_input(
         .cloned().ok_or_else(|| "unsealed indexed tree result call".to_owned())
 }
 
+pub(super) fn expected_tree_formal(
+    state: &EmitState<'_, '_>, formal: usize,
+) -> Result<crate::scalar::control::projected_tree::IndexedTreeInput, String> {
+    state.projected_owner.as_ref().and_then(|frame| frame.plan.formal_trees.get(&formal))
+        .cloned().ok_or_else(|| "unsealed indexed tree owning formal".to_owned())
+}
+
 pub(super) fn stage_tree_input<'ctx>(
-    state: &mut EmitState<'ctx, '_>, occurrence: usize, pairs: Vec<IndexedTreeRecord<'ctx>>,
+    state: &mut EmitState<'ctx, '_>, occurrence: usize, storage: PointerValue<'ctx>, pairs: Vec<IndexedTreeRecord<'ctx>>,
 ) -> Result<(), String> {
     let frame = state.projected_owner.as_mut().ok_or("missing indexed tree caller frame")?;
     if !frame.plan.received_trees.contains_key(&occurrence)
         || frame.pending_trees.insert(occurrence, pairs).is_some()
     { return Err("duplicate indexed tree output receipt".into()); }
+    if frame.plan.tree_handoff.as_ref().is_some_and(|handoff| handoff.lanes.values().any(|lane| lane.receipt == occurrence))
+        && frame.handoff_sidecars.insert(occurrence, storage).is_some()
+    { return Err("duplicate indexed tree outgoing sidecar".into()); }
     Ok(())
 }
 
@@ -1244,6 +1260,34 @@ pub(super) fn bind_tree_input<'ctx>(
     if receiver.name_span != input.owner.declaration_span
         || !matches!(&receiver.ty, ScalarType::RuntimeArray { element, .. } if element.as_ref() == &input.shape.root_element)
     { return Err("indexed tree changed its exact destination declaration".into()); }
+    let frame = state.projected_owner.as_mut().ok_or("missing indexed tree binding frame")?;
+    let pairs = frame.pending_trees.remove(&call).ok_or("indexed tree binding lacks call receipt")?;
+    if !frame.received_trees.insert(call) { return Err("duplicate indexed tree binding occurrence".into()); }
+    let EmitValue::Basic(BasicValueEnum::PointerValue(backing)) = value
+        else { return Err("indexed tree binding lost its source pointer".into()); };
+    install_tree_input(context, state, input, &receiver.name, &receiver.ty, *backing, pairs)?;
+    Ok(true)
+}
+
+pub(super) fn bind_tree_formal<'ctx>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, '_>, formal: usize,
+    name: &str, ty: &ScalarType, backing: PointerValue<'ctx>,
+    input: crate::scalar::control::projected_tree::IndexedTreeInput,
+    pairs: Vec<IndexedTreeRecord<'ctx>>,
+) -> Result<(), String> {
+    let frame = state.projected_owner.as_mut().ok_or("missing indexed tree formal frame")?;
+    if !matches!(input.origin, crate::scalar::control::projected_tree::IndexedTreeInputOrigin::Formal(slot) if slot == formal)
+        || !matches!(ty, ScalarType::RuntimeArray { element, .. } if element.as_ref() == &input.shape.root_element)
+        || !frame.tree_formals.insert(formal)
+    { return Err("indexed tree input changed its typed formal".into()); }
+    install_tree_input(context, state, input, name, ty, backing, pairs)
+}
+
+fn install_tree_input<'ctx>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, '_>,
+    input: crate::scalar::control::projected_tree::IndexedTreeInput,
+    name: &str, ty: &ScalarType, backing: PointerValue<'ctx>, pairs: Vec<IndexedTreeRecord<'ctx>>,
+) -> Result<(), String> {
     let mut flags = BTreeMap::new();
     {
         let plan = &state.projected_owner.as_ref().ok_or("missing indexed tree binding frame")?.plan;
@@ -1269,11 +1313,9 @@ pub(super) fn bind_tree_input<'ctx>(
     if root_live.is_some_and(|flag| frame.live_roots.insert(input.owner.clone(), flag).is_some()) {
         return Err("duplicate conditional received tree owner".into());
     }
-    let backing = frame.pending_trees.remove(&call).ok_or("indexed tree binding lacks call receipt")?;
-    let mut pairs = backing.into_iter();
+    let mut pairs = pairs.into_iter();
     let IndexedTreeRecord { pair: root, .. } = pairs.next().ok_or("indexed tree binding lacks root descriptor")?;
-    if !matches!(value, EmitValue::Basic(BasicValueEnum::PointerValue(pointer)) if *pointer == root.backing())
-        || !root.matches(state.target_layout, &input.shape.root_element)
+    if backing != root.backing() || !root.matches(state.target_layout, &input.shape.root_element)
         || frame.children.insert(input.owner.clone(), BTreeMap::new()).is_some()
     { return Err("indexed tree root is not the exact received allocation".into()); }
     let parents: BTreeSet<_> = input.shape.nodes.iter().filter_map(|node| node.parent).collect();
@@ -1301,16 +1343,16 @@ pub(super) fn bind_tree_input<'ctx>(
             subtree, storage: IndexedChildStorage::Dominating(pair), flag,
         }).is_some() { return Err("duplicate indexed tree sibling result".into()); }
     }
-    if pairs.next().is_some() || !frame.received_trees.insert(call) {
+    if pairs.next().is_some() {
         return Err("indexed tree binding has extra child receipts".into());
     }
-    state.storage.insert(receiver.name.clone(), (root.backing(), receiver.ty.clone()));
-    install_runtime_array_binding_owner(state, &receiver.name, true, true, None);
+    state.storage.insert(name.into(), (root.backing(), ty.clone()));
+    install_runtime_array_binding_owner(state, name, true, true, None);
     let frame = state.projected_owner.as_mut().ok_or("missing indexed tree binding frame")?;
-    if frame.generated.insert(input.owner, NamedPair { name: receiver.name.clone(), pair: root }).is_some() {
+    if frame.generated.insert(input.owner, NamedPair { name: name.into(), pair: root }).is_some() {
         return Err("duplicate exact indexed tree root binding".into());
     }
-    Ok(true)
+    Ok(())
 }
 
 pub(super) fn tree_output_has_conditional_children(state: &EmitState<'_, '_>) -> Option<bool> {
@@ -1441,13 +1483,44 @@ pub(super) fn capture_checked_return<'ctx>(
     Ok(pair.backing())
 }
 
+pub(super) fn take_tree_handoff<'ctx>(
+    state: &mut EmitState<'ctx, '_>, handoff: &crate::scalar::control::projected_tree::IndexedTreeHandoff,
+    arguments: &[BasicMetadataValueEnum<'ctx>],
+) -> Result<Vec<PointerValue<'ctx>>, String> {
+    let mut frame = state.projected_owner.take().ok_or("missing indexed tree handoff frame")?;
+    if std::mem::replace(&mut frame.handed_off_tree, true) {
+        return Err("indexed tree was handed off twice".into());
+    }
+    let mut sidecars = Vec::with_capacity(handoff.lanes.len());
+    for (&slot, lane) in &handoff.lanes {
+        if indexed_root(&frame.plan, &lane.owner) != &lane.input.owner
+            || frame.live_roots.contains_key(&lane.input.owner)
+        { return Err("indexed tree handoff changed original custody".into()); }
+        let root = take_generated(state, &mut frame, &lane.owner, &lane.input.shape.root_element)?;
+        if !matches!(arguments.get(slot), Some(BasicMetadataValueEnum::PointerValue(pointer)) if *pointer == root.backing()) {
+            return Err("indexed tree handoff used a different root argument".into());
+        }
+        let mut parents = BTreeSet::from([lane.input.owner.clone()]);
+        for parent in lane.input.shape.nodes.iter().filter_map(|node| node.parent) {
+            parents.insert(lane.input.subtree_identity(parent).ok_or("nonrepresentable handoff subtree")?);
+        }
+        for parent in parents {
+            frame.children.remove(&parent).ok_or("indexed tree handoff lost child inventory")?;
+        }
+        let sidecar = frame.handoff_sidecars.remove(&lane.receipt).ok_or("indexed tree handoff lost its original sidecar")?;
+        sidecars.push(sidecar);
+    }
+    state.projected_owner = Some(frame);
+    Ok(sidecars)
+}
+
 pub(super) fn release_root<'ctx>(
     context: &'ctx Context, state: &mut EmitState<'ctx, '_>, block: &ScalarBlock,
 ) -> Result<(), String> {
     let Some(frame) = state.projected_owner.as_ref() else { return Ok(()); };
     let Some(nodes) = state.body_call_nodes else { return Ok(()); };
     let root_block = nodes.is_root_block(block);
-    let received = !frame.plan.received_trees.is_empty();
+    let received = !frame.plan.received_trees.is_empty() || !frame.plan.formal_trees.is_empty();
     if !root_block && !received { return Ok(()); }
     let local = nodes.block_ordinal(block).and_then(|block| frame.plan.received_block_releases.get(&block));
     if !root_block && local.is_none() { return Ok(()); }
