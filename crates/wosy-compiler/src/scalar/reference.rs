@@ -6401,6 +6401,14 @@ pub(super) struct CheckerOrdinaryDirectiveCall {
 
 #[cfg(feature = "internal-checker")]
 #[derive(Clone, Debug, PartialEq)]
+pub(super) struct CheckerCompletedReturnComparison {
+    pub(super) saved: ReferenceBindingId,
+    pub(super) call: CheckerOrdinaryDirectiveCall,
+    pub(super) signature: CheckedCallSignature,
+}
+
+#[cfg(feature = "internal-checker")]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct CheckerContextualCounterUpdate {
     pub(super) rhs: OccurrenceOrdinal,
     pub(super) operator: BinaryOperator,
@@ -6471,6 +6479,8 @@ pub(super) struct OccurrenceStructure {
     pub(super) checker_integer_locals: HashMap<(BlockOrdinal, usize), ReferenceBindingId>,
     #[cfg(feature = "internal-checker")]
     pub(super) checker_ordinary_directive_calls: HashMap<OccurrenceOrdinal, CheckerOrdinaryDirectiveCall>,
+    #[cfg(feature = "internal-checker")]
+    pub(super) checker_completed_return_comparisons: HashMap<OccurrenceOrdinal, CheckerCompletedReturnComparison>,
     #[cfg(feature = "internal-checker")]
     pub(super) checker_ordinary_call_guards: HashMap<OccurrenceOrdinal, usize>,
     #[cfg(feature = "internal-checker")]
@@ -6753,6 +6763,8 @@ impl OccurrenceStructure {
             checker_ordinary_call_guards: HashMap::new(),
             #[cfg(feature = "internal-checker")]
             checker_ordinary_directive_calls: HashMap::new(),
+            #[cfg(feature = "internal-checker")]
+            checker_completed_return_comparisons: HashMap::new(),
             #[cfg(any(test, feature = "internal-checker"))]
             checker_contextual_read_locals: HashMap::new(),
             #[cfg(any(test, feature = "internal-checker"))]
@@ -8186,6 +8198,56 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
     }
 
     #[cfg(feature = "internal-checker")]
+    fn completed_return_comparison(
+        &self, condition:&ScalarExpression, names:&BTreeMap<String,WalkBinding>,
+        types:&BTreeMap<String,ScalarType>,
+    )->Option<CheckerCompletedReturnComparison> {
+        let WalkMode::Callable(callable)=&self.mode else {return None;};
+        if self.occurrence_typing.checked_expression_type(condition)!=Some(&ScalarType::Bool) {return None;}
+        let ScalarExpression::Binary {operator:BinaryOperator::Equal,left,right,..}=condition
+            else {return None;};
+        let (saved,call)=match (left.as_ref(),right.as_ref()) {
+            (saved @ ScalarExpression::Name{..},call @ ScalarExpression::Call{..})
+            | (call @ ScalarExpression::Call{..},saved @ ScalarExpression::Name{..})=>(saved,call),
+            _=>return None,
+        };
+        let ScalarExpression::Name{name,..}=saved else {return None;};
+        let PlainNameIdentity::Lexical(saved_slot)=callable.target_resolver.plain_name(name,names)?
+            else {return None;};
+        let signature=self.occurrence_typing.checked_call_signature(call)?;
+        let [result]=signature.outputs.outputs.as_slice() else {return None;};
+        if !is_integer_type(&result.ty)
+            || self.occurrence_typing.checked_expression_type(saved)!=Some(&result.ty)
+            || self.occurrence_typing.checked_expression_type(call)!=Some(&result.ty)
+        {return None;}
+        let ScalarExpression::Call{arguments,..}=call else {return None;};
+        if arguments.len()!=signature.parameters.len() {return None;}
+        let mut origin=None;
+        let (resolved,_)=callable.target_resolver.resolve(call,names,types,Some(signature),Some(&mut origin)).ok()?;
+        let ResolvedCallTarget::ModuleCallable{source,declaration_span,concrete:ConcreteCallSelection::Declaration}=resolved
+            else {return None;};
+        if &source!=callable.target_resolver.source {return None;}
+        let operands=arguments.iter().zip(&signature.parameters).map(|(argument,ty)|{
+            if !is_integer_type(ty) || self.occurrence_typing.checked_expression_type(argument)!=Some(ty) {
+                return None;
+            }
+            if let ScalarExpression::Name {name,..}=argument {
+                let PlainNameIdentity::Lexical(slot)=callable.target_resolver.plain_name(name,names)?
+                    else {return None;};
+                return Some(CheckerDirectiveCallOperand::Lexical(slot));
+            }
+            let literal=super::checker_flow::concrete_integer_literal(argument)?;
+            super::typecheck::integer_literal_fits_type(&literal,ty)
+                .then(||CheckerDirectiveCallOperand::Literal(literal.into_owned()))
+        }).collect::<Option<Vec<_>>>()?.into_boxed_slice();
+        Some(CheckerCompletedReturnComparison{
+            saved:saved_slot,
+            call:CheckerOrdinaryDirectiveCall{target:origin?,source,declaration:declaration_span,operands},
+            signature:signature.clone(),
+        })
+    }
+
+    #[cfg(feature = "internal-checker")]
     fn ordinary_directive_call(
         &self, condition: &ScalarExpression, names: &BTreeMap<String, WalkBinding>,
         types: &BTreeMap<String, ScalarType>, signature: &CheckedCallSignature,
@@ -8626,6 +8688,13 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                 let ordinary_call = call_signature.as_ref()
                     .and_then(|signature| self.ordinary_directive_call(condition, names, types, signature));
                 let require = marker.operation == super::checker_directive::CheckerOperation::Require;
+                // This is only a typed hypothetical receipt. Do not
+                // add its call to the ordinary reachability/effect inventory.
+                if require && predicate.is_none() {
+                    if let Some(comparison)=self.completed_return_comparison(condition,names,types) {
+                        self.structure.checker_completed_return_comparisons.insert(ordinal,comparison);
+                    }
+                }
                 let ordinary = ordinary_predicate || ordinary_call.is_some();
                 self.structure.checker_has_unsupported_ordinary_require |= !require || !ordinary;
                 self.structure.checker_has_exact_boolean_narrow |= !require && exact_narrow_predicate;

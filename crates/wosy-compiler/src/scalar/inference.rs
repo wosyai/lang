@@ -177,7 +177,7 @@ impl PreparationOccurrenceTyping {
             .map(|checked| &checked.ty)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test,feature="internal-checker"))]
     pub(super) fn checked_call_signature(
         &self,
         expression: &ScalarExpression,

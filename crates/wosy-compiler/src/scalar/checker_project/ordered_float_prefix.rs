@@ -451,6 +451,15 @@ impl<'a> Planner<'a> {
                             pending.push(Work::Visit(lhs, left));
                             continue;
                         }
+                        // The prepared signed literal is the whole
+                        // signed expression. Its syntactic magnitude is
+                        // not a separately typed positive operand (and
+                        // need not fit at the signed minimum).
+                        ScalarExpression::Unary { operator: UnaryOperator::Negate, .. }
+                            if is_integer_type(ty) && concrete_integer_literal(expr)
+                                .is_some_and(|value|integer_literal_fits_type(&value,ty)) =>
+                            Effect::Sequence { at,operands:Vec::new(),kind:
+                                SequenceKind::Integer(ty.clone(),concrete_integer_literal(expr)?.into_owned()) },
                         ScalarExpression::Unary { operator, operand, .. }
                             if (*operator == UnaryOperator::LogicalNot && *ty == ScalarType::Bool)
                                 || (*operator == UnaryOperator::Negate

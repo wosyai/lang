@@ -3502,3 +3502,29 @@ fn readonly_numeric_reuse_authenticates_current_seed_not_just_same_arguments() {
         }
     }
 }
+
+#[test]
+fn completed_readonly_return_proves_hypothetical_repetition_without_live_effect_assumptions() {
+    let original=r#"%%start
+        i32(i32) sample=fn(x){ x*x-1 };
+        unit(i32,i32) verify=fn(a,b){
+            i32 first=sample(a);
+            i32 second=sample(b);
+            core.require(first==sample(a),{.stdout="";.stderr="first repeated result";.code=91;.files=[];});
+            core.require(second==sample(b),{.stdout="";.stderr="second repeated result";.code=92;.files=[];});
+        };
+    %%end"#;
+    for target in ["native","wasm-wasip1"] {
+        let fixture=Fixture::new();
+        for manifest in ["",OPAQUE_CHECK_BUILDER] {
+            for flags in [&["--declared-package"][..],&["--declared-package","--all-errors"][..]] {
+                fixture.package("",target,"dev",manifest,original);
+                assert_terminal(&fixture.run(flags),0,b"",b"");
+                for replacement in ["first!=sample(a)","first==sample(b)"] {
+                    fixture.package("",target,"dev",manifest,&original.replace("first==sample(a)",replacement));
+                    assert!(!fixture.run(flags).status.success(),"unexpectedly proved {replacement}");
+                }
+            }
+        }
+    }
+}

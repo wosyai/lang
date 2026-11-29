@@ -27,6 +27,8 @@ mod finite_float_pairs;
 #[cfg(feature = "internal-checker")]
 mod range_envelopes;
 #[cfg(feature = "internal-checker")]
+mod return_congruence;
+#[cfg(feature = "internal-checker")]
 mod source_call_census;
 #[cfg(feature = "internal-checker")]
 #[cfg_attr(not(test), allow(dead_code))]
@@ -13080,6 +13082,8 @@ fn prove_typed_local_roots(
             if let Some(sites) = literal_boolean_requirements(body)
                 .or_else(|| immutable_integer_join_requirements(body))
                 .or_else(|| envelopes.close_guarded_formals((module,item)))
+                .or_else(|| return_congruence::requirements_from_completed_readonly_calls(
+                    project,calls,(module,item),body))
                 // A proof that starts with arbitrary typed state is
                 // sufficient for a source root too. This supplies no
                 // startup facts and never selects a failed trial as proof.
@@ -22913,6 +22917,151 @@ i32(i32) transform=fn(x) { x };
                 vec![(wosy_syntax::SourceSpan::new(source.clone(),ByteSpan::new(41777,41933)),true)]);
             assert_eq!(current,before);
             eprintln!("Pocket active edit {target_layout:?}: actual mesh reread the edit and reached the authored requirement; host and external return unresolved");
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    fn completed_integer_returns_only_recur_with_identical_closed_operands() {
+        let identity=source("src/main.w","completed-readonly-return-identity");
+        let original=r#"%%start
+            i32(i32) closed=fn(x){ x*x-1 };
+            unit(i32,i32) target=fn(a,b){
+                i32 stored=closed(a);
+                i32 side=closed(b);
+                core.require(stored==closed(a),{.stdout="";.stderr="same completed result";.code=91;.files=[];});
+                core.require(side==closed(b),{.stdout="";.stderr="other result";.code=92;.files=[];});
+            };
+        %%end"#;
+        let distinct_args=original.replace("stored==closed(a)","stored==closed(b)");
+        let bad_relation=original.replace("stored==closed(a)","stored!=closed(a)");
+        let live_dependency=original.replace("i32(i32) closed=fn(x){ x*x-1 };",
+            "i32 live_seed=7; i32(i32) closed=fn(x){ x*x-live_seed };");
+        let effectful=original.replace("i32(i32) closed=fn(x){ x*x-1 };",
+            "i32 live_seed=7; i32(i32) closed=fn(x){ live_seed=live_seed+1; x*x-live_seed };");
+        for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+            for (code,proves) in [(original,true),(distinct_args.as_str(),false),(bad_relation.as_str(),false),
+                (live_dependency.as_str(),false),(effectful.as_str(),false)] {
+                let prepared=prepare_checker_project(vec![(declarations(&identity,code),Vec::new())],
+                    vec![identity.clone()],ScalarPreparationInputs {target_layout}).unwrap();
+                let (project,calls)=prepared.parts();
+                let item=project.modules[0].items.iter().position(|item|
+                    matches!(item,ScalarItem::Function(f) if f.name=="target")).unwrap();
+                let body=calls.function_body(0,item,None).unwrap();
+                assert_eq!(body.checked_call_signatures.len(),2,"no hypothetical call is a real edge");
+                if proves { assert_eq!(body.structure.checker_completed_return_comparisons.len(),2); }
+                let evidence=return_congruence::requirements_from_completed_readonly_calls(project,calls,(0,item),body);
+                assert_eq!(evidence.as_ref().is_some_and(|sites|sites.len()==2),proves,"{code}");
+            }
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    #[ignore = "requires independently pinned full Pocket Island engine source"]
+    fn pinned_pocket_height_readonly_identity_has_only_the_typed_seed_dependency() {
+        use wosy_syntax::SourceSpan;
+        let filename=std::env::var_os("WOSY_TEST_PINNED_POCKET_ENGINE").unwrap();
+        let canonical=std::fs::read_to_string(filename).unwrap();
+        let declaration="i32(i32, i32) archipelago_height = fn(x, z) {";
+        let written=canonical.replacen(declaration,
+            &format!("{declaration}\n world_seed = world_seed + 1;"),1);
+        assert_ne!(canonical,written);
+        let identity=source("src/engine.w","pinned-pocket-height-readonly-identity");
+        for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+            for (source,readonly) in [(&canonical,true),(&written,false)] {
+                let prepared=prepare_checker_project(vec![(declarations(&identity,source),Vec::new())],
+                    vec![identity.clone()],ScalarPreparationInputs {target_layout}).unwrap();
+                let (project,calls)=prepared.parts();
+                let module=&project.modules[0];
+                let target=(0,module.items.iter().position(|item|
+                    matches!(item,ScalarItem::Function(f) if f.name=="archipelago_height")).unwrap());
+                let declared_seed=module.items.iter().find_map(|item| match item {
+                    ScalarItem::Binding(binding) if binding.name=="world_seed"=>Some(binding.name_span),
+                    _=>None,
+                }).unwrap();
+                let proof=ordered_float_prefix::plan_readonly_value_call(project,calls,target);
+                if readonly {
+                    let plan=proof.expect("original prepared callable seals all its typed readonly dependencies");
+                    assert_eq!(plan.reads,vec![(SourceSpan::new(module.source.clone(),declared_seed),ScalarType::I32)]);
+                    assert_eq!(plan.function.formals.iter().map(|(_,ty)|ty).collect::<Vec<_>>(),
+                        vec![&ScalarType::I32,&ScalarType::I32]);
+                    assert_eq!(plan.certificate.callees.len(),9);
+                    // The full authored module can be queried at a
+                    // smaller dependency footprint only once its real
+                    // typed startup ledger excludes observable writes
+                    // or calls between these constructors and departure.
+                    let region=calls.initialization_region(0).unwrap();
+                    let ModuleInitializationDetail::Occurrences(topology)=&region.detail else {
+                        panic!("full authored typed startup topology");
+                    };
+                    assert!(topology.call_targets.is_empty());
+                    assert!(topology.callable_escapes.is_empty());
+                    assert!(topology.identities.destinations.values().all(|d|
+                        !matches!(d,super::super::control::InitializationDestination::Existing(_))));
+                    assert!(topology.structure.blocks.iter().all(|b|!b.unsafe_context));
+                    let selected=["world_seed","blank_column_cache","cache_x","cache_z","cache_seed","cache_height"];
+                    let ordinals=HashMap::from([(&module.source,0)]);
+                    let mut work=0;
+                    let mut owned=HashMap::new();
+                    for step in &region.steps {
+                        let ScalarItem::Binding(source)=&module.items[step.item] else {continue;};
+                        if !selected.contains(&source.name.as_str()) {continue;}
+                        let checked=topology.structure.blocks[topology.structure.root.0].items.iter()
+                            .find(|item|item.position==step.item).unwrap();
+                        let BlockItemKind::Binding(binding)=&checked.kind else {panic!("checked binding");};
+                        let [slot]=binding.receivers() else {panic!("single typed declaration");};
+                        let BindingInitialization::Outputs(outputs)=&binding.initialization else {panic!("checked output");};
+                        assert_eq!(slot.span,source.name_span);
+                        assert_eq!(slot.ty,source.declared_type);
+                        if source.name=="world_seed" {
+                            assert_eq!(slot.ty,ScalarType::I32);
+                            assert_eq!(concrete_integer_literal(&source.value).unwrap().as_ref(),&BigInt::from(471));
+                        } else {
+                            let mut prepare=PassiveLiteralPreparation {
+                                occurrences:&topology.occurrences,structure:&topology.structure,project,ordinals:&ordinals,
+                                copies:Some(PassiveCopySource::Current {topology,storage:&owned,generation:0}),
+                                work:&mut work,maximum_depth:0,
+                            };
+                            let value=Rc::new(prepare.node(outputs.primary,&slot.ty,&source.value,0).unwrap());
+                            let depth=prepare.maximum_depth;
+                            assert!(owned.insert(slot.span,InitializerValue::PassiveAggregate {
+                                ty:&slot.ty,generation:0,depth,value,
+                            }).is_none());
+                        }
+                    }
+                    let backing=&owned;
+                    let roots=["cache_x","cache_z","cache_seed","cache_height"].map(|name|
+                        module.items.iter().find_map(|item|match item {
+                            ScalarItem::Binding(binding) if binding.name==name=>Some(binding.name_span),
+                            _=>None,
+                        }).unwrap());
+                    let row=|indices:&[u64]| roots.iter().map(|root|
+                        observed_passive_array_element(backing.get(root).unwrap(),indices,&ScalarType::I32,None).unwrap().0
+                    ).collect::<Vec<_>>();
+                    let first=row(&[0,0]);
+                    for z in 0..8 {
+                        for x in 0..16 { assert_eq!(row(&[z,x]),first); }
+                    }
+                    let local=plan.function.formals.iter().zip(first[..2].iter())
+                        .map(|((slot,_),value)|(slot.clone(),value.clone())).collect();
+                    let mut work=0;
+                    let (values,trace)=ordered_float_prefix::evaluate_observed_prefix(
+                        &plan.certificate,Some(&plan.function),local,
+                        |storage,index,field|(storage==&plan.reads[0].0 && index.is_none() && field.is_none())
+                            .then(||first[2].clone()),
+                        false,&mut work,|func,at| {
+                            let body=calls.function_body(func.0,func.1,None)?;
+                            Some(SourceSpan::new(project.modules.get(func.0)?.source.clone(),
+                                body.occurrences.get(at.0)?.span))
+                        }).unwrap();
+                    assert!(trace.is_none());
+                    assert_eq!(values,first[3..]);
+                    assert!(work>0);
+                } else {
+                    assert!(proof.is_none(),"the original declaration writes the seed before returning");
+                }
+            }
         }
     }
 
