@@ -21285,3 +21285,39 @@ fn projected_owner_authored_overload_preserves_the_arm_specific_descriptor() {
         }
     }
 }
+
+#[test]
+fn inline_callable_private_scalar_loan_uses_its_checked_occurrences() {
+    let text = "%%start
+u8(u64,u8) run = fn(index, input) {
+    u8(u8)[2] ops = [fn(a) { u8 owned = a; *u8 loan = &owned; *loan },
+        fn(b) { u8 owned = b + 2; *u8 loan = &owned; *loan }];
+    u8(u8) selected = ops[index];
+    selected(input)
+};
+if (run(0,7) != 7 || run(1,7) != 9) { core.system_panic(); };
+%%end";
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let source = SourceIdentity::new("project".into(), "workbench".into(), "inline-loan.w".into(), "r1".into());
+        let prepare = |text: &str| {
+            let parsed = parse_source(source.clone(), text.to_owned(), &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            crate::prepare_scalar_project_with_access(
+                vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
+                vec![source.clone()], ScalarPreparationInputs { target_layout },
+                Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+            )
+        };
+        let prepared = prepare(text).unwrap_or_else(|failure| panic!("{:?}", failure.diagnostics));
+        let checked = analyze_scalar_build(&prepared);
+        assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
+        let ir = emit_scalar_build_project_llvm(&checked).unwrap().to_text();
+        let bodies: Vec<_> = ir.split("define private i8 @__wosy_private_inline_array_")
+            .skip(1).map(|body| body.split_once("\n}").unwrap().0).collect();
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies.iter().all(|body| body.contains("load i8, ptr") && body.contains("ret i8")));
+        let invalid = text.replacen("u8 owned = a; *u8 loan = &owned; *loan", "*u8 loan = null; *loan + a", 1);
+        let invalid = prepare(&invalid).err().expect("null arm cannot produce a checked scalar load");
+        assert!(invalid.diagnostics.iter().any(|d| d.message == "inline callable pool admits only closed scalar computation"), "{:?}", invalid.diagnostics);
+    }
+}

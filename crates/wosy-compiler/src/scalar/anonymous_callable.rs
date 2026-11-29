@@ -364,6 +364,52 @@ fn prepare_anonymous_pool(
     Ok(pool)
 }
 
+// These are actual checked occurrences in the isolated anonymous definition.
+// A scalar ABI cannot export a reference; every admitted loan and dereference
+// must name one of this definition's own lexical bindings.
+fn closed_anonymous_scalar_locals(arm: &ScalarFunction, cfg: &ScalarReferenceCfg) -> bool {
+    use CfgPointKind as K;
+    if !closed_scalar_signature(&arm.signature) || arm.body.unsafe_context || !cfg.allocations.is_empty() {
+        return false;
+    }
+    let locals: HashSet<_> = cfg.points.iter().filter_map(|point| match &point.kind {
+        K::Bind { binding } if binding.function_span == arm.span => Some(binding),
+        _ => None,
+    }).collect();
+    let parameters: HashSet<_> = arm.parameter_spans.iter().copied().collect();
+    let belongs = |binding: &ReferenceBindingId| locals.contains(binding)
+        || (binding.function_span == arm.span && parameters.contains(&binding.declaration_span));
+    let own = |place: &ReferencePlaceId| belongs(&place.binding) && place.projections.is_empty();
+    let issues: HashMap<_, _> = cfg.points.iter().filter_map(|point| match &point.kind {
+        K::Borrow { place, loan } if own(place) && loan.origin_place == *place && loan.parent.is_none() =>
+            Some((loan.creation_span, (point.id, loan))),
+        _ => None,
+    }).collect();
+    let mut returns = 0;
+    cfg.points.iter().all(|point| match &point.kind {
+        K::Entry | K::ScopeEnter | K::ScopeExit | K::Return | K::Branch { .. } | K::Join => true,
+        K::ReturnOutput { output: 0, checked: false, .. } => { returns += 1; true }
+        K::Bind { binding } | K::Read { binding } => belongs(binding),
+        K::Borrow { place, loan } => own(place) && loan.origin_place == *place && loan.parent.is_none(),
+        K::ReadPlace { place: ScalarPlace::Dereference { .. }, pointer_point: Some(pointer), candidates, .. } =>
+            *pointer < point.id && !candidates.is_empty() && candidates.iter().all(|candidate| {
+                let [ReferencePlaceProjection::Dereference(loan)] = candidate.projections.as_slice()
+                    else { return false; };
+                candidate.binding == loan.origin_place.binding &&
+                    issues.get(&loan.creation_span).is_some_and(|(issued, exact)| {
+                        *issued < *pointer && *exact == loan.as_ref()
+                    })
+            }),
+        K::Evaluate(expression) => matches!(expression,
+            ScalarExpression::Integer { .. } | ScalarExpression::Float { .. }
+            | ScalarExpression::Boolean { .. } | ScalarExpression::Char { .. }
+            | ScalarExpression::Binary { operator: BinaryOperator::Add | BinaryOperator::Subtract
+                | BinaryOperator::Multiply | BinaryOperator::Equal | BinaryOperator::NotEqual, .. }
+            | ScalarExpression::Unary { .. }),
+        _ => false,
+    }) && returns == 1
+}
+
 fn check_isolated_arm(
     source: &SourceIdentity, expression: ScalarExpression, signature: ScalarType,
     target: ScalarTargetLayout,
@@ -414,7 +460,7 @@ fn check_isolated_arm_with_capture(
     if !checked.diagnostics().is_empty() { return Err(checked.diagnostics().to_vec()); }
     let cfg = checked.reference_cfg(0, 0, None).expect("ordinary callable CFG");
     let ScalarItem::Function(arm) = &prepared.project().modules[0].items[0] else { unreachable!() };
-    if !crate::llvm::closed_scalar_target(arm, cfg) {
+    if !crate::llvm::closed_scalar_target(arm, cfg) && !closed_anonymous_scalar_locals(arm, cfg) {
         return Err(vec![arm_diagnostic(source, span, "inline callable pool admits only closed scalar computation")]);
     }
     let results = checked.into_reference_results();
