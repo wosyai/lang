@@ -21912,3 +21912,83 @@ bytes:
         }
     }
 }
+
+#[test]
+fn projected_owner_copy_row_writers_keep_exact_row_geometry() {
+    let text = "%%start
+struct copy WideCell { u8 tag; u64 value; }
+struct copy NarrowCell { u8 tag; u32 value; }
+struct WideOwner { WideCell[] storage; }
+struct NarrowOwner { NarrowCell[] storage; }
+unit(*!(WideCell[]),u64,u64) _wide = fn(view,index,value) { (*view)[index].value = value; };
+generic T;
+unit(*!(NarrowCell[]),u64,u32) narrow = fn(view,index,value) { (*view)[index].value = value; };
+unit(u64,u64) wide_run = fn(count,index) {
+    WideCell[count] backing;
+    WideOwner old = { .storage = backing; };
+    WideOwner live = old;
+    _wide(&!live.storage,index,202);
+};
+unit(u64,u64) narrow_run = fn(count,index) {
+    NarrowCell[count] backing;
+    NarrowOwner old = { .storage = backing; };
+    NarrowOwner live = old;
+    narrow<bool>(&!live.storage,index,181);
+};
+wide_run(3,2);
+narrow_run(3,2);
+%%end";
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let source = SourceIdentity::new("project".into(), "package".into(), "src/projected-copy-row.w".into(), "r1".into());
+        let prepare = |text: &str| {
+            let parsed = parse_source(source.clone(), text.to_owned(), &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            let declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+            crate::prepare_scalar_project_with_access(vec![(declarations, vec![])], vec![source.clone()],
+                ScalarPreparationInputs { target_layout: layout },
+                Some(wosy_stdlib_source::CheckedAccessComponent::linked()))
+        };
+        let prepared = prepare(text).unwrap_or_else(|failure| panic!("{:?}", failure.into_ordered_diagnostics()));
+        let checked = analyze_scalar_build(&prepared);
+        assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
+        let ir = emit_scalar_build_project_llvm(&checked).unwrap().to_text();
+        let wide = project_function_name(&source, "_wide");
+        let narrow = super::generic_specialization_name(&project_function_name(&source, "narrow"), &[ScalarType::Bool]);
+        for (symbol, caller, stride, suffix) in [(&wide, "wide_run", 16, 8), (&narrow, "narrow_run", 8, 4)] {
+            let body = ir.split(&format!("@{symbol}(")).filter_map(|body| body.split_once("\n}").map(|(body, _)| body))
+                .find(|body| body.contains(&format!("getelementptr inbounds [{stride} x i8]"))).unwrap_or_else(|| panic!("{ir}"));
+            assert!(body.contains(&format!("getelementptr inbounds i8, ptr")) && body.contains(&format!(", i8 {suffix}")), "{body}");
+            let caller = self_tail_test_body(&ir, "void", &project_function_name(&source, caller));
+            assert!(caller.contains(&format!("call void @{symbol}")) && caller.contains("projected_array_pair"), "{caller}");
+        }
+        for invalid in [
+            text.replace("narrow<bool>(&!live.storage,index,181);",
+                "narrow<bool>(&!old.storage,index,181); narrow<bool>(&!live.storage,index,181);"),
+            text.replace("struct copy NarrowCell", "struct NarrowCell"),
+        ] {
+            let errors = match prepare(&invalid) {
+                Err(failure) => failure.into_ordered_diagnostics(),
+                Ok(prepared) => analyze_scalar_build(&prepared).diagnostics().to_vec(),
+            };
+            assert!(errors.iter().any(|error| error.code == "B0003"), "{errors:?}");
+        }
+        if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
+            let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+            let wide = project_function_name(&source, "wide_run");
+            let narrow = project_function_name(&source, "narrow_run");
+            let adapter = format!(r#"
+define void @wosy_copy_row_writer(i64 %use_narrow, i64 %count, i64 %index) {{
+    %narrow = icmp ne i64 %use_narrow, 0
+    br i1 %narrow, label %narrow_write, label %wide_write
+wide_write:
+    call void @{wide}(i64 %count, i64 %index)
+    ret void
+narrow_write:
+    call void @{narrow}(i64 %count, i64 %index)
+    ret void
+}}
+"#);
+            write_projected_owner_qualification(out, target, "projected-copy-row", &ir, &adapter);
+        }
+    }
+}

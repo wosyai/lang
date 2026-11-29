@@ -8,6 +8,7 @@ pub(super) struct ProjectedArrayPair<'ctx> {
     backing: PointerValue<'ctx>,
     extent: IntValue<'ctx>,
     domain: memory::SignedRuntimeAddressDomain,
+    element: ScalarType,
 }
 
 impl<'ctx> ProjectedArrayPair<'ctx> {
@@ -21,7 +22,7 @@ impl<'ctx> ProjectedArrayPair<'ctx> {
         let domain = construction.signed
             .filter(|domain| domain.matches_consumer(layout, element))
             .ok_or("projected array lacks its construction address domain")?;
-        Ok(Self { backing: construction.backing, extent: construction.length, domain })
+        Ok(Self { backing: construction.backing, extent: construction.length, domain, element: element.clone() })
     }
 
     pub(super) fn backing(&self) -> PointerValue<'ctx> {
@@ -33,7 +34,7 @@ impl<'ctx> ProjectedArrayPair<'ctx> {
     }
 
     pub(super) fn matches(&self, layout: ScalarTargetLayout, element: &ScalarType) -> bool {
-        self.domain.matches_consumer(layout, element)
+        self.element == *element && self.domain.matches_consumer(layout, element)
     }
 }
 
@@ -59,6 +60,9 @@ impl<'ctx> ProjectedPairSlot<'ctx> {
         layout: ScalarTargetLayout,
         element: &ScalarType,
     ) -> Result<Self, String> {
+        if let ScalarType::Struct(id) = element {
+            memory::private_runtime_copy_row(state, id)?;
+        }
         let domain = memory::SignedRuntimeAddressDomain::for_construction(layout, element)?;
         if !domain.matches_consumer(layout, element) {
             return Err("unsupported projected runtime-array element domain".into());
@@ -106,7 +110,7 @@ impl<'ctx> ProjectedPairSlot<'ctx> {
             .map_err(builder_error)?.into_pointer_value();
         let extent = state.builder.build_extract_value(tuple, 1, "projected_array_extent")
             .map_err(builder_error)?.into_int_value();
-        Ok(ProjectedArrayPair { backing, extent, domain: self.domain })
+        Ok(ProjectedArrayPair { backing, extent, domain: self.domain, element: self.element.clone() })
     }
 }
 

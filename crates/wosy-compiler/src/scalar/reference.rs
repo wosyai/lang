@@ -6551,7 +6551,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
         }
         if binding.is_allocation && self.capture_call_points && self.capture_projected_owners
             && !block.unsafe_context && self.generic_parameters.is_empty()
-            && matches!(&receiver.ty, ScalarType::RuntimeArray { element, .. } if aggregate::ordinary_value(element))
+            && matches!(&receiver.ty, ScalarType::RuntimeArray { element, .. } if
+                aggregate::ordinary_snapshot_copy(element, &|id| self.structs.iter().find(|row| row.id == *id), &mut HashMap::new()))
             && binding.fallible_assignment.is_none()
         {
             let eligible = (|| {

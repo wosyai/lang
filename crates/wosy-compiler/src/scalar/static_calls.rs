@@ -701,12 +701,14 @@ impl<'a> ScalarBuildValidation<'a> {
         function.signature = substitute_type(&function.signature, substitutions);
         super::resolution::substitute_projected_body_types(&mut function.body, substitutions);
         let ScalarType::Callable { parameters, outputs } = &function.signature else { return Err(error()); };
-        if !reference::aggregate::private_runtime_write_signature(parameters, &outputs.outputs) {
+        if !reference::aggregate::private_runtime_write_signature(parameters, &outputs.outputs)
+            && !reference::aggregate::private_runtime_copy_write_signature(parameters, &outputs.outputs) {
             return Err(error());
         }
         let mut module = ScalarModule::new(source.source.clone(), vec![ScalarItem::Function(function)], Vec::new());
         module.target_layout = source.target_layout;
         module.layouts = ScalarTargetLayouts::new(source.target_layout);
+        module.structs = source.structs.clone();
         let prepared = PreparedScalarProject::new_with_access(
             ScalarProject::new(vec![module], vec![source.source.clone()]),
             Some((wosy_stdlib_source::CheckedAccessComponent::linked(), source.target_layout)),
@@ -808,9 +810,13 @@ pub(super) fn projected_fields(
         .structs.iter().find(|structure| structure.id == id.structure)?;
     if structure.fields.get(id.index)?.id != *id { return None; }
     let mut lanes = BTreeMap::new();
+    let mut copy = HashMap::new();
+    let lookup = |id: &ScalarStructId| project.modules.iter()
+        .find(|module| module.source == id.source)?
+        .structs.iter().find(|structure| structure.id == *id);
     for field in &structure.fields {
         if let ScalarType::RuntimeArray { element, .. } = &field.ty {
-            if !reference::aggregate::ordinary_value(element)
+            if !reference::aggregate::ordinary_snapshot_copy(element, &lookup, &mut copy)
                 || lanes.insert(field.id.clone(), element.as_ref().clone()).is_some()
             { return None; }
         } else if !reference::aggregate::ordinary_value(&field.ty) {

@@ -1975,7 +1975,11 @@ fn emit_project_llvm<'a>(
                 && projected_owner::uses_ordinary_cleanup(aggregate) =>
                 aggregate.and_then(|body| body.projected_array_return.clone())
                     .or_else(|| build.closed_projected_owner(ordinal, item, arm, nodes))
-                    .filter(|plan| plan.elements.values().all(memory::ordinary_scalar_storage)),
+                    .filter(|plan| plan.elements.values().all(|element| {
+                        memory::ordinary_scalar_storage(element) || matches!(element, ScalarType::Struct(id)
+                            if layouts.aggregate(id).is_some_and(|row| row.target == target_layout
+                                && row.layout.as_ref().is_some_and(|layout| layout.size != 0 && u32::try_from(layout.size).is_ok())))
+                    })),
             _ => None,
         };
         if projected.is_none() && (aggregate.is_some_and(|body| body.projected_array_return.is_some())

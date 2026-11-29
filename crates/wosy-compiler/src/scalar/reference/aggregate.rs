@@ -5666,7 +5666,7 @@ fn ordinary_snapshot_binding_sites(
     pairs
 }
 
-fn ordinary_snapshot_copy<'a>(
+pub(in crate::scalar) fn ordinary_snapshot_copy<'a>(
     ty: &ScalarType,
     lookup: &dyn Fn(&ScalarStructId) -> Option<&'a ScalarStruct>,
     copy: &mut HashMap<ScalarStructId, bool>,
@@ -10627,7 +10627,7 @@ pub(in crate::scalar) fn projected_generic_writer_element(
         ScalarType::U64, value] = parameters.as_slice() else { return None; };
     let ScalarType::RuntimeArray { element, .. } = inner.as_ref() else { return None; };
     if !(outputs.outputs.is_empty() || matches!(outputs.outputs.as_slice(), [out] if out.ty == ScalarType::Unit))
-        || !scalar_type_equal(element, value)
+        || !(scalar_type_equal(element, value) || matches!(element.as_ref(), ScalarType::Struct(_)))
     { return None; }
     (ordinary_value(value) || matches!(value, ScalarType::Named { name, .. }
         if function.generic_parameters.iter().any(|param| param.name == *name))).then_some(value)
@@ -10661,7 +10661,11 @@ pub(in crate::scalar) fn projected_generic_writer_candidate(function: &ScalarFun
             match item {
                 ScalarBlockItem::Assignment(assignment) => {
                     let ([target], [rhs]) = (assignment.targets.as_slice(), assignment.values.as_slice()) else { return false; };
-                    let ScalarPlace::Index { base, index: selector, .. } = &target.place else { return false; };
+                    let destination = match &target.place {
+                        ScalarPlace::Field { base, .. } => base.as_ref(),
+                        place => place,
+                    };
+                    let ScalarPlace::Index { base, index: selector, .. } = destination else { return false; };
                     let ScalarPlace::Dereference { pointer, .. } = base.as_ref() else { return false; };
                     if !matches!(pointer.as_ref(), ScalarExpression::Name { name, .. } if name == parameter)
                         || !scalar_expression(selector) || !scalar_expression(rhs)
@@ -11311,8 +11315,7 @@ impl ProjectReferenceResults {
         if !self.errors().is_empty() { return None; }
         let result = self.function_result(0, 0, None)?;
         let stores = &result.proof_points.private_runtime_formal_stores;
-        if stores.is_empty() || !result.proof_points.private_runtime_formal_copy_stores.is_empty()
-            || !result.proof_points.raw_address_exposures.is_empty()
+        if stores.is_empty() || !result.proof_points.raw_address_exposures.is_empty()
         { return None; }
         let formal = result.cfg.points.iter().find_map(|point| {
             let CfgPointKind::AssignThrough { pointer_point, .. } = point.kind else { return None; };
@@ -11320,8 +11323,10 @@ impl ProjectReferenceResults {
             let CfgPointKind::Read { binding } = &result.cfg.points.get(pointer_point.0)?.kind else { return None; };
             Some(binding.declaration_span)
         })?;
-        let allowed = stores.keys().map(|&site|
-            exclusive_runtime_store_origin(&result.cfg, site, formal, None)).collect::<Option<HashSet<_>>>()?;
+        let copy_stores = &result.proof_points.private_runtime_formal_copy_stores;
+        let allowed = stores.keys().map(|&site| exclusive_runtime_store_origin(
+            &result.cfg, site, formal, copy_stores.get(&site).map(|(_, field)| field),
+        )).collect::<Option<HashSet<_>>>()?;
         if result.cfg.points.iter().any(|point| match &point.kind {
             CfgPointKind::Read { binding } if binding.declaration_span == formal => !allowed.contains(&point.id),
             CfgPointKind::AssignThrough { .. } => !stores.contains_key(&point.id),
@@ -11331,6 +11336,8 @@ impl ProjectReferenceResults {
         }) { return None; }
         Some(ClosedBody { private_runtime_access_formal: Some(formal),
             private_runtime_writes: stores.values().map(|occurrence| occurrence.0).collect(),
+            private_runtime_copy_writes: copy_stores.iter().map(|(point, (leaf, field))|
+                (leaf.0, (stores[point].0, field.clone()))).collect(),
             ..Default::default() })
     }
 
@@ -11612,7 +11619,9 @@ impl ProjectReferenceResults {
                     }
                 }
                 let CfgPointKind::Borrow { place, loan } = &cfg.points.get(borrow.0)?.kind else { return None };
-                if projected_owners && ((exclusive_relay && caller.0 == target.0) || generic_writer)
+                if projected_owners && ((caller.0 == target.0 && (exclusive_relay
+                    || (matches!(routes[&target], PrivateRuntimeAccessRoute::Write(_)) && copy_fields)))
+                    || generic_writer)
                     && loan.mode == mode && loan.parent.is_none() && mode == ScalarReferenceMutability::Mutable
                     && loan.origin_place == *place
                 {
