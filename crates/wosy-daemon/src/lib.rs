@@ -200,6 +200,11 @@ impl SourceStore {
 
     async fn publish_source(&self, root: NodeId, input: SourcePayload<'_>) -> Result<SourcePublication> {
         use SourcePublicationMode::{Existing, Full, Incremental, Recovered};
+        let predecessor = match &input {
+            SourcePayload::Full(_) => None,
+            SourcePayload::Staged(update) => Some(update.base),
+        };
+        let _write = self.guard_source_publication(root, predecessor);
         let mut conflicts = 0;
         loop {
             let mut tx = self.tree.begin()?;

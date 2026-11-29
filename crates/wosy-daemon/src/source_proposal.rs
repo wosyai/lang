@@ -799,6 +799,7 @@ impl SourceStorageWorker {
                 PublicationLease::Prepared { lease, read, grammar } => (lease, Some(read), Some(grammar)),
             };
             let grant = lease.grant();
+            let _write = worker.store.guard_source_publication(proposal.root, Some(grant.root));
             for conflicts in 0..=1 {
                 let binding = Arc::clone(&binding);
                 let proposal = Arc::clone(&proposal);

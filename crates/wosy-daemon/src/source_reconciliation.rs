@@ -44,6 +44,7 @@ pub(super) async fn reconcile_on_worker(
     limits: BaseCstAdmissionLimits,
 ) -> Result<SourceReconciliation> {
     let root = selected.root;
+    let _write = replay.as_ref().map(|_| worker.store.guard_source_publication(root, None));
     let replay = replay.map(Arc::new);
     // Keep the existing slot across blocking validation and async commits.
     // At most one retry; each attempt uses a new transaction cut.

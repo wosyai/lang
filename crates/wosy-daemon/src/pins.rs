@@ -202,7 +202,8 @@ impl SourceStore {
     /// storage operation, not a transport authorization boundary.
     pub async fn pin_source(&self, root: NodeId, name: &str) -> Result<SourcePin> {
         loop {
-            let mut tx = self.tree.begin()?;
+            let (mut tx, _read, present) = self.begin_pin_update(root)?;
+            if !present { return Err("pin scope needs a published source root".into()); }
             let owner = Owner::for_update(&mut tx, root)?;
             let key = owner.pin_key(name)?;
             let pin = SourcePin { name: name.to_owned(), root };
@@ -410,10 +411,11 @@ fn plan_reflection(
     let owner = Owner::new(source.project.clone());
     let key = owner.pin_key(&intent.name)?;
     let retained = intent.retention == SourcePinRetention::Retained;
-    let (mut tx, read) = if retained {
-        store.begin_pin_update(source.root)?
+    let (mut tx, read, present) = if retained {
+        let (tx, read, present) = store.begin_pin_update(source.root)?;
+        (tx, Some(read), present)
     } else {
-        (store.tree.begin_with_mode(Mode::ReadWrite)?, None)
+        (store.tree.begin_with_mode(Mode::ReadWrite)?, None, false)
     };
     let previous = tx.get_for_update(&key)?;
     let mut same = false;
@@ -434,7 +436,7 @@ fn plan_reflection(
 
     let mut grammar = VerifiedGrammarBatch::default();
     if retained {
-        if read.is_some() {
+        if present {
             if !matches_source_scope(&checked_published_source_header(&tx, source.root)?, source) {
                 return Err("source pin root does not match its workspace and target".into());
             }
@@ -444,7 +446,7 @@ fn plan_reflection(
             tx.set(&super::key(SNAPSHOT_ROOTS, source.root), &source.root.0)?;
         }
     }
-    if same && (!retained || read.is_some()) { return Ok(Plan::Confirmed); }
+    if same && (!retained || present) { return Ok(Plan::Confirmed); }
 
     // The new closure and pin are in one Immediate transaction. If that
     // closure shares pre-existing dependencies, sync those before commit.

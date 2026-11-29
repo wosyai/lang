@@ -656,19 +656,33 @@ impl SourceStore {
         Ok(self.begin_source_reads([root])?.map(|(tx, [read])| (tx, read)))
     }
 
-    /// Protect an already published closure while a durable pin update is
-    /// in flight. The same marker read also joins optimistic validation.
-    pub(super) fn begin_pin_update(&self, root: NodeId) -> Result<(Transaction, Option<SourceRead>)> {
+    /// Keep a publication in the source protection census through the
+    /// transaction, including replay for a root whose marker is not yet
+    /// present. The caller may be holding an immutable predecessor cache.
+    pub(super) fn guard_source_publication(
+        &self, root: NodeId, predecessor: Option<NodeId>,
+    ) -> [Option<SourceRead>; 2] {
+        let mut reads = self.source_reads.0.lock().expect("source reader registry");
+        [Some(root), predecessor.filter(|&parent| parent != root)].map(|root| root.map(|root| {
+            *reads.active.entry(root).or_default() += 1;
+            SourceRead::new(&self.source_reads.0, root)
+        }))
+    }
+
+    /// Protect a root through its durable pin update, including the
+    /// missing-root replay path. The same marker also joins the optimistic
+    /// write validation. Presence is separate from the lifetime permit.
+    pub(super) fn begin_pin_update(&self, root: NodeId) -> Result<(Transaction, SourceRead, bool)> {
         let mut reads = self.source_reads.0.lock().expect("source reader registry");
         let mut tx = self.tree.begin_with_mode(Mode::ReadWrite)?;
-        let read = if let Some(marker) = tx.get_for_update(&key(SNAPSHOT_ROOTS, root))? {
+        let present = if let Some(marker) = tx.get_for_update(&key(SNAPSHOT_ROOTS, root))? {
             check_source_marker(root, &marker)?;
-            *reads.active.entry(root).or_default() += 1;
-            Some(SourceRead::new(&self.source_reads.0, root))
+            true
         } else {
-            None
+            false
         };
-        Ok((tx, read))
+        *reads.active.entry(root).or_default() += 1;
+        Ok((tx, SourceRead::new(&self.source_reads.0, root), present))
     }
 
     pub(super) fn begin_source_reads<const N: usize>(
@@ -938,6 +952,34 @@ mod lease_tests {
         assert!(!lease.renew());
         assert!(reads.lock().unwrap().sessions.is_empty());
         drop(lease);
+    }
+
+    #[test]
+    fn unpublished_replay_and_pin_writes_keep_exact_roots_active_until_end() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("wosy-retention-source-writers-{}-{stamp}", std::process::id()));
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        runtime.block_on(async {
+            let store = SourceStore::open(&path, 8 << 20).unwrap();
+            let pending = NodeId([1; 32]);
+            let predecessor = NodeId([2; 32]);
+            let active = |root| store.source_reads.0.lock().unwrap().active.get(&root).copied();
+            assert!(store.begin_source_read(pending).unwrap().is_none());
+            let write = store.guard_source_publication(pending, Some(predecessor));
+            assert_eq!(active(pending), Some(1));
+            assert_eq!(active(predecessor), Some(1));
+            let (tx, pin, present) = store.begin_pin_update(pending).unwrap();
+            assert!(!present, "pin replay has custody but does not imply publication");
+            assert_eq!(active(pending), Some(2));
+            drop(write);
+            assert_eq!(active(predecessor), None);
+            assert_eq!(active(pending), Some(1));
+            drop((tx, pin));
+            assert_eq!(active(pending), None);
+            assert!(store.begin_source_read(pending).unwrap().is_none());
+            store.close().await.unwrap();
+        });
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]
