@@ -102,6 +102,7 @@ pub struct OrdinaryCompilerCut {
     source: AcknowledgedSourceGeneration,
     profile: String,
     key: blake3::Hash,
+    runtime: wosy_protocol::NodeId,
 }
 
 impl OrdinaryCompilerCut {
@@ -111,15 +112,25 @@ impl OrdinaryCompilerCut {
         let Some(view) = store.snapshot(source.selection().root)? else { return Ok(None); };
         let Some(inputs) = view.ordinary_authored_llvm_inputs(profile)? else { return Ok(None); };
         let image = wosy_protocol::compiler_image_digest(fs::File::open("/proc/self/exe")?)?;
-        let mut key = blake3::Hasher::new_derive_key("Wosy ordinary authored no-comptime compiler result v3");
-        key.update(&image.0).update(&inputs.0);
-        Ok(Some(Self { source: source.clone(), profile: profile.to_owned(), key: key.finalize() }))
+        // The child confirms the exact LLVM bytes already emitted by the
+        // client. The receipt retains that client result; it cannot assign
+        // the client's mapped-runtime identity to arbitrary child-only IR.
+        let Some(runtime) = wosy_daemon::current_compiler_runtime_fingerprint() else { return Ok(None); };
+        let mut key = blake3::Hasher::new_derive_key("Wosy ordinary authored no-comptime compiler result v4");
+        key.update(&image.0).update(&runtime.0).update(&inputs.0);
+        Ok(Some(Self { source: source.clone(), profile: profile.to_owned(), key: key.finalize(), runtime }))
+    }
+
+    fn compiler_runtime_matches(&self) -> bool {
+        wosy_daemon::current_compiler_runtime_fingerprint() == Some(self.runtime)
     }
 
     pub fn retained(
         self, prior: &wosy_project::SelectedArtifactGeneration,
     ) -> std::io::Result<Option<VerifiedCompilerPartition>> {
+        if !self.compiler_runtime_matches() { return Ok(None); }
         let Some(bytes) = prior.retained_compiler_partition(&self.key)? else { return Ok(None); };
+        if !self.compiler_runtime_matches() { return Ok(None); }
         let digest = prior.manifest().identity.llvm_input_identity.clone();
         let mut verified = VerifiedCompilerPartition::issued(self.source, &self.profile, digest, Some(self.key));
         verified.retained = Some(bytes);
@@ -128,7 +139,7 @@ impl OrdinaryCompilerCut {
 
     fn for_comparison(&self, source: &AcknowledgedSourceGeneration, profile: &str) -> Option<blake3::Hash> {
         (self.source.selection() == source.selection() && self.source.generation() == source.generation()
-            && self.profile == profile).then_some(self.key)
+            && self.profile == profile && self.compiler_runtime_matches()).then_some(self.key)
     }
 }
 

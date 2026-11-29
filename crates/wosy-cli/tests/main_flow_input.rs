@@ -1350,3 +1350,57 @@ fn ordinary_builder_handoff_accepts_long_configured_profile_within_wire_budget()
     assert!(matches!(wosy_protocol::encode_session_frame(&command),Err(SessionFrameError::TooLarge)),
         "the actual encoded transport frame retains its original operational bound");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires existing Clang and Python for the real Native64 Build→Run fixture"]
+fn ordinary_retained_ir_tracks_actual_compiler_runtime_without_skipping_opaque_builder() {
+    use std::process::Command;
+
+    let scratch = project();
+    let root = &scratch.0;
+    fs::write(root.join("main.w"), "%%start\nu32() unused = fn { 7 };\n%%end\n").unwrap();
+    fs::write(root.join("wosy.toml"), MANIFEST
+        .replace(r#""fixture-must-not-build""#, r#""python3", "native_fixture.py", "build""#)
+        .replace(r#""fixture-must-not-run""#, r#""python3", "native_fixture.py", "run""#)).unwrap();
+    fs::write(root.join("native_fixture.py"), r#"
+import json, os, pathlib, subprocess, sys
+if sys.argv[1] == "build":
+    _, _, partition, output, manifest, runtime = sys.argv
+    subprocess.run(["clang", "-Wno-override-module", partition, runtime, "-o", output + "/main"], check=True)
+    with open("ordinary-builder-order", "a", encoding="utf-8") as stamp:
+        stamp.write("builder executed\n")
+else:
+    executable = json.loads(pathlib.Path(sys.argv[2]).read_text())["executable"]
+    os.execv(executable, [executable])
+"#).unwrap();
+    fs::write(root.join("ordinary-test-runtime.c"), "int wosy_benign_fixture_runtime(void) { return 17; }").unwrap();
+    assert!(Command::new("clang").current_dir(root).args([
+        "-shared", "-fPIC", "ordinary-test-runtime.c", "-o", "ordinary-test-runtime.so"
+    ]).status().unwrap().success());
+    let execute = |verb: &str, extra_runtime: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_wosy"));
+        command.current_dir(root).env("WOSY_INCREMENTAL", "1").args([verb, "app"]);
+        if extra_runtime { command.env("LD_PRELOAD", root.join("ordinary-test-runtime.so")); }
+        else { command.env_remove("LD_PRELOAD"); }
+        let output = command.output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{verb} with extra runtime={extra_runtime}: {stderr}");
+        stderr.into_owned()
+    };
+    let first = execute("build", false);
+    assert!(first.contains("incremental compiler LLVM compared"), "{first}");
+    let warm = execute("build", false);
+    assert!(warm.contains("reused compiler LLVM"), "{warm}");
+    execute("run", false);
+    let different = execute("build", true);
+    assert!(different.contains("incremental compiler LLVM compared"), "{different}");
+    assert!(!different.contains("reused compiler LLVM"), "{different}");
+    let now_warm = execute("build", true);
+    assert!(now_warm.contains("reused compiler LLVM"), "{now_warm}");
+    execute("run", true);
+    let reverted = execute("build", false);
+    assert!(reverted.contains("incremental compiler LLVM compared"), "{reverted}");
+    assert!(!reverted.contains("reused compiler LLVM"), "{reverted}");
+    assert_eq!(fs::read_to_string(root.join("ordinary-builder-order")).unwrap(), "builder executed\n".repeat(5));
+}

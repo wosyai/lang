@@ -60,6 +60,8 @@ pub use native_diagnostics::{NativeKnownDiagnostics, NativeKnownExecutableInputs
 mod grammar_receipts;
 mod installed_git_scope;
 mod derivation_image;
+#[cfg(target_os = "linux")]
+pub use derivation_image::current_compiler_runtime_fingerprint;
 mod pins;
 mod project_declarations;
 mod prepared_project;
