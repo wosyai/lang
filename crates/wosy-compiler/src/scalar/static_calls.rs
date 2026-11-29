@@ -870,7 +870,8 @@ pub(super) fn projected_fields(
         .structs.iter().find(|structure| structure.id == *id);
     for field in &structure.fields {
         if let ScalarType::RuntimeArray { element, .. } = &field.ty {
-            if !reference::aggregate::ordinary_inline_row(element, &lookup)
+            if !(reference::aggregate::ordinary_value(element) || matches!(element.as_ref(), ScalarType::Struct(id)
+                    if lookup(id).is_some_and(|row| matches!(row.copy_policy, CopyPolicy::Copy | CopyPolicy::Move))))
                 || lanes.insert(field.id.clone(), element.as_ref().clone()).is_some()
             { return None; }
         } else if !reference::aggregate::ordinary_value(&field.ty) {

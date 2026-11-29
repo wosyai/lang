@@ -21964,7 +21964,8 @@ narrow_run(3,2);
         for invalid in [
             text.replace("narrow<bool>(&!live.storage,index,181);",
                 "narrow<bool>(&!old.storage,index,181); narrow<bool>(&!live.storage,index,181);"),
-            text.replace("struct copy NarrowCell", "struct NarrowCell"),
+            text.replace("struct copy NarrowCell { u8 tag; u32 value; }",
+                "struct copy NarrowCell { u8 tag; u64 value; }"),
         ] {
             let errors = match prepare(&invalid) {
                 Err(failure) => failure.into_ordered_diagnostics(),
@@ -22223,6 +22224,84 @@ short:
                 };
                 write_projected_owner_qualification(out, target, scenario, &ir, &adapter);
             }
+        }
+    }
+}
+
+#[test]
+fn projected_owner_resource_row_scalar_field_never_transfers_a_child_owner() {
+    let text = "%%start
+struct Row { u64 marker; u64 sentinel; u64[] child; }
+struct Pack { Row[] rows; }
+generic T;
+unit(*!(Row[]),u64,u64) mark = fn(view,index,value) { (*view)[index].marker = value; };
+generic T;
+*u64(*(Row[]),u64) link = fn(view,index) {
+    *u64 cell = &(*view)[index].marker;
+    cell
+};
+unit(u64,u64) write_route = fn(count,index) {
+    Row[count] backing;
+    Pack old = { .rows = backing; };
+    Pack live = old;
+    mark<bool>(&!live.rows,index,202);
+};
+unit(u64,u64) read_route = fn(count,index) {
+    Row[count] backing;
+    Pack old = { .rows = backing; };
+    Pack live = old;
+    *u64 child_view = link<bool>(&live.rows,index);
+    *child_view;
+    *child_view;
+};
+write_route(3,2);
+read_route(3,2);
+%%end";
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let source = SourceIdentity::new("project".into(), "package".into(), "src/projected-resource-row.w".into(), "r1".into());
+        let prepare = |text: &str| {
+            let parsed = parse_source(source.clone(), text.to_owned(), &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            crate::prepare_scalar_project_with_access(
+                vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+                vec![source.clone()], ScalarPreparationInputs { target_layout: layout },
+                Some(wosy_stdlib_source::CheckedAccessComponent::linked()))
+        };
+        let inputs = prepare(text).unwrap_or_else(|failure| panic!("{:?}", failure.into_ordered_diagnostics()));
+        let build = analyze_scalar_build(&inputs);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        let ir = emit_scalar_build_project_llvm(&build).unwrap().to_text();
+        for function in ["write_route", "read_route"] {
+            let caller = self_tail_test_body(&ir, "void", &project_function_name(&source, function));
+            assert!(caller.contains("projected_array_pair"), "{caller}");
+            assert_eq!(caller.matches("call void @__wosy_core_free").count(), 1, "{caller}");
+        }
+        assert_eq!(ir.matches("getelementptr inbounds [16 x i8]").count(), 2, "{ir}");
+        let invalid = text.replace("    *child_view;\n    *child_view;",
+            "    *child_view;\n    Pack moved = live;\n    *child_view;\n    moved.rows;");
+        let errors = match prepare(&invalid) {
+            Ok(prepared) => analyze_scalar_build(&prepared).diagnostics().to_vec(),
+            Err(failure) => failure.into_ordered_diagnostics(),
+        };
+        assert!(errors.iter().flat_map(|error| &error.labels)
+            .any(|label| label.message == "origin of conflicting place or loan"), "{errors:?}");
+        if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
+            let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+            let write = project_function_name(&source, "write_route");
+            let read = project_function_name(&source, "read_route");
+            let adapter = format!(r#"
+define void @wosy_resource_row(i64 %write_first, i64 %count, i64 %index) {{
+    %mutates = icmp ne i64 %write_first, 0
+    br i1 %mutates, label %write, label %read
+write:
+    call void @{write}(i64 %count, i64 %index)
+    ret void
+read:
+    call void @{read}(i64 %count, i64 %index)
+    ret void
+}}
+"#);
+            write_projected_owner_qualification(out, target, "projected-resource-row", &ir, &adapter);
         }
     }
 }

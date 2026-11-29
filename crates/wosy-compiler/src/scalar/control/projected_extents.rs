@@ -596,8 +596,12 @@ impl<'a> ProjectedExtents<'a> {
             for transition in transitions {
                 let (owner, element, kind) = match transition {
                     T::Construction { owner, pair } => {
-                        if !births.insert(pair.construction) { return None; }
-                        (*owner, *plain_types.get(owner)?, EmittableProjectedBinding::Generated { construction: pair.extent.construction.0 })
+                        let element = *plain_types.get(owner)?;
+                        // A factory could create obligations inside an
+                        // aggregate row. The field-only transport does
+                        // not own or retire any such row inhabitants.
+                        if matches!(element, ScalarType::Struct(_)) || !births.insert(pair.construction) { return None; }
+                        (*owner, element, EmittableProjectedBinding::Generated { construction: pair.extent.construction.0 })
                     }
                     T::Standard { owner, birth } => {
                         if !births.insert(birth.placeholder) { return None; }

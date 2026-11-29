@@ -5417,8 +5417,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 mutability, inner,
             }) if *mutability == mode && inner.as_ref() == target)
         { return None; }
-        (*self.copy_runtime_field_structs.get_or_insert_with(HashMap::new).entry(id.clone())
-            .or_insert_with(|| self.structs.iter().any(|item| item.id == *id && item.copy_policy == CopyPolicy::Copy)))
+        self.structs.iter().any(|item| item.id == *id && matches!(item.copy_policy, CopyPolicy::Copy | CopyPolicy::Move))
             .then(|| (prefix, field.clone()))
     }
 
@@ -5448,8 +5447,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             let ScalarType::Struct(id) = element.as_ref() else { return None; };
             if id != &field.structure || selector.ty != ScalarType::U64 || &value.ty != value_type
                 || !matches!(self.call_sites.structure.checked_types.places.get(&prefix), Some(ScalarType::Struct(actual)) if actual == id)
-                || !*self.copy_runtime_field_structs.get_or_insert_with(HashMap::new).entry(id.clone())
-                    .or_insert_with(|| self.structs.iter().any(|item| item.id == *id && item.copy_policy == CopyPolicy::Copy))
+                || !self.structs.iter().any(|item| item.id == *id && matches!(item.copy_policy, CopyPolicy::Copy | CopyPolicy::Move))
             { return None; }
         } else if !scalar_type_equal(element, value_type) { return None; }
         let CfgPointKind::Read { binding } = &self.cfg.points[pointer_point.0].kind else { return None; };
@@ -6555,7 +6553,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
         if binding.is_allocation && self.capture_call_points && self.capture_projected_owners
             && !block.unsafe_context && self.generic_parameters.is_empty()
             && matches!(&receiver.ty, ScalarType::RuntimeArray { element, .. } if
-                aggregate::ordinary_inline_row(element, &|id| self.structs.iter().find(|row| row.id == *id)))
+                aggregate::ordinary_value(element) || matches!(element.as_ref(), ScalarType::Struct(id)
+                    if self.structs.iter().any(|row| row.id == *id && matches!(row.copy_policy, CopyPolicy::Copy | CopyPolicy::Move))))
             && binding.fallible_assignment.is_none()
         {
             let eligible = (|| {
