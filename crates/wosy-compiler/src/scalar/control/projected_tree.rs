@@ -25,6 +25,12 @@ pub(crate) struct IndexedTreeShape {
     pub(crate) nodes: Vec<IndexedTreeNode>,
 }
 
+impl IndexedTreeShape {
+    pub(crate) fn has_conditional_children(&self) -> bool {
+        self.nodes.iter().any(|node| node.presence == IndexedChildPresence::Conditional)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct IndexedTreeInput {
     pub(crate) owner: ReferenceBindingId,

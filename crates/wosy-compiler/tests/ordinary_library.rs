@@ -4468,7 +4468,7 @@ fn checked_projected_reference_escapes_the_reaching_branch_owner() {
 #[test]
 fn returning_an_indexed_tree_keeps_the_entire_owner_and_retires_it_in_the_caller() {
     let source_text = include_str!("fixtures/projected-owner-returned-indexed-tree.w");
-    verify_entire_indexed_tree_result(source_text, false);
+    verify_entire_indexed_tree_result(source_text, "");
 }
 
 #[test]
@@ -4477,10 +4477,26 @@ fn indexed_tree_receipts_are_distinct_across_independent_calls_in_one_scope() {
         .replace("Branch[] incoming = _build(count);", "Branch[] incoming = _build(count);\n    Branch[] other = _build(count + 1);")
         .replace("(*first)[index] + (*second)[0]", r#"*(u64[]) third = &other[0].tips[0].payload;
     (*first)[index] + (*second)[0] + (*third)[0]"#);
-    verify_entire_indexed_tree_result(&source_text, true);
+    verify_entire_indexed_tree_result(&source_text, "-multi");
 }
 
-fn verify_entire_indexed_tree_result(source_text: &str, multiple: bool) {
+#[test]
+fn indexed_tree_return_preserves_optional_child_retirement_without_authorizing_its_read() {
+    let source_text = include_str!("fixtures/projected-owner-returned-indexed-tree.w")
+        .replace("    u64 sibling_count = count + 3;\n    u64[] sibling = [factory; sibling_count];\n", "")
+        .replace("    leaves[1].payload = sibling;", r#"
+    if (count != 1) {
+        u64 sibling_count = count + 3;
+        u64[] sibling = [factory; sibling_count];
+        leaves[1].payload = sibling;
+    } else {};
+"#)
+        .replace("    *(u64[]) second = &incoming[0].tips[1].payload;\n", "")
+        .replace("(*first)[index] + (*second)[0]", "(*first)[index]");
+    verify_entire_indexed_tree_result(&source_text, "-optional");
+}
+
+fn verify_entire_indexed_tree_result(source_text: &str, qualifier: &str) {
     let src = source("projected_indexed_tree_return", "src/main.w");
     for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         let prepared = prepare_scalar_project_with_access(
@@ -4504,7 +4520,7 @@ fn verify_entire_indexed_tree_result(source_text: &str, multiple: bool) {
             .print_to_string().to_string();
         assert_eq!(producer.matches("call ptr @__wosy_core_alloc(").count(), 4, "{producer}");
         assert!(!producer.contains("call void @__wosy_core_free("), "{producer}");
-        assert_eq!(caller.matches("call void @__wosy_core_free(").count(), if multiple { 8 } else { 4 }, "{caller}");
+        assert_eq!(caller.matches("call void @__wosy_core_free(").count(), if qualifier == "-multi" { 8 } else { 4 }, "{caller}");
         if let Some(dir) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
             let layout = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
             let llvm = llvm.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
@@ -4514,11 +4530,15 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %index) {{
     ret i64 %value
 }}
 "#);
-            std::fs::write(std::path::PathBuf::from(dir).join(format!("{layout}-projected-entire-indexed-tree{}.ll", if multiple { "-multi" } else { "" })),
+            std::fs::write(std::path::PathBuf::from(dir).join(format!("{layout}-projected-entire-indexed-tree{qualifier}.ll")),
                 format!("{llvm}{adapter}")).unwrap();
         }
         for invalid in [
-            source_text.replace("tips[1].payload", "tips[2].payload"),
+            if qualifier == "-optional" {
+                source_text.replace("tips[0].payload", "tips[1].payload")
+            } else {
+                source_text.replace("tips[1].payload", "tips[2].payload")
+            },
             source_text.replace(" _build ", " exported_build ").replace("_build(", "exported_build("),
         ] {
             let invalid = prepare_scalar_project_with_access(

@@ -12,6 +12,11 @@ pub(super) struct ProjectedArrayPair<'ctx> {
     element: ScalarType,
 }
 
+pub(super) struct IndexedTreeRecord<'ctx> {
+    pub(super) pair: ProjectedArrayPair<'ctx>,
+    pub(super) live: IntValue<'ctx>,
+}
+
 impl<'ctx> ProjectedArrayPair<'ctx> {
     // The backing and count come from the same successfully lowered
     // construction. The domain authenticates the existing target offset path.
@@ -248,7 +253,7 @@ pub(super) struct ProjectedOwnerEmitter<'ctx> {
     accesses: BTreeSet<usize>,
     borrows: BTreeSet<usize>,
     indexed_return_base: Option<PointerValue<'ctx>>,
-    pending_trees: BTreeMap<usize, Vec<ProjectedArrayPair<'ctx>>>,
+    pending_trees: BTreeMap<usize, Vec<IndexedTreeRecord<'ctx>>>,
     received_trees: BTreeSet<usize>,
     released: bool,
     returned: bool,
@@ -1219,7 +1224,7 @@ pub(super) fn expected_tree_input(
 }
 
 pub(super) fn stage_tree_input<'ctx>(
-    state: &mut EmitState<'ctx, '_>, occurrence: usize, pairs: Vec<ProjectedArrayPair<'ctx>>,
+    state: &mut EmitState<'ctx, '_>, occurrence: usize, pairs: Vec<IndexedTreeRecord<'ctx>>,
 ) -> Result<(), String> {
     let frame = state.projected_owner.as_mut().ok_or("missing indexed tree caller frame")?;
     if !frame.plan.received_trees.contains_key(&occurrence)
@@ -1229,7 +1234,7 @@ pub(super) fn stage_tree_input<'ctx>(
 }
 
 pub(super) fn bind_tree_input<'ctx>(
-    state: &mut EmitState<'ctx, '_>, binding: &crate::ScalarBinding, value: &EmitValue<'ctx>,
+    context: &'ctx Context, state: &mut EmitState<'ctx, '_>, binding: &crate::ScalarBinding, value: &EmitValue<'ctx>,
 ) -> Result<bool, String> {
     let Some(nodes) = state.body_call_nodes else { return Ok(false); };
     let Some(call) = nodes.expression_ordinal(&binding.value) else { return Ok(false); };
@@ -1239,18 +1244,24 @@ pub(super) fn bind_tree_input<'ctx>(
     if receiver.name_span != input.owner.declaration_span
         || !matches!(&receiver.ty, ScalarType::RuntimeArray { element, .. } if element.as_ref() == &input.shape.root_element)
     { return Err("indexed tree changed its exact destination declaration".into()); }
+    let mut flags = BTreeMap::new();
+    for (slot, node) in input.shape.nodes.iter().enumerate() {
+        if node.presence == IndexedChildPresence::Conditional {
+            flags.insert(slot, entry_alloca(state, context.bool_type().into(), "tree_received_live_flag")?);
+        }
+    }
     let frame = state.projected_owner.as_mut().ok_or("missing indexed tree binding frame")?;
     let backing = frame.pending_trees.remove(&call).ok_or("indexed tree binding lacks call receipt")?;
     let mut pairs = backing.into_iter();
-    let root = pairs.next().ok_or("indexed tree binding lacks root descriptor")?;
+    let IndexedTreeRecord { pair: root, .. } = pairs.next().ok_or("indexed tree binding lacks root descriptor")?;
     if !matches!(value, EmitValue::Basic(BasicValueEnum::PointerValue(pointer)) if *pointer == root.backing())
         || !root.matches(state.target_layout, &input.shape.root_element)
         || frame.children.insert(input.owner.clone(), BTreeMap::new()).is_some()
     { return Err("indexed tree root is not the exact received allocation".into()); }
     let parents: BTreeSet<_> = input.shape.nodes.iter().filter_map(|node| node.parent).collect();
     for (slot, node) in input.shape.nodes.iter().enumerate() {
-        let pair = pairs.next().ok_or("indexed tree binding omitted a child descriptor")?;
-        if node.presence != IndexedChildPresence::Live || !pair.matches(state.target_layout, &node.element) {
+        let IndexedTreeRecord { pair, live } = pairs.next().ok_or("indexed tree binding omitted a child descriptor")?;
+        if !pair.matches(state.target_layout, &node.element) {
             return Err("indexed tree child did not retain its exact address domain".into());
         }
         let parent = match node.parent {
@@ -1265,9 +1276,11 @@ pub(super) fn bind_tree_input<'ctx>(
             }
             Some(child)
         } else { None };
+        let flag = flags.get(&slot).copied();
+        if let Some(flag) = flag { state.builder.build_store(flag, live).map_err(builder_error)?; }
         let siblings = frame.children.get_mut(&parent).ok_or("indexed tree binding lost parent")?;
         if siblings.insert((node.row.clone(), node.field.clone()), IndexedChild {
-            subtree, storage: IndexedChildStorage::Dominating(pair), flag: None,
+            subtree, storage: IndexedChildStorage::Dominating(pair), flag,
         }).is_some() { return Err("duplicate indexed tree sibling result".into()); }
     }
     if pairs.next().is_some() || !frame.received_trees.insert(call) {
@@ -1282,10 +1295,15 @@ pub(super) fn bind_tree_input<'ctx>(
     Ok(true)
 }
 
+pub(super) fn tree_output_has_conditional_children(state: &EmitState<'_, '_>) -> Option<bool> {
+    state.projected_owner.as_ref()?.plan.returning_tree.as_ref()
+        .map(|(_, _, shape)| shape.has_conditional_children())
+}
+
 pub(super) fn move_indexed_tree_out<'ctx>(
     state: &mut EmitState<'ctx, '_>, block: &ScalarBlock, result: &EmitValue<'ctx>, outputs: &crate::ScalarOutputSequence,
     context: &'ctx Context,
-) -> Result<Vec<ProjectedArrayPair<'ctx>>, String> {
+) -> Result<Vec<IndexedTreeRecord<'ctx>>, String> {
     let nodes = state.body_call_nodes.ok_or("missing indexed tree result occurrences")?;
     let mut frame = state.projected_owner.take().ok_or("missing indexed tree result frame")?;
     let (owner, occurrence, shape) = frame.plan.returning_tree.as_ref().ok_or("missing exact indexed tree result")?.clone();
@@ -1304,7 +1322,8 @@ pub(super) fn move_indexed_tree_out<'ctx>(
     { return Err("indexed tree result did not move its original root".into()); }
     let root = indexed_inventory_root(&frame.plan, &owner).clone();
     let mut parents = Vec::<Option<ReferenceBindingId>>::new();
-    let mut pairs = vec![pair];
+    let live = context.bool_type().const_all_ones();
+    let mut pairs = vec![IndexedTreeRecord { pair, live }];
     for node in &shape.nodes {
         let parent = match node.parent {
             Some(slot) => parents.get(slot).and_then(Option::as_ref).ok_or("indexed result lost ancestor")?,
@@ -1312,10 +1331,18 @@ pub(super) fn move_indexed_tree_out<'ctx>(
         };
         let child = frame.children.get_mut(parent).and_then(|rows| rows.remove(&(node.row.clone(), node.field.clone())))
             .ok_or("indexed result omitted a live child")?;
-        if node.presence != IndexedChildPresence::Live || !child.matches(state.target_layout, &node.element) {
+        if !child.matches(state.target_layout, &node.element) {
             return Err("indexed result did not preserve the original child".into());
         }
-        pairs.push(child.current(context, state)?);
+        let present = match node.presence {
+            IndexedChildPresence::Live => live,
+            IndexedChildPresence::Conditional => {
+                let flag = child.flag.ok_or("indexed tree conditional child lacks its original live state")?;
+                state.builder.build_load(context.bool_type(), flag, "tree_child_present").map_err(builder_error)?.into_int_value()
+            }
+            IndexedChildPresence::Released => return Err("indexed tree result includes a retired child".into()),
+        };
+        pairs.push(IndexedTreeRecord { pair: child.current(context, state)?, live: present });
         parents.push(child.subtree);
     }
     for owner in std::iter::once(&root).chain(parents.iter().filter_map(Option::as_ref)) {

@@ -2607,7 +2607,7 @@ fn store_binding_outputs<'ctx, 'module>(
         };
         return store_runtime_allocation(context, state, binding, receiver, element, length, RuntimeArrayConstructionKind::Ordinary, |_, _| Ok(()));
     }
-    if projected_owner::bind_tree_input(state, binding, &value)? { return Ok(()); }
+    if projected_owner::bind_tree_input(context, state, binding, &value)? { return Ok(()); }
     if aggregate_transfer::store_received_binding(context, state, binding, &value)? {
         return Ok(());
     }

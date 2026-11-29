@@ -681,6 +681,7 @@ impl<'a> ProjectedExtents<'a> {
     ) -> Option<ClosedProjectedOwner> {
         use CfgPointKind as K;
         let mut received_trees = BTreeMap::new();
+        let mut conditional_children = BTreeMap::new();
         let mut indexed_plain_releases = BTreeMap::new();
         let mut call_points = BTreeSet::new();
         let mut by_owner = BTreeMap::new();
@@ -689,8 +690,7 @@ impl<'a> ProjectedExtents<'a> {
             let shape = *selected.get(&occurrence.0)?;
             if self.cfg.primary_call_point(*occurrence) != Some(*call)
                 || !matches!(ty, ScalarType::RuntimeArray { element, .. } if element.as_ref() == &shape.root_element)
-                || shape.nodes.iter().any(|node| node.presence != IndexedChildPresence::Live
-                    || !matches!(node.row, IndexedOwnerRow::Literal(_)))
+                || shape.nodes.iter().any(|node| !matches!(node.row, IndexedOwnerRow::Literal(_)))
             { return None; }
             let at = self.cfg.points.get(call.0)?;
             let [bind] = at.successors.as_slice() else { return None; };
@@ -698,15 +698,23 @@ impl<'a> ProjectedExtents<'a> {
                 || self.initialized.get(bind).copied().flatten() != Some(*call)
                 || !call_points.insert(*call) || by_owner.insert(owner, occurrence.0).is_some()
             { return None; }
+            let input = super::projected_tree::IndexedTreeInput { owner: owner.clone(), call: *call, shape: shape.clone() };
             let mut paths = BTreeMap::new();
             for (slot, node) in shape.nodes.iter().enumerate() {
-                if paths.insert((node.parent, &node.row, &node.field), (slot, &node.element)).is_some() { return None; }
+                let parent = match node.parent {
+                    Some(parent) if parent < slot => input.subtree_identity(parent)?,
+                    Some(_) => return None,
+                    None => owner.clone(),
+                };
+                if node.presence == IndexedChildPresence::Conditional {
+                    let key = (parent, node.row.clone(), node.field.clone());
+                    if conditional_children.insert(key, node.presence).is_some() { return None; }
+                }
+                if paths.insert((node.parent, &node.row, &node.field), (slot, node)).is_some() { return None; }
             }
             routes.insert(occurrence.0, paths);
             indexed_plain_releases.insert(owner.clone(), shape.root_element.clone());
-            received_trees.insert(occurrence.0, super::projected_tree::IndexedTreeInput {
-                owner: owner.clone(), call: *call, shape: shape.clone(),
-            });
+            received_trees.insert(occurrence.0, input);
         }
         if received_trees.is_empty() || received_trees.len() != selected.len() { return None; }
         let loans = self.indexed_loans(&BTreeSet::new(), &HashMap::new())?;
@@ -715,11 +723,12 @@ impl<'a> ProjectedExtents<'a> {
             let paths = routes.get(by_owner.get(&loan.owner)?)?;
             let mut parent = None;
             for step in &loan.prefix {
-                let &(slot, element) = paths.get(&(parent, &step.row, &step.field))?;
-                if element != &step.element { return None; }
+                let &(slot, node) = paths.get(&(parent, &step.row, &step.field))?;
+                if node.element != step.element || node.presence != IndexedChildPresence::Live { return None; }
                 parent = Some(slot);
             }
-            if paths.get(&(parent, &loan.row, &loan.field))?.1 != &loan.element { return None; }
+            let (_, node) = paths.get(&(parent, &loan.row, &loan.field))?;
+            if node.element != loan.element || node.presence != IndexedChildPresence::Live { return None; }
         }
         let read_points: BTreeSet<_> = loans.reads.values().map(|read| read.point).collect();
         if self.cfg.points.iter().any(|point| match &point.kind {
@@ -738,7 +747,7 @@ impl<'a> ProjectedExtents<'a> {
         let leaving = self.facts.scope_exit_bindings.as_ref()?;
         if by_owner.keys().any(|owner| !leaving.values().any(|bindings| bindings.contains(*owner))) { return None; }
         Some(ClosedProjectedOwner {
-            received_trees, indexed_plain_releases, indexed_borrows: loans.borrows, indexed_accesses: loans.reads,
+            received_trees, conditional_children, indexed_plain_releases, indexed_borrows: loans.borrows, indexed_accesses: loans.reads,
             ..Default::default()
         })
     }
