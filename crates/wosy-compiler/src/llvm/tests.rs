@@ -22117,7 +22117,7 @@ define void @wosy_two_ordinary_births(i64 %responsive, i64 %left, i64 %right, i6
 }
 
 #[test]
-fn projected_owner_generic_whole_copy_replacement_keeps_nominal_row() {
+fn projected_owner_generic_whole_row_replacement_keeps_nominal_layout_and_move() {
     let text = "%%start
 struct copy WideCell { u8 tag; u64 value; }
 struct copy ShortCell { u16 tag; u16 value; }
@@ -22144,10 +22144,13 @@ short(7,5);
 %%end";
     let writer = "generic T;\nunit(*!(T[]),u64,T) write = fn(view,index,value) { (*view)[index] = value; };";
     let library = format!("%%start\n{writer}\n%%end");
-    for (cross_module, authored) in [
-        (false, text.to_owned()),
-        (true, text.replace(writer, "peer = namespace package \"peer.w\";")
-            .replace("write<", "peer.write<")),
+    let foreign = text.replace(writer, "peer = namespace package \"peer.w\";")
+        .replace("write<", "peer.write<");
+    for (cross_module, move_row, authored) in [
+        (false, false, text.to_owned()),
+        (true, false, foreign.clone()),
+        (false, true, text.replace("struct copy ShortCell", "struct ShortCell")),
+        (true, true, foreign.replace("struct copy ShortCell", "struct ShortCell")),
     ] {
         for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
             let source = SourceIdentity::new("project".into(), "package".into(), "src/projected-whole-copy.w".into(), "r1".into());
@@ -22184,7 +22187,9 @@ short(7,5);
             let concrete = if cross_module { "peer.write<WideCell>" } else { "write<WideCell>" };
             for invalid in [
                 text.replace("write<WideCell>(&!live.storage", "write<ShortCell>(&!live.storage"),
-                text.replace("struct copy ShortCell", "struct ShortCell"),
+                text.replace("struct copy ShortCell", "struct ShortCell")
+                    .replace("write<ShortCell>(&!live.storage,index,sample);",
+                        "write<ShortCell>(&!live.storage,index,sample); sample.tag;"),
                 text.replace(&format!("{concrete}(&!live.storage,index,sample);"),
                     &format!("{concrete}(&!old.storage,index,sample); {concrete}(&!live.storage,index,sample);")),
             ] {
@@ -22210,7 +22215,12 @@ short:
     ret void
 }}
 "#);
-                let scenario = if cross_module { "projected-whole-copy-foreign" } else { "projected-whole-copy" };
+                let scenario = match (cross_module, move_row) {
+                    (false, false) => "projected-whole-copy",
+                    (true, false) => "projected-whole-copy-foreign",
+                    (false, true) => "projected-whole-move",
+                    (true, true) => "projected-whole-move-foreign",
+                };
                 write_projected_owner_qualification(out, target, scenario, &ir, &adapter);
             }
         }

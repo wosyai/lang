@@ -427,10 +427,10 @@ pub(super) fn place_pointer<'ctx, 'module>(
                         && aggregate.plan().private_runtime_copy_writes.is_empty()
                         && aggregate.plan().private_runtime_copy_borrows.is_empty()
                         && !nodes.place_ordinal(place).is_some_and(|ordinal|
-                            aggregate.plan().private_runtime_whole_copy_writes.contains(&ordinal))) {
-                        return Err("private runtime Copy index lacks its signed store or field plan".into());
+                            aggregate.plan().private_runtime_whole_row_writes.contains(&ordinal))) {
+                        return Err("private runtime row index lacks its signed store or field plan".into());
                     }
-                    private_runtime_copy_row(state, id)?;
+                    private_runtime_row_geometry(state, id)?;
                 } else if signed_runtime_scalar_element(element).is_none() {
                     return Err("private runtime index changed its prepared scalar element".into());
                 }
@@ -686,7 +686,7 @@ fn require_runtime_field_extent(
         if !exact || &field.structure != id || nodes.checked_expression_type(index) != Some(&ScalarType::U64)
             || !matches!(nodes.checked_place_type(base), Some(ScalarType::Struct(actual)) if actual == id)
         { return Err("runtime Copy field changed its private formal projection".into()); }
-        private_runtime_copy_row(state, id)?;
+        private_runtime_row_geometry(state, id)?;
         return require_runtime_copy_field_geometry(state, field);
     }
     let ScalarPlace::Name { name, .. } = owner.as_ref() else { return Ok(()); };
@@ -717,11 +717,11 @@ fn require_runtime_field_extent(
     require_runtime_copy_field_geometry(state, field)
 }
 
-pub(super) fn private_runtime_copy_row(state: &EmitState<'_, '_>, id: &crate::ScalarStructId) -> Result<(), String> {
-    let row = state.layouts.aggregate(id).ok_or("private runtime Copy array lacks its registered row")?;
+pub(super) fn private_runtime_row_geometry(state: &EmitState<'_, '_>, id: &crate::ScalarStructId) -> Result<(), String> {
+    let row = state.layouts.aggregate(id).ok_or("private runtime array lacks its registered row")?;
     if row.target != state.target_layout
         || row.layout.as_ref().is_none_or(|layout| layout.size == 0 || u32::try_from(layout.size).is_err())
-    { return Err("private runtime Copy array lost its exact signed row geometry".into()); }
+    { return Err("private runtime array lost its exact signed row geometry".into()); }
     Ok(())
 }
 

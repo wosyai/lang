@@ -549,7 +549,7 @@ impl<'a> ScalarInferenceBuilder<'a> {
                     ScalarType::Callable { parameters, outputs }
                         if super::reference::aggregate::projected_generic_writer_candidate(function)
                             || super::private_runtime_write_signature(parameters, &outputs.outputs)
-                            || super::private_runtime_whole_copy_signature(parameters, &outputs.outputs)
+                            || super::private_runtime_whole_row_signature(parameters, &outputs.outputs)
                             || (!function.body.unsafe_context && super::private_runtime_copy_write_signature(parameters, &outputs.outputs)) =>
                             function.parameters.first().cloned(),
                     _ => None,

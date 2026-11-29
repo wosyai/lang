@@ -471,7 +471,7 @@ pub(super) fn emit_private_runtime_access_call<'ctx>(
             || !matches!(nodes.checked_place_type(place), Some(ScalarType::RuntimeArray { element: actual, .. }) if actual == element))
         { return Err("private runtime Copy field lost its signed original layout".into()); }
         if let ScalarType::Struct(id) = element.as_ref() {
-            memory::private_runtime_copy_row(state, id)?;
+            memory::private_runtime_row_geometry(state, id)?;
         }
         let pointer = memory::place_pointer(context, state, place, project)?;
         let direct = state.local_runtime_extents.get(&pointer).copied();
@@ -522,7 +522,7 @@ pub(super) fn emit_private_runtime_access_call<'ctx>(
         } else if mutable && crate::scalar::exclusive_runtime_relay_signature(parameters, &outputs.outputs) {
             function_type == private_runtime_relay_type(context, state.target_layout, signature)?
         } else if mutable && (crate::scalar::private_runtime_write_signature(parameters, &outputs.outputs)
-            || (site.projected && crate::scalar::private_runtime_whole_copy_signature(parameters, &outputs.outputs))
+            || (site.projected && crate::scalar::private_runtime_whole_row_signature(parameters, &outputs.outputs))
             || crate::scalar::private_runtime_copy_write_signature(parameters, &outputs.outputs)) {
             function_type.get_param_types().as_slice()
                 == [descriptor.into(), context.i64_type().into(), basic_type(context, &parameters[2], state.target_layout)?.into()]
@@ -929,10 +929,10 @@ pub(super) fn definition_type<'ctx>(
             ], false));
         }
         let copy_write = crate::scalar::private_runtime_copy_write_signature(parameters, &outputs.outputs);
-        let whole_copy = crate::scalar::private_runtime_whole_copy_signature(parameters, &outputs.outputs);
+        let whole_copy = crate::scalar::private_runtime_whole_row_signature(parameters, &outputs.outputs);
         if (crate::scalar::private_runtime_write_signature(parameters, &outputs.outputs) || copy_write || whole_copy)
             && plan.is_some_and(|body| (!copy_write || (!body.private_runtime_copy_writes.is_empty() && !body.private_runtime_portable_formal))
-                && (!whole_copy || (body.private_runtime_whole_copy_writes == body.private_runtime_writes
+                && (!whole_copy || (body.private_runtime_whole_row_writes == body.private_runtime_writes
                     && !body.private_runtime_portable_formal))
                 && !body.private_runtime_writes.is_empty()
                 && body.private_runtime_reads.is_empty() && body.private_runtime_read_forward.is_none())

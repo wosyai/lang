@@ -5229,7 +5229,7 @@ fn retain_assignment_destination<'ctx>(
         place @ crate::ScalarPlace::Index { .. } if matches!(ty, ScalarType::Struct(_))
             && state.body_call_nodes.is_some_and(|nodes| nodes.checked_place_type(place) == Some(ty)
                 && nodes.place_ordinal(place).is_some_and(|ordinal| state.aggregate.as_ref().is_some_and(
-                    |aggregate| aggregate.plan().private_runtime_whole_copy_writes.contains(&ordinal)))) =>
+                    |aggregate| aggregate.plan().private_runtime_whole_row_writes.contains(&ordinal)))) =>
         {
             Ok(AssignmentDestination::Existing(place_pointer(context, state, place, project)?))
         }

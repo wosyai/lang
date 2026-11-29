@@ -61,7 +61,7 @@ impl<'ctx> ProjectedPairSlot<'ctx> {
         element: &ScalarType,
     ) -> Result<Self, String> {
         if let ScalarType::Struct(id) = element {
-            memory::private_runtime_copy_row(state, id)?;
+            memory::private_runtime_row_geometry(state, id)?;
         }
         let domain = memory::SignedRuntimeAddressDomain::for_construction(layout, element)?;
         if !domain.matches_consumer(layout, element) {

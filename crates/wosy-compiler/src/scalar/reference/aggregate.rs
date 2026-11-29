@@ -3555,7 +3555,7 @@ pub(crate) struct ClosedBody {
     pub(crate) private_runtime_exclusive_relay: bool,
     pub(crate) private_runtime_reads: HashSet<usize>,
     pub(crate) private_runtime_copy_fields: HashMap<usize, (usize, ScalarStructFieldId)>,
-    pub(crate) private_runtime_whole_copy_writes: HashSet<usize>,
+    pub(crate) private_runtime_whole_row_writes: HashSet<usize>,
     pub(crate) private_runtime_copy_writes: HashMap<usize, (usize, ScalarStructFieldId)>,
     pub(crate) private_runtime_copy_child_store: bool,
     pub(crate) private_runtime_copy_borrows: HashMap<usize, (usize, ScalarStructFieldId)>,
@@ -5667,7 +5667,7 @@ fn ordinary_snapshot_binding_sites(
     pairs
 }
 
-pub(in crate::scalar) fn ordinary_snapshot_copy<'a>(
+fn ordinary_snapshot_copy<'a>(
     ty: &ScalarType,
     lookup: &dyn Fn(&ScalarStructId) -> Option<&'a ScalarStruct>,
     copy: &mut HashMap<ScalarStructId, bool>,
@@ -5681,6 +5681,24 @@ pub(in crate::scalar) fn ordinary_snapshot_copy<'a>(
     let proof = definition.fields.iter().all(|field| ordinary_snapshot_copy(&field.ty, lookup, copy));
     copy.insert(id.clone(), proof);
     proof
+}
+
+/// Byte-stored nominal rows may impose linear value moves without
+/// containing any nested allocation, reference, raw pointer or destructor.
+pub(in crate::scalar) fn ordinary_inline_row<'a>(
+    ty: &ScalarType, lookup: &dyn Fn(&ScalarStructId) -> Option<&'a ScalarStruct>,
+) -> bool {
+    let mut todo = vec![ty];
+    let mut seen = BTreeSet::new();
+    while let Some(ty) = todo.pop() {
+        if ordinary_value(ty) { continue; }
+        let ScalarType::Struct(id) = ty else { return false; };
+        if !seen.insert(id) { continue; }
+        let Some(row) = lookup(id) else { return false; };
+        if !matches!(row.copy_policy, CopyPolicy::Copy | CopyPolicy::Move) { return false; }
+        todo.extend(row.fields.iter().map(|field| &field.ty));
+    }
+    true
 }
 
 fn ordinary_snapshot_constructor<'a>(
@@ -10708,7 +10726,7 @@ pub(crate) fn private_runtime_write_signature(parameters: &[ScalarType], outputs
         && (outputs.is_empty() || matches!(outputs, [output] if output.ty == ScalarType::Unit))
 }
 
-pub(crate) fn private_runtime_whole_copy_signature(parameters: &[ScalarType], outputs: &[ScalarOutput]) -> bool {
+pub(crate) fn private_runtime_whole_row_signature(parameters: &[ScalarType], outputs: &[ScalarOutput]) -> bool {
     matches!(parameters, [ScalarType::CheckedReference {
         mutability: ScalarReferenceMutability::Mutable, inner,
     }, ScalarType::U64, ScalarType::Struct(value)] if matches!(inner.as_ref(),
@@ -11436,7 +11454,7 @@ fn exact_exclusive_runtime_relay(
 }
 
 impl ProjectReferenceResults {
-    pub(in crate::scalar) fn concrete_runtime_writer_plan(&self, function: &ScalarFunction) -> Option<ClosedBody> {
+    pub(in crate::scalar) fn concrete_runtime_writer_plan(&self, function: &ScalarFunction, row_policy: Option<CopyPolicy>) -> Option<ClosedBody> {
         if !self.errors().is_empty() { return None; }
         let result = self.function_result(0, 0, None)?;
         if let [site] = result.proof_points.private_runtime_formal_copy_borrows.as_slice() {
@@ -11456,6 +11474,25 @@ impl ProjectReferenceResults {
             let CfgPointKind::Read { binding } = &result.cfg.points.get(pointer_point.0)?.kind else { return None; };
             Some(binding.declaration_span)
         })?;
+        let whole_rows = &result.proof_points.private_runtime_formal_whole_row_stores;
+        if !whole_rows.is_empty() {
+            let ScalarType::Callable { parameters, .. } = &function.signature else { return None; };
+            let [_, _, parameter] = parameters.as_slice() else { return None; };
+            let [_, _, formal_value] = function.parameter_spans.as_slice() else { return None; };
+            let owning = match row_policy { Some(CopyPolicy::Move) => true, Some(CopyPolicy::Copy) => false, _ => return None };
+            for &id in whole_rows {
+                let store = result.cfg.points.get(id.0)?;
+                let CfgPointKind::AssignThrough { rhs_point, pointer_point, .. } = &store.kind else { return None; };
+                let rhs = result.cfg.points.get(rhs_point.0)?;
+                let CfgPointKind::Read { binding } = &rhs.kind else { return None; };
+                let [next] = rhs.successors.as_slice() else { return None; };
+                let next = result.cfg.points.get(next.0)?;
+                if binding.declaration_span != *formal_value || rhs.scope != store.scope
+                    || owning != exact_call_argument_move(rhs, next, binding, parameter)
+                    || next.id > *pointer_point
+                { return None; }
+            }
+        }
         let copy_stores = &result.proof_points.private_runtime_formal_copy_stores;
         let allowed = stores.keys().map(|&site| exclusive_runtime_store_origin(
             &result.cfg, site, formal, copy_stores.get(&site).map(|(_, field)| field),
@@ -11468,7 +11505,7 @@ impl ProjectReferenceResults {
             _ => false,
         }) { return None; }
         Some(ClosedBody { private_runtime_access_formal: Some(formal),
-            private_runtime_whole_copy_writes: result.proof_points.private_runtime_formal_whole_copy_stores.iter()
+            private_runtime_whole_row_writes: result.proof_points.private_runtime_formal_whole_row_stores.iter()
                 .map(|site| stores[site].0).collect(),
             private_runtime_writes: stores.values().map(|occurrence| occurrence.0).collect(),
             private_runtime_copy_writes: copy_stores.iter().map(|(point, (leaf, field))|
@@ -11702,8 +11739,15 @@ impl ProjectReferenceResults {
                 let mutable = child_store || exclusive_relay || matches!(routes[&target], PrivateRuntimeAccessRoute::Write(_));
                 let child_return = matches!(routes[&target], PrivateRuntimeAccessRoute::Borrow(_))
                     && private_runtime_copy_return_signature(&signature.parameters, &signature.outputs.outputs);
-                let whole_copy = generic_access && private_runtime_whole_copy_signature(&signature.parameters, &signature.outputs.outputs);
-                let copy_fields = whole_copy || private_runtime_copy_read_signature(&signature.parameters, &signature.outputs.outputs)
+                let whole_row = generic_access && private_runtime_whole_row_signature(&signature.parameters, &signature.outputs.outputs);
+                let row_policy = if whole_row {
+                    let ScalarType::Struct(id) = signature.parameters.get(2)? else { return None; };
+                    let lookup = |id: &ScalarStructId| project.modules.iter().find(|module| module.source == id.source)?
+                        .structs.iter().find(|row| row.id == *id);
+                    if !ordinary_inline_row(signature.parameters.get(2)?, &lookup) { return None; }
+                    Some(lookup(id)?.copy_policy)
+                } else { None };
+                let copy_fields = whole_row || private_runtime_copy_read_signature(&signature.parameters, &signature.outputs.outputs)
                     || private_runtime_copy_write_signature(&signature.parameters, &signature.outputs.outputs)
                     || child_store || child_return;
                 // Ordinary callees retain their same-source field seal.
@@ -11719,7 +11763,7 @@ impl ProjectReferenceResults {
                     exclusive_runtime_relay_signature(&signature.parameters, &signature.outputs.outputs)
                 } else if mutable {
                     private_runtime_write_signature(&signature.parameters, &signature.outputs.outputs)
-                        || whole_copy || private_runtime_copy_write_signature(&signature.parameters, &signature.outputs.outputs)
+                        || whole_row || private_runtime_copy_write_signature(&signature.parameters, &signature.outputs.outputs)
                 } else {
                     private_runtime_read_signature(&signature.parameters, &signature.outputs.outputs)
                         || private_runtime_copy_read_signature(&signature.parameters, &signature.outputs.outputs)
@@ -11748,21 +11792,24 @@ impl ProjectReferenceResults {
                         let plain = exact_call_argument_head(sites, ordinal, slot, parameter, point, call_site.scope)?;
                         let next = argument_points.get(slot + 1).copied().unwrap_or(call);
                         if !exact_pure_call_companion(&point.kind, plain)
-                            || (whole_copy && slot == 2 && !matches!(plain, Some(PlainNameIdentity::Lexical(_))))
+                            || (whole_row && slot == 2 && !matches!(plain, Some(PlainNameIdentity::Lexical(_))))
                         { return None; }
+                        let owning_row = slot == 2 && row_policy == Some(CopyPolicy::Move);
                         if point.successors.as_slice() != [next] {
-                            // A scalar enum actual can consume its own exact
-                            // lexical binding between the read and next actual.
+                            // A scalar enum or storage-only nominal Move
+                            // value can consume its own exact lexical slot.
                             let Some(PlainNameIdentity::Lexical(holder)) = plain else { return None; };
                             let [moved] = point.successors.as_slice() else { return None; };
                             let moved = cfg.points.get(moved.0)?;
                             let read = cfg.points.get(argument.0)?;
-                            if !matches!(parameter, ScalarType::Enum(_)) || !exclusive_relay
+                            if !(owning_row || (matches!(parameter, ScalarType::Enum(_)) && exclusive_relay))
                                 || !exact_call_argument_move(read, moved, holder, parameter)
                                 || moved.successors.as_slice() != [next]
                                 || [read, moved].into_iter().any(|point|
                                     point.possible_origins.as_ref().is_some_and(|origins| !origins.is_empty()))
                             { return None; }
+                        } else if owning_row {
+                            return None;
                         }
                     }
                 }

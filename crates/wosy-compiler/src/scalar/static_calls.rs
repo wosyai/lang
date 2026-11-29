@@ -703,7 +703,7 @@ impl<'a> ScalarBuildValidation<'a> {
         let ScalarType::Callable { parameters, outputs } = &function.signature else { return Err(error()); };
         if !reference::aggregate::private_runtime_write_signature(parameters, &outputs.outputs)
             && !reference::aggregate::private_runtime_copy_write_signature(parameters, &outputs.outputs)
-            && !reference::aggregate::private_runtime_whole_copy_signature(parameters, &outputs.outputs)
+            && !reference::aggregate::private_runtime_whole_row_signature(parameters, &outputs.outputs)
             && !reference::aggregate::private_runtime_copy_return_signature(parameters, &outputs.outputs) {
             return Err(error());
         }
@@ -765,7 +765,18 @@ impl<'a> ScalarBuildValidation<'a> {
             reference::ReferenceCapture { call_points: true, private_runtime_reads: true, projected_owners: false },
         );
         let ScalarItem::Function(function) = &prepared.project.modules[0].items[0] else { return Err(error()); };
-        let plan = results.concrete_runtime_writer_plan(function).ok_or_else(error)?;
+        let row_policy = match &function.signature {
+            ScalarType::Callable { parameters, outputs }
+                if reference::aggregate::private_runtime_whole_row_signature(parameters, &outputs.outputs) =>
+            {
+                let Some(ScalarType::Struct(id)) = parameters.get(2) else { return Err(error()); };
+                Some(prepared.project.modules.iter().find(|module| module.source == id.source)
+                    .and_then(|module| module.structs.iter().find(|row| row.id == *id))
+                    .ok_or_else(error)?.copy_policy)
+            }
+            _ => None,
+        };
+        let plan = results.concrete_runtime_writer_plan(function, row_policy).ok_or_else(error)?;
         Ok(ConcreteRuntimeWriter { prepared, results, plan })
     }
 
@@ -854,13 +865,12 @@ pub(super) fn projected_fields(
         .structs.iter().find(|structure| structure.id == id.structure)?;
     if structure.fields.get(id.index)?.id != *id { return None; }
     let mut lanes = BTreeMap::new();
-    let mut copy = HashMap::new();
     let lookup = |id: &ScalarStructId| project.modules.iter()
         .find(|module| module.source == id.source)?
         .structs.iter().find(|structure| structure.id == *id);
     for field in &structure.fields {
         if let ScalarType::RuntimeArray { element, .. } = &field.ty {
-            if !reference::aggregate::ordinary_snapshot_copy(element, &lookup, &mut copy)
+            if !reference::aggregate::ordinary_inline_row(element, &lookup)
                 || lanes.insert(field.id.clone(), element.as_ref().clone()).is_some()
             { return None; }
         } else if !reference::aggregate::ordinary_value(&field.ty) {

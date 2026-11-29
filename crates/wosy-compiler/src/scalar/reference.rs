@@ -5438,11 +5438,10 @@ impl<'a> ReferenceFlowBuilder<'a> {
         let ScalarType::CheckedReference { mutability: ScalarReferenceMutability::Mutable, inner } = &formal.ty
             else { return None; };
         let ScalarType::RuntimeArray { element, .. } = inner.as_ref() else { return None; };
-        let whole_copy = field.is_none() && matches!(value_type, ScalarType::Struct(_))
+        let whole_row = field.is_none() && matches!(value_type, ScalarType::Struct(_))
             && &value.ty == value_type && element.as_ref() == value_type
-            && aggregate::ordinary_snapshot_copy(value_type,
-                &|id| self.structs.iter().find(|row| row.id == *id), &mut HashMap::new());
-        if !aggregate::ordinary_value(value_type) && !whole_copy && !matches!(value_type, ScalarType::Named { name, .. }
+            && aggregate::ordinary_inline_row(value_type, &|id| self.structs.iter().find(|row| row.id == *id));
+        if !aggregate::ordinary_value(value_type) && !whole_row && !matches!(value_type, ScalarType::Named { name, .. }
             if field.is_none() && self.generic_parameters.contains(name) && scalar_type_equal(&value.ty, value_type))
         { return None; }
         if let Some(field) = field {
@@ -6556,7 +6555,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
         if binding.is_allocation && self.capture_call_points && self.capture_projected_owners
             && !block.unsafe_context && self.generic_parameters.is_empty()
             && matches!(&receiver.ty, ScalarType::RuntimeArray { element, .. } if
-                aggregate::ordinary_snapshot_copy(element, &|id| self.structs.iter().find(|row| row.id == *id), &mut HashMap::new()))
+                aggregate::ordinary_inline_row(element, &|id| self.structs.iter().find(|row| row.id == *id)))
             && binding.fallible_assignment.is_none()
         {
             let eligible = (|| {
@@ -7245,7 +7244,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         if let Some(field) = field {
                             self.proof_points.private_runtime_formal_copy_stores.insert(install, (slot.destination, field));
                         } else if matches!(output_types[position], ScalarType::Struct(_)) {
-                            self.proof_points.private_runtime_formal_whole_copy_stores.insert(install);
+                            self.proof_points.private_runtime_formal_whole_row_stores.insert(install);
                         }
                     } else {
                         return Err(self.missing_context(target.target_span,

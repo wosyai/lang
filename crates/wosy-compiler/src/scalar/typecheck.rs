@@ -5723,22 +5723,24 @@ fn writable_place_type_in_module(
         overloads,
         inference,
     );
-    if matches!(ty, ScalarType::Struct(_) | ScalarType::Array { .. })
-        && !((is_direct_fixed_array_element(place, scope)
-            || (matches!(ty, ScalarType::Struct(_))
-                && matches!(place, ScalarPlace::Index { base, .. } if
-                    inference.allows_private_runtime_write_candidate(base.as_ref()))))
-            && copy_policy_with(
-                &ty,
-                &BTreeSet::new(),
-                &mut |id| modules.iter().find(|candidate| candidate.source == &id.source)
-                    .and_then(|owner| owner.structs.iter().find(|structure| structure.id == *id))
-                    .map(|structure| structure.copy_policy),
-                &mut |id| modules.iter().find(|candidate| candidate.source == &id.source)
-                    .and_then(|owner| owner.enums.iter().find(|enumeration| enumeration.id == *id))
-                    .map(|enumeration| enumeration.copy_policy),
-            ) == Ok(CopyPolicy::Copy))
-    {
+    if matches!(ty, ScalarType::Struct(_) | ScalarType::Array { .. }) {
+        let fixed = is_direct_fixed_array_element(place, scope);
+        let nominated = matches!(ty, ScalarType::Struct(_))
+            && matches!(place, ScalarPlace::Index { base, .. } if
+                inference.allows_private_runtime_write_candidate(base.as_ref()));
+        let policy = copy_policy_with(
+            &ty,
+            &BTreeSet::new(),
+            &mut |id| modules.iter().find(|candidate| candidate.source == &id.source)
+                .and_then(|owner| owner.structs.iter().find(|structure| structure.id == *id))
+                .map(|structure| structure.copy_policy),
+            &mut |id| modules.iter().find(|candidate| candidate.source == &id.source)
+                .and_then(|owner| owner.enums.iter().find(|enumeration| enumeration.id == *id))
+                .map(|enumeration| enumeration.copy_policy),
+        );
+        if (fixed && policy == Ok(CopyPolicy::Copy))
+            || (nominated && matches!(policy, Ok(CopyPolicy::Copy | CopyPolicy::Move)))
+        { return ty; }
         diagnostics.push(module_diagnostic(
             module,
             "B0003",
