@@ -2186,6 +2186,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 let mut address = None;
                 let mut checked_release_address = None;
                 let mut indexed_release = None;
+                let mut indexed_root_release = None;
                 let mut named_release_binding = None;
                 let mut argument_points = Vec::new();
                 let signature = calls.checked_call_signatures.get(&ordinal);
@@ -2457,6 +2458,10 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                 address: address_point, release, call: ordinal,
                             });
                         }
+                        if indexed_release.is_none() {
+                            indexed_root_release = self.recognize_indexed_root_release(
+                                ordinal, address_point, release, arguments);
+                        }
                         if let Some(owner) = guarded_release {
                             self.proof_points.guarded_releases.insert(release, owner);
                         }
@@ -2709,6 +2714,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 let id = self.point_with_origins(call, span, scope, cast_origins.clone());
                 if let Some(release) = indexed_release {
                     self.proof_points.indexed_owner_releases.insert(id, release);
+                }
+                if let Some(release) = indexed_root_release {
+                    self.proof_points.indexed_owner_root_releases.insert(id, release);
                 }
                 if let Some(owner) = widened_borrow {
                     self.aggregate_result.widened_borrowed_extent_calls.push((id, ordinal, owner));
@@ -4077,6 +4085,33 @@ impl<'a> ReferenceFlowBuilder<'a> {
         self.proof_points.indexed_owner_origins.insert(origin);
         self.proof_points.indexed_owner_borrows.insert(point, receipt);
         true
+    }
+
+    fn recognize_indexed_root_release(
+        &self, call: OccurrenceOrdinal, address: CfgPointId, release: CfgPointId,
+        arguments: &[ScalarExpression],
+    ) -> Option<super::control::IndexedOwnerRootRelease> {
+        if !self.capture_call_points || !self.capture_projected_owners
+            || self.proof_points.indexed_owner_installs.is_empty() { return None; }
+        let [ScalarExpression::CheckedAddress { place: ScalarPlace::Name { .. }, mutability, .. }] = arguments
+            else { return None; };
+        let issued = self.cfg.points.get(address.0)?;
+        let CfgPointKind::Borrow { place, loan } = &issued.kind else { return None; };
+        if loan.parent.is_some() || loan.mode != *mutability || !place.projections.is_empty()
+            || !matches!(place.place, ScalarPlace::Name { .. }) || loan.origin_place != *place
+        { return None; }
+        let moves = &self.proof_points.indexed_owner_moves;
+        let original = moves.get(&place.binding).map_or(&place.binding, |receipt| &receipt.root);
+        if !self.proof_points.indexed_owner_installs.values().any(|install| install.carrier.is_none()
+            && moves.get(&install.owner).map_or(&install.owner, |receipt| &receipt.root) == original) { return None; }
+        let address_ordinal = self.expression_ordinal(OccurrenceParent::Expression(call), OccurrenceEdge::CallArgument(0));
+        let checked = self.place_ordinal(OccurrenceParent::Expression(address_ordinal), OccurrenceEdge::ExpressionPlace);
+        let ScalarType::RuntimeArray { element, .. } = self.call_sites.structure.checked_types.places.get(&checked)?
+            else { return None; };
+        let origins = issued.possible_origins.as_ref()?;
+        if origins.len() != 1 || !matches!(element.as_ref(), ScalarType::Struct(_)) { return None; }
+        Some(super::control::IndexedOwnerRootRelease { address, release, call, owner: place.binding.clone(),
+            place: checked, address_ordinal, element: element.as_ref().clone(), origin: *origins.iter().next()?, mode: *mutability })
     }
 
     fn record_indexed_owner_access(
@@ -10578,6 +10613,7 @@ struct ReferenceTransferCfg<'a> {
     guarded_runtime_moves: Option<&'a BTreeMap<CfgPointId, GuardedRuntimeMove>>,
     guarded_releases: Option<&'a BTreeMap<CfgPointId, ReferenceBindingId>>,
     indexed_release_origins: Option<BTreeMap<CfgPointId, ReferenceOriginId>>,
+    indexed_root_release_origins: Option<BTreeMap<CfgPointId, ReferenceOriginId>>,
     checked_binding_initializers: &'a [(CfgPointId, CfgPointId)],
     checked_shared_copy_installs: &'a [CfgPointId],
     resolved_checked_call_outputs: &'a [CfgPointId],
@@ -10628,6 +10664,8 @@ impl<'a> ReferenceTransferCfg<'a> {
                 proof.indexed_owner_releases.values().filter_map(|release|
                     proof.indexed_owner_borrows.get(&release.address).map(|borrow| (release.release, borrow.origin))
                 ).collect()),
+            indexed_root_release_origins: proof.filter(|proof| !proof.indexed_owner_root_releases.is_empty()).map(|proof|
+                proof.indexed_owner_root_releases.values().map(|release| (release.release, release.origin)).collect()),
             checked_binding_initializers: proof.map_or(&[], |proof| &proof.checked_binding_initializers),
             checked_shared_copy_installs: proof.map_or(&[], |proof| &proof.checked_shared_copy_installs),
             resolved_checked_call_outputs: proof.map_or(&[], |proof| &proof.resolved_checked_call_outputs),
@@ -13196,7 +13234,11 @@ fn transfer_reference_facts(
                                 require_available_fallible_read(bindings, &state, binding, point, false, &mut errors);
                             }
                         }
-                        if !guarded && !cfg.allocations.contains(binding) {
+                        let exact_indexed_root = cfg.indexed_root_release_origins.as_ref().and_then(|sites| sites.get(&id))
+                            .is_some_and(|origin| matches!(candidates.as_slice(), [candidate]
+                                if candidate.origin == *origin && candidate.place == *selection
+                                    && selection.projections.is_empty() && candidate.loan.origin_place == *selection));
+                        if !guarded && !exact_indexed_root && !cfg.allocations.contains(binding) {
                             errors.push(ReferenceAnalysisError::MissingContext {
                                 source_span: address_span.clone(),
                                 reason: ReferenceAnalysisErrorReason::MissingRequiredDereferenceOrigin,
@@ -19560,6 +19602,7 @@ fn derive_function_specialized_copy_policies<'a>(
                     guarded_runtime_moves: Some(&template_result.proof_points.guarded_runtime_moves).filter(|moves| !moves.is_empty()),
                     guarded_releases: Some(&template_result.proof_points.guarded_releases).filter(|releases| !releases.is_empty()),
                     indexed_release_origins: None,
+                    indexed_root_release_origins: None,
                     checked_binding_initializers: &template_result.proof_points.checked_binding_initializers,
                     checked_shared_copy_installs: &template_result.proof_points.checked_shared_copy_installs,
                     resolved_checked_call_outputs: &template_result.proof_points.resolved_checked_call_outputs,
@@ -20342,7 +20385,8 @@ fn build_function_reference_cfg(
         let sealed_indexed = (|| {
             if function.body.unsafe_context || !function.generic_parameters.is_empty()
                 || (builder.proof_points.indexed_owner_accesses.is_empty()
-                    && builder.proof_points.indexed_owner_releases.is_empty())
+                    && builder.proof_points.indexed_owner_releases.is_empty()
+                    && builder.proof_points.indexed_owner_root_releases.is_empty())
             { return None; }
             let mut fields = builder.proof_points.projected_array_accesses.values().map(|access| &access.field)
                 .chain(builder.proof_points.indexed_owner_installs.values().filter_map(|install|
@@ -20366,19 +20410,25 @@ fn build_function_reference_cfg(
         // that exact cross-body candidate; finalization must cover all IDs.
         let has_candidate = sealed_indexed.is_none()
             && builder.capture_private_runtime_reads && !builder.proof_points.indexed_owner_borrows.is_empty()
-            && (!builder.proof_points.indexed_owner_releases.is_empty() || !builder.proof_points.indexed_owner_accesses.is_empty())
+            && (!builder.proof_points.indexed_owner_releases.is_empty()
+                || !builder.proof_points.indexed_owner_root_releases.is_empty()
+                || !builder.proof_points.indexed_owner_accesses.is_empty())
             && builder.cfg.points.iter().any(|point| matches!(&point.kind, CfgPointKind::Call {
                 target: ResolvedCallTarget::ModuleCallable { .. }, argument_points, ..
             } if argument_points.first().is_some_and(|first|
                 builder.proof_points.indexed_owner_borrows.contains_key(first))));
         if sealed_indexed.is_none() {
-            for release in builder.proof_points.indexed_owner_releases.values() {
+            let mut releases: Vec<_> = builder.proof_points.indexed_owner_releases.values().map(|release| (release.release, false))
+                .chain(builder.proof_points.indexed_owner_root_releases.values().map(|release| (release.release, true))).collect();
+            releases.sort_unstable();
+            for (point, whole) in releases {
                 if has_candidate {
-                    builder.proof_points.deferred_indexed_owner_releases.push(release.release);
+                    builder.proof_points.deferred_indexed_owner_releases.push((point, whole));
                 } else {
                     errors.push(ReferenceAnalysisError::MissingContext {
-                        source_span: builder.cfg.points[release.release.0].source_span.clone(),
-                        reason: ReferenceAnalysisErrorReason::UnprovedIndexedChildRelease,
+                        source_span: builder.cfg.points[point.0].source_span.clone(),
+                        reason: if whole { ReferenceAnalysisErrorReason::UnprovedIndexedRootRelease }
+                            else { ReferenceAnalysisErrorReason::UnprovedIndexedChildRelease },
                     });
                 }
             }

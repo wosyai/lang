@@ -72,7 +72,8 @@ pub(crate) struct CallablePointFacts {
     pub(super) detached_projected_arrays: HashMap<super::ReferenceBindingId, (super::ReferenceBindingId, ScalarStructFieldId)>,
     pub(super) projected_array_accesses: HashMap<super::CfgPointId, ProjectedArrayAccess>,
     pub(super) indexed_owner_releases: HashMap<super::CfgPointId, IndexedOwnerRelease>,
-    pub(super) deferred_indexed_owner_releases: Vec<super::CfgPointId>,
+    pub(super) indexed_owner_root_releases: HashMap<super::CfgPointId, IndexedOwnerRootRelease>,
+    pub(super) deferred_indexed_owner_releases: Vec<(super::CfgPointId, bool)>,
     pub(super) deferred_indexed_owner_accesses: Vec<super::CfgPointId>,
     pub(super) indexed_owner_accesses: HashMap<super::CfgPointId, IndexedOwnerAccess>,
     pub(super) indexed_owner_origins: HashSet<super::ReferenceOriginId>,
@@ -309,6 +310,18 @@ pub(super) struct IndexedOwnerMove {
     pub(super) moved: super::CfgPointId,
     pub(super) rhs: OccurrenceOrdinal,
     pub(super) element: ScalarType,
+}
+
+pub(super) struct IndexedOwnerRootRelease {
+    pub(super) address: super::CfgPointId,
+    pub(super) release: super::CfgPointId,
+    pub(super) call: OccurrenceOrdinal,
+    pub(super) owner: super::ReferenceBindingId,
+    pub(super) place: OccurrenceOrdinal,
+    pub(super) address_ordinal: OccurrenceOrdinal,
+    pub(super) element: ScalarType,
+    pub(super) origin: super::ReferenceOriginId,
+    pub(super) mode: super::ScalarReferenceMutability,
 }
 
 pub(super) struct IndexedOwnerRelease {

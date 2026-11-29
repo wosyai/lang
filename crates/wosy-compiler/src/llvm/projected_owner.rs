@@ -205,6 +205,7 @@ pub(super) struct ProjectedOwnerEmitter<'ctx> {
     fields: BTreeMap<(ReferenceBindingId, ScalarStructFieldId), ProjectedPairSlot<'ctx>>,
     bindings: BTreeSet<(usize, usize, usize)>,
     indexed_releases: BTreeSet<usize>,
+    indexed_root_releases: BTreeSet<usize>,
     indexed_accesses: BTreeSet<usize>,
     indexed_borrows: BTreeSet<usize>,
     indexed_installs: BTreeSet<usize>,
@@ -222,7 +223,7 @@ impl<'ctx> ProjectedOwnerEmitter<'ctx> {
             Some((*rhs, (field.clone(), source.clone())))
         }).collect();
         Self { plan, branch_child_slots: BTreeMap::new(), literal_members, generated: BTreeMap::new(), children: BTreeMap::new(), vacant: BTreeSet::new(), fields: BTreeMap::new(), bindings: BTreeSet::new(),
-            indexed_releases: BTreeSet::new(), indexed_accesses: BTreeSet::new(), indexed_borrows: BTreeSet::new(), indexed_installs: BTreeSet::new(), replacements: BTreeSet::new(), accesses: BTreeSet::new(), borrows: BTreeSet::new(), released: false, returned: false }
+            indexed_releases: BTreeSet::new(), indexed_root_releases: BTreeSet::new(), indexed_accesses: BTreeSet::new(), indexed_borrows: BTreeSet::new(), indexed_installs: BTreeSet::new(), replacements: BTreeSet::new(), accesses: BTreeSet::new(), borrows: BTreeSet::new(), released: false, returned: false }
     }
 
     pub(super) fn finish(self) -> Result<(), String> {
@@ -231,6 +232,7 @@ impl<'ctx> ProjectedOwnerEmitter<'ctx> {
             || !self.children.is_empty() || self.branch_child_slots.len() != self.plan.branch_children.len()
             || self.indexed_installs.len() != self.plan.indexed_installs.len()
             || self.indexed_releases.len() != self.plan.indexed_releases.len()
+            || self.indexed_root_releases.len() != self.plan.indexed_root_releases.len()
             || self.indexed_accesses.len() != self.plan.indexed_accesses.len()
             || self.indexed_borrows.len() != self.plan.indexed_borrows.len()
             || self.replacements.len() != self.plan.replacements.len()
@@ -753,6 +755,46 @@ pub(super) fn install_indexed_owner<'ctx>(
     };
     if let Some(flag) = flag { set_indexed_live(context, state, flag, true)?; }
     children.insert(key, IndexedChild { storage, flag });
+    state.projected_owner = Some(frame);
+    Ok(true)
+}
+
+pub(super) fn release_indexed_root<'ctx>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, '_>, expression: &ScalarExpression,
+) -> Result<bool, String> {
+    let Some(frame) = state.projected_owner.as_ref() else { return Ok(false); };
+    let Some(nodes) = state.body_call_nodes else { return Ok(false); };
+    let Some(ordinal) = nodes.expression_ordinal(expression) else { return Ok(false); };
+    let Some(mut release) = frame.plan.indexed_root_releases.get(&ordinal).cloned() else { return Ok(false); };
+    let ScalarExpression::Call { arguments, span, .. } = expression else {
+        return Err("indexed array release lost its exact core invocation".into());
+    };
+    let [address @ ScalarExpression::CheckedAddress { place: place @ crate::ScalarPlace::Name { .. },
+        mutability, .. }] = arguments.as_slice()
+        else { return Err("indexed array release lost its exact owner".into()); };
+    if !matches!(nodes.target(expression)?, crate::scalar::ResolvedCallTarget::Core(CoreOperationId::Free))
+        || !matches!(state.invalidations.get(&(span.start, span.end)),
+            Some((CoreOperationId::Free, candidates, crate::scalar::InvalidationInputs::Free)) if candidates.len() == 1)
+        || nodes.expression_ordinal(address) != Some(release.address)
+        || nodes.place_ordinal(place) != Some(release.place) || *mutability != release.mode
+        || !matches!(nodes.named_place_root(place), Some(crate::scalar::control::NamedPlaceRootIdentity::Lexical(owner))
+            if owner == &release.owner)
+        || !matches!(nodes.checked_place_type(place), Some(ScalarType::RuntimeArray { element, .. })
+            if element.as_ref() == &release.element)
+    { return Err("indexed array release does not match its checked occurrence".into()); }
+    let mut frame = state.projected_owner.take().expect("prepared indexed array release");
+    if !frame.indexed_root_releases.insert(ordinal) { return Err("duplicate indexed array release".into()); }
+    let root = indexed_root(&frame.plan, &release.owner);
+    let children = frame.children.remove(root).ok_or("indexed array release lacks its owned child inventory")?;
+    for (key, child) in children {
+        let presence = release.children.remove(&key).ok_or("unexpected child during indexed array release")?;
+        retire_indexed_child(context, state, child, presence)?;
+    }
+    if release.children.values().any(|presence| *presence != IndexedChildPresence::Released) {
+        return Err("indexed array release lost a child that was still live".into());
+    }
+    let parent = take_generated(state, &mut frame, &release.owner, &release.element)?;
+    release_pair(context, state, parent)?;
     state.projected_owner = Some(frame);
     Ok(true)
 }

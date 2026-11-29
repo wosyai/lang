@@ -11525,11 +11525,13 @@ impl ProjectReferenceResults {
                 if body.proof_points.deferred_indexed_owner_releases.is_empty()
                     && body.proof_points.deferred_indexed_owner_accesses.is_empty() { continue; }
                 let closed = plans.projected.get(&(module, item, arm));
-                for &point in &body.proof_points.deferred_indexed_owner_releases {
-                    if !closed.is_some_and(|closed| closed.indexed_release_points.contains(&point)) {
+                for &(point, whole) in &body.proof_points.deferred_indexed_owner_releases {
+                    if !closed.is_some_and(|closed| if whole { closed.indexed_root_release_points.contains(&point) }
+                        else { closed.indexed_release_points.contains(&point) }) {
                         errors.push(ReferenceAnalysisError::MissingContext {
                             source_span: body.cfg.points[point.0].source_span.clone(),
-                            reason: ReferenceAnalysisErrorReason::UnprovedIndexedChildRelease,
+                            reason: if whole { ReferenceAnalysisErrorReason::UnprovedIndexedRootRelease }
+                                else { ReferenceAnalysisErrorReason::UnprovedIndexedChildRelease },
                         });
                     }
                 }

@@ -471,7 +471,8 @@ fn runtime_allocation_access<'ctx>(
                 }
             }
             CfgPointKind::Release { target: ReleaseTarget::Checked { .. } }
-                if projected.is_some_and(|plan| plan.indexed_release_points.contains(&point.id)) =>
+                if projected.is_some_and(|plan| plan.indexed_release_points.contains(&point.id)
+                    || plan.indexed_root_release_points.contains(&point.id)) =>
             {
                 // The paired release consumes only the nested child.
                 // Do not promote the containing allocation to a mutable
@@ -3780,7 +3781,7 @@ fn emit_project_function<'ctx, 'module>(
     let joined_assignment_owners =
         joined_assignment_owners(function.span, reference_cfg, &joined_bindings)?;
     let (mutable_runtime_allocations, indexed_runtime_allocations, runtime_borrow_index, portable_runtime_allocations) =
-        planned_runtime_access.filter(|_| projected.as_ref().is_none_or(|plan| plan.indexed_release_points.is_empty()))
+        planned_runtime_access.filter(|_| projected.as_ref().is_none_or(|plan| plan.indexed_release_points.is_empty() && plan.indexed_root_release_points.is_empty()))
             .unwrap_or_else(|| runtime_allocation_access(reference_cfg, body_call_nodes, aggregate_plan, projected.as_ref(),
             project_names.require_release_checked_access,
             portable_lexical_runtime_body(target_layout, project_names.require_release_checked_access, function, reference_cfg), false));
