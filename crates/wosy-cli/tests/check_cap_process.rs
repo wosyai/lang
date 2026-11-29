@@ -3818,3 +3818,36 @@ fn closed_pairs_allow_disjoint_original_startup_writes() {
         }
     }
 }
+
+#[test]
+fn whole_package_keeps_division_and_remainder_correlated() {
+    let source=|ty,guard,d,scale,claim|format!(r#"%%start
+        unit({ty}) verify=fn(x) {{
+            if({guard}) {{
+                {ty} q=x/{d}; {ty} r=x%{d}; {ty} v=q*{scale}+r;
+                core.require({claim},{{.stdout="";.stderr="signed radix relation";.code=89;.files=[];}});
+            }};
+        }};
+    %%end"#);
+    for target in ["native","wasm-wasip1"] {
+        let fixture=Fixture::new();
+        for flags in [&["--declared-package"][..], &["--declared-package","--all-errors"][..]] {
+            for (ty,guard,d,scale,claim) in [
+                ("u128","x<=1000000000000000000","3","3","v==x && r<3"),
+                ("i32","x>=-800 && x<=800","3","3","v==x"),
+                ("i32","x>=-800 && x<=800","-3","-3","v==x"),
+            ] {
+                fixture.package("",target,"dev","",&source(ty,guard,d,scale,claim));
+                assert_terminal(&fixture.run(flags),0,b"",b"");
+            }
+            for (ty,guard,d,scale,claim) in [
+                ("u8","x<=80","3","4","v==x"),
+                ("i32","x<=0","-1","-1","v==x"),
+                ("i32","x>=-800 && x<=800","3","3","v==x && r>=0"),
+            ] {
+                fixture.package("",target,"dev","",&source(ty,guard,d,scale,claim));
+                assert!(!fixture.run(flags).status.success(),"unproved exact correlation {target}: {guard}, {d}, {claim}");
+            }
+        }
+    }
+}

@@ -23201,6 +23201,33 @@ i32(i32) transform=fn(x) { x };
         }
     }
 
+
+    #[cfg(feature="internal-checker")]
+    #[test]
+    fn guarded_signed_radix_relations_preserve_exact_reconstruction() {
+        let id=source("src/main.w","guarded-radix-relation");
+        for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+            for (ty,guard,d,scale,claim,proved) in [
+                ("u128","x<=1000000000000000000","3","3","v==x && r<3",true),
+                ("i32","x>=-800 && x<=800","3","3","v==x",true),
+                ("i32","x>=-800 && x<=800","-3","-3","v==x",true),
+                ("u8","x<=80","3","4","v==x",false),
+                ("u8","x<=80","0","3","v==x",false),
+                ("i32","x<=0","-1","-1","v==x",false),
+                ("i32","x>=-800 && x<=800","3","3","v==x && r>=0",false),
+            ] {
+                let text=format!("%%start unit({ty}) verify=fn(x){{if({guard}){{{ty} q=x/{d};{ty} r=x%{d};{ty} v=q*{scale}+r;core.require({claim},{OUTPUT});}};}}; %%end");
+                let prepared=prepare_checker_project(vec![(declarations(&id,&text),Vec::new())],vec![id.clone()],
+                    ScalarPreparationInputs{target_layout}).unwrap();
+                let (project,calls)=prepared.parts();
+                let target=(0,project.modules[0].items.iter().position(|item|
+                    matches!(item,ScalarItem::Function(f) if f.name=="verify")).unwrap());
+                let mut envelopes=range_envelopes::PreparedEnvelopes::new(project,calls);
+                assert_eq!(envelopes.close_guarded_formals(target).is_some(),proved,"{target_layout:?}: {text}");
+            }
+        }
+    }
+
     #[cfg(feature = "internal-checker")]
     #[test]
     fn typed_same_axis_arithmetic_preserves_the_original_relation_without_expansion() {

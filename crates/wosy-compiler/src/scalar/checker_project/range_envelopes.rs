@@ -917,7 +917,7 @@ impl<'a> PreparedEnvelopes<'a> {
             self.requirement_accepts(frame,expression,Rc::clone(&inputs))
                 .or_else(||self.relational_requirement(frame,expression,&parents,&inputs))
                 .or_else(||self.same_axis_arithmetic_requirement(frame,expression,&inputs))
-                .or_else(||self.quadratic_requirement(frame,expression,&inputs))?;
+                .or_else(||self.correlated_arithmetic_requirement(frame,expression,&inputs))?;
             covered.push(b.occurrences.get(expression.0)?.span);
         }
         Some(covered)
@@ -1055,8 +1055,8 @@ impl<'a> PreparedEnvelopes<'a> {
         Some((left,right))
     }
 
-    fn typed_quadratic_expr(&mut self, frame: Frame<'a>, site: OccurrenceOrdinal, ty: &ScalarType, input: &RangeRow,
-        cache: &mut HashMap<OccurrenceOrdinal, QuadraticTerm>) -> Option<QuadraticTerm> {
+    fn typed_correlated_arithmetic(&mut self, frame: Frame<'a>, site: OccurrenceOrdinal, ty: &ScalarType, input: &RangeRow,
+        cache: &mut HashMap<OccurrenceOrdinal, GuardedIntegerTerm>) -> Option<GuardedIntegerTerm> {
         enum Task { Visit(OccurrenceOrdinal), Alias(OccurrenceOrdinal,OccurrenceOrdinal), Binary(OccurrenceOrdinal) }
         let st = &frame.body.structure;
         let whole = Envelope::whole(ty)?;
@@ -1068,33 +1068,38 @@ impl<'a> PreparedEnvelopes<'a> {
                     if st.checked_types.expressions.get(&at) != Some(ty) { return None; }
                     if let Some(axis) = frame.formal(at) {
                         if &frame.body.boundary.parameters.get(axis)?.ty != ty { return None; }
-                        (at, QuadraticTerm::formal(axis))
+                        (at, GuardedIntegerTerm::formal(axis))
                     } else if let Some(value) = st.prepared_range_literals.get(&at) {
                         if !super::super::typecheck::integer_literal_fits_type(value, ty) { return None; }
-                        (at, QuadraticTerm::literal(value.clone()))
+                        (at, GuardedIntegerTerm::literal(value.clone()))
                     } else if let Some(init) = self.snapshot_expression(frame, at, ty) {
                         pending.extend([Task::Alias(at, init), Task::Visit(init)]); continue;
                     } else {
                         let (left,op,right) = st.prepared_range_binary.get(&at)?;
-                        if !matches!(op, BinaryOperator::Add | BinaryOperator::Subtract | BinaryOperator::Multiply) { return None; }
+                        if !matches!(op, BinaryOperator::Add | BinaryOperator::Subtract | BinaryOperator::Multiply | BinaryOperator::Divide | BinaryOperator::Remainder) { return None; }
                         pending.extend([Task::Binary(at), Task::Visit(*right), Task::Visit(*left)]); continue;
                     }
                 }
                 Task::Alias(at,init) => (at, cache.get(&init)?.clone()),
                 Task::Binary(at) => {
                     let (left,op,right) = st.prepared_range_binary.get(&at)?;
-                    (at, cache.get(left)?.combine(op, cache.get(right)?)?)
+                    let lhs=cache.get(left)?;
+                    let rhs=cache.get(right)?;
+                    let term=if matches!(op,BinaryOperator::Divide|BinaryOperator::Remainder) {
+                        lhs.checked_fixed_radix(op,rhs,ty,input)?
+                    } else { lhs.combine(op,rhs)? };
+                    (at,term)
                 }
             };
             // Check every original typed operation, not just the reduced comparison.
             let bounds = term.bounds(input)?;
             if bounds.low < whole.low || bounds.high > whole.high { return None; }
-            cache.insert(at, if bounds.low == bounds.high { QuadraticTerm::literal(bounds.low) } else { term });
+            cache.insert(at, if bounds.low == bounds.high { GuardedIntegerTerm::literal(bounds.low) } else { term });
         }
         cache.get(&site).cloned()
     }
 
-    fn quadratic_requirement(&mut self, frame: Frame<'a>, site: OccurrenceOrdinal, input: &RangeRow) -> Option<()> {
+    fn correlated_arithmetic_requirement(&mut self, frame: Frame<'a>, site: OccurrenceOrdinal, input: &RangeRow) -> Option<()> {
         let body = frame.body;
         let st = &body.structure;
         let directive = st.checker_directives.get(&site)?;
@@ -1111,8 +1116,8 @@ impl<'a> PreparedEnvelopes<'a> {
             let relation = IntegerRelation::from_operator(op)?;
             let ty = st.checked_types.expressions.get(left)?;
             if !is_integer_type(ty) || st.checked_types.expressions.get(right) != Some(ty) { return None; }
-            let lhs = self.typed_quadratic_expr(frame,*left,ty,input,&mut cache)?;
-            let rhs = self.typed_quadratic_expr(frame,*right,ty,input,&mut cache)?;
+            let lhs = self.typed_correlated_arithmetic(frame,*left,ty,input,&mut cache)?;
+            let rhs = self.typed_correlated_arithmetic(frame,*right,ty,input,&mut cache)?;
             let bounds = lhs.combine(&BinaryOperator::Subtract,&rhs)?.bounds(input)?;
             if !relation.accepts_closed(&bounds.low,&bounds.high,&BigInt::default()) { return None; }
         }
@@ -1392,11 +1397,42 @@ pub(super) fn occurrence_parents(body:&FunctionCallSites) -> Option<HashMap<Occu
 }
 
 #[derive(Clone)]
-struct QuadraticTerm { axis: Option<usize>, terms: [BigInt; 3] }
+struct RadixContribution { divisor: BigInt, quotient: BigInt }
 
-impl QuadraticTerm {
-    fn literal(value: BigInt) -> Self { Self { axis: None, terms: [value, BigInt::default(), BigInt::default()] } }
-    fn formal(axis: usize) -> Self { Self { axis: Some(axis), terms: [BigInt::default(), 1u8.into(), BigInt::default()] } }
+fn exact_radix_bounds(
+    range: &Envelope, divisor: &BigInt, x: &BigInt, quotient: &BigInt, constant: &BigInt,
+) -> Option<Envelope> {
+    use num_bigint::Sign::{Minus, NoSign, Plus};
+    if divisor.sign() != Plus { return None; }
+    let first = &range.low / divisor;
+    let last = &range.high / divisor;
+    let overlap = divisor - 1u8;
+    let candidates = [&first + 1u8, &last - 1u8, first, last,
+        BigInt::from(-1i8), BigInt::default(), BigInt::from(1u8)];
+    let mut out: Option<Envelope> = None;
+    for block in candidates {
+        let center = &block * divisor;
+        let (lo, hi) = match block.sign() {
+            Minus => (&center - &overlap, center),
+            Plus => (center.clone(), &center + &overlap),
+            NoSign => (-&overlap, overlap.clone()),
+        };
+        let lo = lo.max(range.low.clone());
+        let hi = hi.min(range.high.clone());
+        if lo > hi { continue; }
+        let at = |n: &BigInt| x*n + quotient*(n/divisor) + constant;
+        let bounds = Envelope::exact(at(&lo)).hull(Envelope::exact(at(&hi)));
+        out = Some(match out.take() { Some(old) => old.hull(bounds), None => bounds });
+    }
+    out
+}
+
+#[derive(Clone)]
+struct GuardedIntegerTerm { axis: Option<usize>, terms: [BigInt; 3], radix: Option<RadixContribution> }
+
+impl GuardedIntegerTerm {
+    fn literal(value: BigInt) -> Self { Self { axis: None, terms: [value, BigInt::default(), BigInt::default()], radix:None } }
+    fn formal(axis: usize) -> Self { Self { axis: Some(axis), terms: [BigInt::default(), 1u8.into(), BigInt::default()], radix:None } }
 
     fn combine(&self, op: &BinaryOperator, rhs: &Self) -> Option<Self> {
         let axis = match (self.axis, rhs.axis) {
@@ -1404,6 +1440,12 @@ impl QuadraticTerm {
             (Some(a), _) | (_, Some(a)) => Some(a),
             _ => None,
         };
+        if matches!(op, BinaryOperator::Multiply) {
+            if let Some(k)=self.constant() { return Some(rhs.scale(k)); }
+            if let Some(k)=rhs.constant() { return Some(self.scale(k)); }
+            if self.radix.is_some() || rhs.radix.is_some() { return None; }
+        }
+        let radix = self.merge_radix(rhs,matches!(op,BinaryOperator::Subtract))?;
         let terms = match op {
             BinaryOperator::Add => std::array::from_fn(|i| &self.terms[i]+&rhs.terms[i]),
             BinaryOperator::Subtract => std::array::from_fn(|i| &self.terms[i]-&rhs.terms[i]),
@@ -1415,13 +1457,75 @@ impl QuadraticTerm {
             }
             _ => return None,
         };
-        Some(Self { axis, terms })
+        Some(Self { axis, terms, radix })
+    }
+
+    fn checked_fixed_radix(
+        &self, op: &BinaryOperator, rhs: &Self, ty: &ScalarType, input: &RangeRow,
+    ) -> Option<Self> {
+        let divisor = rhs.constant()?;
+        if divisor.bits() == 0 { return None; }
+        let operate = |n: &BigInt| super::super::checker_flow::apply_observed_integer_operator(
+            ty, op, n.clone(), divisor.clone(),
+        );
+        if let Some(value) = self.constant() { return Some(Self::literal(operate(value)?)); }
+        // Only the unchanged formal or its exact immutable alias is the radix
+        // dividend. A shifted/computed dividend requires a different relation.
+        if self.radix.is_some() || self.terms[0].bits()!=0 || self.terms[2].bits()!=0
+            || self.terms[1] != BigInt::from(1u8)
+        { return None; }
+        let axis = self.axis?;
+        let range = input.get(axis)?.as_ref()?;
+        // In either signed operation MIN/-1 is a real unavailable primitive
+        // even though the mathematical remainder would be representable.
+        operate(&range.low)?;
+        operate(&range.high)?;
+        let magnitude = if divisor.sign()==num_bigint::Sign::Minus { -divisor } else { divisor.clone() };
+        let (coefficient, quotient) = match op {
+            BinaryOperator::Divide => (BigInt::default(),
+                BigInt::from(if divisor.sign()==num_bigint::Sign::Minus { -1i8 } else { 1i8 })),
+            BinaryOperator::Remainder => (BigInt::from(1u8), -&magnitude),
+            _ => return None,
+        };
+        Some(Self { axis:Some(axis), terms:[BigInt::default(),coefficient,BigInt::default()],
+            radix:Some(RadixContribution{ divisor:magnitude, quotient }) })
+    }
+
+    fn constant(&self) -> Option<&BigInt> {
+        (self.axis.is_none() && self.radix.is_none()).then_some(&self.terms[0])
+    }
+
+    fn scale(&self, k: &BigInt) -> Self {
+        let radix = self.radix.as_ref().and_then(|existing| {
+            let quotient = &existing.quotient*k;
+            (quotient.bits()!=0).then(|| RadixContribution { divisor:existing.divisor.clone(),quotient })
+        });
+        Self { axis:self.axis, terms:std::array::from_fn(|i| &self.terms[i]*k),radix }
+    }
+
+    fn merge_radix(&self, rhs:&Self, subtract:bool) -> Option<Option<RadixContribution>> {
+        let combined = match (&self.radix,&rhs.radix) {
+            (None,None) => return Some(None),
+            (Some(l),None) => l.clone(),
+            (None,Some(r)) if subtract => RadixContribution { divisor:r.divisor.clone(),quotient:-&r.quotient },
+            (None,Some(r)) => r.clone(),
+            (Some(l),Some(r)) if l.divisor==r.divisor => RadixContribution {
+                divisor:l.divisor.clone(),
+                quotient:if subtract { &l.quotient-&r.quotient } else{ &l.quotient+&r.quotient },
+            },
+            _ => return None,
+        };
+        Some((combined.quotient.bits()!=0).then_some(combined))
     }
 
     fn bounds(&self, input: &RangeRow) -> Option<Envelope> {
         let Some(axis) = self.axis else { return Some(Envelope::exact(self.terms[0].clone())); };
         let range = input.get(axis)?.as_ref()?;
         let [c,b,a] = &self.terms;
+        if let Some(radix) = &self.radix {
+            if a.bits()!=0 { return None; }
+            return exact_radix_bounds(range,&radix.divisor,b,&radix.quotient,c);
+        }
         let at = |x: &BigInt| (a*x+b)*x+c;
         let mut bounds = Envelope::exact(at(&range.low)).hull(Envelope::exact(at(&range.high)));
         // Either endpoint or an integer neighbour of the real vertex.
