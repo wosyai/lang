@@ -860,9 +860,33 @@ impl<'a> ProjectedExtents<'a> {
         &self, ordinal: OccurrenceOrdinal, allowed: &BTreeMap<CfgPointId, usize>,
         mode: crate::scalar::ScalarReferenceMutability, allow_absence: bool,
     ) -> Option<(BTreeSet<usize>, BTreeSet<usize>, CfgPointId)> {
+        let (calls, absent, output, _) = self.checked_forward_leaves_with_caller_loans(
+            ordinal, allowed, mode, allow_absence, &[])?;
+        Some((calls, absent, output))
+    }
+
+    pub(in crate::scalar) fn checked_forward_leaves_with_caller_loans(
+        &self, ordinal: OccurrenceOrdinal, allowed: &BTreeMap<CfgPointId, usize>,
+        mode: crate::scalar::ScalarReferenceMutability, allow_absence: bool,
+        formals: &[crate::scalar::reference::ParameterSlot],
+    ) -> Option<(BTreeSet<usize>, BTreeSet<usize>, CfgPointId, BTreeSet<usize>)> {
         use CfgPointKind as K;
         let mut by_occurrence = BTreeSet::new();
         let mut absent = BTreeSet::new();
+        let mut borrowed = BTreeSet::new();
+        let mut borrowed_reads = BTreeMap::new();
+        if mode == crate::scalar::ScalarReferenceMutability::Shared {
+            let formals = formals.iter().filter_map(|row| matches!(&row.ty,
+                ScalarType::CheckedReference { mutability, .. } if *mutability == mode).then_some(row.span))
+                .collect::<HashSet<_>>();
+            if !formals.is_empty() {
+                for (&expression, &point) in &self.facts.evaluations {
+                    if matches!(&self.cfg.points.get(point.0)?.kind, K::Read { binding } if formals.contains(&binding.declaration_span)) {
+                        borrowed_reads.entry(point).and_modify(|row| *row = None).or_insert(Some(expression));
+                    }
+                }
+            }
+        }
         let output = self.authenticated_checked_return_leaves(ordinal, |_| {}, |point| {
             self.exact_checked_lexical_forward_input(point, mode)
         }, |value, origins| {
@@ -876,6 +900,21 @@ impl<'a> ProjectedExtents<'a> {
                         if *span == value.source_span.range)
                     || !absent.insert(null.0)
                 { return None; }
+                origins.insert(origin);
+                return Some(());
+            }
+            if let Some(Some(expression)) = borrowed_reads.get(&point) {
+                let K::Read { binding } = &value.kind else { return None; };
+                let possible = value.possible_origins.as_ref()?;
+                let &origin = possible.first()?;
+                let crate::scalar::ReferenceOrigin::BorrowedFrom { parameter, loan } = self.cfg.facts.get(origin.0)?
+                    else { return None; };
+                let formal = formals.get(*parameter)?;
+                if possible.len() != 1 || formal.ordinal != *parameter || formal.span != binding.declaration_span
+                    || loan.origin_place.binding != *binding || !loan.origin_place.projections.is_empty()
+                    || loan.parent.is_some() || loan.mode != mode || !absent.insert(expression.0)
+                { return None; }
+                borrowed.insert(*parameter);
                 origins.insert(origin);
                 return Some(());
             }
@@ -894,7 +933,7 @@ impl<'a> ProjectedExtents<'a> {
             }
             fresh.then_some(())
         })?;
-        (!by_occurrence.is_empty()).then_some((by_occurrence, absent, output))
+        (!by_occurrence.is_empty()).then_some((by_occurrence, absent, output, borrowed))
     }
 
     // A branch-local checked name transports only the checked address.

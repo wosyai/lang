@@ -394,10 +394,12 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
     module: &ScalarModule,
     modules: &[&ScalarModule],
 ) -> Result<EmitValue<'ctx>, String> {
+    if matches!(expression, ScalarExpression::Name { .. }) {
+        super::aggregate_transfer::publish_checked_forwarded_absence(context, state, expression)?;
+    }
     match expression {
         ScalarExpression::Name { name, .. } if name == "null" => {
             super::projected_owner::capture_indexed_null(context, state, expression)?;
-            super::aggregate_transfer::publish_checked_forwarded_absence(context, state, expression)?;
             Ok(EmitValue::Basic(pointer_integer_type(context, state.target_layout).const_zero().into()))
         }
         ScalarExpression::GeneratedArray { .. } => Err("unprepared generated fixed array".into()),

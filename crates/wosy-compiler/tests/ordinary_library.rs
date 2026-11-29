@@ -5758,6 +5758,65 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %selector) {{
 }
 
 #[test]
+fn checked_projected_mixed_return_distinguishes_caller_loan_from_fresh_allocation() {
+    let text = authored_inline_checked_table()
+        .replace("u64(u64,u64) observe = fn(count,selector)", "*u64(*u64,u64,u64) _choose = fn(input,count,selector)")
+        .replace("    *u64(u64) selected = slots[selector];\n    *u64 chosen = selected(count);\n    if (chosen == null) { 0 } else { *chosen }",
+            "    if (selector == 0) { slots[0](count) } else { input }")
+        .replace("%%end", r#"
+u64(u64,u64) observe = fn(count,selector) {
+    u64 original = 71;
+    *u64 result = _choose(&original,count,selector);
+    *result
+};
+%%end"#);
+    let null = nullable_inline_checked_table(&text).replace("    *result\n};",
+        "    if (result == null) { 0 } else { *result }\n};");
+    assert_ne!(text, null);
+    let source = source("checked-anonymous-result-mixed-caller-loan", "src/main.w");
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepare = |text: &str| prepare_scalar_project_with_access(vec![(declarations(&source, text), Vec::new())],
+            vec![source.clone()], ScalarPreparationInputs { target_layout }, Some(wosy_stdlib_source::CheckedAccessComponent::linked()));
+        for (suffix, text) in [("", &text), ("-null", &null)] {
+            let prepared = prepare(text).unwrap_or_else(|failure| panic!("{target_layout:?}/{suffix}: {:?}", failure.diagnostics));
+            let build = analyze_scalar_build(&prepared);
+            assert!(build.diagnostics().is_empty(), "{target_layout:?}/{suffix}: {:?}", build.diagnostics());
+            let ir = emit_scalar_build_project_llvm(&build).unwrap_or_else(|failure| panic!("{target_layout:?}/{suffix}: {failure}")).to_text();
+            let context = Context::create();
+            let module = context.create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
+                ir.as_bytes(), "actual caller loan and selected fresh allocation")).unwrap();
+            module.verify().unwrap();
+            use inkwell::values::AnyValue;
+            let wrapper = module.get_function(&function_with_suffix(&module, "_choose")).unwrap();
+            assert_eq!(wrapper.count_params(), 4, "one physical companion, no legacy dynamic owner slot");
+            assert_eq!(wrapper.print_to_string().to_string().lines().filter(|line| line.contains("store ptr null, ptr %0")).count(), 1);
+            let observer = function_with_suffix(&module, "observe");
+            let observed = module.get_function(&observer).unwrap().print_to_string().to_string();
+            assert!(observed.contains("checked_projected_present") && !observed.contains("checked_return_owner_"));
+            if let Some(dir) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
+                let layout = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+                let ir = ir.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
+                let adapter = format!(r#"
+define i64 @wosy_checked_projected_observe(i64 %count, i64 %selector) {{
+    %result = call i64 @{observer}(i64 %count, i64 %selector)
+    ret i64 %result
+}}
+"#);
+                std::fs::write(std::path::PathBuf::from(dir).join(format!("{layout}-checked-anonymous-result-mixed-caller-loan{suffix}.ll")),
+                    format!("{ir}{adapter}")).unwrap();
+            }
+        }
+        let conflict = text.replace("    *result\n};", "    original = 73; *result\n};");
+        assert_ne!(text, conflict);
+        let prepared = prepare(&conflict).unwrap_or_else(|failure| panic!("actual caller loan conflict: {:?}", failure.diagnostics));
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().iter().any(|diagnostic| diagnostic.labels.iter().any(|label|
+            &conflict[label.span.range.start as usize..label.span.range.end as usize] == "&original")),
+            "{target_layout:?} lost the caller's loan conflict: {:?}", build.diagnostics());
+    }
+}
+
+#[test]
 fn checked_projected_reference_from_selected_anonymous_callable_keeps_its_actual_backing() {
     let text = authored_inline_checked_table();
     let nullable = nullable_inline_checked_table(&text);

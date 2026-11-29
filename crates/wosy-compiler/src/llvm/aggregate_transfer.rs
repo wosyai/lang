@@ -1103,7 +1103,12 @@ pub(super) fn definition_type<'ctx>(
             || body.projected_tree.as_ref().is_some_and(|tree| tree.result_tree_shape().is_some() || !tree.formal_trees.is_empty())) {
             return definition_function_type(context, function, cfg, layout, inline_results, layouts);
         }
-        let original = legacy_definition_function_type(context, function, cfg, layout)?;
+        // The authenticated original slot represents all ownership for
+        // this closed output. Its null mode includes a live caller loan;
+        // the ordinary legacy owner bool would duplicate that protocol.
+        let original = if plan.is_some_and(|body| body.checked_backing_borrows_caller) {
+            super::function_type(context, &function.signature, layout)?
+        } else { legacy_definition_function_type(context, function, cfg, layout)? };
         let mut parameters = original.get_param_types().into_iter().map(Into::into)
             .collect::<Vec<BasicMetadataTypeEnum<'ctx>>>();
         let sidecars = plan.map_or(0, |body| body.inputs.len()

@@ -1858,7 +1858,7 @@ fn emit_project_llvm<'a>(
     );
     let mut runtime_array_results = BTreeMap::new();
     let mut dynamic_owner_outputs = BTreeMap::new();
-    for (_, _, function, cfg, name, _, _) in &definitions {
+    for (ordinal, _, function, cfg, name, item, arm) in &definitions {
         insert_function_result_provenance(
             &mut runtime_array_results,
             &mut dynamic_owner_outputs,
@@ -1866,8 +1866,11 @@ fn emit_project_llvm<'a>(
             function,
             cfg,
         );
+        if aggregates.body(*ordinal, *item, *arm).is_some_and(|body| body.checked_backing_borrows_caller) {
+            dynamic_owner_outputs.get_mut(name).expect("registered checked result").remove(&0);
+        }
     }
-    for (_, _, function, cfg, name, _, _) in
+    for (ordinal, _, function, cfg, name, item, arm) in
         project_specializations.iter().chain(&project_overloads)
     {
         insert_function_result_provenance(
@@ -1877,6 +1880,9 @@ fn emit_project_llvm<'a>(
             function,
             cfg,
         );
+        if aggregates.body(*ordinal, *item, *arm).is_some_and(|body| body.checked_backing_borrows_caller) {
+            dynamic_owner_outputs.get_mut(name).expect("registered specialized checked result").remove(&0);
+        }
     }
     let scopes = modules
         .iter()
@@ -3946,10 +3952,9 @@ fn emit_project_function<'ctx, 'module>(
     }
     initialize_joined_return_bindings(context, &mut state, joined_bindings)?;
     if let ScalarType::Callable { parameters, .. } = &function.signature {
-        for (position, output) in dynamic_return_outputs(function.span, reference_cfg)
-            .into_iter()
-            .enumerate()
-        {
+        let mut owner_outputs = dynamic_return_outputs(function.span, reference_cfg);
+        if aggregate_plan.is_some_and(|body| body.checked_backing_borrows_caller) { owner_outputs.remove(&0); }
+        for (position, output) in owner_outputs.into_iter().enumerate() {
             let slot = value
                 .get_nth_param((parameters.len() + position) as u32)
                 .ok_or_else(|| format!("missing mixed-return owner slot {output}"))?

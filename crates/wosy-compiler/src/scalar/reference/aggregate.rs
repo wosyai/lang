@@ -3545,6 +3545,7 @@ pub(crate) struct ClosedBody {
     pub(crate) checked_backing_wrapper: Option<usize>,
     pub(crate) checked_backing_return_leaves: BTreeSet<usize>,
     pub(crate) checked_backing_return_absence: BTreeSet<usize>,
+    pub(crate) checked_backing_borrows_caller: bool,
     pub(crate) checked_backing_consumer: Option<(usize, usize)>,
     pub(crate) checked_backing_optional: bool,
     pub(crate) returning: Option<ClosedReturn>,
@@ -3857,13 +3858,13 @@ impl ClosedAggregates {
                         forward_uses = Some((declarations, census));
                     }
                     let (declarations, census) = forward_uses.as_ref().expect("authored inline forwarding census");
-                    let (selected, absent) = if lexical_checked_forward_terminal(&caller, occurrence, point, mode, optional, Some(project)).is_some() {
-                        (BTreeSet::from([ordinal]), BTreeSet::new())
+                    let (selected, absent, borrowed) = if lexical_checked_forward_terminal(&caller, occurrence, point, mode, optional, Some(project)).is_some() {
+                        (BTreeSet::from([ordinal]), BTreeSet::new(), BTreeSet::new())
                     } else {
                         candidate_mixed.entry((body, mode == ScalarReferenceMutability::Mutable))
                             .or_insert_with(|| exact_inline_conditional_return_leaves(
                                 &caller, body, uses, project, references, declarations, mode))
-                            .as_ref().filter(|(leaves, _)| leaves.contains(&ordinal)).cloned()
+                            .as_ref().filter(|(leaves, _, _)| leaves.contains(&ordinal)).cloned()
                             .ok_or("inline checked result lacks an exact single leaf on every return")?
                     };
                     for &branch in selected.iter().filter(|branch| !uses.calls.contains_key(branch)) {
@@ -3978,8 +3979,8 @@ impl ClosedAggregates {
                                     let protocol = candidate_mixed.entry((other, mode == ScalarReferenceMutability::Mutable))
                                         .or_insert_with(|| exact_inline_conditional_return_leaves(
                                             &sibling, other, other_inline, project, references, declarations, mode)
-                                            .filter(|(leaves, _)| leaves.iter().any(|leaf| other_inline.calls.contains_key(leaf))));
-                                    if protocol.as_ref().is_some_and(|(leaves, _)| leaves.contains(&occurrence.0)) {
+                                            .filter(|(leaves, _, _)| leaves.iter().any(|leaf| other_inline.calls.contains_key(leaf))));
+                                    if protocol.as_ref().is_some_and(|(leaves, _, _)| leaves.contains(&occurrence.0)) {
                                         required_mixed.insert((other, occurrence.0));
                                         continue;
                                     }
@@ -4062,7 +4063,13 @@ impl ClosedAggregates {
                                 receiver_indices.entry(user).or_insert_with(|| selected_receiver_index(&caller)).as_ref()
                             } else { None };
                             let aliases = receiver_aliases.entry(user).or_insert_with(std::cell::OnceCell::new);
-                            if let Some(use_) = classify_closed_projected_use(&caller, occurrence, point, index, aliases, mode) {
+                            let use_ = if !borrowed.is_empty() && target == body {
+                                exact_checked_projected_receiver_uses_with_caller_loans(&caller, occurrence, point,
+                                    index, Some(aliases), true, mode, &borrowed).map(|(receipt, _)| ProjectedCheckedUse::Binding(receipt))
+                            } else {
+                                classify_closed_projected_use(&caller, occurrence, point, index, aliases, mode)
+                            };
+                            if let Some(use_) = use_ {
                                 if optional && !use_.optional() { return Err("caller lost its actual optional inline allocation".into()); }
                                 receivers.push((user, occurrence.0, use_.with_optional(optional), sites.structure.root.0, mode));
                                 continue;
@@ -4085,6 +4092,7 @@ impl ClosedAggregates {
                     plan.checked_backing_wrapper = selected.first().copied();
                     if selected.len() > 1 { plan.checked_backing_return_leaves = selected.clone(); }
                     plan.checked_backing_return_absence = absent;
+                    plan.checked_backing_borrows_caller = !borrowed.is_empty();
                     forwarded = selected;
                 }
                 if !plan.inline_checked_uses.insert(ordinal) { return Err("duplicate inline checked call occurrence".into()); }
@@ -7242,6 +7250,14 @@ fn exact_checked_projected_receiver_uses<'a>(
     aliases: Option<&std::cell::OnceCell<CheckedReceiverAliasRows<'a>>>,
     allow_nested: bool, mode: ScalarReferenceMutability,
 ) -> Option<(((usize, usize), bool), BTreeSet<CfgPointId>)> {
+    exact_checked_projected_receiver_uses_with_caller_loans(caller, occurrence, call, uses, aliases, allow_nested, mode, &BTreeSet::new())
+}
+
+fn exact_checked_projected_receiver_uses_with_caller_loans<'a>(
+    caller: &Body<'a>, occurrence: OccurrenceOrdinal, call: CfgPointId, uses: Option<&CheckedReceiverUseIndex>,
+    aliases: Option<&std::cell::OnceCell<CheckedReceiverAliasRows<'a>>>,
+    allow_nested: bool, mode: ScalarReferenceMutability, borrowed: &BTreeSet<usize>,
+) -> Option<(((usize, usize), bool), BTreeSet<CfgPointId>)> {
     let at = caller.cfg.points.get(call.0)?;
     let [bind] = at.successors.as_slice() else { return None; };
     let bound = caller.cfg.points.get(bind.0)?;
@@ -7282,7 +7298,8 @@ fn exact_checked_projected_receiver_uses<'a>(
         }
         Some(span)
     };
-    let (originals, optional) = checked_projected_call_origins(caller, call, mode)?;
+    let (originals, mut optional) = checked_projected_call_origins_with_caller_loans(caller, call, mode, borrowed)?;
+    optional |= !borrowed.is_empty();
     if bound.possible_origins.as_ref() != Some(originals) { return None; }
     let owned_descendants = if mode != ScalarReferenceMutability::Mutable {
         std::borrow::Cow::Borrowed(&[][..])
@@ -7307,19 +7324,26 @@ fn exact_checked_projected_receiver_uses<'a>(
         }
     }
     let origins = joined.as_ref().unwrap_or(originals);
+    let owned_only = (!borrowed.is_empty()).then(|| origins.iter().copied().filter(|origin|
+        matches!(caller.cfg.facts.get(origin.0), Some(ReferenceOrigin::Fresh { loan, .. })
+            if matches!(loan.origin_place.binding.kind, ReferenceBindingKind::CallOutput { point, output: 0 } if point == call)))
+        .collect::<BTreeSet<_>>());
+    let search = owned_only.as_ref().unwrap_or(origins);
     // Include every use of the authenticated fresh result. An escaped
     // interior address needs a more general owner transport, never a
     // cleanup lowered as though the address itself were the allocation.
     let observed = if let Some(index) = uses {
         let mut points = Vec::<CfgPointId>::new();
-        for origin in origins {
+        for origin in search {
             points.extend(index.origin_uses.get(origin)?);
         }
         points.sort_unstable();
         points.dedup();
         validate_checked_receiver_uses(caller, points.into_iter().map(|id| &caller.cfg.points[id.0]), origins, originals, binding, call, *bind, enclosing, aliases, mode)?
     } else {
-        validate_checked_receiver_uses(caller, caller.cfg.points.iter(), origins, originals, binding, call, *bind, enclosing, aliases, mode)?
+        validate_checked_receiver_uses(caller, caller.cfg.points.iter()
+            .filter(|point| owned_only.as_ref().is_none_or(|search|
+                point.possible_origins.as_ref().is_some_and(|possible| !possible.is_disjoint(search)))), origins, originals, binding, call, *bind, enclosing, aliases, mode)?
     };
     Some((((block, item), optional), observed))
 }
@@ -7327,6 +7351,21 @@ fn exact_checked_projected_receiver_uses<'a>(
 fn checked_projected_call_origins<'a>(
     caller: &'a Body<'_>, call: CfgPointId, mode: ScalarReferenceMutability,
 ) -> Option<(&'a BTreeSet<ReferenceOriginId>, bool)> {
+    checked_projected_call_origins_with_caller_loans(caller, call, mode, &BTreeSet::new())
+}
+
+fn checked_projected_call_origins_with_caller_loans<'a>(
+    caller: &'a Body<'_>, call: CfgPointId, mode: ScalarReferenceMutability,
+    borrowed: &BTreeSet<usize>,
+) -> Option<(&'a BTreeSet<ReferenceOriginId>, bool)> {
+    let actual = caller.cfg.points.get(call.0)?;
+    let CfgPointKind::Call { argument_points, .. } = &actual.kind else { return None; };
+    if !borrowed.is_empty() && mode != ScalarReferenceMutability::Shared { return None; }
+    let mut from_arguments = BTreeSet::new();
+    for &parameter in borrowed {
+        let point = *argument_points.get(parameter)?;
+        from_arguments.extend(caller.cfg.points.get(point.0)?.possible_origins.as_ref()?.iter().copied());
+    }
     let origins = caller.cfg.points.get(call.0)?.possible_origins.as_ref()?;
     // Every alternative is a fresh result of this exact call, output and
     // loan mode, or an authored null. Opaque and empty sets cannot own a base.
@@ -7338,6 +7377,8 @@ fn checked_projected_call_origins<'a>(
             ReferenceOrigin::Fresh { loan, .. } if loan.mode == mode
                 && matches!(loan.origin_place.binding.kind, ReferenceBindingKind::CallOutput { point, output: 0 }
                     if point == call) => fresh = true,
+            ReferenceOrigin::Fresh { loan, .. } | ReferenceOrigin::BorrowedFrom { loan, .. }
+                if loan.mode == mode && from_arguments.contains(&origin) => {},
             _ => return None,
         }
     }
@@ -7386,10 +7427,12 @@ fn exact_inline_conditional_return_leaves(
     references: &ProjectReferenceResults,
     declarations: &HashMap<(&SourceIdentity, ByteSpan), (usize, usize)>,
     mode: ScalarReferenceMutability,
-) -> Option<(BTreeSet<usize>, BTreeSet<usize>)> {
+) -> Option<(BTreeSet<usize>, BTreeSet<usize>, BTreeSet<usize>)> {
     let sites = caller.sites;
     if !wholly_checked_receiver_body(caller) || !sites.structure.module_storage_uses.is_empty()
-        || !sites.boundary.parameters.iter().all(|formal| passive_checked_relay_argument(project, &formal.ty))
+        || !sites.boundary.parameters.iter().all(|formal| passive_checked_relay_argument(project, &formal.ty)
+            || matches!(&formal.ty, ScalarType::CheckedReference { mutability: ScalarReferenceMutability::Shared, inner }
+                if mode == ScalarReferenceMutability::Shared && ordinary_value(inner)))
         || !matches!(sites.boundary.root_outputs.as_slice(),
             [RootOutputType { output: 0, ty: ScalarType::CheckedReference { mutability, inner } }]
                 if *mutability == mode && ordinary_value(inner))
@@ -7411,7 +7454,8 @@ fn exact_inline_conditional_return_leaves(
             allowed.insert(point, call.ordinal.0);
         }
     }
-    exact.checked_forward_leaves_with_absence(returned.expression, &allowed, mode, true).map(|(leaves, absent, _)| (leaves, absent))
+    exact.checked_forward_leaves_with_caller_loans(returned.expression, &allowed, mode, true, &sites.boundary.parameters)
+        .map(|(leaves, absent, _, borrowed)| (leaves, absent, borrowed))
 }
 
 fn lexical_checked_forward_terminal(
@@ -13296,7 +13340,7 @@ impl ProjectReferenceResults {
                     std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::btree_map::Entry::Vacant(entry) => {
                         let mixed = inline_calls.get(&call.body).and_then(|table| {
-                            let (mut selected, _) = exact_inline_conditional_return_leaves(
+                            let (mut selected, _, _) = exact_inline_conditional_return_leaves(
                                 &caller, call.body, table, project, self, &declarations, mode)?;
                             let had_inline = selected.iter().any(|leaf| table.calls.contains_key(leaf));
                             selected.retain(|leaf| !table.calls.contains_key(leaf));
