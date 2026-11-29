@@ -6843,6 +6843,43 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 self.proof_points.standard_projected_births.insert(birth.bind, birth);
             }
         }
+        if self.capture_call_points && self.capture_projected_owners && scope == ReferenceScopeId(0)
+            && outputs.secondary.is_empty() && matches!(&receiver.ty, ScalarType::Struct(_))
+            && !binding.is_allocation
+        {
+            // Only nominate whole, named storage transfers. The owner
+            // solver still has to prove the authored enclosing field and
+            // its full transfer to any later binding or retirement.
+            if let Some((value, bind)) = initializer.zip(self.cursor) {
+                if let Some(CfgPointKind::Bind { binding: carrier }) = self.cfg.points.get(bind.0).map(|point| &point.kind) {
+                    let carrier = carrier.clone();
+                    let mut roots = Vec::new();
+                    if let Some(inputs) = self.proof_points.projected_array_inputs.get(&value) {
+                        let moves = &self.proof_points.indexed_owner_moves;
+                        for input in inputs {
+                            let Some(CfgPointKind::Read { binding: source }) =
+                                self.cfg.points.get(input.value.0).map(|point| &point.kind) else { continue; };
+                            let root = moves.get(source).map_or(source, |receipt| &receipt.root);
+                            if self.proof_points.indexed_owner_installs.values().any(|install| install.carrier.is_none()
+                                && moves.get(&install.owner).map_or(&install.owner, |receipt| &receipt.root) == root)
+                            {
+                                roots.push((input.field.clone(), root.clone()));
+                            }
+                        }
+                    } else if let Some(CfgPointKind::Read { binding: source }) = self.cfg.points.get(value.0).map(|point| &point.kind) {
+                        if let Some(PlainNameIdentity::Lexical(actual)) = calls.prepared_plain_name(primary_ordinal) {
+                            if actual == source {
+                                roots.extend(self.proof_points.indexed_carrier_roots.iter().filter_map(|((owner, field), root)|
+                                    (owner == source).then(|| (field.clone(), root.clone()))));
+                            }
+                        }
+                    }
+                    for (field, root) in roots {
+                        self.proof_points.indexed_carrier_roots.insert((carrier.clone(), field), root);
+                    }
+                }
+            }
+        }
         if self.capture_call_points && self.capture_projected_owners
             && matches!(&receiver.ty, ScalarType::RuntimeArray { .. })
         {
@@ -6850,7 +6887,11 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 calls.prepared_lexical_member(primary_ordinal), self.cursor,
             ) {
                 if let CfgPointKind::Bind { binding: detached } = &self.cfg.points[bind.0].kind {
-                    self.proof_points.detached_projected_arrays.insert(detached.clone(), (source.clone(), field.clone()));
+                    let key = (source.clone(), field.clone());
+                    if let Some(root) = self.proof_points.indexed_carrier_roots.get(&key) {
+                        self.proof_points.indexed_detached_roots.insert(detached.clone(), root.clone());
+                    }
+                    self.proof_points.detached_projected_arrays.insert(detached.clone(), key);
                 }
             }
         }
@@ -20390,7 +20431,8 @@ fn build_function_reference_cfg(
             { return None; }
             let mut fields = builder.proof_points.projected_array_accesses.values().map(|access| &access.field)
                 .chain(builder.proof_points.indexed_owner_installs.values().filter_map(|install|
-                    install.carrier.as_ref().map(|(_, field)| field))).peekable();
+                    install.carrier.as_ref().map(|(_, field)| field)))
+                .chain(builder.proof_points.indexed_carrier_roots.keys().map(|(_, field)| field)).peekable();
             let lanes = if fields.peek().is_some() {
                 super::static_calls::projected_field_lanes_by(fields, |id|
                     builder.structs.iter().find(|structure| structure.id == *id))?

@@ -196,6 +196,7 @@ pub(crate) struct ClosedProjectedOwner {
     pub(crate) indexed_accesses: HashMap<usize, EmittableIndexedOwnerAccess>,
     pub(crate) indexed_installs: HashMap<usize, EmittableIndexedOwnerInstall>,
     pub(crate) indexed_move_roots: BTreeMap<ReferenceBindingId, ReferenceBindingId>,
+    pub(crate) indexed_carrier_roots: BTreeMap<(ReferenceBindingId, ScalarStructFieldId), ReferenceBindingId>,
     pub(crate) replacements: HashMap<usize, EmittableProjectedReplacement>,
     pub(crate) accesses: HashMap<usize, EmittableProjectedAccess>,
     pub(crate) borrows: HashMap<usize, EmittableProjectedBorrow>,
@@ -699,7 +700,8 @@ impl<'a> ProjectedExtents<'a> {
     }
 
     fn indexed_root<'b>(&'b self, owner: &'b ReferenceBindingId) -> &'b ReferenceBindingId {
-        self.facts.indexed_owner_moves.get(owner).map_or(owner, |receipt| &receipt.root)
+        self.facts.indexed_owner_moves.get(owner).map(|receipt| &receipt.root)
+            .or_else(|| self.facts.indexed_detached_roots.get(owner)).unwrap_or(owner)
     }
 
     fn closed_owners_with_return(
@@ -852,6 +854,7 @@ impl<'a> ProjectedExtents<'a> {
         let mut indexed_plain_releases = BTreeMap::new();
         let mut successor = BTreeMap::new();
         let mut terminal_cache = BTreeMap::new();
+        let wrapped: BTreeSet<_> = self.facts.indexed_carrier_roots.values().collect();
         for (destination, receipt) in &self.facts.indexed_owner_moves {
             successor.entry(&receipt.source).and_modify(|entry| *entry = None).or_insert(Some(destination));
         }
@@ -864,7 +867,7 @@ impl<'a> ProjectedExtents<'a> {
                     rhs: receipt.value.0, selector: receipt.selector.0, index: receipt.index.clone(), previous: IndexedChildPresence::Released,
                 }).is_some()
             { return None; }
-            if receipt.carrier.is_none() {
+            if receipt.carrier.is_none() && !wrapped.contains(self.indexed_root(&receipt.owner)) {
                 let row = ScalarType::Struct(receipt.child_field.structure.clone());
                 let mut terminal = &receipt.owner;
                 let mut seen = BTreeSet::new();
@@ -888,6 +891,7 @@ impl<'a> ProjectedExtents<'a> {
                 .map(|loan| (&loan.field.structure, &loan.owner)))
             .chain(self.facts.indexed_owner_installs.values().filter_map(|receipt|
                 receipt.carrier.as_ref().map(|(owner, field)| (&field.structure, owner))))
+            .chain(self.facts.indexed_carrier_roots.keys().map(|(owner, field)| (&field.structure, owner)))
             .chain(returning.as_ref().map(|output| (&output.field.structure, &output.source)))
             .collect::<BTreeSet<_>>();
         let terminals = if !anchors.is_empty() { self.retirement_owners(exit, anchors)? }
@@ -909,6 +913,11 @@ impl<'a> ProjectedExtents<'a> {
         }
         for owner in indexed_plain_releases.keys() {
             roots.push(Probe::Before(exit, owner, &[]));
+        }
+        for (&issue, receipt) in &self.facts.indexed_owner_borrows {
+            if self.facts.indexed_detached_roots.contains_key(&receipt.owner) {
+                roots.push(Probe::Before(issue, &receipt.owner, &[]));
+            }
         }
         for loan in borrows.values().filter(|loan| loan.indexed.is_none()) {
             roots.push(Probe::Before(loan.issuance, &loan.owner, std::slice::from_ref(&loan.field)));
@@ -1027,6 +1036,12 @@ impl<'a> ProjectedExtents<'a> {
                     }
                     T::DetachField { owner, field, source, transfer, rhs } => {
                         if !transfers.insert(*transfer) || !exact_detaches.insert(*transfer) { return None; }
+                        if let Some(root) = self.facts.indexed_detached_roots.get(owner) {
+                            if self.facts.indexed_carrier_roots.get(&((*source).clone(), (*field).clone())) != Some(root) {
+                                return None;
+                            }
+                            indexed_move_roots.insert((*owner).clone(), root.clone());
+                        }
                         (*owner, lanes.get(field)?, EmittableProjectedBinding::Detach {
                             field: (*field).clone(), source: (*source).clone(), rhs: rhs.0,
                         })
@@ -1111,7 +1126,8 @@ impl<'a> ProjectedExtents<'a> {
             }
         }
         indexed_plain_releases.retain(|owner, _| !explicit_roots.contains(owner));
-        Some(ClosedProjectedOwner { bindings, indexed_installs, indexed_move_roots, indexed_releases, indexed_root_releases,
+        Some(ClosedProjectedOwner { bindings, indexed_installs, indexed_move_roots,
+            indexed_carrier_roots: self.facts.indexed_carrier_roots.clone(), indexed_releases, indexed_root_releases,
             indexed_root_release_points: root_release_at.into_keys().collect(), conditional_root_releases, conditional_children, branch_children, initially_absent_children, absent_child_joins,
             indexed_release_points: index_release_at.into_keys().collect(), indexed_borrows: indexed_loans.borrows,
             indexed_accesses: indexed_loans.reads, replacements, accesses, borrows,
@@ -1173,8 +1189,13 @@ impl<'a> ProjectedExtents<'a> {
                 T::Construction { .. } | T::Standard { .. } => continue,
                 T::IndexedMove { source, transfer, .. } =>
                     ((*source, None), None, *transfer, Vacancy::IndexedMove),
-                T::FieldFromLiteral { source, transfer, .. }
-                | T::FieldReplacement { source, transfer, source_field: None, .. } =>
+                T::FieldFromLiteral { owner, field, source, transfer, .. } => {
+                    let carried = self.facts.indexed_carrier_roots.get(&((*owner).clone(), (*field).clone()));
+                    if carried.is_some_and(|root| root != self.indexed_root(source)) { return None; }
+                    ((*source, None), None, *transfer,
+                        if carried.is_some() { Vacancy::IndexedMove } else { Vacancy::Unchanged })
+                }
+                T::FieldReplacement { source, transfer, source_field: None, .. } =>
                     ((*source, None), None, *transfer, Vacancy::Unchanged),
                 T::FieldReplacement { source, transfer, source_field: Some(field), .. } =>
                     ((*source, Some(*field)), None, *transfer, Vacancy::Transferred),
@@ -1261,6 +1282,7 @@ impl<'a> ProjectedExtents<'a> {
                             return None;
                         },
                     T::FieldReplacement { owner, field, transfer, .. } => {
+                        if self.facts.indexed_carrier_roots.contains_key(&((*owner).clone(), (*field).clone())) { return None; }
                         let lane = (*owner, Some(*field));
                         if live.loans.contains_key(&lane) || !live.pending.remove(&(*transfer, None)) { return None; }
                         let retire = live.owners.contains(&lane);
@@ -1402,11 +1424,17 @@ impl<'a> ProjectedExtents<'a> {
                     }
                     for (owner, field) in releases {
                         let lane = (owner, Some(field));
-                        if live.owners.remove(&lane) { continue; }
+                        if live.owners.remove(&lane) {
+                            if let Some(root) = self.facts.indexed_carrier_roots.get(&(owner.clone(), field.clone())) {
+                                retirement(root, live.children.remove(root)?);
+                            }
+                            continue;
+                        }
                         let detached = live.vacant.remove(&lane)?;
                         if let Some(detached) = detached.filter(|owner| live.owners.remove(&(*owner, None))) {
                             if !leaving.contains(detached) { return None; }
-                            if let Some(children) = live.children.remove(detached) { retirement(detached, children); }
+                            let root = self.indexed_root(detached);
+                            if let Some(children) = live.children.remove(root) { retirement(root, children); }
                             detached_releases.insert((owner.clone(), field.clone()), detached.clone());
                         } else {
                             vacant_releases.insert((owner.clone(), field.clone()));

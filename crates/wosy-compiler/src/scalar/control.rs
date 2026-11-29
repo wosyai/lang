@@ -80,6 +80,8 @@ pub(crate) struct CallablePointFacts {
     pub(super) indexed_owner_borrows: HashMap<super::CfgPointId, IndexedOwnerBorrow>,
     pub(super) indexed_owner_installs: HashMap<super::CfgPointId, IndexedOwnerInstall>,
     pub(super) indexed_owner_moves: BTreeMap<super::ReferenceBindingId, IndexedOwnerMove>,
+    pub(super) indexed_carrier_roots: BTreeMap<(super::ReferenceBindingId, ScalarStructFieldId), super::ReferenceBindingId>,
+    pub(super) indexed_detached_roots: BTreeMap<super::ReferenceBindingId, super::ReferenceBindingId>,
     pub(super) definitions: HashMap<(BlockOrdinal, usize, usize), BindingDefinition>,
     // None is the explicit detached/unprepared transfer mode.
     pub(super) scope_exit_bindings: Option<HashMap<super::CfgPointId, ScopeExitBindings>>,

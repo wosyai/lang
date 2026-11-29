@@ -1084,14 +1084,26 @@ pub(super) fn release_root<'ctx>(
         let detached = frame.plan.detached_releases.get(&release).cloned();
         let empty = frame.plan.vacant_releases.contains(&release);
         let pair = match (frame.vacant.remove(&release), detached, empty) {
-            (false, None, false) => slot.current(context, state)?,
+            (false, None, false) => {
+                if let Some(root) = frame.plan.indexed_carrier_roots.get(&release) {
+                    let children = frame.children.remove(root).ok_or("projected carrier lost its indexed children")?;
+                    for ((index, field), child) in children {
+                        let key = (root.clone(), index, field);
+                        let presence = frame.plan.conditional_children.get(&key).or_else(|| frame.plan.branch_children.get(&key))
+                            .copied().unwrap_or(IndexedChildPresence::Live);
+                        retire_indexed_child(context, state, child, presence)?;
+                    }
+                }
+                slot.current(context, state)?
+            },
             (true, None, true) => continue,
             (true, Some(detached), false) => {
                 let element = frame.plan.elements.get(&release.1)
                     .ok_or("detached retirement lacks its element type")?.clone();
-                if let Some(children) = frame.children.remove(&detached) {
+                let root = indexed_root(&frame.plan, &detached);
+                if let Some(children) = frame.children.remove(root) {
                     for ((index, field), child) in children {
-                        let key = (detached.clone(), index, field);
+                        let key = (root.clone(), index, field);
                         let presence = frame.plan.conditional_children.get(&key).or_else(|| frame.plan.branch_children.get(&key))
                             .copied().unwrap_or(IndexedChildPresence::Live);
                         retire_indexed_child(context, state, child, presence)?;
