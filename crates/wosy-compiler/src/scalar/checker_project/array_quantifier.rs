@@ -287,9 +287,9 @@ impl WitnessBranches {
         Ok(entries)
     }
 
-    fn accepts(&self, arguments: &[&BigInt], work: &mut usize) -> Result<bool, ProjectCheck> {
+    fn accepts<'plan>(&'plan self, entry: &mut ExactWitnessEntry<'_, 'plan>, work: &mut usize) -> Result<bool, ProjectCheck> {
         for branch in self.entries(work)?.into_iter().rev() {
-            if branch.decision.accepts(arguments, work)? != branch.selected { return Ok(false); }
+            if entry.accepts(&branch.decision, work)? != branch.selected { return Ok(false); }
         }
         Ok(true)
     }
@@ -304,6 +304,32 @@ impl WitnessBranches {
             if rectangles.is_empty() { break; }
         }
         Ok(rectangles)
+    }
+}
+
+// One immutable argument tuple is observed at one actual call. Opposite
+// witness branches and leaves can reuse exactly the same prepared decision
+// and its true/false result; no observations leave this call.
+struct ExactWitnessEntry<'a, 'plan> {
+    arguments: &'a [&'a BigInt],
+    decisions: HashMap<*const EntryDecisionPlan, bool>,
+    // Keys identify existing plans for the entire cache lifetime; a
+    // temporary plan cannot be dropped and have its address reused.
+    identity_lifetime: std::marker::PhantomData<&'plan EntryDecisionPlan>,
+}
+
+impl<'a, 'plan> ExactWitnessEntry<'a, 'plan> {
+    fn new(arguments: &'a [&'a BigInt]) -> Self {
+        Self { arguments, decisions: HashMap::new(), identity_lifetime: std::marker::PhantomData }
+    }
+
+    fn accepts(&mut self, decision: &'plan EntryDecisionPlan, work: &mut usize) -> Result<bool, ProjectCheck> {
+        charge_call_work(work, 1).ok_or(ProjectCheck::Unsupported)?;
+        let key = std::ptr::from_ref(decision);
+        if let Some(accepted) = self.decisions.get(&key) { return Ok(*accepted); }
+        let accepted = decision.accepts(self.arguments, work)?;
+        self.decisions.insert(key, accepted);
+        Ok(accepted)
     }
 }
 
@@ -688,6 +714,7 @@ impl ActualIntegerObserver for Evidence<'_, '_> {
         group.validate(first, body)?;
         let mut checks = Vec::with_capacity(group.ids.len());
         let mut applicable = false;
+        let mut entry = ExactWitnessEntry::new(args);
         for &id in &group.ids {
             let plan = &self.cohort.plans[id];
             let guard = self.guards[id].as_ref().ok_or(ProjectCheck::Unsupported)?;
@@ -696,8 +723,8 @@ impl ActualIntegerObserver for Evidence<'_, '_> {
             let check = plan.check();
             let selected = if guard.accepts(args) && check.applicable() {
                 let accepted = plan.entry_decision.as_ref().map_or(Ok(true), |decision|
-                    decision.accepts(args, &mut self.work))?;
-                (accepted && plan.branches.accepts(args, &mut self.work)?).then_some(check)
+                    entry.accepts(decision, &mut self.work))?;
+                (accepted && plan.branches.accepts(&mut entry, &mut self.work)?).then_some(check)
             } else { None };
             applicable |= selected.is_some();
             checks.push(selected);
@@ -766,12 +793,14 @@ impl SymbolicRootProof for Symbolic<'_, '_, '_> {
         group.validate(first, body)?;
         let entry = self.symbolic_entry(group, first)?;
         let mut checks = Vec::with_capacity(group.ids.len());
+        let mut nullary_entry = ExactWitnessEntry::new(&[]);
         for (index, &id) in group.ids.iter().enumerate() {
             let plan = &self.cohort.plans[id];
             let enabled = if matches!(&entry, SymbolicEntry::Nullary) {
                 let guard = self.guards[id].as_ref().ok_or(ProjectCheck::Unsupported)?;
                 guard.accepts(&[]) && plan.entry_decision.as_ref().map_or(Ok(true), |decision|
-                    decision.accepts(&[], &mut self.work))? && plan.branches.accepts(&[], &mut self.work)?
+                    nullary_entry.accepts(decision, &mut self.work))?
+                    && plan.branches.accepts(&mut nullary_entry, &mut self.work)?
             } else { true };
             let domain = match &entry {
                 SymbolicEntry::Guarded { rectangles, originals, .. } =>
@@ -989,5 +1018,41 @@ impl EntryDecisionPlan {
             }
         }
         Ok(boxes)
+    }
+}
+
+#[cfg(test)]
+mod branch_observation_tests {
+    use super::*;
+
+    #[test]
+    fn authored_witness_decisions_share_prepared_work_only_within_the_actual_argument_tuple() {
+        let target = IntegerRelation::from_operator(&BinaryOperator::Greater).unwrap();
+        let count = 16_384;
+        let current = BigInt::from(count);
+        let cutoff = BigInt::from(0);
+        let yes = [EntryDecision::Reject, EntryDecision::Accept];
+        let decision = EntryDecisionPlan {
+            arity: 1, entry: EntryDecision::Check(count - 1),
+            rules: (0..count).map(|index| (0, target, BigInt::from(index),
+                if index == 0 { yes } else { [EntryDecision::Reject, EntryDecision::Check(index - 1)] })).collect(),
+        };
+        let actual_arguments = [&current];
+        let mut first = ExactWitnessEntry::new(&actual_arguments);
+        let mut work = 0;
+        assert!(first.accepts(&decision, &mut work).unwrap());
+        let one = work;
+        assert_eq!(one, count + 2);
+        for _ in 0..count {
+            assert!(first.accepts(&decision, &mut work).unwrap());
+        }
+        assert_eq!(work - one, count);
+        assert_eq!(first.decisions.len(), 1);
+
+        let next_arguments = [&cutoff];
+        let mut separate = ExactWitnessEntry::new(&next_arguments);
+        assert!(!separate.accepts(&decision, &mut work).unwrap());
+        assert_eq!(separate.decisions.len(), 1);
+        assert_eq!(first.decisions.len(), 1);
     }
 }
