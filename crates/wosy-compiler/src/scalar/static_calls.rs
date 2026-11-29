@@ -739,7 +739,7 @@ impl<'a> ScalarBuildValidation<'a> {
         }
         let ScalarType::Callable { outputs, .. } = &function.signature else { return None; };
         let [output] = outputs.outputs.as_slice() else { return None; };
-        let ScalarType::CheckedReference { inner, mutability: super::ScalarReferenceMutability::Shared } = &output.ty
+        let ScalarType::CheckedReference { inner, mutability } = &output.ty
             else { return None; };
         if !reference::aggregate::ordinary_value(inner) { return None; }
         let sites = self.prepared.calls.function_body(0, 0, None)?;
@@ -752,7 +752,7 @@ impl<'a> ScalarBuildValidation<'a> {
             let lanes = projected_fields(&self.prepared.project, field)?;
             query.closed_checked_returned_owner(&lanes, exact.expression)
         } else {
-            query.closed_indexed_checked_alternatives(&self.prepared.project, exact.expression, inner)
+            query.closed_indexed_checked_alternatives_for_mode(&self.prepared.project, exact.expression, inner, *mutability)
         }
     }
 

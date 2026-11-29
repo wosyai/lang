@@ -76,7 +76,7 @@ pub(crate) fn inline_checked_signature(ty: &ScalarType) -> bool {
     let ScalarType::Callable { parameters, outputs } = ty else { return false; };
     parameters.iter().all(scalar)
         && matches!(outputs.outputs.as_slice(), [output] if matches!(&output.ty,
-            ScalarType::CheckedReference { inner, mutability: ScalarReferenceMutability::Shared } if scalar(inner)))
+            ScalarType::CheckedReference { inner, .. } if scalar(inner)))
 }
 
 pub(crate) fn same_inline_checked_signature(left: &ScalarType, right: &ScalarType) -> bool {
@@ -541,6 +541,9 @@ pub(super) fn collect_prepared_inline_checked_calls(
         let row = &outer.project().modules[owner.module];
         let invalid = || vec![arm_diagnostic(&row.source, arm.function().span, "missing exact checked callable table member")];
         let _plan = arm.projected.as_ref().ok_or_else(invalid)?;
+        let ScalarType::Callable { outputs, .. } = &arm.function().signature else { return Err(invalid()); };
+        let [output] = outputs.outputs.as_slice() else { return Err(invalid()); };
+        let ScalarType::CheckedReference { mutability, .. } = &output.ty else { return Err(invalid()); };
         let cfg = arm.cfg();
         let mut returns = cfg.points.iter().filter(|point| matches!(point.kind,
             CfgPointKind::ReturnOutput { output: 0, checked: true, .. }));
@@ -566,7 +569,7 @@ pub(super) fn collect_prepared_inline_checked_calls(
         for origin in origins {
             match &cfg.facts[origin.0] {
                 actual @ ReferenceOrigin::Fresh { loan, .. }
-                    if loan.mode == ScalarReferenceMutability::Shared => cohort.3.push(actual.clone()),
+                    if loan.mode == *mutability => cohort.3.push(actual.clone()),
                 actual @ ReferenceOrigin::Null { .. } if cohort.2.is_none() => cohort.2 = Some(actual.clone()),
                 ReferenceOrigin::Null { .. } => {},
                 _ => return Err(invalid()),

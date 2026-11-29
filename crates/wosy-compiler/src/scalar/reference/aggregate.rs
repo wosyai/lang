@@ -3551,6 +3551,7 @@ pub(crate) struct ClosedBody {
     pub(crate) projected_checked_return: Option<crate::scalar::control::ClosedProjectedOwner>,
     pub(crate) projected_checked_receivers: BTreeMap<usize, CheckedProjectedReceiver>,
     pub(crate) inline_checked_receivers: BTreeSet<usize>,
+    pub(crate) inline_checked_mutable_receivers: BTreeSet<usize>,
     pub(crate) inline_checked_discards: BTreeMap<usize, bool>,
     pub(crate) inline_checked_immediate_reads: BTreeMap<usize, (usize, bool)>,
     pub(crate) inline_checked_exits: BTreeMap<usize, Vec<usize>>,
@@ -3718,20 +3719,27 @@ impl ClosedAggregates {
                 }) {
                     return Err("inline checked result changed its resolved callable occurrence".into());
                 }
+                let mode = origins.iter().find_map(|origin| match origin {
+                    ReferenceOrigin::Fresh { loan, .. } => Some(loan.mode),
+                    _ => None,
+                }).ok_or("inline checked result has no exact owned output mode")?;
                 let optional = origins.iter().any(|origin| matches!(origin, ReferenceOrigin::Null { .. }));
-                if let Some((receipt, _)) = exact_checked_projected_receiver_uses(&caller, occurrence, point, index.as_ref(), Some(&alias_rows)) {
+                if let Some((receipt, _)) = exact_checked_projected_receiver_uses(&caller, occurrence, point, index.as_ref(), Some(&alias_rows), mode) {
                     if receipt.1 != optional || plan.projected_checked_receivers.insert(ordinal, receipt).is_some()
                         || !plan.inline_checked_receivers.insert(ordinal) {
                         return Err("inline checked result changed its caller receipt".into());
                     }
+                    if mode == ScalarReferenceMutability::Mutable {
+                        plan.inline_checked_mutable_receivers.insert(ordinal);
+                    }
                     if receipt.0.0 != caller.sites.structure.root.0 {
                         plan.inline_checked_exits.entry(receipt.0.0).or_default().push(ordinal);
                     }
-                } else if checked_projected_result_discard(&caller, occurrence, point, index.as_ref()) == Some(optional) {
+                } else if checked_projected_result_discard(&caller, occurrence, point, index.as_ref(), mode) == Some(optional) {
                     if plan.inline_checked_discards.insert(ordinal, optional).is_some() {
                         return Err("duplicate inline checked receipt at discarded occurrence".into());
                     }
-                } else if let Some((place, inferred)) = checked_projected_immediate_read(&caller, occurrence, point, index.as_ref()) {
+                } else if let Some((place, inferred)) = checked_projected_immediate_read(&caller, occurrence, point, index.as_ref(), mode) {
                     if inferred != optional || plan.inline_checked_immediate_reads.insert(ordinal, (place, optional)).is_some() {
                         return Err("inline checked result changed its immediate read receipt".into());
                     }
@@ -6605,25 +6613,26 @@ fn checked_projected_receiver_uses(
 ) -> Option<(((usize, usize), bool), BTreeSet<CfgPointId>)> {
     let call = caller.cfg.primary_call_point(occurrence)?;
     if target_body(declarations, caller.cfg, call)? != producer { return None; }
-    exact_checked_projected_receiver_uses(caller, occurrence, call, None, None)
+    exact_checked_projected_receiver_uses(caller, occurrence, call, None, None, ScalarReferenceMutability::Shared)
 }
 
 struct CheckedReceiverUseIndex {
-    receiver_positions: HashMap<OccurrenceOrdinal, Option<(usize, ByteSpan, usize)>>,
+    receiver_positions: HashMap<OccurrenceOrdinal, Option<(usize, ByteSpan, usize, ScalarReferenceMutability)>>,
     origin_uses: HashMap<ReferenceOriginId, Vec<CfgPointId>>,
     exact_exits: HashMap<(usize, ByteSpan), bool>,
     discarded: HashSet<OccurrenceOrdinal>,
     immediate_places: HashMap<OccurrenceOrdinal, Option<OccurrenceOrdinal>>,
 }
 
-fn exact_checked_receiver_item(item: &crate::scalar::control::BlockItem) -> Option<(OccurrenceOrdinal, ByteSpan, usize)> {
+fn exact_checked_receiver_item(item: &crate::scalar::control::BlockItem)
+    -> Option<(OccurrenceOrdinal, ByteSpan, usize, ScalarReferenceMutability)>
+{
     let BlockItemKind::Binding(candidate) = &item.kind else { return None; };
     let BindingInitialization::Outputs(outputs) = &candidate.initialization else { return None; };
     let [receiver] = candidate.receivers() else { return None; };
-    if !matches!(&receiver.ty, ScalarType::CheckedReference {
-        mutability: ScalarReferenceMutability::Shared, inner,
-    } if ordinary_value(inner)) || !outputs.secondary.is_empty() { return None; }
-    Some((outputs.primary, receiver.span, item.position))
+    let ScalarType::CheckedReference { mutability, inner } = &receiver.ty else { return None; };
+    if !ordinary_value(inner) || !outputs.secondary.is_empty() { return None; }
+    Some((outputs.primary, receiver.span, item.position, *mutability))
 }
 
 fn wholly_checked_receiver_body(caller: &Body<'_>) -> bool {
@@ -6640,9 +6649,9 @@ impl CheckedReceiverUseIndex {
         let mut discarded = HashSet::new();
         for (block, region) in caller.sites.structure.blocks.iter().enumerate() {
             for item in &region.items {
-                if let Some((occurrence, span, index)) = exact_checked_receiver_item(item) {
+                if let Some((occurrence, span, index, mode)) = exact_checked_receiver_item(item) {
                     if selected.contains(&occurrence) {
-                        receiver_positions.entry(occurrence).and_modify(|found| *found = None).or_insert(Some((block, span, index)));
+                        receiver_positions.entry(occurrence).and_modify(|found| *found = None).or_insert(Some((block, span, index, mode)));
                     }
                 } else if let BlockItemKind::Evaluation { expression } = item.kind {
                     if selected.contains(&expression) && !discarded.insert(expression) { return None; }
@@ -6680,7 +6689,7 @@ impl CheckedReceiverUseIndex {
 
 fn exact_checked_projected_receiver_uses<'a>(
     caller: &'a Body<'_>, occurrence: OccurrenceOrdinal, call: CfgPointId, uses: Option<&CheckedReceiverUseIndex>,
-    aliases: Option<&std::cell::OnceCell<CheckedReceiverAliasRows<'a>>>,
+    aliases: Option<&std::cell::OnceCell<CheckedReceiverAliasRows<'a>>>, mode: ScalarReferenceMutability,
 ) -> Option<(((usize, usize), bool), BTreeSet<CfgPointId>)> {
     // Only the selected inline protocol carries exact nested scope receipts.
     let allow_nested = aliases.is_some();
@@ -6692,9 +6701,9 @@ fn exact_checked_projected_receiver_uses<'a>(
     if uses.is_none() && !wholly_checked_receiver_body(caller) { return None; }
     let root = caller.sites.structure.root.0;
     let (block, item) = if let Some(uses) = uses {
-        let (block, span, item) = uses.receiver_positions.get(&occurrence)?.as_ref()?;
+        let (block, span, item, found_mode) = uses.receiver_positions.get(&occurrence)?.as_ref()?;
         let region = caller.sites.structure.blocks.get(*block)?;
-        (*span == binding.declaration_span && region.span == binding.block_span).then_some((*block, *item))?
+        (*span == binding.declaration_span && region.span == binding.block_span && *found_mode == mode).then_some((*block, *item))?
     } else {
         let block = if caller.sites.structure.blocks.get(root)?.span == binding.block_span {
             root
@@ -6705,8 +6714,8 @@ fn exact_checked_projected_receiver_uses<'a>(
             block
         } else { return None; };
         let mut receivers = caller.sites.structure.blocks.get(block)?.items.iter()
-            .filter_map(exact_checked_receiver_item).filter_map(|(found, span, position)|
-                (found == occurrence && span == binding.declaration_span).then_some(position));
+            .filter_map(exact_checked_receiver_item).filter_map(|(found, span, position, found_mode)|
+                (found == occurrence && span == binding.declaration_span && found_mode == mode).then_some(position));
         let item = receivers.next()?;
         if receivers.next().is_some() { return None; }
         (block, item)
@@ -6724,7 +6733,7 @@ fn exact_checked_projected_receiver_uses<'a>(
         }
         Some(span)
     };
-    let (origins, optional) = checked_projected_call_origins(caller, call)?;
+    let (origins, optional) = checked_projected_call_origins(caller, call, mode)?;
     if bound.possible_origins.as_ref() != Some(origins) { return None; }
     // Include every use of the authenticated fresh result. An escaped
     // interior address needs a more general owner transport, never a
@@ -6736,25 +6745,25 @@ fn exact_checked_projected_receiver_uses<'a>(
         }
         points.sort_unstable();
         points.dedup();
-        validate_checked_receiver_uses(caller, points.into_iter().map(|id| &caller.cfg.points[id.0]), origins, binding, call, *bind, enclosing, aliases)?
+        validate_checked_receiver_uses(caller, points.into_iter().map(|id| &caller.cfg.points[id.0]), origins, binding, call, *bind, enclosing, aliases, mode)?
     } else {
-        validate_checked_receiver_uses(caller, caller.cfg.points.iter(), origins, binding, call, *bind, enclosing, aliases)?
+        validate_checked_receiver_uses(caller, caller.cfg.points.iter(), origins, binding, call, *bind, enclosing, aliases, mode)?
     };
     Some((((block, item), optional), observed))
 }
 
 fn checked_projected_call_origins<'a>(
-    caller: &'a Body<'_>, call: CfgPointId,
+    caller: &'a Body<'_>, call: CfgPointId, mode: ScalarReferenceMutability,
 ) -> Option<(&'a BTreeSet<ReferenceOriginId>, bool)> {
     let origins = caller.cfg.points.get(call.0)?.possible_origins.as_ref()?;
-    // Every alternative is a shared fresh result of this exact call and
-    // output or an authored null. Opaque and empty sets cannot own a base.
+    // Every alternative is a fresh result of this exact call, output and
+    // loan mode, or an authored null. Opaque and empty sets cannot own a base.
     let mut optional = false;
     let mut fresh = false;
     for &origin in origins {
         match caller.cfg.facts.get(origin.0)? {
             ReferenceOrigin::Null { .. } => optional = true,
-            ReferenceOrigin::Fresh { loan, .. } if loan.mode == ScalarReferenceMutability::Shared
+            ReferenceOrigin::Fresh { loan, .. } if loan.mode == mode
                 && matches!(loan.origin_place.binding.kind, ReferenceBindingKind::CallOutput { point, output: 0 }
                     if point == call) => fresh = true,
             _ => return None,
@@ -6766,8 +6775,9 @@ fn checked_projected_call_origins<'a>(
 
 fn checked_projected_result_discard(
     caller: &Body<'_>, occurrence: OccurrenceOrdinal, call: CfgPointId, uses: Option<&CheckedReceiverUseIndex>,
+    mode: ScalarReferenceMutability,
 ) -> Option<bool> {
-    let (origins, optional) = checked_projected_call_origins(caller, call)?;
+    let (origins, optional) = checked_projected_call_origins(caller, call, mode)?;
     if let Some(uses) = uses {
         if !uses.discarded.contains(&occurrence)
             || !origins.iter().all(|origin| uses.origin_uses.get(origin).is_some_and(|points| points.as_slice() == [call]))
@@ -6796,9 +6806,10 @@ fn checked_read_operands<'a>(caller: &'a Body<'_>) -> impl Iterator<Item = (Occu
 
 fn checked_projected_immediate_read(
     caller: &Body<'_>, occurrence: OccurrenceOrdinal, call: CfgPointId, uses: Option<&CheckedReceiverUseIndex>,
+    mode: ScalarReferenceMutability,
 ) -> Option<(usize, bool)> {
     if uses.is_none() && !wholly_checked_receiver_body(caller) { return None; }
-    let (origins, optional) = checked_projected_call_origins(caller, call)?;
+    let (origins, optional) = checked_projected_call_origins(caller, call, mode)?;
     let at = caller.cfg.points.get(call.0)?;
     let [read] = at.successors.as_slice() else { return None; };
     let read = caller.cfg.points.get(read.0)?;
@@ -6845,7 +6856,8 @@ type CheckedReceiverAliasRows<'a> = HashMap<(ByteSpan, ByteSpan), Option<&'a Ref
 fn exact_receiver_alias_rows<'a>(caller: &'a Body<'_>) -> CheckedReceiverAliasRows<'a> {
     let mut rows = HashMap::new();
     for region in &caller.sites.structure.blocks {
-        for (source, declaration, _) in region.items.iter().filter_map(exact_checked_receiver_item) {
+        for (source, declaration, _, mode) in region.items.iter().filter_map(exact_checked_receiver_item) {
+            if mode != ScalarReferenceMutability::Shared { continue; }
             let Some(PlainNameIdentity::Lexical(binding)) = caller.sites.prepared_plain_name(source) else { continue; };
             rows.entry((region.span, declaration)).and_modify(|found| *found = None).or_insert(Some(binding));
         }
@@ -6857,6 +6869,7 @@ fn validate_checked_receiver_uses<'a, 'b>(
     caller: &'b Body<'_>, points: impl Iterator<Item = &'a ReferenceFlowPoint>,
     origins: &BTreeSet<ReferenceOriginId>, binding: &ReferenceBindingId, call: CfgPointId, bind: CfgPointId,
     enclosing: Option<ByteSpan>, alias_rows: Option<&std::cell::OnceCell<CheckedReceiverAliasRows<'b>>>,
+    mode: ScalarReferenceMutability,
 ) -> Option<BTreeSet<CfgPointId>> {
     let mut uses = BTreeSet::new();
     let mut loaded_outputs = BTreeSet::new();
@@ -6905,13 +6918,22 @@ fn validate_checked_receiver_uses<'a, 'b>(
             uses.insert(point.id);
             continue;
         }
+        if let CfgPointKind::AssignThrough { place: ScalarPlace::Dereference { .. }, pointer_point, rhs_point, .. } = &point.kind {
+            let read = caller.cfg.points.get(pointer_point.0)?;
+            if mode != ScalarReferenceMutability::Mutable
+                || !matches!(&read.kind, CfgPointKind::Read { binding: actual } if actual == binding)
+                || read.successors.as_slice() != [point.id]
+                || caller.cfg.points.get(rhs_point.0)?.possible_origins.as_ref().is_some_and(|origins| !origins.is_empty())
+            { return None; }
+            continue;
+        }
         let CfgPointKind::Read { binding: actual } = &point.kind else { return None; };
         if actual != binding && !aliases.contains(actual) { return None; }
         let [next] = point.successors.as_slice() else { return None; };
         let next = caller.cfg.points.get(next.0)?;
         if let CfgPointKind::Bind { binding: alias } = &next.kind {
             let rows = alias_rows?.get_or_init(|| exact_receiver_alias_rows(caller));
-            if alias.kind != ReferenceBindingKind::Declared
+            if mode != ScalarReferenceMutability::Shared || alias.kind != ReferenceBindingKind::Declared
                 || alias.source != binding.source || alias.function_span != binding.function_span
                 || alias.block_span.start < binding.block_span.start || alias.block_span.end > binding.block_span.end
                 || next.possible_origins.as_ref() != Some(actual_origins)
@@ -6920,7 +6942,10 @@ fn validate_checked_receiver_uses<'a, 'b>(
             { return None; }
             continue;
         }
-        if matches!(&next.kind, CfgPointKind::ReadPlace { pointer_point: Some(pointer), reads_origin: false, .. } if *pointer == point.id) {
+        if matches!(&next.kind, CfgPointKind::ReadPlace { pointer_point: Some(pointer), reads_origin: false, .. } if *pointer == point.id)
+            || mode == ScalarReferenceMutability::Mutable
+                && matches!(&next.kind, CfgPointKind::AssignThrough { pointer_point, .. } if *pointer_point == point.id)
+        {
             continue;
         }
         let [compare] = next.successors.as_slice() else { return None; };

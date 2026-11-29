@@ -5472,7 +5472,7 @@ fn checked_address_type_in_module(
     overloads: &ScalarTypingView<'_>,
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> ScalarType {
-    if mutability == ScalarReferenceMutability::Shared {
+    if mutability == ScalarReferenceMutability::Shared || inference.nominates_anonymous_mutable_projection() {
         if let ScalarPlace::Index { base, index, .. } = place {
             let mut cursor = base.as_ref();
             let rooted = loop {
@@ -5552,7 +5552,8 @@ fn checked_address_type_in_module(
         };
         if named_root {
             let inner = place_type_in_module(place, scope, module, modules, diagnostics, overloads, inference);
-            let nested_copy = !direct && mutability == ScalarReferenceMutability::Shared
+            let nested_copy = !direct
+                && (mutability == ScalarReferenceMutability::Shared || inference.nominates_anonymous_mutable_projection())
                 && overloads.module_ordinal_for_source(&field.structure.source)
                     .and_then(|ordinal| modules.get(ordinal))
                     .and_then(|owner| owner.structs.get(field.structure.index))

@@ -1640,7 +1640,7 @@ impl<'a> ProjectedExtents<'a> {
                     ordinal: ordinal.0, checked_reference: true, indexed: Some(indexed), read: issue, moved: output, output,
                 })
             } else {
-                let choice = self.indexed_checked_alternatives(ordinal, pointee)?;
+                let choice = self.indexed_checked_alternatives(ordinal, pointee, crate::scalar::ScalarReferenceMutability::Shared)?;
                 for (&issue, indexed) in &choice.arms {
                     let key = validate_backing(issue, indexed)?;
                     conditional_children.insert(key, IndexedChildPresence::Conditional);
@@ -1794,7 +1794,7 @@ impl<'a> ProjectedExtents<'a> {
     }
 
     fn indexed_checked_alternatives(
-        &self, ordinal: OccurrenceOrdinal, pointee: &ScalarType,
+        &self, ordinal: OccurrenceOrdinal, pointee: &ScalarType, mode: crate::scalar::ScalarReferenceMutability,
     ) -> Option<CheckedIndexedAlternatives> {
         let mut arms = BTreeMap::new();
         let mut places = BTreeMap::new();
@@ -1819,7 +1819,7 @@ impl<'a> ProjectedExtents<'a> {
             let (origin, owner, field) = self.checked_backing_origin(point.id, receipt.address)?;
             let indexed = self.indexed_checked_result(point.id)?;
             if &indexed.pointee != pointee || &indexed.backing.owner != owner || &indexed.backing.field != field
-                || indexed.backing.mode != crate::scalar::ScalarReferenceMutability::Shared
+                || indexed.backing.mode != mode
                 || places.insert(indexed.element_place, point.id).is_some() || !addresses.insert(receipt.address.0)
                 || arms.insert(point.id, indexed).is_some()
             { return None; }
@@ -1838,7 +1838,14 @@ impl<'a> ProjectedExtents<'a> {
     pub(in crate::scalar) fn closed_indexed_checked_alternatives(
         &self, project: &crate::scalar::ScalarProject, ordinal: OccurrenceOrdinal, pointee: &ScalarType,
     ) -> Option<ClosedProjectedOwner> {
-        let choice = self.indexed_checked_alternatives(ordinal, pointee)?;
+        self.closed_indexed_checked_alternatives_for_mode(project, ordinal, pointee, crate::scalar::ScalarReferenceMutability::Shared)
+    }
+
+    pub(in crate::scalar) fn closed_indexed_checked_alternatives_for_mode(
+        &self, project: &crate::scalar::ScalarProject, ordinal: OccurrenceOrdinal, pointee: &ScalarType,
+        mode: crate::scalar::ScalarReferenceMutability,
+    ) -> Option<ClosedProjectedOwner> {
+        let choice = self.indexed_checked_alternatives(ordinal, pointee, mode)?;
         let mut lane_structures = BTreeSet::new();
         let mut lanes = BTreeMap::new();
         for indexed in choice.arms.values() {

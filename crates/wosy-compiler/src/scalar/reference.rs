@@ -423,6 +423,7 @@ pub(super) struct ReferenceFlowBuilder<'a> {
     checked_scalar_storage: BTreeSet<ReferenceBindingId>,
     checked_result_origins: BTreeSet<ReferenceOriginId>,
     projected_root_result_candidates: HashSet<OccurrenceOrdinal>,
+    anonymous_projected_result: bool,
     proof_points: CallablePointFacts,
     short_circuit_presence: Option<(OccurrenceOrdinal, ReferenceBindingId, bool)>,
     has_projected_child: bool,
@@ -585,7 +586,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
             independent_checked_query: aggregate::checked_scalar_output(&call_sites.boundary.root_outputs),
             checked_scalar_storage: BTreeSet::new(),
             checked_result_origins: BTreeSet::new(),
-            projected_root_result_candidates: call_sites.projected_root_result_candidates(),
+            projected_root_result_candidates: call_sites.projected_root_result_candidates(function.name.is_empty()),
+            anonymous_projected_result: function.name.is_empty(),
             short_circuit_presence: None,
             proof_points: CallablePointFacts {
                 has_grouped_assignment_capture: Some(false),
@@ -3757,7 +3759,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         scope,
                         BTreeSet::from([id]),
                     );
-                    if parent_id.is_none() && *mutability == ScalarReferenceMutability::Shared
+                    if parent_id.is_none() && (*mutability == ScalarReferenceMutability::Shared || self.anonymous_projected_result)
                         && self.projected_root_result_candidates.contains(&ordinal)
                     {
                         self.record_projected_array_access(borrow, place_ordinal, None);
@@ -10015,9 +10017,20 @@ fn conflicting_live_loan(
     place: &ReferencePlaceId,
     access: LoanAccess<'_>,
 ) -> Vec<SourceSpan> {
+    conflicting_live_loan_except_holder(liveness, facts, state, point, place, access, None)
+}
+
+fn conflicting_live_loan_except_holder(
+    liveness: &ConflictLiveness<'_>, facts: &[ReferenceOrigin], state: &ReferenceEdgeState,
+    point: CfgPointId, place: &ReferencePlaceId, access: LoanAccess<'_>,
+    exclusive_alternatives: Option<&ReferenceBindingId>,
+) -> Vec<SourceSpan> {
     let place = available_place_for_check(place);
     let mut conflicts = Vec::new();
     for (binding, origins) in &state.bindings {
+        // Only the exact selected holder has mutually exclusive alternatives.
+        // Every other live binding and projected loan is still checked.
+        if exclusive_alternatives == Some(binding) { continue; }
         let mut reachable = false;
         for origin in origins {
             let Some(loan) = conflicting_loan(facts, *origin, &place, access) else {
@@ -10515,6 +10528,36 @@ fn write_projected_reference(
         origins: origins.clone(),
         uninitialized: false,
     });
+}
+
+fn exact_inline_exclusive_write_holder<'a>(
+    point: &ReferenceFlowPoint, original: &'a [ReferenceFlowPoint], facts: &[ReferenceOrigin],
+    state: &ReferenceEdgeState, families: &[(CfgPointId, std::sync::Arc<[ReferenceOrigin]>)],
+) -> Option<&'a ReferenceBindingId> {
+    if families.is_empty() { return None; }
+    let CfgPointKind::AssignThrough { pointer_point, place: ScalarPlace::Dereference { .. }, .. } = &point.kind else {
+        return None;
+    };
+    let read = original.get(pointer_point.0)?;
+    let CfgPointKind::Read { binding } = &read.kind else { return None; };
+    if read.successors.as_slice() != [point.id] || read.scope != point.scope { return None; }
+    let origins = state.point_values.get(*pointer_point)?;
+    if origins.is_empty() || state.bindings.get(binding) != Some(origins) { return None; }
+    let mut selected = None;
+    for id in origins {
+        let call = match facts.get(id.0)? {
+            ReferenceOrigin::Null { .. } => continue,
+            ReferenceOrigin::Fresh { loan, .. } if loan.mode == ScalarReferenceMutability::Mutable && loan.parent.is_none() =>
+                match loan.origin_place.binding.kind {
+                    ReferenceBindingKind::CallOutput { point, output: 0 } => point,
+                    _ => return None,
+                },
+            _ => return None,
+        };
+        if selected.replace(call).is_some_and(|prior| prior != call) { return None; }
+    }
+    families.binary_search_by_key(&selected?, |&(call, _)| call).ok()?;
+    Some(binding)
 }
 
 fn assignment_pointer_candidates(
@@ -13469,6 +13512,8 @@ fn transfer_reference_facts(
                     };
                 }
             }
+            let inline_exclusive_write = assignment_pointer.as_ref().and_then(|_| exact_inline_exclusive_write_holder(
+                &point, original_points, cfg.facts, &state, cfg.inline_checked_origins));
             if let Some(origins) = assignment_pointer {
                 if let Some(origins) = origins.filter(|origins| !origins.is_empty()) {
                     let CfgPointKind::AssignThrough {
@@ -13478,10 +13523,11 @@ fn transfer_reference_facts(
                         unreachable!()
                     };
                     for origin in &origins {
-                        if matches!(
-                            &cfg.facts[origin.0],
-                            ReferenceOrigin::Null { .. } | ReferenceOrigin::Invalid { .. }
-                        ) {
+                        if matches!(&cfg.facts[origin.0], ReferenceOrigin::Invalid { .. })
+                            || matches!(&cfg.facts[origin.0], ReferenceOrigin::Null { .. }) && inline_exclusive_write.is_none()
+                        {
+                            // The private inline consumer retains the linked
+                            // checked null trap before its ordinary scalar store.
                             errors.push(ReferenceAnalysisError::MissingContext {
                                 source_span: point.source_span.clone(),
                                 reason:
@@ -14145,12 +14191,9 @@ fn transfer_reference_facts(
                         {
                             state.replaced_array_extents.insert(target.binding.clone());
                         }
-                        let origins = conflicting_live_loan(
-                            &liveness, &cfg.facts,
-                            &state,
-                            id,
-                            &target,
-                            LoanAccess::WriteThrough(candidate, projected_write),
+                        let origins = conflicting_live_loan_except_holder(
+                            &liveness, &cfg.facts, &state, id, &target,
+                            LoanAccess::WriteThrough(candidate, projected_write), inline_exclusive_write,
                         );
                         if !origins.is_empty() {
                             errors.push(ReferenceAnalysisError::ConflictingPlace {
@@ -15738,10 +15781,11 @@ impl FunctionCallSites {
     // Enrollment is not authorization: use only actual final-output positions
     // of the root and of its own value-producing conditionals. The typed CFG
     // later checks real origin equality and exactly one reached terminal.
-    fn projected_root_result_candidates(&self) -> HashSet<OccurrenceOrdinal> {
+    fn projected_root_result_candidates(&self, anonymous: bool) -> HashSet<OccurrenceOrdinal> {
         let mut result = HashSet::new();
         let root_ty = matches!(self.boundary.root_outputs.as_slice(), [slot] if matches!(slot.ty,
-            ScalarType::CheckedReference { mutability: ScalarReferenceMutability::Shared, .. }));
+            ScalarType::CheckedReference { mutability, .. }
+                if mutability == ScalarReferenceMutability::Shared || anonymous));
         if !root_ty { return result; }
         let one_result = |block: BlockOrdinal| {
             let mut values = self.structure.blocks.get(block.0)?.final_outputs();

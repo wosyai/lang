@@ -1492,8 +1492,8 @@ pub(super) fn finish_indexed_checked_choice(
         || nodes.expression_ordinal(expression) != Some(choice.ordinal)
         || !frame.indexed_return_arms.iter().eq(choice.places.keys()) || frame.indexed_null_arms != choice.nulls
         || !matches!(outputs.outputs.as_slice(), [output] if matches!(&output.ty,
-            ScalarType::CheckedReference { inner, mutability: crate::scalar::ScalarReferenceMutability::Shared }
-                if first.is_some_and(|arm| inner.as_ref() == &arm.pointee)))
+            ScalarType::CheckedReference { inner, mutability }
+                if first.is_some_and(|arm| inner.as_ref() == &arm.pointee && *mutability == arm.backing.mode)))
         || !matches!(result, EmitValue::Basic(BasicValueEnum::IntValue(_)))
     { return Err("checked return join lost an authored original backing alternative".into()); }
     frame.returned = true;
@@ -1509,7 +1509,7 @@ pub(super) fn capture_checked_return<'ctx>(
     let returned = frame.plan.returning.as_ref().filter(|result| result.checked_reference)
         .ok_or("missing checked projected result receipt")?;
     let mut expressions = block.final_expressions();
-    let Some((expression @ ScalarExpression::CheckedAddress { place, .. }, _)) = expressions.next()
+    let Some((expression @ ScalarExpression::CheckedAddress { place, mutability: authored_mode, .. }, _)) = expressions.next()
         else { return Err("missing checked projected result expression".into()); };
     let place = nodes.place_ordinal(place).ok_or("checked projected result lacks its typed place")?;
     if let Some(indexed) = &returned.indexed {
@@ -1517,8 +1517,8 @@ pub(super) fn capture_checked_return<'ctx>(
         if frame.returned || expressions.next().is_some() || !nodes.is_root_block(block)
             || nodes.expression_ordinal(expression) != Some(returned.ordinal) || place != terminal
             || !matches!(outputs.outputs.as_slice(), [output] if matches!(&output.ty,
-                ScalarType::CheckedReference { inner, mutability: crate::scalar::ScalarReferenceMutability::Shared }
-                    if inner.as_ref() == &indexed.pointee))
+                ScalarType::CheckedReference { inner, mutability }
+                    if inner.as_ref() == &indexed.pointee && *mutability == indexed.backing.mode && mutability == authored_mode))
             || !matches!(result, EmitValue::Basic(BasicValueEnum::IntValue(_)))
         { return Err("indexed checked result changed its authored signature".into()); }
         let root = borrow_parent(&frame, state.target_layout, &indexed.backing)?.clone();
@@ -1541,8 +1541,8 @@ pub(super) fn capture_checked_return<'ctx>(
         || nodes.expression_ordinal(expression) != Some(returned.ordinal)
         || !frame.accesses.contains(&place) || access.owner != returned.owner || access.field != returned.field
         || !matches!(outputs.outputs.as_slice(), [output] if matches!(&output.ty,
-            ScalarType::CheckedReference { inner, mutability: crate::scalar::ScalarReferenceMutability::Shared }
-                if inner.as_ref() == element))
+            ScalarType::CheckedReference { inner, mutability }
+                if inner.as_ref() == element && mutability == authored_mode))
         || !matches!(result, EmitValue::Basic(BasicValueEnum::IntValue(_)))
     { return Err("checked projected result changed its exact origin or output".into()); }
     let key = (returned.source.clone(), returned.field.clone());
