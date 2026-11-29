@@ -45421,6 +45421,52 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
 
     #[cfg(feature = "internal-checker")]
     #[test]
+    fn observed_provider_uses_typed_integer_conversion_across_mutable_store() {
+        use super::super::checker_flow::ProjectedStorage;
+        use super::stateful_provider::{ProviderStop, take_requirement_results};
+        let app=source("src/main.w","provider-mixed-width");
+        let text=r#"%%start
+            i32 latest=0;
+            unit(i8) update=fn(input){
+                latest=core.int_trunc<i32>(core.int_extend<u64>(input));
+                core.require(latest==-128,{.stdout="";.stderr="stored signed narrow";.code=83;.files=[];});
+            };
+        %%end"#;
+        for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+            let prepared=prepare_checker_project(vec![(declarations(&app,text),Vec::new())],vec![app.clone()],
+                ScalarPreparationInputs {target_layout}).unwrap();
+            let (project,calls)=prepared.parts(); let root=&project.modules[0];
+            let identity=root.items.iter().find_map(|item|match item {
+                ScalarItem::Binding(b) if b.name=="latest"=>Some(wosy_syntax::SourceSpan::new(app.clone(),b.name_span)),
+                _=>None,
+            }).unwrap();
+            let target=(0,root.items.iter().position(|x|matches!(x,ScalarItem::Function(f) if f.name=="update")).unwrap());
+            for (entry,success) in [(-128,true),(-127,false)] {
+                let mut row=ProjectedStorage::default();
+                row.register_arbitrary_integer(identity.clone(),&ScalarType::I32).unwrap();
+                let mut dispatch=stateful_provider::Dispatch::default();
+                take_requirement_results();
+                let outcome=stateful_provider::run(project,calls,target,
+                    vec![ObservedExactValue::Integer(ScalarType::I8,entry.into())],&mut row,true,&mut dispatch,
+                    &HashMap::new(),&[InitializationVisit::Started],false,&std::cell::Cell::new(false),|_,_,_|None,|_,_,_|None);
+                let selected=take_requirement_results();
+                let stop=dispatch.take_stop();
+                if success {
+                    assert!(outcome.is_some() && stop.is_none() && matches!(selected.as_slice(),[(_,true)]),
+                        "{target_layout:?} exact {entry}: {stop:?}, {selected:?}");
+                    assert_eq!(row.observed_atom(&identity),Some(ObservedExactValue::Integer(ScalarType::I32,entry.into())));
+                } else {
+                    assert!(outcome.is_none() && matches!(stop.as_ref(),Some(ProviderStop::RefutedRow {..}))
+                        && matches!(selected.as_slice(),[(_,false)]),
+                        "{target_layout:?} refutation {entry}: {stop:?}, {selected:?}");
+                    assert_eq!(row.observed_atom(&identity),None,"failed row must not publish its store");
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
     fn observed_worklist_uses_complete_state_after_an_unrelated_early_entry() {
         use super::super::checker_flow::{ProjectedStorage, ObservedNominalCell, observed_f32_array::Cell};
         let app=source("src/main.w","worklist-late-typed-construction");

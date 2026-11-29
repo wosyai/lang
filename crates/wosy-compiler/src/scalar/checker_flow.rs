@@ -13095,6 +13095,31 @@ fn exact_integer_tree<'a>(
 }
 
 #[cfg(feature = "internal-checker")]
+fn reinterpret_exact_integer(value: BigInt, min: &BigInt, max: &BigInt, modulus: &BigInt) -> BigInt {
+    if &value >= min && &value <= max { return value; }
+    // Reinterpret the retained bits with destination signedness. SEXT
+    // versus ZEXT is already reflected by the typed source value.
+    let residue = (value - min) % modulus;
+    if residue.sign() == num_bigint::Sign::Minus {
+        residue + modulus + min
+    } else {
+        residue + min
+    }
+}
+
+#[cfg(feature = "internal-checker")]
+pub(super) fn apply_exact_integer_conversion(
+    calls: &FunctionCallSites, site: OccurrenceOrdinal, observed_type: &ScalarType, value: BigInt,
+) -> Option<(ScalarType, BigInt)> {
+    let (_, input) = exact_numeric_conversion(calls, site)?;
+    if input != observed_type || !super::typecheck::integer_literal_fits_type(&value, input) { return None; }
+    let target = calls.structure.checked_types.expressions.get(&site)?;
+    let (min, max) = super::typecheck::integer_bounds(target)?;
+    let modulus = &max - &min + 1u8;
+    Some((target.clone(), reinterpret_exact_integer(value, &min, &max, &modulus)))
+}
+
+#[cfg(feature = "internal-checker")]
 fn run_exact_integer_tree(
     tape: &ExactIntegerTree<'_>, row: &IntegerRow, stack: &mut Vec<BigInt>,
 ) -> Option<BigInt> {
@@ -13109,14 +13134,9 @@ fn run_exact_integer_tree(
                 stack.push(apply_observed_integer_operator_with_bounds(operation, left, right, min, max)?);
             }
             ExactIntegerTreeStep::Convert(layout) => {
-                let value = stack.last_mut()?;
+                let value = stack.pop()?;
                 let (_, min, max, modulus) = &tape.layouts[layout];
-                // Reinterpret the retained bits with destination signedness.
-                // SEXT vs ZEXT is already reflected by the signed/unsigned
-                // mathematical representation of the typed source.
-                if &*value < min || &*value > max {
-                    *value = ((&*value - min) % modulus + modulus) % modulus + min;
-                }
+                stack.push(reinterpret_exact_integer(value, min, max, modulus));
             }
         }
     }

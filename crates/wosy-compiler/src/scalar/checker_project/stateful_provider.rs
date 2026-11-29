@@ -1359,27 +1359,14 @@ pub(super) fn run<'a>(
                     values.push(ResultValue::Scalar(ExactValue::Integer(ScalarType::I32,value.truncate_to_i32()?.into())));
                     continue;
                 }
-                if body.resolved_call_site(site)?.target==ResolvedCallTarget::Core(super::super::CoreOperationId::IntExtend) {
-                    let [ExactValue::Integer(input,value)]=args.as_slice() else { return None; };
-                    let value=match (input,&out.ty) {
-                        (ScalarType::I32,ScalarType::U64)=>BigInt::from(i64::from(i32::try_from(value).ok()?) as u64),
-                        (ScalarType::I32,ScalarType::I64)=>BigInt::from(i64::from(i32::try_from(value).ok()?)),
-                        (ScalarType::U8,ScalarType::I32)=>BigInt::from(i32::from(u8::try_from(value).ok()?)),
-                        _=>return None,
-                    };
-                    values.push(ResultValue::Scalar(ExactValue::Integer(out.ty.clone(),value)));
-                    continue;
-                }
-                if body.resolved_call_site(site)?.target==ResolvedCallTarget::Core(super::super::CoreOperationId::IntTrunc) {
-                    let [ExactValue::Integer(input,value)]=args.as_slice() else { return None; };
-                    let value=match (input,&out.ty) {
-                        (ScalarType::I32,ScalarType::U16)=>BigInt::from(i32::try_from(value).ok()? as u16),
-                        (ScalarType::I32,ScalarType::U8)=>BigInt::from(i32::try_from(value).ok()? as u8),
-                        (ScalarType::I64,ScalarType::I32)=>BigInt::from(i64::try_from(value).ok()? as i32),
-                        (ScalarType::U64,ScalarType::I32)=>BigInt::from(u64::try_from(value).ok()? as i32),
-                        _=>return None,
-                    };
-                    values.push(ResultValue::Scalar(ExactValue::Integer(out.ty.clone(),value)));
+                if matches!(body.resolved_call_site(site)?.target,
+                    ResolvedCallTarget::Core(super::super::CoreOperationId::IntExtend | super::super::CoreOperationId::IntTrunc))
+                {
+                    let [ExactValue::Integer(input, value)] = args.as_slice() else { return None; };
+                    let (target, converted) = super::super::checker_flow::apply_exact_integer_conversion(
+                        body, site, input, value.clone())?;
+                    if target != out.ty { return None; }
+                    values.push(ResultValue::Scalar(ExactValue::Integer(target, converted)));
                     continue;
                 }
                 let child=authenticate_prepared_direct_edge(project,calls,frame.target.0,body,site,signature)?;
