@@ -40229,11 +40229,7 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
             assert_eq!(failure.files()[1].text.as_ref(), b"{\"type\":{\"kind\":\"u8\"},\"value\":2}\n");
         }
         let underflow = text.replace("initial == 1", "initial == 0");
-        let over_budget = text.replace("initial == 1 || initial == 3", "initial <= 64")
-            .replace("remaining - 1", "remaining + 1");
-        for refusals in [underflow, over_budget] {
-            assert!(matches!(run(&refusals, ScalarCheckerScope::CurrentPackage), Err(ProjectCheck::Unsupported)));
-        }
+        assert!(matches!(run(&underflow, ScalarCheckerScope::CurrentPackage), Err(ProjectCheck::Unsupported)));
         let returning = r#"%%start
             u8(u8) debit = fn(initial) {
                 u8 core.context.remaining = initial;

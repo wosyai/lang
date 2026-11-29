@@ -2139,3 +2139,92 @@ fn wide_joint_result_proofs_keep_the_real_first_typed_pair_witness() {
         }
     }
 }
+
+#[test]
+fn contextual_counter_updates_preserve_wide_real_preimages_and_wrap_boundaries() {
+    use wosy_compiler::{
+        derive_scalar_declarations_from_cst, parse_source, prepare_loaded_scalar_ordered_local_proof_contexts,
+        ScalarCheckerScope, ScalarPreparationInputs, ScalarTargetLayout,
+    };
+    let owner = wosy_syntax::SourceIdentity::new("local".into(), "app".into(), "src/main.w".into(),
+        "wide-contextual-counter-preimage".into());
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let run_for = |ty: &str, body: &str| {
+            let src = format!("%%start\nunit({ty}) transfer = fn(initial) {{ {body} }};\n%%end");
+            let parsed = parse_source(owner.clone(), src, &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            prepare_loaded_scalar_ordered_local_proof_contexts(
+                vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
+                [], vec![owner.clone()], ScalarPreparationInputs { target_layout }, ScalarCheckerScope::CurrentPackage, Vec::new(),
+            ).unwrap().run()
+        };
+        let run = |body: &str| run_for("u8", body);
+        let subtraction = r#"
+            if (initial >= 2) {
+                u8 core.context.remaining = initial;
+                u8 previous = core.context.remaining;
+                core.context.remaining = core.context.remaining - 1;
+                u8 middle = core.context.remaining;
+                core.context.remaining = core.context.remaining - 1;
+                u8 current = core.context.remaining;
+                core.require(previous == initial && previous > middle && middle > current,
+                    {.stdout="";.stderr="correlation";.code=5;.files=[];});
+                if (current == 198) {
+                    core.require(previous == 200 && middle == 199,
+                        {.stdout="";.stderr="exact preimage";.code=7;.files=[
+                            {.path="previous.json";.state=previous;},
+                            {.path="current.json";.state=core.context.remaining;}
+                        ];});
+                };
+            };
+        "#;
+        let proof = run(subtraction).unwrap();
+        assert!(proof.active && proof.directives.is_empty());
+        let invalid = run(&subtraction.replace("previous == 200", "previous != 200")).unwrap();
+        let [failure] = invalid.directives.as_slice() else { panic!("only the selected original input fails"); };
+        assert_eq!(failure.code().to_string(), "7");
+        let [old, current] = failure.files() else { panic!("expected the two authored snapshots"); };
+        assert_eq!(old.text.as_ref(), b"{\"type\":{\"kind\":\"u8\"},\"value\":200}\n");
+        assert_eq!(current.text.as_ref(), b"{\"type\":{\"kind\":\"u8\"},\"value\":198}\n");
+        assert!(failure.witness.intervals_at(0, 0).unwrap().map(|(lo, hi)| (lo.to_string(), hi.to_string()))
+            .eq([("200".into(), "200".into())]));
+        assert!(run(&subtraction.replace("initial >= 2", "initial >= 0")).is_err(),
+            "reachable checked underflow cannot be removed from the proof");
+        let wrapping = r#"
+            u8 core.context.remaining = initial;
+            u8 previous = core.context.remaining;
+            core.context.remaining = core.context.remaining +@ 1;
+            u8 current = core.context.remaining;
+            if (previous == 255) {
+                core.require(current == 0, {.stdout="";.stderr="wrap";.code=11;.files=[];});
+            } else {
+                core.require(current > previous, {.stdout="";.stderr="order";.code=13;.files=[];});
+            };
+        "#;
+        let proof = run(wrapping).unwrap();
+        assert!(proof.active && proof.directives.is_empty());
+        let invalid = run(&wrapping.replace("current == 0", "current == 1")).unwrap();
+        let [failure] = invalid.directives.as_slice() else { panic!("only the wrap endpoint fails"); };
+        assert_eq!(failure.code().to_string(), "11");
+        assert!(failure.witness.intervals_at(0, 0).unwrap().map(|(lo, hi)| (lo.to_string(), hi.to_string()))
+            .eq([("255".into(), "255".into())]));
+        let signed = r#"
+            i8 core.context.remaining = initial;
+            i8 previous = core.context.remaining;
+            core.context.remaining = core.context.remaining +@ -1;
+            i8 current = core.context.remaining;
+            if (previous == -128) {
+                core.require(current == 127, {.stdout="";.stderr="signed wrap";.code=15;.files=[];});
+            } else {
+                core.require(current < previous, {.stdout="";.stderr="signed order";.code=17;.files=[];});
+            };
+        "#;
+        let proof = run_for("i8", signed).unwrap();
+        assert!(proof.active && proof.directives.is_empty());
+        let invalid = run_for("i8", &signed.replace("current == 127", "current == 126")).unwrap();
+        let [failure] = invalid.directives.as_slice() else { panic!("only the signed wrap endpoint fails"); };
+        assert_eq!(failure.code().to_string(), "15");
+        assert!(failure.witness.intervals_at(0, 0).unwrap().map(|(lo, hi)| (lo.to_string(), hi.to_string()))
+            .eq([("-128".into(), "-128".into())]));
+    }
+}

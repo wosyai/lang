@@ -2495,6 +2495,58 @@ impl IntegerRow {
         Some((equal, AffineOverwrite::Replace(Some(Rc::new(IntegerAffineAxes { anchor: *anchor, members })))))
     }
 
+    #[cfg(feature = "internal-checker")]
+    fn write_contextual_affine_value(
+        &mut self, axis: usize, transform: IntegerAffineTransform,
+        minimum: &BigInt, maximum: &BigInt, work: &mut usize,
+    ) -> Option<()> {
+        let domain = self.get(axis)?;
+        transform.fits(domain, minimum, maximum)?;
+        if transform.identity_everywhere() { return Some(()); }
+        charge_call_work(work, domain.interval_count())?;
+        let image = Rc::new(transform.apply(domain, false));
+        let (equal, affine) = self.prepare_affine_overwrite(axis, false, work)?;
+        let old_canonical = self.canonical_axis(axis);
+
+        // Take a real surviving preimage before detaching the assigned slot.
+        let from = if image.singleton_value().is_some() { None }
+            else if old_canonical != axis { Some((old_canonical, transform)) }
+            else if let EqualOverwrite::Promote { axis: next, .. } = &equal {
+                Some((*next, transform))
+            } else if let Some(class) = self.affine.as_deref().filter(|class| class.contains(axis)) {
+                let survivor = std::iter::once(class.anchor).chain(class.members.iter().map(|&(i, _)| i))
+                    .find(|&i| i != axis)?;
+                Some((survivor, transform.compose(class.between(survivor, axis)?.as_ref())))
+            } else { None };
+
+        self.overwrite_prepared(axis, image, false, equal);
+        if let AffineOverwrite::Replace(next) = affine { self.affine = next; }
+        let Some((origin, transform)) = from else { return Some(()); };
+        if let Some(class) = &mut self.affine {
+            let for_anchor = if origin == class.anchor { transform } else { transform.compose(class.member(origin)?) };
+            charge_call_work(work, class.members.len().saturating_add(1))?;
+            let class = Rc::make_mut(class);
+            if axis < class.anchor {
+                // Lexical truncation must not preserve a member after its
+                // anchor: rebase if the reassigned slot is now the first.
+                let inverse = Rc::new(for_anchor.inverse());
+                for (_, current) in &mut class.members {
+                    *current = Rc::new(current.compose(&inverse));
+                }
+                class.members.insert(0, (class.anchor, inverse));
+                class.anchor = axis;
+            } else {
+                let at = class.members.partition_point(|&(member, _)| member < axis);
+                class.members.insert(at, (axis, Rc::new(for_anchor)));
+            }
+        } else {
+            let (anchor, member, relation) = if origin < axis { (origin, axis, transform) }
+                else { (axis, origin, transform.inverse()) };
+            self.affine = Some(Rc::new(IntegerAffineAxes { anchor, members: vec![(member, Rc::new(relation))] }));
+        }
+        Some(())
+    }
+
     fn truncate(&mut self, depth: usize) {
         if let Some(ProjectedEntry::Linked(axis)) = self.entry.as_deref() {
             if *axis >= depth {
@@ -10295,11 +10347,13 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                                 &exact
                             }
                         };
-                        path = path.finite_ordinary_calculation(
-                            AuthoredIntegerOperation::checked(&update.operator)?, (None, Some(axis)),
-                            (Some(amount), None), ty, FiniteIntegerInstall::OverwriteSource,
+                        path = path.overwrite_contextual_counter(
+                            AuthoredIntegerOperation::checked(&update.operator)?, axis, amount, ty,
                             roots.ordinary_local_work.get_or_insert(0),
                         )?;
+                        if path.0.iter().any(|row| row.affine.is_some()) {
+                            roots.affine_work.get_or_insert(0);
+                        }
                         continue;
                     }
                 }
@@ -11047,8 +11101,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                                     {
                                         path = path.bind_closed_radix(operation, left.1?, right.0?, &receiver.ty, work)?;
                                     } else {
-                                        path = path.finite_ordinary_calculation(operation, left, right, &receiver.ty,
-                                            FiniteIntegerInstall::Append, work)?;
+                                        path = path.finite_ordinary_calculation(operation, left, right, &receiver.ty, work)?;
                                     }
                                 } else {
                                     path.append_ordinary_calculation(operation, left, right, &receiver.ty,
@@ -12286,13 +12339,6 @@ fn compute_row_integer_operation(
 }
 
 #[cfg(feature = "internal-checker")]
-#[derive(Clone, Copy)]
-enum FiniteIntegerInstall {
-    Append,
-    OverwriteSource,
-}
-
-#[cfg(feature = "internal-checker")]
 fn realize_radix_rows(rows: Vec<IntegerRow>, work: &mut usize) -> Option<Vec<IntegerRow>> {
     let mut realized = Vec::with_capacity(rows.len());
     for row in rows {
@@ -12503,10 +12549,64 @@ impl IntegerInputs {
         Some(Self(output))
     }
 
+    fn overwrite_contextual_counter(
+        self, operation: AuthoredIntegerOperation, axis: usize, amount: &BigInt, ty: &ScalarType,
+        work: &mut usize,
+    ) -> Option<Self> {
+        use num_bigint::Sign::{Minus, NoSign, Plus};
+        let (minimum, maximum) = super::typecheck::integer_bounds(ty)?;
+        let width = &maximum - &minimum + BigInt::from(1u8);
+        let (offset, wrapping) = match operation {
+            AuthoredIntegerOperation::Add => (amount.clone(), None),
+            AuthoredIntegerOperation::Subtract => (-amount, None),
+            AuthoredIntegerOperation::WrappingAdd => match amount.sign() {
+                Plus => (amount.clone(), Some((IntegerRelation::from_operator(&BinaryOperator::LessEqual)?, &maximum - amount, amount - &width))),
+                Minus => (amount.clone(), Some((IntegerRelation::from_operator(&BinaryOperator::GreaterEqual)?, &minimum - amount, amount + &width))),
+                NoSign => (amount.clone(), None),
+            },
+            _ => return None,
+        };
+        let mut rows = Vec::with_capacity(self.0.len());
+        for row in self.0 {
+            if row.entry.is_some() || row.has_closed_radix() { return None; }
+            let domain = row.get(axis)?;
+            charge_call_work(work, domain.interval_count().saturating_add(1))?;
+            if let Some((relation, bound, wrapped)) = &wrapping {
+                let (unwrapped, overflow) = domain.split_relation(*relation, bound);
+                let offered = [(unwrapped, &offset), (overflow, wrapped)];
+                let survivor_count = offered.iter().filter(|(domain, _)| !domain.is_empty()).count();
+                let mut row = Some(row);
+                let mut left = survivor_count;
+                for (preimage, translation) in offered {
+                    if preimage.is_empty() { continue; }
+                    left = left.checked_sub(1)?;
+                    let mut piece = if left == 0 { row.take()? } else {
+                        let original = row.as_ref()?;
+                        charge_call_work(work, original.len().saturating_add(original.equal_axes().len()))?;
+                        original.clone()
+                    };
+                    if survivor_count > 1 {
+                        piece.charge_affine_replacement(axis, preimage.interval_count(), work)?;
+                        piece.replace_domain(axis, Rc::new(preimage));
+                    }
+                    let transform = IntegerAffineTransform::unit(false, translation.clone());
+                    piece.write_contextual_affine_value(axis, transform, &minimum, &maximum, work)?;
+                    rows.push(piece);
+                }
+            } else {
+                let mut row = row;
+                row.write_contextual_affine_value(axis, IntegerAffineTransform::unit(false, offset.clone()),
+                    &minimum, &maximum, work)?;
+                rows.push(row);
+            }
+        }
+        Some(Self(rows))
+    }
+
     fn finite_ordinary_calculation(
         self, operation: AuthoredIntegerOperation, left: IntegerCalculationOperand<'_>,
         right: IntegerCalculationOperand<'_>, ty: &ScalarType,
-        install: FiniteIntegerInstall, work: &mut usize,
+        work: &mut usize,
     ) -> Option<Self> {
         // Enumerate a small complete preimage, not a sample or a convex hull.
         const MAX_FINITE_ARITHMETIC_ATOMS: usize = 64;
@@ -12523,9 +12623,8 @@ impl IntegerInputs {
             if row.affine.is_some() || row.entry.is_some() || row.has_closed_radix() { return None; }
             let domain = row.get(axis)?;
             charge_call_work(work, 1usize.saturating_add(domain.interval_count()))?;
-            let alias_passes = match install { FiniteIntegerInstall::Append => 3, FiniteIntegerInstall::OverwriteSource => 7 };
             let copy_cost = row.len().saturating_mul(2)
-                .saturating_add(row.equal_axes().len().saturating_mul(alias_passes)).saturating_add(10);
+                .saturating_add(row.equal_axes().len().saturating_mul(3)).saturating_add(10);
             for (first, last) in domain.intervals() {
                 let count = usize::try_from(last - first + &one).ok()?;
                 remaining = remaining.checked_sub(count)?;
@@ -12539,15 +12638,7 @@ impl IntegerInputs {
                     // Refining the old source preserves all of its aliases;
                     // the computed value belongs only to this exact preimage.
                     piece.replace_domain(axis, Rc::new(IntegerSet::singleton(&input)));
-                    let value = Rc::new(IntegerSet::singleton(&value));
-                    match install {
-                        FiniteIntegerInstall::Append => piece.push(value),
-                        FiniteIntegerInstall::OverwriteSource => {
-                            // Detach only this binding. Previously read
-                            // aliases retain the exact old preimage.
-                            piece.overwrite(axis, value, false);
-                        }
-                    }
+                    piece.push(Rc::new(IntegerSet::singleton(&value)));
                     output.push(piece);
                     if index + 1 < count { input += &one; }
                 }
