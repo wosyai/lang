@@ -714,6 +714,10 @@ impl VerifiedRequirePrefix {
         Some(Self { owners, events })
     }
 
+    pub(super) fn ranges_in<'a>(&'a self,source:&'a SourceIdentity)->impl Iterator<Item=ByteSpan>+'a {
+        self.events.iter().filter_map(move|(owner,range)|(&self.owners[owner]==source).then_some(*range))
+    }
+
     #[cfg(test)]
     pub(super) fn spans(&self) -> impl Iterator<Item = SourceSpan> + '_ {
         self.events.iter().map(|(owner, range)| SourceSpan::new(self.owners[owner].clone(), *range))

@@ -21,6 +21,8 @@ mod ranked;
 #[cfg(feature = "internal-checker")]
 mod ranked_float;
 #[cfg(feature = "internal-checker")]
+mod independent_guard;
+#[cfg(feature = "internal-checker")]
 mod range_envelopes;
 #[cfg(feature = "internal-checker")]
 mod source_call_census;
@@ -12521,7 +12523,7 @@ fn prove_state_cleared_independent_requirements(
             .any(|d|d.operation!=CheckerOperation::Require)
     {return None;}
     let module=project.modules.get(target.0)?;
-    let mut storage=arbitrary.entry(target.0).or_insert_with(|| {
+    let storage=arbitrary.entry(target.0).or_insert_with(|| {
         let mut storage=ProjectedStorage::default();
         for item in &module.items {
             let ScalarItem::Binding(binding)=item else {continue;};
@@ -12539,35 +12541,42 @@ fn prove_state_cleared_independent_requirements(
         }
         storage
     }).clone();
-    let mut dispatch=stateful_provider::Dispatch::default();
-    let (_,trace,_,failure)=stateful_provider::run(project,calls,target,Vec::new(),&mut storage,true,&mut dispatch,
-        &HashMap::new(),&[],false,&std::cell::Cell::new(false),|storage,cell,ty| {
-            // Only writes from this activation can supply a value. Never
-            // consult the actual startup literals as nominal/array backing.
-            if let Some(value)=storage.observed_flat_integer(cell,ty) {
-                return Some((ObservedExactValue::Integer(ty.clone(),value.clone()),1));
-            }
-            let v=match ty {
-                ScalarType::F32=>ObservedExactValue::F32(storage.observed_f32_array_element(cell)?),
-                ScalarType::I32=>ObservedExactValue::Integer(ty.clone(),storage.observed_i32_array_element(cell)?.into()),
-                ScalarType::U8=>ObservedExactValue::Integer(ty.clone(),storage.observed_u8_array_element(cell)?.into()),
-                ScalarType::U16=>ObservedExactValue::Integer(ty.clone(),storage.observed_u16_array_element(cell)?.into()),
-                _=>return None,
-            };
-            Some((v,1))
-        },|storage,cell,ty|Some((ObservedExactValue::Integer(ty.clone(),storage.observed_integer_field(cell,ty)?.into()),1)))?;
-    if failure.is_some() || dispatch.take_stop().is_some() {return None;}
-    let trace=trace?;
-    let verified=trace.verified_requirements.as_ref()?;
-    let mut reached=verified.spans().filter_map(|site|
-        (site.source==module.source).then_some(site.range)).collect::<HashSet<_>>();
-    // If another body shared the transaction, its own obligations remain
-    // separate in the prepared roster. Credit only this exact declaration.
-    let mut sites=body.structure.checker_directives.keys().map(|site|
-        Some(body.occurrences.get(site.0)?.span)).collect::<Option<Vec<_>>>()?;
-    if sites.iter().any(|site|!reached.remove(site)) {return None;}
-    sites.sort_unstable_by_key(|site|(site.start,site.end));
-    Some(sites)
+    let evaluate=|mut storage:ProjectedStorage| {
+        let mut dispatch=stateful_provider::Dispatch::default();
+        let (_,trace,_,failure)=stateful_provider::run(project,calls,target,Vec::new(),&mut storage,true,&mut dispatch,
+            &HashMap::new(),&[],false,&std::cell::Cell::new(false),|storage,cell,ty| {
+                // Only writes from this activation can supply a value. Never
+                // consult the actual startup literals as nominal/array backing.
+                if let Some(value)=storage.observed_flat_integer(cell,ty) {
+                    return Some((ObservedExactValue::Integer(ty.clone(),value.clone()),1));
+                }
+                let v=match ty {
+                    ScalarType::F32=>ObservedExactValue::F32(storage.observed_f32_array_element(cell)?),
+                    ScalarType::I32=>ObservedExactValue::Integer(ty.clone(),storage.observed_i32_array_element(cell)?.into()),
+                    ScalarType::U8=>ObservedExactValue::Integer(ty.clone(),storage.observed_u8_array_element(cell)?.into()),
+                    ScalarType::U16=>ObservedExactValue::Integer(ty.clone(),storage.observed_u16_array_element(cell)?.into()),
+                    _=>return None,
+                };
+                Some((v,1))
+            },|storage,cell,ty|Some((ObservedExactValue::Integer(ty.clone(),storage.observed_integer_field(cell,ty)?.into()),1)))?;
+        if failure.is_some() || dispatch.take_stop().is_some() {return None;}
+        let trace=trace?;
+        let verified=trace.verified_requirements.as_ref()?;
+        let mut reached=verified.ranges_in(&module.source).collect::<HashSet<_>>();
+        // If another body shared the transaction, its own obligations remain
+        // separate in the prepared roster. Credit only this exact declaration.
+        let mut sites=body.structure.checker_directives.keys().map(|site|
+            Some(body.occurrences.get(site.0)?.span)).collect::<Option<Vec<_>>>()?;
+        if sites.iter().any(|site|!reached.remove(site)) {return None;}
+        sites.sort_unstable_by_key(|site|(site.start,site.end));
+        Some(sites)
+    };
+    evaluate(storage.clone()).or_else(|| {
+        let guard=independent_guard::plan(project,calls,target,body)?;
+        let mut specialized=storage;
+        guard.apply(&mut specialized)?;
+        evaluate(specialized)
+    })
 }
 
 #[cfg(feature = "internal-checker")]
@@ -24368,6 +24377,44 @@ i32(i32) transform=fn(x) { x };
                 assert!(!matches!(prepare(&code).run_private_authored_root(std::num::NonZeroUsize::MIN),
                     Ok((report,_)) if report.directives.is_empty()));
                 assert!(!matches!(prepare(&code).run(),Ok(report) if report.directives.is_empty()));
+            }
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    fn independently_entered_stable_guards_refine_current_values_not_startup() {
+        let app=source("src/main.w","independent-stable-current-guard");
+        let program=format!(r#"%%start
+            enum copy Phase {{ idle; ready; }}
+            Phase activity=Phase::idle; f32 position=7.5; bool veto=true;
+            i32 count=77; i32[2] result=[17,29];
+            unit() displace=fn{{ position=3.8; }};
+            i32() entry=fn{{
+                count=0;
+                if(activity==Phase::ready && !veto && position==-4.6) {{
+                    count=3;
+                    result[1]=count+2;
+                    i32 total=result[1];
+                    core.require(count==3 && total==5,{OUTPUT});
+                }};
+                count
+            }};
+        %%end"#);
+        for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+            let prepare=|text:&str| prepare_loaded_scalar_ordered_local_proof_contexts(
+                vec![(declarations(&app,text),Vec::new())],[],vec![app.clone()],
+                ScalarPreparationInputs {target_layout},ScalarCheckerScope::CurrentPackage,Vec::new()
+            ).unwrap().with_selected_opaque_artifact(&app,None).unwrap();
+            for code in [program.clone(),program.replace("position=7.5","position=-2.75")] {
+                assert!(prepare(&code).run().unwrap().directives.is_empty());
+                assert!(prepare(&code).run_private_authored_root(std::num::NonZeroUsize::MIN).unwrap().0.directives.is_empty());
+            }
+            for code in [program.replace("count=0;","count=0; displace();"),
+                program.replace("total==5","total==6"),program.replace("position==-4.6","position==0.0"),
+                program.replace("veto && position","veto || position")] {
+                assert!(!matches!(prepare(&code).run_private_authored_root(std::num::NonZeroUsize::MIN),
+                    Ok((report,_)) if report.directives.is_empty()));
             }
         }
     }
