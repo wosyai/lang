@@ -3706,6 +3706,7 @@ impl ClosedAggregates {
                 Some(CheckedReceiverUseIndex::build(&caller, uses.calls.keys().copied().map(OccurrenceOrdinal))
                     .ok_or("inline checked table lacks a complete receiver census")?)
             } else { None };
+            let alias_rows = std::cell::OnceCell::new();
             let plan = self.bodies.entry(body).or_default();
             for (&ordinal, origins) in &uses.calls {
                 let occurrence = OccurrenceOrdinal(ordinal);
@@ -3715,7 +3716,7 @@ impl ClosedAggregates {
                 }) {
                     return Err("inline checked result changed its resolved callable occurrence".into());
                 }
-                let (receipt, _) = exact_checked_projected_receiver_uses(&caller, occurrence, point, index.as_ref(), true)
+                let (receipt, _) = exact_checked_projected_receiver_uses(&caller, occurrence, point, index.as_ref(), Some(&alias_rows))
                     .ok_or("inline checked result lacks a sealed exact lexical receiver")?;
                 let optional = origins.iter().any(|origin| matches!(origin, ReferenceOrigin::Null { .. }));
                 if receipt.1 != optional || plan.projected_checked_receivers.insert(ordinal, receipt).is_some()
@@ -6592,7 +6593,7 @@ fn checked_projected_receiver_uses(
 ) -> Option<(((usize, usize), bool), BTreeSet<CfgPointId>)> {
     let call = caller.cfg.primary_call_point(occurrence)?;
     if target_body(declarations, caller.cfg, call)? != producer { return None; }
-    exact_checked_projected_receiver_uses(caller, occurrence, call, None, false)
+    exact_checked_projected_receiver_uses(caller, occurrence, call, None, None)
 }
 
 struct CheckedReceiverUseIndex {
@@ -6652,9 +6653,12 @@ impl CheckedReceiverUseIndex {
     }
 }
 
-fn exact_checked_projected_receiver_uses(
-    caller: &Body<'_>, occurrence: OccurrenceOrdinal, call: CfgPointId, uses: Option<&CheckedReceiverUseIndex>, allow_nested: bool,
+fn exact_checked_projected_receiver_uses<'a>(
+    caller: &'a Body<'_>, occurrence: OccurrenceOrdinal, call: CfgPointId, uses: Option<&CheckedReceiverUseIndex>,
+    aliases: Option<&std::cell::OnceCell<CheckedReceiverAliasRows<'a>>>,
 ) -> Option<(((usize, usize), bool), BTreeSet<CfgPointId>)> {
+    // Only the selected inline protocol carries exact nested scope receipts.
+    let allow_nested = aliases.is_some();
     // Raw escapes are not represented by the checked-origin census.
     if uses.is_none() && !wholly_checked_receiver_body(caller) { return None; }
     let at = caller.cfg.points.get(call.0)?;
@@ -6722,26 +6726,46 @@ fn exact_checked_projected_receiver_uses(
         }
         points.sort_unstable();
         points.dedup();
-        validate_checked_receiver_uses(caller, points.into_iter().map(|id| &caller.cfg.points[id.0]), origins, binding, call, *bind, enclosing)?
+        validate_checked_receiver_uses(caller, points.into_iter().map(|id| &caller.cfg.points[id.0]), origins, binding, call, *bind, enclosing, aliases)?
     } else {
-        validate_checked_receiver_uses(caller, caller.cfg.points.iter(), origins, binding, call, *bind, enclosing)?
+        validate_checked_receiver_uses(caller, caller.cfg.points.iter(), origins, binding, call, *bind, enclosing, aliases)?
     };
     Some((((block, item), optional), observed))
 }
 
-fn validate_checked_receiver_uses<'a>(
-    caller: &Body<'_>, points: impl Iterator<Item = &'a ReferenceFlowPoint>,
-    origins: &BTreeSet<ReferenceOriginId>, binding: &ReferenceBindingId, call: CfgPointId, bind: CfgPointId, enclosing: Option<ByteSpan>,
+type CheckedReceiverAliasRows<'a> = HashMap<(ByteSpan, ByteSpan), Option<&'a ReferenceBindingId>>;
+
+fn exact_receiver_alias_rows<'a>(caller: &'a Body<'_>) -> CheckedReceiverAliasRows<'a> {
+    let mut rows = HashMap::new();
+    for region in &caller.sites.structure.blocks {
+        for (source, declaration, _) in region.items.iter().filter_map(exact_checked_receiver_item) {
+            let Some(PlainNameIdentity::Lexical(binding)) = caller.sites.prepared_plain_name(source) else { continue; };
+            rows.entry((region.span, declaration)).and_modify(|found| *found = None).or_insert(Some(binding));
+        }
+    }
+    rows
+}
+
+fn validate_checked_receiver_uses<'a, 'b>(
+    caller: &'b Body<'_>, points: impl Iterator<Item = &'a ReferenceFlowPoint>,
+    origins: &BTreeSet<ReferenceOriginId>, binding: &ReferenceBindingId, call: CfgPointId, bind: CfgPointId,
+    enclosing: Option<ByteSpan>, alias_rows: Option<&std::cell::OnceCell<CheckedReceiverAliasRows<'b>>>,
 ) -> Option<BTreeSet<CfgPointId>> {
     let mut uses = BTreeSet::new();
     let mut loaded_outputs = BTreeSet::new();
+    let mut aliases = HashSet::new();
+    let mut alias_binds = HashSet::new();
     for point in points {
         if point.id == call || point.id == bind { continue; }
-        let Some(actual) = point.possible_origins.as_ref().filter(|actual| !actual.is_disjoint(origins))
+        let Some(actual_origins) = point.possible_origins.as_ref().filter(|actual| !actual.is_disjoint(origins))
             else { continue; };
-        if !actual.is_subset(origins) || enclosing.is_some_and(|span|
+        if !actual_origins.is_subset(origins) || enclosing.is_some_and(|span|
             point.source_span.range.start < span.start || point.source_span.range.end > span.end
             || matches!(point.kind, CfgPointKind::ReturnOutput { .. } | CfgPointKind::Return)) { return None; }
+        if let CfgPointKind::Bind { binding: alias } = &point.kind {
+            if !alias_binds.remove(&point.id) || !aliases.contains(alias) { return None; }
+            continue;
+        }
         if let CfgPointKind::ReturnOutput { output, value_point, checked: false } = point.kind {
             // Returning the scalar loaded at an exact authorized use does
             // not export the loan, even if CFG provenance follows the load.
@@ -6765,7 +6789,7 @@ fn validate_checked_receiver_uses<'a>(
         }
         if let CfgPointKind::ReadPlace { pointer_point: Some(pointer), reads_origin: false, .. } = &point.kind {
             let read = caller.cfg.points.get(pointer.0)?;
-            if !matches!(&read.kind, CfgPointKind::Read { binding: actual } if actual == binding)
+            if !matches!(&read.kind, CfgPointKind::Read { binding: actual } if actual == binding || aliases.contains(actual))
                 || read.successors.as_slice() != [point.id]
             { return None; }
             // This is a typed checked dereference, not an unchecked
@@ -6775,9 +6799,20 @@ fn validate_checked_receiver_uses<'a>(
             continue;
         }
         let CfgPointKind::Read { binding: actual } = &point.kind else { return None; };
-        if actual != binding { return None; }
+        if actual != binding && !aliases.contains(actual) { return None; }
         let [next] = point.successors.as_slice() else { return None; };
         let next = caller.cfg.points.get(next.0)?;
+        if let CfgPointKind::Bind { binding: alias } = &next.kind {
+            let rows = alias_rows?.get_or_init(|| exact_receiver_alias_rows(caller));
+            if alias.kind != ReferenceBindingKind::Declared
+                || alias.source != binding.source || alias.function_span != binding.function_span
+                || alias.block_span.start < binding.block_span.start || alias.block_span.end > binding.block_span.end
+                || next.possible_origins.as_ref() != Some(actual_origins)
+                || rows.get(&(alias.block_span, alias.declaration_span)).copied().flatten() != Some(actual)
+                || !aliases.insert(alias) || !alias_binds.insert(next.id)
+            { return None; }
+            continue;
+        }
         if matches!(&next.kind, CfgPointKind::ReadPlace { pointer_point: Some(pointer), reads_origin: false, .. } if *pointer == point.id) {
             continue;
         }
@@ -6793,7 +6828,7 @@ fn validate_checked_receiver_uses<'a>(
         }) if expression_span(left) == point.source_span.range && expression_span(right) == next.source_span.range)
         { return None; }
     }
-    Some(uses)
+    alias_binds.is_empty().then_some(uses)
 }
 
 #[derive(Clone, Copy)]

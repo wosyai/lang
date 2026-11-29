@@ -4599,11 +4599,15 @@ fn authored_inline_checked_table() -> String {
             "    *u64 chosen = selected(count);\n    if (chosen == null) { 0 } else { *chosen }")
 }
 
+fn nullable_inline_checked_table(text: &str) -> String {
+    text.replacen("slots = [fn(count) {\n", "slots = [fn(count) {\n        if (count == 0) { null } else {\n", 1)
+        .replacen("    }, fn(count)", "        }\n    }, fn(count)", 1)
+}
+
 #[test]
 fn checked_projected_reference_from_selected_anonymous_callable_keeps_its_actual_backing() {
     let text = authored_inline_checked_table();
-    let nullable = text.replacen("slots = [fn(count) {\n", "slots = [fn(count) {\n        if (count == 0) { null } else {\n", 1)
-        .replacen("    }, fn(count)", "        }\n    }, fn(count)", 1);
+    let nullable = nullable_inline_checked_table(&text);
     assert_ne!(nullable, text);
     for (nullable, text) in [(false, text.as_str()), (true, nullable.as_str())] {
         let source = source("checked_projected_inline_family", "src/main.w");
@@ -4751,6 +4755,44 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %selector) {{
         let escaped = analyze_scalar_build(&escaped);
         assert!(!escaped.diagnostics().is_empty() || emit_scalar_build_project_llvm(&escaped).is_err(),
             "anonymous checked reference with nested backing escaped lexical exit");
+    }
+}
+
+#[test]
+fn checked_projected_reference_survives_closed_lexical_aliases_of_selected_anonymous_output() {
+    let text = authored_inline_checked_table().replace("if (chosen == null) { 0 } else { *chosen }",
+        "*u64 view = chosen; *u64 again = view; if (again == null) { 0 } else { *again }");
+    let optional = nullable_inline_checked_table(&text);
+    for (nullable, text) in [(false, text.as_str()), (true, optional.as_str())] {
+        let source = source("checked_projected_inline_family_local_alias", "src/main.w");
+        for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            let prepared = prepare_scalar_project_with_access(vec![(declarations(&source, &text), Vec::new())],
+                vec![source.clone()], ScalarPreparationInputs { target_layout },
+                Some(wosy_stdlib_source::CheckedAccessComponent::linked()))
+                .unwrap_or_else(|failure| panic!("{target_layout:?}: {:?}", failure.diagnostics));
+            let build = analyze_scalar_build(&prepared);
+            assert!(build.diagnostics().is_empty(), "{target_layout:?}: {:?}", build.diagnostics());
+            let ir = emit_scalar_build_project_llvm(&build).unwrap_or_else(|failure| panic!("{target_layout:?}: {failure}")).to_text();
+            assert_eq!(ir.lines().filter(|line| line.contains("call void @__wosy_core_free(ptr %inline_checked_backing_base")).count(), 1);
+            assert_eq!(ir.contains("icmp ne ptr %inline_checked_backing_base, null"), nullable);
+            if let Some(dir) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
+                let context = Context::create();
+                let module = context.create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
+                    ir.as_bytes(), "same checked original through lexical alias copies")).unwrap();
+                module.verify().unwrap();
+                let observer = function_with_suffix(&module, "observe");
+                let layout = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+                let ir = ir.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
+                let adapter = format!(r#"
+define i64 @wosy_checked_projected_observe(i64 %count, i64 %selector) {{
+    %result = call i64 @{observer}(i64 %count, i64 %selector)
+    ret i64 %result
+}}
+"#);
+                std::fs::write(std::path::PathBuf::from(dir).join(format!("{layout}-inline-checked-alias{}.ll", if nullable { "-null" } else { "" })),
+                    format!("{ir}{adapter}")).unwrap();
+            }
+        }
     }
 }
 
