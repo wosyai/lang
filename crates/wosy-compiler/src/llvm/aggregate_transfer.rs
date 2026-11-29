@@ -125,7 +125,7 @@ pub(super) struct AggregateEmitter<'ctx, 'plan> {
     checked_backing_arms: u8,
     checked_backing_pending: Option<PointerValue<'ctx>>,
     projected_checked_pending: BTreeMap<usize, PointerValue<'ctx>>,
-    projected_checked_live: BTreeMap<usize, PointerValue<'ctx>>,
+    projected_checked_live: BTreeMap<usize, (PointerValue<'ctx>, bool)>,
     projected_checked_consumed: usize,
     projected_checked_sent: bool,
     checked_backing_receiver: Option<PointerValue<'ctx>>,
@@ -2253,13 +2253,13 @@ pub(super) fn capture_projected_checked_receiver(
     let Some(aggregate) = &mut state.aggregate else { return Ok(false); };
     let Some(nodes) = state.body_call_nodes else { return Ok(false); };
     let Some(call) = nodes.expression_ordinal(&binding.value) else { return Ok(false); };
-    let Some(expected) = aggregate.plan.projected_checked_receivers.get(&call) else { return Ok(false); };
+    let Some((expected, optional)) = aggregate.plan.projected_checked_receivers.get(&call) else { return Ok(false); };
     if position != 0 || binding.receivers.len() != 1 || nodes.binding_position(binding).as_ref() != Some(expected)
         || !matches!(binding.value, ScalarExpression::Call { .. })
         || !matches!(binding.declared_type, ScalarType::CheckedReference { mutability: crate::scalar::ScalarReferenceMutability::Shared, .. })
     { return Err("checked projected backing receiver changed its lexical binding".into()); }
     let backing = aggregate.projected_checked_pending.remove(&call).ok_or("missing checked projected backing")?;
-    if aggregate.projected_checked_live.insert(call, backing).is_some() {
+    if aggregate.projected_checked_live.insert(call, (backing, *optional)).is_some() {
         return Err("duplicate checked projected backing receiver".into());
     }
     Ok(true)
@@ -2273,11 +2273,20 @@ pub(super) fn release_checked_backing<'ctx>(
     if !aggregate.projected_checked_live.is_empty() {
         declare_core_runtime(context, state.module);
         let free = state.module.get_function(CORE_FREE_SYMBOL).ok_or("missing checked projected backing runtime free")?;
-        for (_, base) in std::mem::take(&mut aggregate.projected_checked_live).into_iter().rev() {
-            state.builder.build_call(free, &[base.into()], "checked_projected_release").map_err(builder_error)?;
-            aggregate.projected_checked_consumed += 1;
+        let live = std::mem::take(&mut aggregate.projected_checked_live);
+        aggregate.projected_checked_consumed += live.len();
+        for (_, (base, optional)) in live.into_iter().rev() {
+            if optional {
+                let present = state.builder.build_is_not_null(base, "checked_projected_present").map_err(builder_error)?;
+                super::ownership::consume_runtime_array_release(context, state, super::ownership::RuntimeArrayRelease {
+                    pointer: base.into(), live: Some(present),
+                })?;
+            } else {
+                state.builder.build_call(free, &[base.into()], "checked_projected_release").map_err(builder_error)?;
+            }
         }
     }
+    let aggregate = state.aggregate.as_mut().expect("checked backing cleanup frame");
     if aggregate.plan.checked_backing_consumer.is_none() {
         return Ok(());
     }

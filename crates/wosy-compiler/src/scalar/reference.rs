@@ -3227,6 +3227,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         origins.clone(),
                     );
                     if canonical_null {
+                        if self.projected_root_result_candidates.contains(&ordinal) {
+                            self.proof_points.indexed_result_nulls.insert(point, ordinal);
+                        }
                         if self.aggregate_facts.tracks_read_sources() {
                             self.aggregate_facts.raw_nulls.insert(point);
                         }

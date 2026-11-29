@@ -117,6 +117,7 @@ pub(crate) struct CheckedIndexedAlternatives {
     output: CfgPointId,
     arms: BTreeMap<CfgPointId, EmittableIndexedCheckedResult>,
     pub(crate) places: BTreeMap<usize, CfgPointId>,
+    pub(crate) nulls: BTreeSet<usize>,
 }
 
 impl CheckedIndexedAlternatives {
@@ -1791,7 +1792,20 @@ impl<'a> ProjectedExtents<'a> {
     ) -> Option<CheckedIndexedAlternatives> {
         let mut arms = BTreeMap::new();
         let mut places = BTreeMap::new();
+        let mut nulls = BTreeSet::new();
         let output = self.authenticated_checked_return_leaves(ordinal, |point, origins| {
+            if let Some(null) = self.facts.indexed_result_nulls.get(&point.id) {
+                let possible = point.possible_origins.as_ref()?;
+                let &origin = possible.first()?;
+                if possible.len() != 1 || self.facts.evaluations.get(null) != Some(&point.id)
+                    || !matches!(&point.kind, CfgPointKind::Evaluate(ScalarExpression::Name { name, .. }) if name == "null")
+                    || !matches!(self.cfg.facts.get(origin.0), Some(crate::scalar::ReferenceOrigin::Null { span })
+                        if *span == point.source_span.range)
+                    || !nulls.insert(null.0)
+                { return None; }
+                origins.insert(origin);
+                return Some(());
+            }
             let (receipt, _) = self.facts.indexed_checked_result_addresses.get(&point.id)?;
             if self.facts.evaluations.get(&receipt.address) != Some(&point.id) { return None; }
             let (origin, owner, field) = self.checked_backing_origin(point.id, receipt.address)?;
@@ -1803,7 +1817,8 @@ impl<'a> ProjectedExtents<'a> {
             origins.insert(origin);
             Some(())
         })?;
-        (arms.len() >= 2).then_some(CheckedIndexedAlternatives { ordinal: ordinal.0, output, arms, places })
+        (!arms.is_empty() && (arms.len() > 1 || !nulls.is_empty()))
+            .then_some(CheckedIndexedAlternatives { ordinal: ordinal.0, output, arms, places, nulls })
     }
 
     pub(in crate::scalar) fn closed_indexed_checked_alternatives(
@@ -2802,6 +2817,16 @@ impl<'a> ProjectedExtents<'a> {
                 if carrier_flow.returned_tree.replace(shape).is_some() { return None; }
                 drain(root, &mut live.children, &mut live.nested, &mut live.nested_owners)?;
                 live.aliases.remove(owner);
+                live.transferred_result = true;
+            }
+            if self.facts.indexed_result_nulls.get(&point.id).is_some_and(|null|
+                checked_indexed_alternatives.is_some_and(|choice| choice.nulls.contains(&null.0)))
+            {
+                if !live.loans.is_empty() || !live.pending.is_empty() || !live.indexed_loans.is_empty() || live.transferred_result {
+                    return None;
+                }
+                // An authored null transfers no allocation. All backed
+                // children remain owned by the producer on this path.
                 live.transferred_result = true;
             }
             if let Some(indexed) = checked_indexed_alternatives.and_then(|choice| choice.arms.get(&point.id)) {

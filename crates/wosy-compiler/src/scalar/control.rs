@@ -81,6 +81,7 @@ pub(crate) struct CallablePointFacts {
     pub(super) indexed_tree_formals: HashMap<super::ReferenceBindingId, (usize, ScalarType)>,
     pub(super) indexed_checked_result_addresses:
         HashMap<super::CfgPointId, (IndexedOwnerBorrow, IndexedCheckedResultPlace)>,
+    pub(super) indexed_result_nulls: HashMap<super::CfgPointId, OccurrenceOrdinal>,
     pub(super) indexed_owner_releases: HashMap<super::CfgPointId, IndexedOwnerRelease>,
     pub(super) indexed_owner_root_releases: HashMap<super::CfgPointId, IndexedOwnerRootRelease>,
     pub(super) deferred_indexed_owner_releases: Vec<(super::CfgPointId, bool)>,

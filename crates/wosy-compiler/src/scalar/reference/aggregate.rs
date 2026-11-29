@@ -3549,7 +3549,7 @@ pub(crate) struct ClosedBody {
     pub(crate) projected_array_return: Option<crate::scalar::control::ClosedProjectedOwner>,
     pub(crate) projected_tree: Option<crate::scalar::control::ClosedProjectedOwner>,
     pub(crate) projected_checked_return: Option<crate::scalar::control::ClosedProjectedOwner>,
-    pub(crate) projected_checked_receivers: BTreeMap<usize, (usize, usize)>,
+    pub(crate) projected_checked_receivers: BTreeMap<usize, ((usize, usize), bool)>,
     pub(crate) guarded_array_descriptor_leaf: bool,
     pub(crate) guarded_array_descriptor_forward: Option<usize>,
     pub(crate) guarded_array_descriptor_producer_choice: Option<usize>,
@@ -6503,14 +6503,14 @@ fn closed_checked_projected_forward(
 fn closed_checked_projected_receiver(
     caller: &Body<'_>, occurrence: OccurrenceOrdinal,
     producer: BodyKey, declarations: &HashMap<(&SourceIdentity, ByteSpan), (usize, usize)>,
-) -> Option<(usize, usize)> {
+) -> Option<((usize, usize), bool)> {
     checked_projected_receiver_uses(caller, occurrence, producer, declarations).map(|(position, _)| position)
 }
 
 fn checked_projected_receiver_uses(
     caller: &Body<'_>, occurrence: OccurrenceOrdinal,
     producer: BodyKey, declarations: &HashMap<(&SourceIdentity, ByteSpan), (usize, usize)>,
-) -> Option<((usize, usize), BTreeSet<CfgPointId>)> {
+) -> Option<(((usize, usize), bool), BTreeSet<CfgPointId>)> {
     // A raw address could be retained without a checked-origin use. The
     // local receiver transport requires an entirely checked read scope.
     if !caller.sites.declared_unsafe_calls.is_empty()
@@ -6541,25 +6541,58 @@ fn checked_projected_receiver_uses(
     // A selected wrapper can have more than one original allocation.
     // Every alternative must still be a shared fresh result of this exact
     // call and output, never an empty or opaque origin set.
-    if origins.is_empty() || at.possible_origins.as_ref() != Some(origins)
-        || !origins.iter().all(|&origin| matches!(caller.cfg.facts.get(origin.0),
-            Some(ReferenceOrigin::Fresh { loan, .. }) if loan.mode == ScalarReferenceMutability::Shared
-                && matches!(loan.origin_place.binding.kind, ReferenceBindingKind::CallOutput { point, output: 0 } if point == call)))
-    { return None; }
+    if at.possible_origins.as_ref() != Some(origins) { return None; }
+    let mut optional = false;
+    let mut fresh = false;
+    for &origin in origins {
+        match caller.cfg.facts.get(origin.0)? {
+            ReferenceOrigin::Null { .. } => optional = true,
+            ReferenceOrigin::Fresh { loan, .. } if loan.mode == ScalarReferenceMutability::Shared
+                && matches!(loan.origin_place.binding.kind, ReferenceBindingKind::CallOutput { point, output: 0 }
+                    if point == call) => fresh = true,
+            _ => return None,
+        }
+    }
+    if !fresh { return None; }
     // Include every use of the authenticated fresh result. An escaped
     // interior address needs a more general owner transport, never a
     // cleanup lowered as though the address itself were the allocation.
     let mut uses = BTreeSet::new();
+    let mut loaded_outputs = BTreeSet::new();
     for point in &caller.cfg.points {
         if point.id == at.id || point.id == *bind { continue; }
         let Some(actual) = point.possible_origins.as_ref().filter(|actual| !actual.is_disjoint(origins))
             else { continue; };
         if !actual.is_subset(origins) { return None; }
+        if let CfgPointKind::ReturnOutput { output, value_point, checked: false } = point.kind {
+            // Returning the scalar loaded at an exact authorized use does
+            // not export the loan, even if CFG provenance follows the load.
+            if !uses.contains(&value_point) || caller.sites.boundary.root_outputs.get(output)
+                .is_none_or(|slot| !ordinary_value(&slot.ty)) || !caller.cfg.points.get(value_point.0)?
+                    .successors.contains(&point.id)
+            { return None; }
+            loaded_outputs.insert(point.id);
+            continue;
+        }
+        if matches!(point.kind, CfgPointKind::Return) {
+            // The terminal records the loan's provenance as well, even
+            // though returning a loaded ordinary scalar transports no
+            // address. Check the actual lexical exit and its output.
+            let [.., output, exit, terminal] = caller.cfg.points.as_slice() else { return None; };
+            if terminal.id != point.id || !terminal.successors.is_empty()
+                || !matches!(exit.kind, CfgPointKind::ScopeExit) || exit.successors.as_slice() != [point.id]
+                || output.successors.as_slice() != [exit.id] || !loaded_outputs.contains(&output.id)
+            { return None; }
+            continue;
+        }
         if let CfgPointKind::ReadPlace { pointer_point: Some(pointer), reads_origin: false, .. } = &point.kind {
             let read = caller.cfg.points.get(pointer.0)?;
             if !matches!(&read.kind, CfgPointKind::Read { binding: actual } if actual == binding)
                 || read.successors.as_slice() != [point.id]
             { return None; }
+            // This is a typed checked dereference, not an unchecked
+            // address read. D-0033 still guards null at the use, even
+            // when the original-sidecar release is optional.
             uses.insert(point.id);
             continue;
         }
@@ -6573,14 +6606,16 @@ fn checked_projected_receiver_uses(
         let [compare] = next.successors.as_slice() else { return None; };
         let null = next.possible_origins.as_ref().and_then(|origins|
             origins.first().copied().filter(|_| origins.len() == 1))?;
-        if !matches!(caller.cfg.facts.get(null.0), Some(ReferenceOrigin::Null { span }) if *span == next.source_span.range)
-            || !matches!(&caller.cfg.points.get(compare.0)?.kind,
-                CfgPointKind::Evaluate(ScalarExpression::Binary { operator: BinaryOperator::Equal | BinaryOperator::NotEqual,
-                    left, right, .. })
-                if expression_span(left) == point.source_span.range && expression_span(right) == next.source_span.range)
+        if !matches!(caller.cfg.facts.get(null.0), Some(ReferenceOrigin::Null { span }) if *span == next.source_span.range) {
+            return None;
+        }
+        let compare = caller.cfg.points.get(compare.0)?;
+        if !matches!(&compare.kind, CfgPointKind::Evaluate(ScalarExpression::Binary {
+            operator: BinaryOperator::Equal | BinaryOperator::NotEqual, left, right, ..
+        }) if expression_span(left) == point.source_span.range && expression_span(right) == next.source_span.range)
         { return None; }
     }
-    Some(((root.0, item), uses))
+    Some((((root.0, item), optional), uses))
 }
 
 #[derive(Clone, Copy)]
@@ -9243,6 +9278,9 @@ fn closed_aggregates<'a>(
                         if let Some(receive) = closed_checked_projected_receiver(
                             &caller, site.occurrence, current, &declarations,
                         ) {
+                            if plan.checked_indexed_alternatives.as_ref().is_some_and(|choice| !choice.nulls.is_empty())
+                                && !receive.1
+                            { continue 'projected; }
                             receivers.push((site.body, site.occurrence.0, receive));
                         } else if crate::scalar::typecheck::is_module_private_name(&function.name)
                             && !function.body.unsafe_context

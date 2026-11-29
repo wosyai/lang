@@ -4504,6 +4504,17 @@ fn checked_projected_reference_selects_an_authored_local_backing_at_the_return_j
 }
 
 #[test]
+fn checked_projected_reference_null_arm_keeps_all_originals_for_local_cleanup() {
+    let source = include_str!("fixtures/projected-owner-returned-indexed-reference.w");
+    let leaf = "&root[0].tips[0].payload[index]";
+    let source = source.replace(leaf, &format!("if (index == count) {{ null }} else {{ {leaf} }}"));
+    verify_indexed_checked_result_artifact(&source, false, "direct-join-null-");
+    let trap = source.replace("if (result == null) { 0 } else { *result }", "*result");
+    assert_ne!(trap, source);
+    verify_indexed_checked_result_artifact(&trap, false, "direct-join-null-trap-");
+}
+
+#[test]
 fn checked_projected_reference_returns_an_interior_copy_row_field() {
     let source_text = include_str!("fixtures/projected-owner-returned-indexed-reference.w")
         .replace("struct Leaf { u64[] payload; }",
@@ -6515,7 +6526,7 @@ fn verify_indexed_checked_result_artifact(source_text: &str, branch: bool, artif
         let build = analyze_scalar_build(&prepared);
         assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
         let llvm = emit_scalar_build_project_llvm(&build)
-            .unwrap_or_else(|error| panic!("{target_layout:?}: {error}")).to_text();
+            .unwrap_or_else(|error| panic!("{artifact} {target_layout:?}: {error}")).to_text();
         let context = Context::create();
         let buffer = MemoryBuffer::create_from_memory_range_copy(llvm.as_bytes(), "returned indexed field backing");
         let module = context.create_module_from_ir(buffer).unwrap();
@@ -6530,6 +6541,11 @@ fn verify_indexed_checked_result_artifact(source_text: &str, branch: bool, artif
         assert_eq!(producer.matches("call void @__wosy_core_free(").count(),
             if artifact.starts_with("direct-join-") { 4 } else { 3 }, "{producer}");
         assert_eq!(caller.matches("call void @__wosy_core_free(ptr %checked_backing_base)").count(), 1, "{caller}");
+        if artifact.starts_with("direct-join-null") {
+            assert!(caller.contains("icmp ne ptr %checked_backing_base, null"), "{caller}");
+            let helper = function_with_suffix(&module, "check_non_null_address");
+            assert!(caller.contains(&format!("call void @{helper}(")), "D-0033 must guard the checked dereference");
+        }
         if let Some(dir) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
             let layout = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
             let llvm = llvm.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
@@ -6544,7 +6560,7 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %index) {{
         }
         let primary_missing = source_text.replace("tips[0].payload[index]", "tips[2].payload[index]");
         let mut negatives = vec![primary_missing];
-        if artifact.starts_with("direct-join-") {
+        if artifact.starts_with("direct-join-") && !artifact.starts_with("direct-join-null") {
             negatives.push(source_text.replace("tips[1].payload[index]", "tips[2].payload[index]"));
         }
         for missing in negatives {

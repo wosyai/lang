@@ -255,6 +255,7 @@ pub(super) struct ProjectedOwnerEmitter<'ctx> {
     borrows: BTreeSet<usize>,
     indexed_return_base: Option<PointerValue<'ctx>>,
     indexed_return_arms: BTreeSet<usize>,
+    indexed_null_arms: BTreeSet<usize>,
     pending_trees: BTreeMap<usize, Vec<IndexedTreeRecord<'ctx>>>,
     received_trees: BTreeSet<usize>,
     tree_formals: BTreeSet<usize>,
@@ -271,7 +272,7 @@ impl<'ctx> ProjectedOwnerEmitter<'ctx> {
             Some((*rhs, (field.clone(), source.clone())))
         }).collect();
         Self { plan, branch_child_slots: BTreeMap::new(), live_roots: BTreeMap::new(), literal_members, generated: BTreeMap::new(), children: BTreeMap::new(), vacant: BTreeSet::new(), fields: BTreeMap::new(), bindings: BTreeSet::new(),
-            indexed_releases: BTreeSet::new(), indexed_root_releases: BTreeSet::new(), indexed_accesses: BTreeSet::new(), indexed_borrows: BTreeSet::new(), indexed_installs: BTreeSet::new(), replacements: BTreeSet::new(), accesses: BTreeSet::new(), borrows: BTreeSet::new(), indexed_return_base: None, indexed_return_arms: BTreeSet::new(),
+            indexed_releases: BTreeSet::new(), indexed_root_releases: BTreeSet::new(), indexed_accesses: BTreeSet::new(), indexed_borrows: BTreeSet::new(), indexed_installs: BTreeSet::new(), replacements: BTreeSet::new(), accesses: BTreeSet::new(), borrows: BTreeSet::new(), indexed_return_base: None, indexed_return_arms: BTreeSet::new(), indexed_null_arms: BTreeSet::new(),
             pending_trees: BTreeMap::new(), received_trees: BTreeSet::new(), tree_formals: BTreeSet::new(),
             handoff_sidecars: BTreeMap::new(), handed_off_trees: BTreeSet::new(), released: false, returned: false }
     }
@@ -1462,6 +1463,21 @@ pub(super) fn move_indexed_tree_out<'ctx>(
     Ok(pairs)
 }
 
+pub(super) fn capture_indexed_null<'ctx>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, '_>, expression: &crate::ScalarExpression,
+) -> Result<(), String> {
+    let Some(frame) = state.projected_owner.as_mut() else { return Ok(()); };
+    let Some(choice) = &frame.plan.checked_indexed_alternatives else { return Ok(()); };
+    let ordinal = state.body_call_nodes.and_then(|nodes| nodes.expression_ordinal(expression))
+        .ok_or("null alternative lacks an authored occurrence")?;
+    if !choice.nulls.contains(&ordinal) { return Ok(()); }
+    if !frame.indexed_null_arms.insert(ordinal) {
+        return Err("duplicate projected null alternative".into());
+    }
+    let null = context.ptr_type(inkwell::AddressSpace::default()).const_null();
+    super::aggregate_transfer::publish_indexed_checked_choice(state, null)
+}
+
 pub(super) fn finish_indexed_checked_choice(
     state: &mut EmitState<'_, '_>, block: &ScalarBlock,
     result: &EmitValue<'_>, outputs: &crate::ScalarOutputSequence,
@@ -1474,7 +1490,7 @@ pub(super) fn finish_indexed_checked_choice(
     let first = choice.places.first_key_value().and_then(|(&place, _)| choice.at_place(place));
     if frame.returned || !nodes.is_root_block(block) || authored.next().is_some()
         || nodes.expression_ordinal(expression) != Some(choice.ordinal)
-        || !frame.indexed_return_arms.iter().eq(choice.places.keys())
+        || !frame.indexed_return_arms.iter().eq(choice.places.keys()) || frame.indexed_null_arms != choice.nulls
         || !matches!(outputs.outputs.as_slice(), [output] if matches!(&output.ty,
             ScalarType::CheckedReference { inner, mutability: crate::scalar::ScalarReferenceMutability::Shared }
                 if first.is_some_and(|arm| inner.as_ref() == &arm.pointee)))
