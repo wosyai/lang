@@ -459,7 +459,8 @@ pub(super) fn prove_closed_integer_cache(
         .chain([value_root.clone()]).collect::<HashSet<_>>();
     if roots.len()!=miss_keys.len()+1{return None;}
     let output_indices=immutable_selector_formals(body,&output_place.selectors)?;
-    if !closed_cell_effects(project,calls){return None;}
+    let widened_startup=!closed_cell_effects(project,calls);
+    if widened_startup && !source_declarations_have_closed_effects(project,calls){return None;}
     let uses=authored_function_uses(project,calls,&roots)?;
     // This exact rule reasons over one authenticated family owner. A
     // different writer/read route or escaped whole value needs its own
@@ -514,7 +515,11 @@ pub(super) fn prove_closed_integer_cache(
         }
         if !required.is_empty(){return None;}
     }
-    verify_cold_cell_relation(project,calls,value,&plan,ty)?;
+    let basis=verify_cold_cell_relation(project,calls,value,&plan,ty,widened_startup)?;
+    if widened_startup {
+        let uses=authored_function_uses(project,calls,&basis.roots)?;
+        source_startup_preserves_selected_cells_with_copies(project,calls,&basis.roots,&uses,&basis.allowed_copy_sites)?;
+    }
     Some(vec![actual])
 }
 
@@ -612,7 +617,6 @@ fn initializer_calls_are_cell_neutral(
 }
 
 fn closed_cell_effects(project:&ScalarProject,calls:&ProjectCallSiteResults)->bool {
-    use super::super::CoreOperationId::*;
     for (ordinal,module) in project.modules.iter().enumerate() {
         let Some(region)=calls.initialization_region(ordinal) else {return false;};
         let ModuleInitializationDetail::Occurrences(topology)=&region.detail else {return false;};
@@ -633,10 +637,19 @@ fn closed_cell_effects(project:&ScalarProject,calls:&ProjectCallSiteResults)->bo
                 }
             }
         }
+        if module.items.iter().enumerate().any(|(item,declaration)|
+            matches!(declaration,ScalarItem::Executable(_))&&!neutral_executables.contains(&item))
+        {return false;}
+    }
+    source_declarations_have_closed_effects(project,calls)
+}
+
+fn source_declarations_have_closed_effects(project:&ScalarProject,calls:&ProjectCallSiteResults)->bool {
+    use super::super::CoreOperationId::*;
+    for (ordinal,module) in project.modules.iter().enumerate() {
         for (item,declaration) in module.items.iter().enumerate() {
             match declaration {
                 ScalarItem::Extern(_) => return false,
-                ScalarItem::Executable(_) if !neutral_executables.contains(&item) => return false,
                 ScalarItem::Function(_) => {
                     let Some(body)=calls.function_body(ordinal,item,None) else {return false;};
                     let mut pending=vec![body];
@@ -671,9 +684,14 @@ fn closed_cell_effects(project:&ScalarProject,calls:&ProjectCallSiteResults)->bo
     true
 }
 
+struct ColdCacheBasis {
+    roots: HashSet<SourceSpan>,
+    allowed_copy_sites: HashMap<(usize,OccurrenceOrdinal),ByteSpan>,
+}
+
 fn verify_cold_cell_relation(
-    project:&ScalarProject,calls:&ProjectCallSiteResults,value:&Access,plan:&NormalCacheStoreRelation,ty:&ScalarType,
-)->Option<()> {
+    project:&ScalarProject,calls:&ProjectCallSiteResults,value:&Access,plan:&NormalCacheStoreRelation,ty:&ScalarType,observe_copies:bool,
+)->Option<ColdCacheBasis> {
     let module=project.modules.get(value.owner.0)?;
     let region=calls.initialization_region(value.owner.0)?;
     let ModuleInitializationDetail::Occurrences(topology)=&region.detail else {return None;};
@@ -682,6 +700,7 @@ fn verify_cold_cell_relation(
     let positions=root.items.iter().map(|item|(item.position,item)).collect::<HashMap<_,_>>();
     if positions.len()!=root.items.len(){return None;}
     let mut known=HashMap::new();
+    let mut copy_edges=HashMap::new();
     let mut work=0;
     for step in &region.steps {
         let Some(ScalarItem::Binding(source))=module.items.get(step.item) else {continue;};
@@ -698,7 +717,10 @@ fn verify_cold_cell_relation(
             copies:Some(PassiveCopySource::Current {topology,storage:&known,generation:0}),
             work:&mut work,maximum_depth:0,
         };
-        let value=Rc::new(preparation.node(outputs.primary,&slot.ty,&source.value,0)?);
+        let mut reads=Vec::new();
+        let value=Rc::new(preparation.node_observing_current_copies(outputs.primary,&slot.ty,&source.value,0,
+            observe_copies.then_some(&mut reads))?);
+        if observe_copies && copy_edges.insert(slot.span,reads).is_some(){return None;}
         let depth=preparation.maximum_depth;
         if known.insert(slot.span,InitializerValue::PassiveAggregate {ty:&slot.ty,generation:0,depth,value}).is_some(){
             return None;
@@ -752,7 +774,21 @@ fn verify_cold_cell_relation(
         }
         if !advance{break;}
     }
-    Some(())
+    let mut copy_roots=HashSet::new();
+    let mut allowed_copy_sites=HashMap::new();
+    if observe_copies {
+        let mut pending=plan.keys.iter().map(|key|key.storage.range).chain([value.root.range]).collect::<Vec<_>>();
+        let mut seen=HashSet::new();
+        while let Some(root)=pending.pop() {
+            if !seen.insert(root) {continue;}
+            copy_roots.insert(SourceSpan::new(module.source.clone(),root));
+            for &(at,dependency) in copy_edges.get(&root)? {
+                if allowed_copy_sites.insert((value.owner.0,at),dependency).is_some() {return None;}
+                pending.push(dependency);
+            }
+        }
+    }
+    Some(ColdCacheBasis { roots:copy_roots, allowed_copy_sites })
 }
 
 pub(super) struct SourceCellIncrement {
@@ -1084,20 +1120,34 @@ pub(super) fn prove_guarded_affine_pair_step(
 /// table beyond its declarations, and every invoked source routine is
 /// in a proved disjoint closed effect closure. This doesn't infer that
 /// a raw external host invokes startup or respects its memory.
-#[cfg(test)]
 pub(super) fn source_startup_preserves_selected_cells(
     project:&ScalarProject,calls:&ProjectCallSiteResults,selected:&HashSet<SourceSpan>,uses:&[Access],
 )->Option<Vec<PreparedCallable>>{
-    use super::super::control::{InitializationDestination,InitializationMember,InitializationStorage};
+    source_startup_preserves_selected_cells_with_copies(project,calls,selected,uses,&HashMap::new())
+}
+
+fn source_startup_preserves_selected_cells_with_copies(
+    project:&ScalarProject,calls:&ProjectCallSiteResults,selected:&HashSet<SourceSpan>,uses:&[Access],
+    allowed_copies:&HashMap<(usize,OccurrenceOrdinal),ByteSpan>,
+)->Option<Vec<PreparedCallable>>{
+    use super::super::control::{InitializationDestination,InitializationMember,InitializationName,InitializationStorage};
     use super::super::CoreOperationId::*;
     let ordinals=project.modules.iter().enumerate().map(|(i,m)|(&m.source,i)).collect::<HashMap<_,_>>();
+    let protected_writers:HashSet<_>=uses.iter().filter_map(|access|
+        (!matches!(access.kind,AccessKind::Read)).then_some(access.owner)).collect();
     let mut pending=Vec::new();
     for source in &project.initialization_order {
         let module=*ordinals.get(source)?;
+        let prepared_module=project.modules.get(module)?;
         let region=calls.initialization_region(module)?;
+        if &region.source!=source {return None;}
         let ModuleInitializationDetail::Occurrences(topology)=&region.detail else {return None;};
         let local=|span|selected.contains(&SourceSpan::new(source.clone(),span));
-        if !topology.callable_escapes.is_empty() || topology.structure.blocks.iter().any(|block|block.unsafe_context)
+        if !topology.callable_escapes.is_empty() || !topology.assignments.is_empty()
+            || topology.structure.blocks.iter().any(|block|block.unsafe_context)
+            || topology.identities.names.iter().any(|(at,value)|
+                matches!(value,InitializationName::Storage(InitializationStorage::Module(span))
+                    if local(*span) && allowed_copies.get(&(module,*at))!=Some(span)))
             || topology.identities.roots.values().any(|root|match root{
                 InitializationStorage::Module(span)=>local(*span),_=>false,
             })
@@ -1109,16 +1159,28 @@ pub(super) fn source_startup_preserves_selected_cells(
                 _=>false,
             })
         {return None;}
+        let canonical:HashSet<_>=topology.calls.iter().copied().collect();
+        if canonical.len()!=topology.calls.len() || canonical.len()!=topology.call_targets.len() {return None;}
+        let root=topology.structure.blocks.get(topology.structure.root.0)?;
+        let executable_calls:HashSet<_>=root.items.iter().filter_map(|item|match item.kind{
+            BlockItemKind::Evaluation{expression} if canonical.contains(&expression)=>Some(item.position),
+            _=>None,
+        }).collect();
+        if prepared_module.items.iter().enumerate().any(|(item,decl)|
+            matches!(decl,ScalarItem::Executable(_))&&!executable_calls.contains(&item)) {return None;}
         for at in &topology.calls {
+            topology.occurrences.get(at.0)?;
             let target=topology.call_targets.get(at)?;
             match target {
                 ModuleInitializationCallTarget::Core(IntExtend|IntTrunc|SintToFloat|UintToFloat
                     |FloatExtend|FloatTrunc|FloatToSintTrunc|FloatToUintTrunc)=>{}
                 ModuleInitializationCallTarget::Direct{declaration,concrete:ConcreteCallSelection::Declaration}=>{
                     let &(m,i)=topology.structure.checker_direct_targets.get(at)?;
-                    if *ordinals.get(&declaration.source)?!=m || !project.modules.get(m)?.items.get(i).is_some_and(|f|
-                        matches!(f,ScalarItem::Function(f) if f.name_span==declaration.range
-                            && f.generic_parameters.is_empty() && f.overload_arms.is_empty())) {return None;}
+                    if *ordinals.get(&declaration.source)?!=m
+                        || declaration.source.package!=source.package || declaration.source.project!=source.project
+                        || !project.modules.get(m)?.items.get(i).is_some_and(|f|
+                            matches!(f,ScalarItem::Function(f) if f.name_span==declaration.range
+                                && f.generic_parameters.is_empty() && f.overload_arms.is_empty())) {return None;}
                     let actual=calls.function_body(m,i,None)?;
                     let signature=topology.checked_call_signatures.get(at)?;
                     if actual.boundary.parameters.iter().map(|f|&f.ty).ne(signature.parameters.iter())
@@ -1134,11 +1196,15 @@ pub(super) fn source_startup_preserves_selected_cells(
     while let Some((module,item))=pending.pop(){
         if !seen.insert((module,item)){continue;}
         let body=calls.function_body(module,item,None)?;
+        let st=&body.structure;
         if body.contextual_formal().is_some() || !body.arms.is_empty()
-            || !body.callable_escapes.is_empty() || body.structure.blocks.iter().any(|block|block.unsafe_context)
-            || uses.iter().any(|usage|usage.owner==(module,item) && !matches!(usage.kind,AccessKind::Read))
+            || !body.callable_escapes.is_empty() || !body.allocation_length_calls.is_empty()
+            || !st.checker_contextual_occurrences.is_empty() || !st.prepared_callable_value_uses.is_empty()
+            || st.blocks.iter().any(|block|block.unsafe_context) || protected_writers.contains(&(module,item))
         {return None;}
+        let mut associated=vec![false;body.sites.len()];
         for call in &body.call_occurrences {
+            *associated.get_mut(call.site)?=true;
             match body.resolved_call_site(call.ordinal)?.target {
                 ResolvedCallTarget::Core(IntExtend|IntTrunc|SintToFloat|UintToFloat
                     |FloatExtend|FloatTrunc|FloatToSintTrunc|FloatToUintTrunc)=>{}
@@ -1149,6 +1215,7 @@ pub(super) fn source_startup_preserves_selected_cells(
                 _=>return None,
             }
         }
+        if associated.into_iter().any(|seen|!seen) {return None;}
         accepted.push((module,item));
     }
     Some(accepted)
@@ -1183,11 +1250,13 @@ pub(super) fn prove_closed_affine_cell_pair(
     if first.1==second.1 || first.2!=second.2{return None;}
     let ty=first.2;
     let selected=HashSet::from([first.1.clone(),second.1.clone()]);
-    // Other effects are outside this initial source-only solver. A
-    // transitive footprint (including unknown context) must precede any
-    // extension to a broader source package or selected host.
-    if !closed_cell_effects(project,calls){return None;}
     let uses=authored_function_uses(project,calls,&selected)?;
+    if !closed_cell_effects(project,calls) {
+        if !source_declarations_have_closed_effects(project,calls) {return None;}
+        // Cold literals below cannot depend on copied initializer state.
+        // The cache proof has a different initialization dependency model.
+        source_startup_preserves_selected_cells(project,calls,&selected,&uses)?;
+    }
     if uses.iter().any(|access|!access.arms.is_empty() || matches!(access.kind,AccessKind::Opaque)){
         return None;
     }

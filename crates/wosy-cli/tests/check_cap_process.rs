@@ -3558,7 +3558,12 @@ fn a_closed_source_cache_proves_initial_cells_and_authenticated_arrivals() {
             let inert=original.replace("%%end","unit() idle=fn{}; unit() initialize=fn{idle();}; initialize(); %%end");
             fixture.package("",target,"dev","",&inert);
             assert_terminal(&fixture.run(flags),0,b"",b"");
+            let disjoint=original.replace("%%end","i32 scratch=0; unit() change=fn{scratch=9;}; unit() initialize=fn{change();}; initialize(); %%end");
+            fixture.package("",target,"dev","",&disjoint);
+            assert_terminal(&fixture.run(flags),0,b"",b"");
             for changed in [
+                original.replace("i32 seed=7;","i32 seed=1;")
+                    .replace("i32[2] blank=[0,0];","i32[2] blank=[0,0]; unit() corrupt_blank=fn{blank[1]=1;}; corrupt_blank();"),
                 original.replace("i32 seed=7;","i32 seed=0;")
                     .replace("%%end","unit() corrupt=fn{values[1]=1;}; unit() initialize=fn{corrupt();}; initialize(); %%end"),
                 original.replace("values=blank","values=[0,1]"),
@@ -3765,6 +3770,51 @@ fn whole_package_proves_broad_guarded_quadratics_without_sampling() {
                 fixture.package("",target,"dev","",&source(ty,guard,init,claim));
                 assert!(!fixture.run(flags).status.success(),"a genuine near miss must not become a proof, {target} {flags:?}: {guard}, {claim}");
             }
+        }
+    }
+}
+
+
+#[test]
+fn closed_pairs_allow_disjoint_original_startup_writes() {
+    let original=r#"%%start
+            i32[3] credits=[0,0,0];
+            i32[3] progress=[0,0,0];
+            f32(f32) adjust=fn(input){input+1.0};
+            unit(u64) clear=fn(cell){
+                if (cell<3) {credits[cell]=0; progress[cell]=0;};
+            };
+            unit(u64,f32) advance=fn(cell,input){
+                if (cell<3) {
+                    i32 prior=progress[cell];
+                    if (prior<9 && adjust(input)>=0.0) {progress[cell]=prior+1;};
+                };
+            };
+            unit(u64,f32) reward=fn(cell,input){
+                if (cell<3) {
+                    i32 prior=progress[cell];
+                    if (prior<9 && adjust(input)>0.0) {
+                        credits[cell]=credits[cell]+1;
+                        progress[cell]=prior+1;
+                        core.require(credits[cell]>0 && credits[cell]<=progress[cell] && progress[cell]<=9,
+                            {.stdout="";.stderr="typed paired state";.code=73;.files=[];});
+                    };
+                };
+            };
+        %%end"#;
+    for target in ["native","wasm-wasip1"] {
+        let fixture=Fixture::new();
+        for flags in [&["--declared-package"][..], &["--declared-package","--all-errors"][..]] {
+            fixture.package("",target,"dev","",original);
+            assert_terminal(&fixture.run(flags),0,b"",b"");
+            let disjoint=original.replace("%%end","i32 scratch=0; unit() change=fn{scratch=9;}; unit() initialize=fn{change();}; initialize(); %%end");
+            fixture.package("",target,"dev","",&disjoint);
+            assert_terminal(&fixture.run(flags),0,b"",b"");
+            let bad=original.replace("%%end","unit() change=fn{credits[1]=1;}; unit() initialize=fn{change();}; initialize(); %%end");
+            fixture.package("",target,"dev","",&bad);
+            assert!(!fixture.run(flags).status.success(),"startup writes to the selected pair are not disjoint");
+            fixture.package("",target,"dev",OPAQUE_CHECK_BUILDER,&disjoint);
+            assert!(!fixture.run(flags).status.success(),"source noninterference is not opaque artifact authority");
         }
     }
 }

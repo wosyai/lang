@@ -3776,6 +3776,13 @@ impl<'a> PassiveLiteralPreparation<'a, '_> {
     fn node(
         &mut self, at: OccurrenceOrdinal, ty: &'a ScalarType, expression: &ScalarExpression, depth: usize,
     ) -> Option<PassiveLiteral<'a>> {
+        self.node_observing_current_copies(at,ty,expression,depth,None)
+    }
+
+    fn node_observing_current_copies(
+        &mut self, at: OccurrenceOrdinal, ty: &'a ScalarType, expression: &ScalarExpression, depth: usize,
+        mut copies:Option<&mut Vec<(OccurrenceOrdinal,ByteSpan)>>,
+    ) -> Option<PassiveLiteral<'a>> {
         use super::reference::{OccurrenceEdge, OccurrenceNode, OccurrenceParent};
         use super::analysis_budget::charge_call_work;
         enum Task<'a, 's> {
@@ -3811,17 +3818,17 @@ impl<'a> PassiveLiteralPreparation<'a, '_> {
             if matches!(expression, ScalarExpression::Name { .. })
                 && matches!(ty, ScalarType::Array { .. } | ScalarType::Struct(_))
             {
-                let (value, current_generation) = match self.copies.as_ref()? {
+                let (value, current_generation, copy_origin) = match self.copies.as_ref()? {
                     PassiveCopySource::Current { topology, storage, generation } => {
                         let InitializationName::Storage(InitializationStorage::Module(span)) =
                             topology.identities.names.get(&at)? else { return None; };
-                        (storage.get(span)?, Some(*generation))
+                        (storage.get(span)?, Some(*generation), Some(*span))
                     }
                     PassiveCopySource::Completed { body, owner, storage } => {
                         let super::reference::PlainNameIdentity::ModuleValue(span) =
                             body.prepared_plain_name(at)? else { return None; };
                         if &span.source != *owner { return None; }
-                        (storage.get(&span.range)?, None)
+                        (storage.get(&span.range)?, None, None)
                     }
                 };
                 let InitializerValue::PassiveAggregate { ty: original, generation, value, depth: source_depth } =
@@ -3832,6 +3839,7 @@ impl<'a> PassiveLiteralPreparation<'a, '_> {
                     || !passive_type_equal(ty, typed) || !self.copy_type(ty)
                 { return None; }
                 self.maximum_depth = self.maximum_depth.max(expanded_depth);
+                if let (Some(reads),Some(origin))=(copies.as_mut(),copy_origin) { reads.push((at,origin)); }
                 values.push(PassiveLiteral::Copy(std::rc::Rc::clone(value)));
                 continue;
             }
@@ -23260,6 +23268,8 @@ i32(i32) transform=fn(x) { x };
         %%end"#;
         let cases=[
             (canonical.to_owned(),true),
+            (canonical.replace("%%end","i32 scratch=0; unit() change=fn{scratch=9;}; unit() initialize=fn{change();}; initialize(); %%end"),true),
+            (canonical.replace("%%end","unit() change=fn{credits[1]=1;}; unit() initialize=fn{change();}; initialize(); %%end"),false),
             (canonical.replace("credits=[0,0,0]","credits=[0,0,1]"),false),
             (canonical.replace("credits[cell]+1","credits[cell]+2"),false),
             (canonical.replace("prior<9 && adjust","prior<10 && adjust"),false),
@@ -23309,6 +23319,9 @@ i32(i32) transform=fn(x) { x };
         %%end"#;
         let cases=[
             (canonical.to_owned(),true),
+            (canonical.replace("%%end","i32 scratch=0; unit() change=fn{scratch=9;}; unit() initialize=fn{change();}; initialize(); %%end"),true),
+            (canonical.replace("i32 seed=7;","i32 seed=1;")
+                .replace("i32[2] blank=[0,0];","i32[2] blank=[0,0]; unit() corrupt_blank=fn{blank[1]=1;}; corrupt_blank();"),false),
             (canonical.replace("%%end","unit() idle=fn{}; unit() initialize=fn{idle();}; initialize(); %%end"),true),
             (canonical.replace("%%end","unit() corrupt=fn{values[1]=1;}; unit() initialize=fn{corrupt();}; initialize(); %%end"),false),
             (canonical.replace("values=blank","values=[0,1]"),false),
