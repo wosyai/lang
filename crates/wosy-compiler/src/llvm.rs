@@ -1855,6 +1855,54 @@ fn emit_project_llvm<'a>(
             &module, &all_structs, &layouts, target_layout,
         )?;
     }
+    // Exact reserved instantiations are the graph vertices. Each candidate
+    // consumes only verified scalar dependencies or projected callees from
+    // this graph. Remove every candidate with an unproved dependency before
+    // any of its effects can justify lowering.
+    let mut specialization_registry = HashMap::<wosy_syntax::SourceSpan, Vec<_>>::new();
+    for (_, source_module, _, _, name, item, _) in &project_specializations {
+        let ScalarItem::Function(template) = &source_module.items[*item]
+            else { return Err("generic reservation no longer points to a function".into()); };
+        let Some(types) = concrete_types.get(name) else { continue; };
+        let args = template.generic_parameters.iter().map(|param| types.get(&param.name).cloned())
+            .collect::<Option<Vec<_>>>().ok_or("incomplete generic reservation arguments")?;
+        specialization_registry.entry(wosy_syntax::SourceSpan::new(source_module.source.clone(), template.name_span))
+            .or_default().push((args, name));
+    }
+    let resolve_specialization = |target: &wosy_syntax::SourceSpan, args: &[crate::scalar::ScalarTypeArgument]| {
+        let mut matches = specialization_registry.get(target)?.iter().filter(|(expected, _)|
+            crate::scalar::anonymous_callable::exact_specialization_arguments(args, expected));
+        let (_, symbol) = matches.next()?;
+        matches.next().is_none().then(|| (*symbol).clone())
+    };
+    let mut checked_specializations = BTreeMap::new();
+    if let Some(build) = project_build {
+        for (_, source_module, function, cfg, name, _, _) in project_specializations.iter().chain(&project_overloads) {
+            if let Some(prepared) = concrete_types.get(name).and_then(|types|
+                crate::scalar::anonymous_callable::prepare_projected_specialization(
+                    source_module, function, types, build.prepared().checked_access()?, build, cfg, &resolve_specialization,
+                ))
+            {
+                checked_specializations.insert(name.as_str(), prepared);
+            }
+        }
+    }
+    let mut callers = HashMap::<String, Vec<&str>>::new();
+    let mut rejected = Vec::new();
+    for (&name, prepared) in &checked_specializations {
+        for target in prepared.specializations() {
+            if checked_specializations.contains_key(target.as_str()) {
+                callers.entry(target.clone()).or_default().push(name);
+            } else {
+                rejected.push(name);
+            }
+        }
+    }
+    while let Some(name) = rejected.pop() {
+        if checked_specializations.remove(name).is_some() {
+            rejected.extend(callers.remove(name).into_iter().flatten());
+        }
+    }
     for (ordinal, source_module, function, cfg, name, item, arm, original) in definitions
         .iter()
         .map(|(ordinal, module, function, cfg, name, item, arm)| {
@@ -1879,10 +1927,7 @@ fn emit_project_llvm<'a>(
         )
     {
         if !original {
-            if let Some(concrete) = project_build.and_then(|build| crate::scalar::anonymous_callable::prepare_projected_specialization(
-                source_module, function, concrete_types.get(name)?, build.prepared().checked_access()?, build, cfg, item, arm,
-            ))
-            {
+            if let Some(concrete) = checked_specializations.get(name.as_str()) {
                 let nodes = concrete.typed_nodes()?;
                 emit_project_function(
                     true, None, concrete.projected(), &context, &builder, &functions,
