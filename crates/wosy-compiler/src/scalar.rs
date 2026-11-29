@@ -1,6 +1,6 @@
 #[cfg(test)]
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::{collections::{BTreeMap, BTreeSet, HashMap, HashSet}, sync::Arc};
 
 use num_bigint::BigInt;
 use rowan::NodeOrToken;
@@ -957,7 +957,7 @@ enum ScalarExpressionIdentity {
     CheckedAddress(ScalarReferenceMutability, ScalarPlaceIdentity),
     Dereference(ScalarPlaceIdentity),
     IndexedRead(ScalarPlaceIdentity),
-    StructLiteral(Vec<(String, ScalarExpressionIdentity)>),
+    StructLiteral(Vec<(Arc<str>, ScalarExpressionIdentity)>),
     ArrayLiteral(Vec<ScalarExpressionIdentity>),
     Binary(
         BinaryOperator,
@@ -1348,10 +1348,23 @@ pub struct ScalarStructLiteral {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ScalarStructLiteralField {
-    pub name: String,
+    #[serde(with = "shared_field_name")]
+    pub name: Arc<str>,
     pub name_span: ByteSpan,
     pub value: ScalarExpression,
     pub span: ByteSpan,
+}
+
+// Keep ordinary serialized AST field names as strings, while the live typed
+// aggregate can borrow the immutable spelling through a shared owner.
+mod shared_field_name {
+    use super::{Arc, Deserialize};
+    pub(super) fn serialize<S: serde::Serializer>(name: &Arc<str>, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(name)
+    }
+    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Arc<str>, D::Error> {
+        String::deserialize(deserializer).map(Arc::from)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -4764,7 +4777,7 @@ fn derive_expression(node: &CstNode) -> ScalarExpression {
                         .map(|child| derive_expression(&child))
                         .expect("field value");
                     ScalarStructLiteralField {
-                        name: name.text().to_owned(),
+                        name: Arc::from(name.text()),
                         name_span: token_span(&name),
                         value,
                         span: wosy_syntax::byte_span(&field),

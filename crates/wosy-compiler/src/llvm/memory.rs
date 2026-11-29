@@ -726,7 +726,7 @@ pub(super) fn emit_struct_literal<'ctx, 'module>(
     }
     for field in fields {
         let (ty, value) = values
-            .get_mut(field.name.as_str())
+            .get_mut(field.name.as_ref())
             .expect("validated struct field");
         *value = Some(emit_typed_expression(context, state, &field.value, ty)?);
     }

@@ -17,7 +17,7 @@ use crate::{
     emit_scalar_build_project_artifact_llvm, emit_scalar_build_single_module_artifact_llvm, LlvmPartition,
     ScalarBlock, ScalarFunction, ScalarOutput, ScalarOutputSequence, UnaryOperator,
 };
-use std::{collections::HashMap, fmt, io::{self, Write}};
+use std::{collections::HashMap, fmt, io::{self, Write}, sync::Arc};
 use wosy_syntax::{ByteSpan, CanonicalCstRoot, ComptimeCst, CstNode, FreshParseResult, SourceIdentity, SourceSpan, SyntaxKind};
 
 // Bound recursive AST representation as well as the parser's stack.
@@ -41,7 +41,7 @@ enum Shape {
     U32,
     Utf8,
     Array { count: usize, element: usize },
-    Struct(Vec<(String, usize)>),
+    Struct(Vec<(Arc<str>, usize)>),
 }
 
 impl Shape {
@@ -471,7 +471,7 @@ fn shape_for<'a>(
                 let fields = structure.fields.iter().zip(results.drain(first..))
                     .map(|(field, (index, child_height))| {
                         height = height.max(child_height + 1);
-                        (field.name.clone(), index)
+                        (Arc::from(field.name.as_str()), index)
                     }).collect();
                 (Shape::Struct(fields), height, Some(&structure.id))
             }
@@ -601,11 +601,10 @@ fn decode<'plan>(shape: &'plan ShapePlan, stdout: &[u8], budget: usize) -> Resul
     use ComptimeStdoutError as Error;
     if stdout.len() > budget { return Err(Error::ByteLimit); }
     let line = stdout.strip_suffix(b"\n").ok_or(Error::NonCanonical)?;
-    let mut parser = Parser { input: line, field_bytes: budget };
+    let mut parser = Parser { input: line };
     enum Task {
         Value(usize),
         Child { collection: usize, index: usize },
-        FieldBytes(usize),
     }
     let mut tasks = vec![Task::Value(shape.root)];
     let mut decoded = Vec::new();
@@ -634,25 +633,19 @@ fn decode<'plan>(shape: &'plan ShapePlan, stdout: &[u8], budget: usize) -> Resul
                 decoded.push(item);
             }
             Task::Child { collection, index } => {
-                let (child, name) = match &shape.nodes[collection] {
-                    Shape::Array { count, element } => ((index < *count).then_some(*element), None),
-                    Shape::Struct(fields) => fields.get(index).map_or((None, None), |(name, child)| {
-                        (Some(*child), Some(name.len()))
-                    }),
+                let child = match &shape.nodes[collection] {
+                    Shape::Array { count, element } => (index < *count).then_some(*element),
+                    Shape::Struct(fields) => fields.get(index).map(|(_, child)| *child),
                     _ => unreachable!("children only for authenticated aggregates"),
                 };
                 if let Some(child) = child {
                     if index != 0 { parser.eat(b",")?; }
                     tasks.push(Task::Child { collection, index: index + 1 });
-                    if let Some(bytes) = name { tasks.push(Task::FieldBytes(bytes)); }
                     tasks.push(Task::Value(child));
                 } else {
                     parser.eat(b"]")?;
                     decoded.push(DecodedItem::EndCollection(collection));
                 }
-            }
-            Task::FieldBytes(bytes) => {
-                parser.field_bytes = parser.field_bytes.checked_sub(bytes).ok_or(Error::ByteLimit)?;
             }
         }
     }
@@ -662,9 +655,6 @@ fn decode<'plan>(shape: &'plan ShapePlan, stdout: &[u8], budget: usize) -> Resul
 
 struct Parser<'a> {
     input: &'a [u8],
-    // Materializing ordinary named AST fields copies these names. Do not
-    // allow repeated short records to amplify them beyond the same budget.
-    field_bytes: usize,
 }
 
 impl Parser<'_> {
@@ -822,20 +812,20 @@ mod continuation_tests {
             assert_eq!(plan.nodes.len(), 74); // one scalar and 73 declarations
             let Shape::Struct(fields) = &plan.nodes[plan.root] else { panic!("Top shape"); };
             let [(first, first_index), (second, second_index)] = fields.as_slice() else { panic!("Top fields"); };
-            assert_eq!((first.as_str(), second.as_str()), ("first", "second"));
+            assert_eq!((first.as_ref(), second.as_ref()), ("first", "second"));
             assert_eq!(first_index, second_index);
             let mut cursor = *first_index;
             for index in (0..72).rev() {
                 let Shape::Struct(fields) = &plan.nodes[cursor] else { panic!("Level{index} shape"); };
                 let [(name, child)] = fields.as_slice() else { panic!("single field"); };
-                assert_eq!(name, if index == 0 { "value" } else { "first" });
+                assert_eq!(name.as_ref(), if index == 0 { "value" } else { "first" });
                 assert!(*child < cursor);
                 cursor = *child;
             }
             assert!(matches!(plan.nodes[cursor], Shape::U32));
             let branch = format!("{}7{}", "[".repeat(72), "]".repeat(72));
             let line = format!("[{branch},{branch}]\n");
-            let decoded = decode(&plan, line.as_bytes(), 4096).ok().expect("deep canonical decoded rows");
+            let decoded = decode(&plan, line.as_bytes(), line.len()).expect("budget covers wire bytes, not nominal field spellings");
             assert_eq!(decoded.items.len(), 147);
             assert!(matches!(decoded.items.first(), Some(DecodedItem::U32(7))));
             assert!(matches!(decoded.items.last(), Some(DecodedItem::EndCollection(root)) if *root == plan.root));
@@ -846,6 +836,29 @@ mod continuation_tests {
             assert!(matches!(decode(&plan, line.as_bytes(), line.len() - 1), Err(ComptimeStdoutError::ByteLimit)));
 
         }
+    }
+
+    #[test]
+    fn repeated_fields_use_only_wire_budget_and_share_the_authenticated_name() {
+        let name: Arc<str> = Arc::from("a_valid_authenticated_nominal_field_not_present_in_the_wire_record");
+        let shape = ShapePlan {
+            nodes: vec![Shape::U32, Shape::Struct(vec![(Arc::clone(&name), 0)]),
+                Shape::Array { count: 2, element: 1 }],
+            root: 2,
+        };
+        let wire = b"[[3],[4]]\n";
+        let span = ByteSpan::new(0, 1);
+        let result = parse(&shape, span, wire, wire.len()).unwrap();
+        let ScalarExpression::ArrayLiteral { elements, .. } = &result else { panic!("typed array") };
+        for element in elements {
+            let ScalarExpression::StructLiteral { fields, .. } = element else { panic!("typed field") };
+            assert!(Arc::ptr_eq(&fields[0].name, &name));
+        }
+        let serialized = serde_json::to_string(&result).unwrap();
+        assert!(serialized.contains(name.as_ref()));
+        let restored = serde_json::from_str::<ScalarExpression>(&serialized).unwrap();
+        assert_eq!(restored, result);
+        assert!(matches!(parse(&shape, span, wire, wire.len() - 1), Err(ComptimeStdoutError::ByteLimit)));
     }
 
     #[test]

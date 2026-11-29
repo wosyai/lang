@@ -379,7 +379,7 @@ Report result = comptime prepare {
         let Expr::StructLiteral { fields, span } = prepared.read_stdout(ok, example, example.len()).unwrap()
         else { panic!("one ordinary struct value"); };
         assert_eq!(span, prepared.site().range);
-        assert_eq!(fields.iter().map(|field| field.name.as_str()).collect::<Vec<_>>(), ["label", "numbers", "cells"]);
+        assert_eq!(fields.iter().map(|field| field.name.as_ref()).collect::<Vec<_>>(), ["label", "numbers", "cells"]);
         assert!(matches!(&fields[0].value, Expr::Utf8 { value, .. } if value == "olá\n\"ok\\x".as_bytes()));
         let check_int = |actual: &Expr, expected: i64| {
             assert!(matches!(actual, Expr::Integer { value, .. } if i64::try_from(value) == Ok(expected)));
@@ -392,7 +392,7 @@ Report result = comptime prepare {
         assert_eq!(elements.len(), 2);
         for (index, record) in elements.iter().enumerate() {
             let Expr::StructLiteral { fields, .. } = record else { panic!("Cell"); };
-            assert_eq!(fields.iter().map(|field| field.name.as_str()).collect::<Vec<_>>(), ["enabled", "offset"]);
+            assert_eq!(fields.iter().map(|field| field.name.as_ref()).collect::<Vec<_>>(), ["enabled", "offset"]);
             assert!(matches!(&fields[0].value, Expr::Boolean { value, .. } if *value == (index == 0)));
             check_int(&fields[1].value, if index == 0 { i32::MIN.into() } else { 0 });
         }
@@ -555,7 +555,7 @@ Report result = comptime prepare {
         let stdout = b"[[7,14],[14,7]]\n";
         let Expr::StructLiteral { fields, .. } = evaluator.read_stdout(ok, stdout, 32).unwrap()
         else { panic!("same nominal output used by readback"); };
-        assert_eq!(fields.iter().map(|field| field.name.as_str()).collect::<Vec<_>>(), ["pair", "buckets"]);
+        assert_eq!(fields.iter().map(|field| field.name.as_ref()).collect::<Vec<_>>(), ["pair", "buckets"]);
         assert!(matches!(&fields[1].value, Expr::ArrayLiteral { elements, .. }
             if matches!(&elements[..], [Expr::Integer { value: first, .. }, Expr::Integer { value: second, .. }]
                 if i64::try_from(first) == Ok(14) && i64::try_from(second) == Ok(7))));
@@ -650,7 +650,7 @@ Report result = comptime prepare {
     let expected = b"[[-8,true],[11,9]]\n";
     let Expr::StructLiteral { fields, .. } = staged.read_stdout(ExitStatus::from_raw(0), expected, 256).unwrap()
     else { panic!("ordinary struct stdout result"); };
-    assert_eq!(fields.iter().map(|field| field.name.as_str()).collect::<Vec<_>>(), ["state", "buckets"]);
+    assert_eq!(fields.iter().map(|field| field.name.as_ref()).collect::<Vec<_>>(), ["state", "buckets"]);
 
     // A separate scalar uses the same compiled stdout entry without an
     // aggregate-specific extension or a different client grammar.

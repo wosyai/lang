@@ -4680,7 +4680,7 @@ fn check_expression_type_in_module_expected(
                 ));
                 continue;
             }
-            let Some(declared) = structure.fields.iter().find(|item| item.name == field.name)
+            let Some(declared) = structure.fields.iter().find(|item| item.name == field.name.as_ref())
             else {
                 diagnostics.push(module_diagnostic(
                     module,
@@ -9514,7 +9514,7 @@ fn check_expression_type_expected(
                     ));
                     continue;
                 }
-                let Some(declared) = structure.fields.iter().find(|item| item.name == field.name)
+                let Some(declared) = structure.fields.iter().find(|item| item.name == field.name.as_ref())
                 else {
                     diagnostics.push(diagnostic(
                         program,

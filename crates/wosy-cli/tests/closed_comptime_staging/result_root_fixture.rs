@@ -215,7 +215,7 @@ fn result_root_fixture_only_accepts_the_retained_type_and_distinguishes_differen
     let expected = fixture.complete("app", "defaults");
     let ScalarExpression::StructLiteral { fields, .. } = &expected.value else { panic!("expected typed Report") };
     let [label, buckets] = &fields[..] else { panic!("expected two typed fields") };
-    assert_eq!((label.name.as_str(),buckets.name.as_str()), ("label","buckets"));
+    assert_eq!((label.name.as_ref(),buckets.name.as_ref()), ("label","buckets"));
     assert!(matches!(&label.value, ScalarExpression::Utf8{value,..} if value == "olá\n\t\r\"ok\\\0".as_bytes()));
     assert!(matches!(&buckets.value, ScalarExpression::ArrayLiteral { elements, .. }
         if matches!(&elements[..], [ScalarExpression::Integer { value: a, .. }, ScalarExpression::Integer { value: b, .. }]

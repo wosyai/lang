@@ -47,10 +47,10 @@ impl LiteralStdout {
                 }
                 (Shape::Struct(expected), Expr::StructLiteral { fields, .. }) => {
                     // Designators can be written in any order.
-                    let values: HashMap<_, _> = fields.iter().map(|field| (field.name.as_str(), &field.value)).collect();
+                    let values: HashMap<_, _> = fields.iter().map(|field| (field.name.as_ref(), &field.value)).collect();
                     tasks.push(Task::Delimiter(b']'));
                     for (index, (name, ty)) in expected.iter().enumerate().rev() {
-                        tasks.push(Task::Value(*ty, values.get(name.as_str())?));
+                        tasks.push(Task::Value(*ty, values.get(name.as_ref())?));
                         if index != 0 { tasks.push(Task::Delimiter(b',')); }
                     }
                     LiteralItem::Delimiter(b'[')
