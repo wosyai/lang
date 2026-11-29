@@ -44045,7 +44045,10 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
         assert_eq!([links[41],links[42]],[[30,32,0],[32,31,0]]);
         assert_eq!([nodes[31],nodes[32]],[[3.8,-1.6],[3.8,-4.6]]);
         let globals=piece("i32 nav_node_count = 50;","i32(i32) nav_a");
-        let access=piece("i32(i32) nav_a","f32(i32,i32) nav_distance");
+        let access=piece("i32(i32) nav_a","bool(f32,f32,i32) nav_road");
+        let length=piece("f32(f32,f32) length","f32(f32,f32) min_f");
+        let abs=engine.lines().find(|l|l.starts_with("f32(f32) abs_f")).unwrap();
+        let cached=piece("bool(i32,bool) nav_edge_clear","unit(i32,i32,bool) nav_seed");
         let ix=engine.lines().find(|line|line.starts_with("u64(i32) ix =")).unwrap();
         let append=piece("unit(f32,f32) nav_add","bool(f32,f32,f32,f32,f32,f32,f32,bool,i32) nav_curve");
         let trace=piece("bool(i32,bool) nav_trace","i32(f32,f32,i32) nav_find_goal");
@@ -44080,10 +44083,10 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
                   bool(i32,i32,bool) nav_junction=fn(before,after,draw){{
                     core.system_panic(); draw && before==after
                   }};
-                  bool(i32,bool) nav_edge_clear=fn(id,drive){{
-                    core.system_panic(); drive && id==0
+                  {abs}{length}{cached}
+                  bool(f32,f32,f32,f32,bool,bool) nav_line=fn(a,b,c,d,drive,street){{
+                    core.system_panic();drive&&street&&a+b==c+d
                   }};
-                  f32(i32,i32) nav_distance=fn(a,b){{core.system_panic(); core.sint_to_float<f32>(a+b)}};
                   {selected_trace}
                   i32() finish=fn{{
                     bool traced=nav_trace(82,false);
@@ -44111,6 +44114,7 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
                 let next=edge.fields.iter().position(|f|f.name=="next").unwrap();
                 let closed=edge.fields.iter().position(|f|f.name=="closed").unwrap();
                 let cost=edge.fields.iter().position(|f|f.name=="cost").unwrap();
+                let walk=edge.fields.iter().position(|f|f.name=="walk").unwrap();
                 let row=|first:Option<i32>| {
                     let mut state=ProjectedStorage::default();
                     for name in ["nav_nodes","nav_links","nav_edge","nav_points"] {
@@ -44121,7 +44125,7 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
                             state.overwrite_i32_array_element(cell("nav_links",&[edge_table,component as u64]),value).unwrap();
                         }
                     }
-                    for (node,coords) in [(31,nodes[31]),(32,nodes[32])] {
+                    for (node,coords) in [(30,nodes[30]),(31,nodes[31]),(32,nodes[32])] {
                         for (component,value) in coords.into_iter().enumerate() {
                             state.overwrite_f32_array_element(cell("nav_nodes",&[node,component as u64]),ExactF32(value.to_bits())).unwrap();
                         }
@@ -44194,10 +44198,36 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
                             search.overwrite_i32_array_element(cell("nav_links",&[row as u64,column as u64]),value).unwrap();
                         }
                     }
+                    let one_open=search.clone();
                     let (searched,stop)=run("nav_search",&mut search,vec![bool_value(false)]);
                     assert!(searched.is_some()&&stop.is_none(),"authentic search must close the one observed candidate");
                     assert_eq!(search.observed_integer_field(&ObservedNominalCell {cell:cell("nav_edge",&[84]),
                         structure:edge.id.clone(),field:closed},&ScalarType::I32),Some(1));
+                    // Open a real adjacent predecessor with an independently
+                    // observed cached walking disposition. The authentic
+                    // relaxation must produce both cost and link, not assert
+                    // the pre-constructed link used by the suffix fixture.
+                    for walk_state in [1,-1,0] {
+                        let mut state=one_open.clone();
+                        let field=|index| ObservedNominalCell {cell:cell("nav_edge",&[82]),structure:edge.id.clone(),field:index};
+                        let cost_cell=super::super::checker_flow::FloatFieldCell {declaration:decl("nav_edge"),
+                            indices:Some(82).into(),structure:edge.id.clone(),field:cost};
+                        for (index,value) in [(closed,0),(next,-1),(walk,walk_state)] {
+                            state.overwrite_integer_field(field(index),ScalarType::I32,value).unwrap();
+                        }
+                        state.overwrite_observed_field(cost_cell.clone(),ExactF32(far.to_bits())).unwrap();
+                        let before=state.clone();
+                        let (searched,stop)=run("nav_search",&mut state,vec![bool_value(false)]);
+                        assert!(stop.is_none());
+                        if walk_state==0 {
+                            assert!(searched.is_none()&&state==before);
+                        } else {
+                            assert!(searched.is_some());
+                            assert_eq!(state.observed_integer_field(&field(closed),&ScalarType::I32),Some(i32::from(walk_state==1)));
+                            assert_eq!(state.observed_integer_field(&field(next),&ScalarType::I32),Some(if walk_state==1 {84}else{-1}));
+                            assert_eq!(state.observed_field(&cost_cell).unwrap().0==far.to_bits(),walk_state<0);
+                        }
+                    }
                     let (result,stop)=run("nav_trace",&mut state,vec![int(82),bool_value(false)]);
                     assert!(stop.is_none());
                     let Some((Some(result),_,_,_))=result else { panic!("actual walking route returns a result"); };
