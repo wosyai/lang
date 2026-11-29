@@ -544,7 +544,10 @@ pub(super) fn closed_local_observed_store_route(project:&ScalarProject,calls:&Pr
                 observed_scalar_storage_type(ty) && match body.prepared_direct_destination(destination.destination) {
                     Some(DirectDestinationIdentity::Module(declaration)) => &declaration.source==owner,
                     None if body.structure.projected_place_fields.contains_key(&destination.destination) =>
-                        Place::indexed(body,destination.destination,ty,owner).is_some_and(|place| place.field.is_some()),
+                        // The existing float projection already handles
+                        // one-dimensional F32 fields and reuses its math cache.
+                        Place::indexed(body,destination.destination,ty,owner).is_some_and(|place|
+                            place.field.is_some() && (ty!=&ScalarType::F32 || place.selectors.len()!=1)),
                     _=>false,
                 }
             }));
