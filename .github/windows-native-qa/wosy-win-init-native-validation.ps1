@@ -61,6 +61,20 @@ try {
         [Environment]::SetEnvironmentVariable($key,$changes[$key],'Process')
     }
     $env:PATH = "$(Split-Path -Parent $GitExe);$processPath"
+    $linker = (Get-Command lld-link.exe -CommandType Application | Select-Object -First 1).Source
+    $version = @(& $linker --version)
+    if ($LASTEXITCODE -or $version.Count -ne 1) { throw 'Cannot identify the runner Windows linker' }
+    $prefix = (Resolve-Path -LiteralPath $env:LLVM_SYS_181_PREFIX).ProviderPath
+    $llvm = Join-Path $prefix 'bin\llvm-config.exe'
+    $xml = Join-Path $prefix 'lib\libxml2s.lib'
+    if (!(Test-Path -LiteralPath $llvm -PathType Leaf) -or !(Test-Path -LiteralPath $xml -PathType Leaf)) {
+        throw 'Pinned LLVM prefix or libxml2s is missing from the child build environment'
+    }
+    $libraryDir = & $llvm --libdir
+    if ($LASTEXITCODE -or [IO.Path]::GetFullPath($libraryDir) -ine (Join-Path $prefix 'lib')) {
+        throw 'Pinned LLVM library directory differs from the child prefix'
+    }
+    Write-Host "Linker $linker ($version); pinned LLVM prefix $prefix; libxml2s $((Get-Item -LiteralPath $xml).Length) bytes"
     $project = Join-Path $root 'project'
     [void][IO.Directory]::CreateDirectory($project)
     $target = Join-Path $root 't'
@@ -129,15 +143,27 @@ try {
         [void][IO.Directory]::CreateDirectory($dir)
         Push-Location -LiteralPath $dir
         try {
-            $out = Join-Path $root ($container + '.out')
-            $err = Join-Path $root ($container + '.err')
-            $oldError = $ErrorActionPreference
+            # Windows PowerShell 5.1 decorates redirected native stderr with the
+            # executable's basename. Capture its two native streams directly.
+            $start = [Diagnostics.ProcessStartInfo]::new($exe, 'init')
+            $start.WorkingDirectory = $dir
+            $start.UseShellExecute = $false
+            $start.RedirectStandardOutput = $true
+            $start.RedirectStandardError = $true
+            $process = [Diagnostics.Process]::Start($start)
             try {
-                $ErrorActionPreference = 'Continue'
-                & $exe init 1> $out 2> $err
-                $status = $LASTEXITCODE
-            } finally { $ErrorActionPreference = $oldError }
-            $message = ([IO.File]::ReadAllText($out)+[IO.File]::ReadAllText($err)).Replace($dir,'<project>')
+                $stdout = $process.StandardOutput.ReadToEndAsync()
+                $stderr = $process.StandardError.ReadToEndAsync()
+                if (!$process.WaitForExit(15000)) {
+                    $process.Kill()
+                    $process.WaitForExit()
+                    throw 'Off-root init exceeded 15 seconds'
+                }
+                $status = $process.ExitCode
+                $outText = $stdout.GetAwaiter().GetResult()
+                $errText = $stderr.GetAwaiter().GetResult()
+            } finally { $process.Dispose() }
+            $message = ($outText+"`0"+$errText).Replace($dir,'<project>')
             $message = $message -replace '\.wosy-init-[0-9a-f-]{36}', '<recovery>'
             $stock = @('src/main.w','scripts/build-native.ps1','scripts/run-native.ps1','scripts/build-wasm.ps1',
                 'scripts/run-wasmtime.ps1','scripts/run-program.ps1','scripts/start.ll',
