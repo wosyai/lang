@@ -39,6 +39,17 @@ where E:Send+Sync+serde::Serialize+serde::de::DeserializeOwned+'static,
         Ok(RetainedCheckDelivery{pending,custody:&self.custody})
     }
 
+    /// Reclaim local source rows between requests while the host still
+    /// owns the project reservation. An in-flight delivery borrows the
+    /// host mutably, so this cannot run while that request owns a cut.
+    pub fn retire_local_sources(&mut self,limits:ClientSourceLimits)
+        ->Result<crate::source_state::LocalSourceRetirement>{
+        self.custody.verify_owned_path()?;
+        let kept:Vec<_>=self.session.previous.as_ref().map(|previous|previous.input().selection().root)
+            .into_iter().collect();
+        SqliteSourceState::open(&self.root,limits)?.retire_unreferenced_local_source(&kept)
+    }
+
     pub async fn close(self)->Result<()>{
         let Self{session,store,custody,..}=self;
         drop(session);
