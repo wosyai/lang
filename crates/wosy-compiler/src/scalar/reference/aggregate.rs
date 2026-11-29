@@ -11893,29 +11893,46 @@ impl ProjectReferenceResults {
                     if let Some(plan) = query.closed_indexed_tree_return(&BTreeMap::new(), output.expression, element) {
                         producers.insert(key, plan);
                     } else if matches!(block.items.as_slice(), [item] if matches!(item.kind, BlockItemKind::FinalOutput(_))) {
-                        if let Some(target) = self.reference_cfg(module, item, arm).and_then(|cfg|
-                            cfg.primary_call_point(output.expression))
-                        { forward_candidates.push((key, target, output.expression, element.as_ref())); }
+                        if let Some(points) = query.indexed_tree_forward_points(output.expression) {
+                            let Some(cfg) = self.reference_cfg(module, item, arm) else { continue; };
+                            let calls: BTreeMap<_, _> = sites.call_occurrences.iter().filter_map(|row|
+                                cfg.primary_call_point(row.ordinal).map(|point| (point, row.ordinal))).collect();
+                            if let Some(edges) = points.into_iter().map(|point|
+                                Some((point, *calls.get(&point)?))).collect::<Option<BTreeMap<_, _>>>()
+                            {
+                                forward_candidates.push((key, output.expression, element.as_ref(), edges));
+                            }
+                        }
                     }
                 }
             }
         }
         if producers.is_empty() { return Some(()); }
-        let mut forward_users = BTreeMap::<BodyKey, Vec<_>>::new();
+        let mut forward_users = BTreeMap::<BodyKey, Vec<BodyKey>>::new();
         let mut forward_source = BTreeMap::new();
-        for (key, point, occurrence, element) in forward_candidates {
+        let mut unresolved = BTreeMap::new();
+        for (key, occurrence, element, edges) in forward_candidates {
             let Some(cfg) = self.reference_cfg(key.0, key.1, key.2) else { continue; };
-            let Some(target) = target_body(&declarations, cfg, point) else { continue; };
-            forward_users.entry(target).or_default().push((key, occurrence, element));
+            let Some(sources) = edges.into_iter().map(|(point, call)|
+                Some((call.0, target_body(&declarations, cfg, point)?))).collect::<Option<BTreeMap<_, _>>>()
+            else { continue; };
+            let distinct: BTreeSet<_> = sources.values().copied().collect();
+            for &target in &distinct { forward_users.entry(target).or_default().push(key); }
+            unresolved.insert(key, (distinct.len(), occurrence, element, sources));
         }
         let mut work: Vec<_> = producers.keys().copied().collect();
         while let Some(source) = work.pop() {
-            for &(wrapper, occurrence, element) in forward_users.get(&source).into_iter().flatten() {
+            for &wrapper in forward_users.get(&source).into_iter().flatten() {
                 if producers.contains_key(&wrapper) { continue; }
+                let (remaining, occurrence, element, sources) = unresolved.get_mut(&wrapper)?;
+                *remaining = remaining.checked_sub(1)?;
+                if *remaining != 0 { continue; }
                 let Some(query) = self.projected_array_extents(wrapper.0, wrapper.1, wrapper.2) else { continue; };
-                let Some(shape) = producers[&source].result_tree_shape() else { continue; };
-                let Some(plan) = query.indexed_tree_forward(occurrence, element, shape) else { continue; };
-                forward_source.insert(wrapper, (source, occurrence));
+                let Some(shapes) = sources.iter().map(|(&call, key)|
+                    Some((call, producers.get(key)?.result_tree_shape()?))).collect::<Option<BTreeMap<_, _>>>()
+                else { continue; };
+                let Some(plan) = query.indexed_tree_forward(*occurrence, element, &shapes) else { continue; };
+                forward_source.insert(wrapper, sources.clone());
                 producers.insert(wrapper, plan);
                 work.push(wrapper);
             }
@@ -11933,7 +11950,7 @@ impl ProjectReferenceResults {
             }
             let Some(receivers) = uses.consumers.get(&producer) else { invalid.insert(producer); continue; };
             for site in receivers {
-                if site.closed && forward_source.get(&site.body) == Some(&(producer, site.occurrence)) {
+                if site.closed && forward_source.get(&site.body).and_then(|sources| sources.get(&site.occurrence.0)) == Some(&producer) {
                     forward_edges.entry(producer).or_default().insert(site.body);
                     forward_edges.entry(site.body).or_default().insert(producer);
                     continue;

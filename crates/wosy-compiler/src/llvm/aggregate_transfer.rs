@@ -117,7 +117,7 @@ pub(super) struct AggregateEmitter<'ctx, 'plan> {
     committed: bool,
     scalar_descriptor_enrolled: bool,
     projected_tree_output: Option<PointerValue<'ctx>>,
-    projected_tree_forwarded: Option<PointerValue<'ctx>>,
+    projected_tree_forwarded: BTreeMap<usize, PointerValue<'ctx>>,
     checked_backing_output: Option<PointerValue<'ctx>>,
     checked_backing_base: Option<(PointerValue<'ctx>, String)>,
     checked_backing_arms: u8,
@@ -274,7 +274,7 @@ impl<'ctx, 'plan> AggregateEmitter<'ctx, 'plan> {
             scalar_descriptor_enrolled: false,
             checked_backing_output,
             projected_tree_output,
-            projected_tree_forwarded: None,
+            projected_tree_forwarded: BTreeMap::new(),
             checked_backing_base: None,
             checked_backing_arms: 0,
             checked_backing_pending: None,
@@ -2028,13 +2028,13 @@ pub(super) fn emit_call<'ctx, 'module>(
     }
     let Some(aggregate) = &state.aggregate else { return Ok(None) };
     let Some(ordinal) = state.body_call_nodes.and_then(|nodes| nodes.expression_ordinal(expression)) else { return Ok(None) };
-    if let Some((forward, shape)) = aggregate.plan.projected_tree.as_ref().and_then(|tree| tree.forwarded_tree.as_ref()) {
-        if *forward == ordinal {
+    if let Some(forward) = aggregate.plan.projected_tree.as_ref().and_then(|tree| tree.forwarded_tree.as_ref()) {
+        if forward.calls.contains(&ordinal) {
             let sidecar = aggregate.projected_tree_output.ok_or("indexed tree relay lost destination receipt")?;
-            let element = shape.root_element.clone();
+            let element = forward.shape.root_element.clone();
             let backing = super::projected_tree_transfer::emit_forward(context, state, expression, arguments, project, sidecar, &element)?;
             let frame = state.aggregate.as_mut().ok_or("missing indexed tree relay frame")?;
-            if frame.projected_tree_forwarded.replace(backing).is_some() {
+            if frame.projected_tree_forwarded.insert(ordinal, backing).is_some() {
                 return Err("indexed tree relay emitted its receipt twice".into());
             }
             return Ok(Some(EmitValue::Basic(backing.into())));
@@ -2863,14 +2863,17 @@ pub(super) fn commit_return<'ctx>(
     outputs: &crate::ScalarOutputSequence,
 ) -> Result<(), String> {
     if let Some(frame) = state.aggregate.as_ref().filter(|frame| frame.projected_tree_output.is_some()) {
-        if let Some((ordinal, _)) = frame.plan.projected_tree.as_ref().and_then(|tree| tree.forwarded_tree.as_ref()) {
+        if let Some(forward) = frame.plan.projected_tree.as_ref().and_then(|tree| tree.forwarded_tree.as_ref()) {
             let nodes = state.body_call_nodes.ok_or("indexed tree relay lost its authored result")?;
             let mut authored = block.final_expressions();
+            let EmitValue::Basic(BasicValueEnum::PointerValue(backing)) = result else {
+                return Err("indexed tree relay did not return a pointer".into());
+            };
             if !nodes.is_root_block(block)
-                || authored.next().and_then(|(value, _)| nodes.expression_ordinal(value)) != Some(*ordinal)
+                || authored.next().and_then(|(value, _)| nodes.expression_ordinal(value)) != Some(forward.result)
                 || authored.next().is_some()
-                || !matches!(result, EmitValue::Basic(BasicValueEnum::PointerValue(backing))
-                    if Some(*backing) == frame.projected_tree_forwarded)
+                || !frame.projected_tree_forwarded.keys().eq(forward.calls.iter())
+                || !super::projected_tree_transfer::exact_forwarded_roots(*backing, frame.projected_tree_forwarded.values().copied())
             {
                 return Err("indexed tree relay returned a different root".into());
             }

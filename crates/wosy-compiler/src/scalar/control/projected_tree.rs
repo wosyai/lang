@@ -10,7 +10,7 @@ use super::projected_extents::IndexedChildPresence;
 type Children<'a> = BTreeMap<&'a ScalarStructFieldId, BTreeMap<&'a IndexedOwnerRow, IndexedChildPresence>>;
 type Nested<'a> = BTreeMap<(&'a IndexedOwnerRow, &'a ScalarStructFieldId), &'a ReferenceBindingId>;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct IndexedTreeNode {
     pub(crate) parent: Option<usize>,
     pub(crate) row: IndexedOwnerRow,
@@ -19,7 +19,7 @@ pub(crate) struct IndexedTreeNode {
     pub(crate) presence: IndexedChildPresence,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct IndexedTreeShape {
     pub(crate) root_element: ScalarType,
     pub(crate) nodes: Vec<IndexedTreeNode>,
@@ -30,6 +30,13 @@ impl IndexedTreeShape {
     pub(crate) fn has_conditional_children(&self) -> bool {
         self.nodes.iter().any(|node| node.presence == IndexedChildPresence::Conditional)
     }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct IndexedTreeForward {
+    pub(crate) result: usize,
+    pub(crate) calls: BTreeSet<usize>,
+    pub(crate) shape: IndexedTreeShape,
 }
 
 #[derive(Clone, Debug)]

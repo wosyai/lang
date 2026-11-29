@@ -4675,6 +4675,28 @@ fn received_tree_retires_at_the_exact_nested_branch_scope_that_bound_it() {
     verify_entire_indexed_tree_result(&two, "-nested-paired");
 }
 
+#[test]
+fn indexed_tree_branches_forward_one_destination_through_exact_joined_root() {
+    let original = include_str!("fixtures/projected-owner-returned-indexed-tree.w");
+    let start = original.find("Branch[](u64) _build").unwrap();
+    let end = original.find("u64(u64,u64) observe").unwrap();
+    let other = original[start..end].replace("_build", "_other")
+        .replace("[factory; count]", "[other_factory; count]")
+        .replace("[factory; sibling_count]", "[other_factory; sibling_count]");
+    let source_text = format!("{}u64(u64) other_factory = fn(index) {{ index + 30 }};
+{other}{}",
+        &original[..end], &original[end..]).replace("u64(u64,u64) observe", r#"
+Branch[](u64,bool) _route = fn(count,choose) {
+    if (choose) {
+        _other(count)
+    } else {
+        if (count == 1) { _build(count) } else { _build(count) }
+    }
+};
+u64(u64,u64) observe"#).replace("incoming = _build(count);", "incoming = _route(count,index != 0);");
+    verify_entire_indexed_tree_result(&source_text, "-branch-forward");
+}
+
 fn verify_entire_indexed_tree_result(source_text: &str, qualifier: &str) {
     let src = source("projected_indexed_tree_return", "src/main.w");
     for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
@@ -4722,6 +4744,19 @@ fn verify_entire_indexed_tree_result(source_text: &str, qualifier: &str) {
         };
         assert_eq!(producer.matches("call ptr @__wosy_core_alloc(").count(), 4, "{producer}");
         assert!(!producer.contains("call void @__wosy_core_free("), "{producer}");
+        if qualifier == "-branch-forward" {
+            let relay = module.get_function(&function_with_suffix(&module, "_route")).unwrap();
+            assert_eq!(relay.get_linkage(), inkwell::module::Linkage::Internal);
+            assert_eq!(relay.count_params(), 3);
+            let ir = relay.print_to_string().to_string();
+            assert!(!ir.contains("tree_result_receipts") && !ir.contains("__wosy_core_alloc") && !ir.contains("__wosy_core_free"), "{ir}");
+            let calls: Vec<_> = relay.get_basic_blocks().into_iter().flat_map(|block| block.get_instructions())
+                .filter(|instruction| instruction.get_opcode() == InstructionOpcode::Call).collect();
+            assert_eq!(calls.len(), 3, "{ir}");
+            for call in calls {
+                assert_eq!(call.get_operand(1).unwrap().value(), relay.get_last_param(), "{ir}");
+            }
+        }
         if qualifier == "-forward" {
             for depth in 0..13 {
                 let function = module.get_function(&function_with_suffix(&module, &format!("_tree_relay{depth}"))).unwrap();
@@ -4750,6 +4785,11 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %index) {{
         }
         for invalid in [
             match qualifier {
+                "-branch-forward" => source_text.replacen("    leaves[1].payload = sibling;
+", "", 1)
+                    .replacen("    u64 sibling_count = count + 3;
+    u64[] sibling = [factory; sibling_count];
+", "", 1),
                 "-optional" => source_text.replace("tips[0].payload", "tips[1].payload"),
                 "-stable" | "-forward" => source_text.replace("incoming[index]", "incoming[count]"),
                 "-literal" => source_text.replace("_build(count,1)", "_build(count,0)"),

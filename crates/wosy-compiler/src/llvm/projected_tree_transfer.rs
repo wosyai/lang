@@ -119,3 +119,26 @@ pub(super) fn emit_call<'ctx, 'module>(
     super::projected_owner::stage_tree_input(state, occurrence, result)?;
     Ok(EmitValue::Basic(backing.as_basic_value_enum()))
 }
+
+// The ordinary If emitter joins the real call pointers. Do not allow
+// a conditional relay to advertise a different or fabricated root.
+pub(super) fn exact_forwarded_roots<'ctx>(
+    result: PointerValue<'ctx>,
+    enrolled: impl Iterator<Item = PointerValue<'ctx>>,
+) -> bool {
+    let mut expected: std::collections::HashSet<_> = enrolled.collect();
+    let mut pending = vec![result];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(value) = pending.pop() {
+        if !seen.insert(value) { return false; }
+        if expected.remove(&value) { continue; }
+        let Some(instruction) = value.as_instruction_value() else { return false; };
+        let Ok(phi) = inkwell::values::PhiValue::try_from(instruction) else { return false; };
+        if phi.count_incoming() != 2 { return false; }
+        for index in 0..2 {
+            let Some((BasicValueEnum::PointerValue(value), _)) = phi.get_incoming(index) else { return false; };
+            pending.push(value);
+        }
+    }
+    expected.is_empty()
+}

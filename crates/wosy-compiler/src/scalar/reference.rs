@@ -1917,7 +1917,11 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     scope,
                     region,
                     ordinal,
-                    matches!(read_mode, ExpressionReadMode::ProjectedOrigins),
+                    matches!(read_mode, ExpressionReadMode::ProjectedOrigins)
+                        || (self.capture_projected_owners && matches!(
+                            calls.structure.checked_types.expressions.get(&ordinal),
+                            Some(ScalarType::RuntimeArray { element, .. }) if matches!(element.as_ref(), ScalarType::Struct(_))
+                        )),
                     matches!(calls.structure.checked_types.expressions.get(&ordinal),
                         Some(ScalarType::CheckedReference { .. })),
                     scope == ReferenceScopeId(0) && self.aggregate_facts.array_formal.is_some()
