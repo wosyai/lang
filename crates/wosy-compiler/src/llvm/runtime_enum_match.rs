@@ -168,18 +168,47 @@ impl<'ctx> Lowering<'_, 'ctx> {
     fn integer(&self, expression: &IntegerExpression, slots: Option<&[ScalarEnumPayloadSlotLayout]>)
         -> Result<inkwell::values::IntValue<'ctx>, String>
     {
-        match &expression.kind {
-            IntegerKind::Literal(value) => literal(self.context, &expression.ty, value),
-            IntegerKind::Formal(declaration) => self.actual(*declaration, integer_type(self.context, &expression.ty)?),
-            IntegerKind::Payload(index) => {
-                let slot = slots.and_then(|slots| slots.get(*index))
-                    .filter(|slot| slot.source_type.ty == expression.ty)
-                    .ok_or("missing prepared enum arm payload")?;
-                self.builder.build_load(integer_type(self.context, &expression.ty)?, self.address(slot)?, "enum.match.payload")
-                    .map_err(builder_error).map(|value| value.into_int_value())
-            }
-            IntegerKind::Binary { operator, operands } => self.primitive_binary(operator, operands, slots),
+        enum Work<'a> {
+            Visit(&'a IntegerExpression),
+            Emit(&'a BinaryOperator, bool),
         }
+        let mut pending = vec![Work::Visit(expression)];
+        let mut values = Vec::new();
+        while let Some(work) = pending.pop() {
+            let value = match work {
+                Work::Emit(operator, unsigned) => {
+                    let right = values.pop().ok_or("invalid prepared runtime enum RHS")?;
+                    let left = values.pop().ok_or("invalid prepared runtime enum LHS")?;
+                    emit_integer_binary(self.builder, operator, left, right, unsigned)?
+                }
+                Work::Visit(expression) => match &expression.kind {
+                    IntegerKind::Literal(value) => literal(self.context, &expression.ty, value)?,
+                    IntegerKind::Formal(declaration) =>
+                        self.actual(*declaration, integer_type(self.context, &expression.ty)?)?,
+                    IntegerKind::Payload(index) => {
+                        let slot = slots.and_then(|slots| slots.get(*index))
+                            .filter(|slot| slot.source_type.ty == expression.ty)
+                            .ok_or("missing prepared enum arm payload")?;
+                        self.builder.build_load(integer_type(self.context, &expression.ty)?, self.address(slot)?, "enum.match.payload")
+                            .map_err(builder_error)?.into_int_value()
+                    }
+                    IntegerKind::Binary { operator, operands } => {
+                        let [left, right] = operands.as_ref();
+                        if left.ty != right.ty || left.ty != expression.ty {
+                            return Err("mismatched prepared runtime enum operator types".into());
+                        }
+                        let unsigned = matches!(left.ty, ScalarType::U8 | ScalarType::U16 | ScalarType::U32 | ScalarType::U64 | ScalarType::U128);
+                        pending.push(Work::Emit(operator, unsigned));
+                        pending.push(Work::Visit(right));
+                        pending.push(Work::Visit(left));
+                        continue;
+                    }
+                },
+            };
+            values.push(value);
+        }
+        if values.len() != 1 { return Err("invalid prepared runtime enum operand sequence".into()); }
+        values.pop().ok_or_else(|| "missing prepared runtime enum result".into())
     }
 
     fn primitive_binary(&self, operator: &BinaryOperator, operands: &[IntegerExpression; 2],

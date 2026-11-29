@@ -391,7 +391,7 @@ pub(crate) fn prepare(source: &SourceIdentity, enums: &[ScalarEnum], body: &CstN
                 }
                 Ok(ArmResult::Literal { value: literal.into_owned(), span: returned.span })
             } else {
-                Ok(ArmResult::Expression(primitive::compile(source, &returned.value, result, &names, work, 0)?))
+                Ok(ArmResult::Expression(primitive::compile(source, &returned.value, result, &names, work)?))
             }
         }).collect::<Result<_, _>>()?;
         Ok(TypedArm { tag: arm.tag, scope, bindings, results })
@@ -634,7 +634,7 @@ fn typed_selector(source: &SourceIdentity, formals: &Formals, selector: RuntimeS
     match selector {
         RuntimeSelector::Variant { tag, payload: arguments, span } => {
             let payload = arguments.into_iter().map(|(argument, ty)| {
-                let typed = primitive::compile(source, argument, ty, &names, work, 0)?;
+                let typed = primitive::compile(source, argument, ty, &names, work)?;
                 let span = typed.span;
                 let operand = match typed.kind {
                     IntegerKind::Literal(value) => Operand::Literal(value),
@@ -656,8 +656,8 @@ fn typed_selector(source: &SourceIdentity, formals: &Formals, selector: RuntimeS
                         | BinaryOperator::LessEqual | BinaryOperator::Greater | BinaryOperator::GreaterEqual) => {
                     let ty = primitive::comparison_type(left, right, formals, work).ok_or_else(||
                         diagnostic(source, *span, "runtime enum comparison needs a typed integer formal"))?;
-                    let left = primitive::compile(source, left, &ty, &names, work, 0)?;
-                    let right = primitive::compile(source, right, &ty, &names, work, 0)?;
+                    let left = primitive::compile(source, left, &ty, &names, work)?;
+                    let right = primitive::compile(source, right, &ty, &names, work)?;
                     Predicate::Compare { operator: operator.clone(), operands: Box::new([left, right]) }
                 }
                 _ => return Err(diagnostic(source, typecheck::expression_span(condition),
@@ -1079,4 +1079,56 @@ fn prepared_runtime_enum_match_uses_ordered_lexical_prefix_values() {
         let analyzed = analyze_scalar_build(&prepared);
         assert!(crate::emit_scalar_build_single_module_llvm_text(&analyzed).unwrap_err().contains("checked pure primitive locals"));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn runtime_enum_total_integer_operands_keep_deep_typed_order_and_leaf_diagnostics() {
+    let source = SourceIdentity::new("p".into(), "pkg".into(), "src/main.w".into(), "deep-enum-integer-operands".into());
+    let depth = 80;
+    let add = " +@ 1".repeat(depth);
+    let guarded = format!("input{add}");
+    let selected = format!("input{add}");
+    let returned = format!("payload{add}");
+    let expression = |constructor: &str| format!(r#"%%start
+        enum copy Region {{ left(u8); right(u8); }}
+        u8(u8) choose = fn(input) {{
+            match (if ({guarded} != 0) {{ Region.left({constructor}) }} else {{ Region.right(input) }}) {{
+                left(payload) {{ {returned} }}
+                right(other) {{ other }}
+            }}
+        }};
+        u8 a = choose(17);
+        u8 b = choose(250);
+        u8 c = choose(176);
+        if (a != 177 || b != 154 || c != 176) {{ core.system_panic(); }};
+    %%end"#);
+    let prepare = |code: &str| {
+        let parsed = crate::parse_source(source.clone(), code.to_owned(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        derive_scalar_build_declarations_from_cst(parsed.result.canonical_cst())
+    };
+    let program = expression(&selected);
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let declarations = prepare(&program);
+        assert!(declarations.diagnostics.is_empty(), "{:?}", declarations.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(declarations, Vec::new())], vec![source.clone()], ScalarPreparationInputs { target_layout },
+        ).unwrap();
+        let checked = analyze_scalar_build(&prepared);
+        assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
+        for emit in [crate::emit_scalar_build_single_module_llvm_text, crate::emit_scalar_build_project_llvm_text] {
+            let ir = emit(&checked).unwrap();
+            assert_eq!(ir.matches("add i8").count(), depth * 3);
+            assert!(ir.contains("switch i32") && ir.contains("phi i8"));
+        }
+    }
+    // A literal at the deepest leaf still belongs to the selected u8, and
+    // the first source failure is not replaced by a generic depth error.
+    let malformed = expression(&format!("input +@ 256{add}"));
+    let declined = prepare(&malformed);
+    let failure = declined.diagnostics.iter().find(|failure| failure.message.contains("payload literal does not fit"))
+        .unwrap_or_else(|| panic!("{:?}", declined.diagnostics));
+    let range = failure.labels[0].span.range;
+    assert_eq!(&malformed[range.start as usize..range.end as usize], "256");
 }
