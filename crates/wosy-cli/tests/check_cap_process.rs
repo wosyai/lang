@@ -1448,3 +1448,35 @@ fn check_cap_process_proves_sparse_radix_preimage_without_enumerating_the_interv
         assert!(!project.output().exists());
     }
 }
+
+#[test]
+fn check_cap_process_keeps_required_paths_before_exact_finite_float_tails() {
+    fn balanced_sum(level: usize) -> String {
+        if level == 0 { return "-(0.5-0.75)".into(); }
+        let subtree = balanced_sum(level - 1);
+        format!("({subtree}+{subtree})")
+    }
+    let requirement = require("finite tail", 13, "finite-tail.txt").replacen("false", "key != 19", 1);
+    let tail = balanced_sum(7);
+    let program = format!(r#"%%start
+        f32(i32, i32) exact = fn(key, row) {{
+            if (key == 19 && row == -1) {{ {requirement} {tail} }} else {{ 0.0 }}
+        }};
+    %%end"#);
+    for (layout, float) in [("native", "f32"), ("native", "f64"), ("wasm-wasip1", "f32"), ("wasm-wasip1", "f64")] {
+        let program = program.replace("f32", float);
+        let project = Fixture::new();
+        project.package("", layout, "dev", "", &program);
+        let checks = [&["--declared-package"][..], &["--declared-package", "--all-errors"][..]];
+        for flags in checks {
+            assert_terminal(&project.run(flags), 13, b"finite tail", b"[finite tail]");
+            assert_eq!(fs::read(project.output().join("finite-tail.txt")).unwrap(), b"finite tail");
+            project.clear();
+        }
+        fs::write(project.0.join("src/main.w"), program.replace(&tail, "1.0 / 0.0")).unwrap();
+        for flags in checks {
+            assert_eq!(project.run(flags).status.code(), Some(2));
+            assert!(!project.output().exists());
+        }
+    }
+}

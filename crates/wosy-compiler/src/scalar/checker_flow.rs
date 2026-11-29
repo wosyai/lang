@@ -168,6 +168,8 @@ trait ScopedAuthoredReturn<'a>: Copy {
     #[cfg(feature = "internal-checker")]
     fn closed_scalar_float_read(self, _: OccurrenceOrdinal) -> bool { false }
     #[cfg(feature = "internal-checker")]
+    fn closed_constant_float_output(self, _: OccurrenceOrdinal) -> bool { false }
+    #[cfg(feature = "internal-checker")]
     fn closed_readonly_float_tail(self, _: OccurrenceOrdinal) -> Option<&'a ClosedReadonlyFloatTail> { None }
     #[cfg(feature = "internal-checker")]
     fn allows_context_history(self) -> bool { false }
@@ -401,6 +403,7 @@ pub(super) struct ClosedFloatPlan {
     pub(super) calls: Vec<ClosedUnaryEffect>,
     pub(super) reads: Vec<ClosedFixedFloatRead>,
     pub(super) scalar_reads: Vec<OccurrenceOrdinal>,
+    pub(super) constant_outputs: Vec<OccurrenceOrdinal>,
     pub(super) readonly_calls: Vec<ClosedReadonlyFloatTail>,
 }
 
@@ -431,6 +434,10 @@ impl<'a> ScopedAuthoredReturn<'a> for TrackCallableHistory<'a> {
     fn closed_scalar_float_read(self, site: OccurrenceOrdinal) -> bool {
         let HistoryFrameEffects::ClosedFloatRoot(plan) = self.1 else { return false; };
         plan.scalar_reads.binary_search_by_key(&site.0, |entry| entry.0).is_ok()
+    }
+    fn closed_constant_float_output(self, site: OccurrenceOrdinal) -> bool {
+        let HistoryFrameEffects::ClosedFloatRoot(plan) = self.1 else { return false; };
+        plan.constant_outputs.binary_search_by_key(&site.0, |entry| entry.0).is_ok()
     }
     fn closed_readonly_float_tail(self, site: OccurrenceOrdinal) -> Option<&'a ClosedReadonlyFloatTail> {
         let HistoryFrameEffects::ClosedFloatRoot(plan) = self.1 else { return None; };
@@ -9715,7 +9722,9 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                             item: slot.item, output: 0,
                         })) != Some(&OccurrenceNode::Expression(slot.expression))
                     { return None; }
-                    if !structure.checker_literal_float_outputs.contains(&slot.expression) {
+                    if !structure.checker_literal_float_outputs.contains(&slot.expression)
+                        && !authored_return.closed_constant_float_output(slot.expression)
+                    {
                         if let Some(conversion) = authored_return.closed_unary_effect(slot.expression, ClosedUnaryKind::SignedFloat) {
                             charge_call_work(roots.ordinary_local_work.get_or_insert(0), 12)?;
                             if scalar_call_literal(structure, conversion.argument, &conversion.input, false).is_none() {

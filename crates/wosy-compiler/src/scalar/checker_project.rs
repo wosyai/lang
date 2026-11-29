@@ -13050,6 +13050,66 @@ fn closed_affine_snapshot_history(body: &FunctionCallSites) -> bool {
                 | (CheckerStateSelection::Aggregate(_), CheckerStateType::Nominal(_)))))
 }
 
+// Verify a finite scalar expression against its resolved runtime operators.
+// A discarded output still cannot erase a read, call, or nonfinite operation.
+#[cfg(feature = "internal-checker")]
+fn closed_finite_constant_float(
+    body: &FunctionCallSites, root: OccurrenceOrdinal, work: &mut usize,
+) -> Option<ranked_float::Atom> {
+    use super::checker_flow::{charge_call_work, projected_f32::ExactF32};
+    use ranked_float::Atom::{self, Single, Double};
+    enum Eval<'a> { Operand(OccurrenceOrdinal), Apply(&'a BinaryOperator), Negate }
+    let structure = &body.structure;
+    let ty = structure.checked_types.expressions.get(&root)?;
+    let (arithmetic, negations) = match ty {
+        ScalarType::F32 => (&structure.projected_f32_math, &structure.observed_f32_negations),
+        ScalarType::F64 => (&structure.observed_f64_binary, &structure.observed_f64_negations),
+        _ => return None,
+    };
+    let mut frames = vec![Eval::Operand(root)];
+    let mut values = Vec::<Atom>::new();
+    while let Some(frame) = frames.pop() {
+        charge_call_work(work, 1)?;
+        match frame {
+            Eval::Operand(at) => {
+                if structure.checked_types.expressions.get(&at) != Some(ty) { return None; }
+                let literal = match ty {
+                    ScalarType::F32 => structure.projected_f32_literals.get(&at).copied().map(Single),
+                    ScalarType::F64 => structure.observed_f64_literals.get(&at).copied().map(Double),
+                    _ => return None,
+                };
+                if let Some(value) = literal {
+                    if !value.finite() { return None; }
+                    values.push(value);
+                } else if let Some(input) = negations.get(&at) {
+                    frames.extend([Eval::Negate, Eval::Operand(*input)]);
+                } else {
+                    let (first, op, second) = arithmetic.get(&at)?;
+                    frames.extend([Eval::Apply(op), Eval::Operand(*second), Eval::Operand(*first)]);
+                }
+            }
+            Eval::Apply(op) => {
+                let right = values.pop()?;
+                let left = values.pop()?;
+                values.push(match (left, right) {
+                    (Single(left), Single(right)) => Single(ExactF32(left).binary(op, ExactF32(right))?.0),
+                    (left @ Double(_), right @ Double(_)) => left.arithmetic(right, op)?,
+                    _ => return None,
+                });
+            }
+            Eval::Negate => {
+                let value = match values.pop()? {
+                    Single(bits) => Single(ExactF32(bits).negate().0),
+                    Double(bits) => Double(bits ^ (1 << 63)),
+                };
+                values.push(value);
+            }
+        }
+    }
+    let [value] = values.as_slice() else { return None; };
+    Some(*value)
+}
+
 #[cfg(feature = "internal-checker")]
 fn closed_dormant_float_plan(
     project: &ScalarProject, calls: &ProjectCallSiteResults, target: PreparedCallable, body: &FunctionCallSites,
@@ -13087,6 +13147,8 @@ fn closed_dormant_float_plan(
                 super::checker_flow::charge_call_work(&mut work, 16)?;
                 if let Some(effect) = closed_typed_unary(project, calls, target, body, slot.expression, ClosedUnaryKind::SignedFloat) {
                     plan.calls.push(effect);
+                } else if closed_finite_constant_float(body, slot.expression, &mut work).is_some() {
+                    plan.constant_outputs.push(slot.expression);
                 } else if !allow_module_reads {
                     return None;
                 } else if closed_module_float_leaf(source, body, slot.expression) {
@@ -13105,6 +13167,7 @@ fn closed_dormant_float_plan(
     plan.readonly_calls.sort_unstable_by_key(|effect| effect.site.0);
     plan.reads.sort_unstable_by_key(|effect| effect.site.0);
     plan.scalar_reads.sort_unstable_by_key(|site| site.0);
+    plan.constant_outputs.sort_unstable_by_key(|site| site.0);
     let mut unary = plan.calls.iter().map(|effect| effect.site).peekable();
     let mut readonly = plan.readonly_calls.iter().map(|effect| effect.site).peekable();
     for call in &body.call_occurrences {
@@ -23305,12 +23368,17 @@ i32(i32) transform=fn(x) { x };
             let (computed, _) = prepare(&computed, scope).run_private_authored_root(NonZeroUsize::MIN).unwrap();
             assert!(computed.active && computed.directives.is_empty());
             let wrong_computed = invalid.replace("2.0", "1.0 + 1.0");
-            // The true guard implication is independent of the return
-            // expression. A false claim cannot use that shortcut.
-            assert!(matches!(prepare(&wrong_computed, scope).run_private_authored_root(NonZeroUsize::MIN),
-                Err(ScalarOrderedCheckerOutcome::Unsupported)));
-            assert!(matches!(prepare(&wrong_computed, scope).run(),
-                Err(ScalarOrderedCheckerOutcome::Unsupported)));
+            let (computed_failure, _) = prepare(&wrong_computed, scope)
+                .run_private_authored_root(NonZeroUsize::MIN).unwrap();
+            assert_eq!(computed_failure.directives, prepare(&wrong_computed, scope).run().unwrap().directives);
+            let [computed] = computed_failure.directives.as_slice() else { panic!("one failure before a pure finite tail"); };
+            assert_eq!(computed.directive, failure.directive);
+            assert_eq!(computed.code(), failure.code());
+            for axis in 0..failure.witness.axes().len() {
+                assert!(computed.witness.intervals_at(0, axis).unwrap().eq(failure.witness.intervals_at(0, axis).unwrap()));
+            }
+            let nonfinite = invalid.replace("2.0", "1.0 / 0.0");
+            assert!(matches!(prepare(&nonfinite, scope).run(), Err(ScalarOrderedCheckerOutcome::Unsupported)));
         }
     }
 
