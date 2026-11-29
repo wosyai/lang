@@ -431,7 +431,7 @@ impl Staging {
                 let path = origin.descriptor_path().map_err(|error| format!("cannot verify held local origin: {error}"))?;
                 let tip = checked_output(
                     git_command(&git.directory, &stage, None)?.current_dir(cwd)
-                        .args(["ls-remote", "--exit-code", "--"]).arg(path).arg("HEAD"),
+                        .args(["--git-dir", ".", "ls-remote", "--exit-code", "--"]).arg(path).arg("HEAD"),
                     "read held origin HEAD",
                 )?;
                 let text = std::str::from_utf8(&tip.stdout).map_err(|_| "Git HEAD response is not UTF-8")?;
