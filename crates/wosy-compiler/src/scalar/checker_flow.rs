@@ -8984,6 +8984,19 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
         match item.kind {
             BlockItemKind::Evaluation { expression } => {
                 #[cfg(feature = "internal-checker")]
+                if Authored::OBSERVE_RESULT_PAIR {
+                    if let Some(PlainNameIdentity::Lexical(binding)) = calls.prepared_plain_name(expression) {
+                        if let Some((_, ty)) = roots.lookup(binding) {
+                            if is_integer_type(ty) && structure.checked_types.expressions.get(&expression) == Some(ty) {
+                                // This original typed by-value read has no
+                                // return effect. No call or computed operand
+                                // can be erased under this permission.
+                                continue;
+                            }
+                        }
+                    }
+                }
+                #[cfg(feature = "internal-checker")]
                 if roots.callable_history.is_some() && calls.discarded_float_formal_read(expression) {
                     // The planner and executor use exactly the same typed identity.
                     continue;

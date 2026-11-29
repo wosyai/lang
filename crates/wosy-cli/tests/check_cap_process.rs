@@ -1326,9 +1326,10 @@ fn check_cap_process_reaches_ranked_initializer_with_six_typed_arguments() {
 #[test]
 fn check_cap_process_finds_exact_wide_pair_boundary() {
     let text = r#"%%start
-        (u64, u64)(u64, u64) duo = fn(a, b) { a, b };
-        proof cmp for duo(entry_left, entry_right) -> (first, second)
-            where (entry_left <= 281474976710656 && entry_right >= 281474976710656)
+        (u64, u64)(u64, u64, i32, i32, u64, i64) duo = fn(a, b, c, d, e, f) { c; d; e; f; a, b };
+        proof cmp for duo(entry_left, entry_right, c0, d0, e0, f0) -> (first, second)
+            where ((entry_left <= 281474976710656 && entry_right >= 281474976710656)
+                && ((c0 == 7 && d0 == -3) && (e0 == 11 && f0 == -23)))
             ensures (first <= second) {}
     %%end"#;
     for layout in ["native", "wasm-wasip1"] {
@@ -1346,7 +1347,7 @@ fn check_cap_process_finds_exact_wide_pair_boundary() {
             let result = project.run(flags);
             let stderr = String::from_utf8_lossy(&result.stderr);
             assert_eq!(result.status.code(), Some(1), "{layout}: {stderr}");
-            assert!(stderr.contains("a = 281474976710656, b = 281474976710656"),
+            assert!(stderr.contains("a = 281474976710656, b = 281474976710656, c = 7, d = -3, e = 11, f = -23"),
                 "{layout}: {stderr}");
             assert!(result.stdout.is_empty() && !project.output().exists());
         }

@@ -10292,8 +10292,9 @@ impl<'a> MainFlowProofCase<'a> {
         if let TypedProofGoal::ResultPair(pair) = &plan.typed.goal {
             if citation.is_some() { return Err(ProjectCheck::Unsupported); }
             let filter = plan.filter.as_deref().unwrap_or_default();
-            let guard = checked_scalar_guard_slots::<true>(body, filter, false, true)
-                .ok_or(ProjectCheck::Unsupported)?;
+            let guard = checked_scalar_guard_slots_with_arity::<true>(
+                body, filter, false, true, body.boundary.parameters.len(),
+            ).ok_or(ProjectCheck::Unsupported)?;
             let goal = child(&child(plan.proof, SyntaxKind::ProofEnsures)?, SyntaxKind::Expression)?;
             return Ok((Self {
                 proof_source: plan.proof_source, owner, definition: plan.function.name_span, proof: wosy_syntax::byte_span(plan.proof),
@@ -16098,7 +16099,7 @@ impl PreparedProofModule {
         if variant_match.is_some() && !matches!(typed.goal, TypedProofGoal::Literal { .. }) {
             return Err(ProjectCheck::Unsupported);
         }
-        if (matches!(typed.result_type, ScalarType::Bool | ScalarType::Char) || typed.is_result_pair())
+        if !typed.is_result_pair() && matches!(typed.result_type, ScalarType::Bool | ScalarType::Char)
             && proof.node.children().find(|node| node.kind() == SyntaxKind::ProofWhere)
                 .is_some_and(|clause| clause.descendants().take(MAX_ACTUAL_CALL_DEPTH + 1).count() > MAX_ACTUAL_CALL_DEPTH)
         {
