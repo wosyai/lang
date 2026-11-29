@@ -491,9 +491,26 @@ pub(super) fn tree_target<'ctx>(
 }
 
 pub(super) fn checked_owner_target<'ctx>(
-    context: &'ctx Context, state: &EmitState<'ctx, '_>, expression: &ScalarExpression,
+    context: &'ctx Context, state: &mut EmitState<'ctx, '_>, expression: &ScalarExpression,
+    project: Option<ProjectCallScope<'_>>,
 ) -> Result<(PointerValue<'ctx>, Vec<ScalarType>, crate::ScalarOutputSequence), String> {
     let nodes = state.body_call_nodes.ok_or("checked callable lacks typed call nodes")?;
+    if let ScalarExpression::IndexedInvoke { selected, .. } = expression {
+        let ScalarExpression::IndexedRead { place, .. } = selected.as_ref() else {
+            return Err("checked indexed call lost its exact selection".into());
+        };
+        let array = selected_array(state, place).filter(|array| array.generated.is_none())
+            .ok_or("checked indexed call lost its exact fixed table")?;
+        let element = nodes.checked_expression_type(selected)
+            .filter(|ty| crate::scalar::anonymous_callable::same_inline_checked_signature(ty, &array.element))
+            .ok_or("checked indexed call changed its selected signature")?;
+        let (parameters, outputs) = checked_owner_signature(element).ok_or("missing indexed checked callable ABI")?;
+        let (parameters, outputs) = (parameters.to_vec(), outputs.clone());
+        let slot = selected_pointer(context, state, place, project)?;
+        let pointer = state.builder.build_load(context.ptr_type(AddressSpace::default()), slot, "inline_checked_indexed_callee")
+            .map_err(builder_error)?.into_pointer_value();
+        return Ok((pointer, parameters, outputs));
+    }
     let ResolvedCallTarget::LocalCallable(binding) = nodes.target(expression)? else {
         return Err("checked callable lost its exact lexical target".into());
     };

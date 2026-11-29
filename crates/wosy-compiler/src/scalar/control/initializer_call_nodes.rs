@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::marker::PhantomData;
 
 use super::super::reference::{
@@ -1014,6 +1015,12 @@ impl<'a> InitializerFacts<'a> {
     }
 }
 
+pub(in crate::scalar) struct InlineOwnedSelections {
+    pub(in crate::scalar) calls: BTreeMap<usize, ByteSpan>,
+    pub(in crate::scalar) direct: BTreeMap<usize, super::super::ReferenceBindingId>,
+    pub(in crate::scalar) table_operations: BTreeSet<usize>,
+}
+
 impl<'a> CallableBodyCallNodes<'a> {
     pub(crate) fn block_ordinal(&self, block: &ScalarBlock) -> Option<usize> {
         self.proof_nodes.blocks.get(&std::ptr::from_ref(block)).map(|ordinal| ordinal.0)
@@ -1117,14 +1124,17 @@ impl<'a> CallableBodyCallNodes<'a> {
         &self, body: &ScalarBlock, tables: &std::collections::HashSet<ByteSpan>,
     ) -> Option<(std::collections::BTreeMap<usize, ByteSpan>, std::collections::BTreeSet<usize>)> {
         use super::super::anonymous_callable::{inline_tree_signature, same_inline_tree_signature};
-        self.inline_owned_result_selected_calls(body, tables, inline_tree_signature, same_inline_tree_signature)
+        let selected = self.inline_owned_result_selected_calls(body, tables, inline_tree_signature,
+            same_inline_tree_signature, false)?;
+        Some((selected.calls, selected.table_operations))
     }
 
     pub(in crate::scalar) fn inline_owned_result_selected_calls(
         &self, body: &ScalarBlock, tables: &std::collections::HashSet<ByteSpan>,
         signature: impl Fn(&ScalarType) -> bool,
         same_signature: impl Fn(&ScalarType, &ScalarType) -> bool,
-    ) -> Option<(std::collections::BTreeMap<usize, ByteSpan>, std::collections::BTreeSet<usize>)> {
+        admit_direct: bool,
+    ) -> Option<InlineOwnedSelections> {
         let calls = self.proof_nodes.calls?;
         let mut snapshots = std::collections::HashMap::new();
         let mut selections = std::collections::HashSet::new();
@@ -1157,23 +1167,45 @@ impl<'a> CallableBodyCallNodes<'a> {
             selections.insert(std::ptr::from_ref(place));
             table_operations.insert(self.expression_ordinal(&binding.value)?);
         }
+        let mut direct = BTreeMap::new();
+        let mut direct_places = HashSet::new();
+        let mut selected = BTreeMap::new();
+        if admit_direct {
+            for (&(parent, edge), &selection) in &calls.structure.edges {
+                let (Parent::Expression(call), Edge::CallableSelection, Node::Expression(selection)) = (parent, edge, selection)
+                    else { continue; };
+                if !calls.structure.checked_types.expressions.get(&selection).is_some_and(&signature) { continue; }
+                let Some(&Node::Place(place)) = calls.structure.edges.get(&(Parent::Expression(selection), Edge::ExpressionPlace))
+                    else { continue; };
+                let Some(&Node::Place(base)) = calls.structure.edges.get(&(Parent::Place(place), Edge::PlaceBase))
+                    else { continue; };
+                if !matches!(calls.structure.edges.get(&(Parent::Place(place), Edge::PlaceIndex)), Some(Node::Expression(_))) { continue; }
+                let Some(NamedPlaceRootIdentity::Lexical(table)) = calls.prepared_named_place_root(base) else { continue; };
+                if !tables.contains(&table.declaration_span) { continue; }
+                if !direct_places.insert(base) || !direct_places.insert(place)
+                    || selected.insert(call.0, table.declaration_span).is_some()
+                    || direct.insert(call.0, table.clone()).is_some()
+                { return None; }
+                table_operations.insert(selection.0);
+            }
+        }
         let protected = |span: &ByteSpan| tables.contains(span) || snapshots.contains_key(span);
         if self.proof_nodes.expressions.values().any(|&ordinal|
             matches!(calls.prepared_plain_name(ordinal), Some(super::super::reference::PlainNameIdentity::Lexical(binding))
                 if protected(&binding.declaration_span)))
             || self.named_place_roots.iter().any(|(place, root)| matches!(root,
-                NamedPlaceRootIdentity::Lexical(binding) if protected(&binding.declaration_span) && !selections.contains(place)))
+                NamedPlaceRootIdentity::Lexical(binding) if protected(&binding.declaration_span) && !selections.contains(place)
+                    && self.proof_nodes.places.get(place).is_none_or(|ordinal| !direct_places.contains(ordinal))))
             || self.proof_nodes.places.values().any(|&ordinal|
                 matches!(calls.prepared_direct_destination(ordinal), Some(DirectDestinationIdentity::Existing(binding))
                     if protected(&binding.declaration_span)))
         { return None; }
-        let mut selected = std::collections::BTreeMap::new();
         for (expression, target) in &self.targets {
             let ResolvedCallTarget::LocalCallable(binding) = target else { continue; };
             let Some(&table) = snapshots.get(&binding.declaration_span) else { continue; };
             if selected.insert(self.proof_nodes.expressions.get(expression)?.0, table).is_some() { return None; }
         }
-        (!selected.is_empty()).then_some((selected, table_operations))
+        (!selected.is_empty()).then_some(InlineOwnedSelections { calls: selected, direct, table_operations })
     }
 
     pub(crate) fn proven_u64_index(&self, expression: &ScalarExpression) -> Option<u64> {

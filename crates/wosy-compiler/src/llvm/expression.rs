@@ -447,9 +447,14 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
         ),
         ScalarExpression::ValueField { receiver, .. } =>
             emit_value_field(context, state, expression, receiver, Some((module, modules))),
-        ScalarExpression::IndexedInvoke { selected, arguments, .. } => super::local_callable::invoke_indexed(
-            context, state, selected, arguments, ProjectCallScope { module, modules },
-        ),
+        ScalarExpression::IndexedInvoke { selected, arguments, .. } => {
+            if let Some(value) = super::aggregate_transfer::try_emit_indexed_checked_backing(
+                context, state, expression, arguments, (module, modules),
+            )? {
+                return Ok(value);
+            }
+            super::local_callable::invoke_indexed(context, state, selected, arguments, ProjectCallScope { module, modules })
+        }
         ScalarExpression::IndexedRead { place, .. } => emit_place_value_in_project(
             context,
             state,

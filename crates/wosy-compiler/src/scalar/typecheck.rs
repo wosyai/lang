@@ -3559,10 +3559,11 @@ fn check_expression_type_in_module(
                 }
                 return ScalarType::Error;
             };
-            if !super::anonymous_callable::closed_scalar_signature(&selected_type)
+            if !(super::anonymous_callable::closed_scalar_signature(&selected_type)
+                || super::anonymous_callable::inline_checked_signature(&selected_type))
                 || parameters.len() != arguments.len() || unsafe_context
             {
-                diagnostics.push(module_diagnostic(module, "B0003", "indexed invocation requires an ordinary scalar callable and matching argument count", *span));
+                diagnostics.push(module_diagnostic(module, "B0003", "indexed invocation requires a supported scalar callable and matching argument count", *span));
                 return ScalarType::Error;
             }
             for (argument, expected) in arguments.iter().zip(parameters) {

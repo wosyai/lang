@@ -526,6 +526,7 @@ pub(super) fn collect_prepared_inline_tree_calls(
 
 pub(super) struct InlineCheckedBody {
     pub(super) calls: BTreeMap<usize, std::sync::Arc<[ReferenceOrigin]>>,
+    pub(super) direct: BTreeMap<usize, ReferenceBindingId>,
 }
 
 pub(super) type InlineCheckedCalls = BTreeMap<reference::aggregate::BodyKey, InlineCheckedBody>;
@@ -582,9 +583,9 @@ pub(super) fn collect_prepared_inline_checked_calls(
         }
         let nodes = outer.bind_callable_body_call_nodes(module, item, None, &function.body).map_err(|_| open())?;
         let keys = tables.keys().copied().collect();
-        let (calls, _) = nodes.inline_owned_result_selected_calls(
+        let selections = nodes.inline_owned_result_selected_calls(
             &function.body, &keys, inline_checked_signature,
-            same_inline_checked_signature,
+            same_inline_checked_signature, true,
         ).ok_or_else(open)?;
         let mut origins = HashMap::new();
         for (table, (_, _, nullable, mut actual)) in tables {
@@ -592,8 +593,8 @@ pub(super) fn collect_prepared_inline_checked_calls(
             actual.extend(nullable);
             origins.insert(table, std::sync::Arc::<[ReferenceOrigin]>::from(actual));
         }
-        let calls = calls.into_iter().map(|(ordinal, table)| (ordinal, origins[&table].clone())).collect();
-        selected.insert((module, item, None), InlineCheckedBody { calls });
+        let calls = selections.calls.into_iter().map(|(ordinal, table)| (ordinal, origins[&table].clone())).collect();
+        selected.insert((module, item, None), InlineCheckedBody { calls, direct: selections.direct });
     }
     Ok(selected)
 }

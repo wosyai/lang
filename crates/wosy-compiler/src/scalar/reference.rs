@@ -3078,13 +3078,35 @@ impl<'a> ReferenceFlowBuilder<'a> {
             }
             ScalarExpression::IndexedInvoke { selected, arguments, .. } => {
                 let selection = self.expression_ordinal(parent, OccurrenceEdge::CallableSelection);
+                let target = self.call_sites.indexed_checked_result_targets.get(&ordinal.0);
+                if target.is_none() && matches!(self.call_sites.structure.checked_types.expressions.get(&ordinal),
+                    Some(ScalarType::CheckedReference { .. }))
+                {
+                    return Err(self.missing_context(span, ReferenceAnalysisErrorReason::MissingCheckedReferenceOrigin));
+                }
                 self.expression(selected, scope, selection)?;
+                let mut argument_points = target.map(|_| Vec::with_capacity(arguments.len()));
                 for (index, argument) in arguments.iter().enumerate() {
                     let child = self.expression_ordinal(parent, OccurrenceEdge::CallArgument(index));
                     self.expression(argument, scope, child)?;
+                    if let Some(points) = &mut argument_points {
+                        points.push(self.cursor.expect("completed indexed checked argument"));
+                    }
                 }
-                self.point(CfgPointKind::Evaluate(expression.clone()), span, scope, BTreeSet::new());
-                Ok(ReferenceValue::Other)
+                if let Some(target) = target {
+                    let call = self.point_with_origins(CfgPointKind::Call {
+                        expression: expression.clone(),
+                        output: 0,
+                        target: ResolvedCallTarget::LocalCallable(target.clone()),
+                        argument_points: argument_points.expect("exact indexed checked target arguments"),
+                    }, span, scope, None);
+                    self.proof_points.resolved_checked_call_outputs.push(call);
+                    self.cfg.primary_call_points.insert(ordinal, call);
+                    Ok(ReferenceValue::Uncomputed)
+                } else {
+                    self.point(CfgPointKind::Evaluate(expression.clone()), span, scope, BTreeSet::new());
+                    Ok(ReferenceValue::Other)
+                }
             }
             ScalarExpression::Dereference { place, .. }
             | ScalarExpression::IndexedRead { place, .. } => self.checked_place_read(
@@ -15885,6 +15907,7 @@ pub(super) struct FunctionCallSites {
     imported_shared_readers: HashMap<OccurrenceOrdinal, (SourceSpan, SharedScalarReadEffect)>,
     pub(super) local_shared_call_families: HashMap<OccurrenceOrdinal, bool>,
     local_checked_result_families: BTreeMap<usize, std::sync::Arc<[ReferenceOrigin]>>,
+    indexed_checked_result_targets: BTreeMap<usize, ReferenceBindingId>,
     exclusive_scalar_writers: HashSet<OccurrenceOrdinal>,
     declared_unsafe_calls: BTreeSet<usize>,
     pub(super) callable_escapes: HashSet<SourceSpan>,
@@ -16098,6 +16121,7 @@ impl ProjectCallSiteResults {
             let function = sites.functions.get_mut(&item).expect("prepared inline checked owner");
             function.local_checked_result_families = body.calls.iter()
                 .map(|(&ordinal, origins)| (ordinal, origins.clone())).collect();
+            function.indexed_checked_result_targets = body.direct.clone();
         }
     }
 
@@ -18722,6 +18746,7 @@ fn resolve_function_call_sites(
         exclusive_scalar_writers: HashSet::new(),
         local_shared_call_families: HashMap::new(),
         local_checked_result_families: BTreeMap::new(),
+        indexed_checked_result_targets: BTreeMap::new(),
         declared_unsafe_calls: {
             let mut unsafe_calls = callable.declared_unsafe_calls;
             unsafe_calls.extend(resolver.allocation_length_unsafe_calls);

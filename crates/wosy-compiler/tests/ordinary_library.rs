@@ -4797,6 +4797,63 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %selector) {{
 }
 
 #[test]
+fn checked_projected_reference_returns_from_direct_indexed_anonymous_call() {
+    let text = authored_inline_checked_table().replace("    *u64(u64) selected = slots[selector];\n", "")
+        .replace("chosen = selected(count);", "chosen = slots[selector](count);");
+    let optional = nullable_inline_checked_table(&text);
+    for (nullable, text) in [(false, text.as_str()), (true, optional.as_str())] {
+        let source = source("checked_projected_inline_family_direct_index", "src/main.w");
+        for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            let prepared = prepare_scalar_project_with_access(vec![(declarations(&source, &text), Vec::new())],
+                vec![source.clone()], ScalarPreparationInputs { target_layout },
+                Some(wosy_stdlib_source::CheckedAccessComponent::linked()))
+                .unwrap_or_else(|failure| panic!("{target_layout:?}: {:?}", failure.diagnostics));
+            let build = analyze_scalar_build(&prepared);
+            assert!(build.diagnostics().is_empty(), "{target_layout:?}: {:?}", build.diagnostics());
+            let ir = emit_scalar_build_project_llvm(&build).unwrap_or_else(|failure| panic!("{target_layout:?}: {failure}")).to_text();
+            assert_eq!(ir.lines().filter(|line| line.contains("call void @__wosy_core_free(ptr %inline_checked_backing_base")).count(), 1);
+            assert_eq!(ir.contains("icmp ne ptr %inline_checked_backing_base, null"), nullable);
+            assert!(ir.contains("inline_checked_indexed_callee"));
+            let context = Context::create();
+            let module = context.create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
+                ir.as_bytes(), "direct selected anonymous checked backing")).unwrap();
+            module.verify().unwrap();
+            let observer = function_with_suffix(&module, "observe");
+            let extent = function_with_suffix(&module, "check_index_in_extent");
+            use inkwell::values::AnyValue;
+            let body = module.get_function(&observer).unwrap().print_to_string().to_string();
+            assert!(body.contains(&format!("call void @{extent}(")), "{body}");
+            if let Some(dir) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
+                let layout = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+                let ir = ir.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
+                let adapter = format!(r#"
+define i64 @wosy_checked_projected_observe(i64 %count, i64 %selector) {{
+    %result = call i64 @{observer}(i64 %count, i64 %selector)
+    ret i64 %result
+}}
+"#);
+                std::fs::write(std::path::PathBuf::from(dir).join(format!("{layout}-inline-checked-direct{}.ll",
+                    if nullable { "-null" } else { "" })), format!("{ir}{adapter}")).unwrap();
+            }
+        }
+    }
+    let mutated = text.replace("    *u64 chosen = slots[selector](count);",
+        "    slots[0] = slots[1];\n    *u64 chosen = slots[selector](count);");
+    let source = source("checked_projected_direct_index_changed_table", "src/main.w");
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_scalar_project_with_access(vec![(declarations(&source, &mutated), Vec::new())],
+            vec![source.clone()], ScalarPreparationInputs { target_layout },
+            Some(wosy_stdlib_source::CheckedAccessComponent::linked()));
+        let rejection = match prepared {
+            Ok(_) => panic!("mutated direct checked callable table entered preparation"),
+            Err(rejection) => rejection,
+        };
+        assert!(rejection.diagnostics.iter().any(|diagnostic| diagnostic.message.contains("unclosed use")),
+            "{target_layout:?}: {:?}", rejection.diagnostics);
+    }
+}
+
+#[test]
 fn checked_projected_reference_returns_an_interior_copy_row_field() {
     let source_text = include_str!("fixtures/projected-owner-returned-indexed-reference.w")
         .replace("struct Leaf { u64[] payload; }",

@@ -2132,11 +2132,23 @@ fn forwards_checked_backing(plan: &ClosedBody, ordinal: usize) -> bool {
             .map_or(plan.checked_backing_wrapper == Some(ordinal), |tree| tree.forwarded_checked.contains(&ordinal))
 }
 
+pub(super) fn try_emit_indexed_checked_backing<'ctx, 'module>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, 'module>, expression: &ScalarExpression,
+    arguments: &[ScalarExpression], project: (&ScalarModule, &[&ScalarModule]),
+) -> Result<Option<EmitValue<'ctx>>, String> {
+    let Some(ordinal) = state.body_call_nodes.and_then(|nodes| nodes.expression_ordinal(expression)) else { return Ok(None); };
+    if !state.aggregate.as_ref().is_some_and(|frame| frame.plan.inline_checked_receivers.contains(&ordinal)) {
+        return Ok(None);
+    }
+    emit_inline_checked_backing(context, state, expression, arguments, Some(project), ordinal).map(Some)
+}
+
 fn emit_inline_checked_backing<'ctx, 'module>(
     context: &'ctx Context, state: &mut EmitState<'ctx, 'module>, expression: &ScalarExpression,
     arguments: &[ScalarExpression], project: Option<(&ScalarModule, &[&ScalarModule])>, ordinal: usize,
 ) -> Result<EmitValue<'ctx>, String> {
-    let (callee, parameters, outputs) = super::local_callable::checked_owner_target(context, state, expression)?;
+    let (callee, parameters, outputs) = super::local_callable::checked_owner_target(context, state, expression,
+        project.map(|(module, modules)| ProjectCallScope { module, modules }))?;
     if arguments.len() != parameters.len() { return Err("invalid inline checked callable arity".into()); }
     let mut operands = Vec::with_capacity(arguments.len() + 1);
     for (argument, parameter) in arguments.iter().zip(&parameters) {
@@ -2288,7 +2300,8 @@ pub(super) fn capture_projected_checked_receiver(
     let Some(call) = nodes.expression_ordinal(&binding.value) else { return Ok(false); };
     let Some((expected, optional)) = aggregate.plan.projected_checked_receivers.get(&call) else { return Ok(false); };
     if position != 0 || binding.receivers.len() != 1 || nodes.binding_position(binding).as_ref() != Some(expected)
-        || !matches!(binding.value, ScalarExpression::Call { .. })
+        || !(matches!(binding.value, ScalarExpression::Call { .. })
+            || matches!(binding.value, ScalarExpression::IndexedInvoke { .. }) && aggregate.plan.inline_checked_receivers.contains(&call))
         || !matches!(binding.declared_type, ScalarType::CheckedReference { mutability: crate::scalar::ScalarReferenceMutability::Shared, .. })
     { return Err("checked projected backing receiver changed its lexical binding".into()); }
     let backing = aggregate.projected_checked_pending.remove(&call).ok_or("missing checked projected backing")?;
