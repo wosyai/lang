@@ -1232,3 +1232,48 @@ fn check_cap_process_continues_across_more_than_sixty_four_exact_call_frames() {
         }
     }
 }
+
+#[test]
+fn check_cap_process_pointer_proof_does_not_depend_on_unrelated_module_size() {
+    let failure = require("wrong epoch", 13, "epoch.txt");
+    let harmless = (0..34).map(|index| {
+        let bindings = (1..=20).map(|local| format!("u32 n{local} = n{} +@ 1;", local - 1))
+            .collect::<Vec<_>>().join(" ");
+        format!("u32(u32) unused{index}=fn(n0){{ {bindings} n20 }};")
+    }).collect::<Vec<_>>().join("\n");
+    let program = format!(r#"%%start
+        {harmless}
+        unit(*!u32) advance = fn(cell) {{ *cell = *cell +@ 1; }};
+        proof epoch for advance(p) -> () ensures (*p == core.old(*p) +@ 1) {{}}
+        unit() start = fn {{
+            u32 local = 4294967295;
+            advance(&!local);
+            advance(&!local);
+            {}
+        }};
+        start();
+    %%end"#, failure.replacen("false", "local == 1", 1));
+    for layout in ["native", "wasm-wasip1"] {
+        let project = Fixture::new();
+        project.package("", layout, "dev", "", &program);
+        for scope in ["--main-flow-only", "--declared-package"] {
+            assert_terminal(&project.run(&[scope]), 0, b"", b"");
+            assert!(!project.output().exists());
+        }
+        let refuted = program.replace("local == 1", "local == 0");
+        fs::write(project.0.join("src/main.w"), &refuted).unwrap();
+        for scope in ["--main-flow-only", "--declared-package"] {
+            assert_terminal(&project.run(&[scope]), 13, b"wrong epoch", b"[wrong epoch]");
+            assert_eq!(fs::read(project.output().join("epoch.txt")).unwrap(), b"wrong epoch");
+            project.clear();
+        }
+        // A false theorem lends no authority to publish the requirement.
+        let wrong = refuted.replace("core.old(*p) +@ 1", "core.old(*p) +@ 2");
+        fs::write(project.0.join("src/main.w"), wrong).unwrap();
+        for scope in ["--main-flow-only", "--declared-package"] {
+            assert_terminal(&project.run(&[scope]), 2, b"",
+                b"wosy: check: unsupported analysis; no result published\n");
+            assert!(!project.output().exists());
+        }
+    }
+}

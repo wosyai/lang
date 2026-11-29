@@ -123,18 +123,16 @@ impl Plan {
     ) -> Result<&super::super::reference::ProjectReferenceResults, ProjectCheck> {
         if let Some(known) = self.references.get() { return Ok(known); }
         let [module] = runtime.project.modules.as_slice() else { return Err(ProjectCheck::Unsupported); };
-        if &self.proof.source != source || module.items.len() > 32 || !module.structs.is_empty() || !module.enums.is_empty()
+        if &self.proof.source != source || !module.structs.is_empty() || !module.enums.is_empty()
         {
             return Err(ProjectCheck::Unsupported);
         }
-        // Bound the one opt-in project reference pass before requesting it.
-        // There is no pass on a dormant proof or any other proof shape.
-        let mut remaining = 512usize;
+        // Validate actual admissible reference shapes. The once-per-route
+        // proof reference pass is not conditioned on unrelated source size.
         for (item, declaration) in module.items.iter().enumerate() {
             if matches!(declaration, ScalarItem::Function(_)) {
                 let sites = runtime.calls.function_body(self.target.0, item, None).ok_or(ProjectCheck::Unsupported)?;
                 if !sites.arms.is_empty() { return Err(ProjectCheck::Unsupported); }
-                remaining = remaining.checked_sub(sites.occurrences.len()).ok_or(ProjectCheck::Unsupported)?;
             }
         }
         Ok(self.references.get_or_init(|| super::super::reference::analyze_project_references_with_call_points(
