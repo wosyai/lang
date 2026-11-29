@@ -3237,7 +3237,7 @@ fn seal_fixed_view_backing<'a>(
         Some(OccurrenceNode::Place(place)) => Some(*place),
         _ => None,
     };
-    let incoming = |target: BodyKey, limit: usize| -> Option<(BodyKey, Vec<OccurrenceOrdinal>)> {
+    let incoming = |target: BodyKey| -> Option<(BodyKey, Vec<OccurrenceOrdinal>)> {
         let (declaration, _) = function(target)?;
         let source = bodies.get(&target)?.source;
         let mut user = None;
@@ -3273,7 +3273,7 @@ fn seal_fixed_view_backing<'a>(
                 };
                 if arm != target.2 { continue; }
                 if !monomorphic || caller == target || user.is_some_and(|previous| previous != caller)
-                    || calls.len() == limit { return None; }
+                { return None; }
                 user = Some(caller);
                 calls.push(occurrence.ordinal);
                 let body = bodies.get(&caller)?;
@@ -3381,7 +3381,7 @@ fn seal_fixed_view_backing<'a>(
             return Err(format!("returned fixed view has no sealed scalar and index domain in {:?}", origin.source));
         }
         let prove_uses = || {
-            let (wrapper, forwarded) = incoming(key, 1)?;
+            let (wrapper, forwarded) = incoming(key)?;
             let [forwarded] = forwarded.as_slice() else { return None; };
             let forwarded = *forwarded;
             let (_, wrapper_fn) = function(wrapper)?;
@@ -3397,38 +3397,36 @@ fn seal_fixed_view_backing<'a>(
                 || block_output(wrapper_sites, wrapper_sites.structure.root, 0) != Some(forwarded)
                 || wrapper_sites.structure.checked_types.expressions.get(&forwarded) != Some(returned_ty)
             { return None; }
-            let (sink, mut obtains) = incoming(wrapper, 2)?;
+            let (sink, obtains) = incoming(wrapper)?;
             let (_, sink_fn) = function(sink)?;
             let sink_body = bodies.get(&sink)?;
             let sites = sink_body.sites;
             let handles = obtains.len();
-            if sites.boundary.parameters.len() != handles * parameters.len() { return None; }
+            if sites.boundary.parameters.len() != handles.checked_mul(parameters.len())? { return None; }
             let (bindings, outputs) = sink_fn.body.items.split_at_checked(handles)?;
             if sink_fn.body.final_output_values.len() != outputs.len() { return None; }
             let root = OccurrenceParent::Block(sites.structure.root);
-            let mut identities = Vec::new();
+            let mut remaining: HashSet<_> = obtains.into_iter().collect();
+            if remaining.len() != handles { return None; }
+            let mut ordered = Vec::with_capacity(handles);
+            let mut identities = HashSet::new();
             for (item, binding) in bindings.iter().enumerate() {
                 let ScalarBlockItem::LocalBinding(receiver) = binding else { return None; };
                 let [local_result] = receiver.receivers.as_slice() else { return None; };
                 let obtain = expression(sites, root, OccurrenceEdge::BindingRoot { item, output: 0 })?;
-                let selected = obtains.iter().position(|value| *value == obtain)?;
-                obtains.swap(item, selected);
-                if selected < item || &local_result.ty != returned_ty || receiver.is_allocation
+                if !remaining.remove(&obtain) || &local_result.ty != returned_ty || receiver.is_allocation
                     || !matches!(&receiver.value, ScalarExpression::Call { arguments, .. } if arguments.len() == parameters.len())
                     || !exact_fixed_view_arguments(sink_body, sink_fn, obtain, parameters, item * parameters.len())
-                    || identities.contains(&local_result.name_span)
+                    || !identities.insert(local_result.name_span)
                 { return None; }
-                identities.push(local_result.name_span);
+                ordered.push(obtain);
             }
             let ScalarType::Array { length, .. } = &local.ty else { return None; };
-            // Authorize only initialized capacity reads. Scalar metadata is
-            // independent; it never grants authority to extend those reads.
-            let full_bytes = *length == 3 && outputs.len() == handles * 4;
-            if !full_bytes && (handles != 1 || outputs.len() != 1) { return None; }
-            let checked_member = |value, pointer, owner| {
+            if !remaining.is_empty() { return None; }
+            let checked_member = |value, pointer| {
                 let (binding, field) = sites.prepared_lexical_member(value)?;
                 (&binding.source == sink_body.source && binding.function_span == sink_fn.span
-                    && binding.declaration_span == owner
+                    && identities.contains(&binding.declaration_span)
                     && field.structure == returned_field.structure
                     && (field == returned_field) == pointer).then_some(())
             };
@@ -3441,22 +3439,18 @@ fn seal_fixed_view_backing<'a>(
                 { return None; }
                 Some(())
             };
-            let mut bytes = BTreeSet::new();
             let raw_byte = ScalarType::RawPointer(Box::new(ScalarType::U8));
             for (ordinal, piece) in outputs.iter().enumerate() {
                 let root_output = expression(sites, root,
                     OccurrenceEdge::FinalOutput { item: ordinal + handles, output: ordinal })?;
-                let owner = *identities.get(ordinal / 4)?;
-                if ordinal % 4 == 0 { bytes.clear(); }
                 let ScalarBlockItem::Expression(value) = piece else { return None; };
-                if full_bytes && ordinal % 4 == 0 {
-                    if sites.structure.checked_types.expressions.get(&root_output) != Some(&ScalarType::U64) {
+                let ScalarExpression::Block(read) = value else {
+                    if !sites.structure.checked_types.expressions.get(&root_output).is_some_and(ordinary_value) {
                         return None;
                     }
-                    checked_member(root_output, false, owner)?;
+                    checked_member(root_output, false)?;
                     continue;
-                }
-                let ScalarExpression::Block(read) = value else { return None; };
+                };
                 let [ScalarBlockItem::Expression(ScalarExpression::Call { arguments, .. })]
                     = read.items.as_slice() else { return None; };
                 if !read.unsafe_context || read.final_output_values.len() != 1 { return None; }
@@ -3466,7 +3460,6 @@ fn seal_fixed_view_backing<'a>(
                 exact_core_call(output, CoreOperationId::Load, ScalarType::U8)?;
                 let view = expression(sites, OccurrenceParent::Expression(output), OccurrenceEdge::CallArgument(0))?;
                 let (member, index) = if let ScalarExpression::Call { arguments, .. } = address {
-                    if !full_bytes { return None; }
                     let [_, ScalarExpression::Integer { value, .. }] = arguments.as_slice() else { return None; };
                     let index = u64::try_from(value).ok()?;
                     exact_core_call(view, CoreOperationId::Offset, raw_byte.clone())?;
@@ -3478,13 +3471,10 @@ fn seal_fixed_view_backing<'a>(
                 } else {
                     (view, 0)
                 };
-                if index >= *length || !bytes.insert(index) { return None; }
-                checked_member(member, true, owner)?;
-                if full_bytes && ordinal % 4 == 3 && !bytes.iter().copied().eq(0..*length) {
-                    return None;
-                }
+                if index >= *length { return None; }
+                checked_member(member, true)?;
             }
-            Some((wrapper, forwarded, sink, obtains, local.name_span, local.ty.clone()))
+            Some((wrapper, forwarded, sink, ordered, local.name_span, local.ty.clone()))
         };
         let (wrapper, forwarded, sink, obtains, binding, array) = prove_uses()
             .ok_or_else(|| format!("returned fixed view has no sealed lexical destination in {:?}", origin.source))?;
@@ -7998,26 +7988,18 @@ fn closed_aggregates<'a>(
         // wrapper and lexical sink even when there is no legacy observation.
         let fixed_view_candidate = match (arm, body.body.items.as_slice()) {
             (None, [ScalarBlockItem::LocalBinding(_), .., ScalarBlockItem::Expression(ScalarExpression::StructLiteral { .. })])
-            | (None, [ScalarBlockItem::LocalBinding(_), ScalarBlockItem::Expression(ScalarExpression::Block(_))])
-            | (None, [
-                ScalarBlockItem::LocalBinding(_),
-                ScalarBlockItem::Expression(ScalarExpression::Member { .. }),
-                ScalarBlockItem::Expression(ScalarExpression::Block(_)),
-                ScalarBlockItem::Expression(ScalarExpression::Block(_)),
-                ScalarBlockItem::Expression(ScalarExpression::Block(_)),
-            ])
-            | (None, [
-                ScalarBlockItem::LocalBinding(_), ScalarBlockItem::LocalBinding(_),
-                ScalarBlockItem::Expression(ScalarExpression::Member { .. }),
-                ScalarBlockItem::Expression(ScalarExpression::Block(_)),
-                ScalarBlockItem::Expression(ScalarExpression::Block(_)),
-                ScalarBlockItem::Expression(ScalarExpression::Block(_)),
-                ScalarBlockItem::Expression(ScalarExpression::Member { .. }),
-                ScalarBlockItem::Expression(ScalarExpression::Block(_)),
-                ScalarBlockItem::Expression(ScalarExpression::Block(_)),
-                ScalarBlockItem::Expression(ScalarExpression::Block(_)),
-            ])
             | (Some(_), [ScalarBlockItem::Expression(ScalarExpression::Call { .. })]) => true,
+            (None, items) => items.len().checked_sub(body.body.final_output_values.len())
+                .and_then(|first_output| items.split_at_checked(first_output))
+                .is_some_and(|(bindings, outputs)| {
+                    !bindings.is_empty() && bindings.iter().all(|item| matches!(item,
+                        ScalarBlockItem::LocalBinding(row) if matches!(row.receivers.as_slice(), [receiver]
+                            if matches!(receiver.ty, ScalarType::Struct(_)))
+                            && matches!(row.value, ScalarExpression::Call { .. })))
+                        && outputs.iter().any(|item| matches!(item, ScalarBlockItem::Expression(ScalarExpression::Block(_))))
+                        && outputs.iter().all(|item| matches!(item,
+                            ScalarBlockItem::Expression(ScalarExpression::Block(_) | ScalarExpression::Member { .. })))
+                }),
             _ => false,
         };
         if is_monomorphic && fixed_view_candidate {

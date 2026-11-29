@@ -4782,6 +4782,73 @@ define i32 @wosy_fixed_view_observe() {{
     }
 }
 
+#[test]
+fn fixed_view_multiple_records_keep_exact_independent_backings_and_selected_reads() {
+    let text = r#"%%start
+struct View { *?u8 bytes; u64 length; }
+View(u8) _produce = fn(first) {
+    u8[3] payload = [0, 61, 73];
+    payload[0] = first;
+    { .bytes = unsafe { &?payload[0] }; .length = 3; }
+};
+_choose = overload { View(u8) => fn(first) { _produce(first) }; };
+(u8,u8,u64,u8,u8)(u8,u8,u8,u8) observe = fn(a,b,c,d) {
+    View first = _choose(a);
+    View second = _choose(b);
+    View third = _choose(c);
+    View fourth = _choose(d);
+    (unsafe { core.load<u8>(fourth.bytes) }),
+    (unsafe { core.load<u8>(first.bytes) }),
+    third.length,
+    (unsafe { core.load<u8>(second.bytes) }),
+    (unsafe { core.load<u8>(core.offset<u8>(fourth.bytes, 2)) })
+};
+u8 last, u8 start, u64 length, u8 next, u8 tail = observe(11,23,35,47);
+if (last != 47) { core.system_panic(); };
+if (start != 11) { core.system_panic(); };
+if (length != 3) { core.system_panic(); };
+if (next != 23) { core.system_panic(); };
+if (tail != 73) { core.system_panic(); };
+%%end"#;
+    let src = source("fixed_view_many_exact_records", "src/main.w");
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let checked = |text: &str| prepare_scalar_project_with_access(
+            vec![(declarations(&src, text), Vec::new())], vec![src.clone()],
+            ScalarPreparationInputs { target_layout },
+            Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+        ).unwrap_or_else(|failure| panic!("{target_layout:?}: {:?}", failure.diagnostics));
+        let prepared = checked(text);
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        let ir = emit_scalar_build_project_llvm(&build).expect("exact reads and backing custody are independent of handle count").to_text();
+        let context = Context::create();
+        let module = context.create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(ir.as_bytes(), "independent fixed views")).unwrap();
+        module.verify().unwrap();
+        use inkwell::values::AnyValue;
+        let caller = module.get_function(&function_with_suffix(&module, "observe")).unwrap().print_to_string().to_string();
+        assert_eq!(caller.lines().filter(|line| line.contains("fixed_view.backing") && line.contains("alloca [3 x i8]")).count(), 4, "{caller}");
+        assert!(!caller.contains("llvm.memcpy") && !caller.contains("llvm.memmove"), "{caller}");
+        if let Some(dir) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
+            let layout = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+            let ir = ir.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
+            let adapter = "
+define i32 @wosy_fixed_view_observe() {
+    %status = call i32 @wosy_authored_main()
+    %value = add i32 %status, 65
+    ret i32 %value
+}
+";
+            std::fs::write(std::path::PathBuf::from(dir).join(format!("{layout}-fixed-view-many.ll")),
+                format!("{ir}{adapter}")).unwrap();
+        }
+        let negative = text.replace("fourth.bytes, 2", "fourth.bytes, 3");
+        let prepared = checked(&negative);
+        let build = analyze_scalar_build(&prepared);
+        assert!(emit_scalar_build_project_llvm(&build).expect_err("physical capacity, unlike proof budget, limits reads")
+            .contains("returned fixed view has no sealed lexical destination"));
+    }
+}
+
 fn verify_entire_indexed_tree_result(source_text: &str, qualifier: &str) {
     let src = source("projected_indexed_tree_return", "src/main.w");
     for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
