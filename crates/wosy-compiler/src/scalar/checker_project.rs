@@ -30755,6 +30755,46 @@ unit(u8) parent = fn(a) {
 
     #[cfg(feature = "internal-checker")]
     #[test]
+    fn opaque_import_source_linkage_cannot_be_reused_between_independent_entries() {
+        use super::super::checker_flow::ProjectedStorage;
+        let id=source("src/main.w","opaque-import-owner-provenance");
+        let text=r#"%%start
+            first_host=extern wasm "alpha" { unsafe unit(i32) same; };
+            second_host=extern wasm "beta" { unsafe unit(i32) same; };
+            i32 state=7;
+            unit() first=fn { state=8; unsafe { first_host.same(state); }; state=90; };
+            unit() second=fn { state=8; unsafe { second_host.same(state); }; state=91; };
+        %%end"#;
+        for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+            let prepared=prepare_checker_project(vec![(declarations(&id,text),Vec::new())],vec![id.clone()],
+                ScalarPreparationInputs {target_layout}).unwrap();
+            let (project,calls)=prepared.parts();
+            let items=&project.modules[0].items;
+            let binding=items.iter().find_map(|item|match item {
+                ScalarItem::Binding(binding) if binding.name=="state"=>Some(binding),_=>None,
+            }).unwrap();
+            let mut state=ProjectedStorage::default();
+            state.observe_scalar(wosy_syntax::SourceSpan::new(id.clone(),binding.name_span),&ScalarType::I32,&7.into());
+            let before=state.clone();
+            let mut dispatch=stateful_provider::Dispatch::default();
+            for (name,namespace) in [("first","alpha"),("second","beta"),("first","alpha")] {
+                let target=(0,items.iter().position(|item|matches!(item,ScalarItem::Function(f) if f.name==name)).unwrap());
+                assert!(stateful_provider::run(project,calls,target,vec![],&mut state,false,&mut dispatch,&HashMap::new(),
+                    &[InitializationVisit::Completed],false,&std::cell::Cell::new(false),|_,_,_|None,|_,_,_|None).is_none());
+                let Some(stateful_provider::ProviderStop::External(pending))=dispatch.take_stop()
+                    else {panic!("exact source-linked external boundary of {name}");};
+                assert_eq!(&text[pending.entry.range.start as usize..pending.entry.range.end as usize],name);
+                assert_eq!(pending.entry.source,id);
+                assert_eq!((&*pending.import.kind,&*pending.import.namespace,&*pending.import.symbol,pending.import.unsafe_marker),
+                    ("wasm",namespace,"same",true));
+                assert_eq!(pending.operand_prefix,[stateful_provider::ForeignOperand::Integer(ScalarType::I32,8.into())]);
+                assert_eq!(state,before,"neither the pre-host write nor the blind continuation can escape");
+            }
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
     #[ignore = "requires independently pinned original Orbital engine and indexed-pack provider"]
     fn pinned_orbital_upload_reports_original_false_requirement_only_at_valid_cap() {
         use std::num::NonZeroUsize;
@@ -30838,6 +30878,11 @@ unit(u8) parent = fn(a) {
             assert_eq!(outcomes(),[(authored.clone(),true)]);
             assert_eq!(pending.call.source, provider);
             assert_eq!(pending.declaration.source, provider);
+            assert_eq!((&*pending.import.kind,&*pending.import.namespace,&*pending.import.symbol,pending.import.unsafe_marker),
+                ("wasm","orbital","indexed",true));
+            assert_eq!(pending.entry.source,app);
+            let entry_name=&passing[pending.entry.range.start as usize..pending.entry.range.end as usize];
+            assert!(matches!(entry_name,"upload_actuators"|"launch"),"original provider entry: {entry_name}");
             assert_eq!(&packing[pending.declaration.range.start as usize..pending.declaration.range.end as usize], "indexed");
             let call = &packing[pending.call.range.start as usize..pending.call.range.end as usize];
             assert!(call.starts_with("bridge.indexed("));

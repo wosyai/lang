@@ -699,6 +699,8 @@ fn observed_scalar_storage_type(ty: &ScalarType) -> bool {
 /// results are not modeled and cannot produce a continuation row.
 #[derive(Debug, PartialEq)]
 pub(super) struct PendingExternalCall {
+    pub(super) entry: SourceSpan,
+    pub(super) import: ForeignImportOrigin,
     pub(super) call: SourceSpan,
     pub(super) declaration: SourceSpan,
     pub(super) signature: CheckedCallSignature,
@@ -740,6 +742,36 @@ impl VerifiedRequirePrefix {
     pub(super) fn spans(&self) -> impl Iterator<Item = SourceSpan> + '_ {
         self.events.iter().map(|(owner, range)| SourceSpan::new(self.owners[owner].clone(), *range))
     }
+}
+
+/// Source linkage identifies an imported declaration, not any host body.
+#[derive(Debug, PartialEq)]
+pub(super) struct ForeignImportOrigin {
+    pub(super) kind: String,
+    pub(super) namespace: String,
+    pub(super) symbol: String,
+    pub(super) unsafe_marker: bool,
+}
+
+fn authenticate_foreign_import(project:&ScalarProject, source:&SourceIdentity, name:ByteSpan,
+    signature:&CheckedCallSignature) -> Option<ForeignImportOrigin> {
+    let module=project.modules.iter().find(|module| &module.source==source)?;
+    let mut matches=module.items.iter().filter_map(|item| {
+        let ScalarItem::Extern(group)=item else {return None;};
+        Some(group.functions.iter().filter_map(move |member|
+            (member.name_span==name).then_some((group,member))))
+    }).flatten();
+    let (group,member)=matches.next()?;
+    if matches.next().is_some() {return None;}
+    let super::super::ScalarExternModule::Valid(namespace)=&group.actual_module else {return None;};
+    let ScalarType::Callable {parameters,outputs}=&member.signature else {return None;};
+    if parameters.len()!=signature.parameters.len() || outputs.outputs.len()!=signature.outputs.outputs.len()
+        || !parameters.iter().zip(&signature.parameters).all(|(a,b)|super::super::scalar_type_equal(a,b))
+        || !outputs.outputs.iter().zip(&signature.outputs.outputs)
+            .all(|(a,b)|super::super::scalar_type_equal(&a.ty,&b.ty))
+    {return None;}
+    Some(ForeignImportOrigin { kind:group.kind.clone(),namespace:namespace.clone(),
+        symbol:member.name.clone(),unsafe_marker:member.unsafe_marker })
 }
 
 /// A proved value before the host call. An address is only a symbolic
@@ -823,7 +855,8 @@ fn foreign_operand(
 }
 
 fn pending_external_call(
-    body: &FunctionCallSites, owner: &SourceIdentity, block: BlockOrdinal, frame: &Activation, storage: &ProjectedStorage,
+    project:&ScalarProject, entry:(PreparedCallable,ByteSpan), body: &FunctionCallSites, owner: &SourceIdentity,
+    block: BlockOrdinal, frame: &Activation, storage: &ProjectedStorage,
 ) -> Option<PendingExternalCall> {
     let region = body.structure.blocks.get(block.0)?;
     let [item] = region.items.as_slice() else { return None; };
@@ -833,6 +866,7 @@ fn pending_external_call(
         &body.resolved_call_site(expression)?.target else { return None; };
     let signature = body.checked_call_signatures.get(&expression)?;
     if signature.overload.is_some() || signature.overload_origin.is_some() { return None; }
+    let import=authenticate_foreign_import(project,source,*declaration_span,signature)?;
     let mut operand_prefix = Vec::new();
     let argument_sites = signature.parameters.iter().enumerate().map(|(slot, ty)| {
         let OccurrenceNode::Expression(at) = body.structure.edges.get(&(
@@ -847,6 +881,7 @@ fn pending_external_call(
         Some(SourceSpan::new(owner.clone(), body.occurrences.get(at.0)?.span))
     }).collect::<Option<Vec<_>>>()?;
     Some(PendingExternalCall {
+        entry:SourceSpan::new(project.modules.get(entry.0.0)?.source.clone(),entry.1), import,
         call: SourceSpan::new(owner.clone(), body.occurrences.get(expression.0)?.span),
         declaration: SourceSpan::new(source.clone(), *declaration_span),
         signature: signature.clone(),
@@ -981,7 +1016,8 @@ pub(super) fn run<'a>(
         { return None; }
         Some(Activation { target, slots:ids.iter().cloned().zip(args).collect(),rank,counter_entry,field_rank_entry,value_base,entered_at })
     }
-    let (_,body,ret)=get_symbol(&mut dispatch.declarations,target)?;
+    let (entry_function,body,ret)=get_symbol(&mut dispatch.declarations,target)?;
+    let entry=(target,entry_function.name_span);
     let counter_entry=dispatch.counter_ranks.entry(target).or_insert_with(||
         ModuleCounterRank::plan(body,target,&project.modules[target.0].source)).as_ref().and_then(|rank|rank.observed(storage));
     let field_rank_entry=dispatch.field_population_ranks.entry(target).or_insert_with(||
@@ -1087,7 +1123,7 @@ pub(super) fn run<'a>(
                 if let Some(OccurrenceNode::Block(block)) = st.edges.get(&(
                     OccurrenceParent::Expression(at), OccurrenceEdge::BlockBody,
                 )) {
-                    if let Some(mut pending) = pending_external_call(body, owner, *block, frame, storage) {
+                    if let Some(mut pending) = pending_external_call(project,entry,body,owner,*block,frame,storage) {
                         if evaluating_requirement { return None; }
                         pending.invocation.extend(stack.iter().filter_map(|activation| activation.entered_at.clone()));
                         pending.verified_prefix = VerifiedRequirePrefix::seal(project, verified_prefix)?;
