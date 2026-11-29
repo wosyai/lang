@@ -5967,6 +5967,30 @@ fn emits_unary_bitwise_and_shift_instructions() {
 }
 
 #[test]
+fn emits_signed_comparisons_to_contextual_negative_literals() {
+    let text = "%%start
+bool(i8) at_minimum = fn(value) { value != -128 };
+bool(i16) above_minimum = fn(value) { value > -32768 };
+i8(i8) calc = fn(value) { value };
+i8 answer = calc(-128);
+if (answer != -128) { core.system_panic(); };
+%%end";
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, layout);
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        for partition in [
+            emit_scalar_build_single_module_llvm(&build),
+            emit_scalar_build_project_llvm(&build),
+        ] {
+            let ir = partition.expect("typed integer comparisons must produce valid LLVM").to_text();
+            assert!(ir.contains("icmp ne i8") && ir.contains(", -128"), "{ir}");
+            assert!(ir.contains("icmp sgt i16") && ir.contains(", -32768"), "{ir}");
+        }
+    }
+}
+
+#[test]
 fn emits_typed_integer_negation_and_signed_division_remainder() {
     let source = SourceIdentity::new(
         "project".into(),

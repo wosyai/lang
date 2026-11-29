@@ -2625,6 +2625,18 @@ fn emit_binary_expression<'ctx, 'module>(
     emit_binary_with_rhs(context, state, operator, left, right, path, unsigned)
 }
 
+fn contextual_integer_literal(expression: &ScalarExpression) -> bool {
+    match expression {
+        ScalarExpression::Integer { .. } => true,
+        ScalarExpression::Unary {
+            operator: crate::scalar::UnaryOperator::Negate,
+            operand,
+            ..
+        } => matches!(operand.as_ref(), ScalarExpression::Integer { .. }),
+        _ => false,
+    }
+}
+
 fn emit_binary_with_rhs<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
@@ -2637,7 +2649,7 @@ fn emit_binary_with_rhs<'ctx, 'module>(
     if !matches!(operator, BinaryOperator::And | BinaryOperator::Or) {
         let right = match path {
             ExpressionPath::Single => match right {
-                ScalarExpression::Integer { .. } => match &left {
+                _ if contextual_integer_literal(right) => match &left {
                     EmitValue::Basic(BasicValueEnum::IntValue(value)) => {
                         let ty = integer_scalar_type(value.get_type().get_bit_width())?;
                         emit_typed_expression(context, state, right, &ty)?
@@ -2658,7 +2670,7 @@ fn emit_binary_with_rhs<'ctx, 'module>(
                 _ => emit_expression(context, state, right)?,
             },
             ExpressionPath::Project { module, modules } => match right {
-                ScalarExpression::Integer { .. } => match &left {
+                _ if contextual_integer_literal(right) => match &left {
                     EmitValue::Basic(BasicValueEnum::IntValue(value)) => {
                         let ty = integer_scalar_type(value.get_type().get_bit_width())?;
                         emit_project_typed_expression(context, state, right, &ty, module, modules)?
