@@ -2276,3 +2276,130 @@ fn named_contextual_transition_checks_exact_wide_entry_exit_relationships() {
         }
     }
 }
+
+#[test]
+fn typed_snapshot_reads_preserve_large_and_deep_shapes_with_real_index_bounds() {
+    use wosy_compiler::{
+        derive_scalar_declarations_from_cst, parse_source, prepare_loaded_scalar_ordered_local_proof_contexts,
+        ScalarCheckerScope, ScalarPreparationInputs, ScalarTargetLayout,
+    };
+    let owner = wosy_syntax::SourceIdentity::new("local".into(), "app".into(), "src/main.w".into(),
+        "wide-deep-typed-snapshot-index".into());
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        for depth in [1usize, 9] {
+            let wrap = |v: u8| format!("{}{v}{}", "[".repeat(depth - 1), "]".repeat(depth - 1));
+            let array_ty = format!("u8{}[80]", "[1]".repeat(depth - 1));
+            let keys = format!("[index]{}", "[0]".repeat(depth - 1));
+            let run = |guard: &str, invalid: bool| {
+                let built = (0..80).map(|i| wrap(if i == 75 && invalid { 0 } else { 7 })).collect::<Vec<_>>().join(",");
+                let text = format!(r#"%%start
+                    unit(u64) sample = fn(index) {{
+                        {array_ty} table = [{built}];
+                        if ({guard}) {{
+                            u8 value = table{keys};
+                            core.require(value == 7,
+                                {{.stdout="";.stderr="captured cell";.code=17;.files=[{{.path="snapshot.json";.state=table;}}];}});
+                        }};
+                    }};
+                %%end"#);
+                let parsed = parse_source(owner.clone(), text.clone(), &[]);
+                assert!(parsed.diagnostics.is_empty(), "{:?}: {text}", parsed.diagnostics);
+                prepare_loaded_scalar_ordered_local_proof_contexts(
+                    vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
+                    [], vec![owner.clone()], ScalarPreparationInputs { target_layout }, ScalarCheckerScope::CurrentPackage, Vec::new(),
+                ).unwrap().run()
+            };
+            let proved = run("index == 2 || index == 75", false).unwrap();
+            assert!(proved.active && proved.directives.is_empty());
+            let disproved = run("index == 2 || index == 75", true).unwrap();
+            let [failure] = disproved.directives.as_slice() else { panic!("only one real captured cell fails"); };
+            assert_eq!(failure.code().to_string(), "17");
+            assert!(failure.witness.intervals_at(0, 0).unwrap().map(|(left,right)| (left.to_string(),right.to_string()))
+                .eq([("75".into(), "75".into())]));
+            assert_eq!(failure.files().len(), 1);
+            assert!(run("index == 2 || index == 80", false).is_err(),
+                "unknown storage must not turn an actual out-of-bounds path into a proved read");
+        }
+    }
+}
+
+#[test]
+fn named_array_return_reads_the_full_typed_snapshot_when_claim_checks_cell_seventy_five() {
+    use wosy_compiler::{
+        check_loaded_scalar_ordered_local_proof_contexts, parse_proof_source,
+        ScalarCheckerScope, ScalarPreparationInputs, ScalarTargetLayout,
+    };
+    let owner = wosy_syntax::SourceIdentity::new("local".into(), "app".into(), "src/main.w".into(),
+        "wide-array-return-capture".into());
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        for scope in [ScalarCheckerScope::CurrentPackage, ScalarCheckerScope::MainFlowOnly] {
+            for disproved in [false, true] {
+                let cells = (0..80).map(|index| if index == 75 && disproved { "0" } else { "7" })
+                    .collect::<Vec<_>>().join(",");
+                let actual = if scope == ScalarCheckerScope::MainFlowOnly { "u8[80] actual = make();" } else { "" };
+                let text = format!(r#"%%start
+                    u8[80]() make = fn {{ u8[80] table = [{cells}]; table }};
+                    proof exact for make() -> (cells)
+                        forall (u64 i where i == 75) ensures (cells[i] == 7) {{}}
+                    {actual}
+                %%end"#);
+                let (_, proof) = parse_proof_source(owner.clone(), text, &[]).ok().unwrap();
+                let report = check_loaded_scalar_ordered_local_proof_contexts(
+                    Vec::new(), [(proof, Vec::new())], vec![owner.clone()],
+                    ScalarPreparationInputs { target_layout }, scope, Vec::new(),
+                ).unwrap();
+                assert!(report.active);
+                if disproved {
+                    let [failure] = report.aggregate_diagnostics.as_slice() else { panic!("one failed authored cell"); };
+                    let cell = failure.cell.as_ref().unwrap();
+                    assert_eq!((cell.index.to_string(), cell.value.to_string()), ("75".into(), "0".into()));
+                } else { assert!(report.aggregate_diagnostics.is_empty()); }
+            }
+        }
+    }
+}
+
+#[test]
+fn typed_nominal_snapshot_can_select_a_field_beyond_old_shape_and_name_budgets() {
+    use wosy_compiler::{
+        derive_scalar_declarations_from_cst, parse_source, prepare_loaded_scalar_ordered_local_proof_contexts,
+        ScalarCheckerScope, ScalarPreparationInputs, ScalarTargetLayout,
+    };
+    let owner = wosy_syntax::SourceIdentity::new("local".into(), "app".into(), "src/main.w".into(),
+        "wide-nominal-snapshot".into());
+    let names = (0..80).map(|i| format!("cell_{i}_{}", "capture".repeat(9))).collect::<Vec<_>>();
+    let fields = names.iter().map(|name| format!("u8 {name};")).collect::<Vec<_>>().join(" ");
+    let field = &names[75];
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        for disproved in [false, true] {
+            let initialization = names.iter().enumerate().map(|(i,name)|
+                format!(".{name}={};", if i == 75 && disproved { 0 } else { 7 }))
+                .collect::<Vec<_>>().join(" ");
+            let text = format!(r#"%%start
+                struct Wide {{ {fields} }}
+                unit(u8) inspect = fn(entry) {{
+                    Wide snapshot = {{ {initialization} }};
+                    if (entry == 3) {{
+                        u8 selected = snapshot.{field};
+                        core.require(selected == 7,
+                            {{.stdout="";.stderr="nominal field";.code=19;.files=[{{.path="snapshot.json";.state=snapshot;}}];}});
+                    }};
+                }};
+            %%end"#);
+            let parsed = parse_source(owner.clone(), text, &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            let report = prepare_loaded_scalar_ordered_local_proof_contexts(
+                vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
+                [], vec![owner.clone()], ScalarPreparationInputs { target_layout }, ScalarCheckerScope::CurrentPackage, Vec::new(),
+            ).unwrap().run().unwrap();
+            assert!(report.active);
+            if disproved {
+                let [failure] = report.directives.as_slice() else { panic!("one failed authored field"); };
+                assert_eq!(failure.code().to_string(), "19");
+                let [file] = failure.files() else { panic!("one typed snapshot"); };
+                let text = std::str::from_utf8(file.text.as_ref()).unwrap();
+                assert!(text.contains(&format!(r#""{field}":{{"type":{{"kind":"u8"}},"value":0}}"#)));
+            } else { assert!(report.directives.is_empty()); }
+        }
+    }
+}

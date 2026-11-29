@@ -2735,63 +2735,79 @@ impl IntegerInputs {
         work: &mut usize,
     ) -> Option<Self> {
         use super::checker_directive::CheckerSnapshotNode as Node;
-        if !(1..=8).contains(&steps.len()) { return None; }
-        let mut axes = [None; 64];
+        if steps.is_empty() { return None; }
+        let mut axes = HashMap::new();
         let mut axis_at = |leaf: usize| {
-            let slot = axes.get_mut(leaf)?;
-            if slot.is_none() { *slot = Some(field_axis(leaf)?); }
-            *slot
+            Some(match axes.entry(leaf) {
+                std::collections::hash_map::Entry::Occupied(slot) => *slot.get(),
+                std::collections::hash_map::Entry::Vacant(slot) => *slot.insert(field_axis(leaf)?),
+            })
         };
-        fn visit(
-            mut row: IntegerRow, node: &Node, steps: &[(usize, SnapshotIndexValue)],
-            axis_at: &mut impl FnMut(usize) -> Option<usize>, output: &mut Vec<IntegerRow>,
-            work: &mut usize,
-        ) -> Option<()> {
-            charge_call_work(work, 1)?;
-            let Some((&(length, index), rest)) = steps.split_first() else {
-                let Node::Leaf(leaf) = node else { return None; };
-                let growth = if row.len() == row.cells.capacity() { row.len() } else { 0 };
-                charge_call_work(work, row.equal_axes().len().saturating_add(growth).saturating_add(2))?;
-                let field = axis_at(*leaf)?;
-                row.append_alias(field, row.get(field)?.clone());
-                output.push(row);
-                return Some(());
-            };
-            let Node::Array(children) = node else { return None; };
-            if !(1..=64).contains(&length) || length != children.len() { return None; }
-            let axis = match index {
-                SnapshotIndexValue::Literal(index) =>
-                    return visit(row, children.get(index)?, rest, axis_at, output, work),
-                SnapshotIndexValue::Axis(axis) => axis,
-            };
-            let indices = row.get(axis)?;
-            let (lower, upper) = indices.extremes()?;
-            let first = usize::try_from(lower).ok()?;
-            let last = usize::try_from(upper).ok()?;
-            // Do not intersect away invalid indices: every reachable
-            // coordinate must be in bounds at this dimension.
-            if last >= length || first > last { return None; }
-            if first == last {
-                return visit(row, children.get(first)?, rest, axis_at, output, work);
-            }
-            for (lower, upper) in indices.intervals() {
-                charge_call_work(work, 1)?;
-                for index in usize::try_from(lower).ok()?..=usize::try_from(upper).ok()? {
-                    // Charge the copied width and actual equality/affine
-                    // preimage propagation before creating the child row.
-                    let mut cost = row.len().saturating_mul(2).saturating_add(row.equal_axes().len()).saturating_add(5);
-                    row.charge_affine_replacement(axis, 1, &mut cost)?;
-                    charge_call_work(work, cost)?;
-                    let mut split = row.clone();
-                    split.replace_domain(axis, Rc::new(IntegerSet::singleton(&BigInt::from(index))));
-                    visit(split, children.get(index)?, rest, axis_at, output, work)?;
-                }
-            }
-            Some(())
+        type Indices = std::iter::Peekable<std::iter::Flatten<std::vec::IntoIter<std::ops::RangeInclusive<usize>>>>;
+        enum Frame<'a> {
+            Read(IntegerRow, &'a Node, &'a [(usize, SnapshotIndexValue)]),
+            Split(IntegerRow, &'a [Node], &'a [(usize, SnapshotIndexValue)], usize, Indices),
         }
         let mut result = Vec::new();
-        for row in self.0 {
-            visit(row, root, steps, &mut axis_at, &mut result, work)?;
+        let mut pending = Vec::new();
+        for input in self.0 {
+            pending.push(Frame::Read(input, root, steps));
+            while let Some(step) = pending.pop() {
+                charge_call_work(work, 1)?;
+                match step {
+                    Frame::Read(mut row, node, remaining) => {
+                        let Some((&(length, index), rest)) = remaining.split_first() else {
+                            let Node::Leaf(leaf) = node else { return None; };
+                            let growth = if row.len() == row.cells.capacity() { row.len() } else { 0 };
+                            charge_call_work(work, row.equal_axes().len().saturating_add(growth).saturating_add(2))?;
+                            let field = axis_at(*leaf)?;
+                            row.append_alias(field, row.get(field)?.clone());
+                            result.push(row);
+                            continue;
+                        };
+                        let Node::Array(children) = node else { return None; };
+                        if length == 0 || length != children.len() { return None; }
+                        let axis = match index {
+                            SnapshotIndexValue::Literal(index) => {
+                                pending.push(Frame::Read(row, children.get(index)?, rest));
+                                continue;
+                            }
+                            SnapshotIndexValue::Axis(axis) => axis,
+                        };
+                        let indices = row.get(axis)?;
+                        let (lower, upper) = indices.extremes()?;
+                        let first = usize::try_from(lower).ok()?;
+                        let last = usize::try_from(upper).ok()?;
+                        // Preserve the original legal-index predicate; don't
+                        // intersect away an out-of-bounds runtime coordinate.
+                        if last >= length || first > last { return None; }
+                        if first == last {
+                            pending.push(Frame::Read(row, children.get(first)?, rest));
+                            continue;
+                        }
+                        charge_call_work(work, indices.interval_count())?;
+                        let ranges = indices.intervals().map(|(lower, upper)|
+                            Some(usize::try_from(lower).ok()?..=usize::try_from(upper).ok()?))
+                            .collect::<Option<Vec<_>>>()?;
+                        pending.push(Frame::Split(row, children, rest, axis, ranges.into_iter().flatten().peekable()));
+                    }
+                    Frame::Split(row, children, rest, axis, mut indices) => {
+                        let index = indices.next()?;
+                        let mut next = if indices.peek().is_some() {
+                            let cost = row.len().saturating_mul(2).saturating_add(row.equal_axes().len());
+                            charge_call_work(work, cost)?;
+                            let next = row.clone();
+                            pending.push(Frame::Split(row, children, rest, axis, indices));
+                            next
+                        } else { row };
+                        let mut cost = 5;
+                        next.charge_affine_replacement(axis, 1, &mut cost)?;
+                        charge_call_work(work, cost)?;
+                        next.replace_domain(axis, Rc::new(IntegerSet::singleton(&BigInt::from(index))));
+                        pending.push(Frame::Read(next, children.get(index)?, rest));
+                    }
+                }
+            }
         }
         Some(Self(result))
     }

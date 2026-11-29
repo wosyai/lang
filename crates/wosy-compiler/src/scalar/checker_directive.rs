@@ -230,7 +230,7 @@ pub(super) fn array_index_chain(expression: &ScalarExpression) -> Option<(&str, 
     // The syntax tree peels the last bracket first.
     let mut indices = Vec::new();
     while let ScalarPlace::Index { base, index, .. } = place {
-        if indices.len() == 8 || !matches!(index.as_ref(), ScalarExpression::Integer { .. } | ScalarExpression::Name { .. }) {
+        if !matches!(index.as_ref(), ScalarExpression::Integer { .. } | ScalarExpression::Name { .. }) {
             return None;
         }
         indices.push(index.as_ref());

@@ -7031,7 +7031,9 @@ impl FunctionCallSites {
         let OccurrenceNode::Expression(index) = *edges.get(&(
             OccurrenceParent::Place(place), OccurrenceEdge::PlaceIndex,
         ))? else { return None; };
-        let ScalarType::Array { element, length: length @ 1..=64, .. } = checked.places.get(&base)? else { return None; };
+        let ScalarType::Array { element, length, .. } = checked.places.get(&base)? else { return None; };
+        let extent = usize::try_from(*length).ok()?;
+        if extent == 0 { return None; }
         let result = checked.expressions.get(&read)?;
         if result != element.as_ref() || checked.expressions.get(&index) != Some(&ScalarType::U64) {
             return None;
@@ -7040,7 +7042,7 @@ impl FunctionCallSites {
         let NamedPlaceRootIdentity::Lexical(base_binding) = roots.get(&base)? else { return None; };
         let PlainNameFacts::Prepared(names) = &self.plain_names else { return None; };
         let PlainNameIdentity::Lexical(index_binding) = names.get(&index)? else { return None; };
-        Some(FixedIndexReadShape { read, place, base, index, base_binding, index_binding, result, extent: *length as usize })
+        Some(FixedIndexReadShape { read, place, base, index, base_binding, index_binding, result, extent })
     }
 
     #[cfg(feature = "internal-checker")]
@@ -10480,7 +10482,7 @@ impl StructuralWalker<'_, '_> {
                         let identity = lexical.reference_id(callable.target_resolver.source, callable.target_resolver.function_span);
                         let ScalarBindingOutput::Evaluate(expression) = binding.output_source(0) else { unreachable!() };
                         if let Some(shape) = self.checker_snapshot_shape(
-                            expression, outputs.primary, (&binding.declared_type, &identity), declarations, 65,
+                            expression, outputs.primary, (&binding.declared_type, &identity), declarations,
                         ) {
                             self.structure.checker_snapshot_locals.insert(key, std::rc::Rc::new(shape));
                             true
@@ -10616,9 +10618,9 @@ impl StructuralWalker<'_, '_> {
             let OccurrenceNode::Place(base) = *self.structure.edges.get(&(
                 OccurrenceParent::Place(place), OccurrenceEdge::PlaceBase,
             ))? else { return None; };
-            let ScalarType::Array { length: length @ 1..=64, .. } =
-                self.structure.checked_types.places.get(&base)? else { return None; };
+            let ScalarType::Array { length, .. } = self.structure.checked_types.places.get(&base)? else { return None; };
             let length = usize::try_from(*length).ok()?;
+            if length == 0 { return None; }
             let offset = match ast_index {
                 ScalarExpression::Integer { value, .. } => {
                     let index = usize::try_from(value).ok()?;
@@ -10704,73 +10706,19 @@ impl StructuralWalker<'_, '_> {
     #[cfg(feature = "internal-checker")]
     fn checker_snapshot_shape(
         &self, expression: &ScalarExpression, root: OccurrenceOrdinal,
-        (ty, identity): (&ScalarType, &ReferenceBindingId), declarations: &CallDeclarationIndex<'_>, node_budget: usize,
+        (ty, identity): (&ScalarType, &ReferenceBindingId), declarations: &CallDeclarationIndex<'_>,
     ) -> Option<super::checker_directive::CheckerSnapshotShape> {
         use super::checker_directive::{CheckerSnapshotLeaf, CheckerSnapshotNode, CheckerSnapshotOperand, CheckerSnapshotShape};
         struct Builder<'walk, 'input, 'typing> {
             walker: &'walk StructuralWalker<'input, 'typing>,
-            declarations: &'walk CallDeclarationIndex<'input>,
             identity: &'walk ReferenceBindingId,
-            remaining: usize,
-            remaining_name_bytes: usize,
             has_affine_leaf: bool,
             leaves: Vec<CheckerSnapshotLeaf>,
         }
         impl Builder<'_, '_, '_> {
-            fn node(
-                &mut self, expression: &ScalarExpression, root: OccurrenceOrdinal, ty: &ScalarType, depth: usize,
+            fn leaf(
+                &mut self, expression: &ScalarExpression, root: OccurrenceOrdinal, ty: &ScalarType,
             ) -> Option<CheckerSnapshotNode> {
-                if depth > 8 { return None; }
-                self.remaining = self.remaining.checked_sub(1)?;
-                let actual = self.walker.structure.checked_types.expressions.get(&root)?;
-                if let ScalarType::Array { element, length, .. } = ty {
-                    let ScalarType::Array { length: actual_length, .. } = actual else { return None; };
-                    let ScalarExpression::ArrayLiteral { elements, .. } = expression else { return None; };
-                    if actual_length != length || u64::try_from(elements.len()).ok()? != *length
-                        || (elements.is_empty() && depth != 0) || elements.len() > self.remaining
-                    {
-                        return None;
-                    }
-                    // Validate element types recursively against their actual
-                    // typed occurrences. Avoid a second unbounded deep type
-                    // comparison before the shape depth/node checks.
-                    let mut nodes = Vec::with_capacity(elements.len());
-                    for (position, element_expr) in elements.iter().enumerate() {
-                        let OccurrenceNode::Expression(ordinal) = *self.walker.structure.edges.get(&(
-                            OccurrenceParent::Expression(root), OccurrenceEdge::AggregateElement(position),
-                        ))? else { return None; };
-                        nodes.push(self.node(element_expr, ordinal, element, depth + 1)?);
-                    }
-                    return Some(CheckerSnapshotNode::Array(nodes.into_boxed_slice()));
-                }
-                if actual != ty { return None; }
-                if let ScalarType::Struct(id) = ty {
-                    let ScalarExpression::StructLiteral { fields, .. } = expression else { return None; };
-                    let structure = *self.declarations.structs.get(id)?;
-                    if fields.is_empty() || fields.len() != structure.fields.len() || fields.len() > self.remaining {
-                        return None;
-                    }
-                    self.remaining_name_bytes = self.remaining_name_bytes.checked_sub(structure.name.len())?;
-                    let mut nodes = Vec::with_capacity(fields.len());
-                    for (position, field) in fields.iter().enumerate() {
-                        let OccurrenceNode::Expression(ordinal) = *self.walker.structure.edges.get(&(
-                            OccurrenceParent::Expression(root), OccurrenceEdge::AggregateField(position),
-                        ))? else { return None; };
-                        let field_id = self.walker.structure.literal_fields.get(&ordinal)?;
-                        if &field_id.structure != id { return None; }
-                        let declared = structure.fields.get(field_id.index)?;
-                        if field.name != declared.name { return None; }
-                        self.remaining_name_bytes = self.remaining_name_bytes.checked_sub(declared.name.len())?;
-                        nodes.push((field_id.index, (declared.name.as_str().into(),
-                            self.node(&field.value, ordinal, &declared.ty, depth + 1)?)));
-                    }
-                    nodes.sort_unstable_by_key(|(index, _)| *index);
-                    if nodes.iter().enumerate().any(|(position, (index, _))| position != *index) { return None; }
-                    return Some(CheckerSnapshotNode::Nominal {
-                        name: structure.name.as_str().into(),
-                        fields: nodes.into_iter().map(|(_, field)| field).collect(),
-                    });
-                }
                 if !is_integer_type(ty) && *ty != ScalarType::Bool { return None; }
                 let operand = match expression {
                     ScalarExpression::Integer { .. }
@@ -10810,9 +10758,76 @@ impl StructuralWalker<'_, '_> {
                 Some(CheckerSnapshotNode::Leaf(index))
             }
         }
-        let mut builder = Builder { walker: self, declarations, identity, remaining: node_budget, remaining_name_bytes: 4096,
-            has_affine_leaf: false, leaves: Vec::new() };
-        let root = builder.node(expression, root, ty, 0)?;
+        enum Frame<'a> {
+            Visit(&'a ScalarExpression, OccurrenceOrdinal, &'a ScalarType, bool),
+            BuildArray(usize),
+            BuildStruct(Box<str>, Vec<(usize, Box<str>)>),
+        }
+        let mut builder = Builder { walker: self, identity, has_affine_leaf: false, leaves: Vec::new() };
+        let mut pending = vec![Frame::Visit(expression, root, ty, true)];
+        let mut complete = Vec::new();
+        while let Some(frame) = pending.pop() {
+            match frame {
+                Frame::Visit(expression, root, ty, is_root) => {
+                    let actual = self.structure.checked_types.expressions.get(&root)?;
+                    if let ScalarType::Array { element, length, .. } = ty {
+                        let ScalarType::Array { length: actual_length, .. } = actual else { return None; };
+                        let ScalarExpression::ArrayLiteral { elements, .. } = expression else { return None; };
+                        if actual_length != length || u64::try_from(elements.len()).ok()? != *length
+                            || (elements.is_empty() && !is_root)
+                        { return None; }
+                        // Walk canonical children instead of comparing nested
+                        // aggregate type trees repeatedly at each layer.
+                        pending.push(Frame::BuildArray(elements.len()));
+                        for (position, expression) in elements.iter().enumerate().rev() {
+                            let OccurrenceNode::Expression(ordinal) = *self.structure.edges.get(&(
+                                OccurrenceParent::Expression(root), OccurrenceEdge::AggregateElement(position),
+                            ))? else { return None; };
+                            pending.push(Frame::Visit(expression, ordinal, element, false));
+                        }
+                        continue;
+                    }
+                    if actual != ty { return None; }
+                    if let ScalarType::Struct(id) = ty {
+                        let ScalarExpression::StructLiteral { fields, .. } = expression else { return None; };
+                        let structure = *declarations.structs.get(id)?;
+                        if fields.is_empty() || fields.len() != structure.fields.len() { return None; }
+                        let mut visits = Vec::with_capacity(fields.len());
+                        let mut names = Vec::with_capacity(fields.len());
+                        for (position, field) in fields.iter().enumerate() {
+                            let OccurrenceNode::Expression(ordinal) = *self.structure.edges.get(&(
+                                OccurrenceParent::Expression(root), OccurrenceEdge::AggregateField(position),
+                            ))? else { return None; };
+                            let field_id = self.structure.literal_fields.get(&ordinal)?;
+                            if &field_id.structure != id { return None; }
+                            let declared = structure.fields.get(field_id.index)?;
+                            if field.name != declared.name { return None; }
+                            names.push((field_id.index, declared.name.as_str().into()));
+                            visits.push(Frame::Visit(&field.value, ordinal, &declared.ty, false));
+                        }
+                        pending.push(Frame::BuildStruct(structure.name.as_str().into(), names));
+                        pending.extend(visits.into_iter().rev());
+                        continue;
+                    }
+                    complete.push(builder.leaf(expression, root, ty)?);
+                }
+                Frame::BuildArray(count) => {
+                    let children = complete.split_off(complete.len().checked_sub(count)?);
+                    complete.push(CheckerSnapshotNode::Array(children.into_boxed_slice()));
+                }
+                Frame::BuildStruct(name, names) => {
+                    let children = complete.split_off(complete.len().checked_sub(names.len())?);
+                    let mut fields = names.into_iter().zip(children).collect::<Vec<_>>();
+                    fields.sort_unstable_by_key(|((index, _), _)| *index);
+                    if fields.iter().enumerate().any(|(position, ((index, _), _))| position != *index) { return None; }
+                    complete.push(CheckerSnapshotNode::Nominal { name,
+                        fields: fields.into_iter().map(|((_, name), value)| (name, value)).collect(),
+                    });
+                }
+            }
+        }
+        if complete.len() != 1 { return None; }
+        let root = complete.pop()?;
         Some(CheckerSnapshotShape { has_affine_leaf: builder.has_affine_leaf, root, leaves: builder.leaves.into_boxed_slice() })
     }
 
@@ -10847,7 +10862,6 @@ impl StructuralWalker<'_, '_> {
                 }.reference_id(resolver.source, resolver.function_span);
                 let Some(shape) = self.checker_snapshot_shape(
                     expression, occurrence, (ty, &identity), resolver.declarations,
-                    self.occurrences.len(),
                 ) else { return; };
                 CheckerArrayReturn::Constructor(shape)
             }

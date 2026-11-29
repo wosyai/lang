@@ -5363,9 +5363,6 @@ fn checked_authored_snapshot_field<'a>(
     owner: &ScalarStructId, name: &str, modules: &[ScalarModuleTyping<'a>],
 ) -> Option<(std::rc::Rc<ScalarStructId>, &'a ScalarStructField)> {
     let (shared_owner, structure) = checked_project_struct(owner, modules)?;
-    // A shape with more than 64 fields cannot pass the corresponding
-    // snapshot node budget regardless of what this selection names.
-    if structure.fields.len() > 64 { return None; }
     let field = structure.fields.iter().find(|field| field.name == name)?;
     Some((shared_owner.clone(), field))
 }
