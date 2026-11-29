@@ -3046,6 +3046,41 @@ fn exact_nested_wide_startup_distinguishes_rank_arithmetic_and_bitwise_controls(
 }
 
 #[test]
+fn exact_plain_startup_return_applies_resolved_mixed_width_integer_conversions() {
+    for layout in ["native", "wasm-wasip1"] {
+        let fixture = Fixture::new();
+        let source = r#"%%start
+            i32(i32,i32,i32) calc=fn(a,n,b){
+                core.int_trunc<i32>((core.int_extend<i64>(a)>>core.int_extend<i64>(n)) ^ core.int_extend<i64>(b))
+            };
+            i32 answer=calc(-9,2,5);
+            core.require(answer==-8,{.stdout="";.stderr="typed cast tree";.code=80;.files=[];});
+        %%end"#;
+        fixture.package("", layout, "dev", "", source);
+        assert_terminal(&fixture.run(&["--main-flow-only"]), 0, b"", b"");
+        fixture.package("", layout, "dev", "", &source.replace("calc(-9,2,5)", "calc(-9,1,5)"));
+        assert_terminal(&fixture.run(&["--main-flow-only"]), 80, b"", b"typed cast tree");
+        fixture.package("", layout, "dev", "", &source.replace("calc(-9,2,5)", "calc(-9,64,5)"));
+        assert!(!fixture.run(&["--main-flow-only"]).status.success());
+
+        let reinterpret = r#"%%start
+            i16(i8) sign=fn(value){core.int_trunc<i16>(core.int_extend<u32>(value))};
+            i16(u8) zero=fn(value){core.int_extend<i16>(value)};
+            i16 signed_value=sign(-128);
+            i16 unsigned_value=zero(128);
+            core.require(signed_value==-128,{.stdout="";.stderr="signed conversion";.code=81;.files=[];});
+            core.require(unsigned_value==128,{.stdout="";.stderr="unsigned conversion";.code=82;.files=[];});
+        %%end"#;
+        fixture.package("", layout, "dev", "", reinterpret);
+        assert_terminal(&fixture.run(&["--main-flow-only"]), 0, b"", b"");
+        fixture.package("", layout, "dev", "", &reinterpret.replace("sign(-128)", "sign(-127)"));
+        assert_terminal(&fixture.run(&["--main-flow-only"]), 81, b"", b"signed conversion");
+        fixture.package("", layout, "dev", "", &reinterpret.replace("zero(128)", "zero(129)"));
+        assert_terminal(&fixture.run(&["--main-flow-only"]), 82, b"", b"unsigned conversion");
+    }
+}
+
+#[test]
 fn exact_plain_startup_return_carries_the_original_pure_nested_expression() {
     for layout in ["native","wasm-wasip1"] {
         let fixture=Fixture::new();

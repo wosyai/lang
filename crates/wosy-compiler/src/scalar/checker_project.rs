@@ -6302,7 +6302,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 || ordered.startup_site_source != Some(caller)
                 || !ordered.startup_site.is_some_and(|site|
                     std::ptr::eq(&site.topology.structure, structure) && site.occurrence == call)
-                || (!matches_plain_scalar && !matches_plain_snapshot && !matches_context_entry && !matches_pointee_entry && !body.checker_named_route_frame()) || (!matches_ranked && !matches_cited && !matches_context_entry && !matches_pointee_entry && !plain_scalar_wrapper && !plain_unit_tree && (!body.call_occurrences.is_empty()
+                || (!matches_plain_scalar && !matches_plain_snapshot && !matches_context_entry && !matches_pointee_entry && !body.checker_named_route_frame()) || (!matches_ranked && !matches_cited && !matches_context_entry && !matches_pointee_entry && !matches_plain_scalar && !plain_scalar_wrapper && !plain_unit_tree && (!body.call_occurrences.is_empty()
                     || !body.structure.checker_direct_targets.is_empty()))
                 || (!matches_plain_snapshot && !body.structure.checker_selected_snapshots.is_empty())
                 || !body.structure.module_storage_uses.is_empty()
@@ -13100,7 +13100,8 @@ fn closed_startup_scalar_history(body: &FunctionCallSites) -> bool {
         && (body.boundary.parameters.len()<=2 || body.boundary.parameters.iter().all(|parameter| is_integer_type(&parameter.ty)))
         && body.boundary.parameters.iter().all(|parameter| parameter.ty == ScalarType::Bool || is_integer_type(&parameter.ty))
         && matches!(body.boundary.results.as_slice(), [result] if result.ty == ScalarType::Bool || is_integer_type(&result.ty))
-        && body.call_occurrences.is_empty() && body.structure.checker_direct_targets.is_empty()
+        && (body.call_occurrences.is_empty() || super::checker_flow::has_exact_pure_return_conversions(body))
+        && body.structure.checker_direct_targets.is_empty()
         && body.structure.module_storage_uses.is_empty() && body.callable_escapes.is_empty()
         && witness_history_directives(body, false)
 }

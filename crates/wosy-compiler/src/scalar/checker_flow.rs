@@ -11417,7 +11417,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                             && structure.prepared_exact_integer_binary(outputs.primary).is_some()
                         {
                             if let Some(program) = exact_integer_tree(calls, roots, outputs.primary, &receiver.ty) {
-                                path.append_exact_integer_tree(&program, &receiver.ty,
+                                path.append_exact_integer_tree(&program,
                                     roots.ordinary_local_work.get_or_insert(0))?;
                                 roots.add(identity,&receiver.ty);
                                 continue;
@@ -12942,14 +12942,13 @@ impl IntegerInputs {
     }
 
     fn append_exact_integer_tree(
-        &mut self, program:&[ExactIntegerTreeStep<'_>], ty:&ScalarType, work:&mut usize,
+        &mut self, program: &ExactIntegerTree<'_>, work: &mut usize,
     )->Option<()> {
-        let (min,max)=super::typecheck::integer_bounds(ty)?;
-        charge_call_work(work, program.len().checked_mul(self.0.len().saturating_add(1))?)?;
+        charge_call_work(work, program.steps.len().checked_mul(self.0.len().saturating_add(1))?)?;
         let mut stack=Vec::<BigInt>::new();
         let mut values=Vec::with_capacity(self.0.len());
         for row in &self.0 {
-            let value=run_exact_integer_tree(program,row,&min,&max,&mut stack)?;
+            let value=run_exact_integer_tree(program, row, &mut stack)?;
             values.push(Rc::new(IntegerSet::singleton(&value)));
         }
         for (row,value) in self.0.iter_mut().zip(values) { row.push(value); }
@@ -13008,32 +13007,88 @@ impl IntegerInputs {
 enum ExactIntegerTreeStep<'a> {
     Literal(&'a BigInt),
     Axis(usize),
-    Operation(&'a BinaryOperator),
+    Operation(&'a BinaryOperator, usize),
+    Convert(usize),
+}
+
+#[cfg(feature = "internal-checker")]
+#[derive(Default)]
+struct ExactIntegerTree<'a> {
+    steps: Vec<ExactIntegerTreeStep<'a>>,
+    layouts: Vec<(&'a ScalarType, BigInt, BigInt, BigInt)>,
+    casts: usize,
+}
+
+#[cfg(feature = "internal-checker")]
+impl<'a> ExactIntegerTree<'a> {
+    fn layout(&mut self, ty: &'a ScalarType) -> Option<usize> {
+        if let Some(n) = self.layouts.iter().position(|(other, ..)| *other == ty) { return Some(n); }
+        let (min, max) = super::typecheck::integer_bounds(ty)?;
+        let modulus = &max - &min + 1u8;
+        let n = self.layouts.len();
+        self.layouts.push((ty, min, max, modulus));
+        Some(n)
+    }
+}
+
+#[cfg(feature = "internal-checker")]
+fn exact_numeric_conversion(
+    calls: &FunctionCallSites, site: OccurrenceOrdinal,
+) -> Option<(OccurrenceOrdinal, &ScalarType)> {
+    use super::{CoreOperationId, ResolvedCallTarget};
+    let signature = calls.checked_call_signatures.get(&site)?;
+    let ResolvedCallTarget::Core(operation) = &calls.resolved_call_site(site)?.target else { return None; };
+    if signature.overload.is_some() || signature.overload_origin.is_some() { return None; }
+    let [source] = signature.parameters.as_slice() else { return None; };
+    let [target] = signature.outputs.outputs.as_slice() else { return None; };
+    let width = |ty| {
+        let (min, max) = super::typecheck::integer_bounds(ty)?;
+        Some((max - min).bits())
+    };
+    let ord = width(source)?.cmp(&width(&target.ty)?);
+    if !matches!((operation, ord), (CoreOperationId::IntExtend, std::cmp::Ordering::Less)
+        | (CoreOperationId::IntTrunc, std::cmp::Ordering::Greater)) { return None; }
+    let OccurrenceNode::Expression(argument) = *calls.structure.edges.get(&(
+        OccurrenceParent::Expression(site), OccurrenceEdge::CallArgument(0),
+    ))? else { return None; };
+    let types = &calls.structure.checked_types.expressions;
+    (types.get(&site)? == &target.ty && types.get(&argument)? == source).then_some((argument, source))
 }
 
 #[cfg(feature = "internal-checker")]
 fn exact_integer_tree<'a>(
-    calls:&'a FunctionCallSites, roots:&IntegerRoots<'_>, source:OccurrenceOrdinal, ty:&ScalarType,
-)->Option<Vec<ExactIntegerTreeStep<'a>>> {
-    let structure=&calls.structure;
-    let mut pending=vec![(source,false)];
-    let mut tape=Vec::new();
-    while let Some((site,post))=pending.pop() {
-        if structure.checked_types.expressions.get(&site)!=Some(ty) { return None; }
-        if let Some((left,op,right))=structure.prepared_exact_integer_binary(site) {
+    calls: &'a FunctionCallSites, roots: &IntegerRoots<'_>, source: OccurrenceOrdinal, ty: &'a ScalarType,
+) -> Option<ExactIntegerTree<'a>> {
+    let structure = &calls.structure;
+    let mut pending = vec![(source, ty, false)];
+    let mut tape = ExactIntegerTree::default();
+    while let Some((site, ty, post)) = pending.pop() {
+        if structure.checked_types.expressions.get(&site) != Some(ty) {
+            return None;
+        }
+        if let Some((left, op, right)) = structure.prepared_exact_integer_binary(site) {
             if post {
-                tape.push(ExactIntegerTreeStep::Operation(op));
+                let layout = tape.layout(ty)?;
+                tape.steps.push(ExactIntegerTreeStep::Operation(op, layout));
             } else {
-                pending.extend([(site,true),(*right,false),(*left,false)]);
+                pending.extend([(site, ty, true), (*right, ty, false), (*left, ty, false)]);
             }
-        } else if let Some(literal)=structure.prepared_range_literals.get(&site) {
-            if !super::typecheck::integer_literal_fits_type(literal,ty) { return None; }
-            tape.push(ExactIntegerTreeStep::Literal(literal));
+        } else if let Some((argument, source_ty)) = exact_numeric_conversion(calls, site) {
+            if post {
+                let layout = tape.layout(ty)?;
+                tape.steps.push(ExactIntegerTreeStep::Convert(layout));
+                tape.casts = tape.casts.checked_add(1)?;
+            } else {
+                pending.extend([(site, ty, true), (argument, source_ty, false)]);
+            }
+        } else if let Some(literal) = structure.prepared_range_literals.get(&site) {
+            if !super::typecheck::integer_literal_fits_type(literal, ty) { return None; }
+            tape.steps.push(ExactIntegerTreeStep::Literal(literal));
         } else {
-            let PlainNameIdentity::Lexical(binding)=calls.prepared_plain_name(site)? else { return None; };
-            let (axis,axis_ty)=roots.lookup(binding)?;
-            if axis_ty!=ty { return None; }
-            tape.push(ExactIntegerTreeStep::Axis(axis));
+            let PlainNameIdentity::Lexical(binding) = calls.prepared_plain_name(site)? else { return None; };
+            let (axis, axis_ty) = roots.lookup(binding)?;
+            if axis_ty != ty { return None; }
+            tape.steps.push(ExactIntegerTreeStep::Axis(axis));
         }
     }
     Some(tape)
@@ -13041,48 +13096,80 @@ fn exact_integer_tree<'a>(
 
 #[cfg(feature = "internal-checker")]
 fn run_exact_integer_tree(
-    tape:&[ExactIntegerTreeStep<'_>], row:&IntegerRow, min:&BigInt, max:&BigInt, stack:&mut Vec<BigInt>,
-)->Option<BigInt> {
-    for step in tape {
+    tape: &ExactIntegerTree<'_>, row: &IntegerRow, stack: &mut Vec<BigInt>,
+) -> Option<BigInt> {
+    for step in &tape.steps {
         match *step {
-            ExactIntegerTreeStep::Literal(value)=>stack.push(value.clone()),
-            ExactIntegerTreeStep::Axis(axis)=>stack.push(row.get(axis)?.singleton_value()?.clone()),
-            ExactIntegerTreeStep::Operation(operation)=>{
-                let right=stack.pop()?;
-                let left=stack.pop()?;
-                stack.push(apply_observed_integer_operator_with_bounds(operation,left,right,min,max)?);
+            ExactIntegerTreeStep::Literal(value) => stack.push(value.clone()),
+            ExactIntegerTreeStep::Axis(axis) => stack.push(row.get(axis)?.singleton_value()?.clone()),
+            ExactIntegerTreeStep::Operation(operation, layout) => {
+                let right = stack.pop()?;
+                let left = stack.pop()?;
+                let (_, min, max, _) = &tape.layouts[layout];
+                stack.push(apply_observed_integer_operator_with_bounds(operation, left, right, min, max)?);
+            }
+            ExactIntegerTreeStep::Convert(layout) => {
+                let value = stack.last_mut()?;
+                let (_, min, max, modulus) = &tape.layouts[layout];
+                // Reinterpret the retained bits with destination signedness.
+                // SEXT vs ZEXT is already reflected by the signed/unsigned
+                // mathematical representation of the typed source.
+                if &*value < min || &*value > max {
+                    *value = ((&*value - min) % modulus + modulus) % modulus + min;
+                }
             }
         }
     }
-    if stack.len()!=1 { return None; }
+    if stack.len() != 1 { return None; }
     stack.pop()
 }
 
 #[cfg(feature = "internal-checker")]
-pub(super) fn exact_pure_integer_tree_return(
-    calls:&FunctionCallSites, expected:&ScalarType, arguments:&[&BigInt],
-)->Option<(BigInt,super::ByteSpan)> {
-    let structure=&calls.structure;
-    if integer_tail_type(calls)?!=expected || !calls.checker_pure_calling_frame()
-        || !calls.call_occurrences.is_empty() || !calls.callable_escapes.is_empty()
-        || !structure.module_storage_uses.is_empty()
+fn exact_pure_return_plan<'a>(
+    calls: &'a FunctionCallSites, expected: &'a ScalarType,
+) -> Option<(ExactIntegerTree<'a>, super::ByteSpan)> {
+    let structure = &calls.structure;
+    if integer_tail_type(calls)? != expected || !calls.checker_pure_calling_frame()
+        || !calls.callable_escapes.is_empty() || !structure.module_storage_uses.is_empty()
+        || !structure.checker_direct_targets.is_empty()
     { return None; }
     let [block] = structure.blocks.as_slice() else { return None; };
-    let [item]=block.items.as_slice() else { return None; };
-    let BlockItemKind::FinalOutput(slot)=item.kind else { return None; };
-    if block.unsafe_context || structure.root.0!=0 || slot.output!=0 { return None; }
-    structure.prepared_exact_integer_binary(slot.expression)?;
-    let formals=calls.boundary.checker_parameter_bindings.as_deref()?;
-    let parameters=&calls.boundary.parameters;
-    if arguments.len()!=parameters.len() || formals.len()!=parameters.len() { return None; }
-    let mut roots=IntegerRoots::default();
-    for ((formal,parameter),argument) in formals.iter().zip(parameters).zip(arguments) {
-        if !super::typecheck::integer_literal_fits_type(argument,&parameter.ty) { return None; }
-        roots.add(formal,&parameter.ty);
+    let [item] = block.items.as_slice() else { return None; };
+    let BlockItemKind::FinalOutput(slot) = item.kind else { return None; };
+    if block.unsafe_context || structure.root.0 != 0 || slot.output != 0 { return None; }
+    if structure.prepared_exact_integer_binary(slot.expression).is_none()
+        && exact_numeric_conversion(calls, slot.expression).is_none() { return None; }
+    let formals = calls.boundary.checker_parameter_bindings.as_deref()?;
+    let parameters = &calls.boundary.parameters;
+    if formals.len() != parameters.len() { return None; }
+    let mut roots = IntegerRoots::default();
+    for (formal, parameter) in formals.iter().zip(parameters) {
+        if !is_integer_type(&parameter.ty) { return None; }
+        roots.add(formal, &parameter.ty);
     }
-    let tape=exact_integer_tree(calls,&roots,slot.expression,expected)?;
-    let (min,max)=super::typecheck::integer_bounds(expected)?;
-    Some((run_exact_integer_tree(&tape,&exact_integer_entry_row(arguments),&min,&max,&mut Vec::new())?,slot.span))
+    let tape = exact_integer_tree(calls, &roots, slot.expression, expected)?;
+    // A built-in numeric value operation is not a user callable or an ABI
+    // boundary. No other evaluated call may disappear into this shortcut.
+    if tape.casts != calls.call_occurrences.len() { return None; }
+    Some((tape, slot.span))
+}
+
+#[cfg(feature = "internal-checker")]
+pub(super) fn has_exact_pure_return_conversions(calls: &FunctionCallSites) -> bool {
+    !calls.call_occurrences.is_empty()
+        && integer_tail_type(calls).is_some_and(|ty| exact_pure_return_plan(calls, ty).is_some())
+}
+
+#[cfg(feature = "internal-checker")]
+pub(super) fn exact_pure_integer_tree_return(
+    calls: &FunctionCallSites, expected: &ScalarType, arguments: &[&BigInt],
+) -> Option<(BigInt, super::ByteSpan)> {
+    let (tape, output) = exact_pure_return_plan(calls, expected)?;
+    let parameters = &calls.boundary.parameters;
+    if arguments.len() != parameters.len() || !parameters.iter().zip(arguments)
+        .all(|(parameter, argument)| super::typecheck::integer_literal_fits_type(argument, &parameter.ty))
+    { return None; }
+    Some((run_exact_integer_tree(&tape, &exact_integer_entry_row(arguments), &mut Vec::new())?, output))
 }
 
 #[cfg(feature = "internal-checker")]
