@@ -4591,13 +4591,17 @@ fn checked_projected_reference_uses_actual_generic_result_instances() {
     verify_indexed_checked_result_artifact(&forwarded, false, "checked-generic-null-forward-");
 }
 
-#[test]
-fn checked_projected_reference_from_selected_anonymous_callable_keeps_its_actual_backing() {
-    let text = include_str!("fixtures/projected-owner-inline-tree.w")
+fn authored_inline_checked_table() -> String {
+    include_str!("fixtures/projected-owner-inline-tree.w")
         .replace("Branch[](u64)", "*u64(u64)")
         .replace("        root\n", "        &root[0].tips[0].payload[0]\n")
         .replace("    Branch[] incoming = selected(count);\n    *(u64[]) first = &incoming[0].tips[0].payload;\n    *(u64[]) second = &incoming[0].tips[1].payload;\n    (*first)[0] + (*second)[0]",
-            "    *u64 chosen = selected(count);\n    if (chosen == null) { 0 } else { *chosen }");
+            "    *u64 chosen = selected(count);\n    if (chosen == null) { 0 } else { *chosen }")
+}
+
+#[test]
+fn checked_projected_reference_from_selected_anonymous_callable_keeps_its_actual_backing() {
+    let text = authored_inline_checked_table();
     let nullable = text.replacen("slots = [fn(count) {\n", "slots = [fn(count) {\n        if (count == 0) { null } else {\n", 1)
         .replacen("    }, fn(count)", "        }\n    }, fn(count)", 1);
     assert_ne!(nullable, text);
@@ -4655,6 +4659,49 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %selector) {{
             vec![source.clone()], ScalarPreparationInputs { target_layout },
             Some(wosy_stdlib_source::CheckedAccessComponent::linked()));
         assert!(prepare.is_err(), "unclosed inline checked table unexpectedly prepared");
+    }
+}
+
+#[test]
+fn checked_projected_reference_indexes_all_receivers_of_one_closed_anonymous_table() {
+    for count in [2, 32] {
+        let mut first = String::new();
+        for n in 0..count-1 {
+            first.push_str(&format!("    *u64 early{n} = selected(count + {n});\n    *early{n};\n"));
+        }
+        first.push_str(&format!("    *u64 chosen = selected(count + {});", count - 1));
+        let text = authored_inline_checked_table().replace("    *u64 chosen = selected(count);", &first);
+        let source = source("checked_projected_inline_family_many_receivers", "src/main.w");
+        for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            let prepared = prepare_scalar_project_with_access(vec![(declarations(&source, &text), Vec::new())],
+                vec![source.clone()], ScalarPreparationInputs { target_layout },
+                Some(wosy_stdlib_source::CheckedAccessComponent::linked()))
+                .unwrap_or_else(|failure| panic!("{target_layout:?}: {:?}", failure.diagnostics));
+            let build = analyze_scalar_build(&prepared);
+            assert!(build.diagnostics().is_empty(), "{target_layout:?}: {:?}", build.diagnostics());
+            let llvm = emit_scalar_build_project_llvm(&build).unwrap_or_else(|failure| panic!("{target_layout:?}: {failure}")).to_text();
+            assert_eq!(llvm.lines().filter(|line| line.contains("inline_checked_backing_call") && line.contains(" = call ")).count(), count);
+            assert_eq!(llvm.lines().filter(|line| line.contains("call void @__wosy_core_free(ptr %inline_checked_backing_base")).count(), count);
+            if count == 2 {
+                if let Some(dir) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
+                    let context = Context::create();
+                    let parsed = context.create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
+                        llvm.as_bytes(), "selected anonymous calls with separate receipts")).unwrap();
+                    parsed.verify().unwrap();
+                    let observer = function_with_suffix(&parsed, "observe");
+                    let layout = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+                    let llvm = llvm.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
+                    let adapter = format!(r#"
+define i64 @wosy_checked_projected_observe(i64 %count, i64 %selector) {{
+    %result = call i64 @{observer}(i64 %count, i64 %selector)
+    ret i64 %result
+}}
+"#);
+                    std::fs::write(std::path::PathBuf::from(dir).join(format!("{layout}-inline-checked-two.ll")),
+                        format!("{llvm}{adapter}")).unwrap();
+                }
+            }
+        }
     }
 }
 
