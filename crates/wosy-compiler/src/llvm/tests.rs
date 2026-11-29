@@ -19135,9 +19135,19 @@ if (observe(3,2) != 12 || empty(0) != 0) { core.system_panic(); };
                 assert!(check.ends_with(&format!(", i64 {count})")), "{check}");
             }
         }
-        let refused = text.replace("choose_count(count)];\n    values[index]", "3];\n    if (count == 3) { values[index] } else { 0 }");
-        let diagnostics = parse(&refused).err().expect("fixed constant result is not this runtime shape").diagnostics.clone();
-        assert!(diagnostics.iter().any(|d| d.message.contains("exact fixed count")), "{diagnostics:?}");
+        let constant = text.replace("choose_count(count)];\n    values[index]", "3];\n    if (count == 3) { values[index] } else { 0 }");
+        assert_ne!(constant, text);
+        let candidate = parse(&constant).unwrap_or_else(|e| panic!("{:?}", e.diagnostics));
+        let checked_constant = analyze_scalar_build(&candidate);
+        assert!(checked_constant.diagnostics().is_empty(), "{:?}", checked_constant.diagnostics());
+        let constant_ir = emit_scalar_build_project_llvm(&checked_constant).unwrap().to_text();
+        let observed = self_tail_test_body(&constant_ir, "i64", &project_function_name(&source, "observe"));
+        assert!(observed.contains("call ptr @__wosy_core_alloc(i64 24, i64 8)")
+            && observed.contains(&factory) && observed.contains(&bounds) && !observed.contains(&choose),
+            "{observed}");
+        let wrong_type = constant.replace("[factory; 3]", "[factory; true]");
+        let diagnostics = parse(&wrong_type).err().expect("Bool cannot supply an array extent").diagnostics.clone();
+        assert!(diagnostics.iter().any(|d| d.code == "B0003"), "{diagnostics:?}");
         if let Some(out) = std::env::var_os("WOSY_DEV4_GENERATED_RUNTIME_IR_DIR") {
             let target = if target == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
             let controlled = ir.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
@@ -19280,14 +19290,34 @@ if (observe(3,2,1) != 21 || empty(0) != 0) { core.system_panic(); };
             }
             assert_eq!(body.matches(&format!("getelementptr inbounds {{ ptr, i64 }}, ptr {backing},")).count(), selected + 1, "{body}");
         }
-        let escape = text.replace("    saved_first() *", "    operations;\n    saved_first() *");
+        let inline_count = text.replace("; count_once(count)];", "; count_once(count) + 1];")
+            .replace("; count];", "; count ^ count];");
+        assert_ne!(inline_count, text);
+        let prepared = parse(&inline_count).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        assert_eq!(prepared.generated_callables().count(), 2);
+        let checked = analyze_scalar_build(&prepared);
+        assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
+        let inline_ir = emit_scalar_build_project_llvm(&checked).unwrap().to_text();
+        let observe = self_tail_test_body(&inline_ir, "i64", &project_function_name(&source, "observe"));
+        let evaluated = observe.lines().find_map(|line| line.trim().split_once(&format!(" = {choose}"))
+            .map(|(value, _)| value)).unwrap();
+        let (extent, _) = observe.lines().find_map(|line| line.trim().split_once(&format!(" = add i64 {evaluated}, 1"))).unwrap();
+        assert_eq!(observe.matches(&choose).count(), 1);
+        assert!(observe.contains(&format!("mul nuw i64 {extent}, 16")));
+        assert_eq!(observe.lines().filter(|line| line.contains(&bounds)
+            && line.ends_with(&format!(", i64 {extent})"))).count(), 2);
+        let escape = inline_count.replace("    saved_first() *", "    operations;\n    saved_first() *");
         let errors = parse(&escape).err().expect("generic runtime private owner use is not legal").diagnostics.clone();
         assert!(errors.iter().any(|error| error.message.contains("only direct checked selection")), "{errors:?}");
         if let Some(out) = std::env::var_os("WOSY_DEV4_RUNTIME_CALLABLE_IR_DIR") {
             let target = if target == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
             let controlled = ir.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
             assert_ne!(controlled, ir);
-            std::fs::write(std::path::PathBuf::from(out).join(format!("{target}-generated-runtime-callable.ll")), controlled).unwrap();
+            let out = std::path::PathBuf::from(out);
+            std::fs::write(out.join(format!("{target}-generated-runtime-callable.ll")), controlled).unwrap();
+            let controlled_inline = inline_ir.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
+            assert_ne!(controlled_inline, inline_ir);
+            std::fs::write(out.join(format!("{target}-generated-runtime-callable-inline.ll")), controlled_inline).unwrap();
         }
     }
 }
@@ -21197,7 +21227,10 @@ fn projected_owner_returns_detached_backing_and_extent_to_exact_ordinary_receive
     assert_ne!(sibling, text);
     let tree = include_str!("../../tests/fixtures/projected-owner-returned-with-tree.w");
     let marked_tree = tree.replace("struct Bottom {", "struct Bottom { u64 mark;")
-        .replace("struct Top {", "struct Top { u64 mark;");
+        .replace("struct Top {", "struct Top { u64 mark;")
+        .replace("u64 sibling_count = count + 3;
+    u64[] sibling = [factory; sibling_count];",
+            "u64[] sibling = [factory; count + 3];");
     let retired_tree = marked_tree.replace("    u64 from_sibling", "    unsafe { core.free(&top); }; u64 from_sibling");
     for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         let parsed = parse_source(source.clone(), retired_tree.clone(), &[]);
@@ -21261,6 +21294,15 @@ fn projected_owner_returns_detached_backing_and_extent_to_exact_ordinary_receive
                         .is_some_and(|call| call.get_called_fn_value() == Some(target))).collect()
             }
             assert_eq!(calls(extract, alloc).len(), 1 + callee_frees);
+            if row == "projected-return-tree-marked" {
+                let plus_three = extract.get_basic_blocks().into_iter().flat_map(|block|
+                    std::iter::successors(block.get_first_instruction(), |instruction| instruction.get_next_instruction()))
+                    .filter(|instruction| instruction.get_opcode() == InstructionOpcode::Add
+                        && known_field_operand(*instruction, 1).is_some_and(|operand|
+                            operand.is_int_value() && operand.into_int_value().get_zero_extended_constant() == Some(3)))
+                    .count();
+                assert_eq!(plus_three, 1, "the inline runtime extent is evaluated once");
+            }
             assert_eq!(calls(extract, free).len(), callee_frees,
                 "callee transfers the result and retires only the unreturned sibling");
             assert!(calls(observe, alloc).is_empty(), "receiving the pair does not allocate again");

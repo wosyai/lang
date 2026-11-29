@@ -99,7 +99,7 @@ pub(super) fn candidate_generated_callable(binding: &ScalarBinding) -> Option<Ge
     let element = match (&binding.declared_type, count.as_ref()) {
         (ScalarType::Array { element, length, .. }, ScalarExpression::Integer { value, .. })
             if u64::try_from(value).ok() == Some(*length) => element,
-        (ScalarType::RuntimeArray { element, .. }, ScalarExpression::Name { .. } | ScalarExpression::Call { .. }) => element,
+        (ScalarType::RuntimeArray { element, .. }, _) => element,
         _ => return None,
     };
     if !closed_scalar_signature(element) { return None; }

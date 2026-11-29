@@ -2587,9 +2587,10 @@ impl Serialize for ScalarBinding {
 pub(crate) fn generated_runtime_scalar_binding(binding: &ScalarBinding) -> bool {
     !binding.is_allocation && binding.fallible_assignment.is_none() && binding.receivers.len() == 1
         && matches!(binding.declared_type, ScalarType::RuntimeArray { .. })
-        && matches!(&binding.value, ScalarExpression::GeneratedArray { factory, count, .. }
-            if matches!(factory.as_ref(), ScalarExpression::Name { .. })
-                && matches!(count.as_ref(), ScalarExpression::Name { .. } | ScalarExpression::Call { .. }))
+        // Prepared typechecking and the occurrence table authenticate the
+        // extent. Its surface expression need not be an identifier or call.
+        && matches!(&binding.value, ScalarExpression::GeneratedArray { factory, .. }
+            if matches!(factory.as_ref(), ScalarExpression::Name { .. }))
 }
 
 pub(crate) enum ScalarBindingOutput<'a> {
