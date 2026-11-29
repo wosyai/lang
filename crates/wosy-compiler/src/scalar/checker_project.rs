@@ -43930,6 +43930,7 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
         for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
             for (inner,valid) in [
                 ("if(i<edge_count) { visits=visits+1; sweep(i+1); };",true),
+                ("if(core.sint_to_float<f32>(i)*0.5<core.sint_to_float<f32>(edge_count)*0.5) { visits=visits+1; sweep(i+1); };",true),
                 ("if(i<edge_count) { i=0; visits=visits+1; sweep(i+1); };",false),
                 ("if(i>=edge_count) {} else { visits=visits+1; if(i%2==0) {sweep(i+1);} else {sweep(i+1);}; };",true),
                 ("if(i>=edge_count) {} else { visits=visits+1; if(i%2==0) {sweep(i+1);} else {sweep(i);}; };",false),

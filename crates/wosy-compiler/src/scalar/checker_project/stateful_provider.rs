@@ -262,8 +262,8 @@ enum RangeBound { Formal(usize), Literal(i128), Module(OccurrenceOrdinal) }
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(super) struct RangeRank { begin:usize, finish:RangeBound, inclusive:bool }
 
-/// Every self-edge must advance the same immutable formal under an
-/// enclosing typed guard on that axis.
+/// Every self-edge must advance the same immutable finite-width formal.
+/// An enclosing guard refines the distance when it is a suitable bound.
 pub(super) fn advancing_range_plan(body:&FunctionCallSites,target:PreparedCallable) -> Option<RangeRank> {
     let st=&body.structure;
     let ids=body.boundary.checker_parameter_bindings.as_deref()?;
@@ -271,7 +271,7 @@ pub(super) fn advancing_range_plan(body:&FunctionCallSites,target:PreparedCallab
         || (has_callable_obligations(body) && !supports_requirements(body)) { return None; }
     let sites=st.checker_direct_targets.iter().filter_map(|(&site,&child)| (child==target).then_some(site));
     let parents=super::range_envelopes::occurrence_parents(body)?;
-    let mut common=None;
+    let mut common:Option<RangeRank>=None;
     for backedge in sites {
         let formal=|at| match body.prepared_plain_name(at)? {
             PlainNameIdentity::Lexical(id)=>ids.iter().position(|p| p==id),
@@ -332,9 +332,20 @@ pub(super) fn advancing_range_plan(body:&FunctionCallSites,target:PreparedCallab
             }
             cursor=parent;
         }
-        let verified=verified?;
-        if common.is_some_and(|prior| prior!=verified) { return None; }
-        common=Some(verified);
+        let type_limit=match body.boundary.parameters[begin].ty {
+            ScalarType::I32=>i128::from(i32::MAX),
+            ScalarType::U64=>i128::from(u64::MAX),
+            _=>return None,
+        };
+        // Other guards (for example a geometric point reaching a
+        // floating-path endpoint) need not restate the machine bound.
+        // Runtime transfer still checks exact non-wrapping advancement.
+        let machine=RangeRank {begin,finish:RangeBound::Literal(type_limit),inclusive:false};
+        let verified=verified.unwrap_or(machine);
+        if let Some(prior)=common {
+            if prior.begin!=begin { return None; }
+            common=Some(if prior==verified {verified}else{machine});
+        } else { common=Some(verified); }
     }
     common
 }
