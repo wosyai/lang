@@ -857,12 +857,33 @@ impl<'a> ProjectedExtents<'a> {
         &self, ordinal: OccurrenceOrdinal, allowed: &BTreeMap<CfgPointId, usize>,
         mode: crate::scalar::ScalarReferenceMutability,
     ) -> Option<(BTreeSet<usize>, CfgPointId)> {
+        let (calls, _, output) = self.checked_forward_leaves_with_absence(ordinal, allowed, mode, false)?;
+        Some((calls, output))
+    }
+
+    pub(in crate::scalar) fn checked_forward_leaves_with_absence(
+        &self, ordinal: OccurrenceOrdinal, allowed: &BTreeMap<CfgPointId, usize>,
+        mode: crate::scalar::ScalarReferenceMutability, allow_absence: bool,
+    ) -> Option<(BTreeSet<usize>, BTreeSet<usize>, CfgPointId)> {
         use CfgPointKind as K;
         let mut by_occurrence = BTreeSet::new();
+        let mut absent = BTreeSet::new();
         let output = self.authenticated_checked_return_leaves(ordinal, |_| {}, |point| {
             self.exact_checked_lexical_forward_input(point, mode)
         }, |value, origins| {
             let point = value.id;
+            if let Some(null) = allow_absence.then(|| self.facts.indexed_result_nulls.get(&point)).flatten() {
+                let possible = value.possible_origins.as_ref()?;
+                let &origin = possible.first()?;
+                if possible.len() != 1 || self.facts.evaluations.get(null) != Some(&point)
+                    || !matches!(&value.kind, K::Evaluate(ScalarExpression::Name { name, .. }) if name == "null")
+                    || !matches!(self.cfg.facts.get(origin.0), Some(crate::scalar::ReferenceOrigin::Null { span })
+                        if *span == value.source_span.range)
+                    || !absent.insert(null.0)
+                { return None; }
+                origins.insert(origin);
+                return Some(());
+            }
             if !matches!(value.kind, K::Call { output: 0, .. }) || !by_occurrence.insert(*allowed.get(&point)?) {
                 return None;
             }
@@ -878,7 +899,7 @@ impl<'a> ProjectedExtents<'a> {
             }
             fresh.then_some(())
         })?;
-        Some((by_occurrence, output))
+        (!by_occurrence.is_empty()).then_some((by_occurrence, absent, output))
     }
 
     // A branch-local checked name transports only the checked address.

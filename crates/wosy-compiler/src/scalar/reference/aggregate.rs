@@ -3544,6 +3544,7 @@ pub(crate) struct ClosedBody {
     pub(crate) checked_backing_producer: Option<ClosedCheckedBacking>,
     pub(crate) checked_backing_wrapper: Option<usize>,
     pub(crate) checked_backing_return_leaves: BTreeSet<usize>,
+    pub(crate) checked_backing_return_absence: BTreeSet<usize>,
     pub(crate) checked_backing_consumer: Option<(usize, usize)>,
     pub(crate) checked_backing_optional: bool,
     pub(crate) returning: Option<ClosedReturn>,
@@ -3763,7 +3764,7 @@ impl ClosedAggregates {
         let mut receivers = Vec::new();
         let mut named_relays = BTreeMap::new();
         let mut named_sources = BTreeMap::new();
-        let mut mixed_named_forwards = BTreeMap::<BodyKey, Option<BTreeMap<usize, BodyKey>>>::new();
+        let mut mixed_named_forwards = BTreeMap::<BodyKey, Option<MixedNamedForward>>::new();
         let mut realized_named_forwards = BTreeSet::new();
         let mut receiver_indices = BTreeMap::new();
         let mut receiver_aliases = BTreeMap::new();
@@ -3831,13 +3832,13 @@ impl ClosedAggregates {
                         forward_uses = Some((declarations, census));
                     }
                     let (declarations, census) = forward_uses.as_ref().expect("authored inline forwarding census");
-                    let selected = if lexical_checked_forward_terminal(&caller, occurrence, point, mode, optional, Some(project)).is_some() {
-                        BTreeSet::from([ordinal])
+                    let (selected, absent) = if lexical_checked_forward_terminal(&caller, occurrence, point, mode, optional, Some(project)).is_some() {
+                        (BTreeSet::from([ordinal]), BTreeSet::new())
                     } else {
                         candidate_mixed.entry((body, mode == ScalarReferenceMutability::Mutable))
                             .or_insert_with(|| exact_inline_conditional_return_leaves(
                                 &caller, body, uses, project, references, declarations, mode))
-                            .as_ref().filter(|leaves| leaves.contains(&ordinal)).cloned()
+                            .as_ref().filter(|(leaves, _)| leaves.contains(&ordinal)).cloned()
                             .ok_or("inline checked result lacks an exact single leaf on every return")?
                     };
                     for &branch in selected.iter().filter(|branch| !uses.calls.contains_key(branch)) {
@@ -3903,7 +3904,7 @@ impl ClosedAggregates {
                                 let edges = mixed_named_forwards.entry(producer).or_insert_with(||
                                     exact_mixed_named_forward_edges(&intermediate, producer, project, references, declarations, mode))
                                     .as_ref().ok_or("mixed direct branch did not prove its physical original backing")?;
-                                pending.extend(edges.values().copied());
+                                pending.extend(edges.calls.values().copied());
                             }
                             let target = producer;
                             let incoming = census.consumers.get(&target)
@@ -3937,8 +3938,8 @@ impl ClosedAggregates {
                                     let protocol = candidate_mixed.entry((other, mode == ScalarReferenceMutability::Mutable))
                                         .or_insert_with(|| exact_inline_conditional_return_leaves(
                                             &sibling, other, other_inline, project, references, declarations, mode)
-                                            .filter(|leaves| leaves.iter().any(|leaf| other_inline.calls.contains_key(leaf))));
-                                    if protocol.as_ref().is_some_and(|leaves| leaves.contains(&occurrence.0)) {
+                                            .filter(|(leaves, _)| leaves.iter().any(|leaf| other_inline.calls.contains_key(leaf))));
+                                    if protocol.as_ref().is_some_and(|(leaves, _)| leaves.contains(&occurrence.0)) {
                                         required_mixed.insert((other, occurrence.0));
                                         continue;
                                     }
@@ -3953,14 +3954,14 @@ impl ClosedAggregates {
                                 { return Err("another caller would escape the selected direct original".into()); }
                                 let edges = mixed_named_forwards.entry(other).or_insert_with(||
                                     exact_mixed_named_forward_edges(&sibling, other, project, references, declarations, mode));
-                                if edges.as_ref().and_then(|edges| edges.get(&occurrence.0)) != Some(&target) {
+                                if edges.as_ref().and_then(|edges| edges.calls.get(&occurrence.0)) != Some(&target) {
                                     return Err("sibling relay did not forward this exact output occurrence".into());
                                 }
                                 pending.push(other);
                             }
                         }
                     }
-                    let optional = selected.iter().try_fold(false, |nullable, &ordinal| {
+                    let optional = selected.iter().try_fold(!absent.is_empty(), |nullable, &ordinal| {
                         if plan.inline_checked_uses.contains(&ordinal) { return None; }
                         let point = caller.cfg.primary_call_point(OccurrenceOrdinal(ordinal))?;
                         let (_, may_be_null) = checked_projected_call_origins(&caller, point, mode)?;
@@ -4024,6 +4025,7 @@ impl ClosedAggregates {
                         .map(|&leaf| (body, leaf)));
                     plan.checked_backing_wrapper = selected.first().copied();
                     if selected.len() > 1 { plan.checked_backing_return_leaves = selected.clone(); }
+                    plan.checked_backing_return_absence = absent;
                     forwarded = selected;
                 }
                 if !plan.inline_checked_uses.insert(ordinal) { return Err("duplicate inline checked call occurrence".into()); }
@@ -4037,7 +4039,7 @@ impl ClosedAggregates {
         for (&body, edges) in &mixed_named_forwards {
             let Some(edges) = edges else { continue; };
             if !realized_named_forwards.contains(&body) { return Err("named mixed forward was not realized".into()); }
-            for &target in edges.values() { reversed.entry(target).or_default().push(body); }
+            for &target in edges.calls.values() { reversed.entry(target).or_default().push(body); }
         }
         let mut pending = grounded.iter().copied().collect::<Vec<_>>();
         while let Some(target) = pending.pop() {
@@ -4048,15 +4050,16 @@ impl ClosedAggregates {
         for (body, edges) in mixed_named_forwards {
             let Some(edges) = edges else { continue; };
             if !grounded.contains(&body) { return Err("named mixed return has no physical original".into()); }
-            if named_relays.remove(&body).is_some_and(|occurrence| edges.len() != 1 || !edges.contains_key(&occurrence)) {
+            if named_relays.remove(&body).is_some_and(|occurrence| edges.calls.len() != 1 || !edges.calls.contains_key(&occurrence) || !edges.absent.is_empty()) {
                 return Err("competing named mixed and inline forwarding outputs".into());
             }
             let plan = self.bodies.entry(body).or_default();
             if plan.checked_backing_wrapper.is_some() || plan.projected_checked_return.is_some() || plan.checked_backing_producer.is_some() {
                 return Err("mixed named relay already has another backing protocol".into());
             }
-            plan.checked_backing_wrapper = edges.first_key_value().map(|(&ordinal, _)| ordinal);
-            if edges.len() > 1 { plan.checked_backing_return_leaves = edges.into_keys().collect(); }
+            plan.checked_backing_wrapper = edges.calls.first_key_value().map(|(&ordinal, _)| ordinal);
+            if edges.calls.len() > 1 { plan.checked_backing_return_leaves = edges.calls.into_keys().collect(); }
+            plan.checked_backing_return_absence = edges.absent;
         }
         for (body, source) in named_sources {
             let plan = self.bodies.entry(body).or_default();
@@ -7259,12 +7262,17 @@ fn checked_projected_call_origins<'a>(
     Some((origins, optional))
 }
 
+struct MixedNamedForward {
+    calls: BTreeMap<usize, BodyKey>,
+    absent: BTreeSet<usize>,
+}
+
 fn exact_mixed_named_forward_edges(
     caller: &Body<'_>, body: BodyKey, project: &ScalarProject,
     references: &ProjectReferenceResults,
     declarations: &HashMap<(&SourceIdentity, ByteSpan), (usize, usize)>,
     mode: ScalarReferenceMutability,
-) -> Option<BTreeMap<usize, BodyKey>> {
+) -> Option<MixedNamedForward> {
     let sites = caller.sites;
     if !wholly_checked_receiver_body(caller) || !sites.structure.module_storage_uses.is_empty()
         || !sites.boundary.parameters.iter().all(|formal| passive_checked_relay_argument(project, &formal.ty))
@@ -7281,11 +7289,12 @@ fn exact_mixed_named_forward_edges(
         let point = caller.cfg.primary_call_point(site.ordinal)?;
         target_body(declarations, caller.cfg, point).map(|_| (point, site.ordinal.0))
     }).collect();
-    let (leaves, _) = exact.checked_forward_leaves_for_mode(returned.expression, &allowed, mode)?;
-    leaves.into_iter().map(|ordinal| {
+    let (leaves, absent, _) = exact.checked_forward_leaves_with_absence(returned.expression, &allowed, mode, true)?;
+    let calls = leaves.into_iter().map(|ordinal| {
         let point = caller.cfg.primary_call_point(OccurrenceOrdinal(ordinal))?;
         Some((ordinal, target_body(declarations, caller.cfg, point)?))
-    }).collect()
+    }).collect::<Option<_>>()?;
+    Some(MixedNamedForward { calls, absent })
 }
 
 fn exact_inline_conditional_return_leaves(
@@ -7294,7 +7303,7 @@ fn exact_inline_conditional_return_leaves(
     references: &ProjectReferenceResults,
     declarations: &HashMap<(&SourceIdentity, ByteSpan), (usize, usize)>,
     mode: ScalarReferenceMutability,
-) -> Option<BTreeSet<usize>> {
+) -> Option<(BTreeSet<usize>, BTreeSet<usize>)> {
     let sites = caller.sites;
     if !wholly_checked_receiver_body(caller) || !sites.structure.module_storage_uses.is_empty()
         || !sites.boundary.parameters.iter().all(|formal| passive_checked_relay_argument(project, &formal.ty))
@@ -7319,7 +7328,7 @@ fn exact_inline_conditional_return_leaves(
             allowed.insert(point, call.ordinal.0);
         }
     }
-    exact.checked_forward_leaves_for_mode(returned.expression, &allowed, mode).map(|(leaves, _)| leaves)
+    exact.checked_forward_leaves_with_absence(returned.expression, &allowed, mode, true).map(|(leaves, absent, _)| (leaves, absent))
 }
 
 fn lexical_checked_forward_terminal(

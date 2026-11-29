@@ -5237,6 +5237,14 @@ u64(u64) observe_sibling = fn(count) {
             "    &root[0].tips[0].payload[0]\n} };\n%%end")
         .replace("; *result };", "; if (result == null) { 0 } else { *result } };")
         .replace("    *held\n};", "    if (held == null) { 0 } else { *held }\n};");
+    let mixed_passive_relay_absence = mixed_passive_copy_peer_return
+        .replace("tag.markers[0]; _peer1(count,tag)", "tag.markers[0]; if (count == 1) { null } else { _peer1(count,tag) }")
+        .replace("; *result };", "; if (result == null) { 0 } else { *result } };")
+        .replace("    *held\n};", "    if (held == null) { 0 } else { *held }\n};");
+    let mixed_passive_root_absence = mixed_passive_copy
+        .replace("else { _direct(count+tag.delta,tag) }",
+            "else { if (count == 0) { null } else { _direct(count+tag.delta,tag) } }")
+        .replace("; *result };", "; if (result == null) { 0 } else { *result } };");
     let (before_choose, choose_tail) = mixed.split_once("*u64(u64,u64) _choose").unwrap();
     let (choose_body, remaining) = choose_tail.split_once("*u64(u64,u64) _later").unwrap();
     let two_mixed = format!("{before_choose}*u64(u64,u64) _choose{choose_body}*u64(u64,u64) _other{choose_body}*u64(u64,u64) _later{remaining}")
@@ -5263,7 +5271,9 @@ u64(u64) observe_sibling = fn(count) {
         ("-mixed-passive-copy-peers-return", &mixed_passive_copy_peer_return),
         ("-mixed-passive-copy-peers-return-null", &mixed_passive_copy_peer_return_null),
         ("-mixed-passive-copy-peers-return-choice", &mixed_passive_copy_peer_choice),
-        ("-mixed-passive-copy-peers-return-choice-null", &mixed_passive_copy_peer_choice_null), ("-mixed-two-roots", &two_mixed), ("-mixed-two-roots-null", &two_mixed_nullable)] {
+        ("-mixed-passive-copy-peers-return-choice-null", &mixed_passive_copy_peer_choice_null),
+        ("-mixed-passive-copy-peers-return-relay-null", &mixed_passive_relay_absence),
+        ("-mixed-passive-copy-root-null", &mixed_passive_root_absence), ("-mixed-two-roots", &two_mixed), ("-mixed-two-roots-null", &two_mixed_nullable)] {
         for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
             let prepared = prepare_scalar_project_with_access(vec![(declarations(&source, &text), Vec::new())],
                 vec![source.clone()], ScalarPreparationInputs { target_layout }, Some(wosy_stdlib_source::CheckedAccessComponent::linked()))
@@ -5319,6 +5329,15 @@ u64(u64) observe_sibling = fn(count) {
                 assert_eq!(other.count_params(), 3);
                 let other_ir = other.print_to_string().to_string();
                 assert!(other_ir.contains("inline_checked_backing_call") && other_ir.contains("%checked_backing_call = call"), "{other_ir}");
+            }
+            if suffix == "-mixed-passive-copy-root-null" {
+                assert_eq!(body.lines().filter(|line| line.contains("store ptr null, ptr %0")).count(), 1, "{body}");
+            }
+            if suffix.ends_with("-peers-return-relay-null") {
+                let peer = module.get_function(&function_with_suffix(&module, "_peer2")).unwrap();
+                let ir = peer.print_to_string().to_string();
+                assert_eq!(ir.lines().filter(|line| line.contains("store ptr null, ptr %0")).count(), 1, "{ir}");
+                assert_eq!(ir.lines().filter(|line| line.contains("checked_backing_call = call")).count(), 1, "{ir}");
             }
             if suffix.contains("-peers-return-choice") {
                 let relay = module.get_function(&function_with_suffix(&module, "_peer2")).unwrap();

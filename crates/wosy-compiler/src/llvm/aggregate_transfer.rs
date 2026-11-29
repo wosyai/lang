@@ -133,6 +133,7 @@ pub(super) struct AggregateEmitter<'ctx, 'plan> {
     checked_backing_receiver: Option<PointerValue<'ctx>>,
     checked_backing_released: bool,
     checked_backing_forwarded: BTreeSet<usize>,
+    checked_backing_forwarded_absence: BTreeSet<usize>,
     receipts: BTreeMap<(usize, Option<usize>), PointerValue<'ctx>>,
     multi_destinations: Vec<PointerValue<'ctx>>,
     multi_allocations: BTreeMap<(usize, usize), Option<(PointerValue<'ctx>, String)>>,
@@ -310,6 +311,7 @@ impl<'ctx, 'plan> AggregateEmitter<'ctx, 'plan> {
             checked_backing_receiver: None,
             checked_backing_released: false,
             checked_backing_forwarded: BTreeSet::new(),
+            checked_backing_forwarded_absence: BTreeSet::new(),
             receipts: BTreeMap::new(),
             multi_destinations,
             multi_allocations: plan.multi_returns.iter().map(|&(position, _)| (position, None)).collect(),
@@ -2308,6 +2310,22 @@ fn emit_checked_backing_call<'ctx, 'module>(
     super::expression::ordinary_call_result(value.try_as_basic_value(), outputs)
 }
 
+pub(super) fn publish_checked_forwarded_absence<'ctx>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, '_>, expression: &ScalarExpression,
+) -> Result<(), String> {
+    let Some(frame) = state.aggregate.as_mut() else { return Ok(()); };
+    if frame.plan.checked_backing_return_absence.is_empty() { return Ok(()); }
+    let ordinal = state.body_call_nodes.and_then(|nodes| nodes.expression_ordinal(expression))
+        .ok_or("null forwarding must use its exact authored absence")?;
+    if !frame.plan.checked_backing_return_absence.contains(&ordinal) { return Ok(()); }
+    if !frame.checked_backing_forwarded_absence.insert(ordinal) {
+        return Err("duplicate forwarded checked absence".into());
+    }
+    let slot = frame.checked_backing_output.ok_or("missing checked absence output original slot")?;
+    state.builder.build_store(slot, context.ptr_type(AddressSpace::default()).const_null()).map_err(builder_error)?;
+    Ok(())
+}
+
 pub(super) fn publish_indexed_checked_choice<'ctx>(
     state: &mut EmitState<'ctx, '_>, backing: PointerValue<'ctx>,
 ) -> Result<(), String> {
@@ -3459,7 +3477,9 @@ pub(super) fn finish_return<'ctx>(
                     && aggregate.checked_backing_forwarded.contains(&call),
                     |tree| aggregate.checked_backing_forwarded == tree.forwarded_checked)
         };
-        if !exact { return Err("private checked backing wrapper did not forward all its exact outputs".into()); }
+        if !exact || aggregate.checked_backing_forwarded_absence != aggregate.plan.checked_backing_return_absence {
+            return Err("private checked backing wrapper did not forward all its exact outputs".into());
+        }
     }
     if aggregate.plan.checked_backing_producer.is_some() && aggregate.checked_backing_arms != 0b11 {
         return Err("incomplete checked backing producer arms".into());
