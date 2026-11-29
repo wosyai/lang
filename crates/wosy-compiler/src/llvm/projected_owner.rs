@@ -2,7 +2,7 @@
 //! No lexical pointer/extent tables are consulted to mint a new pair.
 use super::*;
 use crate::scalar::control::{IndexedChildKey, IndexedChildPresence, IndexedOwnerRow};
-use inkwell::values::{IntValue, StructValue};
+use inkwell::values::{BasicValue, IntValue, StructValue};
 
 #[derive(Clone)]
 pub(super) struct ProjectedArrayPair<'ctx> {
@@ -164,6 +164,30 @@ struct BranchChildSlot<'ctx> {
     flag: Option<PointerValue<'ctx>>,
 }
 
+impl<'ctx> BranchChildSlot<'ctx> {
+    // An opt-in representation for a key with a proven uninitialized
+    // predecessor. Canonical empty stores dominate both branches, so even
+    // probing the descriptor for cleanup never loads undefined LLVM data.
+    fn initialize_empty(
+        &self, context: &'ctx Context, state: &EmitState<'ctx, '_>,
+    ) -> Result<(), String> {
+        let flag = self.flag.ok_or("possibly live indexed child lacks a flag")?;
+        let allocation = self.slot.pair.as_instruction_value()
+            .ok_or("indexed child slot lacks its entry allocation")?;
+        let builder = context.create_builder();
+        if let Some(next) = allocation.get_next_instruction() {
+            builder.position_before(&next);
+        } else {
+            let entry = state.builder.get_insert_block().and_then(|block| block.get_parent())
+                .and_then(|function| function.get_first_basic_block()).ok_or("missing indexed child entry")?;
+            builder.position_at_end(entry);
+        }
+        builder.build_store(self.slot.pair, ProjectedPairSlot::tuple_type(context).const_zero()).map_err(builder_error)?;
+        builder.build_store(flag, context.bool_type().const_zero()).map_err(builder_error)?;
+        Ok(())
+    }
+}
+
 type IndexedChildOwners<'ctx> =
     BTreeMap<ReferenceBindingId, BTreeMap<(IndexedOwnerRow, ScalarStructFieldId), IndexedChild<'ctx>>>;
 
@@ -244,21 +268,45 @@ pub(super) fn enter_other_arm<'ctx>(
 }
 
 pub(super) fn join_arms<'ctx>(
-    state: &EmitState<'ctx, '_>, other: Option<BranchOwners<'ctx>>,
+    state: &mut EmitState<'ctx, '_>, expression: &ScalarExpression, other: Option<BranchOwners<'ctx>>,
 ) -> Result<(), String> {
-    if let (Some(frame), Some(other)) = (&state.projected_owner, other) {
+    if let (Some(frame), Some(other)) = (&mut state.projected_owner, other) {
+        let mismatch = "projected ownership disagrees across conditional predecessors";
         if frame.vacant != other.vacant
-            || !frame.children.iter().flat_map(|(owner, fields)| fields.iter().map(move |(key, receipt)| (owner, key, receipt)))
-                .zip(other.children.iter().flat_map(|(owner, fields)| fields.iter().map(move |(key, receipt)| (owner, key, receipt))))
-                .all(|((left_owner, left_key, left), (right_owner, right_key, right))|
-                    left_owner == right_owner && left_key == right_key && left.same_receipt(right))
-            || !frame.children.iter().map(|(owner, rows)| (owner, rows.len()))
-                .eq(other.children.iter().map(|(owner, rows)| (owner, rows.len())))
             || !frame.fields.iter().map(|(key, slot)| (key, slot.pair))
                 .eq(other.fields.iter().map(|(key, slot)| (key, slot.pair)))
             || !frame.generated.iter().map(|(key, entry)| (key, &entry.name, entry.pair.backing, entry.pair.extent))
                 .eq(other.generated.iter().map(|(key, entry)| (key, &entry.name, entry.pair.backing, entry.pair.extent)))
-        { return Err("projected ownership disagrees across conditional predecessors".into()); }
+        { return Err(mismatch.into()); }
+
+        let absent = state.body_call_nodes.and_then(|nodes| nodes.expression_ordinal(expression))
+            .and_then(|expression| frame.plan.absent_child_joins.get(&expression));
+        let authorized_absence = |owner: &ReferenceBindingId, row: &IndexedOwnerRow,
+                                  field: &ScalarStructFieldId, receipt: &IndexedChild<'ctx>| {
+            let key = (owner.clone(), row.clone(), field.clone());
+            absent.is_some_and(|absent| absent.contains(&key))
+                && frame.branch_child_slots.get(&key).is_some_and(|reserved|
+                    receipt.flag == reserved.flag && matches!(&receipt.storage, IndexedChildStorage::Selected(slot) if slot.pair == reserved.slot.pair))
+        };
+        for (owner, children) in &frame.children {
+            for ((row, field), receipt) in children {
+                if other.children.get(owner).is_none_or(|other| !other.contains_key(&(row.clone(), field.clone())))
+                    && !authorized_absence(owner, row, field, receipt)
+                { return Err(mismatch.into()); }
+            }
+        }
+        for (owner, children) in other.children {
+            let current = frame.children.entry(owner.clone()).or_default();
+            for ((row, field), other) in children {
+                match current.entry((row.clone(), field.clone())) {
+                    std::collections::btree_map::Entry::Occupied(entry) if entry.get().same_receipt(&other) => {},
+                    std::collections::btree_map::Entry::Vacant(entry) if authorized_absence(&owner, &row, &field, &other) => {
+                        entry.insert(other);
+                    }
+                    _ => return Err(mismatch.into()),
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -648,13 +696,16 @@ pub(super) fn install_indexed_owner<'ctx>(
             return Err("indexed replacement lost its checked predecessor".into());
         }
         if selected {
+            let initially_absent = frame.plan.initially_absent_children.contains(&planned_key);
             let reservation = match frame.branch_child_slots.entry(planned_key) {
                 std::collections::btree_map::Entry::Vacant(entry) => {
                     let slot = ProjectedPairSlot::reserve(context, state, state.target_layout, &install.element)?;
                     let flag = if tracked {
                         Some(entry_alloca(state, context.bool_type().into(), "indexed_child_present")?)
                     } else { None };
-                    entry.insert(BranchChildSlot { slot, flag })
+                    let reserved = BranchChildSlot { slot, flag };
+                    if initially_absent && flag.is_some() { reserved.initialize_empty(context, state)?; }
+                    entry.insert(reserved)
                 }
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             };

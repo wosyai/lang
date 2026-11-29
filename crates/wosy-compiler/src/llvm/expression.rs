@@ -3419,7 +3419,7 @@ fn emit_project_unit_if<'ctx, 'module>(
         .builder
         .build_unconditional_branch(merge)
         .map_err(builder_error)?;
-    super::projected_owner::join_arms(state, incoming_projected)?;
+    super::projected_owner::join_arms(state, expression, incoming_projected)?;
     state.builder.position_at_end(merge);
     aggregate_transfer::finish_conditional_receipts(context, state, expression, then_end, bypass)?;
     aggregate_transfer::finish_literal_array_unit(state, enrolled)?;
@@ -3489,7 +3489,7 @@ where
     state.return_owner_flags = incoming_owners.clone();
     super::projected_owner::enter_other_arm(state, incoming_projected);
     let else_value = emit(state, else_branch)?;
-    super::projected_owner::join_arms(state, then_projected)?;
+    super::projected_owner::join_arms(state, expression, then_projected)?;
     let else_owners = state.return_owner_flags.clone();
     state
         .builder

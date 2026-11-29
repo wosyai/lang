@@ -168,6 +168,8 @@ pub(crate) struct ClosedProjectedOwner {
     pub(crate) bindings: HashMap<(usize, usize, usize), Vec<EmittableProjectedBindingEvent>>,
     pub(crate) conditional_children: BTreeMap<IndexedChildKey, IndexedChildPresence>,
     pub(crate) branch_children: BTreeMap<IndexedChildKey, IndexedChildPresence>,
+    pub(crate) initially_absent_children: BTreeSet<IndexedChildKey>,
+    pub(crate) absent_child_joins: HashMap<usize, BTreeSet<IndexedChildKey>>,
     pub(crate) indexed_release_points: BTreeSet<CfgPointId>,
     pub(crate) indexed_releases: HashMap<usize, EmittableIndexedOwnerRelease>,
     pub(crate) indexed_borrows: HashMap<usize, EmittableIndexedOwnerBorrow>,
@@ -779,8 +781,24 @@ impl<'a> ProjectedExtents<'a> {
         if returning.as_ref().is_some_and(|output| !transfers.contains(&output.moved)) { return None; }
         roots.sort_unstable();
         let transitions = self.closed_lineage(roots, &neutral, &mut crossed_births, &mut crossed_detaches)?;
-        let (retirements, indexed_replacements, detached_releases, vacant_releases, conditional_children, branch_children) =
+        let (retirements, indexed_replacements, detached_releases, vacant_releases, conditional_children, branch_children, absent_join_points) =
             self.verify_closed_owner_flow(&transitions, exit, &releases, &indexed_plain_releases, &borrows, &indexed_loans, (&index_release_at, &indexed_releases), returning.as_ref())?;
+        // Hold each absence grant against the exact authored conditional,
+        // not against another join involving the same lexical child.
+        let mut absent_child_joins = HashMap::new();
+        let mut initially_absent_children = BTreeSet::new();
+        if !absent_join_points.is_empty() {
+            let mut occurrences = BTreeMap::new();
+            for (&expression, &point) in &self.facts.evaluations {
+                if absent_join_points.contains_key(&point) && occurrences.insert(point, expression).is_some() {
+                    return None;
+                }
+            }
+            for (point, keys) in absent_join_points {
+                initially_absent_children.extend(keys.iter().cloned());
+                absent_child_joins.insert(occurrences.get(&point)?.0, keys);
+            }
+        }
         for (&point, receipt) in &self.facts.indexed_owner_installs {
             indexed_installs.get_mut(&receipt.receiver.0)?.previous = *indexed_replacements.get(&point)?;
         }
@@ -933,7 +951,7 @@ impl<'a> ProjectedExtents<'a> {
                 _ => {}
             }
         }
-        Some(ClosedProjectedOwner { bindings, indexed_installs, indexed_releases, conditional_children, branch_children,
+        Some(ClosedProjectedOwner { bindings, indexed_installs, indexed_releases, conditional_children, branch_children, initially_absent_children, absent_child_joins,
             indexed_release_points: index_release_at.into_keys().collect(), indexed_borrows: indexed_loans.borrows,
             indexed_accesses: indexed_loans.reads, replacements, accesses, borrows,
             elements: lanes.clone(), releases, returning, recover_standard_origin, indexed_plain_releases, detached_releases, vacant_releases })
@@ -949,7 +967,7 @@ impl<'a> ProjectedExtents<'a> {
         returning: Option<&'b EmittableProjectedReturn>,
     ) -> Option<(BTreeMap<CfgPointId, bool>, BTreeMap<CfgPointId, IndexedChildPresence>, BTreeMap<ProjectedFieldLane, ReferenceBindingId>,
         BTreeSet<ProjectedFieldLane>, BTreeMap<IndexedChildKey, IndexedChildPresence>,
-        BTreeMap<IndexedChildKey, IndexedChildPresence>)> {
+        BTreeMap<IndexedChildKey, IndexedChildPresence>, BTreeMap<CfgPointId, BTreeSet<IndexedChildKey>>)> {
         use CfgPointKind as K;
         use ProjectedOwnerTransition as T;
         type Owner<'a> = (&'a ReferenceBindingId, Option<&'a ScalarStructFieldId>);
@@ -979,6 +997,7 @@ impl<'a> ProjectedExtents<'a> {
         let mut indexed_replacements = BTreeMap::new();
         let mut conditional_children = BTreeMap::new();
         let mut branch_children = BTreeMap::new();
+        let mut absent_join_points = BTreeMap::<CfgPointId, BTreeSet<IndexedChildKey>>::new();
         let mut detached_releases = BTreeMap::new();
         let mut vacant_releases = BTreeSet::new();
         for transition in transitions.values().flatten() {
@@ -1211,28 +1230,47 @@ impl<'a> ProjectedExtents<'a> {
                 flow.indexed_loans.retain(|issue| indexed_loans.region[issue].contains(&successor));
                 match entry {
                     Some(existing) => {
-                        // The descriptor inventory must be identical.
-                        // Both predecessors may initialize the same key,
-                        // but only the live/released state may disagree.
                         let incoming_children = std::mem::take(&mut flow.children);
-                        let existing_children = std::mem::take(&mut existing.children);
-                        if existing != &flow || existing_children.len() != incoming_children.len() {
-                            return None;
-                        }
-                        let mut combined = existing_children;
-                        for (owner, incoming_fields) in incoming_children {
-                            let current = combined.get_mut(owner)?;
-                            if current.len() != incoming_fields.len() { return None; }
-                            for (field, incoming_rows) in incoming_fields {
-                                let rows = current.get_mut(field)?;
-                                if rows.len() != incoming_rows.len() { return None; }
-                                for (row, incoming_presence) in incoming_rows {
-                                    let prior = rows.get_mut(row)?;
-                                    let joined = prior.join(incoming_presence);
-                                    if joined == IndexedChildPresence::Conditional {
-                                        conditional_children.insert((owner.clone(), row.clone(), field.clone()), joined);
+                        let mut combined = std::mem::take(&mut existing.children);
+                        if existing != &flow { return None; }
+                        for (&owner, fields) in &mut combined {
+                            for (&field, rows) in fields {
+                                for (&row, prior) in rows {
+                                    let incoming = incoming_children.get(owner)
+                                        .and_then(|fields| fields.get(field)).and_then(|rows| rows.get(row)).copied();
+                                    if incoming != Some(*prior) {
+                                        let key = (owner.clone(), row.clone(), field.clone());
+                                        if incoming.is_none() {
+                                            if !branch_children.contains_key(&key) || !matches!(
+                                                self.cfg.points.get(successor.0)?.kind,
+                                                K::Join | K::ConditionalOutput { .. }) { return None; }
+                                            absent_join_points.entry(successor).or_default().insert(key.clone());
+                                        }
+                                        *prior = prior.join(incoming.unwrap_or(IndexedChildPresence::Released));
+                                        if *prior == IndexedChildPresence::Conditional {
+                                            conditional_children.insert(key, *prior);
+                                        }
                                     }
-                                    *prior = joined;
+                                }
+                            }
+                        }
+                        for (owner, fields) in incoming_children {
+                            let current = combined.entry(owner).or_default();
+                            for (field, rows) in fields {
+                                let combined_rows = current.entry(field).or_default();
+                                for (row, presence) in rows {
+                                    if let std::collections::btree_map::Entry::Vacant(entry) = combined_rows.entry(row) {
+                                        let key = (owner.clone(), row.clone(), field.clone());
+                                        if !branch_children.contains_key(&key) || !matches!(
+                                            self.cfg.points.get(successor.0)?.kind,
+                                            K::Join | K::ConditionalOutput { .. }) { return None; }
+                                        absent_join_points.entry(successor).or_default().insert(key.clone());
+                                        let joined = presence.join(IndexedChildPresence::Released);
+                                        if joined == IndexedChildPresence::Conditional {
+                                            conditional_children.insert(key, joined);
+                                        }
+                                        entry.insert(joined);
+                                    }
                                 }
                             }
                         }
@@ -1242,7 +1280,7 @@ impl<'a> ProjectedExtents<'a> {
                 }
             }
         }
-        Some((retirements, indexed_replacements, detached_releases, vacant_releases, conditional_children, branch_children))
+        Some((retirements, indexed_replacements, detached_releases, vacant_releases, conditional_children, branch_children, absent_join_points))
     }
 
     // Keep joins as predecessor edges, not a merged count or a copied

@@ -23097,8 +23097,10 @@ run(true,3,5,7,9,6);
             Err(failure) => failure.into_ordered_diagnostics(),
         };
         assert!(diagnostics.iter().any(|error| error.code == "B0003"), "{diagnostics:?}");
-        for (candidate, stores, suffix) in [(text, 3, "paired-child-branch"),
-            (declared_in_arms.as_str(), 2, "initial-child-branches")] {
+        let optional = absent_predecessor.replace("*(u64[]) selected = &rows[0].child;\n    (*selected)[index]", "index");
+        for (candidate, stores, suffix, flag) in [(text, 3, "paired-child-branch", false),
+            (declared_in_arms.as_str(), 2, "initial-child-branches", false),
+            (optional.as_str(), 2, "optional-child-arm", true)] {
             let prepared = prepare(candidate).unwrap_or_else(|failure| panic!("{:?}", failure.into_ordered_diagnostics()));
             let build = analyze_scalar_build(&prepared);
             assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
@@ -23107,7 +23109,7 @@ run(true,3,5,7,9,6);
             let caller = self_tail_test_body(&ir, "i64", &run);
             assert_eq!(caller.matches("alloca { ptr, i64 }").count(), 1, "{caller}");
             assert_eq!(caller.matches("store { ptr, i64 }").count(), stores, "{caller}");
-            assert!(!caller.contains("indexed_child_present"), "{caller}");
+            assert_eq!(caller.contains("indexed_child_present"), flag, "{caller}");
             if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
                 let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
                 let adapter = format!(r#"
