@@ -23679,10 +23679,25 @@ run(3,5,7,4);
             "generic T; unit(*!(u64[]),u64,u64) _leaf = fn(view,index,value) { (*view)[index] = value; }; u64(u64,u64,u64,u64) run")
             .replace("    *(u64[]) received",
                 "    _leaf<u8>(&!upper[0].lower[0].lower[0].payload, index, 77); *(u64[]) received");
+        let free_leaf = nested_read.replace("(*received)[index]",
+            "u64 found = (*received)[index]; unsafe { core.free(&upper[0].lower[0].lower[0].payload); }; found");
+        let free_tree = nested_read.replace("(*received)[index]",
+            "u64 found = (*received)[index]; unsafe { core.free(&upper); }; found");
+        let free_active = nested_read.replace("(*received)[index]", "unsafe { core.free(&upper); }; (*received)[index]");
+        let free_twice = free_leaf.replace("core.free(&upper[0].lower[0].lower[0].payload);",
+            "core.free(&upper[0].lower[0].lower[0].payload); core.free(&upper[0].lower[0].lower[0].payload);");
+        for rejected in [free_active, free_twice] {
+            let diagnostics = match prepare(&rejected) {
+                Ok(prepared) => analyze_scalar_build(&prepared).diagnostics().to_vec(),
+                Err(failure) => failure.into_ordered_diagnostics(),
+            };
+            assert!(diagnostics.iter().any(|error| error.code == "B0003"), "{diagnostics:?}");
+        }
         for (program, fixture, allocations) in [(text, "indexed-storage-tree", 4),
             (conditional.as_str(), "indexed-storage-tree-joined", 4), (deep.as_str(), "indexed-storage-tree-deep", 42),
             (nested_read.as_str(), "indexed-storage-tree-read", 4),
-            (through_generic.as_str(), "indexed-storage-tree-generic", 4)] {
+            (through_generic.as_str(), "indexed-storage-tree-generic", 4),
+            (free_leaf.as_str(), "indexed-storage-tree-free-leaf", 4), (free_tree.as_str(), "indexed-storage-tree-free-root", 4)] {
             let prepared = prepare(program).unwrap_or_else(|failure| panic!("{:?}", failure.into_ordered_diagnostics()));
             let build = analyze_scalar_build(&prepared);
             assert!(build.diagnostics().is_empty(), "{fixture}: {:?}", build.diagnostics());

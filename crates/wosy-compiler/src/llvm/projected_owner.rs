@@ -878,27 +878,20 @@ pub(super) fn release_indexed_child<'ctx>(
     let ScalarExpression::Call { arguments, span, .. } = expression else {
         return Err("indexed child release lost its exact core invocation".into());
     };
-    let [address @ ScalarExpression::CheckedAddress {
-        place: place @ crate::ScalarPlace::Field { base, field: ScalarFieldReference::Resolved(field), .. },
-        mutability, ..
-    }] = arguments.as_slice() else { return Err("indexed child release lost its exact checked field".into()); };
-    let crate::ScalarPlace::Index { base, index, .. } = base.as_ref()
-        else { return Err("indexed child release lost its exact row".into()); };
+    let [address @ ScalarExpression::CheckedAddress { place, mutability, .. }] = arguments.as_slice()
+        else { return Err("indexed child release lost its exact checked field".into()); };
+    let projection = release.projection();
     if !matches!(nodes.target(expression)?, crate::scalar::ResolvedCallTarget::Core(CoreOperationId::Free))
         || !matches!(state.invalidations.get(&(span.start, span.end)),
             Some((CoreOperationId::Free, candidates, crate::scalar::InvalidationInputs::Free)) if candidates.len() == 1)
         || nodes.expression_ordinal(address) != Some(release.address)
-        || nodes.place_ordinal(place) != Some(release.place)
-        || *field != release.field || *mutability != release.mode
-        || nodes.expression_ordinal(index) != Some(release.selector)
-        || !matches_indexed_row(nodes, index, &release.row)
-        || !matches!(nodes.named_place_root(base), Some(crate::scalar::control::NamedPlaceRootIdentity::Lexical(owner))
-            if owner == &release.owner)
+        || *mutability != release.mode || !matches_borrow_path(nodes, place, &projection)
     { return Err("indexed child release does not match its checked occurrence".into()); }
     let mut frame = state.projected_owner.take().expect("prepared indexed child release");
     if !frame.indexed_releases.insert(ordinal) { return Err("duplicate indexed child release".into()); }
+    let root = borrow_parent(&frame, state.target_layout, &projection)?.clone();
     let key = (release.row, release.field);
-    let children = frame.children.get_mut(indexed_root(&frame.plan, &release.owner)).ok_or("indexed child lacks its owning array")?;
+    let children = frame.children.get_mut(&root).ok_or("indexed child lacks its owning array")?;
     let child = children.get(&key).ok_or("indexed child release lacks an active backing")?.clone();
     let pair = child.current(context, state)?;
     if !pair.matches(state.target_layout, &release.element) {
@@ -936,9 +929,9 @@ fn matches_borrow_path(
         if owner == &borrow.owner)
 }
 
-fn borrow_child<'ctx>(
-    frame: &ProjectedOwnerEmitter<'ctx>, layout: ScalarTargetLayout, borrow: &EmittableIndexedOwnerBorrow,
-) -> Result<IndexedChild<'ctx>, String> {
+fn borrow_parent<'a, 'ctx>(
+    frame: &'a ProjectedOwnerEmitter<'ctx>, layout: ScalarTargetLayout, borrow: &'a EmittableIndexedOwnerBorrow,
+) -> Result<&'a ReferenceBindingId, String> {
     let mut root = indexed_root(&frame.plan, &borrow.owner);
     for step in &borrow.prefix {
         let child = frame.children.get(root).and_then(|children| children.get(&(step.row.clone(), step.field.clone())))
@@ -951,6 +944,13 @@ fn borrow_child<'ctx>(
         if !valid { return Err("indexed child borrow changed an enclosing address domain".into()); }
         root = child.subtree.as_ref().ok_or("indexed child borrow lost its checked descendants")?;
     }
+    Ok(root)
+}
+
+fn borrow_child<'ctx>(
+    frame: &ProjectedOwnerEmitter<'ctx>, layout: ScalarTargetLayout, borrow: &EmittableIndexedOwnerBorrow,
+) -> Result<IndexedChild<'ctx>, String> {
+    let root = borrow_parent(frame, layout, borrow)?;
     frame.children.get(root).and_then(|children| children.get(&(borrow.row.clone(), borrow.field.clone())))
         .cloned().ok_or_else(|| "indexed child borrow lacks its live backing".into())
 }

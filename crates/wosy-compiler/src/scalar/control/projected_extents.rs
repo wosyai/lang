@@ -104,6 +104,7 @@ pub(crate) struct EmittableProjectedReturn {
 #[derive(Clone, Debug)]
 pub(crate) struct EmittableIndexedOwnerRelease {
     pub(crate) owner: ReferenceBindingId,
+    pub(crate) prefix: Vec<super::IndexedOwnerProjection>,
     pub(crate) field: ScalarStructFieldId,
     pub(crate) element: ScalarType,
     pub(crate) row: IndexedOwnerRow,
@@ -111,6 +112,16 @@ pub(crate) struct EmittableIndexedOwnerRelease {
     pub(crate) place: usize,
     pub(crate) selector: usize,
     pub(crate) mode: crate::scalar::ScalarReferenceMutability,
+}
+
+impl EmittableIndexedOwnerRelease {
+    pub(crate) fn projection(&self) -> EmittableIndexedOwnerBorrow {
+        EmittableIndexedOwnerBorrow {
+            owner: self.owner.clone(), prefix: self.prefix.clone(), field: self.field.clone(),
+            element: self.element.clone(), row: self.row.clone(), address: self.address,
+            place: self.place, selector: self.selector, mode: self.mode,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -833,7 +844,6 @@ impl<'a> ProjectedExtents<'a> {
         for (&invocation, event) in &self.facts.indexed_owner_releases {
             let issued = self.cfg.points.get(event.address.0)?;
             let receipt = self.facts.indexed_owner_borrows.get(&event.address)?;
-            if !receipt.prefix.is_empty() { return None; }
             let K::Borrow { place, loan } = &issued.kind else { return None; };
             let retirement = self.cfg.points.get(event.release.0)?;
             let K::Release { target: crate::scalar::ReleaseTarget::Checked { address_point, candidates, .. } } =
@@ -849,7 +859,7 @@ impl<'a> ProjectedExtents<'a> {
                 || !typed_effects.insert(event.release) || !typed_effects.insert(invocation)
                 || index_release_at.insert(event.release, event.call.0).is_some()
                 || indexed_releases.insert(event.call.0, EmittableIndexedOwnerRelease {
-                    owner: receipt.owner.clone(), field: receipt.field.clone(), element: receipt.element.clone(),
+                    owner: receipt.owner.clone(), prefix: receipt.prefix.clone(), field: receipt.field.clone(), element: receipt.element.clone(),
                     row: receipt.row.clone(), address: receipt.address.0, place: receipt.issuance.0,
                     selector: receipt.selector.0, mode: receipt.mode,
                 }).is_some()
@@ -1284,6 +1294,7 @@ impl<'a> ProjectedExtents<'a> {
         let mut vacant_releases = BTreeSet::new();
         let mut explicit_roots = BTreeSet::new();
         let mut conditional_root_releases = BTreeSet::new();
+        let mut nested_root_releases = BTreeSet::new();
         for (&assignment, transition) in transitions.iter().flat_map(|(point, events)| events.iter().map(move |event| (point, event))) {
             let (from, key, transfer, detached) = match transition {
                 T::Construction { .. } | T::Standard { .. } => continue,
@@ -1489,8 +1500,8 @@ impl<'a> ProjectedExtents<'a> {
                 let release = root_releases.1.get_mut(&call)?;
                 let owner = indexed_plain_releases.get_key_value(&release.owner)?.0;
                 let root = root_of(&live.aliases, owner);
-                if live.nested.contains_key(root)
-                    || !live.pending.is_empty() || !live.owners.remove(&(owner, None))
+                if live.nested.contains_key(root) { nested_root_releases.insert(root.clone()); }
+                if !live.pending.is_empty() || !live.owners.remove(&(owner, None))
                     || !live.root_retired.insert(owner) || live.loans.contains_key(&(owner, None))
                     || live.indexed_loans.iter().any(|issue|
                         root_of(&live.aliases, &indexed_loans.borrows[&indexed_loans.issuances[issue]].owner) == root)
@@ -1506,16 +1517,23 @@ impl<'a> ProjectedExtents<'a> {
             }
             if let Some(&call) = indexed_releases.0.get(&point.id) {
                 let release = indexed_releases.1.get(&call)?;
-                let root = root_of(&live.aliases, &release.owner);
+                let mut root = root_of(&live.aliases, &release.owner);
+                for step in &release.prefix {
+                    if live.children.get(root)?.get(&step.field)?.get(&step.row) != Some(&IndexedChildPresence::Live) {
+                        return None;
+                    }
+                    root = *live.nested.get(root)?.get(&(&step.row, &step.field))?;
+                }
                 if live.nested.get(root).is_some_and(|nested| nested.contains_key(&(&release.row, &release.field))) {
                     return None;
                 }
+                let released = release.projection();
                 let presence = live.children.get_mut(root)?
                     .get_mut(&release.field)?.get_mut(&release.row)?;
                 if !live.pending.is_empty() || !live.owners.contains(&(&release.owner, None))
                     || live.indexed_loans.iter().any(|issue| {
                         let active = &indexed_loans.borrows[&indexed_loans.issuances[issue]];
-                        active.touches_child(&release.owner, &release.row, &release.field)
+                        active.overlaps(&released)
                     })
                     || *presence != IndexedChildPresence::Live
                 { return None; }
@@ -1649,7 +1667,9 @@ impl<'a> ProjectedExtents<'a> {
                         let root = root_of(&live.aliases, owner);
                         if live.root_retired.remove(owner) {
                             explicit_roots.insert(owner.clone());
-                            live.children.remove(root)?;
+                            for (root, rows) in drain(root, &mut live.children, &mut live.nested, &mut live.nested_owners)? {
+                                retirement(root, rows);
+                            }
                             continue;
                         }
                         if !live.owners.remove(&(owner, None)) && !live.maybe_root_retired.remove(owner) { return None; }
@@ -1773,6 +1793,7 @@ impl<'a> ProjectedExtents<'a> {
                 }
             }
         }
+        if !nested_root_releases.is_disjoint(&conditional_root_releases) { return None; }
         Some((retirements, indexed_replacements, detached_releases, vacant_releases, conditional_children, branch_children, absent_join_points, explicit_roots, conditional_root_releases))
     }
 
