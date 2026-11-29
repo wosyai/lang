@@ -1,0 +1,185 @@
+diff --git a/crates/wosy-project/src/packages/init_windows.rs b/crates/wosy-project/src/packages/init_windows.rs
+index 3ce1e7b62f5776f0d0458c78a9327c34efaa65ca..f91c7beab90ac2616a57844b7b907b04f219158d 100644
+--- a/crates/wosy-project/src/packages/init_windows.rs
++++ b/crates/wosy-project/src/packages/init_windows.rs
+@@ -18,10 +18,86 @@ use windows_sys::{
+ // destination with read/write sharing only (MS-FSA product note 185). Keep an
+ // anchored, non-replaceable working directory handle, but do not ask for
+ // DELETE on it until all renames are over.
++// Compare security state, not the layout of a self-relative descriptor
++// returned by GetSecurityInfo. Offset fields and bytes outside declared
++// SID/ACE records are serialization, not access-control entries.
++#[derive(Debug, PartialEq, Eq)]
++struct InitSecurity {
++    revision: u8,
++    resource_manager: u8,
++    control: u16,
++    owner: Vec<u8>,
++    group: Vec<u8>,
++    dacl: Option<(u8, Vec<Vec<u8>>)>,
++}
++
++impl InitSecurity {
++    fn read(file: &File) -> io::Result<Self> { Self::parse(&security(file)?) }
++
++    fn parse(bytes: &[u8]) -> io::Result<Self> {
++        fn invalid() -> io::Error { io::Error::new(io::ErrorKind::InvalidData, "invalid self-relative init security descriptor") }
++        fn le16(bytes: &[u8], at: usize) -> io::Result<u16> {
++            Ok(u16::from_le_bytes(bytes.get(at..at + 2).ok_or_else(invalid)?.try_into().unwrap()))
++        }
++        fn offset(bytes: &[u8], at: usize) -> io::Result<usize> {
++            let value = u32::from_le_bytes(bytes.get(at..at + 4).ok_or_else(invalid)?.try_into().unwrap()) as usize;
++            if value != 0 && (value < 20 || value % 4 != 0 || value >= bytes.len()) { return Err(invalid()); }
++            Ok(value)
++        }
++        fn sid(bytes: &[u8], at: usize) -> io::Result<Vec<u8>> {
++            if at == 0 { return Ok(Vec::new()); }
++            let tail = bytes.get(at..).ok_or_else(invalid)?;
++            if tail.first() != Some(&1) { return Err(invalid()); }
++            let count = *tail.get(1).ok_or_else(invalid)? as usize;
++            if count > 15 { return Err(invalid()); }
++            Ok(tail.get(..8 + count * 4).ok_or_else(invalid)?.to_vec())
++        }
++
++        let header = bytes.get(..20).ok_or_else(invalid)?;
++        let control = le16(header, 2)?;
++        // This query never requests SACLs. Unexpected SACL offsets fail closed.
++        if header[0] != 1 || control & 0x8000 == 0 || offset(bytes, 12)? != 0 { return Err(invalid()); }
++        let dacl_offset = offset(bytes, 16)?;
++        let dacl = if dacl_offset == 0 {
++            // DACL absent and a present-but-null DACL are distinct in control.
++            None
++        } else {
++            if control & 4 == 0 { return Err(invalid()); }
++            let tail = bytes.get(dacl_offset..).ok_or_else(invalid)?;
++            let acl = tail.get(..le16(tail, 2)? as usize).ok_or_else(invalid)?;
++            if acl.len() < 8 || !matches!(acl[0], 2 | 4) { return Err(invalid()); }
++            let count = le16(acl, 4)? as usize;
++            if count > (acl.len() - 8) / 4 { return Err(invalid()); }
++            let mut at = 8;
++            let mut aces = Vec::with_capacity(count);
++            for _ in 0..count {
++                let size = le16(acl, at + 2)? as usize;
++                if size < 4 || size % 4 != 0 { return Err(invalid()); }
++                aces.push(acl.get(at..at + size).ok_or_else(invalid)?.to_vec());
++                at += size;
++            }
++            Some((acl[0], aces))
++        };
++        Ok(Self { revision: header[0], resource_manager: header[1], control,
++            owner: sid(bytes, offset(bytes, 4)?)?,
++            group: sid(bytes, offset(bytes, 8)?)?, dacl })
++    }
++
++    fn require_same(&self, other: &Self) -> io::Result<()> {
++        if self == other { return Ok(()); }
++        let summary = |value: &Self| value.dacl.as_ref().map(|(revision, aces)| (*revision, aces.len()));
++        Err(io::Error::other(format!(
++            "init ACL changed: descriptor revision {}->{}, rm equal {}, control {:#06x}->{:#06x}, owner equal {}, group equal {}, DACL {:?}->{:?}, ordered ACEs equal {}",
++            self.revision, other.revision, self.resource_manager == other.resource_manager,
++            self.control, other.control, self.owner == other.owner, self.group == other.group,
++            summary(self), summary(other), self.dacl == other.dacl)))
++    }
++}
++
+ struct InitStage {
+     guard: File,
+     identity: Vec<u8>,
+-    acl: Vec<u8>,
++    acl: InitSecurity,
+ }
+ 
+ impl InitStage {
+@@ -32,7 +108,7 @@ impl InitStage {
+         let guard = child_with_security(root, label, GENERIC_READ | READ_CONTROL | FILE_TRAVERSE
+             | FILE_ADD_SUBDIRECTORY | FILE_ADD_FILE | FILE_READ_ATTRIBUTES,
+             Self::SHARE, FILE_CREATE, FILE_DIRECTORY_FILE, Some(&descriptor))?;
+-        Ok(Self { identity: Self::directory_id(&guard)?, acl: security(&guard)?, guard })
++        Ok(Self { identity: Self::directory_id(&guard)?, acl: InitSecurity::read(&guard)?, guard })
+     }
+ 
+     fn directory_id(file: &File) -> io::Result<Vec<u8>> {
+@@ -49,9 +125,10 @@ impl InitStage {
+         drop(guard);
+         let cleanup = child(root, label, GENERIC_READ | READ_CONTROL | DELETE,
+             0, FILE_OPEN, FILE_DIRECTORY_FILE)?;
+-        if Self::directory_id(&cleanup)? != identity || security(&cleanup)? != acl {
++        if Self::directory_id(&cleanup)? != identity {
+             return Err(io::Error::other("init stage identity or ACL changed; preserved"));
+         }
++        acl.require_same(&InitSecurity::read(&cleanup)?)?;
+         remove_owned(&cleanup) // empty-only, evaluated by the OS
+     }
+ }
+@@ -82,12 +159,11 @@ impl Entry {
+             .map_err(|error| format!("cannot create inherited {name}: {error}"))?;
+         let stage_empty = || -> io::Result<()> {
+             let step = |label, error| io::Error::other(format!("{label}: {error}"));
+-            let inherited = security(&file).map_err(|error| step("ACL before rename", error))?;
++            let inherited = InitSecurity::read(&file).map_err(|error| step("ACL before rename", error))?;
+             rename_owned_no_replace(&file, stage, name)
+                 .map_err(|error| step("handle-relative no-replace rename", error))?;
+-            if security(&file).map_err(|error| step("ACL after rename", error))? != inherited {
+-                return Err(io::Error::other("staged entry did not retain the destination ACL"));
+-            }
++            let observed = InitSecurity::read(&file).map_err(|error| step("ACL after rename", error))?;
++            inherited.require_same(&observed).map_err(|error| step("stage inheritance check", error))?;
+             Ok(())
+         };
+         if let Err(cause) = stage_empty() {
+@@ -243,6 +319,37 @@ mod tests {
+         assert!(ROOT_ENTRIES[..ROOT_ENTRIES.len()-1].iter().all(|name| !scratch.path().join(name).exists()));
+     }
+ 
++    #[test]
++    fn init_security_compares_contract_not_descriptor_layout_windows() {
++        fn descriptor(sid_at: usize, acl_at: usize, slack: usize) -> Vec<u8> {
++            let mut bytes = vec![0; acl_at + 16 + slack];
++            bytes[0] = 1;
++            bytes[2..4].copy_from_slice(&0x8404u16.to_le_bytes());
++            bytes[4..8].copy_from_slice(&(sid_at as u32).to_le_bytes());
++            bytes[16..20].copy_from_slice(&(acl_at as u32).to_le_bytes());
++            bytes[sid_at] = 1;
++            bytes[sid_at + 7] = 5;
++            bytes[acl_at] = 2;
++            bytes[acl_at+2..acl_at+4].copy_from_slice(&((16+slack) as u16).to_le_bytes());
++            bytes[acl_at+4] = 1;
++            bytes[acl_at+10] = 8;
++            bytes[acl_at+12] = 0xef;
++            bytes
++        }
++        let baseline = InitSecurity::parse(&descriptor(20, 28, 0)).unwrap();
++        let mut moved = descriptor(24, 40, 8);
++        moved[60] = 0x5a; // unused ACL space
++        assert!(baseline.require_same(&InitSecurity::parse(&moved).unwrap()).is_ok());
++        moved[52] ^= 1; // declared ACE data
++        assert!(baseline.require_same(&InitSecurity::parse(&moved).unwrap()).is_err());
++        moved[52] ^= 1;
++        moved[3] ^= 0x10; // DACL protection control bit
++        assert!(baseline.require_same(&InitSecurity::parse(&moved).unwrap()).is_err());
++        moved[3] ^= 0x10;
++        moved[50] = 1; // invalid ACE byte extent
++        assert!(InitSecurity::parse(&moved).is_err());
++    }
++
+     // Compare old/new target handles on the native OS. A newer kernel may
+     // accept legacy; it must never overwrite, and the new case must pass.
+     #[test]
+@@ -266,7 +373,7 @@ mod tests {
+         legacy.remove_empty().unwrap();
+ 
+         let stage = InitStage::create(&held, "qualified").unwrap();
+-        let known_acl = stage.acl.clone();
++        let known_acl = InitSecurity::read(stage.file()).unwrap();
+         let known_id = stage.identity.clone();
+         let denied = child(&held, "qualified", DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+             FILE_OPEN, FILE_DIRECTORY_FILE).unwrap_err();
+@@ -281,7 +388,7 @@ mod tests {
+         assert_eq!(InitStage::directory_id(&incumbent).unwrap(), incumbent_id);
+         assert_eq!(InitStage::directory_id(&source).unwrap(), source_id);
+         assert_eq!(InitStage::directory_id(stage.file()).unwrap(), known_id);
+-        assert_eq!(security(stage.file()).unwrap(), known_acl);
++        assert_eq!(InitSecurity::read(stage.file()).unwrap(), known_acl);
+         rename_owned_no_replace(&source, &held, "published").unwrap();
+         rename_owned_no_replace(&source, stage.file(), "src").unwrap();
+         assert!(!scratch.path().join("published").exists());

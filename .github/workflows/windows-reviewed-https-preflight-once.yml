@@ -27,9 +27,10 @@ jobs:
           $sealed = Join-Path $env:GITHUB_WORKSPACE 'qualification/.github/windows-native-qa'
           $source = Join-Path $env:GITHUB_WORKSPACE 'exact-source'
           $records = @{
-            'qualify.ps1' = '7334fff451d9749c617bfaf8047e1c46d1833094701161a35166c1b4de05d9df'
+            'qualify.ps1' = '232e4ef78d8f6878df73a047985323f7fe2b746c77d6b03f07ed721cd0db0a81'
             'private-source.patch' = '2f026dcf13b1d86c87d086511af6dc2e35b1249547505f07deb69deb78322cb4'
             'init-stage.patch' = 'e2b7163a815e5133ab967e86440647fb4db9144564f7cc0cac6e35e8607401c4'
+            'init-security.patch' = '3af1b31deca0de21b4097b59454cfe781a1dfdf513e998ea3f0b5c77464ec13f'
             'private-qualification.ps1' = '71e6cab1db30d214333198839537aea2e39a3628536dd102f235ae2cafcac406'
           }
           foreach ($item in $records.GetEnumerator()) {
@@ -56,6 +57,12 @@ jobs:
           if ($LASTEXITCODE) { throw 'Exact init-stage patch did not apply' }
           $tree = & $git -C $source write-tree
           if ($LASTEXITCODE -or $tree -cne 'a30b3e355f80cb22decf19c8c3b04e3aba6aa9e3') { throw "Unexpected init qualification source tree: $tree" }
+          Write-Host "PASS exact init handle tree $tree"
+          $aclPatch = Join-Path $sealed 'init-security.patch'
+          & $git -C $source apply --index $aclPatch
+          if ($LASTEXITCODE) { throw 'Exact init security patch did not apply' }
+          $tree = & $git -C $source write-tree
+          if ($LASTEXITCODE -or $tree -cne '7504237aae14f5fac23113aabd3e3c3ab004b51d') { throw "Unexpected ACL qualification source tree: $tree" }
           Write-Host "PASS exact source tree $tree"
           # The fresh qualification runner has no sccache. Override only this process.
           $env:RUSTC_WRAPPER = ''
