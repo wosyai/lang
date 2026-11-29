@@ -190,12 +190,12 @@ try {
     if (!$env:WOSY_WINDOWS_QUALIFICATION_SOURCE -or !$env:WOSY_WINDOWS_QUALIFICATION_RECIPE) { throw 'Exact Wosy source and local runner paths required' }
     $source=(Resolve-Path -LiteralPath $env:WOSY_WINDOWS_QUALIFICATION_SOURCE).ProviderPath
     $recipe=(Resolve-Path -LiteralPath $env:WOSY_WINDOWS_QUALIFICATION_RECIPE).ProviderPath
-    $fixtureHash='e2046146710e6faca5f05506e595ba4e05ed1314414ce4770d4aac2bddedf79c'
+    $fixtureHash='f8b701e0a7e6afba33422088b7eb7b51629e3ca9aa23d81db01db2ac03adbbb4'
     if ((Get-FileHash -LiteralPath $recipe -Algorithm SHA256).Hash -ine $fixtureHash) { throw 'Wrong or altered exact native fixture' }
     $git=(Get-Command git.exe -CommandType Application | Select-Object -First 1).Source
     $ps51=Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe'
     $tree=Invoke-Stage VerifyTree $git @('rev-parse','HEAD^{tree}') 15 -WorkingDirectory $source
-    if ($tree -cne 'f7800505a54451fd3c48aebf08c9b390c1daeaf7') { throw 'Wrong frozen private CLI source tree' }
+    if ($tree -cne '5d29ba22958bfee8466f77c2fcb7f0169a560ba9') { throw 'Wrong frozen private CLI source tree' }
     $previous=@{}
     foreach($key in @('PATH','LLVM_SYS_181_PREFIX','CARGO_NET_OFFLINE','GIT_ALLOW_PROTOCOL','PSModulePath')) {
         $previous[$key]=[Environment]::GetEnvironmentVariable($key,'Process')

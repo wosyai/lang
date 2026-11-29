@@ -1,5 +1,5 @@
 diff --git a/crates/wosy-cli/Cargo.toml b/crates/wosy-cli/Cargo.toml
-index 2ca8e4f6bc9ff7c7ebad8dbfc5fe674256f0138d..623f67656c0400a5e59b8b5b113c65f97109bb10 100644
+index 2ca8e4f6..623f6765 100644
 --- a/crates/wosy-cli/Cargo.toml
 +++ b/crates/wosy-cli/Cargo.toml
 @@ -5,6 +5,7 @@ edition.workspace = true
@@ -11,7 +11,7 @@ index 2ca8e4f6bc9ff7c7ebad8dbfc5fe674256f0138d..623f67656c0400a5e59b8b5b113c65f9
  default = ["internal-checker"]
  internal-checker = ["wosy-compiler/internal-checker", "wosy-project/internal-checker", "dep:rustix", "dep:libc", "dep:toml_edit"]
 diff --git a/crates/wosy-project/Cargo.toml b/crates/wosy-project/Cargo.toml
-index e9303dfc2fae348d040f02754ec684a9dd7b8545..730c0f7a4d35a59ae2315dc9642a6c3b4f50fe8d 100644
+index e9303dfc..730c0f7a 100644
 --- a/crates/wosy-project/Cargo.toml
 +++ b/crates/wosy-project/Cargo.toml
 @@ -5,6 +5,7 @@ edition.workspace = true
@@ -23,7 +23,7 @@ index e9303dfc2fae348d040f02754ec684a9dd7b8545..730c0f7a4d35a59ae2315dc9642a6c3b
  
  [dependencies]
 diff --git a/crates/wosy-project/src/packages/anchored.rs b/crates/wosy-project/src/packages/anchored.rs
-index 212e6fbdb1ec820c7df21f4807a41d2e92415a04..ef61cd4d5251e52d6fc928c924a54bd7d7d8d620 100644
+index 212e6fbd..ef61cd4d 100644
 --- a/crates/wosy-project/src/packages/anchored.rs
 +++ b/crates/wosy-project/src/packages/anchored.rs
 @@ -81,6 +81,18 @@ impl GitDirectory {
@@ -46,7 +46,7 @@ index 212e6fbdb1ec820c7df21f4807a41d2e92415a04..ef61cd4d5251e52d6fc928c924a54bd7
          &self.identity
      }
 diff --git a/crates/wosy-project/src/packages/git_sync.rs b/crates/wosy-project/src/packages/git_sync.rs
-index 11ec534daad819d59da1482defc1b5fde533b75d..0d31a7196309c65ae64ed666921d06f25cf452ee 100644
+index 11ec534d..0d31a719 100644
 --- a/crates/wosy-project/src/packages/git_sync.rs
 +++ b/crates/wosy-project/src/packages/git_sync.rs
 @@ -347,13 +347,21 @@ impl Staging {
@@ -183,7 +183,7 @@ index 11ec534daad819d59da1482defc1b5fde533b75d..0d31a7196309c65ae64ed666921d06f2
              || name.chars().any(|c| c < ' ' || matches!(c, ':' | '/' | '\\' | '<' | '>' | '"' | '|' | '?' | '*')) {
              return Err(format!("invalid Windows Git file component {name:?}"));
 diff --git a/crates/wosy-project/src/packages/init.rs b/crates/wosy-project/src/packages/init.rs
-index 2528948cfa0de65657735a7572e11700ea19e72f..7fa98064cf6ae54043c6ab461db55f5338f8b2ef 100644
+index 2528948c..7fa98064 100644
 --- a/crates/wosy-project/src/packages/init.rs
 +++ b/crates/wosy-project/src/packages/init.rs
 @@ -2,7 +2,7 @@ use std::path::Path;
@@ -196,7 +196,7 @@ index 2528948cfa0de65657735a7572e11700ea19e72f..7fa98064cf6ae54043c6ab461db55f53
  #[cfg(any(windows, target_os = "macos"))]
  use super::valid_package_name;
 diff --git a/crates/wosy-project/src/packages/init_windows.rs b/crates/wosy-project/src/packages/init_windows.rs
-index ff687228efdce3900839944a05e6ac5b0124cfde..9a15e0cefdb41248ec66e591afa63cf3909ca80d 100644
+index ff687228..9a15e0ce 100644
 --- a/crates/wosy-project/src/packages/init_windows.rs
 +++ b/crates/wosy-project/src/packages/init_windows.rs
 @@ -1,7 +1,8 @@
@@ -1468,7 +1468,7 @@ index ff687228efdce3900839944a05e6ac5b0124cfde..9a15e0cefdb41248ec66e591afa63cf3
 +    }
 +}
 diff --git a/crates/wosy-project/src/packages/snapshot_windows.rs b/crates/wosy-project/src/packages/snapshot_windows.rs
-index 50ad43e21e487acce3c7aedcaacff631823fc9fd..6e6f0d5fe73a97779123c3c3d686be5989f56bdd 100644
+index 50ad43e2..6e6f0d5f 100644
 --- a/crates/wosy-project/src/packages/snapshot_windows.rs
 +++ b/crates/wosy-project/src/packages/snapshot_windows.rs
 @@ -198,6 +198,14 @@ fn replace(file: &File, directory: &File) -> io::Result<()> {
@@ -1496,7 +1496,7 @@ index 50ad43e21e487acce3c7aedcaacff631823fc9fd..6e6f0d5fe73a97779123c3c3d686be59
      };
      let encoded = name.encode_utf16();
 diff --git a/crates/wosy-project/src/packages/windows_native_git_backend.rs b/crates/wosy-project/src/packages/windows_native_git_backend.rs
-index f5f526d5bcf298602f7d8407c48bfd99b1165d6b..4d2c4ba532dacfedffb59afaee90d1b5852a4d3c 100644
+index f5f526d5..27cdb709 100644
 --- a/crates/wosy-project/src/packages/windows_native_git_backend.rs
 +++ b/crates/wosy-project/src/packages/windows_native_git_backend.rs
 @@ -1,6 +1,8 @@
@@ -1509,7 +1509,7 @@ index f5f526d5bcf298602f7d8407c48bfd99b1165d6b..4d2c4ba532dacfedffb59afaee90d1b5
  use crate::packages::git_sync::{Staging, installed_tree_matches, verify_installed_deps};
  use std::os::windows::ffi::OsStringExt;
  use windows_sys::{
-@@ -63,8 +65,67 @@ pub(in crate::packages) fn read_project(snapshot: &Snapshot, root: &Path) -> Res
+@@ -63,8 +65,71 @@ pub(in crate::packages) fn read_project(snapshot: &Snapshot, root: &Path) -> Res
      Ok(GitProject { root: root.to_owned(), directory, selected_deps })
  }
  
@@ -1557,7 +1557,11 @@ index f5f526d5bcf298602f7d8407c48bfd99b1165d6b..4d2c4ba532dacfedffb59afaee90d1b5
 +    let directory = GitDirectory::new_detached_windows(root.try_clone().map_err(git_error)?)?;
 +    let mut stack = vec![PathBuf::new()];
 +    while let Some(parent) = stack.pop() {
-+        let current = directory.directory(&parent)?.ok_or("held checkout directory disappeared")?;
++        let current = if parent.as_os_str().is_empty() {
++            directory.clone()
++        } else {
++            directory.directory(&parent)?.ok_or("held checkout directory disappeared")?
++        };
 +        for leaf in current.entries().map_err(git_error)? {
 +            let path = parent.join(leaf);
 +            let handle = directory.open(&path)?.ok_or("held checkout entry disappeared")?;
@@ -1578,7 +1582,7 @@ index f5f526d5bcf298602f7d8407c48bfd99b1165d6b..4d2c4ba532dacfedffb59afaee90d1b5
      files: Vec<File>,
      journal_owns: bool,
  }
-@@ -74,7 +135,7 @@ impl Drop for Draft {
+@@ -74,7 +139,7 @@ impl Drop for Draft {
          if self.journal_owns { return; }
          // Discard only handles this draft created; never inspect a sibling path.
          for file in &self.files { let _ = remove_owned(file); }
@@ -1587,7 +1591,7 @@ index f5f526d5bcf298602f7d8407c48bfd99b1165d6b..4d2c4ba532dacfedffb59afaee90d1b5
      }
  }
  
-@@ -133,9 +194,9 @@ impl<'a> Writer<'a> {
+@@ -133,9 +198,9 @@ impl<'a> Writer<'a> {
  
      fn adopt(&self, mut staged: Staging, pins: &PackageLock, draft: &mut Draft) -> Result<(String, GitDirectory), String> {
          let label = format!("{GEN_PREFIX}{}", uuid::Uuid::now_v7());
@@ -1599,7 +1603,7 @@ index f5f526d5bcf298602f7d8407c48bfd99b1165d6b..4d2c4ba532dacfedffb59afaee90d1b5
          let receipts = child(target, ".wosy-pins", READ | FILE_ADD_FILE, SHARE, FILE_CREATE, FILE_DIRECTORY_FILE)
              .map_err(git_error)?;
          let generation = stage.directory()?;
-@@ -143,15 +204,21 @@ impl<'a> Writer<'a> {
+@@ -143,15 +208,21 @@ impl<'a> Writer<'a> {
              let adopted = staged.windows_materialize_single_stage(&self.directory, name, pin, |origin, expected| {
                  let parent = origin.parent().ok_or("missing native Git stage parent")?;
                  let from = open_root_with_access(parent, FILE_READ_ATTRIBUTES).map_err(git_error)?;

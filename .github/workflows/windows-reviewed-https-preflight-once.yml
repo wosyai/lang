@@ -27,9 +27,9 @@ jobs:
           $sealed = Join-Path $env:GITHUB_WORKSPACE 'qualification/.github/windows-native-qa'
           $source = Join-Path $env:GITHUB_WORKSPACE 'exact-source'
           $records = @{
-            'qualify.ps1' = '4e580fa68bc87aaef95ebc8f4a5718737ad25b7058798d5a710eba5f850d2564'
-            'installed-source.patch' = '33e807ba8956cd1d7352cbe3b3530da486f11d60a2aff95dee504580ceffd253'
-            'wosy-win-init-native-validation.ps1' = 'e2046146710e6faca5f05506e595ba4e05ed1314414ce4770d4aac2bddedf79c'
+            'qualify.ps1' = '1452b4597c70ab1b9a08acf9309aef40858c3ee04874b48d0de3d97955ad7e83'
+            'installed-source.patch' = '881800811b5521772c8b058c83f22f15919597c826afec1cd83a6bb6bf80be70'
+            'wosy-win-init-native-validation.ps1' = 'f8b701e0a7e6afba33422088b7eb7b51629e3ca9aa23d81db01db2ac03adbbb4'
           }
           foreach ($item in $records.GetEnumerator()) {
             if ((Get-FileHash -LiteralPath (Join-Path $sealed $item.Key)).Hash -ne $item.Value) {
@@ -48,7 +48,7 @@ jobs:
           & $git -C $source apply --index $patch
           if ($LASTEXITCODE) { throw 'Exact isolated installed candidate did not apply' }
           $tree = & $git -C $source write-tree
-          if ($LASTEXITCODE -or $tree -cne 'f7800505a54451fd3c48aebf08c9b390c1daeaf7') { throw 'Unexpected installed candidate source tree' }
+          if ($LASTEXITCODE -or $tree -cne '5d29ba22958bfee8466f77c2fcb7f0169a560ba9') { throw 'Unexpected installed candidate source tree' }
           Write-Host "PASS exact installed candidate source tree $tree"
           # The fresh qualification runner has no sccache. Override only this process.
           $env:RUSTC_WRAPPER = ''
@@ -68,7 +68,7 @@ jobs:
           & $git -C $source -c user.name='Wosy qualification' -c user.email='qualification@example.invalid' -c commit.gpgsign=false commit --no-gpg-sign -m 'Isolated exact Windows qualification source'
           if ($LASTEXITCODE) { throw 'Cannot freeze temporary source checkout' }
           $actual = & $git -C $source rev-parse 'HEAD^{tree}'
-          if ($LASTEXITCODE -or $actual -cne 'f7800505a54451fd3c48aebf08c9b390c1daeaf7') { throw 'Temporary source commit differs' }
+          if ($LASTEXITCODE -or $actual -cne '5d29ba22958bfee8466f77c2fcb7f0169a560ba9') { throw 'Temporary source commit differs' }
           $env:WOSY_WINDOWS_QUALIFICATION_SOURCE = $source
           $env:WOSY_WINDOWS_QUALIFICATION_RECIPE = Join-Path $sealed 'wosy-win-init-native-validation.ps1'
           & (Join-Path $sealed 'qualify.ps1')

@@ -9,7 +9,7 @@ if ($PSVersionTable.PSEdition -ne 'Desktop' -or $PSVersionTable.PSVersion.Major 
     [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64') { throw 'Requires native Windows x64 PowerShell 5.1' }
 $Source = (Resolve-Path -LiteralPath $Source).ProviderPath
 $GitExe = (Resolve-Path -LiteralPath $GitExe).ProviderPath
-$expectedTree = 'f7800505a54451fd3c48aebf08c9b390c1daeaf7'
+$expectedTree = '5d29ba22958bfee8466f77c2fcb7f0169a560ba9'
 $tree = & $GitExe -C $Source rev-parse 'HEAD^{tree}'
 if ($LASTEXITCODE -or $tree -cne $expectedTree) { throw 'Unexpected private source tree' }
 $dirty = & $GitExe -C $Source status --porcelain --untracked-files=all
