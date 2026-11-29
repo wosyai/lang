@@ -63,7 +63,7 @@ pub struct StagedPendingPairWasip1Evaluator<'a> {
 fn stage_pair_evaluators(
     plan: &BoundedPairStartupWasip1Output, private_parent: &Path, max_ir_bytes: usize,
 ) -> io::Result<Vec<EvaluatorFiles>> {
-    stage_concrete_evaluators(plan.evaluators(), private_parent, max_ir_bytes.min(1 << 20))
+    stage_concrete_evaluators(plan.evaluators(), private_parent, max_ir_bytes)
 }
 
 fn stage_concrete_evaluators(
@@ -106,7 +106,7 @@ pub(crate) fn execute_selected_pair_wasip1(
     deadline: std::time::Instant, cancelled: &impl Fn() -> bool,
 ) -> io::Result<wosy_project::packages::OwnedLocalComptimeExecution> {
     execute_selected_concrete_wasip1(plan.evaluators(), project, scope, expected_config, attempt,
-        private_parent, max_ir_bytes.min(1 << 20), max_module_bytes, plan.max_stdout(), deadline, cancelled)
+        private_parent, max_ir_bytes, max_module_bytes, plan.max_stdout(), deadline, cancelled)
 }
 
 pub(crate) fn execute_selected_concrete_wasip1(

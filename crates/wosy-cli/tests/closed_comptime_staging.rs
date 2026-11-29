@@ -668,6 +668,39 @@ Report result = comptime prepare {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn authored_wasip1_ir_staging_uses_the_requested_budget_above_one_mebibyte() {
+    use wosy_cli::comptime_fragment::prepare_project_comptime_wasip1_stdout_evaluator;
+    let fixture = Fixture::new();
+    let project = fixture.project();
+    let standard = fixture.0.join("std");
+    fs::create_dir_all(standard.join("src/wasi")).unwrap();
+    for (path, text) in [
+        ("wosy.toml", include_str!("../../../stdlib/wosy.toml")),
+        ("src/bootstrap.w", include_str!("../../../stdlib/src/bootstrap.w")),
+        ("src/wasi/preview1.w", include_str!("../../../stdlib/src/wasi/preview1.w")),
+    ] {
+        fs::write(standard.join(path), text).unwrap();
+    }
+    fixture.manifest(&format!("{}\n[dependencies.std]\npath=\"../std\"\n",
+        MANIFEST.replace("output = \"native\"", "output = \"wasm-wasip1\"")));
+    let text = "x".repeat((1 << 20) + 1);
+    fs::write(project.join("src/main.w"), format!(
+        "%%start\nstd = namespace std \"bootstrap.w\";\nstd.utf8 result = comptime prepare {{ \"{text}\" }};\n%%end\n",
+    )).unwrap();
+    // This reconstruction intentionally preserves public 5cc9d01's
+    // separate conservative stdout shape preflight, without running guest code.
+    let evaluator = prepare_project_comptime_wasip1_stdout_evaluator(
+        &project, "app", "override", "prepare", 2 << 20, 8 << 20,
+    ).expect("valid authored and resolved WASI evaluator");
+    let observed = evaluator.write_evaluator_ir(&mut std::io::sink(), 4 << 20).unwrap();
+    assert!(observed.bytes > 1 << 20);
+    assert_eq!(evaluator.write_evaluator_ir(&mut std::io::sink(), observed.bytes).unwrap(), observed);
+    assert!(evaluator.write_evaluator_ir(&mut std::io::sink(), observed.bytes - 1).unwrap_err()
+        .to_string().contains("exceeds byte budget"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn wasip1_stdout_captures_authored_text_from_real_standard_library() {
     use std::{os::unix::process::ExitStatusExt, process::ExitStatus};
     use wosy_cli::comptime_fragment::prepare_project_comptime_wasip1_stdout_evaluator;

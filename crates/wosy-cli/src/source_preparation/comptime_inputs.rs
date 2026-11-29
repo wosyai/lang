@@ -153,7 +153,7 @@ impl PairCallGraphComptimeInputFacts {
 
 fn observe_evaluator_irs(fragments: &[ClosedComptimeFragment], max_ir_bytes: usize) -> Result<Vec<StagedEvaluatorIr>, String> {
     let mut observed = Vec::with_capacity(fragments.len());
-    let mut remaining = max_ir_bytes.min(1 << 20);
+    let mut remaining = max_ir_bytes;
     for fragment in fragments {
         let ir = write_compiler_evaluator_ir(fragment, &mut io::sink(), remaining)
             .map_err(|error| error.to_string())?;

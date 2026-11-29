@@ -190,12 +190,15 @@ impl super::ComptimeScratch {
             return Err(io::Error::other("selected comptime arguments do not match the held stage"));
         }
         let check_inputs = || {
-            let mut bytes = Vec::new();
-            self.open_ir()?.take(input.ir_bytes as u64 + 1).read_to_end(&mut bytes)?;
-            if bytes.len() != input.ir_bytes || blake3::hash(&bytes) != input.ir {
+            // The configured IR budget is independent of the exact held
+            // input. Hash that file without retaining another full copy.
+            let ir_bytes = u64::try_from(input.ir_bytes).map_err(io::Error::other)?;
+            let mut ir = self.open_ir()?.take(ir_bytes);
+            let digest = blake3::Hasher::new().update_reader(&mut ir)?.finalize();
+            if ir.limit() != 0 || ir.into_inner().read(&mut [0u8; 1])? != 0 || digest != input.ir {
                 return Err(io::Error::other("staged evaluator LLVM changed"));
             }
-            bytes.clear();
+            let mut bytes = Vec::with_capacity(expected_manifest.len());
             self.open_manifest()?.take(expected_manifest.len() as u64 + 1).read_to_end(&mut bytes)?;
             if bytes != expected_manifest {
                 return Err(io::Error::other("staged evaluator manifest changed"));

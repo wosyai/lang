@@ -264,7 +264,7 @@ pub(crate) fn write_compiler_evaluator_ir(
 pub(crate) fn write_comptime_partition_ir(
     partition: &wosy_compiler::LlvmPartition, output: &mut impl Write, max_bytes: usize,
 ) -> io::Result<StagedEvaluatorIr> {
-    let limit = max_bytes.min(1 << 20);
+    let limit = max_bytes;
     let mut writer = EvaluatorWriter { output, remaining: limit, digest: blake3::Hasher::new() };
     partition.write_text(&mut writer)?;
     writer.flush()?;
