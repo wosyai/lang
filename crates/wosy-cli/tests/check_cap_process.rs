@@ -2228,3 +2228,51 @@ fn contextual_counter_updates_preserve_wide_real_preimages_and_wrap_boundaries()
             .eq([("-128".into(), "-128".into())]));
     }
 }
+
+#[test]
+fn named_contextual_transition_checks_exact_wide_entry_exit_relationships() {
+    use wosy_compiler::{
+        check_loaded_scalar_ordered_local_proof_contexts, parse_proof_source,
+        ScalarCheckerScope, ScalarPreparationInputs, ScalarTargetLayout,
+    };
+    let owner = wosy_syntax::SourceIdentity::new("local".into(), "app".into(), "src/main.w".into(),
+        "wide-authored-contextual-transition".into());
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        for (remaining, expected) in [
+            ("core.context.credit = core.context.credit - 1;", None),
+            ("", Some(("20", "21"))),
+            ("core.context.credit = core.context.credit - 2;", Some(("20", "19"))),
+        ] {
+            let text = format!(r#"%%start
+                unit() type_provider = fn {{
+                    u8 core.context.credit = 3;
+                    if (core.context.credit == 3) {{}};
+                }};
+                unit() adjust = fn {{
+                    if (core.context.credit <= 200) {{
+                        if (core.context.credit >= 20) {{
+                            core.context.credit = core.context.credit + 1;
+                            {remaining}
+                        }};
+                    }};
+                }};
+                proof preserved for adjust() -> (null)
+                    ensures (core.context.credit == core.old(core.context.credit) + 0) {{}}
+            %%end"#);
+            let (_, proof) = parse_proof_source(owner.clone(), text, &[]).ok().unwrap();
+            let report = check_loaded_scalar_ordered_local_proof_contexts(
+                Vec::new(), [(proof, Vec::new())], vec![owner.clone()],
+                ScalarPreparationInputs { target_layout }, ScalarCheckerScope::CurrentPackage, Vec::new(),
+            ).unwrap();
+            assert!(report.active && report.directives.is_empty());
+            match (expected, report.contextual_diagnostic) {
+                (None, None) => {}
+                (Some((entry, exit)), Some(failure)) => {
+                    assert!(failure.symbolic);
+                    assert_eq!((failure.entry.to_string(), failure.exit.to_string()), (entry.into(), exit.into()));
+                }
+                _ => panic!("expected the authored state change or its exact symbolic counterexample"),
+            }
+        }
+    }
+}

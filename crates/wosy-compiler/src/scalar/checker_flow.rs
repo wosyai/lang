@@ -4234,9 +4234,9 @@ pub(super) fn check_symbolic_contextual_unit(
     let width = if explicit.is_some() { 4 } else { 2 };
     for row in rows.0 {
         charge_call_work(work, 3 + 2 * width)?;
-        // This profile retains only equality copies and independent cells;
-        // refusing unmodeled relations avoids comparing loose marginals.
-        if row.len() != width || row.affine.is_some() || row.entry.is_some() { return None; }
+        if row.len() != width || row.entry.is_some() { return None; }
+        let (entry_axis, exit_axis) = (row.canonical_axis(1), row.canonical_axis(0));
+        let related = |from, to| row.affine.as_ref()?.between(from, to);
         // A typed exact amount on this row is the same checked
         // translation as a written literal. Keep the original contextual
         // entry and exit relation rather than projecting either axis.
@@ -4255,19 +4255,31 @@ pub(super) fn check_symbolic_contextual_unit(
         let (new_min, new_max) = row.first()?.extremes()?;
         let counterexample = |entry: &BigInt, exit: &BigInt| -> Option<ContextualUnitRefutation> {
             let explicit = if explicit.is_some() {
-                // The witness must extend this same row and respect equal
-                // coordinates. Only independent extra axes choose their min.
+                // Extend the same row, including an explicit operand that
+                // remains an affine view of either reported coordinate.
                 let slot = row.canonical_axis(3);
-                let value = if slot == row.canonical_axis(1) { entry }
-                    else if slot == row.canonical_axis(0) { exit }
-                    else { row.get(3)?.extremes()?.0 };
-                Some(value.clone())
+                Some(if slot == entry_axis { entry.clone() }
+                    else if slot == exit_axis { exit.clone() }
+                    else if let Some(view) = related(entry_axis, slot) { view.apply_point(entry) }
+                    else if let Some(view) = related(exit_axis, slot) { view.apply_point(exit) }
+                    else { row.get(3)?.extremes()?.0.clone() })
             } else { None };
             Some(ContextualUnitRefutation { entry: entry.clone(), exit: exit.clone(), explicit })
         };
-        if row.canonical_axis(0) == row.canonical_axis(1) {
+        if exit_axis == entry_axis {
             if &expected_min != old_min {
                 first_refutation = Some(counterexample(old_min, old_min)?);
+            }
+        } else if let Some(transition) = related(entry_axis, exit_axis) {
+            // Two affine functions agree on the entire sparse entry set
+            // exactly when they agree at both extrema. Never pair unrelated
+            // marginals of a joint contextual transition.
+            for (entry, expected) in [(old_min, &expected_min), (old_max, &expected_max)] {
+                let exit = transition.apply_point(entry);
+                if &exit != expected {
+                    first_refutation = Some(counterexample(entry, &exit)?);
+                    break;
+                }
             }
         } else {
             for (entry, exit, expected) in [
