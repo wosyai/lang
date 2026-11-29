@@ -4,7 +4,15 @@ use std::collections::BTreeSet;
 #[cfg(test)]
 use std::{cell::RefCell, rc::Rc};
 use crate::scalar::{CfgPointId, CfgPointKind, ReferenceBindingId, ReferencePlaceId,
-    ReferencePlaceProjection, ScalarExpression, ScalarReferenceCfg, ScalarStructId};
+    ReferenceFlowPoint, ReferencePlaceProjection, ScalarExpression, ScalarReferenceCfg, ScalarStructId};
+
+// A plain scalar read needs no reference candidates. A dereference with
+// no authenticated origin is different: absence is not proof of disjointness.
+fn opaque_empty_place_read(point: &ReferenceFlowPoint) -> bool {
+    matches!(&point.kind, CfgPointKind::ReadPlace {
+        candidates, pointer_point: Some(_), reads_origin, ..
+    } if candidates.is_empty() && (*reads_origin || point.possible_origins.as_ref().is_none_or(BTreeSet::is_empty)))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::scalar) struct PreparedExtent {
@@ -777,7 +785,8 @@ impl<'a> ProjectedExtents<'a> {
             K::Bind { binding } if !aliases.is_empty() && self.cfg.allocations.contains(binding) => true,
             K::Bind { binding } if owners.contains(binding) => !binds.contains(&point.id),
             K::Read { binding } if owners.contains(binding) => !reads.contains(&point.id),
-            K::ReadPlace { candidates, .. } if candidates.iter().any(|candidate| owners.contains(&candidate.binding)) => true,
+            K::ReadPlace { candidates, .. } => opaque_empty_place_read(point)
+                || candidates.iter().any(|candidate| owners.contains(&candidate.binding)),
             K::Move { .. } => !moves.contains(&point.id),
             K::Borrow { .. } | K::Assign { .. } | K::AssignThrough { .. }
             | K::MoveThrough { .. } | K::DeferredMove { .. } | K::DeferredMoveThrough { .. }
@@ -1528,8 +1537,9 @@ impl<'a> ProjectedExtents<'a> {
             K::Call { .. } => !call_points.contains(&point.id),
             K::Borrow { .. } => !loans.issuances.contains_key(&point.id) && !release_addresses.contains(&point.id)
                 && !returning.as_ref().is_some_and(|output| output.read == point.id),
-            K::ReadPlace { candidates, .. } => !candidates.is_empty() && !read_points.contains(&point.id)
-                && !table_points.contains(&point.id) && !checked_uses.contains(&point.id),
+            K::ReadPlace { candidates, .. } => (!candidates.is_empty() || opaque_empty_place_read(point))
+                && !read_points.contains(&point.id) && !table_points.contains(&point.id)
+                && !checked_uses.contains(&point.id),
             K::AssignThrough { .. } => !writes.contains(&point.id),
             K::Move { .. } => !moved.contains(&point.id),
             K::Release { .. } => !release_points.contains(&point.id) && !indexed_release_points.contains(&point.id),
@@ -2329,7 +2339,8 @@ impl<'a> ProjectedExtents<'a> {
                         && !scalar_members.contains(&point.id) {
                         return None;
                     },
-                K::ReadPlace { candidates, .. } if candidates.iter().any(|place| owners.contains(&place.binding)) =>
+                K::ReadPlace { candidates, .. } if opaque_empty_place_read(point)
+                    || candidates.iter().any(|place| owners.contains(&place.binding)) =>
                     if !self.facts.projected_array_accesses.contains_key(&point.id)
                         && !scalar_members.contains(&point.id) && !typed_effects.contains(&point.id)
                         && !point_of_exact_move(self.cfg, point.id).is_some_and(|moved| exact_detaches.contains(&moved))
