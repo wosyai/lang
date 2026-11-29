@@ -23659,12 +23659,34 @@ run(3,5,7,4);
         assert!(diagnostics.iter().any(|error| error.code == "B0003"), "{diagnostics:?}");
         let conditional = text.replace("    upper[0].lower = middle;",
             "    if (rows == 3) { upper[0].lower = middle; } else { upper[0].lower = middle; };");
+        let nested_read = text.replace("    *(u64[]) leaf = &bottom[0].payload;
+    u64 saved = (*leaf)[index];", "")
+            .replace("    saved", "    *(u64[]) received = &upper[0].lower[0].lower[0].payload; (*received)[index]");
+        let wrong_slot = nested_read.replace("upper[0].lower[0].lower[0].payload", "upper[0].lower[1].lower[0].payload");
+        let diagnostics = match prepare(&wrong_slot) {
+            Ok(prepared) => analyze_scalar_build(&prepared).diagnostics().to_vec(),
+            Err(failure) => failure.into_ordered_diagnostics(),
+        };
+        assert!(diagnostics.iter().any(|error| error.code == "B0003"), "{diagnostics:?}");
+        let overlapping = nested_read.replace("(*received)[index]",
+            "*!(u64[]) other = &!upper[0].lower[0].lower[0].payload; (*other)[index] = 7; (*received)[index]");
+        let diagnostics = match prepare(&overlapping) {
+            Ok(prepared) => analyze_scalar_build(&prepared).diagnostics().to_vec(),
+            Err(failure) => failure.into_ordered_diagnostics(),
+        };
+        assert!(diagnostics.iter().any(|error| error.code == "B0003"), "{diagnostics:?}");
+        let through_generic = nested_read.replace("u64(u64,u64,u64,u64) run",
+            "generic T; unit(*!(u64[]),u64,u64) _leaf = fn(view,index,value) { (*view)[index] = value; }; u64(u64,u64,u64,u64) run")
+            .replace("    *(u64[]) received",
+                "    _leaf<u8>(&!upper[0].lower[0].lower[0].payload, index, 77); *(u64[]) received");
         for (program, fixture, allocations) in [(text, "indexed-storage-tree", 4),
-            (conditional.as_str(), "indexed-storage-tree-joined", 4), (deep.as_str(), "indexed-storage-tree-deep", 42)] {
+            (conditional.as_str(), "indexed-storage-tree-joined", 4), (deep.as_str(), "indexed-storage-tree-deep", 42),
+            (nested_read.as_str(), "indexed-storage-tree-read", 4),
+            (through_generic.as_str(), "indexed-storage-tree-generic", 4)] {
             let prepared = prepare(program).unwrap_or_else(|failure| panic!("{:?}", failure.into_ordered_diagnostics()));
             let build = analyze_scalar_build(&prepared);
-            assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
-            let ir = emit_scalar_build_project_llvm(&build).unwrap_or_else(|error| panic!("{error}")).to_text();
+            assert!(build.diagnostics().is_empty(), "{fixture}: {:?}", build.diagnostics());
+            let ir = emit_scalar_build_project_llvm(&build).unwrap_or_else(|error| panic!("{fixture}: {error}")).to_text();
             let run = project_function_name(&source, "run");
             let caller = self_tail_test_body(&ir, "i64", &run);
             assert_eq!(caller.matches("call ptr @__wosy_core_alloc").count(), allocations, "{caller}");

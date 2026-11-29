@@ -11869,8 +11869,16 @@ impl ProjectReferenceResults {
                 {
                     let field = match place.projections.as_slice() {
                         [ReferencePlaceProjection::Field(ScalarFieldReference::Resolved(field))] if indexed.is_none() => Some(field),
-                        [ReferencePlaceProjection::Index(_), ReferencePlaceProjection::Field(ScalarFieldReference::Resolved(field))]
-                            if indexed.is_some_and(|receipt| receipt.owner == place.binding && receipt.field == *field && receipt.mode == mode) => Some(field),
+                        [prefix @ .., ReferencePlaceProjection::Index(_), ReferencePlaceProjection::Field(ScalarFieldReference::Resolved(field))]
+                            if indexed.is_some_and(|receipt| {
+                                let pairs = prefix.chunks_exact(2);
+                                receipt.owner == place.binding && receipt.field == *field && receipt.mode == mode
+                                    && pairs.remainder().is_empty() && pairs.len() == receipt.prefix.len()
+                                    && pairs.zip(&receipt.prefix).all(|(pair, step)|
+                                        matches!(pair, [ReferencePlaceProjection::Index(_),
+                                            ReferencePlaceProjection::Field(ScalarFieldReference::Resolved(actual))]
+                                            if actual == &step.field))
+                            }) => Some(field),
                         _ => None,
                     };
                     if let Some(field) = field {
@@ -11898,7 +11906,7 @@ impl ProjectReferenceResults {
                             || !matches!(place.place, ScalarPlace::Field { ref base, .. }
                                 if match base.as_ref() {
                                     ScalarPlace::Name { .. } => indexed.is_none(),
-                                    ScalarPlace::Index { base, .. } => indexed.is_some() && matches!(base.as_ref(), ScalarPlace::Name { .. }),
+                                    ScalarPlace::Index { .. } => indexed.is_some(),
                                     _ => false,
                                 })
                             || !signature.parameters.first().is_some_and(|parameter|
@@ -11907,7 +11915,7 @@ impl ProjectReferenceResults {
                                         scalar_type_identity(actual) == scalar_type_identity(inner.as_ref()))))
                         { return None; }
                         let indexed = indexed.map(|receipt| EmittableIndexedOwnerBorrow {
-                            owner: receipt.owner.clone(), row: receipt.row.clone(), field: receipt.field.clone(),
+                            owner: receipt.owner.clone(), prefix: receipt.prefix.clone(), row: receipt.row.clone(), field: receipt.field.clone(),
                             element: receipt.element.clone(), address: receipt.address.0, place: receipt.issuance.0,
                             selector: receipt.selector.0, mode: receipt.mode,
                         });

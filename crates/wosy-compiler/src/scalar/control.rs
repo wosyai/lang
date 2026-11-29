@@ -345,8 +345,17 @@ pub(super) struct IndexedOwnerAccess {
     pub(super) write: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct IndexedOwnerProjection {
+    pub(crate) field: ScalarStructFieldId,
+    pub(crate) element: ScalarType,
+    pub(crate) row: IndexedOwnerRow,
+    pub(crate) selector: usize,
+}
+
 pub(super) struct IndexedOwnerBorrow {
     pub(super) owner: super::ReferenceBindingId,
+    pub(super) prefix: Vec<IndexedOwnerProjection>,
     pub(super) field: ScalarStructFieldId,
     pub(super) element: ScalarType,
     pub(super) row: IndexedOwnerRow,

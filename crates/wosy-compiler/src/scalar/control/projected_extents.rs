@@ -126,6 +126,7 @@ pub(crate) struct EmittableIndexedRootRelease {
 #[derive(Clone, Debug)]
 pub(crate) struct EmittableIndexedOwnerBorrow {
     pub(crate) owner: ReferenceBindingId,
+    pub(crate) prefix: Vec<super::IndexedOwnerProjection>,
     pub(crate) field: ScalarStructFieldId,
     pub(crate) element: ScalarType,
     pub(crate) row: IndexedOwnerRow,
@@ -133,6 +134,23 @@ pub(crate) struct EmittableIndexedOwnerBorrow {
     pub(crate) place: usize,
     pub(crate) selector: usize,
     pub(crate) mode: crate::scalar::ScalarReferenceMutability,
+}
+
+impl EmittableIndexedOwnerBorrow {
+    fn selections(&self) -> impl Iterator<Item = (&IndexedOwnerRow, &ScalarStructFieldId)> {
+        self.prefix.iter().map(|step| (&step.row, &step.field))
+            .chain(std::iter::once((&self.row, &self.field)))
+    }
+
+    fn overlaps(&self, other: &Self) -> bool {
+        self.owner == other.owner && self.selections().zip(other.selections())
+            .all(|((left, lf), (right, rf))| lf == rf && !left.known_distinct(right))
+    }
+
+    fn touches_child(&self, owner: &ReferenceBindingId, row: &IndexedOwnerRow, field: &ScalarStructFieldId) -> bool {
+        &self.owner == owner && self.selections().next()
+            .is_some_and(|(selected, member)| member == field && !selected.known_distinct(row))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -596,7 +614,7 @@ impl<'a> ProjectedExtents<'a> {
             if let Some(&(borrow, indexed)) = direct.get(&issue) {
                 if consumed.contains(&issue)
                     || borrow.result_reads.last().copied().unwrap_or(borrow.invocation) != borrow.retirement
-                    || indexed.owner != receipt.owner || indexed.field != receipt.field
+                    || indexed.owner != receipt.owner || indexed.prefix != receipt.prefix || indexed.field != receipt.field
                     || indexed.element != receipt.element || indexed.row != receipt.row || indexed.mode != receipt.mode
                     || indexed.address != receipt.address.0 || indexed.place != receipt.issuance.0 || indexed.selector != receipt.selector.0
                     || loans.issuances.insert(issue, receipt.address.0).is_some()
@@ -644,7 +662,7 @@ impl<'a> ProjectedExtents<'a> {
                 || origins.insert(receipt.origin, (issue, receipt)).is_some()
                 || loans.issuances.insert(issue, receipt.address.0).is_some()
                 || loans.borrows.insert(receipt.address.0, EmittableIndexedOwnerBorrow {
-                    owner: receipt.owner.clone(), field: receipt.field.clone(), element: receipt.element.clone(),
+                    owner: receipt.owner.clone(), prefix: receipt.prefix.clone(), field: receipt.field.clone(), element: receipt.element.clone(),
                     row: receipt.row.clone(), address: receipt.address.0,
                     place: receipt.issuance.0, selector: receipt.selector.0, mode: receipt.mode,
                 }).is_some()
@@ -796,7 +814,8 @@ impl<'a> ProjectedExtents<'a> {
             }
         }
         let stable_rows = self.facts.indexed_owner_installs.values().map(|receipt| &receipt.index)
-            .chain(self.facts.indexed_owner_borrows.values().map(|receipt| &receipt.row))
+            .chain(self.facts.indexed_owner_borrows.values().flat_map(|receipt|
+                std::iter::once(&receipt.row).chain(receipt.prefix.iter().map(|step| &step.row))))
             .filter_map(|row| match row { IndexedOwnerRow::Stable(binding) => Some(binding), _ => None })
             .collect::<BTreeSet<_>>();
         // Runtime selector equality is authorized by the immutable
@@ -814,6 +833,7 @@ impl<'a> ProjectedExtents<'a> {
         for (&invocation, event) in &self.facts.indexed_owner_releases {
             let issued = self.cfg.points.get(event.address.0)?;
             let receipt = self.facts.indexed_owner_borrows.get(&event.address)?;
+            if !receipt.prefix.is_empty() { return None; }
             let K::Borrow { place, loan } = &issued.kind else { return None; };
             let retirement = self.cfg.points.get(event.release.0)?;
             let K::Release { target: crate::scalar::ReleaseTarget::Checked { address_point, candidates, .. } } =
@@ -1495,7 +1515,7 @@ impl<'a> ProjectedExtents<'a> {
                 if !live.pending.is_empty() || !live.owners.contains(&(&release.owner, None))
                     || live.indexed_loans.iter().any(|issue| {
                         let active = &indexed_loans.borrows[&indexed_loans.issuances[issue]];
-                        active.owner == release.owner && active.field == release.field && !active.row.known_distinct(&release.row)
+                        active.touches_child(&release.owner, &release.row, &release.field)
                     })
                     || *presence != IndexedChildPresence::Live
                 { return None; }
@@ -1503,12 +1523,19 @@ impl<'a> ProjectedExtents<'a> {
             }
             if let Some(&address) = indexed_loans.issuances.get(&point.id) {
                 let loan = indexed_loans.borrows.get(&address)?;
+                let mut parent = root_of(&live.aliases, &loan.owner);
+                for step in &loan.prefix {
+                    if live.children.get(parent)?.get(&step.field)?.get(&step.row) != Some(&IndexedChildPresence::Live) {
+                        return None;
+                    }
+                    parent = *live.nested.get(parent)?.get(&(&step.row, &step.field))?;
+                }
                 if !live.owners.contains(&(&loan.owner, None))
-                    || live.children.get(root_of(&live.aliases, &loan.owner)).and_then(|children| children.get(&loan.field))
+                    || live.children.get(parent).and_then(|children| children.get(&loan.field))
                         .and_then(|rows| rows.get(&loan.row)) != Some(&IndexedChildPresence::Live)
                     || live.indexed_loans.iter().any(|issue| {
                         let active = &indexed_loans.borrows[&indexed_loans.issuances[issue]];
-                        active.owner == loan.owner && active.field == loan.field && !active.row.known_distinct(&loan.row)
+                        active.overlaps(loan)
                             && (active.mode == crate::scalar::ScalarReferenceMutability::Mutable
                                 || loan.mode == crate::scalar::ScalarReferenceMutability::Mutable)
                     })
@@ -1523,7 +1550,7 @@ impl<'a> ProjectedExtents<'a> {
                 if !live.owners.contains(&lane) || live.loans.contains_key(&lane)
                     || live.indexed_loans.iter().any(|issue| {
                         let loan = &indexed_loans.borrows[&indexed_loans.issuances[issue]];
-                        loan.owner == receipt.owner && loan.field == receipt.child_field && !loan.row.known_distinct(&receipt.index)
+                        loan.touches_child(&receipt.owner, &receipt.index, &receipt.child_field)
                     })
                     || !live.pending.remove(&(receipt.transfer, None))
                 { return None; }

@@ -5503,13 +5503,23 @@ fn checked_address_type_in_module(
         return ScalarType::Error;
     }
     if let ScalarPlace::Field { base, field: ScalarFieldReference::Resolved(field), .. } = place {
-        if matches!(base.as_ref(), ScalarPlace::Index { base, .. }
-            if matches!(base.as_ref(), ScalarPlace::Name { name, .. }
-                if matches!(scope.get(name), Some(ScalarType::RuntimeArray { element, .. })
-                    if matches!(element.as_ref(), ScalarType::Struct(id) if id == &field.structure))))
-        {
+        let mut parent = base.as_ref();
+        let mut direct = true;
+        let named_root = loop {
+            let ScalarPlace::Index { base, .. } = parent else { break false; };
+            match base.as_ref() {
+                ScalarPlace::Name { name, .. } => break matches!(scope.get(name), Some(ScalarType::RuntimeArray { element, .. })
+                    if matches!(element.as_ref(), ScalarType::Struct(id) if !direct || id == &field.structure)),
+                ScalarPlace::Field { base, field: ScalarFieldReference::Resolved(_), .. } => {
+                    direct = false;
+                    parent = base.as_ref();
+                }
+                _ => break false,
+            }
+        };
+        if named_root {
             let inner = place_type_in_module(place, scope, module, modules, diagnostics, overloads, inference);
-            if super::reference::aggregate::ordinary_value(&inner) {
+            if direct && super::reference::aggregate::ordinary_value(&inner) {
                 return ScalarType::CheckedReference { mutability, inner: Box::new(inner) };
             }
             // This nominates a checked borrow of a literal, lexical or

@@ -1,7 +1,7 @@
 //! Private paired geometric storage for closed projected-owner lowering.
 //! No lexical pointer/extent tables are consulted to mint a new pair.
 use super::*;
-use crate::scalar::control::{IndexedChildKey, IndexedChildPresence, IndexedOwnerRow};
+use crate::scalar::control::{EmittableIndexedOwnerBorrow, IndexedChildKey, IndexedChildPresence, IndexedOwnerRow};
 use inkwell::values::{BasicValue, IntValue, StructValue};
 
 #[derive(Clone)]
@@ -914,6 +914,47 @@ pub(super) fn release_indexed_child<'ctx>(
     Ok(true)
 }
 
+fn matches_borrow_path(
+    nodes: &crate::scalar::control::CallableBodyCallNodes<'_>, mut place: &crate::ScalarPlace,
+    borrow: &EmittableIndexedOwnerBorrow,
+) -> bool {
+    use crate::ScalarPlace as P;
+    if nodes.place_ordinal(place) != Some(borrow.place) { return false; }
+    let steps = std::iter::once((&borrow.field, &borrow.element, &borrow.row, borrow.selector))
+        .chain(borrow.prefix.iter().rev().map(|step| (&step.field, &step.element, &step.row, step.selector)));
+    for (expected, element, row, selector) in steps {
+        let P::Field { base, field: ScalarFieldReference::Resolved(field), .. } = place else { return false; };
+        let P::Index { base, index, .. } = base.as_ref() else { return false; };
+        if field != expected || nodes.expression_ordinal(index) != Some(selector)
+            || !matches_indexed_row(nodes, index, row)
+            || !matches!(nodes.checked_place_type(place), Some(ScalarType::RuntimeArray { element: actual, .. })
+                if actual.as_ref() == element)
+        { return false; }
+        place = base.as_ref();
+    }
+    matches!(nodes.named_place_root(place), Some(crate::scalar::control::NamedPlaceRootIdentity::Lexical(owner))
+        if owner == &borrow.owner)
+}
+
+fn borrow_child<'ctx>(
+    frame: &ProjectedOwnerEmitter<'ctx>, layout: ScalarTargetLayout, borrow: &EmittableIndexedOwnerBorrow,
+) -> Result<IndexedChild<'ctx>, String> {
+    let mut root = indexed_root(&frame.plan, &borrow.owner);
+    for step in &borrow.prefix {
+        let child = frame.children.get(root).and_then(|children| children.get(&(step.row.clone(), step.field.clone())))
+            .ok_or("indexed child borrow lost an enclosing allocation")?;
+        let valid = match &child.storage {
+            IndexedChildStorage::Dominating(pair) => pair.matches(layout, &step.element),
+            IndexedChildStorage::Selected(slot) => slot.target == layout && slot.element == step.element
+                && slot.domain.matches_consumer(layout, &step.element),
+        };
+        if !valid { return Err("indexed child borrow changed an enclosing address domain".into()); }
+        root = child.subtree.as_ref().ok_or("indexed child borrow lost its checked descendants")?;
+    }
+    frame.children.get(root).and_then(|children| children.get(&(borrow.row.clone(), borrow.field.clone())))
+        .cloned().ok_or_else(|| "indexed child borrow lacks its live backing".into())
+}
+
 pub(super) fn capture_indexed_address<'ctx>(
     context: &'ctx Context, state: &mut EmitState<'ctx, '_>, expression: &ScalarExpression,
 ) -> Result<Option<PointerValue<'ctx>>, String> {
@@ -921,23 +962,12 @@ pub(super) fn capture_indexed_address<'ctx>(
     let Some(nodes) = state.body_call_nodes else { return Ok(None); };
     let Some(ordinal) = nodes.expression_ordinal(expression) else { return Ok(None); };
     let Some(borrow) = frame.plan.indexed_borrows.get(&ordinal) else { return Ok(None); };
-    let ScalarExpression::CheckedAddress {
-        mutability,
-        place: place @ crate::ScalarPlace::Field { base, field: ScalarFieldReference::Resolved(field), .. },
-        ..
-    } = expression else { return Err("indexed child borrow lost its checked address".into()); };
-    let crate::ScalarPlace::Index { base, index, .. } = base.as_ref()
-        else { return Err("indexed child borrow lost its checked row".into()); };
-    if *mutability != borrow.mode || nodes.place_ordinal(place) != Some(borrow.place)
-        || *field != borrow.field || nodes.expression_ordinal(index) != Some(borrow.selector)
-        || !matches_indexed_row(nodes, index, &borrow.row)
-        || !matches!(nodes.named_place_root(base), Some(crate::scalar::control::NamedPlaceRootIdentity::Lexical(owner))
-            if owner == &borrow.owner)
+    let ScalarExpression::CheckedAddress { mutability, place, .. } = expression
+        else { return Err("indexed child borrow lost its checked address".into()); };
+    if *mutability != borrow.mode || !matches_borrow_path(nodes, place, borrow)
         || !frame.indexed_borrows.insert(ordinal)
     { return Err("indexed child borrow differs from its checked occurrence".into()); }
-    let pair = frame.children.get(indexed_root(&frame.plan, &borrow.owner))
-        .and_then(|children| children.get(&(borrow.row.clone(), borrow.field.clone())))
-        .ok_or("indexed child borrow lacks its live backing")?.clone();
+    let pair = borrow_child(frame, state.target_layout, borrow)?;
     let element = borrow.element.clone();
     let pair = pair.current(context, state)?;
     if !pair.matches(state.target_layout, &element) {
@@ -966,9 +996,7 @@ pub(super) fn capture_index<'ctx>(
             || nodes.expression_ordinal(pointer) != Some(read.handle) || nodes.expression_ordinal(index) != Some(read.selector)
             || nodes.lexical_expression_binding(pointer) != Some(&read.binding) || !frame.indexed_accesses.insert(ordinal)
         { return Err("indexed loan read does not match its checked occurrence".into()); }
-        let pair = frame.children.get(indexed_root(&frame.plan, &borrow.owner))
-            .and_then(|children| children.get(&(borrow.row.clone(), borrow.field.clone())))
-            .ok_or("indexed loan read lacks its original backing")?.clone();
+        let pair = borrow_child(frame, state.target_layout, borrow)?;
         let pair = pair.current(context, state)?;
         if !pair.matches(state.target_layout, element) {
             return Err("indexed loan read lost its allocation domain".into());
@@ -1028,16 +1056,10 @@ pub(super) fn capture_borrow<'ctx>(
         || !frame.borrows.insert(call)
     { return Err("projected loan differs from the approved checked occurrence".into()); }
     let pair = if let Some(indexed) = &loan.indexed {
-        let crate::ScalarPlace::Index { base, index, .. } = base.as_ref()
-            else { return Err("projected loan lost its exact indexed row".into()); };
         if indexed.place != loan.place || &indexed.element != element
-            || nodes.expression_ordinal(index) != Some(indexed.selector)
-            || !matches_indexed_row(nodes, index, &indexed.row)
-            || !matches!(nodes.named_place_root(base), Some(crate::scalar::control::NamedPlaceRootIdentity::Lexical(owner)) if owner == &loan.owner)
-            || !frame.indexed_borrows.insert(indexed.address)
+            || !matches_borrow_path(nodes, place, indexed) || !frame.indexed_borrows.insert(indexed.address)
         { return Err("projected loan changed its exact indexed owner".into()); }
-        frame.children.get(indexed_root(&frame.plan, &loan.owner)).and_then(|children| children.get(&(indexed.row.clone(), field.clone())))
-            .ok_or("projected indexed loan lacks a live child pair")?.current(context, state)?
+        borrow_child(&frame, state.target_layout, indexed)?.current(context, state)?
     } else {
         if frame.plan.elements.get(field) != Some(element)
             || !matches!(nodes.named_place_root(base), Some(crate::scalar::control::NamedPlaceRootIdentity::Lexical(owner)) if owner == &loan.owner)
