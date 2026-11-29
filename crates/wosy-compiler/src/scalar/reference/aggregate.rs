@@ -7051,13 +7051,61 @@ fn inline_checked_terminal(
     let root = caller.sites.structure.blocks.get(caller.sites.structure.root.0)?;
     let mut slots = root.final_outputs();
     let slot = slots.next()?;
-    if slot.output != 0 || slot.expression != occurrence || slots.next().is_some() { return None; }
+    if slot.output != 0 || slots.next().is_some() { return None; }
     let (origins, may_be_null) = checked_projected_call_origins(caller, call, mode)?;
-    let [returned] = caller.cfg.points.get(call.0)?.successors.as_slice() else { return None; };
-    let returned = caller.cfg.points.get(returned.0)?;
-    (may_be_null == optional && returned.possible_origins.as_ref() == Some(origins)
-        && matches!(returned.kind, CfgPointKind::ReturnOutput { output: 0, value_point, checked: true } if value_point == call))
-        .then_some(())
+    if may_be_null != optional { return None; }
+    let at = caller.cfg.points.get(call.0)?;
+    let successor = |point: &ReferenceFlowPoint| {
+        let [next] = point.successors.as_slice() else { return None; };
+        (next.0 > point.id.0).then(|| caller.cfg.points.get(next.0)).flatten()
+    };
+    let terminal = |point: &ReferenceFlowPoint, value| {
+        (point.possible_origins.as_ref() == Some(origins)
+            && matches!(point.kind, CfgPointKind::ReturnOutput { output: 0, value_point, checked: true } if value_point == value))
+            .then_some(())
+    };
+    let next = successor(at)?;
+    if slot.expression == occurrence { return terminal(next, call); }
+
+    let PlainNameIdentity::Lexical(returned) = caller.sites.prepared_plain_name(slot.expression)? else { return None; };
+    let CfgPointKind::Bind { binding: initial } = &next.kind else { return None; };
+    if initial.block_span != root.span || initial.kind != ReferenceBindingKind::Declared || next.scope != at.scope {
+        return None;
+    }
+    let mut declarations = root.items.iter().filter_map(exact_checked_receiver_item).filter(|&(value, span, _, ty)|
+        value == occurrence && span == initial.declaration_span && ty == mode);
+    declarations.next()?;
+    if declarations.next().is_some() { return None; }
+
+    // The forwarding call initializes the caller's sidecar exactly once;
+    // these author-declared names move/copy only the checked address.
+    let aliases = std::cell::OnceCell::new();
+    let mut bound = next;
+    loop {
+        let CfgPointKind::Bind { binding } = &bound.kind else { return None; };
+        if bound.possible_origins.as_ref() != Some(origins) || bound.scope != at.scope { return None; }
+        let read = successor(bound)?;
+        if read.possible_origins.as_ref() != Some(origins) || read.scope != at.scope
+            || !matches!(&read.kind, CfgPointKind::Read { binding: actual } if actual == binding)
+        { return None; }
+        let use_point = successor(read)?;
+        let after_move = if let CfgPointKind::Move { place, owner, ty } = &use_point.kind {
+            if mode != ScalarReferenceMutability::Mutable || owner != binding || place.binding != *binding
+                || !place.projections.is_empty() || use_point.scope != at.scope
+                || !matches!(ty, ScalarType::CheckedReference { inner, mutability: ScalarReferenceMutability::Mutable } if ordinary_value(inner))
+            { return None; }
+            Some(successor(use_point)?)
+        } else { None };
+        let reached = after_move.unwrap_or(use_point);
+        if binding == returned { return terminal(reached, read.id); }
+        if (after_move.is_some()) != (mode == ScalarReferenceMutability::Mutable) { return None; }
+        let CfgPointKind::Bind { binding: following } = &reached.kind else { return None; };
+        if following.block_span != root.span || following.kind != ReferenceBindingKind::Declared
+            || aliases.get_or_init(|| exact_receiver_alias_rows(caller))
+                .get(&(following.block_span, following.declaration_span)).copied().flatten() != Some((binding, mode))
+        { return None; }
+        bound = reached;
+    }
 }
 
 fn checked_projected_result_discard(

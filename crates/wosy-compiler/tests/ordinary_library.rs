@@ -5124,8 +5124,13 @@ fn checked_projected_reference_forwards_a_selected_anonymous_original_to_its_cal
     let exclusive = relayed.replace("*u64(", "*!u64(").replace("*u64 result", "*!u64 result")
         .replace("&root[0].tips[0].payload[0]", "&!root[0].tips[0].payload[0]")
         .replace("; *result };", "; *result = 37; *result };");
+    let lexical = relayed.replace("    slots[selector](count)\n",
+        "    *u64 held = slots[selector](count); *u64 next = held; next\n");
+    let lexical_exclusive = exclusive.replace("    slots[selector](count)\n",
+        "    *!u64 held = slots[selector](count); *!u64 next = held; next\n");
     let source = source("checked-anonymous-result-forward", "src/main.w");
-    for (suffix, text) in [("", &text), ("-relayed", &relayed), ("-null", &optional), ("-exclusive", &exclusive)] {
+    for (suffix, text) in [("", &text), ("-relayed", &relayed), ("-null", &optional), ("-exclusive", &exclusive),
+        ("-lexical", &lexical), ("-lexical-exclusive", &lexical_exclusive)] {
         for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
             let prepared = prepare_scalar_project_with_access(vec![(declarations(&source, &text), Vec::new())],
                 vec![source.clone()], ScalarPreparationInputs { target_layout }, Some(wosy_stdlib_source::CheckedAccessComponent::linked()))
