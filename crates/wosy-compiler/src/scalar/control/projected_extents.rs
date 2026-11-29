@@ -43,7 +43,7 @@ pub(in crate::scalar) enum ProjectedOwnerTransition<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum EmittableProjectedBinding {
     Generated { construction: usize },
-    Standard { count: usize },
+    Standard { count: usize, recover: bool },
     IndexedMove { source: ReferenceBindingId, rhs: usize },
     Literal { field: ScalarStructFieldId, source: ReferenceBindingId, rhs: usize },
     Move { field: ScalarStructFieldId, source: ReferenceBindingId },
@@ -926,7 +926,7 @@ impl<'a> ProjectedExtents<'a> {
             successor.entry(&receipt.source).and_modify(|entry| *entry = None).or_insert(Some(destination));
         }
         for (&point, receipt) in &self.facts.indexed_owner_installs {
-            if returning.is_some() || receipt.carrier.as_ref().is_some_and(|(_, field)| !lanes.contains_key(field))
+            if receipt.carrier.as_ref().is_some_and(|(_, field)| !lanes.contains_key(field))
                 || !neutral.insert(point) || !assign.insert(point) || !transfers.insert(receipt.transfer)
                 || indexed_installs.insert(receipt.receiver.0, EmittableIndexedOwnerInstall {
                     owner: receipt.owner.clone(), field: receipt.child_field.clone(),
@@ -1004,6 +1004,19 @@ impl<'a> ProjectedExtents<'a> {
         }
         if returning.as_ref().is_some_and(|output| !transfers.contains(&output.moved)) { return None; }
         roots.sort_unstable();
+        // Recovery belongs only to a standard birth that is itself
+        // the unique backing feeding the outgoing pair. Other allocations
+        // in this frame keep ordinary allocation and failure semantics.
+        let recovery_birth = returning.as_ref().and_then(|output| {
+            let lineage = self.closed_lineage(vec![Probe::Before(output.read, &output.owner, &[])],
+                &neutral, &mut BTreeSet::new(), &mut BTreeSet::new())?;
+            let mut births = lineage.values().flatten().filter(|transition|
+                matches!(transition, T::Construction { .. } | T::Standard { .. }));
+            match (births.next()?, births.next()) {
+                (T::Standard { birth, .. }, None) if birth.no_prior_owned_locals => Some(birth.bind),
+                _ => None,
+            }
+        });
         let transitions = self.closed_lineage(roots, &neutral, &mut crossed_births, &mut crossed_detaches)?;
         let mut carrier_flow = IndexedCarrierFlow::default();
         let (retirements, indexed_replacements, detached_releases, vacant_releases, conditional_children, branch_children,
@@ -1122,7 +1135,7 @@ impl<'a> ProjectedExtents<'a> {
                 || plain_types.insert(binding, element.as_ref()).is_some_and(|prior| prior != element.as_ref())
             { return None; }
         }
-        let mut recover_standard_origin = false;
+        let recover_standard_origin = recovery_birth.is_some();
         let mut planned_bind_events = 0;
         for (&(block, item, position), definition) in &self.facts.definitions {
             let bind = match *definition {
@@ -1142,9 +1155,9 @@ impl<'a> ProjectedExtents<'a> {
                     }
                     T::Standard { owner, birth } => {
                         if !births.insert(birth.placeholder) { return None; }
-                        if returning.is_some() && !birth.no_prior_owned_locals { return None; }
-                        recover_standard_origin = returning.is_some();
-                        (*owner, *plain_types.get(owner)?, EmittableProjectedBinding::Standard { count: birth.count.0 })
+                        (*owner, *plain_types.get(owner)?, EmittableProjectedBinding::Standard {
+                            count: birth.count.0, recover: recovery_birth == Some(birth.bind),
+                        })
                     }
                     T::IndexedMove { owner, source, element, rhs, .. } =>
                         (*owner, *element, EmittableProjectedBinding::IndexedMove { source: (*source).clone(), rhs: rhs.0 }),
@@ -1413,7 +1426,12 @@ impl<'a> ProjectedExtents<'a> {
         for point in &self.cfg.points {
             let mut live = entries.get_mut(point.id.0)?.take()?;
             if let Some(result) = returning.filter(|result| result.moved == point.id) {
+                // The existing result descriptor transfers one allocation.
+                // Independently owned indexed trees remain in this frame; a
+                // tree attached to the result needs its own return inventory.
+                let root = root_of(&live.aliases, &result.owner);
                 if !live.loans.is_empty() || !live.pending.is_empty() || live.transferred_result
+                    || live.children.contains_key(root) || live.nested_owners.contains(root)
                     || !live.owners.remove(&(&result.owner, None))
                     || live.vacant.remove(&(&result.source, Some(&result.field))) != Some(Some(&result.owner))
                 { return None; }

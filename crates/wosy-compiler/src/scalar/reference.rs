@@ -20556,22 +20556,33 @@ fn build_function_reference_cfg(
                     && builder.proof_points.indexed_owner_releases.is_empty()
                     && builder.proof_points.indexed_owner_root_releases.is_empty())
             { return None; }
+            let extents = super::control::projected_extents::ProjectedExtents::new(&builder.cfg, &builder.proof_points)?;
+            let ScalarType::Callable { outputs, .. } = &function.signature else { return None; };
+            let [output] = outputs.outputs.as_slice() else { return None; };
+            let returned = if matches!(output.ty, ScalarType::RuntimeArray { .. })
+                && crate::scalar::typecheck::is_module_private_name(&function.name)
+            {
+                let mut outputs = call_sites.structure.blocks.get(call_sites.structure.root.0)?.final_outputs();
+                let result = outputs.next().filter(|result| result.output == 0)?.expression;
+                if outputs.next().is_some() { return None; }
+                Some((result, extents.detached_return_field(result)?))
+            } else { None };
             let mut fields = builder.proof_points.projected_array_accesses.values().map(|access| &access.field)
                 .chain(builder.proof_points.indexed_owner_installs.values().filter_map(|install|
                     install.carrier.as_ref().map(|(_, field)| field)))
                 .chain(builder.proof_points.indexed_carrier_roots.keys().map(|(_, field)| field))
-                .chain(builder.proof_points.indexed_carrier_installs.values().map(|((_, field), _)| field)).peekable();
+                .chain(builder.proof_points.indexed_carrier_installs.values().map(|((_, field), _)| field))
+                .chain(returned.map(|(_, field)| field)).peekable();
             let lanes = if fields.peek().is_some() {
                 super::static_calls::projected_field_lanes_by(fields, |id|
                     builder.structs.iter().find(|structure| structure.id == *id))?
             } else { BTreeMap::new() };
-            let extents = super::control::projected_extents::ProjectedExtents::new(&builder.cfg, &builder.proof_points)?;
-            let ScalarType::Callable { outputs, .. } = &function.signature else { return None; };
-            let [output] = outputs.outputs.as_slice() else { return None; };
             let plan = if output.ty == ScalarType::Unit {
                 extents.closed_owners(&lanes, HashMap::new())?
             } else if aggregate::ordinary_value(&output.ty) {
                 extents.closed_plain_scalar_owner(&lanes, &BTreeSet::new())?
+            } else if let Some((result, _)) = returned {
+                extents.closed_returned_owner(&lanes, result)?
             } else { return None; };
             Some(plan.indexed_accesses.into_values().map(|read| read.point).collect::<HashSet<_>>())
         })();

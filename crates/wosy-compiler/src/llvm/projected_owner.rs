@@ -376,17 +376,17 @@ pub(super) fn standard_construction(
     let Some(key) = selected_binding(state, binding) else { return Ok(None); };
     let frame = state.projected_owner.as_ref().expect("selected projected owner");
     let [event] = frame.plan.bindings[&key].as_slice() else { return Ok(None); };
-    if !matches!(event.kind, EmittableProjectedBinding::Standard { .. }) { return Ok(None); }
+    let EmittableProjectedBinding::Standard { recover, .. } = event.kind else { return Ok(None); };
     if !authentic_standard_construction(state, binding, event) {
         return Err("ordinary projected allocation differs from its prepared count".into());
     }
-    Ok(Some(frame.plan.recover_standard_origin))
+    Ok(Some(recover))
 }
 
 fn authentic_standard_construction(
     state: &EmitState<'_, '_>, binding: &crate::ScalarBinding, event: &EmittableProjectedBindingEvent,
 ) -> bool {
-    let EmittableProjectedBinding::Standard { count } = event.kind else { return false; };
+    let EmittableProjectedBinding::Standard { count, .. } = event.kind else { return false; };
     let [receiver] = binding.receivers.as_slice() else { return false; };
     binding.is_allocation && binding.fallible_assignment.is_none() && receiver.name_span == event.owner.declaration_span
         && receiver.allocation_length.as_ref().and_then(|value|

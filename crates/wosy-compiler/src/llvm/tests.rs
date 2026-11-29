@@ -21195,11 +21195,29 @@ fn projected_owner_returns_detached_backing_and_extent_to_exact_ordinary_receive
     Envelope envelope = { .values = owned; .spare = reserve; };
     envelope.spare[0] = 17;");
     assert_ne!(sibling, text);
+    let tree = include_str!("../../tests/fixtures/projected-owner-returned-with-tree.w");
+    let marked_tree = tree.replace("struct Bottom {", "struct Bottom { u64 mark;")
+        .replace("struct Top {", "struct Top { u64 mark;");
+    let retired_tree = marked_tree.replace("    u64 from_sibling", "    unsafe { core.free(&top); }; u64 from_sibling");
     for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
-        for (row, fallible, keep_sibling, authored) in [
-            ("projected-return", false, false, text),
-            ("projected-return-sibling", false, true, sibling.as_str()),
-            ("fallible-refusal", true, false, guarded.as_str()),
+        let parsed = parse_source(source.clone(), retired_tree.clone(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = crate::prepare_scalar_project_with_access(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
+            vec![source.clone()], ScalarPreparationInputs { target_layout: layout },
+            Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+        );
+        let diagnostics = match prepared {
+            Ok(prepared) => analyze_scalar_build(&prepared).diagnostics().to_vec(),
+            Err(failure) => failure.into_ordered_diagnostics(),
+        };
+        assert!(diagnostics.iter().any(|diagnostic| diagnostic.code == "B0003"), "{diagnostics:?}");
+        for (row, fallible, callee_frees, caller_guards, authored) in [
+            ("projected-return", false, 0, 2, text),
+            ("projected-return-sibling", false, 1, 2, sibling.as_str()),
+            ("projected-return-tree", false, 3, 1, tree),
+            ("projected-return-tree-marked", false, 3, 1, marked_tree.as_str()),
+            ("fallible-refusal", true, 0, 0, guarded.as_str()),
         ] {
             let parsed = parse_source(source.clone(), authored.to_owned(), &[]);
             assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
@@ -21220,7 +21238,7 @@ fn projected_owner_returns_detached_backing_and_extent_to_exact_ordinary_receive
                 assert_eq!(error, "fallible receiver cannot use an ordinary projected result producer");
                 continue;
             }
-            let ir = emitted.unwrap().to_text();
+            let ir = emitted.unwrap_or_else(|error| panic!("{row}: {error}")).to_text();
             let context = Context::create();
             let module = context.create_module_from_ir(
                 MemoryBuffer::create_from_memory_range_copy(ir.as_bytes(), "detached projected result"),
@@ -21242,15 +21260,15 @@ fn projected_owner_returns_detached_backing_and_extent_to_exact_ordinary_receive
                     .filter(|&instruction| CallSiteValue::try_from(instruction).ok()
                         .is_some_and(|call| call.get_called_fn_value() == Some(target))).collect()
             }
-            assert_eq!(calls(extract, alloc).len(), 1 + usize::from(keep_sibling));
-            assert_eq!(calls(extract, free).len(), usize::from(keep_sibling),
+            assert_eq!(calls(extract, alloc).len(), 1 + callee_frees);
+            assert_eq!(calls(extract, free).len(), callee_frees,
                 "callee transfers the result and retires only the unreturned sibling");
             assert!(calls(observe, alloc).is_empty(), "receiving the pair does not allocate again");
             assert_eq!(calls(observe, free).len(), 1);
             assert!(extract.get_type().get_return_type().unwrap().is_struct_type());
             let [producer] = calls(observe, extract).try_into().unwrap();
             let guards = calls(observe, bounds);
-            assert_eq!(guards.len(), 2);
+            assert_eq!(guards.len(), caller_guards);
             for guard in guards {
                 let count = known_field_operand(guard, 1).unwrap().as_instruction_value().unwrap();
                 assert_eq!(count.get_opcode(), InstructionOpcode::ExtractValue);
