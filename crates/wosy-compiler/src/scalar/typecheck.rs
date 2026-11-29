@@ -3907,7 +3907,10 @@ fn check_expression_type_in_module(
                     | BinaryOperator::Greater
                     | BinaryOperator::GreaterEqual
             );
-            if comparison && (is_null_expression(left) || is_null_expression(right)) {
+            if comparison && (is_null_expression(left)
+                || is_null_expression(right)
+                || matches!(left.as_ref(), ScalarExpression::Float { .. }))
+            {
                 return expression_type_in_module_expected(
                     expression,
                     None,
