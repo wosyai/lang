@@ -3,7 +3,7 @@ use super::{
     admit_checked_namespace_authority, check_source_marker, child_edge, file_source, key, read_index, validate_file,
     validate_shape, validate_snapshot_with, write_edge, write_node,
     project_declarations::UnpublishedDeclarations,
-    retention_plan::{PreparedAllocation, SourceLease, SourceRead, MAX_RETAINED_DECLARATION_BYTES},
+    retention_plan::{PreparedAllocation, SourceLease, SourceRead},
     RootedClosedComptimeProjection, RootedClosedComptimeRefusal, RootedClosedComptimeRequest,
     RootedPairCallGraphComptimeProjection,
     CheckedFile, Expected, FileTree, Index, PreparedBaseModule, PublishReport, Result,
@@ -946,8 +946,10 @@ impl SourceStorageWorker {
                 let (projection, projection_bytes) = observe(store, &mut valid)?;
                 let ValidatedProposal { admission, config, index, mut work, authored_comptime, .. } = valid;
                 let declarations = store.prepare_unpublished_declarations(tx, &config.entry, index, &mut work,
-                    declaration_bytes.min(MAX_RETAINED_DECLARATION_BYTES))?;
-                allocation.charge(declarations.declaration_bytes + projection_bytes)?;
+                    declaration_bytes)?;
+                let total = declarations.declaration_bytes.checked_add(projection_bytes)
+                    .ok_or("base declaration and projection byte accounting overflow")?;
+                allocation.charge(total)?;
                 let identity = prepared_identity(&admission, declarations.entry_projection, store.derivation_image());
                 Ok((identity, admission, declarations, authored_comptime, projection, allocation))
             },

@@ -21,7 +21,6 @@ const SHARED: u8 = PROTECTED | CANDIDATE;
 const MAX_BUILD_SESSIONS: usize = 64;
 const MAX_CENSUS_ENCODED_BYTES: usize = 64 << 20;
 const MAX_LIVE_BASE_PREPARATIONS: usize = 8;
-pub(super) const MAX_RETAINED_DECLARATION_BYTES: usize = 16 << 20;
 
 /// Direct reads and expiring client sessions share the existing read gate.
 /// A started query holds a direct read independently of the session owner.
@@ -59,8 +58,7 @@ impl PreparedAllocation {
     pub(super) fn charge(&mut self, bytes: usize) -> Result<()> {
         let mut reads = self.reads.lock().expect("source reader registry");
         reads.prepared_bytes = (reads.prepared_bytes - self.bytes).checked_add(bytes)
-            .filter(|&total| total <= MAX_RETAINED_DECLARATION_BYTES)
-            .ok_or("live base declaration preparations exceed retained declaration bytes")?;
+            .ok_or("live base declaration preparation accounting overflow")?;
         self.bytes = bytes;
         Ok(())
     }
@@ -943,14 +941,18 @@ mod lease_tests {
     }
 
     #[test]
-    fn passive_preparation_charges_share_the_live_store_budget() {
+    fn passive_preparation_charges_account_for_live_owners_without_a_byte_ceiling() {
         let reads = SourceReads::default();
         let mut first = reads.reserve_preparation().unwrap();
         let mut second = reads.reserve_preparation().unwrap();
-        first.charge(MAX_RETAINED_DECLARATION_BYTES).unwrap();
-        assert!(second.charge(1).is_err());
+        let above_former_limit = (16 << 20) + 1;
+        first.charge(above_former_limit).unwrap();
+        second.charge(above_former_limit).unwrap();
+        assert_eq!(reads.0.lock().unwrap().prepared_bytes, 2 * above_former_limit);
+        assert!(second.charge(usize::MAX).is_err());
+        assert_eq!(reads.0.lock().unwrap().prepared_bytes, 2 * above_former_limit);
         drop(first);
-        second.charge(MAX_RETAINED_DECLARATION_BYTES).unwrap();
+        assert_eq!(reads.0.lock().unwrap().prepared_bytes, above_former_limit);
         drop(second);
         let registry = reads.0.lock().unwrap();
         assert_eq!((registry.prepared, registry.prepared_bytes), (0, 0));
