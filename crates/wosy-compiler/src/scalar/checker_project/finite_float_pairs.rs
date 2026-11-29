@@ -148,8 +148,12 @@ impl Plan {
             _=>return None,
         };
         let ty=&left.ty;
+        let [result]=body.boundary.results.as_slice() else {return None;};
+        let result=&result.ty;
         let st=&body.structure;
-        if !matches!(ty,ScalarType::F32|ScalarType::F64)            || !body.checker_returns_unit() || !body.checker_closed_calling_frame()
+        if !matches!(ty,ScalarType::F32|ScalarType::F64)
+            || !(*result==ScalarType::Unit || *result==ScalarType::Bool || result==ty)
+            || !body.checker_closed_calling_frame()
             || body.contextual_formal().is_some() || !body.call_occurrences.is_empty()
             || !body.callable_escapes.is_empty() || !st.module_storage_uses.is_empty()
             || st.checker_directives.is_empty() {return None;}
@@ -215,6 +219,18 @@ impl Plan {
         // Every skipped binding is a total value-only operation, including
         // a declaration outside the active branch or not used by a require.
         for &initializer in locals.values() { operand(initializer)?; }
+        if result==ty {
+            // A direct float output is observationally irrelevant to an
+            // independently checked activation, but must still be total.
+            for block in &st.blocks {
+                for slot in block.final_outputs() {
+                    if slot.output!=0 || st.checked_types.expressions.get(&slot.expression)!=Some(ty) {return None;}
+                    if !matches!(body.conditionals.get(&slot.expression),Some(ConditionalRegion::Value {..})) {
+                        operand(slot.expression)?;
+                    }
+                }
+            }
+        }
         let mut atom=|at| {
             use Operand::{Axis,Fixed};
             if let Some(&known)=st.observed_bool_literals.get(&at) {
@@ -265,9 +281,21 @@ impl Plan {
         let mut collected=0usize;
         let blocks=st.blocks.iter().map(|block| {
             if block.unsafe_context {return None;}
-            block.items.iter().filter(|item| !matches!(item.kind,BlockItemKind::Binding(_))).map(|item| {
-                let BlockItemKind::Evaluation {expression}=&item.kind else {return None;};
-                let at=*expression;
+            let mut planned=Vec::new();
+            for item in &block.items {
+                let (at,expected)=match &item.kind {
+                    BlockItemKind::Binding(_)=>continue,
+                    BlockItemKind::Evaluation {expression}=>(*expression,&ScalarType::Unit),
+                    BlockItemKind::FinalOutput(slot) if slot.output==0 && *result!=ScalarType::Unit => {
+                        if st.checked_types.expressions.get(&slot.expression)!=Some(result) {return None;}
+                        if body.conditionals.get(&slot.expression).is_none() {
+                            if *result==ScalarType::Bool {prepare_predicate(slot.expression)?;}
+                            continue;
+                        }
+                        (slot.expression,result)
+                    }
+                    _=>return None,
+                };
                 if let Some(directive)=st.checker_directives.get(&at) {
                     if directive.operation!=CheckerOperation::Require || directive.output.has_module_values
                         || !directive.output.state_files.is_empty()
@@ -284,9 +312,9 @@ impl Plan {
                         Obligation::Predicate(prepare_predicate(test)?)
                     };
                     collected=collected.checked_add(1)?;
-                    Some(Item::Require {site:at,obligation})
+                    planned.push(Item::Require {site:at,obligation});
                 } else {
-                    if st.checked_types.expressions.get(&at)!=Some(&ScalarType::Unit) {return None;}
+                    if st.checked_types.expressions.get(&at)!=Some(expected) {return None;}
                     let (test,yes,no)=match body.conditionals.get(&at)? {
                         ConditionalRegion::Value {condition,then_block,else_block,resume,..} if *resume==at=>
                             (*condition,*then_block,Some(*else_block)),
@@ -294,9 +322,10 @@ impl Plan {
                             (*condition,*then_block,None),
                         _=>return None,
                     };
-                    Some(Item::Branch {condition:body.occurrences.get(test.0)?.span,predicate:prepare_predicate(test)?,yes,no})
+                    planned.push(Item::Branch {condition:body.occurrences.get(test.0)?.span,predicate:prepare_predicate(test)?,yes,no});
                 }
-            }).collect::<Option<Vec<_>>>()
+            }
+            Some(planned)
         }).collect::<Option<Vec<_>>>()?;
         (collected==st.checker_directives.len()).then_some(Self {root:st.root,blocks,predicates,extent,zero:sign,paired:second.is_some()})
     }

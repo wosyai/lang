@@ -3408,3 +3408,42 @@ fn finite_float_lexical_aliases_preserve_original_binding_identity_across_branch
         }
     }
 }
+
+#[test]
+fn finite_float_pure_terminal_results_preserve_obligations_in_selected_value_branches() {
+    for layout in ["native","wasm-wasip1"] {
+        for ty in ["f32","f64"] {
+            let original=r#"%%start
+                bool(TYPE,TYPE) compare=fn(a,b){
+                    if (a<=b) {
+                        core.require(b>=a,{.stdout="B";.stderr="[bool-left]";.code=108;.files=[];});
+                        a==b
+                    } else {
+                        core.require(a>b,{.stdout="B";.stderr="[bool-right]";.code=109;.files=[];});
+                        false
+                    }
+                };
+                TYPE(TYPE) magnitude=fn(value){
+                    if (value<0.0) {
+                        core.require(-value>0.0,{.stdout="F";.stderr="[float-negative]";.code=110;.files=[];});
+                        -value
+                    } else {
+                        core.require(value>=0.0,{.stdout="F";.stderr="[float-nonnegative]";.code=111;.files=[];});
+                        value
+                    }
+                };
+            %%end"#.replace("TYPE",ty);
+            for manifest in ["",OPAQUE_CHECK_BUILDER] {
+                let fixture=Fixture::new();
+                for flags in [&["--declared-package"][..],&["--declared-package","--all-errors"][..]] {
+                    fixture.package("",layout,"dev",manifest,&original);
+                    assert_terminal(&fixture.run(flags),0,b"",b"");
+                    fixture.package("",layout,"dev",manifest,&original.replace("b>=a,{","b>a,{"));
+                    assert_terminal(&fixture.run(flags),108,b"B",b"[bool-left]");
+                    fixture.package("",layout,"dev",manifest,&original.replace("value>=0.0,{","value>0.0,{"));
+                    assert_terminal(&fixture.run(flags),111,b"F",b"[float-nonnegative]");
+                }
+            }
+        }
+    }
+}
