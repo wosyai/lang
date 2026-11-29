@@ -68,9 +68,7 @@ pub(super) fn resolve_program_types(
 }
 
 fn resolve_callable_types(function: &mut ScalarFunction, names: &BTreeMap<String, ScalarType>) {
-    if function.generic_parameters.is_empty() {
-        function.signature = resolve_type(&function.signature, names);
-    }
+    function.signature = resolve_scoped_type(&function.signature, names, &function.generic_parameters);
     if let ScalarType::Callable { outputs, .. } = &function.signature {
         for (value, output) in function
             .body
@@ -850,10 +848,9 @@ fn resolve_callable_types_project(
     declarations: &ScalarDeclarationEnvironment,
     current_module: usize,
 ) {
-    if function.generic_parameters.is_empty() {
-        function.signature =
-            resolve_type_in_project(&function.signature, declarations, current_module);
-    }
+    function.signature = resolve_scoped_type_in_project(
+        &function.signature, declarations, current_module, &function.generic_parameters,
+    );
     if let ScalarType::Callable { outputs, .. } = &function.signature {
         for (value, output) in function
             .body
