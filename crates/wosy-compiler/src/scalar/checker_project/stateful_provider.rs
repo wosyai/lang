@@ -60,6 +60,7 @@ struct Activation {
     slots: HashMap<ReferenceBindingId,ExactValue>,
     rank: Option<usize>,
     counter_entry: Option<(i32,i32)>,
+    field_rank_entry: Option<u64>,
     value_base: usize,
     entered_at: Option<SourceSpan>,
 }
@@ -401,6 +402,58 @@ impl ModuleCounterRank {
         let (before,bound)=entry?;
         let (after,new_bound)=self.observed(storage)?;
         (before<=bound && bound==new_bound && after>before).then_some(())
+    }
+}
+
+/// A finite boolean-valued nominal field vector can be a progress witness
+/// even when the recursive function has no integer argument, as in a
+/// worklist that closes one item per expansion. Select only an authentic
+/// typed destination written by this frame; neither its name nor the RHS
+/// is a substitute for reading exact values and checking rank decrease.
+struct FieldPopulationRank {
+    declaration: SourceSpan,
+    field: super::super::ScalarStructFieldId,
+    extent: u64,
+}
+
+impl FieldPopulationRank {
+    fn plan(body:&FunctionCallSites,target:PreparedCallable,owner:&SourceIdentity)->Option<Self> {
+        if !body.checker_returns_unit() { return None; }
+        let mut self_edges=body.structure.checker_direct_targets.values().filter(|&&child|child==target);
+        self_edges.next()?;
+        if self_edges.next().is_some() {return None;}
+        let mut rank:Option<Self>=None;
+        for assignment in body.assignments.values() {
+            let [rhs]=assignment.rhs_evaluations().as_slice() else {continue;};
+            let [destination]=assignment.destinations().as_slice() else {continue;};
+            if body.structure.prepared_range_literals.get(&rhs.expression)!=Some(&BigInt::from(1))
+                || !matches!(&destination.replacement,AssignmentReplacement::Resolved(ScalarType::I32))
+            {continue;}
+            let Some(place)=Place::indexed(body,destination.destination,&ScalarType::I32,owner) else {continue;};
+            let (Some(field),[(_,extent)])=(place.field,place.selectors.as_slice()) else {continue;};
+            if rank.as_ref().is_some_and(|prior|prior.declaration!=place.declaration||prior.field!=field||prior.extent!=*extent)
+            {return None;}
+            rank=Some(Self {declaration:place.declaration,field,extent:*extent});
+        }
+        rank
+    }
+
+    fn zeros(&self, storage:&ProjectedStorage,
+        read:&impl Fn(&ProjectedStorage,&super::super::checker_flow::ObservedNominalCell,&ScalarType)->Option<(ExactValue,usize)>,
+        work:&mut usize,
+    )->Option<u64> {
+        use super::super::checker_flow::ObservedNominalCell;
+        let mut zeros=0u64;
+        for index in 0..self.extent {
+            let cell=ObservedNominalCell {
+                cell:observed_f32_array::Cell {declaration:self.declaration.clone(),indices:Box::new([index])},
+                structure:self.field.structure.clone(),field:self.field.index,
+            };
+            let (value,cost)=read(storage,&cell,&ScalarType::I32)?;
+            charge_call_work(work,cost)?;
+            match rank_value(&value)? {0=>zeros+=1,1=>{},_=>return None}
+        }
+        Some(zeros)
     }
 }
 
@@ -755,6 +808,7 @@ pub(super) struct Dispatch<'a> {
     latest_pure:HashMap<PreparedCallable,(Vec<u32>,ExactValue,Option<Rc<ObservedTrace>>)>,
     range_ranks:HashMap<PreparedCallable,Option<RangeRank>>,
     counter_ranks:HashMap<PreparedCallable,Option<ModuleCounterRank>>,
+    field_population_ranks:HashMap<PreparedCallable,Option<FieldPopulationRank>>,
     requirement_conditions:HashMap<(PreparedCallable,OccurrenceOrdinal),Option<OccurrenceOrdinal>>,
 }
 
@@ -837,17 +891,20 @@ pub(super) fn run<'a>(
             Entry::Occupied(slot)=>Some(slot.get().clone()),
         }
     };
-    fn enter(body:&FunctionCallSites,target:PreparedCallable,args:Vec<ExactValue>,rank:Option<usize>,counter_entry:Option<(i32,i32)>,value_base:usize,entered_at:Option<SourceSpan>) -> Option<Activation> {
+    fn enter(body:&FunctionCallSites,target:PreparedCallable,args:Vec<ExactValue>,rank:Option<usize>,counter_entry:Option<(i32,i32)>,field_rank_entry:Option<u64>,value_base:usize,entered_at:Option<SourceSpan>) -> Option<Activation> {
         let ids=body.boundary.checker_parameter_bindings.as_ref()?;
         if ids.len()!=args.len() || args.len()!=body.boundary.parameters.len()
             || !body.boundary.parameters.iter().map(|p| p.ty.clone()).eq(args.iter().map(ExactValue::ty))
         { return None; }
-        Some(Activation { target, slots:ids.iter().cloned().zip(args).collect(),rank,counter_entry,value_base,entered_at })
+        Some(Activation { target, slots:ids.iter().cloned().zip(args).collect(),rank,counter_entry,field_rank_entry,value_base,entered_at })
     }
     let (_,body,ret)=get_symbol(&mut dispatch.declarations,target)?;
     let counter_entry=dispatch.counter_ranks.entry(target).or_insert_with(||
         ModuleCounterRank::plan(body,target,&project.modules[target.0].source)).as_ref().and_then(|rank|rank.observed(storage));
-    stack.push(enter(body,target,args,None,counter_entry,0,None)?);
+    let field_rank_entry=dispatch.field_population_ranks.entry(target).or_insert_with(||
+        FieldPopulationRank::plan(body,target,&project.modules[target.0].source))
+        .as_ref().and_then(|rank|rank.zeros(storage,&read_nominal_backing,&mut work));
+    stack.push(enter(body,target,args,None,counter_entry,field_rank_entry,0,None)?);
     active.insert(target);
     let output=if ret==ScalarType::Unit { Output::Unit } else { Output::Scalar };
     tasks.extend([Task::Finish(None,ret),Task::Block(body.structure.root,0,output)]);
@@ -1314,6 +1371,7 @@ pub(super) fn run<'a>(
                     values.push(ResultValue::Scalar(value));
                     continue;
                 }
+                let mut recursive_field_rank=None;
                 let rank=if child==frame.target {
                     let bindings=body.boundary.checker_parameter_bindings.as_deref()?;
                     let advancing=ranges.get(&child).copied().or_else(||
@@ -1325,6 +1383,13 @@ pub(super) fn run<'a>(
                         .or_insert_with(||ModuleCounterRank::plan(body,child,owner)).as_ref()
                     {
                         rank.decreases(frame.counter_entry,storage)?;
+                        None
+                    } else if let Some(rank)=dispatch.field_population_ranks.entry(child)
+                        .or_insert_with(||FieldPopulationRank::plan(body,child,owner)).as_ref()
+                    {
+                        let current=rank.zeros(storage,&read_nominal_backing,&mut work)?;
+                        if current>=frame.field_rank_entry? {return None;}
+                        recursive_field_rank=Some(current);
                         None
                     } else {
                     if out.ty==ScalarType::Unit || !matches!(tasks.last(),Some(Task::Finish(..))) { return None; }
@@ -1350,7 +1415,10 @@ pub(super) fn run<'a>(
                 let counter_entry=dispatch.counter_ranks.entry(child).or_insert_with(||
                     ModuleCounterRank::plan(callee,child,&project.modules[child.0].source))
                     .as_ref().and_then(|rank|rank.observed(storage));
-                stack.push(enter(callee,child,args,rank,counter_entry,values.len(),Some(entered))?);
+                let field_rank_entry=recursive_field_rank.or_else(||dispatch.field_population_ranks.entry(child)
+                    .or_insert_with(||FieldPopulationRank::plan(callee,child,&project.modules[child.0].source))
+                    .as_ref().and_then(|rank|rank.zeros(storage,&read_nominal_backing,&mut work)));
+                stack.push(enter(callee,child,args,rank,counter_entry,field_rank_entry,values.len(),Some(entered))?);
             }
             Task::Finish(site,ty) => {
                 if values.len()!=frame.value_base.checked_add(1)? { return None; }

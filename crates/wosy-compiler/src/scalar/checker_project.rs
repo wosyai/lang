@@ -43967,6 +43967,60 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
 
     #[cfg(feature = "internal-checker")]
     #[test]
+    fn observed_worklist_requires_strict_progress_in_current_nominal_field() {
+        use super::super::checker_flow::{ObservedNominalCell,ProjectedStorage,observed_f32_array::Cell};
+        let app=source("src/main.w","observed-worklist");
+        for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+            for reopened in [false,true] {
+                let mutation=if reopened {"edge[ix(id)].closed=0;"} else {""};
+                let code=format!(r#"%%start
+                    struct copy Entry {{i32 closed;}}
+                    Entry one={{.closed=0;}}; Entry[3] edge=[one,one,one]; i32 limit=3;
+                    u64(i32) ix=fn(i){{core.int_extend<u64>(i)}};
+                    i32(i32) first=fn(i){{ if(i>=limit) {{-1}} else {{
+                        if(edge[ix(i)].closed==0) {{i}} else {{first(i+1)}}
+                    }} }};
+                    unit() search=fn{{ i32 id=first(0); if(id>=0) {{
+                        edge[ix(id)].closed=1; {mutation} search();
+                    }}; }};
+                    %%end"#);
+                let prepared=prepare_checker_project(vec![(declarations(&app,&code),Vec::new())],vec![app.clone()],
+                    ScalarPreparationInputs {target_layout}).unwrap();
+                let (project,calls)=prepared.parts();
+                let root=&project.modules[0];
+                let decl=|name:&str|root.items.iter().find_map(|item|match item {
+                    ScalarItem::Binding(b) if b.name==name=>Some(wosy_syntax::SourceSpan::new(app.clone(),b.name_span)),
+                    _=>None,
+                }).unwrap();
+                let target=(0,root.items.iter().position(|x|matches!(x,ScalarItem::Function(f) if f.name=="search")).unwrap());
+                let id=root.structs.iter().find(|x|x.name=="Entry").unwrap().id.clone();
+                let cell=|index| ObservedNominalCell {cell:Cell {declaration:decl("edge"),indices:Box::new([index])},
+                    structure:id.clone(),field:0};
+                for last in [None,Some(0),Some(2)] {
+                    let mut row=ProjectedStorage::default();
+                    row.observe_scalar(decl("limit"),&ScalarType::I32,&3.into()); row.observe_aggregate(decl("edge"));
+                    for (index,value) in [Some(0),Some(0),last].into_iter().enumerate() {
+                        if let Some(value)=value {row.overwrite_integer_field(cell(index as u64),ScalarType::I32,value).unwrap();}
+                    }
+                    let before=row.clone();
+                    let mut dispatch=stateful_provider::Dispatch::default();
+                    let result=stateful_provider::run(project,calls,target,Vec::new(),&mut row,true,&mut dispatch,&HashMap::new(),
+                        &[InitializationVisit::Started],false,&std::cell::Cell::new(false),|_,_,_|None,
+                        |storage,cell,ty|Some((ObservedExactValue::Integer(ty.clone(),storage.observed_integer_field(cell,ty)?.into()),1)));
+                    if !reopened&&last==Some(0) {
+                        assert!(result.is_some());
+                        assert!((0..3).all(|i|row.observed_integer_field(&cell(i),&ScalarType::I32)==Some(1)));
+                    } else {
+                        assert!(result.is_none());
+                        assert!(row==before);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
     #[ignore = "requires pinned Ferry navigation source"]
     fn pinned_ferry_selected_route_tail_publishes_actual_phone_not_adjacent_node() {
         use super::super::checker_flow::{ObservedNominalCell, ProjectedStorage, observed_f32_array::Cell, projected_f32::ExactF32};
