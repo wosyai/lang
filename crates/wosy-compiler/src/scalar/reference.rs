@@ -1756,12 +1756,13 @@ impl<'a> ReferenceFlowBuilder<'a> {
         read_mode: ExpressionReadMode,
     ) -> Result<ReferenceValue, ReferenceAnalysisError> {
         let before = self.cursor;
-        // Nested arms must not retain a general expression frame, which
-        // also reserves stack for unrelated call/aggregate cases.
+        // Nested branches and binary operands must not retain a general
+        // expression frame, which reserves space for unrelated call/aggregate cases.
         let value = match expression {
             ScalarExpression::If { .. } | ScalarExpression::UnitIf { .. } => {
                 self.evaluate_conditional_expression(expression, scope, ordinal, read_mode)
             }
+            ScalarExpression::Binary { .. } => self.evaluate_binary_expression(expression, scope, ordinal),
             _ => self.evaluate_expression(expression, scope, ordinal, read_mode),
         }?;
         if self.capture_call_points && self.cursor != before {
@@ -1946,6 +1947,115 @@ impl<'a> ReferenceFlowBuilder<'a> {
             }
             _ => unreachable!("only typed value and unit conditionals use the conditional evaluator"),
         }
+    }
+
+    fn evaluate_binary_expression(
+        &mut self,
+        expression: &ScalarExpression,
+        scope: ReferenceScopeId,
+        ordinal: OccurrenceOrdinal,
+    ) -> Result<ReferenceValue, ReferenceAnalysisError> {
+        let ScalarExpression::Binary { operator, left, right, .. } = expression else {
+            unreachable!("only binary expressions use the binary evaluator");
+        };
+        let span = expression_span(expression);
+        let parent = OccurrenceParent::Expression(ordinal);
+        let calls = self.call_sites;
+        let mut checked_comparison = None;
+        let mut guarded_short_circuit = None;
+        if matches!(operator, BinaryOperator::And | BinaryOperator::Or) {
+            let region = &calls.short_circuits[&ordinal];
+            if let Some((owner, present_on_true)) = self.guarded_fallible_binding(left, region.left)? {
+                self.local_borrow = None;
+                let left_end = self.point(CfgPointKind::Evaluate(left.as_ref().clone()),
+                    expression_span(left), scope, BTreeSet::new());
+                self.aggregate_result.conditional_input_barriers.insert(left_end);
+                let branch = self.point(CfgPointKind::Branch { condition: left.as_ref().clone() },
+                    expression_span(left), scope, BTreeSet::new());
+                let incoming_checked = self.checked.clone();
+                self.expression(right, scope, region.right)?;
+                self.checked.extend(incoming_checked);
+                // Both paths meet at Boolean evaluation; provisional origins
+                // from the evaluated operand cannot stand for the bypass.
+                self.origins.clear();
+                guarded_short_circuit = Some((branch, region.left, owner, present_on_true));
+            } else {
+                self.expression(left, scope, region.left)?;
+                // Keep other historical scalar short circuits out of the
+                // exact aggregate branch/producer proof.
+                if let Some(left_end) = self.cursor {
+                    self.aggregate_result.conditional_input_barriers.insert(left_end);
+                }
+                self.expression(right, scope, region.right)?;
+            }
+        } else {
+            let left_ordinal = self.expression_ordinal(parent, OccurrenceEdge::BinaryLeft);
+            let right_ordinal = self.expression_ordinal(parent, OccurrenceEdge::BinaryRight);
+            self.expression(left, scope, left_ordinal)?;
+            let left_point = self.cursor.expect("evaluated left scalar operand");
+            self.expression(right, scope, right_ordinal)?;
+            if self.aggregate_facts.tracks_read_sources()
+                && matches!(operator, BinaryOperator::Equal | BinaryOperator::NotEqual)
+            {
+                let right_point = self.cursor.expect("evaluated right scalar operand");
+                for (view, ordinal, null) in [(left_point, left_ordinal, right_point), (right_point, right_ordinal, left_point)] {
+                    if self.aggregate_facts.raw_nulls.contains(&null)
+                        && matches!(calls.structure.checked_types.expressions.get(&ordinal), Some(ScalarType::RawPointer(_)))
+                    {
+                        self.aggregate_facts.read_consumers.insert(view);
+                    }
+                }
+            }
+            if calls.call_occurrences.len() == 2
+                && self.aggregate_facts.passive_checked_comparisons.len() < 3
+                && matches!(self.proof_points.backing_descriptor_install, ScalarDescriptorCandidates::One(..))
+                && matches!(operator, BinaryOperator::Equal | BinaryOperator::NotEqual)
+            {
+                let right_point = self.cursor.expect("evaluated right scalar operand");
+                for (view, view_ordinal, null_expression, null_ordinal) in [
+                    (left_point, left_ordinal, right.as_ref(), right_ordinal),
+                    (right_point, right_ordinal, left.as_ref(), left_ordinal),
+                ] {
+                    if matches!(&self.cfg.points[view.0].kind, CfgPointKind::Read { .. })
+                        && matches!(calls.structure.checked_types.expressions.get(&view_ordinal),
+                            Some(ScalarType::CheckedReference { mutability: ScalarReferenceMutability::Shared, inner })
+                                if aggregate::ordinary_value(inner))
+                    {
+                        if let ScalarExpression::Name { span, .. } = null_expression {
+                            if matches!(self.prepared_name_identity(null_ordinal, *span)?, Some(PlainNameIdentity::Null)) {
+                                checked_comparison = Some((view, *operator == BinaryOperator::NotEqual));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let point = self.point(
+            CfgPointKind::Evaluate(expression.clone()),
+            span,
+            scope,
+            BTreeSet::new(),
+        );
+        if let Some((branch, condition, binding, present_on_true)) = guarded_short_circuit {
+            let edges = &mut self.cfg.points[branch.0].successors;
+            let [rhs] = edges.as_slice() else {
+                return Err(self.missing_context(span, ReferenceAnalysisErrorReason::UnsupportedFallibleAllocationAccess));
+            };
+            let entries = if *operator == BinaryOperator::And { [*rhs, point] } else { [point, *rhs] };
+            edges.clear();
+            edges.extend(entries);
+            let rhs_on_true = *operator == BinaryOperator::And;
+            if present_on_true == rhs_on_true {
+                // && can be true only after true-left; || can be false
+                // only after false-left. Neither converse is true.
+                self.short_circuit_presence = Some((ordinal, binding.clone(), rhs_on_true));
+            }
+            self.proof_points.record_guarded_allocation(branch, condition, binding, entries, present_on_true);
+        }
+        if let Some(comparison) = checked_comparison {
+            self.aggregate_facts.passive_checked_comparisons.insert(point, comparison);
+        }
+        Ok(ReferenceValue::Other)
     }
 
     fn evaluate_expression(
@@ -2640,108 +2750,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 }
                 Ok(cast_origins.map_or(ReferenceValue::Uncomputed, ReferenceValue::Checked))
             }
-            ScalarExpression::Binary {
-                operator,
-                left,
-                right,
-                ..
-            } => {
-                let mut checked_comparison = None;
-                let mut guarded_short_circuit = None;
-                if matches!(operator, BinaryOperator::And | BinaryOperator::Or) {
-                    let region = &calls.short_circuits[&ordinal];
-                    if let Some((owner, present_on_true)) = self.guarded_fallible_binding(left, region.left)? {
-                        self.local_borrow = None;
-                        let left_end = self.point(CfgPointKind::Evaluate(left.as_ref().clone()),
-                            expression_span(left), scope, BTreeSet::new());
-                        self.aggregate_result.conditional_input_barriers.insert(left_end);
-                        let branch = self.point(CfgPointKind::Branch { condition: left.as_ref().clone() },
-                            expression_span(left), scope, BTreeSet::new());
-                        let incoming_checked = self.checked.clone();
-                        self.expression(right, scope, region.right)?;
-                        self.checked.extend(incoming_checked);
-                        // Both paths meet at Boolean evaluation; provisional origins
-                        // from the evaluated operand cannot stand for the bypass.
-                        self.origins.clear();
-                        guarded_short_circuit = Some((branch, region.left, owner, present_on_true));
-                    } else {
-                        self.expression(left, scope, region.left)?;
-                        // Keep other historical scalar short circuits out of the
-                        // exact aggregate branch/producer proof.
-                        if let Some(left_end) = self.cursor {
-                            self.aggregate_result.conditional_input_barriers.insert(left_end);
-                        }
-                        self.expression(right, scope, region.right)?;
-                    }
-                } else {
-                    let left_ordinal = self.expression_ordinal(parent, OccurrenceEdge::BinaryLeft);
-                    let right_ordinal = self.expression_ordinal(parent, OccurrenceEdge::BinaryRight);
-                    self.expression(left, scope, left_ordinal)?;
-                    let left_point = self.cursor.expect("evaluated left scalar operand");
-                    self.expression(right, scope, right_ordinal)?;
-                    if self.aggregate_facts.tracks_read_sources()
-                        && matches!(operator, BinaryOperator::Equal | BinaryOperator::NotEqual)
-                    {
-                        let right_point = self.cursor.expect("evaluated right scalar operand");
-                        for (view, ordinal, null) in [(left_point, left_ordinal, right_point), (right_point, right_ordinal, left_point)] {
-                            if self.aggregate_facts.raw_nulls.contains(&null)
-                                && matches!(calls.structure.checked_types.expressions.get(&ordinal), Some(ScalarType::RawPointer(_)))
-                            {
-                                self.aggregate_facts.read_consumers.insert(view);
-                            }
-                        }
-                    }
-                    if calls.call_occurrences.len() == 2
-                        && self.aggregate_facts.passive_checked_comparisons.len() < 3
-                        && matches!(self.proof_points.backing_descriptor_install, ScalarDescriptorCandidates::One(..))
-                        && matches!(operator, BinaryOperator::Equal | BinaryOperator::NotEqual)
-                    {
-                        let right_point = self.cursor.expect("evaluated right scalar operand");
-                        for (view, view_ordinal, null_expression, null_ordinal) in [
-                            (left_point, left_ordinal, right.as_ref(), right_ordinal),
-                            (right_point, right_ordinal, left.as_ref(), left_ordinal),
-                        ] {
-                            if matches!(&self.cfg.points[view.0].kind, CfgPointKind::Read { .. })
-                                && matches!(calls.structure.checked_types.expressions.get(&view_ordinal),
-                                    Some(ScalarType::CheckedReference { mutability: ScalarReferenceMutability::Shared, inner })
-                                        if aggregate::ordinary_value(inner))
-                            {
-                                if let ScalarExpression::Name { span, .. } = null_expression {
-                                    if matches!(self.prepared_name_identity(null_ordinal, *span)?, Some(PlainNameIdentity::Null)) {
-                                        checked_comparison = Some((view, *operator == BinaryOperator::NotEqual));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                let point = self.point(
-                    CfgPointKind::Evaluate(expression.clone()),
-                    span,
-                    scope,
-                    BTreeSet::new(),
-                );
-                if let Some((branch, condition, binding, present_on_true)) = guarded_short_circuit {
-                    let edges = &mut self.cfg.points[branch.0].successors;
-                    let [rhs] = edges.as_slice() else {
-                        return Err(self.missing_context(span, ReferenceAnalysisErrorReason::UnsupportedFallibleAllocationAccess));
-                    };
-                    let entries = if *operator == BinaryOperator::And { [*rhs, point] } else { [point, *rhs] };
-                    edges.clear();
-                    edges.extend(entries);
-                    let rhs_on_true = *operator == BinaryOperator::And;
-                    if present_on_true == rhs_on_true {
-                        // && can be true only after true-left; || can be false
-                        // only after false-left. Neither converse is true.
-                        self.short_circuit_presence = Some((ordinal, binding.clone(), rhs_on_true));
-                    }
-                    self.proof_points.record_guarded_allocation(branch, condition, binding, entries, present_on_true);
-                }
-                if let Some(comparison) = checked_comparison {
-                    self.aggregate_facts.passive_checked_comparisons.insert(point, comparison);
-                }
-                Ok(ReferenceValue::Other)
-            }
+            ScalarExpression::Binary { .. } =>
+                unreachable!("binary expressions dispatched outside the general evaluator"),
             ScalarExpression::ValueField { receiver, .. } => {
                 self.expression_child(receiver, scope, parent, OccurrenceEdge::ValueFieldReceiver)?;
                 self.point(CfgPointKind::Evaluate(expression.clone()), span, scope, BTreeSet::new());
