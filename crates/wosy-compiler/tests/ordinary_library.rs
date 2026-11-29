@@ -4419,6 +4419,29 @@ fn checked_reference_return_preserves_a_detached_projected_allocation() {
     verify_projected_checked_result(&source_text, 0);
 }
 
+#[test]
+fn checked_projected_reference_coexists_with_an_independent_owning_struct_result() {
+    let source_text = include_str!("fixtures/projected-owner-returned-reference.w").replace("%%end", r#"
+struct Reading { *?u8 data; u64 length; }
+Reading(u64) make_reading = fn(length) {
+    u8[length] backing;
+    backing[0] = 19;
+    *?u8 data = null;
+    unsafe { data = &?backing[0]; };
+    Reading reading_packet = { .data = data; .length = length; };
+    reading_packet
+};
+u64(u64) drive = fn(length) {
+    Reading left = make_reading(length);
+    Reading right = make_reading(length);
+    *Reading left_view = if (length == 0) { &right } else { &left };
+    (*left_view).length + right.length
+};
+u64 top_result = drive(2);
+%%end"#);
+    verify_projected_checked_result(&source_text, 0);
+}
+
 fn verify_projected_checked_result(source_text: &str, wrapper_count: usize) {
     let src = source("checked_projected_return", "src/main.w");
     for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {

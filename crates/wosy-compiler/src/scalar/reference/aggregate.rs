@@ -9128,6 +9128,69 @@ fn closed_aggregates<'a>(
             arm: *arm,
         });
     }
+    let checked_backing_uses = (!projected_checked_returns.is_empty()).then(||
+        CheckedBackingUseCensus::collect(reservations, &module_at, &declarations, initializers.clone()))
+        .transpose()?;
+    let seal_projected_checked_routes = |result: &mut ClosedAggregates| {
+        if let Some(uses) = &checked_backing_uses {
+            let mut routes = Vec::new();
+            let mut wrapper_claims = BTreeMap::<BodyKey, usize>::new();
+            'projected: for (&producer, plan) in projected_checked_returns {
+                if result.bodies.contains_key(&producer) { continue; }
+                let mut pending = vec![producer];
+                let mut visited = BTreeSet::from([producer]);
+                let mut wrappers = BTreeMap::new();
+                let mut receivers = Vec::new();
+                while let Some(current) = pending.pop() {
+                    let identity = (current.0, current.1);
+                    if uses.opaque || uses.excluded.contains(&identity) { continue 'projected; }
+                    let Some(sites) = uses.consumers.get(&identity) else { continue 'projected; };
+                    for site in sites {
+                        if !site.closed || projected_checked_returns.contains_key(&site.body) {
+                            continue 'projected;
+                        }
+                        let Some(input) = module_at(site.body.0) else { continue 'projected; };
+                        let Some(ScalarItem::Function(function)) = input.items.get(site.body.1)
+                            else { continue 'projected; };
+                        let Some(body_sites) = input.calls.function_body(site.body.1, site.body.2)
+                            else { continue 'projected; };
+                        let Some((facts, cfg)) = result_at(site.body, function) else { continue 'projected; };
+                        let caller = Body { facts, cfg, sites: body_sites, source: input.source,
+                            is_monomorphic: true, supports_input_result: false };
+                        if let Some(receive) = closed_checked_projected_receiver(
+                            &caller, site.occurrence, current, &declarations,
+                        ) {
+                            receivers.push((site.body, site.occurrence.0, receive));
+                        } else if crate::scalar::typecheck::is_module_private_name(&function.name)
+                            && !function.body.unsafe_context
+                            && !result.bodies.contains_key(&site.body)
+                            && visited.insert(site.body)
+                            && closed_checked_projected_forward(&caller, site.occurrence, current, &declarations).is_some()
+                        {
+                            wrappers.insert(site.body, site.occurrence.0);
+                            pending.push(site.body);
+                        } else { continue 'projected; }
+                    }
+                }
+                if receivers.is_empty() { continue; }
+                for &wrapper in wrappers.keys() { *wrapper_claims.entry(wrapper).or_default() += 1; }
+                routes.push((producer, plan, wrappers, receivers));
+            }
+            for (producer, plan, wrappers, receivers) in routes {
+                if wrappers.keys().any(|wrapper| wrapper_claims.get(wrapper) != Some(&1))
+                    || receivers.iter().any(|(caller, call, _)| result.bodies.get(caller).is_some_and(|body|
+                        body.projected_checked_receivers.contains_key(call)))
+                { continue; }
+                result.bodies.entry(producer).or_default().projected_checked_return = Some(plan.clone());
+                for (wrapper, occurrence) in wrappers {
+                    result.bodies.entry(wrapper).or_default().checked_backing_wrapper = Some(occurrence);
+                }
+                for (caller, call, receive) in receivers {
+                    result.bodies.entry(caller).or_default().projected_checked_receivers.insert(call, receive);
+                }
+            }
+        }
+    };
     let finalize_cohorts = |mut result: ClosedAggregates| -> Result<ClosedAggregates, String> {
         seal_fixed_view_backing(reservations, &module_at, &fixed_view_bodies, &declarations, &mut result)?;
         for (&target, sites) in &fallible_allocating_targets {
@@ -9318,70 +9381,10 @@ fn closed_aggregates<'a>(
         }
         install_fresh_recursive_recommits(reservations, &module_at, &bodies, &declarations, &mut result)?;
         ordinary.install(&module_at, &mut result)?;
+        seal_projected_checked_routes(&mut result);
         Ok(result)
     };
     if outgoing.is_empty() {
-        let checked_backing_uses = (!projected_checked_returns.is_empty()).then(||
-            CheckedBackingUseCensus::collect(reservations, &module_at, &declarations, initializers.clone()))
-            .transpose()?;
-        if let Some(uses) = &checked_backing_uses {
-            let mut routes = Vec::new();
-            let mut wrapper_claims = BTreeMap::<BodyKey, usize>::new();
-            'projected: for (&producer, plan) in projected_checked_returns {
-                if result.bodies.contains_key(&producer) { continue; }
-                let mut pending = vec![producer];
-                let mut visited = BTreeSet::from([producer]);
-                let mut wrappers = BTreeMap::new();
-                let mut receivers = Vec::new();
-                while let Some(current) = pending.pop() {
-                    let identity = (current.0, current.1);
-                    if uses.opaque || uses.excluded.contains(&identity) { continue 'projected; }
-                    let Some(sites) = uses.consumers.get(&identity) else { continue 'projected; };
-                    for site in sites {
-                        if !site.closed || projected_checked_returns.contains_key(&site.body) {
-                            continue 'projected;
-                        }
-                        let Some(input) = module_at(site.body.0) else { continue 'projected; };
-                        let Some(ScalarItem::Function(function)) = input.items.get(site.body.1)
-                            else { continue 'projected; };
-                        let Some(body_sites) = input.calls.function_body(site.body.1, site.body.2)
-                            else { continue 'projected; };
-                        let Some((facts, cfg)) = result_at(site.body, function) else { continue 'projected; };
-                        let caller = Body { facts, cfg, sites: body_sites, source: input.source,
-                            is_monomorphic: true, supports_input_result: false };
-                        if let Some(receive) = closed_checked_projected_receiver(
-                            &caller, site.occurrence, current, &declarations,
-                        ) {
-                            receivers.push((site.body, site.occurrence.0, receive));
-                        } else if crate::scalar::typecheck::is_module_private_name(&function.name)
-                            && !function.body.unsafe_context
-                            && !result.bodies.contains_key(&site.body)
-                            && visited.insert(site.body)
-                            && closed_checked_projected_forward(&caller, site.occurrence, current, &declarations).is_some()
-                        {
-                            wrappers.insert(site.body, site.occurrence.0);
-                            pending.push(site.body);
-                        } else { continue 'projected; }
-                    }
-                }
-                if receivers.is_empty() { continue; }
-                for &wrapper in wrappers.keys() { *wrapper_claims.entry(wrapper).or_default() += 1; }
-                routes.push((producer, plan, wrappers, receivers));
-            }
-            for (producer, plan, wrappers, receivers) in routes {
-                if wrappers.keys().any(|wrapper| wrapper_claims.get(wrapper) != Some(&1))
-                    || receivers.iter().any(|(caller, call, _)| result.bodies.get(caller).is_some_and(|body|
-                        body.projected_checked_receivers.contains_key(call)))
-                { continue; }
-                result.bodies.entry(producer).or_default().projected_checked_return = Some(plan.clone());
-                for (wrapper, occurrence) in wrappers {
-                    result.bodies.entry(wrapper).or_default().checked_backing_wrapper = Some(occurrence);
-                }
-                for (caller, call, receive) in receivers {
-                    result.bodies.entry(caller).or_default().projected_checked_receivers.insert(call, receive);
-                }
-            }
-        }
         let mut producers = bodies.iter().filter_map(|(&key, body)| {
             if !body.is_monomorphic || key.2.is_some() {
                 return None;
@@ -9438,9 +9441,12 @@ fn closed_aggregates<'a>(
         // long private return graph must not rescan every other function
         // for each selected forwarder.
         if producers.peek().is_some() {
-            let backing_uses = match checked_backing_uses {
-                Some(uses) => uses,
-                None => CheckedBackingUseCensus::collect(reservations, &module_at, &declarations, initializers.clone())?,
+            let ordinary_uses;
+            let backing_uses = if let Some(uses) = &checked_backing_uses {
+                uses
+            } else {
+                ordinary_uses = CheckedBackingUseCensus::collect(reservations, &module_at, &declarations, initializers.clone())?;
+                &ordinary_uses
             };
             let mut routes = Vec::new();
             let mut claims = BTreeMap::<BodyKey, usize>::new();
@@ -9450,7 +9456,7 @@ fn closed_aggregates<'a>(
                 let mut forwarders = Vec::new();
                 let mut sinks = Vec::new();
                 while let Some(body) = pending.pop() {
-                    let Some(receivers) = closed_checked_backing_consumers(&backing_uses, &bodies, &declarations, body)
+                    let Some(receivers) = closed_checked_backing_consumers(backing_uses, &bodies, &declarations, body)
                     else { continue 'candidate; };
                     for (next, incoming) in receivers {
                         if !seen.insert(next) { continue 'candidate; }
