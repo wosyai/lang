@@ -23730,13 +23730,23 @@ run(3,5,7,4);
             Err(failure) => failure.into_ordered_diagnostics(),
         };
         assert!(diagnostics.iter().any(|error| error.code == "B0003"), "{diagnostics:?}");
+        let free_middle_branch = free_middle.replace("unsafe { core.free(&upper[0].lower); };",
+            "if (rows == 3) { unsafe { core.free(&upper[0].lower); }; };");
+        let maybe_missing_child = free_middle_branch.replace("}; found",
+            "}; *(u64[]) gone = &upper[0].lower[0].lower[0].payload; (*gone)[index] ^ found");
+        let diagnostics = match prepare(&maybe_missing_child) {
+            Ok(prepared) => analyze_scalar_build(&prepared).diagnostics().to_vec(),
+            Err(failure) => failure.into_ordered_diagnostics(),
+        };
+        assert!(diagnostics.iter().any(|error| error.code == "B0003"), "{diagnostics:?}");
         for (program, fixture, allocations) in [(text, "indexed-storage-tree", 4),
             (conditional.as_str(), "indexed-storage-tree-joined", 4), (deep.as_str(), "indexed-storage-tree-deep", 42),
             (nested_read.as_str(), "indexed-storage-tree-read", 4),
             (through_generic.as_str(), "indexed-storage-tree-generic", 4),
             (free_leaf.as_str(), "indexed-storage-tree-free-leaf", 4), (free_tree.as_str(), "indexed-storage-tree-free-root", 4),
             (free_root_branch.as_str(), "indexed-storage-tree-free-root-branch", 4),
-            (free_middle.as_str(), "indexed-storage-tree-free-interior", 4)] {
+            (free_middle.as_str(), "indexed-storage-tree-free-interior", 4),
+            (free_middle_branch.as_str(), "indexed-storage-tree-free-interior-branch", 4)] {
             let prepared = prepare(program).unwrap_or_else(|failure| panic!("{:?}", failure.into_ordered_diagnostics()));
             let build = analyze_scalar_build(&prepared);
             assert!(build.diagnostics().is_empty(), "{fixture}: {:?}", build.diagnostics());
@@ -23744,9 +23754,12 @@ run(3,5,7,4);
             let run = project_function_name(&source, "run");
             let caller = self_tail_test_body(&ir, "i64", &run);
             assert_eq!(caller.matches("call ptr @__wosy_core_alloc").count(), allocations, "{caller}");
-            let branching = fixture.ends_with("root-branch");
-            assert_eq!(caller.matches("call void @__wosy_core_free").count(), allocations * (1 + usize::from(branching)), "{caller}");
-            assert_eq!(caller.matches("load i1, ptr %indexed_root_present").count(), usize::from(branching), "{caller}");
+            let root_branch = fixture.ends_with("root-branch");
+            let interior_branch = fixture.ends_with("interior-branch");
+            let free_sites = if root_branch { allocations * 2 } else if interior_branch { allocations * 2 - 1 } else { allocations };
+            assert_eq!(caller.matches("call void @__wosy_core_free").count(), free_sites, "{caller}");
+            assert_eq!(caller.matches("load i1, ptr %indexed_root_present").count(), usize::from(root_branch), "{caller}");
+            assert_eq!(caller.matches("load i1, ptr %indexed_child_present").count(), usize::from(interior_branch), "{caller}");
             if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
                 let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
                 let adapter = format!(r#"

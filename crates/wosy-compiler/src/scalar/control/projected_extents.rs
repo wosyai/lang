@@ -1238,7 +1238,7 @@ impl<'a> ProjectedExtents<'a> {
                 let owned = children.remove(owner)?;
                 if let Some(descendants) = nested.remove(owner) {
                     for ((index, field), child) in descendants {
-                        if owned.get(field)?.get(index) != Some(&IndexedChildPresence::Live) { return None; }
+                        owned.get(field)?.get(index)?;
                         pending.push(child);
                     }
                 }
@@ -1532,11 +1532,17 @@ impl<'a> ProjectedExtents<'a> {
                     || *presence != IndexedChildPresence::Live
                 { return None; }
                 let key = (&release.row, &release.field);
-                if let Some(subtree) = live.nested.get_mut(root).and_then(|nested| nested.remove(&key)) {
-                    if drain(subtree, &mut live.children, &mut live.nested, &mut live.nested_owners)?.into_iter()
-                        .any(|(_, fields)| fields.values().any(|rows| rows.values().any(|p| *p != IndexedChildPresence::Live)))
-                    { return None; }
-                    if live.nested.get(root).is_some_and(|nested| nested.is_empty()) { live.nested.remove(root); }
+                if let Some(subtree) = live.nested.get(root).and_then(|nested| nested.get(&key)).copied() {
+                    // Keep the authored inventory available on alternate
+                    // predecessors. Presence, not the sidecar's existence,
+                    // says whether this path still owns a child.
+                    let mut pending = vec![subtree];
+                    while let Some(owner) = pending.pop() {
+                        if live.children.get(owner)?.values().any(|fields|
+                            fields.values().any(|p| *p != IndexedChildPresence::Live))
+                        { return None; }
+                        if let Some(children) = live.nested.get(owner) { pending.extend(children.values().copied()); }
+                    }
                 }
                 *live.children.get_mut(root)?.get_mut(&release.field)?.get_mut(&release.row)? = IndexedChildPresence::Released;
             }
@@ -1609,8 +1615,7 @@ impl<'a> ProjectedExtents<'a> {
                 let key = (&receipt.index, &receipt.child_field);
                 let old = live.nested.get_mut(owner).and_then(|nested| nested.remove(&key));
                 if let Some(old) = old {
-                    if previous != IndexedChildPresence::Live
-                        || drain(old, &mut live.children, &mut live.nested, &mut live.nested_owners)?.into_iter()
+                    if drain(old, &mut live.children, &mut live.nested, &mut live.nested_owners)?.into_iter()
                             .any(|(_, rows)| rows.values().any(|items| items.values().any(|p| *p != IndexedChildPresence::Live)))
                     { return None; }
                     if live.nested.get(owner).is_some_and(|nested| nested.is_empty()) { live.nested.remove(owner); }

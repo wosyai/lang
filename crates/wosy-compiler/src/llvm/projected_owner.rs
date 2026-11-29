@@ -582,24 +582,43 @@ fn retire_indexed_child_tree<'ctx>(
     owners: &mut IndexedChildOwners<'ctx>, plan: &ClosedProjectedOwner,
     child: IndexedChild<'ctx>, presence: IndexedChildPresence, retain_descendants: bool,
 ) -> Result<(), String> {
-    let mut pending = vec![(child, presence)];
-    while let Some((mut child, presence)) = pending.pop() {
-        if let Some(root) = child.subtree.take() {
-            if presence != IndexedChildPresence::Live {
-                return Err("indexed subtree does not have one present owner".into());
+    enum Task<'ctx> {
+        Retire(IndexedChild<'ctx>, IndexedChildPresence),
+        Resume(inkwell::basic_block::BasicBlock<'ctx>),
+    }
+    let mut pending = vec![Task::Retire(child, presence)];
+    while let Some(task) = pending.pop() {
+        let (mut child, mut presence) = match task {
+            Task::Retire(child, presence) => (child, presence),
+            Task::Resume(block) => {
+                state.builder.build_unconditional_branch(block).map_err(builder_error)?;
+                state.builder.position_at_end(block);
+                continue;
             }
-            // At an explicit conditional root release another predecessor
-            // still has this same allocation inventory. Only this path's
-            // runtime present flag is cleared; the later cleanup owns it
-            // on the complementary path.
+        };
+        if let Some(root) = child.subtree.take() {
+            if presence == IndexedChildPresence::Conditional {
+                let flag = child.flag.ok_or("conditional indexed subtree lacks its live flag")?;
+                let live = state.builder.build_load(context.bool_type(), flag, "indexed_subtree_live")
+                    .map_err(builder_error)?.into_int_value();
+                let parent = state.builder.get_insert_block().and_then(|block| block.get_parent())
+                    .ok_or("conditional indexed subtree lacks its containing function")?;
+                let releasing = context.append_basic_block(parent, "indexed_subtree_release");
+                let resume = context.append_basic_block(parent, "indexed_subtree_resume");
+                state.builder.build_conditional_branch(live, releasing, resume).map_err(builder_error)?;
+                state.builder.position_at_end(releasing);
+                pending.push(Task::Resume(resume));
+                presence = IndexedChildPresence::Live;
+            }
             let descendants = if retain_descendants { owners.get(&root).cloned() }
                 else { owners.remove(&root) }.ok_or("indexed subtree lost its actual child inventory")?;
-            pending.push((child, presence));
+            pending.push(Task::Retire(child, presence));
             for ((row, field), descendant) in descendants.into_iter().rev() {
                 let key = (root.clone(), row, field);
-                let status = plan.conditional_children.get(&key).or_else(|| plan.branch_children.get(&key))
-                    .copied().unwrap_or(IndexedChildPresence::Live);
-                pending.push((descendant, status));
+                let status = if presence == IndexedChildPresence::Released { presence }
+                    else { plan.conditional_children.get(&key).or_else(|| plan.branch_children.get(&key))
+                        .copied().unwrap_or(IndexedChildPresence::Live) };
+                pending.push(Task::Retire(descendant, status));
             }
         } else {
             retire_indexed_child(context, state, child, presence)?;
@@ -914,13 +933,14 @@ pub(super) fn release_indexed_child<'ctx>(
     }
     if child.flag.is_none() && matches!(child.storage, IndexedChildStorage::Dominating(_)) {
         children.remove(&key);
-    } else if child.subtree.is_some() {
+    } else if child.flag.is_none() && child.subtree.is_some() {
         // The projected lane's slot can still be needed for a later
         // checked install. It no longer owns the retired descendants.
         children.get_mut(&key).ok_or("indexed release changed its child slot")?.subtree = None;
     }
+    let retain = child.flag.is_some();
     retire_indexed_child_tree(context, state, &mut frame.children, &frame.plan, child,
-        IndexedChildPresence::Live, false)?;
+        IndexedChildPresence::Live, retain)?;
     state.projected_owner = Some(frame);
     Ok(true)
 }
