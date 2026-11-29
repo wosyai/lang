@@ -3745,7 +3745,12 @@ impl ClosedAggregates {
             } else { None };
             let alias_rows = std::cell::OnceCell::new();
             let plan = self.bodies.entry(body).or_default();
+            let mut forwarded = BTreeSet::new();
             for (&ordinal, origins) in &uses.calls {
+                if forwarded.contains(&ordinal) {
+                    if !plan.inline_checked_uses.insert(ordinal) { return Err("duplicate inline checked forwarding occurrence".into()); }
+                    continue;
+                }
                 let occurrence = OccurrenceOrdinal(ordinal);
                 let point = caller.cfg.primary_call_point(occurrence).ok_or("missing inline checked call point")?;
                 if !matches!(&caller.cfg.points[point.0].kind, CfgPointKind::Call {
@@ -3777,14 +3782,47 @@ impl ClosedAggregates {
                         return Err("inline checked result changed its immediate read receipt".into());
                     }
                 } else {
-                    let output = lexical_checked_forward_terminal(&caller, occurrence, point, mode, optional);
+                    let selected = if lexical_checked_forward_terminal(&caller, occurrence, point, mode, optional).is_some() {
+                        BTreeSet::from([ordinal])
+                    } else {
+                        if !wholly_checked_receiver_body(&caller) || !sites.structure.module_storage_uses.is_empty()
+                            || !sites.boundary.parameters.iter().all(|formal| ordinary_value(&formal.ty))
+                            || !matches!(sites.boundary.root_outputs.as_slice(),
+                                [RootOutputType { output: 0, ty: ScalarType::CheckedReference { mutability, inner } }]
+                                    if *mutability == mode && ordinary_value(inner))
+                        { return Err("inline checked conditional changes its declared return convention".into()); }
+                        let root = sites.structure.blocks.get(sites.structure.root.0)
+                            .ok_or("missing exact inline conditional root")?;
+                        let mut outputs = root.final_outputs();
+                        let returned = outputs.next().filter(|slot| slot.output == 0)
+                            .ok_or("missing inline conditional result slot")?;
+                        if outputs.next().is_some() { return Err("inline checked conditional has multiple results".into()); }
+                        let exact = references.projected_array_extents(module, item, arm)
+                            .ok_or("missing exact checked return flow")?;
+                        let allowed = uses.calls.keys().copied().map(|ordinal| {
+                            let point = caller.cfg.primary_call_point(OccurrenceOrdinal(ordinal))?;
+                            matches!(&caller.cfg.points.get(point.0)?.kind,
+                                CfgPointKind::Call { target: ResolvedCallTarget::LocalCallable(_), output: 0, .. })
+                                .then_some((point, ordinal))
+                        }).collect::<Option<BTreeMap<_, _>>>()
+                            .ok_or("inline conditional call changed its resolved target")?;
+                        exact.checked_forward_leaves_for_mode(returned.expression, &allowed, mode)
+                            .filter(|(leaves, _)| leaves.contains(&ordinal)).map(|(leaves, _)| leaves)
+                            .ok_or("inline checked result lacks an exact single leaf on every return")?
+                    };
+                    let optional = selected.iter().try_fold(false, |nullable, &ordinal| {
+                        if plan.inline_checked_uses.contains(&ordinal) { return None; }
+                        let point = caller.cfg.primary_call_point(OccurrenceOrdinal(ordinal))?;
+                        let (_, present) = checked_projected_call_origins(&caller, point, mode)?;
+                        Some(nullable || present)
+                    }).ok_or("inline conditional result changed its original or shared an already consumed call")?;
                     let Some(ScalarItem::Function(declaration)) = project.modules[module].items.get(item)
                         else { return Err("missing declared enclosing inline callable".into()); };
                     let authored = match arm {
                         Some(arm) => declaration.overload_arms.get(arm),
                         None => Some(declaration),
                     }.ok_or("missing exact enclosing inline callable arm")?;
-                    if output.is_none() || authored.body.unsafe_context
+                    if authored.body.unsafe_context
                         || !crate::scalar::typecheck::is_module_private_name(&declaration.name)
                         || plan.checked_backing_wrapper.is_some() || plan.projected_checked_return.is_some()
                         || plan.checked_backing_producer.is_some()
@@ -3843,7 +3881,9 @@ impl ClosedAggregates {
                             if visited.insert(user) { pending.push(user); }
                         }
                     }
-                    plan.checked_backing_wrapper = Some(ordinal);
+                    plan.checked_backing_wrapper = selected.first().copied();
+                    if selected.len() > 1 { plan.checked_backing_return_leaves = selected.clone(); }
+                    forwarded = selected;
                 }
                 if !plan.inline_checked_uses.insert(ordinal) { return Err("duplicate inline checked call occurrence".into()); }
             }

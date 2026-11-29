@@ -5145,9 +5145,18 @@ fn checked_projected_reference_forwards_a_selected_anonymous_original_to_its_cal
         "    *u64 held = slots[selector](count); *u64 next = held; next\n");
     let lexical_exclusive = exclusive.replace("    slots[selector](count)\n",
         "    *!u64 held = slots[selector](count); *!u64 next = held; next\n");
+    let branch = relayed.replace("    slots[selector](count)",
+        "    if (selector == 0) { slots[0](count) } else { slots[selector](count+1) }");
+    let branch_null = nullable_inline_checked_table(&branch).replace("; *result };", "; if (result == null) { 0 } else { *result } };");
+    let branch_exclusive = exclusive.replace("    slots[selector](count)", r#"    if (selector == 0) {
+        *!u64 first = slots[0](count); *!u64 moved = first; moved
+    } else {
+        *!u64 first = slots[selector](count+1); *!u64 moved = first; moved
+    }"#);
     let source = source("checked-anonymous-result-forward", "src/main.w");
     for (suffix, text) in [("", &text), ("-relayed", &relayed), ("-null", &optional), ("-exclusive", &exclusive),
-        ("-lexical", &lexical), ("-lexical-exclusive", &lexical_exclusive)] {
+        ("-lexical", &lexical), ("-lexical-exclusive", &lexical_exclusive),
+        ("-conditional", &branch), ("-conditional-null", &branch_null), ("-conditional-exclusive", &branch_exclusive)] {
         for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
             let prepared = prepare_scalar_project_with_access(vec![(declarations(&source, &text), Vec::new())],
                 vec![source.clone()], ScalarPreparationInputs { target_layout }, Some(wosy_stdlib_source::CheckedAccessComponent::linked()))
@@ -5163,7 +5172,7 @@ fn checked_projected_reference_forwards_a_selected_anonymous_original_to_its_cal
             let relay = module.get_function(&function_with_suffix(&module, "_choose")).unwrap();
             assert_eq!(relay.count_params(), 3);
             let body = relay.print_to_string().to_string();
-            assert_eq!(body.lines().filter(|line| line.contains("inline_checked_backing_call") && line.contains(" = call ")).count(), 1);
+            assert_eq!(body.lines().filter(|line| line.contains("inline_checked_backing_call") && line.contains(" = call ")).count(), if suffix.contains("-conditional") { 2 } else { 1 });
             assert!(!body.contains("@__wosy_core_alloc") && !body.contains("@__wosy_core_free"));
             assert_eq!(ir.lines().filter(|line| line.contains("call void @__wosy_core_free(ptr %checked_backing_base")).count(), 1);
             let observer = function_with_suffix(&module, "observe");
