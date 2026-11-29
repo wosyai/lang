@@ -993,7 +993,7 @@ fn capture_paired_runtime_extent<'ctx>(
     }
 }
 
-fn check_release_index<'ctx>(
+pub(super) fn check_release_index<'ctx>(
     state: &EmitState<'ctx, '_>,
     index: inkwell::values::IntValue<'ctx>,
     count: inkwell::values::IntValue<'ctx>,

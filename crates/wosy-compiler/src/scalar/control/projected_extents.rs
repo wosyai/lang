@@ -93,11 +93,23 @@ pub(crate) struct EmittableProjectedReturn {
     output: CfgPointId,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct EmittableIndexedOwnerInstall {
+    pub(crate) owner: ReferenceBindingId,
+    pub(crate) field: ScalarStructFieldId,
+    pub(crate) child: ReferenceBindingId,
+    pub(crate) element: ScalarType,
+    pub(crate) rhs: usize,
+    pub(crate) selector: usize,
+    pub(crate) index: u64,
+}
+
 pub(crate) type ProjectedFieldLane = (ReferenceBindingId, ScalarStructFieldId);
 
 #[derive(Clone, Debug)]
 pub(crate) struct ClosedProjectedOwner {
     pub(crate) bindings: HashMap<(usize, usize, usize), Vec<EmittableProjectedBindingEvent>>,
+    pub(crate) indexed_installs: HashMap<usize, EmittableIndexedOwnerInstall>,
     pub(crate) replacements: HashMap<usize, EmittableProjectedReplacement>,
     pub(crate) accesses: HashMap<usize, EmittableProjectedAccess>,
     pub(crate) borrows: HashMap<usize, EmittableProjectedBorrow>,
@@ -529,9 +541,21 @@ impl<'a> ProjectedExtents<'a> {
         let mut crossed_births = BTreeSet::new();
         let mut crossed_detaches = BTreeSet::new();
         let mut exact_detaches = BTreeSet::new();
+        let mut indexed_installs = HashMap::new();
+        for (&point, receipt) in &self.facts.indexed_owner_installs {
+            if returning.is_some() || !lanes.contains_key(&receipt.outer_field)
+                || !neutral.insert(point) || !assign.insert(point) || !transfers.insert(receipt.transfer)
+                || indexed_installs.insert(receipt.receiver.0, EmittableIndexedOwnerInstall {
+                    owner: receipt.owner.clone(), field: receipt.child_field.clone(),
+                    child: receipt.child.clone(), element: receipt.element.clone(),
+                    rhs: receipt.value.0, selector: receipt.selector.0, index: receipt.index,
+                }).is_some()
+            { return None; }
+        }
         let anchors = self.facts.projected_array_accesses.values()
             .map(|access| (&access.field.structure, access.detached_from.as_ref().unwrap_or(&access.owner)))
             .chain(borrows.values().map(|loan| (&loan.field.structure, &loan.owner)))
+            .chain(self.facts.indexed_owner_installs.values().map(|receipt| (&receipt.outer_field.structure, &receipt.carrier)))
             .chain(returning.as_ref().map(|output| (&output.field.structure, &output.source)))
             .collect::<BTreeSet<_>>();
         let terminals = self.retirement_owners(exit, anchors)?;
@@ -544,6 +568,10 @@ impl<'a> ProjectedExtents<'a> {
             let requested = if access.detached_from.is_some() { &[][..] }
                 else { std::slice::from_ref(&access.field) };
             roots.push(Probe::Before(point, &access.owner, requested));
+        }
+        for (&point, receipt) in &self.facts.indexed_owner_installs {
+            roots.push(Probe::Before(point, &receipt.owner, &[]));
+            roots.push(Probe::Before(receipt.rhs, &receipt.child, &[]));
         }
         for loan in borrows.values() {
             roots.push(Probe::Before(loan.issuance, &loan.owner, std::slice::from_ref(&loan.field)));
@@ -566,6 +594,11 @@ impl<'a> ProjectedExtents<'a> {
         let (retirements, detached_releases, vacant_releases) =
             self.verify_closed_owner_flow(&transitions, exit, &releases, &borrows, returning.as_ref())?;
         let mut plain_types = HashMap::new();
+        for receipt in self.facts.indexed_owner_installs.values() {
+            if plain_types.insert(&receipt.child, &receipt.element).is_some_and(|prior| prior != &receipt.element) {
+                return None;
+            }
+        }
         for transition in transitions.values().flatten() {
             let (binding, moved) = match transition {
                 T::FieldFromLiteral { source, transfer, .. }
@@ -708,7 +741,7 @@ impl<'a> ProjectedExtents<'a> {
                 _ => {}
             }
         }
-        Some(ClosedProjectedOwner { bindings, replacements, accesses, borrows,
+        Some(ClosedProjectedOwner { bindings, indexed_installs, replacements, accesses, borrows,
             elements: lanes.clone(), releases, returning, recover_standard_origin, detached_releases, vacant_releases })
     }
 
@@ -730,6 +763,9 @@ impl<'a> ProjectedExtents<'a> {
             // A vacant lane remembers exactly which detached local owns the
             // allocation, if it is still local. Its surviving slot isn't live.
             vacant: BTreeMap<Owner<'a>, Option<&'a ReferenceBindingId>>,
+            // No dynamic alias or implicit release is assumed for rows:
+            // reaching paths must agree on exactly which children they own.
+            children: BTreeMap<&'a ReferenceBindingId, BTreeSet<(u64, &'a ScalarStructFieldId)>>,
             transferred_result: bool,
         }
         #[derive(Clone, Copy)]
@@ -758,6 +794,11 @@ impl<'a> ProjectedExtents<'a> {
             let row = moves.entry(transfer).or_default();
             if row.iter().any(|(prior, _, _)| *prior == from) { return None; }
             row.push((from, key, detached));
+        }
+        for receipt in self.facts.indexed_owner_installs.values() {
+            if moves.insert(receipt.transfer, vec![((&receipt.child, None), None, Vacancy::Unchanged)]).is_some() {
+                return None;
+            }
         }
         let loan_starts: HashMap<_, _> = borrows.values().map(|loan| (loan.issuance, loan)).collect();
         if loan_starts.len() != borrows.len() { return None; }
@@ -794,6 +835,7 @@ impl<'a> ProjectedExtents<'a> {
             if let Some(moved) = moves.get(&point.id) {
                 for &(source, key, detached) in moved {
                     if live.loans.contains_key(&source)
+                        || live.children.contains_key(source.0)
                         || !live.owners.remove(&source) || !live.pending.insert((point.id, key))
                         || match detached {
                             Vacancy::Unchanged => false,
@@ -829,9 +871,18 @@ impl<'a> ProjectedExtents<'a> {
                     }
                 }
             }
+            if let Some(receipt) = self.facts.indexed_owner_installs.get(&point.id) {
+                let lane = (&receipt.owner, None);
+                if !live.owners.contains(&lane) || live.loans.contains_key(&lane)
+                    || !live.pending.remove(&(receipt.transfer, None))
+                    || !live.children.entry(&receipt.owner).or_default().insert((receipt.index, &receipt.child_field))
+                { return None; }
+            }
             if let Some(access) = self.facts.projected_array_accesses.get(&point.id) {
                 let owner = (&access.owner, access.detached_from.is_none().then_some(&access.field));
-                if live.loans.contains_key(&owner) || !live.owners.contains(&owner) { return None; }
+                if live.loans.contains_key(&owner) || !live.owners.contains(&owner)
+                    || (access.store_rhs.is_some() && live.children.contains_key(owner.0))
+                { return None; }
             }
             if let Some(borrow) = loan_starts.get(&point.id) {
                 let owner = (&borrow.owner, Some(&borrow.field));
@@ -857,6 +908,7 @@ impl<'a> ProjectedExtents<'a> {
                         let detached = live.vacant.remove(&lane)?;
                         if let Some(detached) = detached.filter(|owner| live.owners.remove(&(*owner, None))) {
                             if !leaving.contains(detached) { return None; }
+                            live.children.remove(detached);
                             detached_releases.insert((owner.clone(), field.clone()), detached.clone());
                         } else {
                             vacant_releases.insert((owner.clone(), field.clone()));
@@ -867,7 +919,7 @@ impl<'a> ProjectedExtents<'a> {
                     .is_some_and(|leaving| live.owners.iter().any(|(owner, _)| leaving.contains(owner)))
                 { return None; }
             }
-            if point.successors.is_empty() && (!live.owners.is_empty() || !live.pending.is_empty() || !live.vacant.is_empty()) {
+            if point.successors.is_empty() && (!live.owners.is_empty() || !live.pending.is_empty() || !live.vacant.is_empty() || !live.children.is_empty()) {
                 return None;
             }
             let mut transfer = Some(live);

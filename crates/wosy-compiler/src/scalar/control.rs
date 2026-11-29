@@ -71,6 +71,7 @@ pub(crate) struct CallablePointFacts {
     pub(super) projected_array_inputs: HashMap<super::CfgPointId, Vec<ProjectedArrayInput>>,
     pub(super) detached_projected_arrays: HashMap<super::ReferenceBindingId, (super::ReferenceBindingId, ScalarStructFieldId)>,
     pub(super) projected_array_accesses: HashMap<super::CfgPointId, ProjectedArrayAccess>,
+    pub(super) indexed_owner_installs: HashMap<super::CfgPointId, IndexedOwnerInstall>,
     pub(super) definitions: HashMap<(BlockOrdinal, usize, usize), BindingDefinition>,
     // None is the explicit detached/unprepared transfer mode.
     pub(super) scope_exit_bindings: Option<HashMap<super::CfgPointId, ScopeExitBindings>>,
@@ -279,6 +280,22 @@ pub(super) struct StandardProjectedBirth {
     pub(super) placeholder: super::CfgPointId,
     pub(super) count: OccurrenceOrdinal,
     pub(super) no_prior_owned_locals: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct IndexedOwnerInstall {
+    pub(super) owner: super::ReferenceBindingId,
+    pub(super) carrier: super::ReferenceBindingId,
+    pub(super) outer_field: ScalarStructFieldId,
+    pub(super) child_field: ScalarStructFieldId,
+    pub(super) child: super::ReferenceBindingId,
+    pub(super) element: ScalarType,
+    pub(super) receiver: OccurrenceOrdinal,
+    pub(super) selector: OccurrenceOrdinal,
+    pub(super) index: u64,
+    pub(super) rhs: super::CfgPointId,
+    pub(super) value: OccurrenceOrdinal,
+    pub(super) transfer: super::CfgPointId,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

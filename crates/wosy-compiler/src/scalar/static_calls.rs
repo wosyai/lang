@@ -814,7 +814,8 @@ impl<'a> ScalarBuildValidation<'a> {
             return Some(owner.clone());
         }
         let facts = self.results.callable_point_facts(module, item, arm)?;
-        let lanes = projected_field_lanes(&self.prepared.project, facts.projected_array_accesses.values().map(|access| &access.field))?;
+        let lanes = projected_field_lanes(&self.prepared.project, facts.projected_array_accesses.values().map(|access| &access.field)
+            .chain(facts.indexed_owner_installs.values().map(|install| &install.outer_field)))?;
         let extents = self.results.projected_array_extents(module, item, arm)?;
         if unit { extents.closed_owners(&lanes, HashMap::new()) }
         else { extents.closed_plain_scalar_owner(&lanes, scalar_calls) }

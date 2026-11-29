@@ -123,13 +123,21 @@ struct NamedPair<'ctx> {
     pair: ProjectedArrayPair<'ctx>,
 }
 
+// Runtime-array fields are erased in the ordinary nominal layout. For
+// an exact nonescaping indexed owner, keep the child pair separately,
+// keyed by containing allocation identity rather than by nominal type.
+type IndexedChildOwners<'ctx> =
+    BTreeMap<ReferenceBindingId, BTreeMap<(u64, ScalarStructFieldId), ProjectedArrayPair<'ctx>>>;
+
 pub(super) struct ProjectedOwnerEmitter<'ctx> {
     plan: ClosedProjectedOwner,
     literal_members: BTreeMap<usize, (ScalarStructFieldId, ReferenceBindingId)>,
     generated: BTreeMap<ReferenceBindingId, NamedPair<'ctx>>,
+    children: IndexedChildOwners<'ctx>,
     vacant: BTreeSet<(ReferenceBindingId, ScalarStructFieldId)>,
     fields: BTreeMap<(ReferenceBindingId, ScalarStructFieldId), ProjectedPairSlot<'ctx>>,
     bindings: BTreeSet<(usize, usize, usize)>,
+    indexed_installs: BTreeSet<usize>,
     replacements: BTreeSet<usize>,
     accesses: BTreeSet<usize>,
     borrows: BTreeSet<usize>,
@@ -143,13 +151,14 @@ impl<'ctx> ProjectedOwnerEmitter<'ctx> {
             let EmittableProjectedBinding::Literal { field, source, rhs } = &event.kind else { return None; };
             Some((*rhs, (field.clone(), source.clone())))
         }).collect();
-        Self { plan, literal_members, generated: BTreeMap::new(), vacant: BTreeSet::new(), fields: BTreeMap::new(), bindings: BTreeSet::new(),
-            replacements: BTreeSet::new(), accesses: BTreeSet::new(), borrows: BTreeSet::new(), released: false, returned: false }
+        Self { plan, literal_members, generated: BTreeMap::new(), children: BTreeMap::new(), vacant: BTreeSet::new(), fields: BTreeMap::new(), bindings: BTreeSet::new(),
+            indexed_installs: BTreeSet::new(), replacements: BTreeSet::new(), accesses: BTreeSet::new(), borrows: BTreeSet::new(), released: false, returned: false }
     }
 
     pub(super) fn finish(self) -> Result<(), String> {
         if !self.released || self.returned != self.plan.returning.is_some() || !self.generated.is_empty() || !self.fields.is_empty() || !self.vacant.is_empty()
             || self.bindings.len() != self.plan.bindings.len()
+            || !self.children.is_empty() || self.indexed_installs.len() != self.plan.indexed_installs.len()
             || self.replacements.len() != self.plan.replacements.len()
             || self.accesses.len() != self.plan.accesses.len() || self.borrows.len() != self.plan.borrows.len()
         {
@@ -163,6 +172,7 @@ impl<'ctx> ProjectedOwnerEmitter<'ctx> {
 // traversal. Authored occurrence census intentionally stays outside it.
 pub(super) struct BranchOwners<'ctx> {
     generated: BTreeMap<ReferenceBindingId, NamedPair<'ctx>>,
+    children: IndexedChildOwners<'ctx>,
     vacant: BTreeSet<(ReferenceBindingId, ScalarStructFieldId)>,
     fields: BTreeMap<(ReferenceBindingId, ScalarStructFieldId), ProjectedPairSlot<'ctx>>,
 }
@@ -170,7 +180,7 @@ pub(super) struct BranchOwners<'ctx> {
 pub(super) fn branch_owners<'ctx>(state: &EmitState<'ctx, '_>) -> Option<BranchOwners<'ctx>> {
     let frame = state.projected_owner.as_ref()?;
     Some(BranchOwners { generated: frame.generated.clone(), vacant: frame.vacant.clone(),
-        fields: frame.fields.clone() })
+        fields: frame.fields.clone(), children: frame.children.clone() })
 }
 
 pub(super) fn enter_other_arm<'ctx>(
@@ -183,6 +193,7 @@ pub(super) fn enter_other_arm<'ctx>(
         frame.generated = incoming.generated;
         frame.vacant = incoming.vacant;
         frame.fields = incoming.fields;
+        frame.children = incoming.children;
     }
 }
 
@@ -191,6 +202,8 @@ pub(super) fn join_arms<'ctx>(
 ) -> Result<(), String> {
     if let (Some(frame), Some(other)) = (&state.projected_owner, other) {
         if frame.vacant != other.vacant
+            || !frame.children.iter().flat_map(|(owner, fields)| fields.iter().map(move |(key, pair)| (owner, key, pair.backing, pair.extent)))
+                .eq(other.children.iter().flat_map(|(owner, fields)| fields.iter().map(move |(key, pair)| (owner, key, pair.backing, pair.extent))))
             || !frame.fields.iter().map(|(key, slot)| (key, slot.pair))
                 .eq(other.fields.iter().map(|(key, slot)| (key, slot.pair)))
             || !frame.generated.iter().map(|(key, entry)| (key, &entry.name, entry.pair.backing, entry.pair.extent))
@@ -481,6 +494,45 @@ pub(super) fn replace<'ctx>(
     Ok(true)
 }
 
+pub(super) fn install_indexed_owner<'ctx>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, '_>, assignment: &ScalarAssignment,
+) -> Result<bool, String> {
+    let Some(frame) = state.projected_owner.as_ref() else { return Ok(false); };
+    let Some(nodes) = state.body_call_nodes else { return Ok(false); };
+    let [target] = assignment.targets.as_slice() else { return Ok(false); };
+    let Some(ordinal) = nodes.place_ordinal(&target.place) else { return Ok(false); };
+    let Some(install) = frame.plan.indexed_installs.get(&ordinal).cloned() else { return Ok(false); };
+    let [rhs] = assignment.values.as_slice() else { return Err("indexed owner lost its exact value".into()); };
+    let crate::ScalarPlace::Field { base, field: ScalarFieldReference::Resolved(field), .. } = &target.place
+        else { return Err("indexed owner lost its exact field".into()); };
+    let crate::ScalarPlace::Index { base, index, .. } = base.as_ref()
+        else { return Err("indexed owner lost its exact row".into()); };
+    if *field != install.field || nodes.expression_ordinal(rhs) != Some(install.rhs)
+        || nodes.lexical_expression_binding(rhs) != Some(&install.child)
+        || nodes.expression_ordinal(index) != Some(install.selector)
+        || !matches!(index.as_ref(), ScalarExpression::Integer { value, .. }
+            if u64::try_from(value).ok() == Some(install.index))
+        || !matches!(nodes.named_place_root(base), Some(crate::scalar::control::NamedPlaceRootIdentity::Lexical(owner))
+            if owner == &install.owner)
+        || !matches!(nodes.checked_place_type(&target.place), Some(ScalarType::RuntimeArray { element, .. })
+            if element.as_ref() == &install.element)
+    { return Err("indexed owner differs from its exact checked row, field or value".into()); }
+    let mut frame = state.projected_owner.take().expect("selected indexed owner emission");
+    if !frame.indexed_installs.insert(ordinal) { return Err("duplicate indexed owner occurrence".into()); }
+    let outer = frame.generated.get(&install.owner).ok_or("indexed owner lost its containing array")?;
+    if !outer.pair.matches(state.target_layout, &ScalarType::Struct(install.field.structure.clone()))
+        || state.runtime_array_owners.get(&outer.name) != Some(&true)
+        || state.storage.get(&outer.name).is_none_or(|(backing, _)| backing != &outer.pair.backing)
+    { return Err("indexed owner does not belong to its containing array".into()); }
+    memory::check_release_index(state, context.i64_type().const_int(install.index, false), outer.pair.extent)?;
+    let child = take_generated(state, &mut frame, &install.child, &install.element)?;
+    if frame.children.entry(install.owner).or_default().insert((install.index, install.field), child).is_some() {
+        return Err("cannot overwrite a live indexed owner".into());
+    }
+    state.projected_owner = Some(frame);
+    Ok(true)
+}
+
 pub(super) fn capture_index<'ctx>(
     context: &'ctx Context, state: &mut EmitState<'ctx, '_>, place: &crate::ScalarPlace,
     element: &ScalarType,
@@ -600,6 +652,11 @@ pub(super) fn release_root<'ctx>(
             (true, Some(detached), false) => {
                 let element = frame.plan.elements.get(&release.1)
                     .ok_or("detached retirement lacks its element type")?.clone();
+                if let Some(children) = frame.children.remove(&detached) {
+                    for child in children.into_values() {
+                        release_pair(context, state, child)?;
+                    }
+                }
                 take_generated(state, &mut frame, &detached, &element)?
             }
             _ => return Err("projected cleanup disagrees with detached ownership".into()),

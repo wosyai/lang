@@ -3945,6 +3945,49 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 .is_some_and(|item| item.copy_policy == CopyPolicy::Copy))
     }
 
+    fn record_indexed_owner_install(&mut self, point: CfgPointId, destination: OccurrenceOrdinal, rhs: CfgPointId, written: OccurrenceOrdinal) {
+        if !self.capture_call_points || !self.capture_projected_owners { return; }
+        let installed = (|| {
+            let install = self.cfg.points.get(point.0)?;
+            let CfgPointKind::Assign { target, rhs_point, .. } = &install.kind else { return None; };
+            if *rhs_point != rhs || self.proof_points.evaluations.get(&written) != Some(&rhs) || install.scope != ReferenceScopeId(0) { return None; }
+            let ScalarPlace::Field { base, field: ScalarFieldReference::Resolved(child_field), .. } = &target.place
+                else { return None; };
+            let ScalarPlace::Index { base, index, .. } = base.as_ref() else { return None; };
+            let ScalarExpression::Integer { value, .. } = index.as_ref() else { return None; };
+            let index = u64::try_from(value).ok()?;
+            let ScalarPlace::Name { .. } = base.as_ref() else { return None; };
+            let (carrier, outer_field) = self.proof_points.detached_projected_arrays.get(&target.binding)?;
+            let [ReferencePlaceProjection::Index(_), ReferencePlaceProjection::Field(ScalarFieldReference::Resolved(field))] =
+                target.projections.as_slice() else { return None; };
+            if field != child_field { return None; }
+            let prefix = self.place_ordinal(OccurrenceParent::Place(destination), OccurrenceEdge::PlaceBase);
+            let root = self.place_ordinal(OccurrenceParent::Place(prefix), OccurrenceEdge::PlaceBase);
+            let selector = self.expression_ordinal(OccurrenceParent::Place(prefix), OccurrenceEdge::PlaceIndex);
+            let types = &self.call_sites.structure.checked_types;
+            let ScalarType::RuntimeArray { element, .. } = types.places.get(&destination)? else { return None; };
+            if !aggregate::ordinary_value(element) || types.expressions.get(&selector) != Some(&ScalarType::U64)
+                || !matches!(types.places.get(&prefix), Some(ScalarType::Struct(id)) if id == &child_field.structure)
+                || !matches!(types.places.get(&root), Some(ScalarType::RuntimeArray { element, .. })
+                    if matches!(element.as_ref(), ScalarType::Struct(id) if id == &child_field.structure))
+            { return None; }
+            let read = self.cfg.points.get(rhs.0)?;
+            let CfgPointKind::Read { binding: child } = &read.kind else { return None; };
+            let [transfer] = read.successors.as_slice() else { return None; };
+            let CfgPointKind::Move { owner, place, ty: ScalarType::RuntimeArray { element: moved, .. } } =
+                &self.cfg.points.get(transfer.0)?.kind else { return None; };
+            if owner != child || &place.binding != child || !place.projections.is_empty()
+                || moved != element || !self.cfg.allocations.contains(child)
+            { return None; }
+            Some(super::control::IndexedOwnerInstall {
+                owner: target.binding.clone(), carrier: carrier.clone(), outer_field: outer_field.clone(),
+                child_field: child_field.clone(), child: child.clone(), element: element.as_ref().clone(),
+                receiver: destination, selector, index, rhs, value: written, transfer: *transfer,
+            })
+        })();
+        if let Some(receipt) = installed { self.proof_points.indexed_owner_installs.insert(point, receipt); }
+    }
+
     fn record_runtime_array_field_site(
         &mut self, point: CfgPointId, ordinal: OccurrenceOrdinal, place: &ScalarPlace,
         borrow: Option<(ScalarReferenceMutability, ReferenceOriginId)>,
@@ -7203,6 +7246,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
             {
                 let canonical = self.proof_place(&target.place, slot.destination).into_owned();
                 self.record_runtime_array_field_site(install, slot.destination, &canonical, None);
+                if let Some(value) = primary_array_producer {
+                    self.record_indexed_owner_install(install, slot.destination, rhs_point, value);
+                }
             } else if capture.is_none() && assignment.targets.len() == 1 && assignment.values.len() == 1
                 && position == 0 && matches!(target.place, ScalarPlace::Index { ref base, .. }
                     if matches!(base.as_ref(), ScalarPlace::Field { .. })

@@ -22555,3 +22555,58 @@ define void @wosy_resource_row(i64 %write_first, i64 %count, i64 %index) {{
         }
     }
 }
+
+#[test]
+fn projected_owner_tracks_children_by_typed_row_and_retires_each_before_the_array() {
+    let text = "%%start
+struct Row { u64 marker; u8[] bytes; u64[] words; }
+struct Pack { Row[] rows; }
+unit(u64,u64,u64,u64) run = fn(count,bytes,words,other) {
+    Row[count] backing;
+    Pack sealed = { .rows = backing; };
+    Row[] rows = sealed.rows;
+    u8[bytes] first;
+    rows[0].bytes = first;
+    u64[words] second;
+    rows[0].words = second;
+    u64[other] third;
+    rows[1].words = third;
+};
+run(2,3,5,7);
+%%end";
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let source = SourceIdentity::new("project".into(), "package".into(), "src/projected-indexed-owner.w".into(), "r1".into());
+        let prepare = |text: &str| {
+            let parsed = parse_source(source.clone(), text.to_owned(), &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            crate::prepare_scalar_project_with_access(
+                vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+                vec![source.clone()], ScalarPreparationInputs { target_layout: layout },
+                Some(wosy_stdlib_source::CheckedAccessComponent::linked()))
+        };
+        let prepared = prepare(text).unwrap_or_else(|failure| panic!("{:?}", failure.into_ordered_diagnostics()));
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        let ir = emit_scalar_build_project_llvm(&build).unwrap().to_text();
+        let run = project_function_name(&source, "run");
+        let caller = self_tail_test_body(&ir, "void", &run);
+        assert_eq!(caller.matches("call ptr @__wosy_core_alloc").count(), 4, "{caller}");
+        assert_eq!(caller.matches("call void @__wosy_core_free").count(), 4, "{caller}");
+        let invalid = text.replace("rows[1].words = third", "rows[1].words = third; rows[0].words = second");
+        let errors = match prepare(&invalid) {
+            Ok(prepared) => analyze_scalar_build(&prepared).diagnostics().to_vec(),
+            Err(failure) => failure.into_ordered_diagnostics(),
+        };
+        assert!(errors.iter().any(|error| error.code == "B0003"), "{errors:?}");
+        if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
+            let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+            let adapter = format!(r#"
+define void @wosy_indexed_owner(i64 %rows, i64 %bytes, i64 %words, i64 %other) {{
+    call void @{run}(i64 %rows, i64 %bytes, i64 %words, i64 %other)
+    ret void
+}}
+"#);
+            write_projected_owner_qualification(out, target, "projected-indexed-owner", &ir, &adapter);
+        }
+    }
+}
