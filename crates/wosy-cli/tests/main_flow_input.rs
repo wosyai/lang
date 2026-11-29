@@ -1173,7 +1173,7 @@ fn durable_common_semantic_snapshot_requires_two_exact_owned_projections_and_reo
 #[cfg(target_os = "linux")]
 #[test]
 fn authored_root_artifacts_select_distinct_exact_partitions_in_one_profile() {
-    use wosy_daemon::{BaseCstAdmissionLimits, RootedLlvmProjection, RootedLlvmUnsupported,
+    use wosy_daemon::{BaseCstAdmissionLimits, RootedLlvmOrigin, RootedLlvmProjection, RootedLlvmUnsupported,
         RootedNamedArtifact, RootedNamedArtifactProjection};
     let scratch = project();
     let root = &scratch.0;
@@ -1200,7 +1200,7 @@ panel_draw = "draw"
         let mut client = client(root);
         select(&mut client, &store).await;
         let first = client.acknowledged_build_source("app").unwrap().unwrap();
-        let observe = |selected, alias: &'static str, check_ordinary| {
+        let observe = |selected, alias: &'static str, check_ordinary, origin| {
             let worker = Arc::clone(&worker);
             async move {
                 let session = worker.open_build_diagnostics(selected, Duration::from_secs(10)).await.unwrap().unwrap();
@@ -1210,6 +1210,7 @@ panel_draw = "draw"
                 assert_eq!((&*main.manifest_key, &*main.artifact_identity, &*main.output), ("main", "Main", "native"));
                 assert_eq!((&*panel.manifest_key, &*panel.artifact_identity, &*panel.output), ("panel", "Panel", "wasm-wasip1"));
                 assert_eq!(main.partition.source_root, panel.partition.source_root);
+                assert_eq!((main.partition.origin, panel.partition.origin), origin);
                 let bytes = std::str::from_utf8(&panel.partition.bytes).unwrap();
                 assert!(bytes.contains(&format!("@{alias}(")), "{bytes}");
                 assert!(matches!(pick("other").await.unwrap(),
@@ -1223,14 +1224,16 @@ panel_draw = "draw"
                 (main.partition.digest, panel.partition.digest, main.source_input(), panel.source_input())
             }
         };
-        let old = observe(first.clone(), "panel_draw", true).await;
+        let derived = RootedLlvmOrigin::Derived;
+        let warm = RootedLlvmOrigin::LiveNamedAuthoredReceipt;
+        let old = observe(first.clone(), "panel_draw", true, (derived, derived)).await;
         assert_ne!(old.0, old.1);
 
         fs::write(root.join("wosy.toml"), variant.replace("panel_draw =", "panel_render =")).unwrap();
         select(&mut client, &store).await;
         let second = client.acknowledged_build_source("app").unwrap().unwrap();
         assert_ne!(first.root, second.root);
-        let new = observe(second, "panel_render", false).await;
+        let new = observe(second, "panel_render", false, (warm, derived)).await;
         assert_eq!(old.0, new.0, "one artifact's export change cannot change its sibling LLVM");
         assert_ne!(old.1, new.1);
         assert_eq!(old.2, new.2);
@@ -1244,7 +1247,7 @@ panel_draw = "draw"
             .replace("fixture-must-not-run", "different-runner-only")).unwrap();
         select(&mut client, &store).await;
         let runtime_only = client.acknowledged_build_source("app").unwrap().unwrap();
-        assert_eq!(new, observe(runtime_only, "panel_render", false).await,
+        assert_eq!(new, observe(runtime_only, "panel_render", false, (warm, warm)).await,
             "runner configuration is not source or code generation identity");
         assert!(!root.join(".wosy/artifacts").exists(), "opaque builders never launched by this projection");
         drop(worker);

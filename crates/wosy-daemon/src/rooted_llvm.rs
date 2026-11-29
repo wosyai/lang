@@ -29,7 +29,7 @@ pub enum RootedLlvmIdentity {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RootedLlvmOrigin { Derived, LiveExecutableReceipt }
+pub enum RootedLlvmOrigin { Derived, LiveExecutableReceipt, LiveNamedAuthoredReceipt }
 
 impl RootedLlvmIdentity {
     fn tree(self) -> FileTree {
@@ -399,12 +399,16 @@ impl SourceStore {
             ExecutableReceiptPolicy::Derivation,
         )? {
             ScalarPlanning::Ready(plan) => plan,
-            ScalarPlanning::Unsupported(reason) => return Ok(Projection::Unsupported(reason)),
+            ScalarPlanning::Unsupported(reason) => {
+                lease.finish_current(|| ()).ok_or(BuildRequestRejection::Expired)?;
+                return Ok(Projection::Unsupported(reason));
+            }
         };
         let (manifest_key, artifact_identity, source_input) = plan.named_artifact.clone().expect("named artifact plan");
         let output = plan.output.clone();
         let mut evidence = ProjectionEvidence::default();
-        let result = self.project_planned_ll(&tx, plan, limits, output_bytes, None, &mut evidence)?;
+        let receipt = plan.receipt_key.and_then(|key| self.llvm_receipts.get(key));
+        let result = self.project_planned_ll(&tx, plan, limits, output_bytes, receipt, &mut evidence)?;
         drop(self.finish_ll(lease, &result, evidence)?);
         Ok(match result {
             RootedLlvmProjection::Emitted(partition) =>
@@ -483,10 +487,15 @@ impl SourceStore {
             let source = named_artifact_source_input(&config, &profile, &key, &name, &artifact, &order)?;
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>((key, name, source))
         }).transpose()?;
-        let receipt_key = (named_artifact.is_none()
-            && identity == RootedLlvmIdentity::Executable && receipts == ExecutableReceiptPolicy::Derivation).then(|| {
-            ExecutableLlvmKey::new(image, config_id, executable, dependencies, &profile, &order)
-        });
+        let receipt_key = if receipts != ExecutableReceiptPolicy::Derivation {
+            None
+        } else if let Some((_, _, source)) = &named_artifact {
+            Some(ExecutableLlvmKey::named_authored(image, *source, &order))
+        } else if identity == RootedLlvmIdentity::Executable {
+            Some(ExecutableLlvmKey::new(image, config_id, executable, dependencies, &profile, &order))
+        } else {
+            None
+        };
         let layout = ScalarTargetLayout { pointer_size: layout.pointer_size, pointer_alignment: layout.pointer_alignment };
         Ok(ScalarPlanning::Ready(ScalarPlan {
             named_artifact, root, profile, exports: artifact.exports, backend: artifact.backend, output: artifact.output, layout,
@@ -501,6 +510,8 @@ impl SourceStore {
         use RootedLlvmProjection as Projection;
         let exports = plan.exports.take();
         let identity = plan.identity;
+        let cached_origin = if plan.named_artifact.is_some() { RootedLlvmOrigin::LiveNamedAuthoredReceipt }
+            else { RootedLlvmOrigin::LiveExecutableReceipt };
         let receipt_key = plan.receipt_key;
         let ordinary = self.observe_planned_scalar(tx, plan, limits,
                 Some((receipt.as_deref(), &mut evidence.grammar)),
@@ -530,7 +541,7 @@ impl SourceStore {
             ScalarOutcome::AlreadyEmitted => {
                 let receipt = receipt.expect("no analysis implies an existing LLVM receipt");
                 if receipt.bytes.len() > output_bytes { return Err(partition_budget_error().into()); }
-                Ok(project(receipt.bytes.to_vec(), receipt.digest, RootedLlvmOrigin::LiveExecutableReceipt))
+                Ok(project(receipt.bytes.to_vec(), receipt.digest, cached_origin))
             }
         }
     }

@@ -33,6 +33,22 @@ impl ExecutableLlvmKey {
         }
         Self(NodeId(*hash.finalize().as_bytes()))
     }
+
+    pub fn named_authored(
+        image: NodeId, selected: super::rooted_llvm::NamedArtifactSourceInput, order: &RootedOrder,
+    ) -> Self {
+        let mut hash = blake3::Hasher::new_derive_key("wosy named authored LLVM receipt v1");
+        for id in [image, selected.package_sources, selected.dependency_routes,
+            selected.locked_inputs_and_patches, selected.selected_codegen]
+        {
+            hash.update(&id.0);
+        }
+        // A portable input identity is not enough for live IR: authored
+        // LLVM names also include the exact file-owner scope. Bind the
+        // verified file identities, but not unused sibling or runner TOML.
+        for module in &order.modules { hash.update(&module.file.file.0); }
+        Self(NodeId(*hash.finalize().as_bytes()))
+    }
 }
 
 fn field(hash: &mut blake3::Hasher, value: &[u8]) {
