@@ -1130,15 +1130,29 @@ mod tests {
 
     #[test]
     fn checked_address_keeps_index_after_nested_indexed_fields() {
-        let text = "%%start\n*u64 selected = &rows[0].tips[1].payload[index];\n%%end";
-        let parsed = parse(identity(), text.into(), &[]);
-        assert!(parsed.is_valid(), "{:?}", parsed.errors);
-        assert_eq!(parsed.reconstruct(), text);
-        let place = parsed.root.descendants().find(|node| node.kind() == SyntaxKind::IndexedPlace).unwrap();
-        let suffixes: Vec<_> = place.children().map(|node| (node.kind(), node.text().to_string())).collect();
-        assert_eq!(suffixes, [(SyntaxKind::IndexSuffix, "[0]".into()),
-            (SyntaxKind::IndexFieldSuffix, ".tips".into()), (SyntaxKind::IndexSuffix, "[1]".into()),
-            (SyntaxKind::IndexFieldSuffix, ".payload".into()), (SyntaxKind::IndexSuffix, "[index]".into())]);
+        for operator in ["&", "&!"] {
+            for suffix in ["", "[lane]"] {
+                let text = format!("%%start\n*u64 selected = {operator}rows[0].tips[1].payload[index]{suffix};\n%%end");
+                let parsed = parse(identity(), text.clone().into(), &[]);
+                assert!(parsed.is_valid(), "{:?}", parsed.errors);
+                assert_eq!(parsed.reconstruct(), text);
+                let place = parsed.root.descendants()
+                    .find(|node| node.kind() == SyntaxKind::IndexedPlace).unwrap();
+                let actual: Vec<_> = place.children()
+                    .map(|node| (node.kind(), node.text().to_string())).collect();
+                let mut expected = vec![
+                    (SyntaxKind::IndexSuffix, "[0]".into()),
+                    (SyntaxKind::IndexFieldSuffix, ".tips".into()),
+                    (SyntaxKind::IndexSuffix, "[1]".into()),
+                    (SyntaxKind::IndexFieldSuffix, ".payload".into()),
+                    (SyntaxKind::IndexSuffix, "[index]".into()),
+                ];
+                if !suffix.is_empty() {
+                    expected.push((SyntaxKind::IndexSuffix, suffix.into()));
+                }
+                assert_eq!(actual, expected);
+            }
+        }
     }
 
     #[test]
