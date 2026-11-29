@@ -1154,3 +1154,36 @@ fn check_cap_process_uses_the_reached_atoms_of_large_startup_predicates() {
         }
     }
 }
+
+#[test]
+fn check_cap_process_preserves_exact_values_beyond_former_passive_nesting_ceiling() {
+    let layers = 20;
+    let ty = format!("f32{}", "[1]".repeat(layers));
+    let read = format!("clone_value{}", "[0]".repeat(layers));
+    let obligation = require("deep array", 13, "array.txt").replacen("false", "sample == 0.75", 1);
+    for layout in ["native", "wasm-wasip1"] {
+        let project = Fixture::new();
+        let program = |value| format!("%%start {ty} original = {}{value}{}; {ty} clone_value = original; f32 sample = {read}; {obligation} %%end",
+            "[".repeat(layers), "]".repeat(layers));
+        project.package("", layout, "dev", "", &program("0.75"));
+        for (source, expected) in [(program("0.75"), 0), (program("0.5"), 13)] {
+            fs::write(project.0.join("src/main.w"), source).unwrap();
+            for scope in ["--main-flow-only", "--declared-package"] {
+                for mode in [&[][..], &["--all-errors"][..]] {
+                    let mut flags = vec![scope];
+                    flags.extend(mode);
+                    let result = project.run(&flags);
+                    assert_eq!(result.status.code(), Some(expected),
+                        "{layout} {scope}: {}", String::from_utf8_lossy(&result.stderr));
+                    if expected == 13 {
+                        assert_terminal(&result, 13, b"deep array", b"[deep array]");
+                        assert_eq!(fs::read(project.output().join("array.txt")).unwrap(), b"deep array");
+                        project.clear();
+                    } else {
+                        assert!(!project.output().exists());
+                    }
+                }
+            }
+        }
+    }
+}

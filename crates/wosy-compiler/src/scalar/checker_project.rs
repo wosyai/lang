@@ -3684,112 +3684,148 @@ impl<'a> PassiveLiteralPreparation<'a, '_> {
     ) -> Option<PassiveLiteral<'a>> {
         use super::reference::{OccurrenceEdge, OccurrenceNode, OccurrenceParent};
         use super::analysis_budget::charge_call_work;
-        const MAX_DEPTH: usize = 16;
-        if depth > MAX_DEPTH || self.occurrences.get(at.0)?.span != super::typecheck::expression_span(expression) {
-            return None;
+        enum Task<'a, 's> {
+            Read(OccurrenceOrdinal, &'a ScalarType, &'s ScalarExpression, usize),
+            Array(usize),
+            Nominal(&'a super::ScalarStructId, Vec<usize>),
         }
-        charge_call_work(self.work, 1)?;
-        let typed = self.structure.checked_types.expressions.get(&at)?;
-        self.maximum_depth = self.maximum_depth.max(depth);
-        if matches!(expression, ScalarExpression::Name { .. })
-            && matches!(ty, ScalarType::Array { .. } | ScalarType::Struct(_))
-        {
-            let (value, current_generation) = match self.copies.as_ref()? {
-                PassiveCopySource::Current { topology, storage, generation } => {
-                    let InitializationName::Storage(InitializationStorage::Module(span)) =
-                        topology.identities.names.get(&at)? else { return None; };
-                    (storage.get(span)?, Some(*generation))
+        let mut pending = vec![Task::Read(at, ty, expression, depth)];
+        let mut values = Vec::<PassiveLiteral<'a>>::new();
+        while let Some(task) = pending.pop() {
+            let (at, ty, expression, depth) = match task {
+                Task::Read(at, ty, expression, depth) => (at, ty, expression, depth),
+                Task::Array(length) => {
+                    let children = values.split_off(values.len().checked_sub(length)?);
+                    values.push(PassiveLiteral::Array(children.into_boxed_slice()));
+                    continue;
                 }
-                PassiveCopySource::Completed { body, owner, storage } => {
-                    let super::reference::PlainNameIdentity::ModuleValue(span) =
-                        body.prepared_plain_name(at)? else { return None; };
-                    if &span.source != *owner { return None; }
-                    (storage.get(&span.range)?, None)
+                Task::Nominal(id, positions) => {
+                    let children = values.split_off(values.len().checked_sub(positions.len())?);
+                    let mut ordered: Vec<_> = std::iter::repeat_with(|| None).take(positions.len()).collect();
+                    for (value, position) in children.into_iter().zip(positions) {
+                        *ordered.get_mut(position)? = Some(value);
+                    }
+                    values.push(PassiveLiteral::Nominal(id,
+                        ordered.into_iter().collect::<Option<Vec<_>>>()?.into_boxed_slice()));
+                    continue;
                 }
             };
-            let InitializerValue::PassiveAggregate { ty: original, generation, value, depth: source_depth } =
-                value else { return None; };
-            let expanded_depth = depth.checked_add(*source_depth)?;
-            if current_generation.is_some_and(|live| *generation != live) || expanded_depth > MAX_DEPTH
-                || !passive_type_equal(ty, original, MAX_DEPTH - depth)
-                || !passive_type_equal(ty, typed, MAX_DEPTH - depth) || !self.copy_type(ty)
-            { return None; }
-            self.maximum_depth = self.maximum_depth.max(expanded_depth);
-            return Some(PassiveLiteral::Copy(std::rc::Rc::clone(value)));
-        }
-        let child = |edge| {
-            let OccurrenceNode::Expression(at) = *self.structure.edges.get(&(
-                OccurrenceParent::Expression(at), edge,
-            ))? else { return None; };
-            Some(at)
-        };
-        match (ty, typed, expression) {
-            (ScalarType::Array { element, length, .. },
-                ScalarType::Array { element: typed_element, length: typed_length, .. },
-                ScalarExpression::ArrayLiteral { elements, .. }) =>
+            if self.occurrences.get(at.0)?.span != super::typecheck::expression_span(expression) { return None; }
+            charge_call_work(self.work, 1)?;
+            let typed = self.structure.checked_types.expressions.get(&at)?;
+            self.maximum_depth = self.maximum_depth.max(depth);
+            if matches!(expression, ScalarExpression::Name { .. })
+                && matches!(ty, ScalarType::Array { .. } | ScalarType::Struct(_))
             {
-                if elements.is_empty() || u64::try_from(elements.len()).ok()? != *length
-                    || typed_length != length
-                    || !passive_type_equal(element, typed_element, MAX_DEPTH - depth)
-                { return None; }
-                let mut cells = Vec::with_capacity(elements.len());
-                for (index, value) in elements.iter().enumerate() {
-                    let node = child(OccurrenceEdge::AggregateElement(index))?;
-                    cells.push(self.node(node, element, value, depth + 1)?);
-                }
-                Some(PassiveLiteral::Array(cells.into_boxed_slice()))
-            }
-            (ScalarType::Struct(id), ScalarType::Struct(typed_id), ScalarExpression::StructLiteral { fields, .. })
-                if id == typed_id =>
-            {
-                let owner = self.project.modules.get(*self.ordinals.get(&id.source)?)?;
-                let declared = owner.structs.get(id.index).filter(|item| item.id == *id)?;
-                if fields.is_empty() || fields.len() != declared.fields.len()
-                { return None; }
-                let mut values: Vec<_> = std::iter::repeat_with(|| None).take(fields.len()).collect();
-                for (position, field) in fields.iter().enumerate() {
-                    let node = child(OccurrenceEdge::AggregateField(position))?;
-                    let field_id = self.structure.literal_fields.get(&node)?;
-                    let declaration = declared.fields.get(field_id.index)?;
-                    if declaration.id != *field_id || field_id.structure != *id || field.name != declaration.name {
-                        return None;
+                let (value, current_generation) = match self.copies.as_ref()? {
+                    PassiveCopySource::Current { topology, storage, generation } => {
+                        let InitializationName::Storage(InitializationStorage::Module(span)) =
+                            topology.identities.names.get(&at)? else { return None; };
+                        (storage.get(span)?, Some(*generation))
                     }
-                    let slot = values.get_mut(field_id.index)?;
-                    if slot.is_some() { return None; }
-                    *slot = Some(self.node(node, &declaration.ty, &field.value, depth + 1)?);
+                    PassiveCopySource::Completed { body, owner, storage } => {
+                        let super::reference::PlainNameIdentity::ModuleValue(span) =
+                            body.prepared_plain_name(at)? else { return None; };
+                        if &span.source != *owner { return None; }
+                        (storage.get(&span.range)?, None)
+                    }
+                };
+                let InitializerValue::PassiveAggregate { ty: original, generation, value, depth: source_depth } =
+                    value else { return None; };
+                let expanded_depth = depth.checked_add(*source_depth)?;
+                if current_generation.is_some_and(|live| *generation != live)
+                    || !passive_type_equal(ty, original)
+                    || !passive_type_equal(ty, typed) || !self.copy_type(ty)
+                { return None; }
+                self.maximum_depth = self.maximum_depth.max(expanded_depth);
+                values.push(PassiveLiteral::Copy(std::rc::Rc::clone(value)));
+                continue;
+            }
+            let child = |edge| {
+                let OccurrenceNode::Expression(at) = *self.structure.edges.get(&(
+                    OccurrenceParent::Expression(at), edge,
+                ))? else { return None; };
+                Some(at)
+            };
+            let value = match (ty, typed, expression) {
+                (ScalarType::Array { element, length, .. },
+                    ScalarType::Array { element: typed_element, length: typed_length, .. },
+                    ScalarExpression::ArrayLiteral { elements, .. }) =>
+                {
+                    if elements.is_empty() || u64::try_from(elements.len()).ok()? != *length
+                        || typed_length != length || !passive_type_equal(element, typed_element)
+                    { return None; }
+                    let child_depth = depth.checked_add(1)?;
+                    pending.push(Task::Array(elements.len()));
+                    for (index, value) in elements.iter().enumerate().rev() {
+                        pending.push(Task::Read(child(OccurrenceEdge::AggregateElement(index))?,
+                            element, value, child_depth));
+                    }
+                    continue;
                 }
-                Some(PassiveLiteral::Nominal(id, values.into_iter().collect::<Option<Vec<_>>>()?.into_boxed_slice()))
-            }
-            (ScalarType::Enum(expected), ScalarType::Enum(checked), _) if expected == checked => {
-                let PassiveCopySource::Current { topology, .. } = self.copies.as_ref()? else { return None; };
-                Some(PassiveLiteral::Enum(expected, prepared_passive_enum_tag(topology, at, expected)?))
-            }
-            (ScalarType::Bool, ScalarType::Bool, ScalarExpression::Boolean { value, .. }) =>
-                Some(PassiveLiteral::Boolean(*value)),
-            (ScalarType::Char, ScalarType::Char, ScalarExpression::Char { value, .. }) =>
-                Some(PassiveLiteral::Character(*value)),
-            (ScalarType::F32 | ScalarType::F64, _, _) if ty == typed => {
-                let (atom,work)=prepared_closed_float_initializer(expression,at,self.structure,ty)?;
-                super::checker_flow::charge_call_work(self.work,work)?;
-                Some(PassiveLiteral::Float(atom))
-            },
-            (_, _, _) if ty == typed && is_integer_type(ty) => {
-                let value = concrete_integer_literal(expression)?.into_owned();
-                integer_literal_fits_type(&value, ty).then_some(PassiveLiteral::Integer(ty, value))
-            }
-            _ => None,
+                (ScalarType::Struct(id), ScalarType::Struct(typed_id), ScalarExpression::StructLiteral { fields, .. })
+                    if id == typed_id =>
+                {
+                    let owner = self.project.modules.get(*self.ordinals.get(&id.source)?)?;
+                    let declared = owner.structs.get(id.index).filter(|item| item.id == *id)?;
+                    if fields.is_empty() || fields.len() != declared.fields.len() { return None; }
+                    let mut positions = Vec::with_capacity(fields.len());
+                    let mut seen = vec![false; fields.len()];
+                    let mut inputs = Vec::with_capacity(fields.len());
+                    let child_depth = depth.checked_add(1)?;
+                    for (position, field) in fields.iter().enumerate() {
+                        let node = child(OccurrenceEdge::AggregateField(position))?;
+                        let field_id = self.structure.literal_fields.get(&node)?;
+                        let declaration = declared.fields.get(field_id.index)?;
+                        let already_seen = seen.get_mut(field_id.index)?;
+                        if declaration.id != *field_id || field_id.structure != *id
+                            || field.name != declaration.name || std::mem::replace(already_seen, true)
+                        { return None; }
+                        positions.push(field_id.index);
+                        inputs.push(Task::Read(node, &declaration.ty, &field.value, child_depth));
+                    }
+                    pending.push(Task::Nominal(id, positions));
+                    pending.extend(inputs.into_iter().rev());
+                    continue;
+                }
+                (ScalarType::Enum(expected), ScalarType::Enum(checked), _) if expected == checked => {
+                    let PassiveCopySource::Current { topology, .. } = self.copies.as_ref()? else { return None; };
+                    Some(PassiveLiteral::Enum(expected, prepared_passive_enum_tag(topology, at, expected)?))
+                }
+                (ScalarType::Bool, ScalarType::Bool, ScalarExpression::Boolean { value, .. }) =>
+                    Some(PassiveLiteral::Boolean(*value)),
+                (ScalarType::Char, ScalarType::Char, ScalarExpression::Char { value, .. }) =>
+                    Some(PassiveLiteral::Character(*value)),
+                (ScalarType::F32 | ScalarType::F64, _, _) if ty == typed => {
+                    let (atom,work)=prepared_closed_float_initializer(expression,at,self.structure,ty)?;
+                    super::checker_flow::charge_call_work(self.work,work)?;
+                    Some(PassiveLiteral::Float(atom))
+                },
+                (_, _, _) if ty == typed && is_integer_type(ty) => {
+                    let value = concrete_integer_literal(expression)?.into_owned();
+                    integer_literal_fits_type(&value, ty).then_some(PassiveLiteral::Integer(ty, value))
+                }
+                _ => None,
+            }?;
+            values.push(value);
         }
+        if values.len() == 1 { values.pop() } else { None }
     }
 }
 
 #[cfg(feature = "internal-checker")]
-fn passive_type_equal(expected: &ScalarType, typed: &ScalarType, depth: usize) -> bool {
-    match (expected, typed) {
-        (ScalarType::Array { element, length, .. }, ScalarType::Array { element: other, length: actual, .. }) =>
-            depth > 0 && length == actual && passive_type_equal(element, other, depth - 1),
-        (ScalarType::Struct(_) | ScalarType::Enum(_) | ScalarType::Bool | ScalarType::Char | ScalarType::F32 | ScalarType::F64, _) =>
-            expected == typed,
-        _ => is_integer_type(expected) && expected == typed,
+fn passive_type_equal(mut expected: &ScalarType, mut typed: &ScalarType) -> bool {
+    loop {
+        match (expected, typed) {
+            (ScalarType::Array { element, length, .. }, ScalarType::Array { element: other, length: actual, .. }) => {
+                if length != actual { return false; }
+                expected = element;
+                typed = other;
+            }
+            (ScalarType::Struct(_) | ScalarType::Enum(_) | ScalarType::Bool | ScalarType::Char | ScalarType::F32 | ScalarType::F64, _) =>
+                return expected == typed,
+            _ => return is_integer_type(expected) && expected == typed,
+        }
     }
 }
 
@@ -20641,12 +20677,15 @@ mod tests {
                 let (invalid, _) = prepare(&bad, scope).run_private_authored_root(NonZeroUsize::MIN).unwrap();
                 assert_eq!(invalid.directives.len(), 1);
                 assert_eq!(invalid.directives, prepare(&bad, scope).run().unwrap().directives);
-                // Crossing an executable item invalidates the stored copy
-                // generation; the new direct lane must not reuse stale values.
+                // A checked always-true require cannot invalidate the copy.
                 let separated = program("true", &format!("core.require(true,{OUTPUT});"));
-                assert!(matches!(prepare(&separated, scope).run_private_authored_root(NonZeroUsize::MIN),
+                assert!(prepare(&separated, scope).run_private_authored_root(NonZeroUsize::MIN)
+                    .unwrap().0.directives.is_empty());
+                assert!(prepare(&separated, scope).run().unwrap().directives.is_empty());
+                let overwritten = program("true", "unit() change=fn { line[95]=1; }; change();");
+                assert!(matches!(prepare(&overwritten, scope).run_private_authored_root(NonZeroUsize::MIN),
                     Err(ScalarOrderedCheckerOutcome::Unsupported)));
-                assert!(matches!(prepare(&separated, scope).run(), Err(ScalarOrderedCheckerOutcome::Unsupported)));
+                assert!(matches!(prepare(&overwritten, scope).run(), Err(ScalarOrderedCheckerOutcome::Unsupported)));
             }
         }
     }
@@ -20680,8 +20719,8 @@ mod tests {
                 let valid = run(&positive("bool harmless=true;"),provider,&lib)
                     .unwrap_or_else(|error| panic!("typed Copy import {target_layout:?} capped={capped}: {error:?}"));
                 assert!(valid.active && valid.directives.is_empty());
-                assert!(matches!(run(&positive(&format!("core.require(true,{OUTPUT});")),provider,&lib),
-                    Err(ScalarOrderedCheckerOutcome::Unsupported)));
+                assert!(run(&positive(&format!("core.require(true,{OUTPUT});")),provider,&lib)
+                    .unwrap().directives.is_empty());
                 let noncopy = provider.replace("struct copy Part","struct Part");
                 assert!(matches!(run(&positive(""),&noncopy,&lib), Err(ScalarOrderedCheckerOutcome::Unsupported | ScalarOrderedCheckerOutcome::Invalid(_))));
                 let other = SourceIdentity { package:"another-package".into(), ..lib.clone() };
@@ -20732,6 +20771,7 @@ mod tests {
                 for program in [
                     root(fresh, ""),
                     root("bool inert=true;", "map.Frame frame=map.make();"),
+                    root(&format!("core.require(true,{OUTPUT});"), "map.Frame frame=map.make();"),
                 ] {
                     let valid = run(&program, capped)
                         .unwrap_or_else(|error| panic!("nominal value {target_layout:?} capped={capped}: {error:?}\n{program}"));
@@ -20739,7 +20779,6 @@ mod tests {
                 }
                 for program in [
                     root(fresh, "Pose moved=pov;"),
-                    root(&format!("core.require(true,{OUTPUT});"), "map.Frame frame=map.make();"),
                 ] {
                     assert!(matches!(run(&program, capped), Err(ScalarOrderedCheckerOutcome::Unsupported)));
                 }
@@ -20769,8 +20808,11 @@ mod tests {
             let BlockItemKind::Binding(checked) = &item.kind else { panic!("binding") };
             let BindingInitialization::Outputs(outputs) = &checked.initialization else { panic!("bound output") };
             let [slot] = checked.receivers() else { panic!("one slot") };
-            assert!(PassiveLiteralPreparation { occurrences: &topology.occurrences, structure: &topology.structure, project, ordinals: &ordinals, work: &mut work, copies: None, maximum_depth: 0 }
-                .node(outputs.primary, &slot.ty, &binding.value, 17).is_none());
+            let mut offset_work = 0;
+            let mut offset = PassiveLiteralPreparation { occurrences: &topology.occurrences, structure: &topology.structure,
+                project, ordinals: &ordinals, work: &mut offset_work, copies: None, maximum_depth: 0 };
+            assert!(offset.node(outputs.primary, &slot.ty, &binding.value, 17).is_some());
+            assert_eq!(offset.maximum_depth, 18);
             let ScalarType::Array { element, length_span, span, .. } = &slot.ty else { panic!("array receiver") };
             let wrong_extent = ScalarType::Array {
                 element: element.clone(), length: 1, length_span: *length_span, span: *span,
@@ -20787,7 +20829,7 @@ mod tests {
             &[Float(Atom::Single((-0.0f32).to_bits())), Float(Atom::Single(0.1f32.to_bits()))][..],
             &[Float(Atom::Double((-0.0f64).to_bits())), Float(Atom::Double(0.1f64.to_bits()))][..],
         ]);
-        assert_eq!(work, 6);
+        assert_eq!(work, 10);
     }
 
     #[cfg(feature = "internal-checker")]
@@ -20819,11 +20861,11 @@ mod tests {
             Nominal(id, Box::new([Integer(&ScalarType::I32, (-1).into()), Float(ranked_float::Atom::Single((-0.0f32).to_bits()))])),
             Nominal(id, Box::new([Integer(&ScalarType::I32, 2.into()), Float(ranked_float::Atom::Single(0.1f32.to_bits()))])),
         ]))])));
-        assert_eq!(work, 8);
+        assert_eq!(work, 10);
         let mut exhausted = super::super::analysis_budget::FORMER_TRANSFER_CEILING - 1;
         assert_eq!(PassiveLiteralPreparation { occurrences: &topology.occurrences, structure: &topology.structure, project, ordinals: &ordinals, work: &mut exhausted, copies: None, maximum_depth: 0 }
             .node(outputs.primary, &slot.ty, &binding.value, 0), Some(prepared));
-        assert_eq!(exhausted, super::super::analysis_budget::FORMER_TRANSFER_CEILING + 7);
+        assert_eq!(exhausted, super::super::analysis_budget::FORMER_TRANSFER_CEILING + 9);
     }
 
     #[cfg(feature = "internal-checker")]
@@ -20888,10 +20930,13 @@ mod tests {
             let (negative, _) = prepare(&wrong).run_private_authored_root(NonZeroUsize::MIN).unwrap();
             assert_eq!(negative.directives.len(), 1);
             assert_eq!(negative.directives, prepare(&wrong).run().unwrap().directives);
+            let same = text("9*4096", "capacity==36864", &format!("core.require(true, {OUTPUT});"));
+            assert!(prepare(&same).run_private_authored_root(NonZeroUsize::MIN)
+                .unwrap().0.directives.is_empty());
+            assert!(prepare(&same).run().unwrap().directives.is_empty());
             for program in [
                 text("(2147483647+1)-1", "capacity==2147483647", ""),
                 text("9/(4-4)", "capacity==0", ""),
-                text("9*4096", "capacity==36864", &format!("core.require(true, {OUTPUT});")),
             ] {
                 assert!(matches!(prepare(&program).run_private_authored_root(NonZeroUsize::MIN),
                     Err(ScalarOrderedCheckerOutcome::Unsupported)));
@@ -20943,7 +20988,7 @@ mod tests {
             && cells.iter().all(|cell| matches!(cell, PassiveLiteral::Copy(link) if std::rc::Rc::ptr_eq(link, empty)))));
         assert!(matches!(&**parts, PassiveLiteral::Array(cells)
             if matches!(cells.as_ref(), [PassiveLiteral::Copy(link)] if std::rc::Rc::ptr_eq(link, row))));
-        assert_eq!(work, 7);
+        assert_eq!(work, 8);
     }
 
     #[cfg(feature = "internal-checker")]
