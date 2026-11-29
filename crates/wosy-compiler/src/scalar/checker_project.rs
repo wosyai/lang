@@ -44049,7 +44049,7 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
         let ix=engine.lines().find(|line|line.starts_with("u64(i32) ix =")).unwrap();
         let append=piece("unit(f32,f32) nav_add","bool(f32,f32,f32,f32,f32,f32,f32,bool,i32) nav_curve");
         let trace=piece("bool(i32,bool) nav_trace","i32(f32,f32,i32) nav_find_goal");
-        let choose=piece("i32(i32,i32,f32) nav_lowest","unit(i32,i32,bool) nav_relax");
+        let choose=piece("i32(i32,i32,f32) nav_lowest","struct copy NavApproach");
         let phone=piece("f32 phone_x = 3.80;","f32 phone_z = -1.60;").to_owned()+"f32 phone_z = -1.60;";
         let authored=engine.lines().find(|line|line.contains("Ferry initial street route must end at the phone objective")).unwrap();
         let output=&authored[authored.find("{.stdout").unwrap()..];
@@ -44080,6 +44080,10 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
                   bool(i32,i32,bool) nav_junction=fn(before,after,draw){{
                     core.system_panic(); draw && before==after
                   }};
+                  bool(i32,bool) nav_edge_clear=fn(id,drive){{
+                    core.system_panic(); drive && id==0
+                  }};
+                  f32(i32,i32) nav_distance=fn(a,b){{core.system_panic(); core.sint_to_float<f32>(a+b)}};
                   {selected_trace}
                   i32() finish=fn{{
                     bool traced=nav_trace(82,false);
@@ -44166,6 +44170,7 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
                             indices:Some(link).into(),structure:edge.id.clone(),field:cost },
                             ExactF32((if link==82 {40.0f32} else if link==84 {20.0} else {far}).to_bits())).unwrap();
                     }
+                    let ready=ranked.clone();
                     for (expected,close) in [(84,84),(82,82),(-1,82)] {
                         let (result,stop)=run("nav_lowest",&mut ranked,vec![int(0),int(-1),number(far)]);
                         assert!(stop.is_none());
@@ -44173,6 +44178,26 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
                         ranked.overwrite_integer_field(ObservedNominalCell {cell:cell("nav_edge",&[close]),
                             structure:edge.id.clone(),field:closed},ScalarType::I32,1).unwrap();
                     }
+                    // In this deliberately controlled row every other
+                    // link is already closed, so relaxation has no eligible
+                    // neighbor. Executing either opaque geometry stub fails.
+                    let mut search=ready.clone();
+                    search.observe_f32(decl("nav_far"),far.to_bits());
+                    for link in 0..136u64 {
+                        if link!=84 {
+                            search.overwrite_integer_field(ObservedNominalCell {cell:cell("nav_edge",&[link]),
+                                structure:edge.id.clone(),field:closed},ScalarType::I32,1).unwrap();
+                        }
+                    }
+                    for (row,columns) in links.iter().enumerate() {
+                        for (column,value) in columns.iter().copied().enumerate() {
+                            search.overwrite_i32_array_element(cell("nav_links",&[row as u64,column as u64]),value).unwrap();
+                        }
+                    }
+                    let (searched,stop)=run("nav_search",&mut search,vec![bool_value(false)]);
+                    assert!(searched.is_some()&&stop.is_none(),"authentic search must close the one observed candidate");
+                    assert_eq!(search.observed_integer_field(&ObservedNominalCell {cell:cell("nav_edge",&[84]),
+                        structure:edge.id.clone(),field:closed},&ScalarType::I32),Some(1));
                     let (result,stop)=run("nav_trace",&mut state,vec![int(82),bool_value(false)]);
                     assert!(stop.is_none());
                     let Some((Some(result),_,_,_))=result else { panic!("actual walking route returns a result"); };
