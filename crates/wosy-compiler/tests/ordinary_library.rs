@@ -4508,6 +4508,33 @@ fn indexed_tree_result_maps_stable_row_to_its_exact_caller_argument() {
     }
 }
 
+#[test]
+fn indexed_tree_private_relays_forward_the_same_sidecar_without_intermediate_ownership() {
+    let fixture = include_str!("fixtures/projected-owner-returned-indexed-tree.w")
+        .replace("Branch[](u64) _build = fn(count)", "Branch[](u64,u64) _build = fn(count,row)")
+        .replace("root[0].tips", "root[row].tips")
+        .replace("    u64 sibling_count = count + 3;\n    u64[] sibling = [factory; sibling_count];\n", "")
+        .replace("    leaves[1].payload = sibling;", r#"
+    if (count != 1) {
+        u64 sibling_count = count + 3;
+        u64[] sibling = [factory; sibling_count];
+        leaves[1].payload = sibling;
+    } else {};
+"#)
+        .replace("    *(u64[]) second = &incoming[0].tips[1].payload;\n", "")
+        .replace("(*first)[index] + (*second)[0]", "(*first)[index]")
+        .replace("incoming[0].tips", "incoming[index].tips");
+    let mut wrappers = String::new();
+    for depth in 0..13 {
+        let upstream = if depth == 0 { "_build(count,selection)".to_owned() }
+            else { format!("_tree_relay{}(selection,count)", depth - 1) };
+        wrappers.push_str(&format!("Branch[](u64,u64) _tree_relay{depth} = fn(selection,count) {{ {upstream} }};\n"));
+    }
+    let source_text = fixture.replace("u64(u64,u64) observe", &format!("{wrappers}u64(u64,u64) observe"))
+        .replace("_build(count);", "_tree_relay12(index,count);");
+    verify_entire_indexed_tree_result(&source_text, "-forward");
+}
+
 fn verify_entire_indexed_tree_result(source_text: &str, qualifier: &str) {
     let src = source("projected_indexed_tree_return", "src/main.w");
     for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
@@ -4532,6 +4559,19 @@ fn verify_entire_indexed_tree_result(source_text: &str, qualifier: &str) {
             .print_to_string().to_string();
         assert_eq!(producer.matches("call ptr @__wosy_core_alloc(").count(), 4, "{producer}");
         assert!(!producer.contains("call void @__wosy_core_free("), "{producer}");
+        if qualifier == "-forward" {
+            for depth in 0..13 {
+                let function = module.get_function(&function_with_suffix(&module, &format!("_tree_relay{depth}"))).unwrap();
+                assert_eq!(function.get_linkage(), inkwell::module::Linkage::Internal);
+                assert_eq!(function.count_params(), 3);
+                let ir = function.print_to_string().to_string();
+                assert!(!ir.contains("tree_result_receipts") && !ir.contains("__wosy_core_alloc") && !ir.contains("__wosy_core_free"), "{ir}");
+                let calls: Vec<_> = function.get_basic_blocks().into_iter().flat_map(|block| block.get_instructions())
+                    .filter(|instruction| instruction.get_opcode() == InstructionOpcode::Call).collect();
+                assert_eq!(calls.len(), 1, "{ir}");
+                assert_eq!(calls[0].get_operand(2).unwrap().value(), function.get_last_param(), "{ir}");
+            }
+        }
         assert_eq!(caller.matches("call void @__wosy_core_free(").count(), if qualifier == "-multi" { 8 } else { 4 }, "{caller}");
         if let Some(dir) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
             let layout = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
@@ -4548,7 +4588,7 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %index) {{
         for invalid in [
             match qualifier {
                 "-optional" => source_text.replace("tips[0].payload", "tips[1].payload"),
-                "-stable" => source_text.replace("incoming[index]", "incoming[count]"),
+                "-stable" | "-forward" => source_text.replace("incoming[index]", "incoming[count]"),
                 "-literal" => source_text.replace("_build(count,1)", "_build(count,0)"),
                 _ => source_text.replace("tips[1].payload", "tips[2].payload"),
             },

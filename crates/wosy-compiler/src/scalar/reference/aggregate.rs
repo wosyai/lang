@@ -10801,7 +10801,7 @@ impl ClosedAggregates {
         &mut self, plans: &PrivateRuntimeReadPlans, reservations: &AggregateReservations,
     ) -> Result<(), String> {
         for (&key, plan) in &plans.projected {
-            if plan.returning_tree.is_none() && plan.received_trees.is_empty() { continue; }
+            if plan.result_tree_shape().is_none() && plan.received_trees.is_empty() { continue; }
             if reservations.bodies.get(&key) != Some(&true) {
                 return Err("closed indexed tree lost its precise reserved body".into());
             }
@@ -11798,6 +11798,7 @@ impl ProjectReferenceResults {
         let mut declarations = HashMap::new();
         let mut reservations = AggregateReservations::default();
         let mut producers = BTreeMap::new();
+        let mut forward_candidates = Vec::new();
         for (module, row) in project.modules.iter().enumerate() {
             let input = module_at(module)?;
             for (item, entry) in row.items.iter().enumerate() {
@@ -11823,21 +11824,50 @@ impl ProjectReferenceResults {
                 let Some(query) = self.projected_array_extents(module, item, None) else { continue; };
                 if let Some(plan) = query.closed_indexed_tree_return(&BTreeMap::new(), output.expression, element) {
                     producers.insert(key, plan);
+                } else if matches!(block.items.as_slice(), [item] if matches!(item.kind, BlockItemKind::FinalOutput(_))) {
+                    if let Some(target) = self.reference_cfg(module, item, None).and_then(|cfg|
+                        cfg.primary_call_point(output.expression))
+                    { forward_candidates.push((key, target, output.expression, element.as_ref())); }
                 }
             }
         }
         if producers.is_empty() { return Some(()); }
+        let mut forward_users = BTreeMap::<BodyKey, Vec<_>>::new();
+        let mut forward_source = BTreeMap::new();
+        for (key, point, occurrence, element) in forward_candidates {
+            let Some(cfg) = self.reference_cfg(key.0, key.1, None) else { continue; };
+            let Some(target) = target_body(&declarations, cfg, point) else { continue; };
+            forward_users.entry(target).or_default().push((key, occurrence, element));
+        }
+        let mut work: Vec<_> = producers.keys().copied().collect();
+        while let Some(source) = work.pop() {
+            for &(wrapper, occurrence, element) in forward_users.get(&source).into_iter().flatten() {
+                if producers.contains_key(&wrapper) { continue; }
+                let Some(query) = self.projected_array_extents(wrapper.0, wrapper.1, None) else { continue; };
+                let Some(shape) = producers[&source].result_tree_shape() else { continue; };
+                let Some(plan) = query.indexed_tree_forward(occurrence, element, shape) else { continue; };
+                forward_source.insert(wrapper, (source, occurrence));
+                producers.insert(wrapper, plan);
+                work.push(wrapper);
+            }
+        }
         let uses = CheckedBackingUseCensus::collect(&reservations, &module_at, &declarations,
             calls.modules.iter().filter_map(|module| Some(&module.as_ref().ok()?.initialization))).ok()?;
         if uses.opaque { return None; }
         let mut reverse = BTreeMap::<BodyKey, BTreeMap<usize, BodyKey>>::new();
         let mut edges = BTreeMap::<BodyKey, BTreeSet<BodyKey>>::new();
+        let mut forward_edges = BTreeMap::<BodyKey, BTreeSet<BodyKey>>::new();
         let mut invalid = BTreeSet::new();
         for &producer in producers.keys() {
             let identity = (producer.0, producer.1);
             if uses.excluded.contains(&identity) { invalid.insert(producer); }
             let Some(receivers) = uses.consumers.get(&identity) else { invalid.insert(producer); continue; };
             for site in receivers {
+                if site.closed && forward_source.get(&site.body) == Some(&(producer, site.occurrence)) {
+                    forward_edges.entry(producer).or_default().insert(site.body);
+                    forward_edges.entry(site.body).or_default().insert(producer);
+                    continue;
+                }
                 if !site.closed || site.body == producer || producers.contains_key(&site.body) {
                     invalid.insert(producer);
                 }
@@ -11854,6 +11884,9 @@ impl ProjectReferenceResults {
             let mut cohort = vec![start];
             let mut receivers = BTreeSet::new();
             while let Some(producer) = next.pop() {
+                for &neighbor in forward_edges.get(&producer).into_iter().flatten() {
+                    if seen.insert(neighbor) { cohort.push(neighbor); next.push(neighbor); }
+                }
                 for &site in edges.get(&producer).into_iter().flatten() {
                     if !receivers.insert(site) { continue; }
                     for &neighbor in reverse.get(&site)?.values() {
@@ -11861,7 +11894,7 @@ impl ProjectReferenceResults {
                     }
                 }
             }
-            if cohort.iter().any(|member| invalid.contains(member) || plans.projected.contains_key(member))
+            if receivers.is_empty() || cohort.iter().any(|member| invalid.contains(member) || plans.projected.contains_key(member))
                 || receivers.iter().any(|site| plans.projected.contains_key(site))
             { continue; }
             let body_plans = receivers.iter().map(|&site @ (module, item, arm)| {
@@ -11871,7 +11904,7 @@ impl ProjectReferenceResults {
                     || !matches!(sites.boundary.root_outputs.as_slice(), [output] if ordinary_value(&output.ty))
                 { return None; }
                 let selected: BTreeMap<_, _> = reverse.get(&site)?.iter().map(|(&call, producer)|
-                    Some((call, &producers.get(producer)?.returning_tree.as_ref()?.2))).collect::<Option<_>>()?;
+                    Some((call, producers.get(producer)?.result_tree_shape()?))).collect::<Option<_>>()?;
                 let query = self.projected_array_extents(module, item, arm)?;
                 Some((site, query.indexed_tree_receiver(&selected)?))
             }).collect::<Option<Vec<_>>>();

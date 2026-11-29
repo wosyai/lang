@@ -272,11 +272,19 @@ pub(crate) struct ClosedProjectedOwner {
     pub(crate) releases: Vec<ProjectedFieldLane>,
     pub(crate) returning: Option<EmittableProjectedReturn>,
     pub(crate) returning_tree: Option<(ReferenceBindingId, usize, super::projected_tree::IndexedTreeShape)>,
+    pub(crate) forwarded_tree: Option<(usize, super::projected_tree::IndexedTreeShape)>,
     pub(crate) received_trees: BTreeMap<usize, super::projected_tree::IndexedTreeInput>,
     pub(crate) recover_standard_origin: bool,
     pub(crate) indexed_plain_releases: BTreeMap<ReferenceBindingId, ScalarType>,
     pub(crate) detached_releases: BTreeMap<ProjectedFieldLane, ReferenceBindingId>,
     pub(crate) vacant_releases: BTreeSet<ProjectedFieldLane>,
+}
+
+impl ClosedProjectedOwner {
+    pub(crate) fn result_tree_shape(&self) -> Option<&super::projected_tree::IndexedTreeShape> {
+        self.returning_tree.as_ref().map(|(_, _, shape)| shape)
+            .or_else(|| self.forwarded_tree.as_ref().map(|(_, shape)| shape))
+    }
 }
 
 #[cfg(test)]
@@ -674,6 +682,58 @@ impl<'a> ProjectedExtents<'a> {
         self.closed_owners_with_return(lanes, HashMap::new(), None, Some(IndexedTreeOutput {
             owner: binding.clone(), element: element.clone(), ordinal: ordinal.0, read, moved, output: *output,
         }), None, &BTreeSet::new())
+    }
+
+    pub(in crate::scalar) fn indexed_tree_forward(
+        &self, occurrence: OccurrenceOrdinal, target_element: &ScalarType,
+        upstream: &super::projected_tree::IndexedTreeShape,
+    ) -> Option<ClosedProjectedOwner> {
+        use CfgPointKind as K;
+        if target_element != &upstream.root_element { return None; }
+        let call = self.cfg.primary_call_point(occurrence)?;
+        let at = self.cfg.points.get(call.0)?;
+        let K::Call { output: 0, argument_points, .. } = &at.kind else { return None; };
+        let [output] = at.successors.as_slice() else { return None; };
+        if !matches!(self.cfg.points.get(output.0)?.kind,
+            K::ReturnOutput { output: 0, value_point, checked: false } if value_point == call)
+            || self.cfg.points.iter().any(|point| match &point.kind {
+                K::Call { .. } => point.id != call,
+                K::Borrow { .. } | K::Assign { .. } | K::AssignThrough { .. } | K::Move { .. }
+                | K::MoveThrough { .. } | K::DeferredMove { .. } | K::DeferredMoveThrough { .. }
+                | K::Release { .. } | K::Invalidate { .. } | K::ReborrowThrough { .. }
+                | K::Evaluate(ScalarExpression::RawAddress { .. } | ScalarExpression::GeneratedArray { .. }
+                    | ScalarExpression::IndexedInvoke { .. } | ScalarExpression::AnonymousCallable { .. }) => true,
+                _ => false,
+            })
+        { return None; }
+        let wrapper_formals: HashMap<_, _> = self.facts.formals.iter().map(|(&slot, owner)| (owner, slot)).collect();
+        let mut shape = upstream.clone();
+        let old_formals = std::mem::take(&mut shape.formal_rows);
+        let mut mapped = BTreeMap::new();
+        for node in &mut shape.nodes {
+            let IndexedOwnerRow::Stable(source) = &node.row else { continue; };
+            if let Some(row) = mapped.get(source) {
+                node.row = IndexedOwnerRow::clone(row);
+                continue;
+            }
+            let mapped_row = old_formals.get(source).and_then(|&formal| {
+                match &self.cfg.points.get(argument_points.get(formal)?.0)?.kind {
+                    K::Read { binding } => {
+                        shape.formal_rows.insert(binding.clone(), *wrapper_formals.get(binding)?);
+                        Some(IndexedOwnerRow::Stable(binding.clone()))
+                    }
+                    K::Evaluate(ScalarExpression::Integer { value, .. }) =>
+                        Some(IndexedOwnerRow::Literal(u64::try_from(value).ok()?)),
+                    _ => None,
+                }
+            });
+            // Unknown wrapper scalar evaluation never acquires an equality
+            // with a receiver's row; its original allocation can still drop.
+            let mapped_row = mapped_row.unwrap_or_else(|| IndexedOwnerRow::Stable(source.clone()));
+            mapped.insert(source.clone(), mapped_row.clone());
+            node.row = mapped_row;
+        }
+        Some(ClosedProjectedOwner { forwarded_tree: Some((occurrence.0, shape)), ..Default::default() })
     }
 
     pub(in crate::scalar) fn indexed_tree_receiver(
@@ -1524,7 +1584,7 @@ impl<'a> ProjectedExtents<'a> {
             indexed_root_release_points: root_release_at.into_keys().collect(), conditional_root_releases, conditional_children, branch_children, initially_absent_children, absent_child_joins,
             indexed_release_points: index_release_at.into_keys().collect(), indexed_borrows: indexed_loans.borrows,
             indexed_accesses: indexed_loans.reads, replacements, accesses, borrows,
-            elements: lanes.clone(), releases, returning, returning_tree, received_trees: BTreeMap::new(), recover_standard_origin, indexed_plain_releases, detached_releases, vacant_releases })
+            elements: lanes.clone(), releases, returning, returning_tree, forwarded_tree: None, received_trees: BTreeMap::new(), recover_standard_origin, indexed_plain_releases, detached_releases, vacant_releases })
     }
 
     fn verify_closed_owner_flow<'b>(

@@ -39,6 +39,36 @@ pub(super) fn emit_return<'ctx>(
     Ok(())
 }
 
+pub(super) fn emit_forward<'ctx, 'module>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, 'module>,
+    expression: &ScalarExpression, arguments: &[ScalarExpression],
+    project: Option<(&ScalarModule, &[&ScalarModule])>, sidecar: PointerValue<'ctx>, element: &ScalarType,
+) -> Result<PointerValue<'ctx>, String> {
+    let symbol = state.direct_aggregate_symbol(expression, None)?;
+    let callee = *state.functions.get(symbol).ok_or("missing indexed tree relay target")?;
+    let Some(ScalarType::Callable { parameters, outputs }) = state.signatures.get(symbol) else {
+        return Err("missing indexed tree relay target signature".into());
+    };
+    if arguments.len() != parameters.len() || callee.count_params() as usize != arguments.len() + 1
+        || !state.dynamic_owner_outputs.get(symbol).is_some_and(|flags| flags.is_empty())
+        || !matches!(outputs.outputs.as_slice(), [output] if matches!(&output.ty,
+            ScalarType::RuntimeArray { element: actual, .. } if actual.as_ref() == element))
+    { return Err("indexed tree relay changed its exact ownership ABI".into()); }
+    let mut operands = Vec::with_capacity(arguments.len() + 1);
+    for (argument, parameter) in arguments.iter().zip(parameters) {
+        let value = match project {
+            Some((module, modules)) => emit_project_typed_expression(context, state, argument, parameter, module, modules)?,
+            None => emit_typed_expression(context, state, argument, parameter)?,
+        };
+        operands.push(BasicMetadataValueEnum::from(take_basic(value)?));
+    }
+    operands.push(sidecar.into());
+    let result = state.builder.build_call(callee, &operands, "tree_forwarded_root").map_err(builder_error)?
+        .try_as_basic_value().basic().ok_or("indexed tree relay omitted its original root")?;
+    let BasicValueEnum::PointerValue(backing) = result else { return Err("indexed tree relay changed root representation".into()); };
+    Ok(backing)
+}
+
 pub(super) fn emit_call<'ctx, 'module>(
     context: &'ctx Context, state: &mut EmitState<'ctx, 'module>,
     expression: &ScalarExpression, arguments: &[ScalarExpression],
