@@ -21356,3 +21356,58 @@ run(4);
         assert!(result.err().is_some_and(|r| r.diagnostics.iter().any(|d| d.code == "B0003")));
     }
 }
+
+#[test]
+fn projected_owner_in_real_anonymous_callable_uses_its_own_checked_extent() {
+    let text = "%%start
+struct Envelope { u64[] storage; }
+u64(u64,u64,u64) call = fn(count,index,select) {
+    u64(u64,u64)[1] slots = [fn(amount,i) {
+        u64[amount] backing;
+        Envelope initial = { .storage = backing; };
+        Envelope owner = initial;
+        owner.storage[i] = 19;
+        owner.storage[i]
+    }];
+    u64(u64,u64) selected = slots[select];
+    selected(count,index)
+};
+if (call(4,3,0) != 19) { core.system_panic(); };
+%%end";
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let source = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
+        let prepare = |authored: &str| {
+            let parsed = parse_source(source.clone(), authored.to_owned(), &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            crate::prepare_scalar_project_with_access(
+                vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
+                vec![source.clone()], ScalarPreparationInputs { target_layout: layout },
+                Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+            )
+        };
+        let prepared = prepare(text).unwrap_or_else(|e| panic!("{:?}", e.diagnostics));
+        let checked = analyze_scalar_build(&prepared);
+        assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
+        let ir = emit_scalar_build_project_llvm(&checked).unwrap().to_text();
+        let body = ir.split("define private i64 @__wosy_private_inline_array_").nth(1).expect("actual callable body");
+        let body = body.split_once("\n}").unwrap().0;
+        assert!(body.contains("projected_array_pair"), "{body}");
+        assert_eq!(body.matches(super::CORE_FREE_SYMBOL).count(), 1, "{body}");
+        let helper = prepared.checked_access().unwrap();
+        assert_eq!(body.matches(&project_function_name(&helper.source, &helper.in_extent)).count(), 2, "{body}");
+        let invalid = text.replace("        owner.storage[i]\n", "        initial.storage[i] + owner.storage[i]\n");
+        let errors = prepare(&invalid).err().expect("the old envelope is no longer an owner").into_ordered_diagnostics();
+        assert!(errors.iter().any(|d| d.message.contains("mov")), "{errors:?}");
+        if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
+            let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+            let call = project_function_name(&source, "call");
+            let adapter = format!(r#"
+define i64 @wosy_anonymous(i64 %count, i64 %index) {{
+    %result = call i64 @{call}(i64 %count, i64 %index, i64 0)
+    ret i64 %result
+}}
+"#);
+            write_projected_owner_qualification(out, target, "anonymous", &ir, &adapter);
+        }
+    }
+}

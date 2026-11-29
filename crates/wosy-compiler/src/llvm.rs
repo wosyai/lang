@@ -1831,6 +1831,17 @@ fn emit_project_llvm<'a>(
     };
     for (ordinal, name, arm) in &anonymous_definitions {
         let nodes = arm.typed_nodes()?;
+        if let Some(projected) = arm.projected() {
+            let source = modules[ordered_positions[*ordinal]];
+            emit_project_function(
+                true, None, Some(projected), &context, &builder, &functions, &call_targets, &signatures,
+                &runtime_array_results, &dynamic_owner_outputs, arm.function(), arm.cfg(),
+                Some(&nodes), &initializer_symbols, source, &modules, &globals, &names,
+                &names.scopes[ordered_positions[*ordinal]], name, &module, &all_structs, &layouts,
+                target_layout, Default::default(),
+            )?;
+            continue;
+        }
         emit_function(
             true, false, None, &context, &builder, &functions, &call_targets, &signatures,
             &runtime_array_results, &dynamic_owner_outputs, &globals, arm.function(), arm.cfg(),

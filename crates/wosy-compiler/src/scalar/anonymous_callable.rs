@@ -21,6 +21,7 @@ struct AnonymousCallablePool {
 pub(crate) struct PreparedAnonymousCallable {
     prepared: PreparedScalarProject,
     results: reference::ProjectReferenceResults,
+    projected: Option<control::ClosedProjectedOwner>,
 }
 
 impl PreparedAnonymousCallable {
@@ -29,6 +30,8 @@ impl PreparedAnonymousCallable {
             else { unreachable!("isolated callable row") };
         function
     }
+
+    pub(crate) fn projected(&self) -> Option<control::ClosedProjectedOwner> { self.projected.clone() }
 
     pub(crate) fn cfg(&self) -> &ScalarReferenceCfg {
         self.results.reference_cfg(0, 0, None).expect("isolated callable CFG")
@@ -284,7 +287,15 @@ pub(super) fn collect_prepared_inline_arms(
                         .filter(|_| nodes.checked_expression_type(value) == Some(element.as_ref()))
                         .ok_or_else(|| vec![arm_diagnostic(source, expression_span(value), "missing actual typed inline callable element")])?;
                     let key = PreparedInlineOwner { module, item, block, binding: position, ordinal, rank };
-                    let arm = check_isolated_arm(source, value.clone(), element.as_ref().clone(), target)?;
+                    let ScalarExpression::AnonymousCallable { body, .. } = value else { unreachable!() };
+                    // Standard projected allocation is prepared from an actual
+                    // root declaration. Other scalar arms need no layout context.
+                    let has_owner = body.items.iter().any(|item| matches!(item,
+                        ScalarBlockItem::LocalBinding(binding) if binding.is_allocation
+                            && matches!(binding.declared_type, ScalarType::RuntimeArray { .. })));
+                    let arm = check_isolated_arm_with_declarations(source, value.clone(), element.as_ref().clone(),
+                        target, None, if has_owner { &actual.structs } else { &[] },
+                        if has_owner { outer.checked_access() } else { None })?;
                     if arms.insert(key, arm).is_some() {
                         return Err(vec![arm_diagnostic(source, expression_span(value), "duplicate prepared inline callable element")]);
                     }
@@ -418,8 +429,16 @@ fn check_isolated_arm(
 }
 
 fn check_isolated_arm_with_capture(
+    source: &SourceIdentity, expression: ScalarExpression, signature: ScalarType,
+    target: ScalarTargetLayout, capture: Option<&(String, ByteSpan)>,
+) -> Result<PreparedAnonymousCallable, Vec<Diagnostic>> {
+    check_isolated_arm_with_declarations(source, expression, signature, target, capture, &[], None)
+}
+
+fn check_isolated_arm_with_declarations(
     source: &SourceIdentity, expression: ScalarExpression, mut signature: ScalarType,
     target: ScalarTargetLayout, capture: Option<&(String, ByteSpan)>,
+    structs: &[ScalarStruct], access: Option<&static_calls::CheckedAccessDeclarations>,
 ) -> Result<PreparedAnonymousCallable, Vec<Diagnostic>> {
     let ScalarType::Callable { parameters: inputs, outputs } = &mut signature else { unreachable!("sealed scalar signature") };
     let ScalarExpression::AnonymousCallable { parameters: mut authored, body, span } = expression
@@ -453,18 +472,27 @@ fn check_isolated_arm_with_capture(
     // An anonymous slot has no module member or initialization entry.
     let mut module = ScalarModule::new(source.clone(), Vec::new(), Vec::new());
     module.items.push(ScalarItem::Function(arm));
+    module.structs = structs.to_vec();
     module.target_layout = target;
-    let prepared = PreparedScalarProject::new_anonymous_arm(module)
+    module.layouts = ScalarTargetLayouts::new(target);
+    let prepared = PreparedScalarProject::new_anonymous_arm(module, access.is_some())
         .map_err(|error| error.diagnostics.clone())?;
     let checked = analyze_scalar_build(&prepared);
     if !checked.diagnostics().is_empty() { return Err(checked.diagnostics().to_vec()); }
     let cfg = checked.reference_cfg(0, 0, None).expect("ordinary callable CFG");
     let ScalarItem::Function(arm) = &prepared.project().modules[0].items[0] else { unreachable!() };
-    if !crate::llvm::closed_scalar_target(arm, cfg) && !closed_anonymous_scalar_locals(arm, cfg) {
+    let nodes = prepared.bind_callable_body_call_nodes(0, 0, None, &arm.body)
+        .map_err(|_| vec![arm_diagnostic(source, span, "missing typed anonymous body")])?;
+    let projected = match (access, prepared.checked_access()) {
+        (Some(outer), Some(inner)) if outer.source == inner.source && outer.non_null == inner.non_null
+            && outer.in_extent == inner.in_extent => checked.closed_projected_owner(0, 0, None, &nodes),
+        _ => None,
+    };
+    if projected.is_none() && !crate::llvm::closed_scalar_target(arm, cfg) && !closed_anonymous_scalar_locals(arm, cfg) {
         return Err(vec![arm_diagnostic(source, span, "inline callable pool admits only closed scalar computation")]);
     }
     let results = checked.into_reference_results();
-    Ok(PreparedAnonymousCallable { prepared, results })
+    Ok(PreparedAnonymousCallable { prepared, results, projected })
 }
 
 #[cfg(test)]

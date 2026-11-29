@@ -240,16 +240,17 @@ impl PreparedScalarProject {
     }
 
     pub(super) fn new_anonymous_arm(
-        module: ScalarModule,
+        module: ScalarModule, checked_access: bool,
     ) -> Result<Self, ScalarProjectPreparationRejection> {
         let [ScalarItem::Function(arm)] = module.items.as_slice() else {
             unreachable!("one isolated anonymous callable");
         };
         assert!(arm.name.is_empty() && module.namespace_bindings.is_empty()
-            && module.members.is_empty() && module.structs.is_empty() && module.enums.is_empty());
+            && module.members.is_empty() && module.enums.is_empty());
         let span = arm.span;
         let source = module.source.clone();
-        Self::new_impl(ScalarProject::new(vec![module], vec![source]), None, Some(span))
+        let access = checked_access.then(|| (wosy_stdlib_source::CheckedAccessComponent::linked(), module.target_layout));
+        Self::new_impl(ScalarProject::new(vec![module], vec![source]), access, Some(span))
     }
 
     fn new_impl(
