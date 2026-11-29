@@ -4534,15 +4534,20 @@ fn checked_projected_reference_accepts_authored_native_rows_above_u32_without_al
 
 #[test]
 fn checked_projected_reference_preserves_a_consumed_formals_original_member_backing() {
-    verify_consumed_formal_member_result(0);
+    verify_consumed_formal_member_result(0, false);
 }
 
 #[test]
 fn checked_projected_reference_preserves_original_member_through_owning_formal_relays() {
-    verify_consumed_formal_member_result(2);
+    verify_consumed_formal_member_result(2, false);
 }
 
-fn verify_consumed_formal_member_result(relays: usize) {
+#[test]
+fn checked_projected_reference_tracks_distinct_original_member_backings_at_relay_join() {
+    verify_consumed_formal_member_result(2, true);
+}
+
+fn verify_consumed_formal_member_result(relays: usize, conditional: bool) {
     let fixture = include_str!("fixtures/projected-owner-returned-indexed-reference.w")
         .replace("struct Leaf { u64[] payload; }",
             "struct copy Sample { u64 guard; u64 value; }\nstruct Leaf { Sample[] payload; }")
@@ -4556,17 +4561,27 @@ fn verify_consumed_formal_member_result(relays: usize) {
 u64(u64,u64) observe"#)
         .replace("*u64 result = _make(count,index);", "Branch[] original = _build(count);\n    *u64 result = _extract(original,index);");
     let mut declarations_for_relays = String::new();
+    if conditional {
+        declarations_for_relays.push_str(r#"
+*u64(Branch[],u64) _extract_alt = fn(incoming,index) {
+    &incoming[0].tips[1].payload[index].value
+};
+"#);
+    }
     let mut last = "_extract".to_owned();
     for relay in 0..relays {
         let current = format!("_relay_{relay}");
+        let terminal = if conditional && relay + 1 == relays {
+            format!("if (index == 0) {{ {last}(incoming,index) }} else {{ _extract_alt(incoming,index) }}")
+        } else { format!("{last}(incoming,index)") };
         declarations_for_relays.push_str(&format!(r#"
-*u64(Branch[],u64) {current} = fn(incoming,index) {{ {last}(incoming,index) }};
+*u64(Branch[],u64) {current} = fn(incoming,index) {{ {terminal} }};
 "#));
         last = current;
     }
     let fixture = fixture.replace("u64(u64,u64) observe", &format!("{declarations_for_relays}u64(u64,u64) observe"))
         .replace("_extract(original,index)", &format!("{last}(original,index)"));
-    let artifact = if relays == 0 { "" } else { "relay-" };
+    let artifact = if conditional { "branch-" } else if relays == 0 { "" } else { "relay-" };
     let src = source("checked_owned_formal_member_return", "src/main.w");
     for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         let prepared = prepare_scalar_project_with_access(
@@ -4594,6 +4609,8 @@ u64(u64,u64) observe"#)
             assert_eq!(wrapper.count_params(), 4, "exact incoming tree and forwarded result sidecars");
             let ir = wrapper.print_to_string().to_string();
             assert!(!ir.contains("call void @__wosy_core_free(") && !ir.contains("checked_backing_out"), "{ir}");
+            assert_eq!(ir.lines().filter(|line| line.contains(" = call ") && line.contains("checked_backing_call")).count(), if conditional && relay + 1 == relays { 2 } else { 1 },
+                "each authored leaf must write the original caller's same output sidecar");
         }
         assert_eq!(caller.print_to_string().to_string().matches("call void @__wosy_core_free(ptr %checked_backing_base)").count(), 1);
         if let Some(dir) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {

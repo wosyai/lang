@@ -130,7 +130,7 @@ pub(super) struct AggregateEmitter<'ctx, 'plan> {
     projected_checked_sent: bool,
     checked_backing_receiver: Option<PointerValue<'ctx>>,
     checked_backing_released: bool,
-    checked_backing_forwarded: bool,
+    checked_backing_forwarded: BTreeSet<usize>,
     receipts: BTreeMap<(usize, Option<usize>), PointerValue<'ctx>>,
     multi_destinations: Vec<PointerValue<'ctx>>,
     multi_allocations: BTreeMap<(usize, usize), Option<(PointerValue<'ctx>, String)>>,
@@ -305,7 +305,7 @@ impl<'ctx, 'plan> AggregateEmitter<'ctx, 'plan> {
             projected_checked_sent: false,
             checked_backing_receiver: None,
             checked_backing_released: false,
-            checked_backing_forwarded: false,
+            checked_backing_forwarded: BTreeSet::new(),
             receipts: BTreeMap::new(),
             multi_destinations,
             multi_allocations: plan.multi_returns.iter().map(|&(position, _)| (position, None)).collect(),
@@ -2070,7 +2070,7 @@ pub(super) fn emit_call<'ctx, 'module>(
     }
     if let Some(handoff) = aggregate.plan.projected_tree.as_ref().and_then(|tree| tree.tree_handoffs.get(&ordinal)).cloned()
     {
-        let forwards = aggregate.plan.checked_backing_wrapper == Some(ordinal);
+        let forwards = forwards_checked_backing(&aggregate.plan, ordinal);
         let projected = aggregate.plan.projected_checked_receivers.contains_key(&ordinal).then_some(ordinal);
         if forwards || projected.is_some() {
             return emit_checked_backing_call(context, state, expression, arguments, project,
@@ -2084,7 +2084,7 @@ pub(super) fn emit_call<'ctx, 'module>(
     if aggregate.plan.multi_receives.contains_key(&ordinal) {
         return emit_multiple_owner_call(context, state, expression, arguments, project, ordinal).map(Some);
     }
-    let forwards = aggregate.plan.checked_backing_wrapper == Some(ordinal);
+    let forwards = forwards_checked_backing(&aggregate.plan, ordinal);
     let projected = aggregate.plan.projected_checked_receivers.contains_key(&ordinal).then_some(ordinal);
     if forwards || projected.is_some() || aggregate.plan.checked_backing_consumer.is_some_and(|(_, call)| ordinal == call) {
         return emit_checked_backing_call(context, state, expression, arguments, project, forwards, projected, None).map(Some);
@@ -2123,6 +2123,12 @@ pub(super) fn emit_call<'ctx, 'module>(
     emit_selected_call(context, state, expression, arguments, project, ordinal, action, input, None).map(Some)
 }
 
+fn forwards_checked_backing(plan: &ClosedBody, ordinal: usize) -> bool {
+    plan.checked_backing_wrapper.is_some() &&
+        plan.projected_tree.as_ref().filter(|tree| !tree.forwarded_checked.is_empty())
+            .map_or(plan.checked_backing_wrapper == Some(ordinal), |tree| tree.forwarded_checked.contains(&ordinal))
+}
+
 fn emit_checked_backing_call<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
@@ -2133,6 +2139,10 @@ fn emit_checked_backing_call<'ctx, 'module>(
     projected: Option<usize>,
     handoff: Option<&crate::scalar::control::projected_tree::IndexedTreeHandoff>,
 ) -> Result<EmitValue<'ctx>, String> {
+    let ordinal = if forwards {
+        Some(state.body_call_nodes.and_then(|nodes| nodes.expression_ordinal(expression))
+            .ok_or("checked backing forwarding lacks its exact call occurrence")?)
+    } else { None };
     let symbol = state.direct_aggregate_symbol(expression, None)?;
     let function = *state.functions.get(symbol).ok_or_else(|| "missing checked backing definition".to_owned())?;
     let Some(ScalarType::Callable { parameters, outputs }) = state.signatures.get(symbol) else {
@@ -2178,9 +2188,9 @@ fn emit_checked_backing_call<'ctx, 'module>(
     let value = state.builder.build_call(function, &operands, "checked_backing_call").map_err(builder_error)?;
     super::expression::publish_checked_return_sidecars(context, state, owner_slots)?;
     let aggregate = state.aggregate.as_mut().expect("closed checked backing call context");
-    if forwards {
-        if std::mem::replace(&mut aggregate.checked_backing_forwarded, true) {
-            return Err("duplicate private checked backing forwarding".into());
+    if let Some(call) = ordinal {
+        if !forwards_checked_backing(&aggregate.plan, call) || !aggregate.checked_backing_forwarded.insert(call) {
+            return Err("duplicate or unsealed private checked backing forwarding".into());
         }
     } else {
         let base = state.builder.build_load(pointer, slot, "checked_backing_base").map_err(builder_error)?.into_pointer_value();
@@ -3281,8 +3291,12 @@ pub(super) fn finish_return<'ctx>(
     {
         return Err("incomplete checked projected return transfer or release".into());
     }
-    if aggregate.plan.checked_backing_wrapper.is_some() && !aggregate.checked_backing_forwarded {
-        return Err("missing private checked backing forwarding".into());
+    if let Some(call) = aggregate.plan.checked_backing_wrapper {
+        let exact = aggregate.plan.projected_tree.as_ref().filter(|tree| !tree.forwarded_checked.is_empty())
+            .map_or_else(|| aggregate.checked_backing_forwarded.len() == 1
+                && aggregate.checked_backing_forwarded.contains(&call),
+                |tree| aggregate.checked_backing_forwarded == tree.forwarded_checked);
+        if !exact { return Err("private checked backing wrapper did not forward all its exact outputs".into()); }
     }
     if aggregate.plan.checked_backing_producer.is_some() && aggregate.checked_backing_arms != 0b11 {
         return Err("incomplete checked backing producer arms".into());

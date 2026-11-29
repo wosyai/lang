@@ -394,8 +394,8 @@ pub(super) fn uses_ordinary_cleanup(plan: Option<&crate::scalar::ClosedBody>) ->
             && plan.releases.is_empty() && plan.input_releases.is_empty()
             && plan.checked_backing_producer.is_none()
             && plan.checked_backing_wrapper.is_none_or(|call| plan.projected_tree.as_ref().is_some_and(|tree|
-                tree.forwarded_checked == Some(call) && tree.tree_handoffs.contains_key(&call)
-                    && !tree.formal_trees.is_empty()))
+                tree.forwarded_checked.contains(&call) && !tree.formal_trees.is_empty()
+                    && tree.forwarded_checked.iter().all(|call| tree.tree_handoffs.contains_key(call))))
             && plan.checked_backing_consumer.is_none() && !plan.guarded_array_descriptor_leaf
             && !plan.array_descriptor_identity
             && (!plan.array_descriptor_return || plan.projected_array_return.is_some())

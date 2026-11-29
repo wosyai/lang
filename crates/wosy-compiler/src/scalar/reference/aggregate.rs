@@ -6466,16 +6466,7 @@ fn closed_checked_projected_forward(
     caller: &Body<'_>, occurrence: OccurrenceOrdinal, producer: BodyKey,
     declarations: &HashMap<(&SourceIdentity, ByteSpan), (usize, usize)>,
 ) -> Option<()> {
-    closed_checked_projected_forward_point(caller, occurrence, producer, declarations, false).map(|_| ())
-}
-
-fn closed_checked_projected_forward_point(
-    caller: &Body<'_>, occurrence: OccurrenceOrdinal, producer: BodyKey,
-    declarations: &HashMap<(&SourceIdentity, ByteSpan), (usize, usize)>, owns_tree: bool,
-) -> Option<CfgPointId> {
-    if !caller.sites.boundary.parameters.iter().all(|formal| ordinary_value(&formal.ty)
-        || (owns_tree && matches!(&formal.ty, ScalarType::RuntimeArray { element, .. }
-            if matches!(element.as_ref(), ScalarType::Struct(_)))))
+    if !caller.sites.boundary.parameters.iter().all(|formal| ordinary_value(&formal.ty))
         || !matches!(caller.sites.boundary.root_outputs.as_slice(), [RootOutputType {
             output: 0, ty: ScalarType::CheckedReference { mutability: ScalarReferenceMutability::Shared, inner },
         }] if ordinary_value(inner))
@@ -6506,7 +6497,7 @@ fn closed_checked_projected_forward_point(
             _ => return None,
         }
     }
-    fresh.then_some(terminal.id)
+    fresh.then_some(())
 }
 
 fn closed_checked_projected_receiver(
@@ -6547,16 +6538,23 @@ fn checked_projected_receiver_uses(
     let item = receivers.next()?;
     if receivers.next().is_some() { return None; }
     let origins = bound.possible_origins.as_ref()?;
-    let origin = origins.first().copied().filter(|_| origins.len() == 1)?;
-    if !matches!(caller.cfg.facts.get(origin.0), Some(ReferenceOrigin::Fresh { .. })) { return None; }
+    // A selected wrapper can have more than one original allocation.
+    // Every alternative must still be a shared fresh result of this exact
+    // call and output, never an empty or opaque origin set.
+    if origins.is_empty() || at.possible_origins.as_ref() != Some(origins)
+        || !origins.iter().all(|&origin| matches!(caller.cfg.facts.get(origin.0),
+            Some(ReferenceOrigin::Fresh { loan, .. }) if loan.mode == ScalarReferenceMutability::Shared
+                && matches!(loan.origin_place.binding.kind, ReferenceBindingKind::CallOutput { point, output: 0 } if point == call)))
+    { return None; }
     // Include every use of the authenticated fresh result. An escaped
     // interior address needs a more general owner transport, never a
     // cleanup lowered as though the address itself were the allocation.
     let mut uses = BTreeSet::new();
     for point in &caller.cfg.points {
-        if !point.possible_origins.as_ref().is_some_and(|origins| origins.contains(&origin))
-            || point.id == at.id || point.id == *bind
-        { continue; }
+        if point.id == at.id || point.id == *bind { continue; }
+        let Some(actual) = point.possible_origins.as_ref().filter(|actual| !actual.is_disjoint(origins))
+            else { continue; };
+        if !actual.is_subset(origins) { return None; }
         if let CfgPointKind::ReadPlace { pointer_point: Some(pointer), reads_origin: false, .. } = &point.kind {
             let read = caller.cfg.points.get(pointer.0)?;
             if !matches!(&read.kind, CfgPointKind::Read { binding: actual } if actual == binding)
@@ -9218,12 +9216,13 @@ fn closed_aggregates<'a>(
     let seal_projected_checked_routes = |result: &mut ClosedAggregates| {
         if let Some(uses) = &checked_backing_uses {
             let mut routes = Vec::new();
-            let mut wrapper_claims = BTreeMap::<BodyKey, usize>::new();
+            let mut wrapper_claims = BTreeMap::<BodyKey, BTreeMap<usize, usize>>::new();
+            let mut dependent_routes = BTreeMap::<BodyKey, Vec<usize>>::new();
             'projected: for (&producer, plan) in projected_checked_returns {
                 if result.bodies.contains_key(&producer) { continue; }
                 let mut pending = vec![producer];
                 let mut visited = BTreeSet::from([producer]);
-                let mut wrappers = BTreeMap::new();
+                let mut wrappers = BTreeMap::<BodyKey, BTreeSet<usize>>::new();
                 let mut receivers = Vec::new();
                 while let Some(current) = pending.pop() {
                     let identity = (current.0, current.1);
@@ -9248,28 +9247,59 @@ fn closed_aggregates<'a>(
                         } else if crate::scalar::typecheck::is_module_private_name(&function.name)
                             && !function.body.unsafe_context
                             && !result.bodies.contains_key(&site.body)
-                            && visited.insert(site.body)
+                            && current != site.body
                             && (closed_checked_projected_forward(&caller, site.occurrence, current, &declarations).is_some()
-                                || composed_indexed.get(&site.body).and_then(|plan| plan.forwarded_checked) == Some(site.occurrence.0)
-                                    && closed_checked_projected_forward_point(&caller, site.occurrence, current, &declarations, true).is_some())
+                                || composed_indexed.get(&site.body).is_some_and(|plan|
+                                    plan.forwarded_checked.contains(&site.occurrence.0)))
                         {
-                            wrappers.insert(site.body, site.occurrence.0);
-                            pending.push(site.body);
+                            wrappers.entry(site.body).or_default().insert(site.occurrence.0);
+                            if visited.insert(site.body) { pending.push(site.body); }
                         } else { continue 'projected; }
                     }
                 }
-                if receivers.is_empty() { continue; }
-                for &wrapper in wrappers.keys() { *wrapper_claims.entry(wrapper).or_default() += 1; }
-                routes.push((producer, plan, wrappers, receivers));
-            }
-            for (producer, plan, wrappers, receivers) in routes {
-                if wrappers.keys().any(|wrapper| wrapper_claims.get(wrapper) != Some(&1))
-                    || receivers.iter().any(|(caller, call, _)| result.bodies.get(caller).is_some_and(|body|
-                        body.projected_checked_receivers.contains_key(call)))
+                if receivers.is_empty() || receivers.iter().any(|(caller, call, receive)|
+                    result.bodies.get(caller).and_then(|body| body.projected_checked_receivers.get(call))
+                        .is_some_and(|previous| previous != receive))
                 { continue; }
+                let index = routes.len();
+                for (&wrapper, calls) in &wrappers {
+                    dependent_routes.entry(wrapper).or_default().push(index);
+                    let claims = wrapper_claims.entry(wrapper).or_default();
+                    for &call in calls { *claims.entry(call).or_default() += 1; }
+                }
+                routes.push(Some((producer, plan, wrappers, receivers)));
+            }
+            // Each conditional wrapper has one ABI only if all its typed
+            // final alternatives are sealed. Removing a partially known
+            // route can invalidate dependent wrappers, not unrelated ones.
+            let complete = |wrapper: &BodyKey, claims: &BTreeMap<usize, usize>| {
+                composed_indexed.get(wrapper).filter(|plan| !plan.forwarded_checked.is_empty())
+                    .map_or_else(|| claims.len() == 1,
+                        |plan| claims.keys().eq(plan.forwarded_checked.iter()))
+            };
+            let mut unsealed: Vec<_> = wrapper_claims.iter()
+                .filter_map(|(wrapper, claims)| (!complete(wrapper, claims)).then_some(*wrapper)).collect();
+            while let Some(wrapper) = unsealed.pop() {
+                for index in dependent_routes.remove(&wrapper).into_iter().flatten() {
+                    let Some((_, _, lost, _)) = routes[index].take() else { continue; };
+                    for (dependent, calls) in lost {
+                        let claims = wrapper_claims.get_mut(&dependent).expect("indexed wrapper claims");
+                        for call in calls {
+                            let count = claims.get_mut(&call).expect("closed wrapper call claim");
+                            *count -= 1;
+                            if *count == 0 { claims.remove(&call); }
+                        }
+                        if !complete(&dependent, claims) { unsealed.push(dependent); }
+                    }
+                }
+            }
+            for (producer, plan, wrappers, receivers) in routes.into_iter().flatten() {
                 result.bodies.entry(producer).or_default().projected_checked_return = Some(plan.clone());
-                for (wrapper, occurrence) in wrappers {
-                    result.bodies.entry(wrapper).or_default().checked_backing_wrapper = Some(occurrence);
+                for (wrapper, _) in wrappers {
+                    // One representative reserves the private output slot;
+                    // the tree records every independently sealed use.
+                    result.bodies.entry(wrapper).or_default().checked_backing_wrapper =
+                        wrapper_claims[&wrapper].first_key_value().map(|(&call, _)| call);
                 }
                 for (caller, call, receive) in receivers {
                     result.bodies.entry(caller).or_default().projected_checked_receivers.insert(call, receive);
@@ -10921,7 +10951,8 @@ impl ClosedAggregates {
             let body = self.bodies.entry(key).or_default();
             let composed = plan.returning.as_ref().is_some_and(|returned| returned.checked_reference);
             if composed != body.projected_checked_return.is_some()
-                || plan.forwarded_checked.is_some_and(|call| body.checked_backing_wrapper != Some(call))
+                || (!plan.forwarded_checked.is_empty() && !body.checked_backing_wrapper.is_some_and(|call|
+                    plan.forwarded_checked.contains(&call)))
                 || body.projected_tree.replace(plan.clone()).is_some() || body.projected_array_return.is_some()
             { return Err("competing or unsealed indexed tree ownership protocol".into()); }
         }
@@ -12375,23 +12406,26 @@ impl ProjectReferenceResults {
                 let query = self.projected_array_extents(module, item, arm)?;
                 let mut handoffs = BTreeMap::new();
                 let mut checked_uses = BTreeSet::new();
-                let mut checked_forward = None;
+                let mut checked_handoffs = BTreeMap::new();
+                let mut checked_targets = BTreeMap::new();
                 for (&call, &(target, point)) in handoff_uses.get(&site).into_iter().flat_map(|calls| calls.iter()) {
                     let target_sites = module_at(target.0)?.calls.function_body(target.1, target.2)?;
                     if matches!(target_sites.boundary.root_outputs.as_slice(), [output] if checked_scalar(&output.ty)) {
-                        let caller = self.function_result(module, item, arm)?;
-                        let body = Body { facts: Some(&caller.aggregate), cfg: &caller.cfg, sites, source: input.source,
-                            is_monomorphic: true, supports_input_result: false };
-                        let occurrence = OccurrenceOrdinal(call);
-                        if checked_output == Some(occurrence) {
-                            let terminal = closed_checked_projected_forward_point(&body, occurrence, target, &declarations, true)?;
-                            if checked_forward.replace((occurrence, terminal)).is_some() { return None; }
-                        } else {
-                            let (_, reads) = checked_projected_receiver_uses(&body, occurrence, target, &declarations)?;
-                            checked_uses.extend(reads);
-                        }
+                        if checked_handoffs.insert(point, call).is_some() || checked_targets.insert(call, target).is_some()
+                        { return None; }
                     }
                     handoffs.insert(call, point);
+                }
+                let checked_forward = checked_output.and_then(|ordinal| query.checked_forward_leaves(ordinal, &checked_handoffs));
+                if !checked_targets.is_empty() {
+                    let caller = self.function_result(module, item, arm)?;
+                    let body = Body { facts: Some(&caller.aggregate), cfg: &caller.cfg, sites, source: input.source,
+                        is_monomorphic: true, supports_input_result: false };
+                    for (call, target) in checked_targets {
+                        if checked_forward.as_ref().is_some_and(|(forwarding, _)| forwarding.contains(&call)) { continue; }
+                        let (_, reads) = checked_projected_receiver_uses(&body, OccurrenceOrdinal(call), target, &declarations)?;
+                        checked_uses.extend(reads);
+                    }
                 }
                 let empty = BTreeSet::new();
                 let table_operations = inline_calls.get(&site).map_or(&empty, |uses| &uses.table_operations);
