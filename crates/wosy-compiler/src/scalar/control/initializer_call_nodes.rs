@@ -1111,6 +1111,11 @@ impl<'a> CallableBodyCallNodes<'a> {
                     if owners.contains(&binding.declaration_span)))
     }
 
+    pub(crate) fn proven_u64_index(&self, expression: &ScalarExpression) -> Option<u64> {
+        let ordinal = self.proof_nodes.expressions.get(&std::ptr::from_ref(expression))?;
+        self.proof_nodes.calls?.structure.proven_index_values.get(ordinal).copied()
+    }
+
     pub(crate) fn lexical_expression_declaration(&self, expression: &ScalarExpression) -> Option<ByteSpan> {
         Some(self.lexical_expression_binding(expression)?.declaration_span)
     }

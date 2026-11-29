@@ -5512,14 +5512,15 @@ fn checked_address_type_in_module(
             if super::reference::aggregate::ordinary_value(&inner) {
                 return ScalarType::CheckedReference { mutability, inner: Box::new(inner) };
             }
-            // This nominates only a checked borrow of a lexical row's
-            // array child. A closed ordinary owner must authenticate the
-            // reaching installation and actual use before any lowering.
+            // This nominates a checked borrow of a literal, lexical or
+            // computed row candidate. The closed owner must authenticate
+            // the checked row value, reaching install and actual uses.
             if matches!(base.as_ref(), ScalarPlace::Index { index, .. }
                     if matches!(index.as_ref(), ScalarExpression::Integer { value, .. }
                         if u64::try_from(value).is_ok())
                         || matches!(index.as_ref(), ScalarExpression::Name { name, .. }
-                            if scope.get(name) == Some(&ScalarType::U64)))
+                            if scope.get(name) == Some(&ScalarType::U64))
+                        || matches!(index.as_ref(), ScalarExpression::Binary { .. }))
                 && matches!(&inner, ScalarType::RuntimeArray { element, .. }
                     if super::reference::aggregate::ordinary_value(element))
             {

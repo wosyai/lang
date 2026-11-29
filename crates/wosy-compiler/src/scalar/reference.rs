@@ -3954,6 +3954,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
         if self.call_sites.structure.checked_types.expressions.get(&selector) != Some(&ScalarType::U64) {
             return None;
         }
+        if let Some(&value) = self.call_sites.structure.proven_index_values.get(&selector) {
+            return Some(Row::Literal(value));
+        }
         match index {
             ScalarExpression::Integer { value, .. } => Some(Row::Literal(u64::try_from(value).ok()?)),
             ScalarExpression::Name { .. } => {
@@ -15065,7 +15068,7 @@ pub(super) struct OccurrenceStructure {
     pub(super) blocks: Vec<BlockRegion>,
     pub(super) edges: HashMap<(OccurrenceParent, OccurrenceEdge), OccurrenceNode>,
     pub(super) checked_types: CheckedOccurrenceTypes,
-    proven_index_values: HashMap<OccurrenceOrdinal, u64>,
+    pub(super) proven_index_values: HashMap<OccurrenceOrdinal, u64>,
     callful_total_unary: HashSet<OccurrenceOrdinal>,
     callful_struct_literals: HashSet<OccurrenceOrdinal>,
     pub(super) callful_arguments: HashSet<OccurrenceOrdinal>,
@@ -15844,36 +15847,51 @@ fn closed_u64_constant(
     expression: &ScalarExpression,
     occurrence: OccurrenceOrdinal,
 ) -> Option<u64> {
-    fn evaluate(
-        structure: &OccurrenceStructure,
-        expression: &ScalarExpression,
-        occurrence: OccurrenceOrdinal,
-        remaining: &mut u8,
-    ) -> Option<u64> {
-        *remaining = remaining.checked_sub(1)?;
-        if structure.checked_types.expressions.get(&occurrence) != Some(&ScalarType::U64) {
-            return None;
-        }
-        match expression {
-            ScalarExpression::Integer { value, .. } => value.try_into().ok(),
-            ScalarExpression::Binary { operator, left, right, .. } => {
-                let child = |edge| match structure.edges.get(&(OccurrenceParent::Expression(occurrence), edge)) {
-                    Some(OccurrenceNode::Expression(child)) => Some(*child),
-                    _ => None,
-                };
-                let left = evaluate(structure, left, child(OccurrenceEdge::BinaryLeft)?, remaining)?;
-                let right = evaluate(structure, right, child(OccurrenceEdge::BinaryRight)?, remaining)?;
-                match operator {
+    enum Work<'a> {
+        Visit(&'a ScalarExpression, OccurrenceOrdinal),
+        Combine(&'a BinaryOperator),
+    }
+    // Visit the finite authored tree once. A fixed node budget makes
+    // otherwise identical closed selectors differ only by spelling.
+    let mut work = vec![Work::Visit(expression, occurrence)];
+    let mut values = Vec::<u64>::new();
+    while let Some(item) = work.pop() {
+        match item {
+            Work::Visit(expression, occurrence) => {
+                if structure.checked_types.expressions.get(&occurrence) != Some(&ScalarType::U64) {
+                    return None;
+                }
+                match expression {
+                    ScalarExpression::Integer { value, .. } => values.push(value.try_into().ok()?),
+                    ScalarExpression::Binary { operator, left, right, .. }
+                        if matches!(operator, BinaryOperator::Add | BinaryOperator::Subtract | BinaryOperator::Multiply) =>
+                    {
+                        let child = |edge| match structure.edges.get(&(OccurrenceParent::Expression(occurrence), edge)) {
+                            Some(OccurrenceNode::Expression(child)) => Some(*child),
+                            _ => None,
+                        };
+                        work.push(Work::Combine(operator));
+                        work.push(Work::Visit(right, child(OccurrenceEdge::BinaryRight)?));
+                        work.push(Work::Visit(left, child(OccurrenceEdge::BinaryLeft)?));
+                    }
+                    _ => return None,
+                }
+            }
+            Work::Combine(operator) => {
+                let right = values.pop()?;
+                let left = values.pop()?;
+                let combined = match operator {
                     BinaryOperator::Add => left.checked_add(right),
                     BinaryOperator::Subtract => left.checked_sub(right),
                     BinaryOperator::Multiply => left.checked_mul(right),
                     _ => None,
-                }
+                }?;
+                values.push(combined);
             }
-            _ => None,
         }
     }
-    evaluate(structure, expression, occurrence, &mut 15)
+    let [value] = values.as_slice() else { return None; };
+    Some(*value)
 }
 
 struct StructuralWalker<'a, 'typing> {

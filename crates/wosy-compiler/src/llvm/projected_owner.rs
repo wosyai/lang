@@ -505,6 +505,8 @@ fn matches_indexed_row(
     match (expression, row) {
         (ScalarExpression::Integer { value, .. }, IndexedOwnerRow::Literal(index)) =>
             u64::try_from(value).ok() == Some(*index),
+        (ScalarExpression::Name { .. } | ScalarExpression::Binary { .. }, IndexedOwnerRow::Literal(index)) =>
+            nodes.proven_u64_index(expression) == Some(*index),
         (ScalarExpression::Name { .. }, IndexedOwnerRow::Stable(binding)) =>
             nodes.lexical_expression_binding(expression) == Some(binding),
         _ => false,

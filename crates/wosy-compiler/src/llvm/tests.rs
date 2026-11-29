@@ -22841,3 +22841,57 @@ define i64 @wosy_indexed_child_dynamic(i64 %rows, i64 %a, i64 %b, i64 %row, i64 
         }
     }
 }
+
+#[test]
+fn projected_owner_proves_closed_typed_row_arithmetic_without_a_node_budget() {
+    let long_zero = (0..5).fold("0".to_owned(), |term, _| format!("({term}) + ({term})"));
+    let text = format!("%%start
+struct Row {{ u64 marker; u64[] child; }}
+u64(u64,u64,u64,u64) run = fn(count,extent,sibling_len,index) {{
+    Row[count] rows;
+    u64 left_row = {long_zero};
+    u64 right_row = 1 + ({long_zero});
+    u64[extent] nested;
+    rows[left_row].child = nested;
+    u64[sibling_len] independent;
+    rows[right_row].child = independent;
+    *(u64[]) child_view = &rows[{long_zero}].child;
+    (*child_view)[index]
+}};
+run(3,5,7,4);
+%%end");
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let source = SourceIdentity::new("project".into(), "package".into(), "src/projected-indexed-child-arithmetic.w".into(), "r1".into());
+        let prepare = |text: &str| {
+            let parsed = parse_source(source.clone(), text.to_owned(), &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            crate::prepare_scalar_project_with_access(
+                vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+                vec![source.clone()], ScalarPreparationInputs { target_layout: layout },
+                Some(wosy_stdlib_source::CheckedAccessComponent::linked()))
+        };
+        let prepared = prepare(&text).unwrap_or_else(|failure| panic!("{:?}", failure.into_ordered_diagnostics()));
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        let ir = emit_scalar_build_project_llvm(&build).unwrap().to_text();
+        let run = project_function_name(&source, "run");
+        let caller = self_tail_test_body(&ir, "i64", &run);
+        assert_eq!(caller.matches("call void @__wosy_core_free").count(), 3, "{caller}");
+        let invalid = text.replace(&format!("&rows[{long_zero}].child"), "&rows[2].child");
+        let errors = match prepare(&invalid) {
+            Ok(prepared) => analyze_scalar_build(&prepared).diagnostics().to_vec(),
+            Err(failure) => failure.into_ordered_diagnostics(),
+        };
+        assert!(errors.iter().any(|error| error.code == "B0003"), "{errors:?}");
+        if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
+            let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+            let adapter = format!(r#"
+define i64 @wosy_indexed_child_view(i64 %rows, i64 %count, i64 %sibling, i64 %index) {{
+    %value = call i64 @{run}(i64 %rows, i64 %count, i64 %sibling, i64 %index)
+    ret i64 %value
+}}
+"#);
+            write_projected_owner_qualification(out, target, "projected-child-arith", &ir, &adapter);
+        }
+    }
+}
