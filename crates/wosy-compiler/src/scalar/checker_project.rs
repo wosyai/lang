@@ -13087,6 +13087,7 @@ fn prove_typed_local_roots(
                 .or_else(|| return_congruence::requirements_from_completed_readonly_calls(
                     project,calls,(module,item),body))
                 .or_else(|| source_cell_census::prove_closed_integer_cache(owner,(module,item),body))
+                .or_else(|| source_cell_census::prove_closed_affine_cell_pair(owner,(module,item),body,&mut envelopes))
                 // A proof that starts with arbitrary typed state is
                 // sufficient for a source root too. This supplies no
                 // startup facts and never selects a failed trial as proof.
@@ -22925,6 +22926,61 @@ i32(i32) transform=fn(x) { x };
 
     #[cfg(feature = "internal-checker")]
     #[test]
+    fn a_closed_source_pair_proves_every_independent_guarded_writer() {
+        let id=source("src/main.w","guarded-affine-cell-pair");
+        let canonical=r#"%%start
+            i32[3] credits=[0,0,0];
+            i32[3] progress=[0,0,0];
+            f32(f32) adjust=fn(input){input+1.0};
+            unit(u64) clear=fn(cell){
+                if (cell<3) {credits[cell]=0; progress[cell]=0;};
+            };
+            unit(u64,f32) advance=fn(cell,input){
+                if (cell<3) {
+                    i32 prior=progress[cell];
+                    if (prior<9 && adjust(input)>=0.0) {progress[cell]=prior+1;};
+                };
+            };
+            unit(u64,f32) reward=fn(cell,input){
+                if (cell<3) {
+                    i32 prior=progress[cell];
+                    if (prior<9 && adjust(input)>0.0) {
+                        credits[cell]=credits[cell]+1;
+                        progress[cell]=prior+1;
+                        core.require(credits[cell]>0 && credits[cell]<=progress[cell] && progress[cell]<=9,
+                            {.stdout="";.stderr="typed paired state";.code=73;.files=[];});
+                    };
+                };
+            };
+        %%end"#;
+        let cases=[
+            (canonical.to_owned(),true),
+            (canonical.replace("credits=[0,0,0]","credits=[0,0,1]"),false),
+            (canonical.replace("credits[cell]+1","credits[cell]+2"),false),
+            (canonical.replace("prior<9 && adjust","prior<10 && adjust"),false),
+            (canonical.replace("credits[cell]<=progress[cell]","credits[cell]<=progress[0]"),false),
+            (canonical.replace("progress[cell]=0;","progress[cell]=-1;"),false),
+            (canonical.replace("cell<3","cell<4"),false),
+            (canonical.replace("i32 prior=progress[cell];","i32 prior=progress[cell]; clear(cell);"),false),
+            (canonical.replace("%%end","unit(u64) broken=fn(cell){if(cell<3){credits[cell]=1;};}; %%end"),false),
+        ];
+        for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+            for (text,expected) in &cases {
+                let prepared=prepare_checker_project(vec![(declarations(&id,text),Vec::new())],
+                    vec![id.clone()],ScalarPreparationInputs {target_layout}).unwrap();
+                let (project,calls)=prepared.parts();
+                let target=(0,project.modules[0].items.iter().position(|item|
+                    matches!(item,ScalarItem::Function(f) if f.name=="reward")).unwrap());
+                let body=calls.function_body(0,target.1,None).unwrap();
+                let mut envelopes=range_envelopes::PreparedEnvelopes::new(project,calls);
+                let result=source_cell_census::prove_closed_affine_cell_pair(&prepared,target,body,&mut envelopes);
+                assert_eq!(result.is_some(),*expected,"{target_layout:?}: {text}");
+            }
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
     fn closed_source_cache_reuses_the_actual_cold_relation_across_all_authored_arrivals() {
         let id=source("src/main.w","closed-actual-cache-induction");
         let canonical=r#"%%start
@@ -23111,7 +23167,8 @@ i32(i32) transform=fn(x) { x };
     fn pinned_flight_score_and_gate_progress_share_the_typed_lane_of_every_writer() {
         use source_cell_census::{authored_function_uses,checked_cell_increment,checked_strict_upper_on_store_path,
             exact_paired_integer_demand,exact_scalar_array_cold_seed,immutable_selector_formals,
-            owner_step_prefix_disjoint,prove_guarded_affine_pair_step,single_cell_store_value,AccessKind,
+            owner_step_prefix_disjoint,prove_guarded_affine_pair_step,single_cell_store_value,
+            source_startup_preserves_selected_cells,AccessKind,
             ProvedAffineStep};
         use wosy_syntax::SourceSpan;
         let root=std::path::PathBuf::from(std::env::var_os("WOSY_TEST_AUTHORED_GAME_PAIRS").unwrap()).join("authored/flight/src");
@@ -23150,7 +23207,13 @@ i32(i32) transform=fn(x) { x };
                 module.items.iter().find_map(|item|match item{
                     ScalarItem::Binding(binding) if binding.name==name=>Some(binding.name_span),_=>None,
                 }).unwrap()));
-            let uses=authored_function_uses(project,calls,&roots.iter().cloned().collect()).unwrap();
+            let selected=roots.iter().cloned().collect();
+            let uses=authored_function_uses(project,calls,&selected).unwrap();
+            let startup=source_startup_preserves_selected_cells(project,calls,&selected,&uses)
+                .expect("the normal authored startup cannot publish a different value in a protected cell");
+            assert!(startup.iter().any(|(m,i)|matches!(&project.modules[*m].items[*i],
+                ScalarItem::Function(f) if f.name=="course_layout")),
+                "must actually check the imported layout constructor instead of assuming there are no startup effects");
             let score=f("score_gate");
             let timeout=f("step_course");
             let reset=f("reset_mission");

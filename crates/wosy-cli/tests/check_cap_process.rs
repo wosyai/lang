@@ -3569,3 +3569,51 @@ fn a_closed_source_cache_proves_initial_cells_and_authenticated_arrivals() {
         }
     }
 }
+
+#[test]
+fn a_closed_affine_cell_pair_keeps_every_typed_writer_under_the_required_bound() {
+    let original=r#"%%start
+        i32[3] done=[0,0,0];
+        i32[3] progress=[0,0,0];
+        f32(f32) shade=fn(x){x+1.0};
+        unit(u64) reset=fn(lane){
+            if (lane<3) {done[lane]=0; progress[lane]=0;};
+        };
+        unit(u64,f32) advance=fn(lane,x){
+            if (lane<3) {
+                i32 old=progress[lane];
+                if (old<9 && shade(x)>=0.0) {progress[lane]=old+1;};
+            };
+        };
+        unit(u64,f32) step=fn(lane,x){
+            if (lane<3) {
+                i32 old=progress[lane];
+                if (old<9 && shade(x)>0.0) {
+                    done[lane]=done[lane]+1;
+                    progress[lane]=old+1;
+                    core.require(done[lane]>0 && done[lane]<=progress[lane] && progress[lane]<=9,
+                        {.stdout="";.stderr="integer state ordering";.code=87;.files=[];});
+                };
+            };
+        };
+    %%end"#;
+    for target in ["native","wasm-wasip1"] {
+        let fixture=Fixture::new();
+        for flags in [&["--declared-package"][..],&["--declared-package","--all-errors"][..]] {
+            fixture.package("",target,"dev","",original);
+            assert_terminal(&fixture.run(flags),0,b"",b"");
+            for changed in [
+                original.replace("done[lane]+1","done[lane]+2"),
+                original.replace("old<9 &&","old<10 &&"),
+                original.replace("i32 old=progress[lane];","i32 old=progress[lane]; reset(lane);"),
+                original.replace("progress[lane]<=9","progress[lane]<=8"),
+                original.replace("done=[0,0,0]","done=[0,0,1]"),
+            ] {
+                fixture.package("",target,"dev","",&changed);
+                assert!(!fixture.run(flags).status.success(),"false or unproved state: {changed}");
+            }
+            fixture.package("",target,"dev",OPAQUE_CHECK_BUILDER,original);
+            assert!(!fixture.run(flags).status.success(),"opaque artifact is not a guarded source invariant");
+        }
+    }
+}

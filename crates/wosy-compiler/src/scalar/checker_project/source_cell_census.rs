@@ -687,7 +687,6 @@ fn verify_cold_cell_relation(
     Some(())
 }
 
-#[cfg(test)]
 pub(super) struct SourceCellIncrement {
     pub(super) amount:BigInt,
     pub(super) snapshot:Option<ReferenceBindingId>,
@@ -697,7 +696,6 @@ pub(super) struct SourceCellIncrement {
 /// Return the actual by-value snapshot source, without manufacturing a
 /// cell from an unverified lexical alias. Its observation is still at the
 /// initializer, not at the later read of the local.
-#[cfg(test)]
 fn immutable_integer_local_source(
     body:&FunctionCallSites,read:OccurrenceOrdinal,ty:&ScalarType,
 )->Option<(ReferenceBindingId,OccurrenceOrdinal)> {
@@ -726,7 +724,6 @@ fn immutable_integer_local_source(
 
 /// Authenticate this source store as a displacement of the same typed
 /// cell. This is per-write evaluation evidence, not a global state fact.
-#[cfg(test)]
 pub(super) fn checked_cell_increment(
     body:&FunctionCallSites,store:&Access,
 )->Option<SourceCellIncrement> {
@@ -754,7 +751,6 @@ pub(super) fn checked_cell_increment(
 /// An original snapshot < constant must be one required premise of
 /// the dominating branch. A disjunction, else decision or later check
 /// cannot supply evidence merely because it contains the comparison.
-#[cfg(test)]
 pub(super) fn checked_strict_upper_on_store_path(
     body:&FunctionCallSites,store:&Access,snapshot:&ReferenceBindingId
 )->Option<BigInt> {
@@ -794,7 +790,6 @@ pub(super) fn checked_strict_upper_on_store_path(
 
 /// Recover the actual requirement directly following the pair, not a
 /// reconstructed predicate implied by its diagnostic text.
-#[cfg(test)]
 pub(super) fn exact_paired_integer_demand(
     body:&FunctionCallSites,first:&Access,second:&Access,
 )->Option<(ByteSpan,BigInt)> {
@@ -855,7 +850,6 @@ pub(super) fn exact_paired_integer_demand(
 
 /// Derives only the generation-zero value produced by the actual declaration.
 /// A post-declaration writer or hostile external call is a distinct premise.
-#[cfg(test)]
 pub(super) fn exact_scalar_array_cold_seed(
     project:&ScalarProject,calls:&ProjectCallSiteResults,storage:&SourceSpan,module_index:usize,
 )->Option<Vec<BigInt>> {
@@ -900,8 +894,7 @@ pub(super) fn exact_scalar_array_cold_seed(
 /// Strong bounded source-prefix evidence, deliberately not an assertion
 /// about foreign mutation or lifecycle. Borrow/escape-free known source
 /// declarations reached by this interval have no effect on the selected
-/// lane storage. This helper is used only for an evidence test.
-#[cfg(test)]
+/// lane storage. This is not a foreign storage effect certificate.
 pub(super) fn owner_step_prefix_disjoint(
     project:&ScalarProject,calls:&ProjectCallSiteResults,store:&Access,read:OccurrenceOrdinal,
     protected:&[&Access],
@@ -961,7 +954,6 @@ pub(super) fn owner_step_prefix_disjoint(
     Some(result)
 }
 
-#[cfg(test)]
 fn ordered_statement_path(
     parents:&HashMap<OccurrenceParent,(OccurrenceParent,OccurrenceEdge)>,
     mut cursor:OccurrenceParent,
@@ -984,7 +976,6 @@ fn ordered_statement_path(
     matches!(cursor,OccurrenceParent::Block(_)).then_some(path)
 }
 
-#[cfg(test)]
 fn known_statement_precedes(left:&[(BlockOrdinal,usize)],right:&[(BlockOrdinal,usize)])->bool {
     for (&(a,i),&(b,j)) in left.iter().zip(right){
         // Different branch blocks are incomparable. Preserve all their
@@ -999,14 +990,12 @@ fn known_statement_precedes(left:&[(BlockOrdinal,usize)],right:&[(BlockOrdinal,u
 /// Close the algebra for every modeled prior nonnegative ordered lane,
 /// not by enumerating the cap. "No admissible predecessor" is returned
 /// separately and must not witness a reachable demand.
-#[cfg(test)]
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub(super) enum ProvedAffineStep {
     Infeasible,
     Preserves { positive_first:bool },
 }
 
-#[cfg(test)]
 pub(super) fn prove_guarded_affine_pair_step(
     ty:&ScalarType,cap:&BigInt,strict_old_second:&BigInt,first_delta:&BigInt,second_delta:&BigInt,
 )->Option<ProvedAffineStep>{
@@ -1021,4 +1010,198 @@ pub(super) fn prove_guarded_affine_pair_step(
     // 0 <= a <= b <= highest and 0 <= delta_a <= delta_b imply
     // 0 <= a+delta_a <= b+delta_b <= cap. All results fit their checked leaf type.
     Some(ProvedAffineStep::Preserves {positive_first:first_delta>&zero})
+}
+
+/// The checked authored startup has no write/alias to either selected
+/// table beyond its declarations, and every invoked source routine is
+/// in a proved disjoint closed effect closure. This doesn't infer that
+/// a raw external host invokes startup or respects its memory.
+#[cfg(test)]
+pub(super) fn source_startup_preserves_selected_cells(
+    project:&ScalarProject,calls:&ProjectCallSiteResults,selected:&HashSet<SourceSpan>,uses:&[Access],
+)->Option<Vec<PreparedCallable>>{
+    use super::super::control::{InitializationDestination,InitializationMember,InitializationStorage};
+    use super::super::CoreOperationId::*;
+    let ordinals=project.modules.iter().enumerate().map(|(i,m)|(&m.source,i)).collect::<HashMap<_,_>>();
+    let mut pending=Vec::new();
+    for source in &project.initialization_order {
+        let module=*ordinals.get(source)?;
+        let region=calls.initialization_region(module)?;
+        let ModuleInitializationDetail::Occurrences(topology)=&region.detail else {return None;};
+        let local=|span|selected.contains(&SourceSpan::new(source.clone(),span));
+        if !topology.callable_escapes.is_empty() || topology.structure.blocks.iter().any(|block|block.unsafe_context)
+            || topology.identities.roots.values().any(|root|match root{
+                InitializationStorage::Module(span)=>local(*span),_=>false,
+            })
+            || topology.identities.destinations.values().any(|dst|match dst {
+                InitializationDestination::Existing(InitializationStorage::Module(span))=>local(*span),_=>false,
+            }) || topology.identities.members.values().any(|member|match member {
+                InitializationMember::Module{declaration,..}=>selected.contains(declaration),
+                InitializationMember::Field{through_raw_pointer:true,..}=>true,
+                _=>false,
+            })
+        {return None;}
+        for at in &topology.calls {
+            let target=topology.call_targets.get(at)?;
+            match target {
+                ModuleInitializationCallTarget::Core(IntExtend|IntTrunc|SintToFloat|UintToFloat
+                    |FloatExtend|FloatTrunc|FloatToSintTrunc|FloatToUintTrunc)=>{}
+                ModuleInitializationCallTarget::Direct{declaration,concrete:ConcreteCallSelection::Declaration}=>{
+                    let &(m,i)=topology.structure.checker_direct_targets.get(at)?;
+                    if *ordinals.get(&declaration.source)?!=m || !project.modules.get(m)?.items.get(i).is_some_and(|f|
+                        matches!(f,ScalarItem::Function(f) if f.name_span==declaration.range
+                            && f.generic_parameters.is_empty() && f.overload_arms.is_empty())) {return None;}
+                    let actual=calls.function_body(m,i,None)?;
+                    let signature=topology.checked_call_signatures.get(at)?;
+                    if actual.boundary.parameters.iter().map(|f|&f.ty).ne(signature.parameters.iter())
+                        || actual.boundary.results.iter().map(|slot|&slot.ty).ne(signature.outputs.outputs.iter().map(|slot|&slot.ty)) {return None;}
+                    pending.push((m,i));
+                }
+                _=>return None,
+            }
+        }
+    }
+    let mut seen=HashSet::new();
+    let mut accepted=Vec::new();
+    while let Some((module,item))=pending.pop(){
+        if !seen.insert((module,item)){continue;}
+        let body=calls.function_body(module,item,None)?;
+        if body.contextual_formal().is_some() || !body.arms.is_empty()
+            || !body.callable_escapes.is_empty() || body.structure.blocks.iter().any(|block|block.unsafe_context)
+            || uses.iter().any(|usage|usage.owner==(module,item) && !matches!(usage.kind,AccessKind::Read))
+        {return None;}
+        for call in &body.call_occurrences {
+            match body.resolved_call_site(call.ordinal)?.target {
+                ResolvedCallTarget::Core(IntExtend|IntTrunc|SintToFloat|UintToFloat
+                    |FloatExtend|FloatTrunc|FloatToSintTrunc|FloatToUintTrunc)=>{}
+                ResolvedCallTarget::ModuleCallable{concrete:ConcreteCallSelection::Declaration,..}=>{
+                    let signature=body.checked_call_signatures.get(&call.ordinal)?;
+                    pending.push(authenticate_prepared_direct_edge(project,calls,module,body,call.ordinal,signature)?);
+                }
+                _=>return None,
+            }
+        }
+        accepted.push((module,item));
+    }
+    Some(accepted)
+}
+
+/// A proof certificate for two indexed integer cells, a closed authored
+/// startup and *every* possibly independent typed writer of either cell.
+/// Not applicable to raw external storage or opaque artifacts.
+pub(super) fn prove_closed_affine_cell_pair(
+    owner:&PreparedCheckerProject,target:PreparedCallable,body:&FunctionCallSites,
+    envelopes:&mut super::range_envelopes::PreparedEnvelopes<'_>,
+)->Option<Vec<ByteSpan>> {
+    let (project,calls)=owner.parts();
+    if owner.has_opaque_artifact() || !body.arms.is_empty() || body.contextual_formal().is_some(){return None;}
+    let st=&body.structure;
+    let mut directives=st.checker_directives.iter();
+    let (&demand,declared)=directives.next()?;
+    if directives.next().is_some() || declared.operation!=CheckerOperation::Require{return None;}
+    let parents=super::range_envelopes::occurrence_parents(body)?;
+    let &(OccurrenceParent::Block(block),OccurrenceEdge::ExpressionItem{item:directive_index})=
+        parents.get(&OccurrenceParent::Expression(demand))? else {return None;};
+    let selected_store=|item| {
+        let at=body.assignments.get(&(block,item))?;
+        let [destination]=at.destinations().as_slice() else {return None;};
+        let ty=st.checked_types.places.get(&destination.destination)?;
+        if !is_integer_type(ty){return None;}
+        let place=typed_provider_place(body,destination.destination,ty)?;
+        Some((destination.destination,place.declaration.clone(),ty))
+    };
+    let first=selected_store(directive_index.checked_sub(2)?)?;
+    let second=selected_store(directive_index.checked_sub(1)?)?;
+    if first.1==second.1 || first.2!=second.2{return None;}
+    let ty=first.2;
+    let selected=HashSet::from([first.1.clone(),second.1.clone()]);
+    // Other effects are outside this initial source-only solver. A
+    // transitive footprint (including unknown context) must precede any
+    // extension to a broader source package or selected host.
+    if !closed_cell_effects(project,calls){return None;}
+    let uses=authored_function_uses(project,calls,&selected)?;
+    if uses.iter().any(|access|!access.arms.is_empty() || matches!(access.kind,AccessKind::Opaque)){
+        return None;
+    }
+    let first_write=uses.iter().find(|access|access.owner==target&&access.place==first.0
+        &&access.root==first.1&&matches!(access.kind,AccessKind::Write{..}))?;
+    let second_write=uses.iter().find(|access|access.owner==target&&access.place==second.0
+        &&access.root==second.1&&matches!(access.kind,AccessKind::Write{..}))?;
+    let (requirement,cap)=exact_paired_integer_demand(body,first_write,second_write)?;
+    let relevant=immutable_selector_formals(body,&first_write.indices)?;
+    let [(_,extent)]=relevant.as_slice() else {return None;};
+    if *extent==0{return None;}
+    let cold=|source:&SourceSpan| {
+        let module=project.modules.iter().position(|module|module.source==source.source)?;
+        exact_scalar_array_cold_seed(project,calls,source,module)
+    };
+    let base_a=cold(&first.1)?;
+    let base_b=cold(&second.1)?;
+    let zero=BigInt::from(0);
+    if u64::try_from(base_a.len()).ok()?!=*extent || base_a.len()!=base_b.len()
+        || base_a.iter().zip(&base_b).any(|(a,b)|a<&zero||a>b||b>&cap)
+    {return None;}
+    let all=&uses.iter().collect::<Vec<_>>();
+    let mut writes=HashMap::<PreparedCallable,Vec<&Access>>::new();
+    for access in &uses {
+        if matches!(access.kind,AccessKind::Write{..}) {
+            let frame=calls.function_body(access.owner.0,access.owner.1,None)?;
+            let selector=immutable_selector_formals(frame,&access.indices)?;
+            let [(axis,dimension)]=selector.as_slice() else {return None;};
+            if dimension!=extent||frame.structure.checked_types.places.get(&access.place)!=Some(ty){return None;}
+            let (_,_,rhs)=single_cell_store_value(frame,access)?;
+            // Check the source guard in every possible independently
+            // analyzed typed context. No source call inventory is used
+            // to omit a currently unused source root's symbolic inputs.
+            let bound=envelopes.integer_axis_at_expression(access.owner,rhs,*axis)??;
+            if bound.low<zero || bound.high>=BigInt::from(*extent){return None;}
+            writes.entry(access.owner).or_default().push(access);
+        }
+    }
+    let mut confirmed=false;
+    for (callable,mut stores) in writes {
+        let frame=calls.function_body(callable.0,callable.1,None)?;
+        stores.sort_by_key(|access|match access.kind {
+            AccessKind::Write{block,item,..}=>(block.0,item),_=>unreachable!(),
+        });
+        let next_cell=|a:&Access,b:&Access| {
+            let (a_block,a_item,_)=single_cell_store_value(frame,a)?;
+            let (b_block,b_item,_)=single_cell_store_value(frame,b)?;
+            (a_block==b_block && a_item.checked_add(1)?==b_item
+                && immutable_selector_formals(frame,&a.indices)?==immutable_selector_formals(frame,&b.indices)?).then_some(())
+        };
+        let literal=|access:&Access|frame.structure.prepared_range_literals.get(&single_cell_store_value(frame,access)?.2);
+        let upper_delta=|access:&Access|{
+            let step=checked_cell_increment(frame,access)?;
+            let snapshot=step.snapshot.as_ref()?;
+            let guard=checked_strict_upper_on_store_path(frame,access,snapshot)?;
+            owner_step_prefix_disjoint(project,calls,access,step.value_read,all)?;
+            Some((step.amount,guard))
+        };
+        match stores.as_slice(){
+            [a,b] if a.root==first.1&&b.root==second.1=>{
+                next_cell(a,b)?;
+                if callable==target {
+                    if a.place!=first.0 || b.place!=second.0 || confirmed{return None;}
+                    let first_delta=checked_cell_increment(frame,a)?;
+                    if first_delta.snapshot.is_some(){return None;}
+                    let (delta,guard)=upper_delta(b)?;
+                    if prove_guarded_affine_pair_step(ty,&cap,&guard,&first_delta.amount,&delta)?
+                        !=(ProvedAffineStep::Preserves{positive_first:true})
+                    {return None;}
+                    confirmed=true;
+                } else {
+                    let (a,b)=(literal(a)?,literal(b)?);
+                    if a<&zero || a>b || b>&cap{return None;}
+                }
+            }
+            [b] if b.root==second.1=>{
+                let (delta,guard)=upper_delta(b)?;
+                if !matches!(prove_guarded_affine_pair_step(ty,&cap,&guard,&zero,&delta)?,
+                    ProvedAffineStep::Preserves{..}){return None;}
+            }
+            _=>return None,
+        }
+    }
+    confirmed.then_some(vec![requirement])
 }

@@ -772,6 +772,25 @@ impl<'a> PreparedEnvelopes<'a> {
         self.direct_edge_envelopes_with_unknown_places(owner,callee,input,false)
     }
 
+    /// Range of one independently initialized typed formal on paths to
+    /// this actual expression. A false path is not an affirmative witness.
+    pub(super) fn integer_axis_at_expression(
+        &mut self,target:PreparedCallable,site:OccurrenceOrdinal,axis:usize,
+    )->Option<Option<Envelope>> {
+        let mut frame=self.frame_without_formal_mutation(target)?;
+        frame.arrival=true;
+        let initial=initial_requirement_inputs(frame.body)?;
+        initial.get(axis)?.as_ref()?;
+        let parents=occurrence_parents(frame.body)?;
+        let mut known=HashMap::from([(
+            OccurrenceParent::Block(frame.body.structure.root),Some(Rc::new(initial.into())))]);
+        let row=self.refine_at_site(frame,site,&parents,&mut known)?;
+        match row {
+            Some(row)=>Some(Some(row.get(axis)?.as_ref()?.clone())),
+            None=>Some(None),
+        }
+    }
+
     pub(super) fn all_symbolic_arrival_integer_axes(
         &mut self,caller:PreparedCallable,callee:PreparedCallable,axes:&[usize],
     )->Option<Vec<ProjectedIncomingIntegers>> {
