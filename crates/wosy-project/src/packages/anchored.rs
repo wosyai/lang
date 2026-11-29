@@ -172,7 +172,7 @@ impl GitDirectory {
         Ok((Self { windows_stage: Some(lease.clone()), ..dir }, lease))
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn entry_names(
         &self,
     ) -> io::Result<impl Iterator<Item = io::Result<std::ffi::OsString>>> {

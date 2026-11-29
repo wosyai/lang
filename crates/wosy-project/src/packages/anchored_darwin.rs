@@ -70,12 +70,21 @@ pub(super) fn open_relative(dir: &File, path: &Path) -> io::Result<File> {
     }
     let mount = fstatfs(dir)?;
     let dev = dir.metadata()?.dev();
+    // An exact basename relative to a held directory cannot search through
+    // ancestors. O_NOFOLLOW covers its only component; retain the same-mount check.
+    if matches!(path.components().next(), Some(std::path::Component::Normal(name))
+        if name == path.as_os_str()) {
+        let leaf = component(path)?;
+        let entry = openat(dir, &leaf, OPEN_READ)?;
+        same_mount(&mount, dev, &entry)?;
+        return Ok(entry);
+    }
     let full = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
     // One kernel lookup for beneath/no-symlink confinement; the per-component
     // held walk independently refuses a mount crossing. Require both to see
     // exactly the same object. Never substitute a later path observation.
-    let exact = openat(dir, &full, OPEN_READ | libc::O_NOFOLLOW_ANY | O_RESOLVE_BENEATH)?;
+    let exact = openat(dir, &full, (OPEN_READ & !libc::O_NOFOLLOW) | libc::O_NOFOLLOW_ANY | O_RESOLVE_BENEATH)?;
     same_mount(&mount, dev, &exact)?;
     if parts.clone().count() == 1 { return Ok(exact); }
     let mut held = dir.try_clone()?;
@@ -108,6 +117,10 @@ pub(super) fn identity(file: &File) -> io::Result<Vec<u8>> {
 }
 
 pub(super) fn entries(dir: &File) -> io::Result<Vec<OsString>> {
+    entry_names(dir)?.collect()
+}
+
+pub(super) fn entry_names(dir: &File) -> io::Result<impl Iterator<Item = io::Result<OsString>>> {
     // Reopen "." relative to this descriptor, not through an absolute path.
     // This obtains a fresh open file description with its own scan offset.
     let scan = openat(dir, c".", OPEN_READ | libc::O_DIRECTORY)?.into_raw_fd();
@@ -127,8 +140,10 @@ pub(super) fn entries(dir: &File) -> io::Result<Vec<OsString>> {
         }
     }
     let stream = DirStream(ptr);
-    let mut names = Vec::new();
-    loop {
+    let mut done = false;
+    Ok(std::iter::from_fn(move || {
+        if done { return None; }
+        loop {
         // SAFETY: errno is this thread's slot and the stream is uniquely used
         // here. d_name is NUL-terminated and valid until the next call.
         let entry = unsafe {
@@ -137,14 +152,16 @@ pub(super) fn entries(dir: &File) -> io::Result<Vec<OsString>> {
         };
         if entry.is_null() {
             let error = io::Error::last_os_error();
-            return if error.raw_os_error() == Some(0) { Ok(names) } else { Err(error) };
+            done = true;
+            return (error.raw_os_error() != Some(0)).then_some(Err(error));
         }
         // SAFETY: readdir returned a live entry as described above.
         let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
         if name != b"." && name != b".." {
-            names.push(OsString::from_vec(name.to_vec()));
+            return Some(Ok(OsString::from_vec(name.to_vec())));
         }
-    }
+        }
+    }))
 }
 
 pub(super) fn mkdir(dir: &File, name: &Path, mode: u32) -> io::Result<()> {
