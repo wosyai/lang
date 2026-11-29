@@ -4904,6 +4904,22 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 && self.call_sites.structure.checked_types.expressions.get(&ordinal) == Some(&slot.ty))
     }
 
+    fn exact_prepared_mixed_checked_receiver(&self, operand: &ScalarExpression, ordinal: OccurrenceOrdinal) -> bool {
+        let ScalarExpression::Call { name, .. } = operand else { return false; };
+        if !super::typecheck::is_module_private_name(name)
+            || !matches!(self.call_target(operand, ordinal), Ok(ResolvedCallTarget::ModuleCallable {
+                concrete: ConcreteCallSelection::Declaration, ..
+            }))
+        { return false; }
+        let Some(signature) = self.call_sites.checked_call_signatures.get(&ordinal) else { return false; };
+        let [slot] = signature.outputs.outputs.as_slice() else { return false; };
+        matches!(&slot.ty, ScalarType::CheckedReference { inner, mutability: ScalarReferenceMutability::Mutable }
+            if aggregate::ordinary_value(inner))
+            && self.call_sites.structure.checked_types.expressions.get(&ordinal) == Some(&slot.ty)
+            && signature.parameters.iter().any(|parameter| parameter == &slot.ty)
+            && signature.parameters.iter().all(|parameter| parameter == &slot.ty || aggregate::ordinary_value(parameter))
+    }
+
     fn prepared_read_pointer_type(
         &self,
         root: &ReferencePlaceRoot<'_>,
@@ -6944,7 +6960,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
         {
             let call = self.cfg.primary_call_points.get(&primary_ordinal).copied()
                 .filter(|point| Some(*point) == initializer
-                    && self.exact_prepared_checked_read(primary, primary_ordinal))
+                    && (self.exact_prepared_checked_read(primary, primary_ordinal)
+                        || self.exact_prepared_mixed_checked_receiver(primary, primary_ordinal)))
                 .or_else(|| {
                     let holders = self.projected_result_exclusive_holders.as_ref()?;
                     let ScalarExpression::Name { .. } = primary else { return None; };
@@ -10638,22 +10655,45 @@ fn exact_projected_exclusive_write_holder<'a>(
     let origins = state.point_values.get(*pointer_point)?;
     if origins.is_empty() || state.bindings.get(binding) != Some(origins) { return None; }
     let mut selected = None;
-    for id in origins {
-        let call = match facts.get(id.0)? {
+    let mut borrowed = BTreeSet::new();
+    for &id in origins {
+        let loan = match facts.get(id.0)? {
             ReferenceOrigin::Null { .. } => continue,
-            ReferenceOrigin::Fresh { loan, .. } if loan.mode == ScalarReferenceMutability::Mutable && loan.parent.is_none() =>
-                match loan.origin_place.binding.kind {
-                    ReferenceBindingKind::CallOutput { point, output: 0 } => point,
-                    _ => return None,
-                },
+            ReferenceOrigin::Fresh { loan, .. } | ReferenceOrigin::BorrowedFrom { loan, .. }
+                if loan.mode == ScalarReferenceMutability::Mutable => loan,
             _ => return None,
         };
-        if selected.replace(call).is_some_and(|prior| prior != call) { return None; }
+        match loan.origin_place.binding.kind {
+            ReferenceBindingKind::CallOutput { point, output: 0 }
+                if loan.parent.is_none() && (named.is_none() || named == Some(point)) =>
+            {
+                if selected.replace(point).is_some_and(|prior| prior != point) { return None; }
+            }
+            _ => { borrowed.insert(id); }
+        }
     }
     let call = selected?;
-    if families.binary_search_by_key(&call, |&(point, _)| point).is_ok()
-        || (named == Some(call) && matches!(contracts.get(&call), Some(CallOriginTransfer::Explicit(_))))
-    { Some(binding) } else { None }
+    if borrowed.is_empty() {
+        return (families.binary_search_by_key(&call, |&(point, _)| point).is_ok()
+            || (named == Some(call) && matches!(contracts.get(&call), Some(CallOriginTransfer::Explicit(_)))))
+            .then_some(binding);
+    }
+    // A mixed returned mutable address carries an exact original from this
+    // invocation or one of its own actual loan arguments. Do not exempt a
+    // holder whose origin was supplied by another call, an unproved
+    // contract, or a reborrow created after the call.
+    if named != Some(call) { return None; }
+    let CallOriginTransfer::Explicit(contract) = contracts.get(&call)? else { return None; };
+    let CfgPointKind::Call { argument_points, output: 0, .. } = &original.get(call.0)?.kind else { return None; };
+    for alternative in contract.iter() {
+        let ReferenceOrigin::BorrowedFrom { parameter, loan } = alternative else { continue; };
+        if loan.mode != ScalarReferenceMutability::Mutable || loan.parent.is_some()
+            || !loan.origin_place.projections.is_empty()
+        { return None; }
+        let actual = state.point_values.get(*argument_points.get(*parameter)?)?;
+        borrowed.retain(|id| !actual.contains(id));
+    }
+    borrowed.is_empty().then_some(binding)
 }
 
 fn assignment_pointer_candidates(
@@ -12939,6 +12979,25 @@ fn transfer_reference_facts(
     }
     for parent in cfg.named_reborrow_parents {
         last_use[parent.pointer.0] = last_use[parent.pointer.0].max(parent.borrow.0);
+    }
+    // These typed scalar stores authenticate a mixed mutable result against
+    // the actual evaluated loan argument. Keep just that input value until
+    // its last proof use, not every argument or every return operand.
+    if let Some(stores) = cfg.projected_result_scalar_writes {
+        for (&store, &call) in stores {
+            let Some(CallOriginTransfer::Explicit(contract)) = contracts.get(&call) else { continue; };
+            let Some(CfgPointKind::Call { argument_points, output: 0, .. }) =
+                original_points.get(call.0).map(|point| &point.kind)
+            else { continue; };
+            for alternative in contract.iter() {
+                let ReferenceOrigin::BorrowedFrom { parameter, loan } = alternative else { continue; };
+                if loan.mode == ScalarReferenceMutability::Mutable {
+                    if let Some(argument) = argument_points.get(*parameter) {
+                        last_use[argument.0] = last_use[argument.0].max(store.0);
+                    }
+                }
+            }
+        }
     }
     let indexed_holder = |binding: &ReferenceBindingId| {
         let holder = indexed_holders?.by_holder.get(binding)?;

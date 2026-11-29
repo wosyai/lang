@@ -1866,7 +1866,7 @@ fn emit_project_llvm<'a>(
             function,
             cfg,
         );
-        if aggregates.body(*ordinal, *item, *arm).is_some_and(|body| body.checked_backing_borrows_caller) {
+        if aggregates.body(*ordinal, *item, *arm).is_some_and(|body| body.checked_backing_caller_loan_mode.is_some()) {
             dynamic_owner_outputs.get_mut(name).expect("registered checked result").remove(&0);
         }
     }
@@ -1880,7 +1880,7 @@ fn emit_project_llvm<'a>(
             function,
             cfg,
         );
-        if aggregates.body(*ordinal, *item, *arm).is_some_and(|body| body.checked_backing_borrows_caller) {
+        if aggregates.body(*ordinal, *item, *arm).is_some_and(|body| body.checked_backing_caller_loan_mode.is_some()) {
             dynamic_owner_outputs.get_mut(name).expect("registered specialized checked result").remove(&0);
         }
     }
@@ -3953,7 +3953,7 @@ fn emit_project_function<'ctx, 'module>(
     initialize_joined_return_bindings(context, &mut state, joined_bindings)?;
     if let ScalarType::Callable { parameters, .. } = &function.signature {
         let mut owner_outputs = dynamic_return_outputs(function.span, reference_cfg);
-        if aggregate_plan.is_some_and(|body| body.checked_backing_borrows_caller) { owner_outputs.remove(&0); }
+        if aggregate_plan.is_some_and(|body| body.checked_backing_caller_loan_mode.is_some()) { owner_outputs.remove(&0); }
         for (position, output) in owner_outputs.into_iter().enumerate() {
             let slot = value
                 .get_nth_param((parameters.len() + position) as u32)

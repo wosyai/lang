@@ -3545,7 +3545,7 @@ pub(crate) struct ClosedBody {
     pub(crate) checked_backing_wrapper: Option<usize>,
     pub(crate) checked_backing_return_leaves: BTreeSet<usize>,
     pub(crate) checked_backing_return_absence: BTreeSet<usize>,
-    pub(crate) checked_backing_borrows_caller: bool,
+    pub(crate) checked_backing_caller_loan_mode: Option<ScalarReferenceMutability>,
     pub(crate) checked_backing_consumer: Option<(usize, usize)>,
     pub(crate) checked_backing_optional: bool,
     pub(crate) returning: Option<ClosedReturn>,
@@ -3785,7 +3785,7 @@ impl ClosedAggregates {
         let mut forward_uses = None;
         let mut receivers = Vec::new();
         let mut named_relays = BTreeMap::new();
-        let mut caller_loan_relays = BTreeMap::<BodyKey, BTreeSet<usize>>::new();
+        let mut caller_loan_relays = BTreeMap::<BodyKey, (ScalarReferenceMutability, BTreeSet<usize>)>::new();
         let mut named_sources = BTreeMap::new();
         let composed_sources: BTreeSet<_> = self.bodies.iter().filter_map(|(&body, plan)|
             (plan.projected_checked_return.is_some() && plan.projected_tree.as_ref().is_some_and(|tree|
@@ -4044,7 +4044,7 @@ impl ClosedAggregates {
                     while let Some(target) = pending.pop() {
                         let actual_borrows = if target == body {
                             borrowed.clone()
-                        } else { caller_loan_relays.get(&target).cloned().unwrap_or_default() };
+                        } else { caller_loan_relays.get(&target).map(|(_, inputs)| inputs.clone()).unwrap_or_default() };
                         if census.opaque || census.excluded.contains(&(target.0, target.1)) || census.exact_external_uses.contains(&target) {
                             return Err("inline checked result would escape an unclosed callable boundary".into());
                         }
@@ -4087,7 +4087,7 @@ impl ClosedAggregates {
                             } else {
                                 let reexports = exact_caller_loan_forward(&caller, occurrence, point, mode, project, &actual_borrows)
                                     .ok_or("forwarding changed the caller-owned portion of its exact checked result")?;
-                                if caller_loan_relays.insert(user, reexports.clone()).is_some_and(|prior| prior != reexports) {
+                                if caller_loan_relays.insert(user, (mode, reexports.clone())).is_some_and(|(prior_mode, prior)| prior_mode != mode || prior != reexports) {
                                     return Err("forwarding of a mixed allocation would switch its caller loan".into());
                                 }
                             }
@@ -4102,7 +4102,7 @@ impl ClosedAggregates {
                     plan.checked_backing_wrapper = selected.first().copied();
                     if selected.len() > 1 { plan.checked_backing_return_leaves = selected.clone(); }
                     plan.checked_backing_return_absence = absent;
-                    plan.checked_backing_borrows_caller = !borrowed.is_empty();
+                    plan.checked_backing_caller_loan_mode = (!borrowed.is_empty()).then_some(mode);
                     forwarded = selected;
                 }
                 if !plan.inline_checked_uses.insert(ordinal) { return Err("duplicate inline checked call occurrence".into()); }
@@ -4150,7 +4150,7 @@ impl ClosedAggregates {
                 return Err("called relay already has another checked backing protocol".into());
             }
             plan.checked_backing_wrapper = Some(ordinal);
-            plan.checked_backing_borrows_caller = caller_loan_relays.contains_key(&body);
+            plan.checked_backing_caller_loan_mode = caller_loan_relays.get(&body).map(|(mode, _)| *mode);
         }
         for (body, ordinal, use_, root, mode) in receivers {
             let plan = self.bodies.entry(body).or_default();
@@ -7389,7 +7389,6 @@ fn checked_projected_call_origins_with_caller_loans<'a>(
 ) -> Option<(&'a BTreeSet<ReferenceOriginId>, bool)> {
     let actual = caller.cfg.points.get(call.0)?;
     let CfgPointKind::Call { argument_points, .. } = &actual.kind else { return None; };
-    if !borrowed.is_empty() && mode != ScalarReferenceMutability::Shared { return None; }
     let mut from_arguments = BTreeSet::new();
     for &parameter in borrowed {
         let point = *argument_points.get(parameter)?;
@@ -7460,8 +7459,8 @@ fn exact_inline_conditional_return_leaves(
     let sites = caller.sites;
     if !wholly_checked_receiver_body(caller) || !sites.structure.module_storage_uses.is_empty()
         || !sites.boundary.parameters.iter().all(|formal| passive_checked_relay_argument(project, &formal.ty)
-            || matches!(&formal.ty, ScalarType::CheckedReference { mutability: ScalarReferenceMutability::Shared, inner }
-                if mode == ScalarReferenceMutability::Shared && ordinary_value(inner)))
+            || matches!(&formal.ty, ScalarType::CheckedReference { mutability, inner }
+                if *mutability == mode && ordinary_value(inner)))
         || !matches!(sites.boundary.root_outputs.as_slice(),
             [RootOutputType { output: 0, ty: ScalarType::CheckedReference { mutability, inner } }]
                 if *mutability == mode && ordinary_value(inner))
@@ -7525,8 +7524,8 @@ fn lexical_checked_forward_terminal_with_caller_loans(
 ) -> Option<()> {
     if !wholly_checked_receiver_body(caller)
         || !caller.sites.boundary.parameters.iter().all(|formal| project.map_or_else(|| ordinary_value(&formal.ty), |project| passive_checked_relay_argument(project, &formal.ty))
-            || !borrowed.is_empty() && matches!(&formal.ty, ScalarType::CheckedReference { mutability: ScalarReferenceMutability::Shared, inner }
-                if mode == ScalarReferenceMutability::Shared && ordinary_value(inner)))
+            || !borrowed.is_empty() && matches!(&formal.ty, ScalarType::CheckedReference { mutability, inner }
+                if *mutability == mode && ordinary_value(inner)))
         || !matches!(caller.sites.boundary.root_outputs.as_slice(), [RootOutputType {
             output: 0, ty: ScalarType::CheckedReference { inner, mutability },
         }] if *mutability == mode && ordinary_value(inner))

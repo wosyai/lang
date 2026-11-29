@@ -1106,7 +1106,7 @@ pub(super) fn definition_type<'ctx>(
         // The authenticated original slot represents all ownership for
         // this closed output. Its null mode includes a live caller loan;
         // the ordinary legacy owner bool would duplicate that protocol.
-        let original = if plan.is_some_and(|body| body.checked_backing_borrows_caller) {
+        let original = if plan.is_some_and(|body| body.checked_backing_caller_loan_mode.is_some()) {
             super::function_type(context, &function.signature, layout)?
         } else { legacy_definition_function_type(context, function, cfg, layout)? };
         let mut parameters = original.get_param_types().into_iter().map(Into::into)
@@ -2380,15 +2380,17 @@ pub(super) fn capture_projected_checked_receiver(
     let Some(nodes) = state.body_call_nodes else { return Ok(false); };
     let Some(call) = nodes.expression_ordinal(&binding.value) else { return Ok(false); };
     let Some((expected, optional)) = aggregate.plan.projected_checked_receivers.get(&call) else {
-        if aggregate.plan.checked_backing_borrows_caller && forwards_checked_backing(&aggregate.plan, call) {
+        if let Some(mode) = aggregate.plan.checked_backing_caller_loan_mode
+            .filter(|_| forwards_checked_backing(&aggregate.plan, call))
+        {
             // Lexical relay names only carry the checked value. The
             // selected call already wrote the real output companion,
             // so no legacy local result owner may be enrolled here.
             if position != 0 || binding.receivers.len() != 1
                 || !matches!(&binding.value, ScalarExpression::Call { .. })
                 || !matches!(binding.declared_type, ScalarType::CheckedReference {
-                    mutability: crate::scalar::ScalarReferenceMutability::Shared, ..
-                }) || !aggregate.checked_backing_forwarded.contains(&call)
+                    mutability, ..
+                } if mutability == mode) || !aggregate.checked_backing_forwarded.contains(&call)
             { return Err("mixed caller-loan forwarding changed its lexical receipt".into()); }
             return Ok(true);
         }

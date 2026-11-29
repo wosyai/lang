@@ -5799,13 +5799,23 @@ u64(u64,u64) observe = fn(count,selector) {
     let discard = peer_multi_null
         .replace("*u64 result = _second(count,selector,&second,&original);", "_second(count,selector,&second,&original);")
         .replace("    if (result == null) { 0 } else { *result }", "    79");
+    let exclusive = |text: &str| text.replace("*u64", "*!u64")
+        .replace("&root[0].tips[0].payload[0]", "&!root[0].tips[0].payload[0]")
+        .replace("&original", "&!original").replace("&second", "&!second")
+        .replace("    *result\n};", "    *result = 37; *result\n};")
+        .replace("else { *result }", "else { *result = 37; *result }");
+    let exclusive_direct = exclusive(&text).replace("*result = 37; *result",
+        "*result = 37; u64 seen = *result; seen + 100 * original");
+    let exclusive_multiple = exclusive(&peer_multi_null).replace(
+        "if (result == null) { 0 } else { *result = 37; *result }",
+        "u64 seen = if (result == null) { 0 } else { *result = 37; *result }; seen + 100 * original + 10000 * second");
     let source = source("checked-anonymous-result-mixed-caller-loan", "src/main.w");
     for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         let prepare = |text: &str| prepare_scalar_project_with_access(vec![(declarations(&source, text), Vec::new())],
             vec![source.clone()], ScalarPreparationInputs { target_layout }, Some(wosy_stdlib_source::CheckedAccessComponent::linked()));
         for (suffix, text) in [("", &text), ("-null", &null), ("-relays", &peer), ("-relays-null", &peer_null),
             ("-relays-multi", &peer_multi), ("-relays-multi-null", &peer_multi_null),
-            ("-relays-multi-discard-null", &discard)] {
+            ("-relays-multi-discard-null", &discard), ("-exclusive", &exclusive_direct), ("-relays-multi-exclusive-null", &exclusive_multiple)] {
             let prepared = prepare(text).unwrap_or_else(|failure| panic!("{target_layout:?}/{suffix}: {:?}", failure.diagnostics));
             let build = analyze_scalar_build(&prepared);
             assert!(build.diagnostics().is_empty(), "{target_layout:?}/{suffix}: {:?}", build.diagnostics());
@@ -5845,6 +5855,14 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %selector) {{
                     format!("{ir}{adapter}")).unwrap();
             }
         }
+        let live_shared = exclusive_direct.replace("*result = 37; u64 seen = *result; seen + 100 * original",
+            "*u64 child = &*result; *result = 37; *child");
+        assert_ne!(live_shared, exclusive_direct);
+        let prepared = prepare(&live_shared).unwrap_or_else(|failure| panic!("typed shared child: {:?}", failure.diagnostics));
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().iter().any(|diagnostic| diagnostic.labels.iter().any(|label|
+            &live_shared[label.span.range.start as usize..label.span.range.end as usize] == "&*result")),
+            "{target_layout:?} lost the live shared child of the exclusive selected result: {:?}", build.diagnostics());
         let escaped = peer_multi.replace("_first", "first_relay");
         let prepared = prepare(&escaped).unwrap_or_else(|failure| panic!("public relay must reach typed flow: {:?}", failure.diagnostics));
         let build = analyze_scalar_build(&prepared);

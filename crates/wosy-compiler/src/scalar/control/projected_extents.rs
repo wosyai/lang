@@ -875,7 +875,7 @@ impl<'a> ProjectedExtents<'a> {
         let mut absent = BTreeSet::new();
         let mut borrowed = BTreeSet::new();
         let mut borrowed_reads = BTreeMap::new();
-        if mode == crate::scalar::ScalarReferenceMutability::Shared {
+        {
             let formals = formals.iter().filter_map(|row| matches!(&row.ty,
                 ScalarType::CheckedReference { mutability, .. } if *mutability == mode).then_some(row.span))
                 .collect::<HashSet<_>>();
@@ -910,6 +910,14 @@ impl<'a> ProjectedExtents<'a> {
                 let crate::scalar::ReferenceOrigin::BorrowedFrom { parameter, loan } = self.cfg.facts.get(origin.0)?
                     else { return None; };
                 let formal = formals.get(*parameter)?;
+                if mode == crate::scalar::ScalarReferenceMutability::Mutable {
+                    let [next] = value.successors.as_slice() else { return None; };
+                    if self.predecessors.get(next.0)?.as_slice() != [point]
+                        || !matches!(&self.cfg.points.get(next.0)?.kind, K::Move { owner, place, ty }
+                            if owner == binding && place.binding == *binding && place.projections.is_empty()
+                                && ty == &formal.ty)
+                    { return None; }
+                }
                 if possible.len() != 1 || formal.ordinal != *parameter || formal.span != binding.declaration_span
                     || loan.origin_place.binding != *binding || !loan.origin_place.projections.is_empty()
                     || loan.parent.is_some() || loan.mode != mode || !absent.insert(expression.0)
