@@ -1,5 +1,12 @@
 use std::path::Path;
 
+#[cfg(windows)]
+#[path = "init_windows.rs"]
+mod windows;
+
+#[cfg(windows)]
+use super::{valid_package_name, LOCKFILE, snapshot::MANIFEST};
+
 #[cfg(target_os = "linux")]
 use super::{
     git_sync::{Stage, Staging},
@@ -21,14 +28,18 @@ pub fn init_project(root: &Path) -> Result<(), String> {
     {
         init_linux(root)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        windows::init_windows(root)
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = root;
         Err("wosy init currently requires Linux".to_owned())
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 const ROOT_ENTRIES: &[&str] = &[
     "src",
     "scripts",

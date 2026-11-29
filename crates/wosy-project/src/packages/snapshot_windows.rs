@@ -183,7 +183,7 @@ impl Drop for Lease {
     }
 }
 
-fn identity(file: &File) -> io::Result<(u64, [u8; 16])> {
+pub(in crate::packages) fn identity(file: &File) -> io::Result<(u64, [u8; 16])> {
     let mut id = FILE_ID_INFO::default();
     // SAFETY: Queries the live handle into a matching output buffer.
     if unsafe { GetFileInformationByHandleEx(file.as_raw_handle(), FileIdInfo,
