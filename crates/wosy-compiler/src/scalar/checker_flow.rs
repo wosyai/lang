@@ -1875,6 +1875,21 @@ pub(super) struct ProjectedStorage {
 }
 
 #[cfg(feature = "internal-checker")]
+pub(super) struct ObservedFixedIntegerArray {
+    element: ScalarType,
+    values: Rc<Vec<Rc<IntegerSet>>>,
+}
+
+#[cfg(feature = "internal-checker")]
+impl ObservedFixedIntegerArray {
+    pub(super) fn read(&self, indices:&[u64], element:&ScalarType) -> Option<&BigInt> {
+        let [index]=indices else {return None;};
+        if element!=&self.element {return None;}
+        self.values.get(usize::try_from(*index).ok()?)?.singleton_value()
+    }
+}
+
+#[cfg(feature = "internal-checker")]
 impl ProjectedStorage {
     pub(super) fn observed_integer_field(&self, cell: &ObservedNominalCell, ty: &ScalarType) -> Option<i32> {
         let (actual,value) = self.integer_field_updates.get(cell)?;
@@ -1959,6 +1974,15 @@ impl ProjectedStorage {
         if matches!(ty,ScalarType::Array {element,..} if is_integer_type(element)) {
             Rc::make_mut(&mut self.arbitrary_flat_arrays).insert(declaration,ty.clone());
         }
+    }
+
+    pub(super) fn known_fixed_integer_backing(
+        &self, declaration:&wosy_syntax::SourceSpan, declared:&ScalarType,
+    ) -> Option<ObservedFixedIntegerArray> {
+        let (actual,values)=self.fixed_arrays.get(declaration)?;
+        let ScalarType::Array {element,length,..}=actual else {return None;};
+        if actual!=declared || u64::try_from(values.len()).ok()?!=*length {return None;}
+        Some(ObservedFixedIntegerArray {element:element.as_ref().clone(),values:Rc::clone(values)})
     }
 
     pub(super) fn observed_flat_integer(&self,cell:&observed_f32_array::Cell,ty:&ScalarType) -> Option<&BigInt> {

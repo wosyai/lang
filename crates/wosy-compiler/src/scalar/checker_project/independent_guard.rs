@@ -207,18 +207,76 @@ fn touched_by_predecessor_calls(
 /// Values read from the *successfully completed* Wosy initialization,
 /// restricted to identities no prepared function can mutate or expose.
 /// The caller must withhold this receipt from unverified artifact ingress.
-pub(super) struct CompletedSourceValues {
-    values: HashMap<usize,GuardRow>,
+fn primitive_value_projection(body:&FunctionCallSites, at:OccurrenceOrdinal,
+    parents:&HashMap<OccurrenceParent,(OccurrenceParent,OccurrenceEdge)>) -> bool {
+    let mut at=OccurrenceParent::Place(at);
+    let mut projected=false;
+    while let Some(&(parent,edge))=parents.get(&at) {
+        match (parent,edge) {
+            (OccurrenceParent::Place(_),OccurrenceEdge::PlaceBase)=>{
+                projected=true;
+                at=parent;
+            }
+            (OccurrenceParent::Expression(expression),OccurrenceEdge::ExpressionPlace) if projected=>{
+                // Address-taking has a reference result; destination and
+                // dereference-pointer edges cannot terminate as this typed
+                // primitive value projection.
+                return body.structure.checked_types.expressions.get(&expression).is_some_and(|ty|
+                    is_integer_type(ty)||matches!(ty,ScalarType::F32|ScalarType::F64));
+            }
+            _=>return false,
+        }
+    }
+    false
 }
 
-impl CompletedSourceValues {
-    pub(super) fn authenticate(owner:&PreparedCheckerProject,init:&CheckedInitialization<'_>)->Option<Self> {
+enum CompletedArray<'a> {
+    Fixed(super::super::checker_flow::ObservedFixedIntegerArray),
+    Nested(InitializerValue<'a>),
+}
+
+pub(super) struct CompletedSourceRow<'a> {
+    scalars: GuardRow,
+    arrays: HashMap<SourceSpan,CompletedArray<'a>>,
+}
+
+impl CompletedSourceRow<'_> {
+    pub(super) fn apply(&self, storage:&mut super::super::checker_flow::ProjectedStorage) -> Option<()> {
+        self.scalars.apply(storage)?;
+        for declaration in self.arrays.keys() { storage.observe_aggregate(declaration.clone()); }
+        Some(())
+    }
+
+    pub(super) fn array_cell(
+        &self, cell:&super::super::checker_flow::observed_f32_array::Cell, ty:&ScalarType,
+    ) -> Option<(ObservedExactValue,usize)> {
+        match self.arrays.get(&cell.declaration)? {
+            CompletedArray::Fixed(backing)=>Some((ObservedExactValue::Integer(ty.clone(),
+                backing.read(&cell.indices,ty)?.clone()),1)),
+            CompletedArray::Nested(value)=>observed_passive_array_element(value,&cell.indices,ty,None),
+        }
+    }
+}
+
+pub(super) struct CompletedSourceValues<'a> {
+    values: HashMap<usize,CompletedSourceRow<'a>>,
+}
+
+impl<'a> CompletedSourceValues<'a> {
+    pub(super) fn authenticate(owner:&PreparedCheckerProject,init:&CheckedInitialization<'a>)->Option<Self> {
         let (project,calls)=owner.parts();
         if owner.has_opaque_artifact()
             || init.visits.iter().any(|visit|*visit!=InitializationVisit::Completed)
             || init.visits.len()!=project.modules.len()
         {return None;}
         use super::super::control::InitializationDestination;
+        let literal_array_roots=project.modules.iter().flat_map(|module|module.items.iter().filter_map(|item| {
+            let ScalarItem::Binding(binding)=item else {return None;};
+            (!binding.is_allocation && matches!(binding.value,super::super::ScalarExpression::ArrayLiteral {..})
+                && (observed_nested_array_leaf(&binding.declared_type).is_some()
+                    || matches!(&binding.declared_type,ScalarType::Array {element,..} if is_integer_type(element))))
+                .then(||SourceSpan::new(module.source.clone(),binding.name_span))
+        })).collect::<HashSet<_>>();
         let mut written=HashSet::new();
         for (ordinal,module) in project.modules.iter().enumerate() {
             let region=calls.initialization_region(ordinal)?;
@@ -243,8 +301,16 @@ impl CompletedSourceValues {
                     || !body.callable_escapes.is_empty()
                     || !body.structure.prepared_callable_value_uses.is_empty()
                 {return None;}
+                let mut parents=None;
                 for at in (0..body.occurrences.len()).map(OccurrenceOrdinal) {
                     if let Some(NamedPlaceRootIdentity::ModuleValue(decl))=body.prepared_named_place_root(at) {
+                        // A prepared element value read neither writes nor
+                        // exposes a primitive literal array. Everything else
+                        // stays under the same conservative effect census.
+                        if literal_array_roots.contains(decl) {
+                            if parents.is_none() { parents=Some(super::range_envelopes::occurrence_parents(body)?); }
+                            if primitive_value_projection(body,at,parents.as_ref()?) { continue; }
+                        }
                         written.insert(decl.clone());
                     }
                     if let Some(DirectDestinationIdentity::Module(decl))=body.prepared_direct_destination(at) {
@@ -270,10 +336,24 @@ impl CompletedSourceValues {
         let mut values=HashMap::new();
         for (ordinal,module) in project.modules.iter().enumerate() {
             let mut facts=HashMap::new();
+            let mut arrays=HashMap::new();
             for item in &module.items {
                 let ScalarItem::Binding(binding)=item else {continue;};
                 let decl=SourceSpan::new(module.source.clone(),binding.name_span);
                 if written.contains(&decl) {continue;}
+                if literal_array_roots.contains(&decl) {
+                    if let Some(fixed)=init.projected_storage.known_fixed_integer_backing(&decl,&binding.declared_type) {
+                        arrays.insert(decl.clone(),CompletedArray::Fixed(fixed));
+                    } else if let Some(InitializerValue::PassiveAggregate {ty,generation,depth,value})=
+                        init.completed_arrays.get(&ordinal).and_then(|values|values.get(&decl.range))
+                    {
+                        if *ty==&binding.declared_type && observed_nested_array_leaf(ty).is_some() {
+                            arrays.insert(decl.clone(),CompletedArray::Nested(InitializerValue::PassiveAggregate {
+                                ty,generation:*generation,depth:*depth,value:Rc::clone(value),
+                            }));
+                        }
+                    }
+                }
                 if let Some(value)=init.projected_storage.observed_atom(&decl) {
                     // Accept only the typed value from the original
                     // literal producer, not an incidental solver choice
@@ -291,12 +371,14 @@ impl CompletedSourceValues {
                     if exact_literal&&value.ty()==binding.declared_type {facts.insert(decl,value);}
                 }
             }
-            if !facts.is_empty() {values.insert(ordinal,GuardRow {facts});}
+            if !facts.is_empty() || !arrays.is_empty() {
+                values.insert(ordinal,CompletedSourceRow {scalars:GuardRow {facts},arrays});
+            }
         }
         Some(Self {values})
     }
 
-    pub(super) fn for_module(&self,ordinal:usize)->Option<&GuardRow> {
+    pub(super) fn for_module(&self,ordinal:usize)->Option<&CompletedSourceRow<'a>> {
         self.values.get(&ordinal)
     }
 }

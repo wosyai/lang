@@ -435,6 +435,7 @@ struct CheckedInitialization<'a> {
     ordinals: HashMap<&'a SourceIdentity, usize>,
     had_obligations: bool,
     #[cfg(feature = "internal-checker")] projected_storage: super::checker_flow::ProjectedStorage,
+    #[cfg(feature = "internal-checker")] completed_arrays: CompletedPassiveStorage<'a>,
 }
 
 fn has_callable_obligations(body: &FunctionCallSites) -> bool {
@@ -1443,7 +1444,7 @@ fn check_unused_module<const COLLECT: bool, const ENTRY_EVIDENCE: bool, Proof: S
     mut failures: Option<&mut OrderedFailures>,
     completed_visits: Option<&[InitializationVisit]>,
     proof: &mut Proof,
-    #[cfg(feature = "internal-checker")] stable_source: Option<&independent_guard::GuardRow>,
+    #[cfg(feature = "internal-checker")] stable_source: Option<&independent_guard::CompletedSourceRow<'_>>,
 ) -> Result<bool, ProjectCheck> {
     #[cfg(not(feature = "internal-checker"))]
     let _ = ordinary_local_callers;
@@ -1818,7 +1819,8 @@ fn walk_prepared_initialization<'a, Observer: ActualIntegerObserver, const COLLE
         }
     }
     (outcome.map(|_| CheckedInitialization { visits, reached: actual.reached, ordinals, had_obligations: actual.had_obligations,
-        #[cfg(feature = "internal-checker")] projected_storage }),
+        #[cfg(feature = "internal-checker")] projected_storage,
+        #[cfg(feature = "internal-checker")] completed_arrays }),
         actual.observer)
 }
 
@@ -3395,6 +3397,7 @@ fn run_initializer_call<'a, Observer: ActualIntegerObserver>(
     )
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum InitializerValue<'a> {
     Boolean(bool),
     #[cfg(feature = "internal-checker")]
@@ -3469,7 +3472,7 @@ fn passive_startup_initializer(ty: &ScalarType, expression: &ScalarExpression) -
 }
 
 #[cfg(feature = "internal-checker")]
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Eq)]
 enum PassiveLiteral<'a> {
     Boolean(bool),
     Character(char),
@@ -12935,7 +12938,7 @@ fn stateful_independent_shape(body:&FunctionCallSites)->bool {
 fn prove_independent_current_state(
     project:&ScalarProject,calls:&ProjectCallSiteResults,target:PreparedCallable,body:&FunctionCallSites,
     arbitrary:&mut HashMap<usize,super::checker_flow::ProjectedStorage>,
-    stable:Option<&independent_guard::GuardRow>,
+    stable:Option<&independent_guard::CompletedSourceRow<'_>>,
 )->Option<Vec<ByteSpan>> {
     match observe_independent_current_state(project,calls,target,body,arbitrary,stable,false)? {
         IndependentCurrentObservation::Proved(sites) => Some(sites),
@@ -12965,7 +12968,7 @@ fn independent_failure_directive<'a>(
 fn observe_independent_current_state(
     project:&ScalarProject,calls:&ProjectCallSiteResults,target:PreparedCallable,body:&FunctionCallSites,
     arbitrary:&mut HashMap<usize,super::checker_flow::ProjectedStorage>,
-    stable:Option<&independent_guard::GuardRow>, report_failure:bool,
+    stable:Option<&independent_guard::CompletedSourceRow<'_>>, report_failure:bool,
 )->Option<IndependentCurrentObservation> {
     use super::checker_flow::ProjectedStorage;
     if !stateful_independent_shape(body) {return None;}
@@ -12998,14 +13001,17 @@ fn observe_independent_current_state(
                 if let Some(value)=storage.observed_flat_integer(cell,ty) {
                     return Some((ObservedExactValue::Integer(ty.clone(),value.clone()),1));
                 }
-                let v=match ty {
-                    ScalarType::F32=>ObservedExactValue::F32(storage.observed_f32_array_element(cell)?),
-                    ScalarType::I32=>ObservedExactValue::Integer(ty.clone(),storage.observed_i32_array_element(cell)?.into()),
-                    ScalarType::U8=>ObservedExactValue::Integer(ty.clone(),storage.observed_u8_array_element(cell)?.into()),
-                    ScalarType::U16=>ObservedExactValue::Integer(ty.clone(),storage.observed_u16_array_element(cell)?.into()),
-                    _=>return None,
+                let current=match ty {
+                    ScalarType::F32=>storage.observed_f32_array_element(cell).map(ObservedExactValue::F32),
+                    ScalarType::I32=>storage.observed_i32_array_element(cell).map(|value|ObservedExactValue::Integer(ty.clone(),value.into())),
+                    ScalarType::U8=>storage.observed_u8_array_element(cell).map(|value|ObservedExactValue::Integer(ty.clone(),value.into())),
+                    ScalarType::U16=>storage.observed_u16_array_element(cell).map(|value|ObservedExactValue::Integer(ty.clone(),value.into())),
+                    _=>None,
                 };
-                Some((v,1))
+                // A fresh transaction's typed writes take precedence.
+                // Detached authored literals are available only when the
+                // completed source census called this allocation immutable.
+                current.map(|value|(value,1)).or_else(||stable?.array_cell(cell,ty))
             },|storage,cell,ty|Some((ObservedExactValue::Integer(ty.clone(),storage.observed_integer_field(cell,ty)?.into()),1)))?;
         if dispatch.take_stop().is_some() {return None;}
         if let Some(failure)=failure {

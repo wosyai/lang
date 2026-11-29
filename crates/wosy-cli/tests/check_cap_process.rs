@@ -3046,6 +3046,51 @@ fn exact_nested_wide_startup_distinguishes_rank_arithmetic_and_bitwise_controls(
 }
 
 #[test]
+fn completed_source_observes_only_authenticated_literal_array_cells() {
+    for layout in ["native", "wasm-wasip1"] {
+        let fixture=Fixture::new();
+        let source=r#"%%start
+            i32[2] line=[-1,2];
+            i32[2][2] grid=[[-1,2],[3,4]];
+            i32 live=0;
+            unit() route=fn{
+                live=1;
+                core.require(line[1]==2 && grid[1][0]==3,
+                    {.stdout="";.stderr="grid receipt";.code=87;.files=[];});
+            };
+        %%end"#;
+        fixture.package("",layout,"dev","",source);
+        assert_terminal(&fixture.run(&["--declared-package","--all-errors"]),0,b"",b"");
+        fixture.package("",layout,"dev","",&source.replace("[3,4]","[-3,4]"));
+        assert_terminal(&fixture.run(&["--declared-package"]),87,b"",b"grid receipt");
+        assert_terminal(&fixture.run(&["--declared-package","--all-errors"]),87,b"",b"grid receipt");
+        fixture.package("",layout,"dev","",&source.replace("%%end","unit() alter=fn{grid[1][0]=8;}; %%end"));
+        assert!(!fixture.run(&["--declared-package"]).status.success(),
+            "even a distinct late typed writer denies immutable-array authority");
+        fixture.package("",layout,"dev","",&source.replace("%%end",
+            "i32() expose=fn{*i32 cell=&grid[1][0]; *cell}; %%end"));
+        let exposed=fixture.run(&["--declared-package"]);
+        assert_terminal(&exposed,2,b"",b"wosy: check: unsupported analysis; no result published\n");
+        fixture.package("",layout,"dev",OPAQUE_CHECK_BUILDER,source);
+        assert!(!fixture.run(&["--declared-package"]).status.success());
+
+        let geometry=r#"%%start
+            f32[2][2] points=[[0.0,-0.5],[3.8,-1.6]];
+            i32 live=0;
+            unit() path=fn{
+                live=1;
+                core.require(points[1][1]<0.0,
+                    {.stdout="";.stderr="geometry receipt";.code=88;.files=[];});
+            };
+        %%end"#;
+        fixture.package("",layout,"dev","",geometry);
+        assert_terminal(&fixture.run(&["--declared-package","--all-errors"]),0,b"",b"");
+        fixture.package("",layout,"dev","",&geometry.replace("-1.6","0.4"));
+        assert_terminal(&fixture.run(&["--declared-package"]),88,b"",b"geometry receipt");
+    }
+}
+
+#[test]
 fn completed_state_refutations_keep_routine_and_structural_path_order() {
     for layout in ["native", "wasm-wasip1"] {
         let fixture=Fixture::new();
