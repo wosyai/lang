@@ -122,7 +122,6 @@ impl<'a> ArrayProof<'a> {
         let (relation, expected) = checked_claim(&claim(&goal_node)?)?;
         let block = child(proof, SyntaxKind::Block)?;
         if existential && witness_split(&block).is_some() {
-            if inputs.len() != 1 { return Err(ProjectCheck::Unsupported); }
             let mut branches = Vec::new();
             let mut active = entry_filter.unwrap_or_default();
             compile_witness_branches(block.clone(), &inputs, body, &mut active, array_work,
@@ -588,7 +587,8 @@ impl<'plan, 'proof> Evidence<'plan, 'proof> {
             let filter = plan.entry_filter.as_deref().unwrap_or_default();
             charge_call_work(&mut work, filter.len().saturating_add(1))
                 .ok_or(ProjectCheck::Unsupported)?;
-            guards.push(checked_scalar_guard_slots::<true>(plan.body, filter, false, true));
+            guards.push(checked_scalar_guard_slots_with_arity::<true>(plan.body, filter, false, true,
+                plan.body.boundary.parameters.len()));
         }
         Ok(Self { cohort, guards, seen: HashSet::new(), applicable: false, failures: Vec::new(), work })
     }
@@ -710,7 +710,7 @@ impl SymbolicRootProof for Symbolic<'_, '_, '_> {
             let enabled = !matches!(&entry, SymbolicEntry::Nullary)
                 || self.guards[id].as_ref().ok_or(ProjectCheck::Unsupported)?.accepts(&[]);
             let domain = match &entry {
-                SymbolicEntry::Guarded { arity, rectangles } => Some(&rectangles[index][..*arity]),
+                SymbolicEntry::Guarded { rectangles, .. } => Some(rectangles[index].as_slice()),
                 _ => None,
             };
             checks.push(FixedArraySymbolicCheck { check: self.cohort.plans[id].check(), enabled, entry: domain });
@@ -742,7 +742,7 @@ impl SymbolicRootProof for Symbolic<'_, '_, '_> {
 enum SymbolicEntry<'a> {
     Shared(&'a [CheckerPredicate]),
     Nullary,
-    Guarded { arity: usize, rectangles: Vec<[IntegerSet; 2]> },
+    Guarded { arity: usize, rectangles: Vec<Vec<IntegerSet>> },
 }
 
 impl Symbolic<'_, '_, '_> {
@@ -767,7 +767,6 @@ impl Symbolic<'_, '_, '_> {
         if first.body.boundary.parameters.is_empty() { return Ok(SymbolicEntry::Nullary); }
 
         let arity = first.body.boundary.parameters.len();
-        if !matches!(arity, 1 | 2) { return Err(ProjectCheck::Unsupported); }
         let rectangles = group.ids.iter().map(|&id| {
             self.guards[id].as_ref().and_then(|guard| guard.integer_rectangle(first.body, &mut self.work))
                 .ok_or(ProjectCheck::Unsupported)

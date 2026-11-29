@@ -3306,7 +3306,7 @@ fn run_initializer_call<'a, Observer: ActualIntegerObserver>(
                     .is_some_and(|(wrapper, _)| wrapper == *target))));
     #[cfg(not(feature = "internal-checker"))]
     let wide_rank = false;
-    let arguments = if wide_rank {
+    let arguments = if wide_rank || (fixed_array && signature.parameters.len() > 2) {
         if signature.parameters.len() < 3 { return Err(ProjectCheck::Unsupported); }
         let tuple = signature.parameters.iter().enumerate().map(|(slot, parameter)| {
             let actual = exact_typed_call_argument_at(&topology.structure, occurrence, slot, false, &initialized_argument);
@@ -6400,7 +6400,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 &pair
             }
             #[cfg(feature = "internal-checker")]
-            (parameters, slots, ActualProjectedArguments::ExactWide(tuple)) if startup_wide_rank
+            (parameters, slots, ActualProjectedArguments::ExactWide(tuple)) if (startup_wide_rank || fixed_array)
                 && tuple.len() == parameters.len() && slots.len() == parameters.len()
                 && tuple.iter().zip(parameters.iter().zip(slots)).all(|((ty, value), (parameter, slot))|
                     *ty == parameter && &slot.ty == parameter && integer_literal_fits_type(value, ty)) =>
@@ -17097,13 +17097,13 @@ impl<'a> CheckedIntegerGuardSlots<'a> {
             cost.checked_add(1)?.checked_add(domain.interval_count()))
     }
 
-    fn integer_rectangle(&self, body: &FunctionCallSites, work: &mut usize) -> Option<[IntegerSet; 2]> {
+    fn integer_rectangle(&self, body: &FunctionCallSites, work: &mut usize) -> Option<Vec<IntegerSet>> {
         use super::checker_flow::charge_call_work;
         let parameters = &body.boundary.parameters;
-        if !matches!(self.arity, 1 | 2) || self.arity != parameters.len() || self.boolean.iter().any(Option::is_some) {
+        if self.arity == 0 || self.arity != parameters.len() || self.boolean.iter().any(Option::is_some) {
             return None;
         }
-        let mut domains = [IntegerSet::default(), IntegerSet::default()];
+        let mut domains = vec![IntegerSet::default(); self.arity];
         if self.always_rejects { return Some(domains); }
         for (slot, parameter) in domains.iter_mut().zip(parameters) {
             *slot = IntegerSet::from_type(&parameter.ty)?;

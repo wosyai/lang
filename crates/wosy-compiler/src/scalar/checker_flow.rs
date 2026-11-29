@@ -6716,76 +6716,95 @@ pub(super) fn take_array_return_observations() -> (usize, usize) {
 #[cfg(feature = "internal-checker")]
 pub(super) enum FixedArrayEntries<'a> {
     Common(&'a [CheckerPredicate]),
-    Guarded { arity: usize, rectangles: &'a [[IntegerSet; 2]] },
+    Guarded { arity: usize, rectangles: &'a [Vec<IntegerSet>] },
 }
 
-/// The exact union of the authored entry rectangles. A first-axis edge
-/// changes which guards are active, so each slice can use only the second
-/// axes of those active rectangles. Emitted slices do not overlap.
+/// Partition the union of independent, typed entry domains. A prefix
+/// slice may carry only boxes active at that prefix; never merge marginal
+/// axes of unrelated boxes. Work visits interval edges, not integer values.
 #[cfg(feature = "internal-checker")]
-fn fixed_array_entry_rows(arity: usize, rectangles: &[[IntegerSet; 2]], work: &mut usize) -> Option<IntegerInputs> {
-    let sorted_work = |count: usize| {
-        let order = (usize::BITS - count.leading_zeros()) as usize;
-        count.checked_mul(order + 2)
-    };
-    charge_call_work(work, rectangles.len())?;
-    if arity == 1 {
-        let intervals = rectangles.iter().try_fold(0usize, |total, domains| total.checked_add(domains[0].interval_count()))?;
-        charge_call_work(work, sorted_work(intervals)?)?;
-        let domain = IntegerSet::union(rectangles.iter().map(|domains| &domains[0]));
-        return Some(if domain.is_empty() { IntegerInputs::default() }
-            else { IntegerInputs(vec![IntegerRow::new(vec![Rc::new(domain)])]) });
+fn fixed_array_entry_rows(arity: usize, rectangles: &[Vec<IntegerSet>], work: &mut usize) -> Option<IntegerInputs> {
+    let sorted_work = |count: usize| count.saturating_mul((usize::BITS - count.leading_zeros() + 2) as usize);
+    if arity == 0 || rectangles.iter().any(|domains| domains.len() != arity) { return None; }
+    charge_call_work(work, rectangles.len().saturating_mul(arity))?;
+    let initial = rectangles.iter().enumerate()
+        .filter_map(|(index, domains)| (!domains.iter().any(IntegerSet::is_empty)).then_some(index))
+        .collect::<Vec<_>>();
+    if initial.is_empty() { return Some(IntegerInputs::default()); }
+    enum Frame {
+        Explore(Vec<usize>),
+        Enter(IntegerSet, Vec<usize>),
+        Exit,
     }
-    if arity != 2 { return None; }
-    let edges = rectangles.iter().filter(|domains| !domains[1].is_empty())
-        .try_fold(0usize, |total, domains| total.checked_add(domains[0].interval_count().checked_mul(2)?))?;
-    charge_call_work(work, sorted_work(edges)?.saturating_mul(2))?;
-    let mut events = Vec::with_capacity(edges);
-    for (id, [first, second]) in rectangles.iter().enumerate() {
-        if second.is_empty() { continue; }
-        for (low, high) in first.intervals() {
-            events.push((low.clone(), id, true));
-            // This is only the open upper edge, never a value in a row.
-            events.push((high + 1, id, false));
+    let mut prefix = Vec::new();
+    let mut pending = vec![Frame::Explore(initial)];
+    let mut rows = Vec::new();
+    while let Some(next) = pending.pop() {
+        charge_call_work(work, 1)?;
+        let ids = match next {
+            Frame::Explore(ids) => ids,
+            Frame::Enter(domain, ids) => {
+                prefix.push(Rc::new(domain));
+                pending.push(Frame::Exit);
+                ids
+            }
+            Frame::Exit => { prefix.pop()?; continue; }
+        };
+        let axis = prefix.len();
+        if axis.checked_add(1)? == arity {
+            let intervals = ids.iter().try_fold(0usize, |total, &id|
+                total.checked_add(rectangles.get(id)?.get(axis)?.interval_count()))?;
+            charge_call_work(work, sorted_work(intervals).saturating_add(arity))?;
+            let domain = IntegerSet::union(ids.iter().map(|&id| &rectangles[id][axis]));
+            if domain.is_empty() { return None; }
+            let mut cells = prefix.clone();
+            cells.push(Rc::new(domain));
+            rows.push(IntegerRow::new(cells));
+            continue;
         }
-    }
-    events.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-    let mut events = events.into_iter().peekable();
-    let mut active = std::collections::BTreeSet::<usize>::new();
-    let mut start = None;
-    let mut slices: Vec<[IntegerSet; 2]> = Vec::new();
-    while let Some((edge, id, add)) = events.next() {
-        if let Some(first) = start.replace(edge.clone()).filter(|_| !active.is_empty()) {
-            charge_call_work(work, active.len())?;
-            let intervals = active.iter().try_fold(0usize, |total, &id| {
-                total.checked_add(rectangles.get(id)?[1].interval_count())
-            })?;
-            charge_call_work(work, sorted_work(intervals)?.saturating_add(2))?;
-            let second = IntegerSet::union(active.iter().map(|&id| &rectangles[id][1]));
-            let first = IntegerSet::closed_interval(first, &edge - 1)?;
-            if let Some([prior_first, prior_second]) = slices.last_mut() {
-                charge_call_work(work, prior_second.interval_count().saturating_add(second.interval_count()))?;
-                if *prior_second == second {
-                    charge_call_work(work, prior_first.interval_count().saturating_add(1))?;
-                    *prior_first = std::mem::take(prior_first).join(first);
-                } else {
-                    slices.push([first, second]);
-                }
-            } else {
-                slices.push([first, second]);
+        let mut events = Vec::new();
+        for id in ids {
+            for (low, high) in rectangles.get(id)?.get(axis)?.intervals() {
+                events.push((low.clone(), id, true));
+                events.push((high + 1, id, false));
             }
         }
-        let mut record = |id, add| if add { active.insert(id) } else { active.remove(&id) };
-        if !record(id, add) { return None; }
-        while events.peek().is_some_and(|event| event.0 == edge) {
-            let (_, id, add) = events.next()?;
+        charge_call_work(work, sorted_work(events.len()))?;
+        events.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        let mut events = events.into_iter().peekable();
+        let mut active = std::collections::BTreeSet::new();
+        let mut start = None;
+        // Group only identical active boxes. The represented coordinate
+        // can be a disjoint union without combining their suffixes.
+        let mut buckets = HashMap::<Vec<usize>, usize>::new();
+        let mut slices = Vec::<(Vec<IntegerSet>, Vec<usize>)>::new();
+        while let Some((edge, id, add)) = events.next() {
+            if let Some(first) = start.replace(edge.clone()).filter(|_| !active.is_empty()) {
+                charge_call_work(work, active.len().saturating_add(1))?;
+                let ids = active.iter().copied().collect::<Vec<_>>();
+                let domain = IntegerSet::closed_interval(first, &edge - 1)?;
+                match buckets.entry(ids) {
+                    std::collections::hash_map::Entry::Occupied(slot) => slices[*slot.get()].0.push(domain),
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slices.push((vec![domain], slot.key().clone()));
+                        slot.insert(slices.len() - 1);
+                    }
+                }
+            }
+            let mut record = |id, add| if add { active.insert(id) } else { active.remove(&id) };
             if !record(id, add) { return None; }
+            while events.peek().is_some_and(|event| event.0 == edge) {
+                let (_, id, add) = events.next()?;
+                if !record(id, add) { return None; }
+            }
+        }
+        if !active.is_empty() { return None; }
+        for (domains, ids) in slices.into_iter().rev() {
+            charge_call_work(work, sorted_work(domains.len()))?;
+            pending.push(Frame::Enter(IntegerSet::union(domains.iter()), ids));
         }
     }
-    if !active.is_empty() { return None; }
-    charge_call_work(work, slices.len().saturating_mul(3))?;
-    Some(IntegerInputs(slices.into_iter().map(|row|
-        IntegerRow::new(row.into_iter().map(Rc::new).collect())).collect()))
+    Some(IntegerInputs(rows))
 }
 
 #[cfg(all(test, feature = "internal-checker"))]
@@ -6795,24 +6814,24 @@ fn fixed_array_rectangle_union_has_exactly_one_row_for_each_covered_point() {
     let first = closed(-2, 1).join(closed(5, 5));
     let second = closed(-1, 0).join(closed(2, 2));
     let rectangles = [
-        [first, second],
-        [closed(0, 4), closed(1, 2)],
-        [closed(4, 7), closed(-2, 0)],
-        [closed(1, 3), IntegerSet::default()],
-        [closed(3, 4), closed(1, 2)],
-        [closed(255, 255), closed(4, 4)],
+        vec![first, second],
+        vec![closed(0, 4), closed(1, 2)],
+        vec![closed(4, 7), closed(-2, 0)],
+        vec![closed(1, 3), IntegerSet::default()],
+        vec![closed(3, 4), closed(1, 2)],
+        vec![closed(255, 255), closed(4, 4)],
     ];
     let mut work = 0;
     let rows = fixed_array_entry_rows(2, &rectangles, &mut work).unwrap();
     for x in -3..=256i16 {
         for y in -3..=5i16 {
             let [x, y] = [BigInt::from(x), BigInt::from(y)];
-            let expected = rectangles.iter().any(|[a, b]| a.contains(&x) && b.contains(&y));
+            let expected = rectangles.iter().any(|row| row[0].contains(&x) && row[1].contains(&y));
             let times = rows.0.iter().filter(|row| row[0].contains(&x) && row[1].contains(&y)).count();
             assert_eq!(times, usize::from(expected), "coverage at ({x}, {y})");
         }
     }
-    assert!(fixed_array_entry_rows(2, &[[closed(1, 2), IntegerSet::default()]], &mut 0)
+    assert!(fixed_array_entry_rows(2, &[vec![closed(1, 2), IntegerSet::default()]], &mut 0)
         .unwrap().is_unreachable());
     let mut almost_exhausted = FORMER_TRANSFER_CEILING - 3;
     assert_eq!(fixed_array_entry_rows(2, &rectangles, &mut almost_exhausted),
