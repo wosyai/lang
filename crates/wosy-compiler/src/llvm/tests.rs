@@ -21422,7 +21422,8 @@ u64(T,u64,u64) inspect = fn(input,amount,i) {
     Envelope initial = { .storage = backing; };
     Envelope owner = initial;
     owner.storage[i] = 19;
-    input;
+    T selected_input = input;
+    selected_input;
     owner.storage[i]
 };
 if (inspect<u8>(7,4,3) != 19 || inspect<bool>(true,4,2) != 19) { core.system_panic(); };

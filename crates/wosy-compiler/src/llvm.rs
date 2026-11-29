@@ -1071,6 +1071,7 @@ fn emit_single_module_llvm<'a>(
             template,
             item_ordinal,
             arm_index,
+            ..
         },
     ) in specializations.iter().chain(&overloads)
     {
@@ -1635,6 +1636,7 @@ fn emit_project_llvm<'a>(
         }
     }
     let mut project_specializations = Vec::new();
+    let mut concrete_types = HashMap::new();
     for &(module_ordinal, source_module) in &ordered_modules {
         let specializations = prepared_specializations
             .remove(&module_ordinal)
@@ -1646,7 +1648,9 @@ fn emit_project_llvm<'a>(
                 template,
                 item_ordinal,
                 arm_index,
+                substitutions,
             } = specialization;
+            if !substitutions.is_empty() { concrete_types.insert(name.clone(), substitutions); }
             let cfg = require_cfg(module_ordinal, item_ordinal, arm_index, template)?;
             let value = module.add_function(
                 &name,
@@ -1680,7 +1684,9 @@ fn emit_project_llvm<'a>(
                 template,
                 item_ordinal,
                 arm_index,
+                substitutions,
             } = specialization;
+            if !substitutions.is_empty() { concrete_types.insert(name.clone(), substitutions); }
             let cfg = require_cfg(module_ordinal, item_ordinal, arm_index, template)?;
             let value = module.add_function(
                 &name,
@@ -1875,7 +1881,7 @@ fn emit_project_llvm<'a>(
         if !original {
             if let Some(concrete) = project_build.and_then(|build| build.prepared().checked_access())
                 .and_then(|access| crate::scalar::anonymous_callable::prepare_projected_specialization(
-                    source_module, function, access,
+                    source_module, function, concrete_types.get(name)?, access,
                 ))
             {
                 let nodes = concrete.typed_nodes()?;
@@ -6478,6 +6484,7 @@ struct LlvmSpecialization<'a> {
     name: String,
     template: &'a ScalarFunction,
     item_ordinal: usize,
+    substitutions: BTreeMap<String, ScalarType>,
     arm_index: Option<usize>,
 }
 
@@ -6685,6 +6692,8 @@ fn insert_generic_specialization<'a>(
             function: Cow::Owned(body),
             name,
             template: function,
+            substitutions: function.generic_parameters.iter().zip(arguments)
+                .map(|(formal, concrete)| (formal.name.clone(), concrete.clone())).collect(),
             item_ordinal,
             arm_index: None,
         }
@@ -6756,6 +6765,7 @@ fn selected_overload_specializations(
                 },
                 name,
                 template: arm,
+                substitutions: selection.substitutions,
                 item_ordinal,
                 arm_index: Some(selection.arm_index),
             });

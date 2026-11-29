@@ -473,10 +473,11 @@ fn check_isolated_arm_with_declarations(
 }
 
 // The LLVM reservation supplies an exact resolved declaration and selected
-// concrete signature. Definitions using module callables or unresolved local
-// generic types must not receive evidence from this isolated reconstruction.
+// concrete signature and its substitution row. A callable referring to other
+// module definitions is not certified by this isolated reconstruction.
 pub(crate) fn prepare_projected_specialization(
-    module: &ScalarModule, specialized: &ScalarFunction, access: &static_calls::CheckedAccessDeclarations,
+    module: &ScalarModule, specialized: &ScalarFunction, substitutions: &BTreeMap<String, ScalarType>,
+    access: &static_calls::CheckedAccessDeclarations,
 ) -> Option<PreparedAnonymousCallable> {
     if !specialized.generic_parameters.is_empty() || !specialized.overload_arms.is_empty()
         || !closed_scalar_signature(&specialized.signature)
@@ -487,6 +488,7 @@ pub(crate) fn prepare_projected_specialization(
     let mut definition = specialized.clone();
     definition.name.clear();
     definition.name_span = definition.span;
+    super::resolution::substitute_projected_body_types(&mut definition.body, substitutions);
     let ScalarType::Callable { outputs, .. } = &definition.signature else { return None; };
     for (value, output) in definition.body.final_output_values.iter_mut().zip(&outputs.outputs) {
         value.ty = output.ty.clone();

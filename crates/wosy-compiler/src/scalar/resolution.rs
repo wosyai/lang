@@ -1741,3 +1741,74 @@ fn resolve_module_place(
         }
     }
 }
+
+// Keep the authored shape and spans while instantiating every type annotation
+// in this separately checked definition. Never change a shared template.
+pub(super) fn substitute_projected_body_types(
+    body: &mut ScalarBlock, substitutions: &BTreeMap<String, ScalarType>,
+) {
+    fn place(p: &mut ScalarPlace, types: &BTreeMap<String, ScalarType>) {
+        match p {
+            ScalarPlace::Name { .. } => {}
+            ScalarPlace::Field { base, .. } => place(base, types),
+            ScalarPlace::Dereference { pointer, .. } => expression(pointer, types),
+            ScalarPlace::Index { base, index, .. } => {
+                place(base, types); expression(index, types);
+            }
+        }
+    }
+    fn expression(e: &mut ScalarExpression, types: &BTreeMap<String, ScalarType>) {
+        match e {
+            ScalarExpression::Call { type_arguments, arguments, overload_selection, .. } => {
+                for arg in type_arguments { arg.ty = substitute_type(&arg.ty, types); }
+                for arg in arguments { expression(arg, types); }
+                // The concrete checker must select the call independently.
+                *overload_selection = None;
+            }
+            ScalarExpression::Block(body) => substitute_projected_body_types(body, types),
+            ScalarExpression::AnonymousCallable { body, .. } => substitute_projected_body_types(body, types),
+            ScalarExpression::If { condition, then_branch, else_branch, .. } => {
+                expression(condition, types);
+                substitute_projected_body_types(then_branch, types);
+                substitute_projected_body_types(else_branch, types);
+            }
+            ScalarExpression::UnitIf { condition, then_branch, .. } => {
+                expression(condition, types);
+                substitute_projected_body_types(then_branch, types);
+            }
+            ScalarExpression::IndexedInvoke { selected, arguments, .. } => {
+                expression(selected, types);
+                for arg in arguments { expression(arg, types); }
+            }
+            ScalarExpression::GeneratedArray { factory, count, .. } => {
+                expression(factory, types); expression(count, types);
+            }
+            ScalarExpression::Dereference { place: p, .. } |
+            ScalarExpression::IndexedRead { place: p, .. } |
+            ScalarExpression::RawAddress { place: p, .. } |
+            ScalarExpression::CheckedAddress { place: p, .. } => place(p, types),
+            _ => resolve_expression_type_operands(e, &mut |operand| expression(operand, types)),
+        }
+    }
+    for item in &mut body.items {
+        match item {
+            ScalarBlockItem::LocalBinding(binding) => {
+                binding.declared_type = substitute_type(&binding.declared_type, substitutions);
+                for receiver in &mut binding.receivers {
+                    receiver.ty = substitute_type(&receiver.ty, substitutions);
+                    if let Some(count) = &mut receiver.allocation_length { expression(count, substitutions); }
+                }
+                for output in &mut binding.output_sequence.outputs { output.ty = substitute_type(&output.ty, substitutions); }
+                for output in &mut binding.output_values { output.ty = substitute_type(&output.ty, substitutions); }
+                expression(&mut binding.value, substitutions);
+                for value in binding.secondary_initializers_mut() { expression(value, substitutions); }
+            }
+            ScalarBlockItem::Assignment(assignment) => {
+                for target in &mut assignment.targets { place(&mut target.place, substitutions); }
+                for value in &mut assignment.values { expression(value, substitutions); }
+            }
+            ScalarBlockItem::Expression(value) => expression(value, substitutions),
+        }
+    }
+    for output in &mut body.final_output_values { output.ty = substitute_type(&output.ty, substitutions); }
+}
