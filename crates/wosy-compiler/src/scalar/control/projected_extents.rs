@@ -811,7 +811,6 @@ impl<'a> ProjectedExtents<'a> {
         }
         let loans = self.indexed_loans(&BTreeSet::new(), &HashMap::new())?;
         for loan in loans.borrows.values() {
-            if loan.mode != crate::scalar::ScalarReferenceMutability::Shared { return None; }
             let paths = routes.get(by_owner.get(&loan.owner)?)?;
             let mut parent = None;
             for step in &loan.prefix {
@@ -822,12 +821,31 @@ impl<'a> ProjectedExtents<'a> {
             let (_, node) = paths.get(&(parent, &loan.row, &loan.field))?;
             if node.element != loan.element || node.presence != IndexedChildPresence::Live { return None; }
         }
+        // Each region is computed from actual uses of one issued loan.
+        // A different compatible borrow can coexist only when its typed
+        // subtree does not overlap or neither loan is exclusive.
+        for (&issue, region) in &loans.region {
+            let loan = loans.borrows.get(loans.issuances.get(&issue)?)?;
+            for &point in region {
+                if point == issue { continue; }
+                let Some(other) = loans.issuances.get(&point).and_then(|address| loans.borrows.get(address))
+                else { continue; };
+                if loan.overlaps(other) && (loan.mode == crate::scalar::ScalarReferenceMutability::Mutable
+                    || other.mode == crate::scalar::ScalarReferenceMutability::Mutable)
+                { return None; }
+            }
+        }
         let read_points: BTreeSet<_> = loans.reads.values().map(|read| read.point).collect();
+        let writes: BTreeSet<_> = loans.reads.values().filter_map(|access| {
+            self.facts.indexed_owner_accesses.get(&access.point)
+                .filter(|site| site.write).map(|_| access.point)
+        }).collect();
         if self.cfg.points.iter().any(|point| match &point.kind {
             K::Call { .. } => !call_points.contains(&point.id),
             K::Borrow { .. } => !loans.issuances.contains_key(&point.id),
             K::ReadPlace { candidates, .. } => !candidates.is_empty() && !read_points.contains(&point.id),
-            K::Assign { .. } | K::AssignThrough { .. } | K::Move { .. } | K::MoveThrough { .. }
+            K::AssignThrough { .. } => !writes.contains(&point.id),
+            K::Assign { .. } | K::Move { .. } | K::MoveThrough { .. }
             | K::DeferredMove { .. } | K::DeferredMoveThrough { .. } | K::DeferredArrayElement { .. }
             | K::Release { .. } | K::Invalidate { .. } | K::ReborrowThrough { .. } => true,
             K::Read { binding } => by_owner.contains_key(binding),

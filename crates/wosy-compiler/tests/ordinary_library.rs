@@ -4535,6 +4535,18 @@ fn indexed_tree_private_relays_forward_the_same_sidecar_without_intermediate_own
     verify_entire_indexed_tree_result(&source_text, "-forward");
 }
 
+#[test]
+fn received_indexed_tree_allows_exclusive_mutation_of_an_independent_owned_child() {
+    let source_text = include_str!("fixtures/projected-owner-returned-indexed-tree.w")
+        .replace("*(u64[]) first = &incoming", "*!(u64[]) first = &!incoming")
+        .replace("(*first)[index] + (*second)[0]", "(*first)[index] = 42;\n    (*first)[index] + (*second)[0]");
+    verify_entire_indexed_tree_result(&source_text, "-exclusive");
+    let sequential = source_text
+        .replace("    *!(u64[]) first", "    *(u64[]) prior_view = &incoming[0].tips[0].payload;\n    u64 prior = (*prior_view)[index];\n    *!(u64[]) first")
+        .replace("(*first)[index] + (*second)[0]", "(*first)[index] + (*second)[0] + prior");
+    verify_entire_indexed_tree_result(&sequential, "-sequential");
+}
+
 fn verify_entire_indexed_tree_result(source_text: &str, qualifier: &str) {
     let src = source("projected_indexed_tree_return", "src/main.w");
     for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
@@ -4590,6 +4602,9 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %index) {{
                 "-optional" => source_text.replace("tips[0].payload", "tips[1].payload"),
                 "-stable" | "-forward" => source_text.replace("incoming[index]", "incoming[count]"),
                 "-literal" => source_text.replace("_build(count,1)", "_build(count,0)"),
+                "-exclusive" => source_text.replace("tips[1].payload", "tips[0].payload"),
+                "-sequential" => source_text.replace("    u64 prior = (*prior_view)[index];\n", "")
+                    .replace("+ prior", "+ (*prior_view)[index]"),
                 _ => source_text.replace("tips[1].payload", "tips[2].payload"),
             },
             source_text.replace(" _build ", " exported_build ").replace("_build(", "exported_build("),
