@@ -1,0 +1,13 @@
+diff --git a/crates/wosy-project/src/packages/init_windows.rs b/crates/wosy-project/src/packages/init_windows.rs
+index 2158320947e25c1a54656bbb53905332e6eeaee5..4348264745184e79fd5a8284310827d4ad9184d6 100644
+--- a/crates/wosy-project/src/packages/init_windows.rs
++++ b/crates/wosy-project/src/packages/init_windows.rs
+@@ -1030,7 +1030,7 @@ mod tests {
+             let stage = InitStage::create(&root, "qualified_stage").unwrap();
+             let plan = ScaffoldPlan::memory_only();
+             let access = GENERIC_READ | GENERIC_WRITE | DELETE | WRITE_DAC;
+-            let open = |parent: &File, name, kind, disposition| child(parent, name,
++            let open = |parent: &File, name: &str, kind, disposition| child(parent, name,
+                 access, 0, disposition, kind).unwrap();
+             let private = |handle: &File, intended: &[u8], is_dir| {
+                 let policy = InitSecurity::parse(intended).unwrap();
