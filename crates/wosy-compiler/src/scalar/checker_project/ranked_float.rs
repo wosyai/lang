@@ -299,12 +299,6 @@ impl Lane {
 }
 
 pub(super) fn guarded_entry(plan: &PlannedModuleProof<'_>, ty: &ScalarType, work: &mut usize) -> Result<Lane, ProjectCheck> {
-    let Some(where_node) = plan.proof.children().find(|node| node.kind() == SyntaxKind::ProofWhere) else {
-        return Err(ProjectCheck::Unsupported);
-    };
-    if where_node.descendants().take(MAX_ACTUAL_CALL_DEPTH + 1).count() > MAX_ACTUAL_CALL_DEPTH {
-        return Err(ProjectCheck::Unsupported);
-    }
     let typed = &plan.typed;
     let guard = typed_proof_where(plan.proof, plan.proof_source, typed.target.target_layout,
         &typed.input_names, typed.body)?.ok_or(ProjectCheck::Unsupported)?;

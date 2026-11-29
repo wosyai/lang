@@ -2516,3 +2516,52 @@ fn deep_authored_case_blocks_preserve_dominating_facts_and_first_exact_failure()
         }
     }
 }
+
+#[test]
+fn ranked_ieee_proof_handles_large_finite_guard_without_inventing_a_bound() {
+    use wosy_compiler::{
+        check_loaded_scalar_ordered_local_proof_contexts, parse_proof_source,
+        ScalarCheckerIeeeValue, ScalarCheckerScope, ScalarPreparationInputs, ScalarTargetLayout,
+    };
+    let owner = wosy_syntax::SourceIdentity::new(
+        "local".into(), "app".into(), "src/main.w".into(), "real-ranked-ieee-wide-guard".into());
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        for (ty, one, bound, delta) in [
+            ("f32", ScalarCheckerIeeeValue::F32(1.0f32.to_bits()), "1.0000002384185791015625", "0.00000011920928955078125"),
+            ("f64", ScalarCheckerIeeeValue::F64(1.0f64.to_bits()), "1.0000000000000004440892098500626", "0.0000000000000002220446049250313"),
+        ] {
+            let verify = |width, upper: bool, expected| {
+                let finite_upper = format!("entry <= {bound}");
+                let mut guard = vec!["entry >= 1.0"; width];
+                if upper { guard.push(&finite_upper); }
+                let guard = guard.join(" && ");
+                let text = format!(r#"%%start
+                    u8({ty}) descend = fn(value) {{
+                        if (value <= 1.0) {{ 7 }} else {{ descend(value - {delta}) }}
+                    }};
+                    proof rank for descend(entry) -> (out) where ({guard})
+                    ensures (out == {expected}) decreases (entry) {{
+                        if (entry <= 1.0) {{ core.show(out == 7); }}
+                        else {{ core.use(rank(entry - {delta})); }}
+                    }}
+                %%end"#);
+                let (_, proof) = parse_proof_source(owner.clone(), text.clone(), &[]).ok().unwrap();
+                (text, check_loaded_scalar_ordered_local_proof_contexts(
+                    Vec::new(), [(proof, Vec::new())], vec![owner.clone()],
+                    ScalarPreparationInputs { target_layout }, ScalarCheckerScope::CurrentPackage, Vec::new(),
+                ))
+            };
+            for width in [1, 28] {
+                let result = verify(width, true, 7).1.unwrap();
+                assert!(result.active && result.symbolic_diagnostic.is_none());
+                let (text, rejected) = verify(width, true, 8);
+                let rejected = rejected.unwrap().symbolic_diagnostic.unwrap();
+                assert_eq!(rejected.ieee_entry.unwrap().value, one);
+                let goal = rejected.goal.range;
+                assert_eq!(&text[goal.start as usize..goal.end as usize], "out == 8");
+                assert_eq!(rejected.returned.to_string(), "7");
+                assert!(verify(width, false, 7).1.is_err(), "finite lower bound alone cannot prove IEEE termination");
+            }
+        }
+    }
+}
