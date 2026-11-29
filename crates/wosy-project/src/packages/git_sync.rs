@@ -348,7 +348,7 @@ impl Staging {
         revision: &GitOid,
     ) -> Result<PristinePackage, String> {
         #[cfg(windows)]
-        let _owned_origin = hold_private_origin(git, source)?;
+        let owned_origin = hold_private_origin(git, source)?;
         let (checkout, unused_repository, stage) = {
             let staging = self.workspace(git)?;
             let (checkout, repository) = staging.git_paths(slot)?;
@@ -358,6 +358,13 @@ impl Staging {
         let repository = if let Some(repository) = self.exact.get(&key) {
             repository.clone()
         } else {
+            #[cfg(windows)]
+            if let Some((origin, _metadata)) = &owned_origin {
+                fetch_windows_local(&git.directory, &stage, &unused_repository, origin, revision, false)?;
+            } else {
+                fetch_exact(&git.directory, &stage, &unused_repository, source, revision)?;
+            }
+            #[cfg(not(windows))]
             fetch_exact(&git.directory, &stage, &unused_repository, source, revision)?;
             self.exact.insert(key, unused_repository.clone());
             unused_repository
@@ -400,7 +407,7 @@ impl Staging {
         history: bool,
     ) -> Result<(PristinePackage, GitOid), String> {
         #[cfg(windows)]
-        let _owned_origin = hold_private_origin(git, source)?;
+        let owned_origin = hold_private_origin(git, source)?;
         let (checkout, unused_repository, stage) = {
             let staging = self.workspace(git)?;
             let (checkout, repository) = staging.git_paths(slot)?;
@@ -409,13 +416,39 @@ impl Staging {
         let (repository, revision) = if let Some(existing) = self.tips.get(&source.origin) {
             existing.clone()
         } else {
-            let mut command = git_command(&git.directory, &stage, None)?;
-            command.args(["clone", "--quiet", "--bare", "--single-branch", "--no-tags", "--no-local", "--template="]);
-            if !history {
-                command.arg("--depth=1");
-            }
-            checked_output(command.arg("--").arg(&source.origin).arg(&unused_repository), "clone")?;
-            let revision = read_oid(&git.directory, &stage, &unused_repository, "HEAD^{commit}")?;
+            let clone = || -> Result<GitOid, String> {
+                let mut command = git_command(&git.directory, &stage, None)?;
+                command.args(["clone", "--quiet", "--bare", "--single-branch", "--no-tags", "--no-local", "--template="]);
+                if !history {
+                    command.arg("--depth=1");
+                }
+                checked_output(command.arg("--").arg(&source.origin).arg(&unused_repository), "clone")?;
+                read_oid(&git.directory, &stage, &unused_repository, "HEAD^{commit}")
+            };
+            #[cfg(windows)]
+            let revision = if let Some((origin, _metadata)) = &owned_origin {
+                let cwd = stage.descriptor_path().map_err(|error| format!("cannot verify held Git stage: {error}"))?;
+                let path = origin.descriptor_path().map_err(|error| format!("cannot verify held local origin: {error}"))?;
+                let tip = checked_output(
+                    git_command(&git.directory, &stage, None)?.current_dir(cwd)
+                        .args(["ls-remote", "--exit-code", "--"]).arg(path).arg("HEAD"),
+                    "read held origin HEAD",
+                )?;
+                let text = std::str::from_utf8(&tip.stdout).map_err(|_| "Git HEAD response is not UTF-8")?;
+                let mut rows = text.lines();
+                let (oid, name) = rows.next().and_then(|row| row.split_once('\t'))
+                    .ok_or("Git did not report a selected HEAD")?;
+                if name != "HEAD" || rows.next().is_some() {
+                    return Err("Git HEAD response did not select exactly one revision".into());
+                }
+                let revision = GitOid::from_rev_parse(format!("{oid}\n").as_bytes())?;
+                fetch_windows_local(&git.directory, &stage, &unused_repository, origin, &revision, history)?;
+                revision
+            } else {
+                clone()?
+            };
+            #[cfg(not(windows))]
+            let revision = clone()?;
             let resolved = (unused_repository, revision);
             self.exact.insert((source.origin.clone(), resolved.1.clone()), resolved.0.clone());
             self.tips.insert(source.origin.clone(), resolved.clone());
@@ -1247,6 +1280,15 @@ pub(super) fn git_command(project: &GitDirectory, stage: &GitDirectory, reposito
         command.env_remove(key);
     }
     if let Some(repository) = repository {
+        // Git for Windows' index-pack limits an explicit GIT_DIR even
+        // with longpaths enabled. Anchor cwd first, then keep GIT_DIR relative.
+        #[cfg(windows)]
+        if stage.is_detached_windows() {
+            command.current_dir(held_bare_receiver(stage, repository)?).args(["--git-dir", "."]);
+        } else {
+            command.arg("--git-dir").arg(repository);
+        }
+        #[cfg(not(windows))]
         command.arg("--git-dir").arg(repository);
     }
     #[cfg(windows)]
@@ -1293,6 +1335,40 @@ fn read_oid(project: &GitDirectory, stage: &GitDirectory, repository: &Path, ref
     )?;
     GitOid::from_rev_parse(&output.stdout)
 }
+
+#[cfg(windows)]
+fn held_bare_receiver(stage: &GitDirectory, repository: &Path) -> Result<PathBuf, String> {
+    let root = stage.descriptor_path().map_err(|error| error.to_string())?;
+    let relative = repository.strip_prefix(&root)
+        .map_err(|_| "temporary Git repository must stay inside its held Windows stage")?;
+    let dir = stage.directory(relative)?.ok_or("temporary Git repository disappeared")?;
+    dir.descriptor_path().map_err(|error| format!("cannot verify held bare receiver: {error}"))
+}
+
+#[cfg(windows)]
+fn fetch_windows_local(
+    project: &GitDirectory, stage: &GitDirectory, repository: &Path,
+    origin: &GitDirectory, revision: &GitOid, history: bool,
+) -> Result<(), String> {
+    let object_format = if revision.as_str().len() == 64 { "--object-format=sha256" } else { "--object-format=sha1" };
+    fs::create_dir(repository).map_err(|error| format!("cannot create held bare repository: {error}"))?;
+    let cwd = held_bare_receiver(stage, repository)?;
+    checked_output(
+        git_command(project, stage, None)?.current_dir(cwd)
+            .args(["init", "--quiet", "--bare", "--template=", object_format, "."]),
+        "init",
+    )?;
+    let source = origin.descriptor_path().map_err(|error| format!("cannot verify held local origin: {error}"))?;
+    let mut command = git_command(project, stage, Some(repository))?;
+    command.args(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules"]);
+    if !history { command.arg("--depth=1"); }
+    checked_output(command.arg("--").arg(source).arg(revision.as_str()), "fetch")?;
+    if read_oid(project, stage, repository, "FETCH_HEAD^{commit}")? != *revision {
+        return Err(format!("fetch did not provide the pinned commit {}", revision.as_str()));
+    }
+    Ok(())
+}
+
 
 fn fetch_exact(
     project: &GitDirectory,
@@ -1368,7 +1444,7 @@ fn validate_windows_blob_path(path: &Path) -> Result<(), String> {
         let stem = name.split('.').next().unwrap_or("").trim_end_matches(' ').to_ascii_uppercase();
         let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
             || ["COM", "LPT"].iter().any(|prefix| stem.strip_prefix(prefix)
-                .is_some_and(|suffix| matches!(suffix, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "Ôö¼Ôòú" | "Ôö¼Ôûô" | "Ôö¼Ôöé")));
+                .is_some_and(|suffix| matches!(suffix, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")));
         if reserved || name.ends_with(['.', ' ']) || name.encode_utf16().count() > 255
             || name.chars().any(|c| c < ' ' || matches!(c, ':' | '/' | '\\' | '<' | '>' | '"' | '|' | '?' | '*')) {
             return Err(format!("invalid Windows Git file component {name:?}"));
