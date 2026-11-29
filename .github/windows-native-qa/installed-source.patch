@@ -1,0 +1,1625 @@
+diff --git a/crates/wosy-cli/Cargo.toml b/crates/wosy-cli/Cargo.toml
+index 2ca8e4f6bc9ff7c7ebad8dbfc5fe674256f0138d..623f67656c0400a5e59b8b5b113c65f97109bb10 100644
+--- a/crates/wosy-cli/Cargo.toml
++++ b/crates/wosy-cli/Cargo.toml
+@@ -5,6 +5,7 @@ edition.workspace = true
+ license.workspace = true
+ 
+ [features]
++private-windows-reviewed-https = ["wosy-project/private-windows-reviewed-https"]
+ # The standard CLI exposes `check`. The opt-out keeps a build-only developer configuration.
+ default = ["internal-checker"]
+ internal-checker = ["wosy-compiler/internal-checker", "wosy-project/internal-checker", "dep:rustix", "dep:libc", "dep:toml_edit"]
+diff --git a/crates/wosy-project/Cargo.toml b/crates/wosy-project/Cargo.toml
+index e9303dfc2fae348d040f02754ec684a9dd7b8545..730c0f7a4d35a59ae2315dc9642a6c3b4f50fe8d 100644
+--- a/crates/wosy-project/Cargo.toml
++++ b/crates/wosy-project/Cargo.toml
+@@ -5,6 +5,7 @@ edition.workspace = true
+ license.workspace = true
+ 
+ [features]
++private-windows-reviewed-https = []
+ internal-checker = []
+ 
+ [dependencies]
+diff --git a/crates/wosy-project/src/packages/anchored.rs b/crates/wosy-project/src/packages/anchored.rs
+index 212e6fbdb1ec820c7df21f4807a41d2e92415a04..ef61cd4d5251e52d6fc928c924a54bd7d7d8d620 100644
+--- a/crates/wosy-project/src/packages/anchored.rs
++++ b/crates/wosy-project/src/packages/anchored.rs
+@@ -81,6 +81,18 @@ impl GitDirectory {
+         windows_backend::PrivateStage::reopen(&self.file, label.as_os_str(), expected)?.remove_tree()
+     }
+ 
++    #[cfg(windows)]
++    pub(super) fn dispose_unpublished_windows_generation(&self, label: &Path, expected: &[u8],
++        acl: &super::init::windows::InitSecurity) -> io::Result<()> {
++        if !self.detached_windows {
++            return Err(io::Error::other("native unpublished generation disposal requires a held Windows root"));
++        }
++        one_component(label)?;
++        let held = windows_backend::PrivateStage::reopen(&self.file, label.as_os_str(), expected)?;
++        acl.require_same(&super::init::windows::InitSecurity::read(held.file())?)?;
++        held.remove_tree()
++    }
++
+     pub(super) fn identity(&self) -> &[u8] {
+         &self.identity
+     }
+diff --git a/crates/wosy-project/src/packages/git_sync.rs b/crates/wosy-project/src/packages/git_sync.rs
+index 11ec534daad819d59da1482defc1b5fde533b75d..0d31a7196309c65ae64ed666921d06f25cf452ee 100644
+--- a/crates/wosy-project/src/packages/git_sync.rs
++++ b/crates/wosy-project/src/packages/git_sync.rs
+@@ -347,13 +347,21 @@ impl Staging {
+         source: &GitSource,
+         revision: &GitOid,
+     ) -> Result<PristinePackage, String> {
+-        #[cfg(windows)]
++        #[cfg(all(windows, feature = "private-windows-reviewed-https"))]
++        let reviewed_https = is_reviewed_windows_https(git, source);
++        #[cfg(all(windows, feature = "private-windows-reviewed-https"))]
++        let owned_origin = if reviewed_https { None } else { hold_private_origin(git, source)? };
++        #[cfg(all(windows, not(feature = "private-windows-reviewed-https")))]
+         let owned_origin = hold_private_origin(git, source)?;
+         let (checkout, unused_repository, stage) = {
+             let staging = self.workspace(git)?;
+             let (checkout, repository) = staging.git_paths(slot)?;
+             (checkout, repository, staging.handle.clone())
+         };
++        #[cfg(all(windows, feature = "private-windows-reviewed-https"))]
++        if reviewed_https && revision.as_str() != WINDOWS_HTTPS_PIN {
++            return Err("private Windows HTTPS accepts only the reviewed exact commit".into());
++        }
+         let key = (source.origin.clone(), revision.clone());
+         let repository = if let Some(repository) = self.exact.get(&key) {
+             repository.clone()
+@@ -362,6 +370,15 @@ impl Staging {
+             if let Some((origin, _metadata)) = &owned_origin {
+                 fetch_windows_local(&git.directory, &stage, &unused_repository, origin, revision, false)?;
+             } else {
++                #[cfg(feature = "private-windows-reviewed-https")]
++                if reviewed_https {
++                    fetch_windows_reviewed_https(git, &stage, &unused_repository, revision)?;
++                }
++                #[cfg(feature = "private-windows-reviewed-https")]
++                if !reviewed_https {
++                    fetch_exact(&git.directory, &stage, &unused_repository, source, revision)?;
++                }
++                #[cfg(not(feature = "private-windows-reviewed-https"))]
+                 fetch_exact(&git.directory, &stage, &unused_repository, source, revision)?;
+             }
+             #[cfg(not(windows))]
+@@ -406,6 +423,13 @@ impl Staging {
+         source: &GitSource,
+         history: bool,
+     ) -> Result<(PristinePackage, GitOid), String> {
++        #[cfg(all(windows, feature = "private-windows-reviewed-https"))]
++        if is_reviewed_windows_https(git, source) {
++            if history { return Err("private Windows HTTPS does not qualify advancing the reviewed pin".into()); }
++            let revision = GitOid::from_rev_parse(format!("{WINDOWS_HTTPS_PIN}\n").as_bytes())?;
++            let pristine = self.fetch(git, slot, source, &revision)?;
++            return Ok((pristine, revision));
++        }
+         #[cfg(windows)]
+         let owned_origin = hold_private_origin(git, source)?;
+         let (checkout, unused_repository, stage) = {
+@@ -1370,6 +1394,70 @@ fn fetch_windows_local(
+ }
+ 
+ 
++#[cfg(all(windows, feature = "private-windows-reviewed-https"))]
++const WINDOWS_HTTPS_ORIGIN: &str = "https://github.com/wosyai/lang.git";
++#[cfg(all(windows, feature = "private-windows-reviewed-https"))]
++const WINDOWS_HTTPS_PIN: &str = "4fb804b663eb11ce73591bc39113979f10db13d0";
++
++#[cfg(all(windows, feature = "private-windows-reviewed-https"))]
++fn is_reviewed_windows_https(git: &GitProject, source: &GitSource) -> bool {
++    git.directory.is_detached_windows()
++        && source.origin == WINDOWS_HTTPS_ORIGIN
++        && source.package_path == "stdlib"
++}
++
++#[cfg(all(windows, feature = "private-windows-reviewed-https"))]
++fn fetch_windows_reviewed_https(
++    git: &GitProject, stage: &GitDirectory, repository: &Path, revision: &GitOid,
++) -> Result<(), String> {
++    if revision.as_str() != WINDOWS_HTTPS_PIN {
++        return Err("private Windows HTTPS accepts only the reviewed exact commit".into());
++    }
++    if std::env::var_os("GIT_ALLOW_PROTOCOL").is_some_and(|allowed|
++        !allowed.to_str().is_some_and(|list| list.split(':').any(|name| name == "https")))
++    {
++        return Err("private Windows HTTPS is excluded by GIT_ALLOW_PROTOCOL".into());
++    }
++    fs::create_dir(repository).map_err(|error| format!("cannot create held bare repository: {error}"))?;
++    let cwd = held_bare_receiver(stage, repository)?;
++    checked_output(
++        git_command(&git.directory, stage, None)?.current_dir(cwd)
++            .args(["init", "--quiet", "--bare", "--template=", "--object-format=sha1", "."]),
++        "init private HTTPS receiver",
++    )?;
++    let home = stage.descriptor_path().map_err(|error| format!("cannot open held HTTPS home: {error}"))?;
++    let mut command = git_command(&git.directory, stage, Some(repository))?;
++    // The inherited Windows command is already config-isolated and relative to
++    // the verified bare receiver. Only this exact fetch opens HTTPS.
++    command.env("GIT_ALLOW_PROTOCOL", "https")
++        .env("HOME", &home).env("USERPROFILE", &home).env("XDG_CONFIG_HOME", &home)
++        .env("GCM_INTERACTIVE", "never");
++    for key in [
++        "GIT_ASKPASS", "SSH_ASKPASS", "GIT_SSL_NO_VERIFY", "GIT_SSL_CAINFO",
++        "GIT_SSL_CAPATH", "GIT_SSL_CERT", "GIT_SSL_KEY", "GIT_SSL_CERT_PASSWORD_PROTECTED",
++        "GIT_SSL_VERSION", "GIT_SSL_CIPHER_LIST", "CURL_CA_BUNDLE", "SSL_CERT_FILE",
++        "SSL_CERT_DIR", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "NETRC",
++        "GIT_TRACE", "GIT_TRACE_CURL", "GIT_CURL_VERBOSE", "SSLKEYLOGFILE",
++        "GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE2_PERF",
++    ] {
++        command.env_remove(key);
++    }
++    // Global options must precede the fetch subcommand, even after --git-dir.
++    checked_output(command.args([
++        "-c", "protocol.allow=never", "-c", "protocol.https.allow=always",
++        "-c", "http.sslVerify=true", "-c", "http.schannelCheckRevoke=true",
++        "-c", "http.followRedirects=false", "-c", "http.proxy=",
++        "-c", "http.extraHeader=", "-c", "http.emptyAuth=false",
++        "-c", "http.delegation=none", "-c", "credential.helper=", "-c", "core.askPass=",
++        "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--depth=1", "--",
++        WINDOWS_HTTPS_ORIGIN, WINDOWS_HTTPS_PIN,
++    ]), "fetch private reviewed HTTPS pin")?;
++    if read_oid(&git.directory, stage, repository, "FETCH_HEAD^{commit}")? != *revision {
++        return Err("private Windows HTTPS returned a different commit".into());
++    }
++    Ok(())
++}
++
+ fn fetch_exact(
+     project: &GitDirectory,
+     stage: &GitDirectory,
+@@ -1444,7 +1532,7 @@ fn validate_windows_blob_path(path: &Path) -> Result<(), String> {
+         let stem = name.split('.').next().unwrap_or("").trim_end_matches(' ').to_ascii_uppercase();
+         let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+             || ["COM", "LPT"].iter().any(|prefix| stem.strip_prefix(prefix)
+-                .is_some_and(|suffix| matches!(suffix, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")));
++                .is_some_and(|suffix| matches!(suffix, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "┬╣" | "┬▓" | "┬│")));
+         if reserved || name.ends_with(['.', ' ']) || name.encode_utf16().count() > 255
+             || name.chars().any(|c| c < ' ' || matches!(c, ':' | '/' | '\\' | '<' | '>' | '"' | '|' | '?' | '*')) {
+             return Err(format!("invalid Windows Git file component {name:?}"));
+diff --git a/crates/wosy-project/src/packages/init.rs b/crates/wosy-project/src/packages/init.rs
+index 2528948cfa0de65657735a7572e11700ea19e72f..7fa98064cf6ae54043c6ab461db55f5338f8b2ef 100644
+--- a/crates/wosy-project/src/packages/init.rs
++++ b/crates/wosy-project/src/packages/init.rs
+@@ -2,7 +2,7 @@ use std::path::Path;
+ 
+ #[cfg(windows)]
+ #[path = "init_windows.rs"]
+-mod windows;
++pub(super) mod windows;
+ 
+ #[cfg(any(windows, target_os = "macos"))]
+ use super::valid_package_name;
+diff --git a/crates/wosy-project/src/packages/init_windows.rs b/crates/wosy-project/src/packages/init_windows.rs
+index ff687228efdce3900839944a05e6ac5b0124cfde..9a15e0cefdb41248ec66e591afa63cf3909ca80d 100644
+--- a/crates/wosy-project/src/packages/init_windows.rs
++++ b/crates/wosy-project/src/packages/init_windows.rs
+@@ -1,7 +1,8 @@
+ use super::{ROOT_ENTRIES, ScaffoldHost, scaffold_files, valid_package_name};
+ use crate::packages::{
+     GitDirectory, snapshot::windows::identity,
+-    windows_fs::{child, open_root_with_access, remove_owned, rename_owned_no_replace, security},
++    windows_fs::{OwnedDescriptor, child, child_with_security, open_root_with_access, remove_owned,
++        rename_owned_no_replace, security},
+ };
+ use std::{fs::File, io::{self, Read, Write}, path::Path};
+ use windows_sys::{
+@@ -9,10 +10,129 @@ use windows_sys::{
+     Win32::{
+         Foundation::{GENERIC_READ, GENERIC_WRITE},
+         Storage::FileSystem::{DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_LIST_DIRECTORY,
+-            FILE_READ_ATTRIBUTES, FILE_SHARE_READ},
++            FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, READ_CONTROL},
+     },
+ };
+ 
++// On Windows Server 2022 and earlier the legacy kernel rename reopens its
++// destination with read/write sharing only (MS-FSA product note 185). Keep an
++// anchored, non-replaceable working directory handle, but do not ask for
++// DELETE on it until all renames are over.
++// Compare security state, not the layout of a self-relative descriptor
++// returned by GetSecurityInfo. Offset fields and bytes outside declared
++// SID/ACE records are serialization, not access-control entries.
++#[derive(Debug, PartialEq, Eq)]
++pub(in crate::packages) struct InitSecurity {
++    revision: u8,
++    resource_manager: u8,
++    control: u16,
++    owner: Vec<u8>,
++    group: Vec<u8>,
++    dacl: Option<(u8, Vec<Vec<u8>>)>,
++}
++
++impl InitSecurity {
++    pub(in crate::packages) fn read(file: &File) -> io::Result<Self> { Self::parse(&security(file)?) }
++
++    fn parse(bytes: &[u8]) -> io::Result<Self> {
++        fn invalid() -> io::Error { io::Error::new(io::ErrorKind::InvalidData, "invalid self-relative init security descriptor") }
++        fn le16(bytes: &[u8], at: usize) -> io::Result<u16> {
++            Ok(u16::from_le_bytes(bytes.get(at..at + 2).ok_or_else(invalid)?.try_into().unwrap()))
++        }
++        fn offset(bytes: &[u8], at: usize) -> io::Result<usize> {
++            let value = u32::from_le_bytes(bytes.get(at..at + 4).ok_or_else(invalid)?.try_into().unwrap()) as usize;
++            if value != 0 && (value < 20 || value % 4 != 0 || value >= bytes.len()) { return Err(invalid()); }
++            Ok(value)
++        }
++        fn sid(bytes: &[u8], at: usize) -> io::Result<Vec<u8>> {
++            if at == 0 { return Ok(Vec::new()); }
++            let tail = bytes.get(at..).ok_or_else(invalid)?;
++            if tail.first() != Some(&1) { return Err(invalid()); }
++            let count = *tail.get(1).ok_or_else(invalid)? as usize;
++            if count > 15 { return Err(invalid()); }
++            Ok(tail.get(..8 + count * 4).ok_or_else(invalid)?.to_vec())
++        }
++
++        let header = bytes.get(..20).ok_or_else(invalid)?;
++        let control = le16(header, 2)?;
++        // This query never requests SACLs. Unexpected SACL offsets fail closed.
++        if header[0] != 1 || control & 0x8000 == 0 || offset(bytes, 12)? != 0 { return Err(invalid()); }
++        let dacl_offset = offset(bytes, 16)?;
++        let dacl = if dacl_offset == 0 {
++            // DACL absent and a present-but-null DACL are distinct in control.
++            None
++        } else {
++            if control & 4 == 0 { return Err(invalid()); }
++            let tail = bytes.get(dacl_offset..).ok_or_else(invalid)?;
++            let acl = tail.get(..le16(tail, 2)? as usize).ok_or_else(invalid)?;
++            if acl.len() < 8 || !matches!(acl[0], 2 | 4) { return Err(invalid()); }
++            let count = le16(acl, 4)? as usize;
++            if count > (acl.len() - 8) / 4 { return Err(invalid()); }
++            let mut at = 8;
++            let mut aces = Vec::with_capacity(count);
++            for _ in 0..count {
++                let size = le16(acl, at + 2)? as usize;
++                if size < 4 || size % 4 != 0 { return Err(invalid()); }
++                aces.push(acl.get(at..at + size).ok_or_else(invalid)?.to_vec());
++                at += size;
++            }
++            Some((acl[0], aces))
++        };
++        Ok(Self { revision: header[0], resource_manager: header[1], control,
++            owner: sid(bytes, offset(bytes, 4)?)?,
++            group: sid(bytes, offset(bytes, 8)?)?, dacl })
++    }
++
++    pub(in crate::packages) fn require_same(&self, other: &Self) -> io::Result<()> {
++        if self == other { return Ok(()); }
++        let summary = |value: &Self| value.dacl.as_ref().map(|(revision, aces)| (*revision, aces.len()));
++        Err(io::Error::other(format!(
++            "init ACL changed: descriptor revision {}->{}, rm equal {}, control {:#06x}->{:#06x}, owner equal {}, group equal {}, DACL {:?}->{:?}, ordered ACEs equal {}",
++            self.revision, other.revision, self.resource_manager == other.resource_manager,
++            self.control, other.control, self.owner == other.owner, self.group == other.group,
++            summary(self), summary(other), self.dacl == other.dacl)))
++    }
++}
++
++struct InitStage {
++    guard: File,
++    identity: Vec<u8>,
++    acl: InitSecurity,
++}
++
++impl InitStage {
++    const SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
++
++    fn create(root: &File, label: &str) -> io::Result<Self> {
++        let descriptor = OwnedDescriptor::from_sddl("D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)")?;
++        let guard = child_with_security(root, label, GENERIC_READ | READ_CONTROL | FILE_TRAVERSE
++            | FILE_ADD_SUBDIRECTORY | FILE_ADD_FILE | FILE_READ_ATTRIBUTES,
++            Self::SHARE, FILE_CREATE, FILE_DIRECTORY_FILE, Some(&descriptor))?;
++        Ok(Self { identity: Self::directory_id(&guard)?, acl: InitSecurity::read(&guard)?, guard })
++    }
++
++    fn directory_id(file: &File) -> io::Result<Vec<u8>> {
++        GitDirectory::new_detached_windows(file.try_clone()?)
++            .map(|directory| directory.identity().to_vec()).map_err(io::Error::other)
++    }
++
++    fn file(&self) -> &File { &self.guard }
++
++    fn remove_empty(self, root: &File, label: &str) -> io::Result<()> {
++        let Self { guard, identity, acl } = self;
++        // DELETE cannot coexist with the no-share-delete working handle.
++        // Reopen relative to the held project; never delete a replacement.
++        drop(guard);
++        let cleanup = child(root, label, GENERIC_READ | READ_CONTROL | DELETE,
++            0, FILE_OPEN, FILE_DIRECTORY_FILE)?;
++        if Self::directory_id(&cleanup)? != identity {
++            return Err(io::Error::other("init stage identity or ACL changed; preserved"));
++        }
++        acl.require_same(&InitSecurity::read(&cleanup)?)?;
++        remove_owned(&cleanup) // empty-only, evaluated by the OS
++    }
++}
++
+ struct Entry {
+     name: &'static str,
+     handle: File,
+@@ -38,11 +158,12 @@ impl Entry {
+         let file = child(root, &scratch, access, 0, FILE_CREATE, kind)
+             .map_err(|error| format!("cannot create inherited {name}: {error}"))?;
+         let stage_empty = || -> io::Result<()> {
+-            let inherited = security(&file)?;
+-            rename_owned_no_replace(&file, stage, name)?;
+-            if security(&file)? != inherited {
+-                return Err(io::Error::other("staged entry did not retain the destination ACL"));
+-            }
++            let step = |label, error| io::Error::other(format!("{label}: {error}"));
++            let inherited = InitSecurity::read(&file).map_err(|error| step("ACL before rename", error))?;
++            rename_owned_no_replace(&file, stage, name)
++                .map_err(|error| step("handle-relative no-replace rename", error))?;
++            let observed = InitSecurity::read(&file).map_err(|error| step("ACL after rename", error))?;
++            inherited.require_same(&observed).map_err(|error| step("stage inheritance check", error))?;
+             Ok(())
+         };
+         if let Err(cause) = stage_empty() {
+@@ -94,7 +215,10 @@ pub(super) fn init_windows(root: &Path) -> Result<(), String> {
+ 
+     let name = root.file_name().and_then(|name| name.to_str()).filter(|name| valid_package_name(name))
+         .ok_or("init needs a snake_case project directory name starting with a letter")?;
+-    let held = open_root_with_access(root, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY)
++    let qualified = option_env!("WOSY_PRIVATE_WINDOWS_INIT_ROOT")
++        .map(Path::new).is_some_and(|allowed| allowed.is_absolute() && root == allowed);
++    let access = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY;
++    let held = open_root_with_access(root, access | if qualified { READ_CONTROL } else { 0 })
+         .map_err(|error| format!("cannot access project directory: {error}"))?;
+     for &entry in ROOT_ENTRIES {
+         match child(&held, entry, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_OPEN, 0) {
+@@ -103,15 +227,25 @@ pub(super) fn init_windows(root: &Path) -> Result<(), String> {
+             Err(error) => return Err(format!("cannot inspect {entry}: {error}")),
+         }
+     }
+-    let project_root = held.try_clone().map_err(|error| error.to_string())?;
+-    let project = GitDirectory::new_detached_windows(held)?;
++    if qualified { return init_windows_qualified(&held, name); }
++    let project_root = held;
+     let label = format!(".wosy-init-{}", uuid::Uuid::now_v7());
+-    let stage = project.detached_private_stage(Path::new(&label)).map_err(|error| error.to_string())?;
++    let stage = InitStage::create(&project_root, &label)
++        .map_err(|error| format!("cannot create protected init stage {label}: {error}"))?;
+     // A stage that contains an unexpected entry is never removed recursively.
+     let entries = write_scaffold(&project_root, stage.file(), name)
+         .map_err(|error| format!("cannot stage project: {error}; recovery under {label}"))?;
++    publish_scaffold(&project_root, &stage, &label, &entries, |_| {})?;
++    drop(entries);
++    stage.remove_empty(&project_root, &label)
++        .map_err(|error| format!("project initialized; cannot remove empty stage {label}: {error}"))
++}
++
++fn publish_scaffold(project_root: &File, stage: &InitStage, label: &str, entries: &[Entry],
++    mut before: impl FnMut(&str)) -> Result<(), String> {
+     for (index, entry) in entries.iter().enumerate() {
+-        if let Err(cause) = rename_owned_no_replace(&entry.handle, &project_root, entry.name) {
++        before(entry.name);
++        if let Err(cause) = rename_owned_no_replace(&entry.handle, project_root, entry.name) {
+             // The exact file/directory handles deny replacement and writes to
+             // their entries. Never recursively remove formerly live data.
+             let mut notes = Vec::new();
+@@ -121,7 +255,7 @@ pub(super) fn init_windows(root: &Path) -> Result<(), String> {
+                 } else if let Err(error) = rename_owned_no_replace(&prior.handle, stage.file(), prior.name) {
+                     notes.push(format!("{} was not moved: {error}", prior.name));
+                 } else if !prior.still_owned().unwrap_or(false) {
+-                    match rename_owned_no_replace(&prior.handle, &project_root, prior.name) {
++                    match rename_owned_no_replace(&prior.handle, project_root, prior.name) {
+                         Ok(()) => notes.push(format!("{} changed; restored in place", prior.name)),
+                         Err(error) => notes.push(format!("{} could not be restored: {error}", prior.name)),
+                     }
+@@ -131,8 +265,7 @@ pub(super) fn init_windows(root: &Path) -> Result<(), String> {
+                 entry.name, notes.into_iter().map(|note| format!("; {note}")).collect::<String>()));
+         }
+     }
+-    drop(entries);
+-    stage.remove_empty().map_err(|error| format!("project initialized; cannot remove empty stage {label}: {error}"))
++    Ok(())
+ }
+ 
+ fn write_scaffold(root: &File, stage: &File, name: &str) -> Result<Vec<Entry>, String> {
+@@ -154,3 +287,1047 @@ fn write_scaffold(root: &File, stage: &File, name: &str) -> Result<Vec<Entry>, S
+     }
+     Ok(entries)
+ }
++
++// Narrow private factory seam: native placement/rollback is qualified
++// separately. This exercises the complete stock write-authorization barrier
++// over real, independently received empty final handles.
++struct ScaffoldPlan(Vec<(&'static str, String)>);
++
++impl ScaffoldPlan {
++    fn memory_only(name: &str) -> Self {
++        let mut files = scaffold_files(name, ScaffoldHost::Windows);
++        let manifest = files.iter().position(|(path, _)| *path == "wosy.toml").unwrap();
++        let manifest = files.remove(manifest);
++        files.push(manifest);
++        Self(files)
++    }
++}
++
++struct EmptyFinal {
++    path: &'static str,
++    handle: File,
++    identity: (u64, [u8; 16]),
++    natural: InitSecurity,
++}
++
++struct AuthorizedEmpty<'a> {
++    plan: &'a ScaffoldPlan,
++    files: &'a mut [EmptyFinal],
++}
++
++impl<'a> AuthorizedEmpty<'a> {
++    fn authorize(plan: &'a ScaffoldPlan, files: &'a mut [EmptyFinal],
++        dirs: &[(&File, InitSecurity, (u64, [u8; 16]))]) -> io::Result<Self> {
++        if dirs.len() != 3 { return Err(io::Error::other("incomplete directory receipts")); }
++        for (handle, policy, expected_id) in dirs {
++            if identity(handle)? != *expected_id { return Err(io::Error::other("final directory identity changed")); }
++            policy.require_same(&InitSecurity::read(handle)?)?;
++        }
++        if plan.0.len() != files.len() { return Err(io::Error::other("incomplete final receipts")); }
++        for ((path, _), target) in plan.0.iter().zip(files.iter()) {
++            if *path != target.path || target.identity != identity(&target.handle)?
++                || target.handle.metadata()?.len() != 0 {
++                return Err(io::Error::other(format!("empty final identity/extent mismatch at {path}")));
++            }
++            target.natural.require_same(&InitSecurity::read(&target.handle)?)?;
++        }
++        Ok(Self { plan, files })
++    }
++
++    fn write_all_then_manifest(self) -> io::Result<()> { self.write_until(|_| true) }
++
++    fn write_until(self, mut allow: impl FnMut(usize) -> bool) -> io::Result<()> {
++        use std::io::{Seek, SeekFrom};
++        // The constructor is the only gate and no bytes are exposed to
++        // this routine until every target has been checked.
++        for (index, ((path, contents), target)) in self.plan.0.iter().zip(self.files.iter_mut()).enumerate() {
++            if !allow(index) { return Err(io::Error::other("fixture stopped before next write")); }
++            target.handle.write_all(contents.as_bytes())?;
++            target.handle.sync_all()?;
++            target.handle.seek(SeekFrom::Start(0))?;
++            let mut observed = Vec::new();
++            (&target.handle).take(contents.len() as u64 + 1).read_to_end(&mut observed)?;
++            if observed != contents.as_bytes() || identity(&target.handle)? != target.identity {
++                return Err(io::Error::other(format!("held output differs at {path}")));
++            }
++            target.natural.require_same(&InitSecurity::read(&target.handle)?)?;
++        }
++        Ok(())
++    }
++}
++
++// Compile-time private qualifier; a normal build never chooses this route.
++fn init_windows_qualified(root: &File, name: &str) -> Result<(), String> {
++    use std::collections::BTreeMap;
++    let plan = ScaffoldPlan::memory_only(name);
++    let label = format!(".wosy-init-{}", uuid::Uuid::now_v7());
++    let stage = InitStage::create(root, &label)
++        .map_err(|error| format!("cannot create protected recovery stage: {error}"))?;
++    let mut dirs = BTreeMap::new();
++    let mut files = Vec::new();
++    let mut control_names = Vec::new();
++    let phase = (|| -> io::Result<()> {
++        let root_policy = InitSecurity::read(root)?;
++        let root_id = identity(root)?;
++        // Reference objects are independently inherited under the same parent.
++        // They contain no payload and are removed only by their exact handles.
++        let reference_name = format!(".wosy-init-control-{}", uuid::Uuid::now_v7());
++        let reference = child(root, &reference_name, GENERIC_READ | GENERIC_WRITE | DELETE,
++            0, FILE_CREATE, FILE_DIRECTORY_FILE)?;
++        control_names.push(reference_name);
++        let reference_parent_policy = InitSecurity::read(&reference)?;
++        for directory in ["src", "scripts"] {
++            let final_dir = child(root, directory, GENERIC_READ | GENERIC_WRITE | DELETE,
++                0, FILE_CREATE, FILE_DIRECTORY_FILE)?;
++            // Retain custody immediately, even when the following receipt check fails.
++            dirs.insert(directory, final_dir);
++            let final_dir = &dirs[directory];
++            reference_parent_policy.require_same(&InitSecurity::read(final_dir)?)?;
++        }
++        let mut dir_receipts = vec![(root, root_policy, root_id)];
++        for dir in dirs.values() {
++            dir_receipts.push((dir, InitSecurity::read(&reference)?, identity(dir)?));
++        }
++        for (path, _) in &plan.0 {
++            let (parent, leaf) = match path.split_once('/') {
++                Some((dir, leaf)) => (&dirs[dir], leaf),
++                None => (root, *path),
++            };
++            let control_parent = if path.contains('/') { &reference } else { root };
++            let control_name = format!(".wosy-init-control-{}", uuid::Uuid::now_v7());
++            let control = child(control_parent, &control_name, GENERIC_READ | DELETE,
++                0, FILE_CREATE, FILE_NON_DIRECTORY_FILE)?;
++            let policy = InitSecurity::read(&control);
++            remove_owned(&control)?;
++            drop(control);
++            let policy = policy?;
++            let handle = child(parent, leaf, GENERIC_READ | GENERIC_WRITE | DELETE,
++                0, FILE_CREATE, FILE_NON_DIRECTORY_FILE)?;
++            let id = match identity(&handle) {
++                Ok(id) => id,
++                Err(error) => {
++                    // Still held, still empty, and never write-authorized.
++                    remove_owned(&handle)?;
++                    return Err(error);
++                }
++            };
++            files.push(EmptyFinal { path, handle, identity: id, natural: policy });
++        }
++        remove_owned(&reference)?;
++        drop(reference);
++        control_names.clear();
++        AuthorizedEmpty::authorize(&plan, &mut files, &dir_receipts)?.write_all_then_manifest()
++    })();
++    if let Err(error) = phase {
++        let mut notes = Vec::new();
++        // Withdraw the exact held manifest before dropping any project file guard,
++        // even if the failure occurred during a partial manifest write or flush.
++        for entry in files.iter().rev().filter(|entry| !entry.path.contains('/')) {
++            let result = if identity(&entry.handle).ok() == Some(entry.identity) {
++                rename_owned_no_replace(&entry.handle, stage.file(), entry.path)
++            } else {
++                Err(io::Error::other("held output identity could not be confirmed"))
++            };
++            if let Err(cause) = result { notes.push(format!("{} retained in place: {cause}", entry.path)); }
++        }
++        // Do not move or delete directories with potentially unrelated entries.
++        // Preserve any remaining files for explicit recovery rather than guessing.
++        drop(files);
++        drop(dirs);
++        if !control_names.is_empty() {
++            notes.push(format!("empty reference retained: {}", control_names.join(", ")));
++        }
++        return Err(format!("cannot initialize project: {error}; recovery under {label}{}",
++            notes.into_iter().map(|note| format!("; {note}")).collect::<String>()));
++    }
++    let manifest = files.pop().expect("qualified plan retains manifest last");
++    drop(files);
++    drop(dirs);
++    // Cleanup is still behind the exclusive manifest guard. On cleanup error the
++    // scaffold already verified byte-for-byte; report its committed status.
++    let cleanup = stage.remove_empty(root, &label);
++    drop(manifest);
++    cleanup.map_err(|error| format!("project initialized; cannot remove empty stage {label}: {error}"))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    const ACCESS: u32 = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY;
++
++    struct Scratch(std::path::PathBuf);
++    impl Scratch {
++        fn new() -> Self {
++            let root = std::env::temp_dir().join(format!("wosy_init_{}", uuid::Uuid::now_v7().simple()));
++            std::fs::create_dir(&root).unwrap();
++            Self(root)
++        }
++        fn path(&self) -> &Path { &self.0 }
++    }
++    impl Drop for Scratch {
++        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
++    }
++
++    #[test]
++    fn init_rolls_back_published_entries_after_late_incumbent_windows() {
++        let scratch = Scratch::new();
++        let held = open_root_with_access(scratch.path(), ACCESS).unwrap();
++        let stage = InitStage::create(&held, "owned_stage").unwrap();
++        let entries = write_scaffold(&held, stage.file(), "example").unwrap();
++        let error = publish_scaffold(&held, &stage, "owned_stage", &entries, |name| {
++            if name == "wosy.toml" {
++                std::fs::write(scratch.path().join(name), b"incumbent").unwrap();
++            }
++        }).unwrap_err();
++        assert!(error.contains("cannot publish wosy.toml"), "{error}");
++        assert_eq!(std::fs::read(scratch.path().join("wosy.toml")).unwrap(), b"incumbent");
++        assert!(ROOT_ENTRIES.iter().all(|name| scratch.path().join("owned_stage").join(name).exists()));
++        assert!(ROOT_ENTRIES[..ROOT_ENTRIES.len()-1].iter().all(|name| !scratch.path().join(name).exists()));
++    }
++
++    #[test]
++    fn init_security_compares_contract_not_descriptor_layout_windows() {
++        fn descriptor(sid_at: usize, acl_at: usize, slack: usize) -> Vec<u8> {
++            let mut bytes = vec![0; acl_at + 16 + slack];
++            bytes[0] = 1;
++            bytes[2..4].copy_from_slice(&0x8404u16.to_le_bytes());
++            bytes[4..8].copy_from_slice(&(sid_at as u32).to_le_bytes());
++            bytes[16..20].copy_from_slice(&(acl_at as u32).to_le_bytes());
++            bytes[sid_at] = 1;
++            bytes[sid_at + 7] = 5;
++            bytes[acl_at] = 2;
++            bytes[acl_at+2..acl_at+4].copy_from_slice(&((16+slack) as u16).to_le_bytes());
++            bytes[acl_at+4] = 1;
++            bytes[acl_at+10] = 8;
++            bytes[acl_at+12] = 0xef;
++            bytes
++        }
++        let baseline = InitSecurity::parse(&descriptor(20, 28, 0)).unwrap();
++        let mut moved = descriptor(24, 40, 8);
++        moved[60] = 0x5a; // unused ACL space
++        assert!(baseline.require_same(&InitSecurity::parse(&moved).unwrap()).is_ok());
++        moved[52] ^= 1; // declared ACE data
++        assert!(baseline.require_same(&InitSecurity::parse(&moved).unwrap()).is_err());
++        moved[52] ^= 1;
++        moved[3] ^= 0x10; // DACL protection control bit
++        assert!(baseline.require_same(&InitSecurity::parse(&moved).unwrap()).is_err());
++        moved[3] ^= 0x10;
++        moved[50] = 1; // invalid ACE byte extent
++        assert!(InitSecurity::parse(&moved).is_err());
++    }
++
++    // Qualification only: create empty objects, compare exact inherited policy
++    // at each held checkpoint, and never write any scaffold data or ACLs.
++    fn empty_acl_round_trip(kind: u32, description: &str) {
++        let scratch = Scratch::new();
++        let held = open_root_with_access(scratch.path(), ACCESS | READ_CONTROL).unwrap();
++        let actual_root = InitSecurity::read(&held).unwrap();
++        let stage = InitStage::create(&held, "roundtrip_stage").unwrap();
++        let actual_stage = InitSecurity::read(stage.file()).unwrap();
++        let fresh = |parent: &File, name| child(parent, name, GENERIC_READ | DELETE,
++            0, FILE_CREATE, kind).unwrap();
++        let staged_control = fresh(stage.file(), "private_control");
++        let expectation_inside = InitSecurity::read(&staged_control).unwrap();
++        let moving = fresh(&held, "roundtrip_input");
++        let original_id = identity(&moving).unwrap();
++        let original_acl = InitSecurity::read(&moving).unwrap();
++        let initial_control = fresh(&held, "initial_control");
++        original_acl.require_same(&InitSecurity::read(&initial_control).unwrap())
++            .unwrap_or_else(|e| panic!("{description} independent initial parent control: {e}"));
++
++        rename_owned_no_replace(&moving, stage.file(), "probe")
++            .unwrap_or_else(|e| panic!("{description} held inbound no-replace: {e}"));
++        assert_eq!(identity(&moving).unwrap(), original_id, "{description} inlet identity");
++        let observed_inside = InitSecurity::read(&moving).unwrap();
++        let describe = |phase, result: io::Result<()>| match result {
++            Ok(()) => println!("{description} {phase}: equivalent"),
++            Err(error) => println!("{description} {phase}: {error}"),
++        };
++        describe("private versus initial", original_acl.require_same(&observed_inside));
++        describe("private versus direct stage control", expectation_inside.require_same(&observed_inside));
++
++        rename_owned_no_replace(&moving, &held, "roundtrip_return")
++            .unwrap_or_else(|e| panic!("{description} held outbound no-replace: {e}"));
++        assert_eq!(identity(&moving).unwrap(), original_id, "{description} returned identity");
++        let returned_acl = InitSecurity::read(&moving).unwrap();
++        let direct_final = fresh(&held, "final_control");
++        let expected_final = InitSecurity::read(&direct_final).unwrap();
++        let compare_return = expected_final.require_same(&returned_acl);
++        describe("returned versus initial", original_acl.require_same(&returned_acl));
++        describe("returned versus direct final control", expected_final.require_same(&returned_acl));
++        actual_root.require_same(&InitSecurity::read(&held).unwrap()).unwrap();
++        actual_stage.require_same(&InitSecurity::read(stage.file()).unwrap()).unwrap();
++        original_acl.require_same(&expected_final).unwrap();
++
++        for file in [moving, direct_final, initial_control, staged_control] {
++            remove_owned(&file).unwrap();
++            drop(file);
++        }
++        stage.remove_empty(&held, "roundtrip_stage").unwrap();
++        compare_return.unwrap_or_else(|error| panic!("{description} does not recover direct inheritance: {error}"));
++    }
++
++    #[test]
++    fn init_empty_directory_inheritance_round_trip_windows() {
++        empty_acl_round_trip(FILE_DIRECTORY_FILE, "empty directory");
++    }
++
++    #[test]
++    fn init_empty_file_inheritance_round_trip_windows() {
++        empty_acl_round_trip(FILE_NON_DIRECTORY_FILE, "empty file");
++    }
++
++    // Test-only contract for the observed stage, independently of how Windows
++    // represented a freshly-created control. No descriptor is changed.
++    fn private_allow_principals(policy: &InitSecurity, expected_owner: &[u8], protected: bool)
++        -> io::Result<()> {
++        const OWNER_RIGHTS: &[u8] = &[1, 1, 0, 0, 0, 0, 0, 3, 4, 0, 0, 0];
++        const SYSTEM: &[u8] = &[1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
++        if expected_owner.is_empty() || policy.owner.as_slice() != expected_owner
++            || (protected && policy.control & 0x1000 == 0) {
++            return Err(io::Error::other("private ACL has wrong owner or lacks required DACL protection"));
++        }
++        let (_, aces) = policy.dacl.as_ref().ok_or_else(|| io::Error::other("private ACL has no concrete DACL"))?;
++        if aces.is_empty() { return Err(io::Error::other("private ACL has no verified owner/system entries")); }
++        for (index, ace) in aces.iter().enumerate() {
++            // Struct: ACE header + access mask + exact SID. Do not admit
++            // object/callback/conditional ACE kinds or other principals.
++            // An exact SID is still mandatory. Reading only the canonical
++            // prefix here is to diagnose failure, never to admit padding.
++            let tail = ace.get(8..).unwrap_or(&[]);
++            let sid_len = if tail.len() >= 8 && tail[0] == 1 && tail[1] <= 15 {
++                Some(8 + 4 * tail[1] as usize)
++            } else { None };
++            let sid = sid_len.and_then(|len| tail.get(..len));
++            let exact = sid_len == Some(tail.len());
++            if ace[0] != 0 || !exact || !sid.is_some_and(|sid|
++                sid == expected_owner || sid == OWNER_RIGHTS || sid == SYSTEM) {
++                let qualifier = match sid {
++                    None => "invalid-or-truncated",
++                    Some(sid) if sid == expected_owner => "object-owner",
++                    Some(sid) if sid == OWNER_RIGHTS => "owner-rights",
++                    Some(sid) if sid == SYSTEM => "local-system",
++                    Some(sid) if sid == policy.group.as_slice() => "object-group",
++                    Some(&[1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]) => "everyone",
++                    Some(&[1, 1, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0]) => "creator-owner",
++                    Some(&[1, 1, 0, 0, 0, 0, 0, 3, 1, 0, 0, 0]) => "creator-group",
++                    Some(&[1, 1, 0, 0, 0, 0, 0, 5, 11, 0, 0, 0]) => "authenticated-users",
++                    Some(&[1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 32, 2, 0, 0]) => "builtin-administrators",
++                    Some(&[1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 33, 2, 0, 0]) => "builtin-users",
++                    Some(_) => "other-concrete",
++                };
++                let mask = ace.get(4..8).map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()));
++                return Err(io::Error::other(format!(
++                    "private ACL unsupported ACE {index}: kind={} flags={:#04x} mask={mask:?} qualifier={qualifier} sid_len={sid_len:?} payload_len={} exact={exact}",
++                    ace[0], ace[1], tail.len())));
++            }
++        }
++        Ok(())
++    }
++
++    #[test]
++    fn init_empty_subtree_private_principals_and_final_inheritance_windows() {
++        let scratch = Scratch::new();
++        let held = open_root_with_access(scratch.path(), ACCESS | READ_CONTROL).unwrap();
++        let stage = InitStage::create(&held, "stage").unwrap();
++        let directory = |parent: &File, name| child(parent, name,
++            GENERIC_READ | DELETE | FILE_ADD_FILE, 0, FILE_CREATE, FILE_DIRECTORY_FILE).unwrap();
++        let fresh_file = |parent: &File| child(parent, "probe.w", GENERIC_READ | DELETE,
++            0, FILE_CREATE, FILE_NON_DIRECTORY_FILE).unwrap();
++        let reopen = |parent: &File| child(parent, "probe.w", GENERIC_READ | DELETE,
++            0, FILE_OPEN, FILE_NON_DIRECTORY_FILE).unwrap();
++        let root_acl = InitSecurity::read(&held).unwrap();
++        let private_stage_acl = InitSecurity::read(stage.file()).unwrap();
++
++        // Independent fresh root policy for both the directory and its child,
++        // and independent private policy for the same topology.
++        let root_control = directory(&held, "root_control");
++        let root_control_child = fresh_file(&root_control);
++        let private_control = directory(stage.file(), "private_control");
++        let private_control_child = fresh_file(&private_control);
++        let intended_dir = InitSecurity::read(&root_control).unwrap();
++        let intended_file = InitSecurity::read(&root_control_child).unwrap();
++        let private_dir = InitSecurity::read(&private_control).unwrap();
++        let private_file = InitSecurity::read(&private_control_child).unwrap();
++
++        let moving = directory(&held, "moving");
++        let before_id = identity(&moving).unwrap();
++        intended_dir.require_same(&InitSecurity::read(&moving).unwrap()).unwrap();
++        rename_owned_no_replace(&moving, stage.file(), "nested").unwrap();
++        assert_eq!(identity(&moving).unwrap(), before_id);
++        let observed_private_dir = InitSecurity::read(&moving).unwrap();
++        let empty_leaf = fresh_file(&moving);
++        let leaf_id = identity(&empty_leaf).unwrap();
++        let observed_private_file = InitSecurity::read(&empty_leaf).unwrap();
++        let stage_policy = private_allow_principals(&private_stage_acl, &intended_dir.owner, true);
++        let in_stage_dir = private_allow_principals(&observed_private_dir, &intended_dir.owner, false);
++        let in_stage_file = private_allow_principals(&observed_private_file, &intended_file.owner, false);
++        println!("subtree private contract stage={stage_policy:?}; directory={in_stage_dir:?}; child={in_stage_file:?}");
++        // Pure negative control: alter a separately read in-memory value only.
++        // An otherwise ordinary ACCESS_ALLOWED_ACE for Everyone must refuse.
++        let mut broad = InitSecurity::read(&empty_leaf).unwrap();
++        if let Some((_, aces)) = broad.dacl.as_mut() {
++            aces.push(vec![0, 0, 20, 0, 1, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]);
++            assert!(private_allow_principals(&broad, &intended_file.owner, false).is_err());
++        }
++        println!("subtree private descriptor vs direct control directory={:?}; child={:?}",
++            private_dir.require_same(&observed_private_dir), private_file.require_same(&observed_private_file));
++        // Windows may reject a parent rename while a descendant handle lives.
++        drop(empty_leaf);
++        rename_owned_no_replace(&moving, &held, "published").unwrap();
++        assert_eq!(identity(&moving).unwrap(), before_id);
++        let returned_leaf = reopen(&moving);
++        assert_eq!(identity(&returned_leaf).unwrap(), leaf_id);
++        let final_dir = intended_dir.require_same(&InitSecurity::read(&moving).unwrap());
++        let final_file = intended_file.require_same(&InitSecurity::read(&returned_leaf).unwrap());
++        println!("subtree outbound directory={final_dir:?}; child={final_file:?}");
++        root_acl.require_same(&InitSecurity::read(&held).unwrap()).unwrap();
++        private_stage_acl.require_same(&InitSecurity::read(stage.file()).unwrap()).unwrap();
++        for entry in [returned_leaf, private_control_child, root_control_child,
++            moving, private_control, root_control]
++        {
++            remove_owned(&entry).unwrap();
++            drop(entry);
++        }
++        stage.remove_empty(&held, "stage").unwrap();
++        assert!(stage_policy.is_ok() && in_stage_dir.is_ok() && in_stage_file.is_ok() && final_dir.is_ok() && final_file.is_ok(),
++            "empty subtree cannot establish both private and final inheritance");
++    }
++
++    fn native_empty_acl(file: &File, bytes: &[u8], protect: bool) -> io::Result<()> {
++        use std::{os::windows::io::AsRawHandle, ptr::null_mut};
++        use windows_sys::Win32::Security::{
++            Authorization::{SE_FILE_OBJECT, SetSecurityInfo}, DACL_SECURITY_INFORMATION,
++            PROTECTED_DACL_SECURITY_INFORMATION, UNPROTECTED_DACL_SECURITY_INFORMATION,
++        };
++        if bytes.len() < 8 || bytes.len() > u16::MAX as usize || bytes.len() % 4 != 0 {
++            return Err(io::Error::other("invalid empty-probe ACL data"));
++        }
++        let acl = bytes.chunks_exact(4).map(|word| u32::from_le_bytes(word.try_into().unwrap())).collect::<Vec<_>>();
++        let bits = DACL_SECURITY_INFORMATION | if protect { PROTECTED_DACL_SECURITY_INFORMATION }
++            else { UNPROTECTED_DACL_SECURITY_INFORMATION };
++        // SAFETY: Correctly aligned ACL buffer, owned live file handle granted WRITE_DAC,
++        // and only the DACL is changed. These test objects are empty throughout.
++        let result = unsafe { SetSecurityInfo(file.as_raw_handle(), SE_FILE_OBJECT, bits,
++            null_mut(), null_mut(), acl.as_ptr().cast(), null_mut()) };
++        if result != 0 { return Err(io::Error::from_raw_os_error(result as i32)); }
++        Ok(())
++    }
++
++    fn acl_bytes(policy: &InitSecurity) -> Vec<u8> {
++        let (revision, aces) = policy.dacl.as_ref().expect("fixture requires a nonnull DACL");
++        let size = u16::try_from(8 + aces.iter().map(Vec::len).sum::<usize>()).unwrap();
++        let mut acl = vec![*revision, 0];
++        acl.extend(size.to_le_bytes());
++        acl.extend(u16::try_from(aces.len()).unwrap().to_le_bytes());
++        acl.extend([0, 0]);
++        for ace in aces { acl.extend(ace); }
++        acl
++    }
++
++    fn owner_system_only(owner: &[u8], directory: bool) -> Vec<u8> {
++        let system = [1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
++        let aces = [owner, system.as_slice()].into_iter().map(|sid| {
++            let mut ace = vec![0, if directory { 3 } else { 0 }];
++            ace.extend(u16::try_from(8 + sid.len()).unwrap().to_le_bytes());
++            ace.extend(0x001f01ffu32.to_le_bytes());
++            ace.extend(sid);
++            ace
++        }).collect();
++        acl_bytes(&InitSecurity { revision: 1, resource_manager: 0, control: 0x9004,
++            owner: owner.to_vec(), group: Vec::new(), dacl: Some((2, aces)) })
++    }
++
++    #[test]
++    fn init_empty_subtree_explicit_private_acl_then_exact_inheritance_windows() {
++        use windows_sys::Win32::Storage::FileSystem::WRITE_DAC;
++        let scratch = Scratch::new();
++        let held = open_root_with_access(scratch.path(), ACCESS | READ_CONTROL).unwrap();
++        let stage = InitStage::create(&held, "explicit_stage").unwrap();
++        let dir = |parent: &File, name| child(parent, name, GENERIC_READ | DELETE
++            | WRITE_DAC | FILE_ADD_FILE, 0, FILE_CREATE, FILE_DIRECTORY_FILE).unwrap();
++        let file = |parent: &File, disposition| child(parent, "empty.w", GENERIC_READ | DELETE
++            | WRITE_DAC, 0, disposition, FILE_NON_DIRECTORY_FILE).unwrap();
++        let dir_control = dir(&held, "direct_control");
++        let file_control = file(&dir_control, FILE_CREATE);
++        let intended_dir = InitSecurity::read(&dir_control).unwrap();
++        let intended_file = InitSecurity::read(&file_control).unwrap();
++        // This case is inherited policy, not arbitrary explicit protected DACL.
++        assert_eq!(intended_dir.control & 0x1000, 0);
++        assert_eq!(intended_file.control & 0x1000, 0);
++        let moving = dir(&held, "moving");
++        let dir_id = identity(&moving).unwrap();
++        intended_dir.require_same(&InitSecurity::read(&moving).unwrap()).unwrap();
++        rename_owned_no_replace(&moving, stage.file(), "moving").unwrap();
++        native_empty_acl(&moving, &owner_system_only(&intended_dir.owner, true), true).unwrap();
++        let staged = file(&moving, FILE_CREATE);
++        let file_id = identity(&staged).unwrap();
++        native_empty_acl(&staged, &owner_system_only(&intended_file.owner, false), true).unwrap();
++        let private_parent = InitSecurity::read(stage.file()).unwrap();
++        let private_dir = InitSecurity::read(&moving).unwrap();
++        let private_file = InitSecurity::read(&staged).unwrap();
++        private_allow_principals(&private_parent, &intended_dir.owner, true).unwrap();
++        private_allow_principals(&private_dir, &intended_dir.owner, true).unwrap();
++        private_allow_principals(&private_file, &intended_file.owner, true).unwrap();
++        println!("explicit private phase PASS directory and leaf");
++        assert_eq!(identity(&moving).unwrap(), dir_id);
++        assert_eq!(staged.metadata().unwrap().len(), 0);
++        drop(staged);
++
++        // No real content, and the manifest is never made visible. This is an
++        // experiment in the return transition, not a production two-step publish.
++        rename_owned_no_replace(&moving, &held, "returned").unwrap();
++        assert_eq!(identity(&moving).unwrap(), dir_id);
++        let returned = file(&moving, FILE_OPEN);
++        assert_eq!(identity(&returned).unwrap(), file_id);
++        println!("explicit outbound natural directory={:?}; child={:?}",
++            intended_dir.require_same(&InitSecurity::read(&moving).unwrap()),
++            intended_file.require_same(&InitSecurity::read(&returned).unwrap()));
++        native_empty_acl(&moving, &acl_bytes(&intended_dir), false).unwrap();
++        native_empty_acl(&returned, &acl_bytes(&intended_file), false).unwrap();
++        let final_dir = intended_dir.require_same(&InitSecurity::read(&moving).unwrap());
++        let final_file = intended_file.require_same(&InitSecurity::read(&returned).unwrap());
++        println!("explicit outbound restored directory={final_dir:?}; child={final_file:?}");
++        assert_eq!(returned.metadata().unwrap().len(), 0);
++        for owned in [returned, file_control, moving, dir_control] {
++            remove_owned(&owned).unwrap();
++            drop(owned);
++        }
++        stage.remove_empty(&held, "explicit_stage").unwrap();
++        assert!(final_dir.is_ok() && final_file.is_ok(), "explicit protected stage did not restore exact final inheritance");
++    }
++
++    // Empty-fixture comparison only. SetSecurityInfo takes a PACL and
++    // constructs/propagates a new descriptor; this submits the original
++    // independent self-relative descriptor to the existing native layer.
++    fn restore_empty_native_descriptor(file: &File, descriptor: &[u8]) -> io::Result<()> {
++        use std::os::windows::io::AsRawHandle;
++        use windows_sys::{
++            Wdk::Storage::FileSystem::NtSetSecurityObject,
++            Win32::Security::{DACL_SECURITY_INFORMATION, UNPROTECTED_DACL_SECURITY_INFORMATION},
++        };
++        let intended = InitSecurity::parse(descriptor)?;
++        if intended.control & 0x1000 != 0 || intended.dacl.is_none() {
++            return Err(io::Error::other("empty probe requires a concrete unprotected direct-control DACL"));
++        }
++        // Allocate aligned storage without changing any descriptor bytes.
++        let mut aligned = vec![0u32; descriptor.len().div_ceil(4)];
++        for (word, chunk) in aligned.iter_mut().zip(descriptor.chunks(4)) {
++            let mut bytes = [0; 4];
++            bytes[..chunk.len()].copy_from_slice(chunk);
++            *word = u32::from_le_bytes(bytes);
++        }
++        // SAFETY: a live WRITE_DAC handle to the test's empty object and a
++        // structurally validated, original self-relative descriptor from the
++        // independently created direct control. No original owner/group edits.
++        let status = unsafe { NtSetSecurityObject(file.as_raw_handle(),
++            DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
++            aligned.as_mut_ptr().cast()) };
++        crate::packages::windows_fs::nt_result(status)
++    }
++
++    #[test]
++    fn init_empty_subtree_native_descriptor_control_round_trip_windows() {
++        use windows_sys::Win32::Storage::FileSystem::WRITE_DAC;
++        let scratch = Scratch::new();
++        let held = open_root_with_access(scratch.path(), ACCESS | READ_CONTROL).unwrap();
++        let stage = InitStage::create(&held, "explicit_stage").unwrap();
++        let dir = |parent: &File, name| child(parent, name, GENERIC_READ | DELETE
++            | WRITE_DAC | FILE_ADD_FILE, 0, FILE_CREATE, FILE_DIRECTORY_FILE).unwrap();
++        let file = |parent: &File, disposition| child(parent, "empty.w", GENERIC_READ | DELETE
++            | WRITE_DAC, 0, disposition, FILE_NON_DIRECTORY_FILE).unwrap();
++        let dir_control = dir(&held, "direct_control");
++        let file_control = file(&dir_control, FILE_CREATE);
++        let intended_dir_raw = security(&dir_control).unwrap();
++        let intended_dir = InitSecurity::parse(&intended_dir_raw).unwrap();
++        let intended_file_raw = security(&file_control).unwrap();
++        let intended_file = InitSecurity::parse(&intended_file_raw).unwrap();
++        // This case is inherited policy, not arbitrary explicit protected DACL.
++        assert_eq!(intended_dir.control & 0x1000, 0);
++        assert_eq!(intended_file.control & 0x1000, 0);
++        let moving = dir(&held, "moving");
++        let dir_id = identity(&moving).unwrap();
++        intended_dir.require_same(&InitSecurity::read(&moving).unwrap()).unwrap();
++        rename_owned_no_replace(&moving, stage.file(), "moving").unwrap();
++        native_empty_acl(&moving, &owner_system_only(&intended_dir.owner, true), true).unwrap();
++        let staged = file(&moving, FILE_CREATE);
++        let file_id = identity(&staged).unwrap();
++        native_empty_acl(&staged, &owner_system_only(&intended_file.owner, false), true).unwrap();
++        let private_parent = InitSecurity::read(stage.file()).unwrap();
++        let private_dir = InitSecurity::read(&moving).unwrap();
++        let private_file = InitSecurity::read(&staged).unwrap();
++        private_allow_principals(&private_parent, &intended_dir.owner, true).unwrap();
++        private_allow_principals(&private_dir, &intended_dir.owner, true).unwrap();
++        private_allow_principals(&private_file, &intended_file.owner, true).unwrap();
++        println!("explicit private phase PASS directory and leaf");
++        assert_eq!(identity(&moving).unwrap(), dir_id);
++        assert_eq!(staged.metadata().unwrap().len(), 0);
++        drop(staged);
++
++        // No real content, and the manifest is never made visible. This is an
++        // experiment in the return transition, not a production two-step publish.
++        rename_owned_no_replace(&moving, &held, "returned").unwrap();
++        assert_eq!(identity(&moving).unwrap(), dir_id);
++        let returned = file(&moving, FILE_OPEN);
++        assert_eq!(identity(&returned).unwrap(), file_id);
++        println!("explicit outbound natural directory={:?}; child={:?}",
++            intended_dir.require_same(&InitSecurity::read(&moving).unwrap()),
++            intended_file.require_same(&InitSecurity::read(&returned).unwrap()));
++        let restored_dir = restore_empty_native_descriptor(&moving, &intended_dir_raw);
++        let restored_file = restore_empty_native_descriptor(&returned, &intended_file_raw);
++        println!("native full-descriptor setter directory={restored_dir:?}; child={restored_file:?}");
++        let final_dir = intended_dir.require_same(&InitSecurity::read(&moving).unwrap());
++        let final_file = intended_file.require_same(&InitSecurity::read(&returned).unwrap());
++        println!("native outbound full descriptor directory={final_dir:?}; child={final_file:?}");
++        assert_eq!(returned.metadata().unwrap().len(), 0);
++        for owned in [returned, file_control, moving, dir_control] {
++            remove_owned(&owned).unwrap();
++            drop(owned);
++        }
++        stage.remove_empty(&held, "explicit_stage").unwrap();
++        assert!(restored_dir.is_ok() && restored_file.is_ok() && final_dir.is_ok() && final_file.is_ok(), "explicit protected stage did not restore exact final inheritance");
++    }
++
++    #[test]
++    fn init_empty_manifest_last_three_cut_windows() {
++        use windows_sys::Win32::Storage::FileSystem::WRITE_DAC;
++        for scenario in ["incumbent", "acl-mismatch", "commit"] {
++            let scratch = Scratch::new();
++            let root = open_root_with_access(scratch.path(), ACCESS | READ_CONTROL).unwrap();
++            let stage = InitStage::create(&root, "transaction").unwrap();
++            let access = GENERIC_READ | DELETE | WRITE_DAC;
++            let dir = |parent: &File, name| child(parent, name, access | FILE_ADD_FILE,
++                0, FILE_CREATE, FILE_DIRECTORY_FILE).unwrap();
++            let leaf = |parent: &File, name, operation| child(parent, name, access,
++                0, operation, FILE_NON_DIRECTORY_FILE).unwrap();
++            let exact = |handle: &File, expected: &[u8]|
++                InitSecurity::parse(expected).unwrap().require_same(&InitSecurity::read(handle).unwrap());
++            let protect = |handle: &File, expected: &[u8], directory| {
++                let expected = InitSecurity::parse(expected).unwrap();
++                native_empty_acl(handle, &owner_system_only(&expected.owner, directory), true).unwrap();
++                private_allow_principals(&InitSecurity::read(handle).unwrap(), &expected.owner, true).unwrap();
++            };
++            let denied = |parent: &File, name| {
++                let result = child(parent, name, GENERIC_READ, FILE_SHARE_READ,
++                    FILE_OPEN, FILE_NON_DIRECTORY_FILE);
++                assert_eq!(result.unwrap_err().raw_os_error(), Some(32), "{scenario} {name}");
++            };
++
++            let controls = dir(&root, "direct_dir");
++            let expected_dir = security(&controls).unwrap();
++            let control_leaf = leaf(&controls, "empty.w", FILE_CREATE);
++            let expected_leaf = security(&control_leaf).unwrap();
++            let manifest_control = leaf(&root, "direct_manifest", FILE_CREATE);
++            let expected_manifest = security(&manifest_control).unwrap();
++
++            let mut moved = Vec::new();
++            for (source, target) in [("source_a", "src"), ("source_b", "scripts")] {
++                let handle = dir(&root, source);
++                exact(&handle, &expected_dir).unwrap();
++                let original = identity(&handle).unwrap();
++                rename_owned_no_replace(&handle, stage.file(), target).unwrap();
++                protect(&handle, &expected_dir, true);
++                let empty = leaf(&handle, "empty.w", FILE_CREATE);
++                let child_id = identity(&empty).unwrap();
++                protect(&empty, &expected_leaf, false);
++                assert_eq!(empty.metadata().unwrap().len(), 0);
++                drop(empty);
++                rename_owned_no_replace(&handle, &root, target).unwrap();
++                assert_eq!(identity(&handle).unwrap(), original);
++                let empty = leaf(&handle, "empty.w", FILE_OPEN);
++                assert_eq!(identity(&empty).unwrap(), child_id);
++                restore_empty_native_descriptor(&handle, &expected_dir).unwrap();
++                restore_empty_native_descriptor(&empty, &expected_leaf).unwrap();
++                exact(&handle, &expected_dir).unwrap();
++                exact(&empty, &expected_leaf).unwrap();
++                denied(&handle, "empty.w");
++                moved.push((target, handle, empty, original, child_id));
++            }
++
++            let manifest = leaf(&root, "new_manifest", FILE_CREATE);
++            exact(&manifest, &expected_manifest).unwrap();
++            let mid = identity(&manifest).unwrap();
++            rename_owned_no_replace(&manifest, stage.file(), "wosy.toml").unwrap();
++            protect(&manifest, &expected_manifest, false);
++            let incumbent = (scenario == "incumbent").then(|| leaf(&root, "wosy.toml", FILE_CREATE));
++            if let Some(incumbent) = &incumbent {
++                let incumbent_id = identity(&incumbent).unwrap();
++                assert!(rename_owned_no_replace(&manifest, &root, "wosy.toml").is_err());
++                assert_eq!(identity(&incumbent).unwrap(), incumbent_id);
++                assert_ne!(incumbent_id, mid);
++                exact(&incumbent, &expected_manifest).unwrap();
++                assert_eq!(incumbent.metadata().unwrap().len(), 0);
++            } else {
++                rename_owned_no_replace(&manifest, &root, "wosy.toml").unwrap();
++                assert_eq!(identity(&manifest).unwrap(), mid);
++                restore_empty_native_descriptor(&manifest, &expected_manifest).unwrap();
++                exact(&manifest, &expected_manifest).unwrap();
++                denied(&root, "wosy.toml");
++                assert_eq!(manifest.metadata().unwrap().len(), 0);
++                if scenario == "acl-mismatch" {
++                    // Model receipt rejection without modifying any real ACL.
++                    let mut mismatch = InitSecurity::parse(&expected_manifest).unwrap();
++                    mismatch.control ^= 0x0400;
++                    assert!(mismatch.require_same(&InitSecurity::read(&manifest).unwrap()).is_err());
++                    rename_owned_no_replace(&manifest, stage.file(), "new_manifest").unwrap();
++                }
++            }
++            if scenario == "commit" {
++                let mut released = Vec::new();
++                for (target, handle, empty, original, child_id) in moved.drain(..) {
++                    drop(empty);
++                    drop(handle);
++                    released.push((target, original, child_id));
++                }
++                // All final non-manifest placement guards are gone, but an
++                // ordinary reader must still be denied the commit marker.
++                denied(&root, "wosy.toml");
++                for &(target, original, child_id) in &released {
++                    let directory = child(&root, target, GENERIC_READ,
++                        FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN, FILE_DIRECTORY_FILE).unwrap();
++                    assert_eq!(identity(&directory).unwrap(), original);
++                    exact(&directory, &expected_dir).unwrap();
++                    let reader = child(&directory, "empty.w", GENERIC_READ,
++                        FILE_SHARE_READ, FILE_OPEN, FILE_NON_DIRECTORY_FILE).unwrap();
++                    assert_eq!(identity(&reader).unwrap(), child_id);
++                    exact(&reader, &expected_leaf).unwrap();
++                    assert_eq!(reader.metadata().unwrap().len(), 0);
++                }
++                denied(&root, "wosy.toml");
++                println!("empty init acceptance non-manifest readers open; manifest still denied");
++                drop(manifest);
++                let reader = child(&root, "wosy.toml", GENERIC_READ,
++                    FILE_SHARE_READ, FILE_OPEN, FILE_NON_DIRECTORY_FILE).unwrap();
++                assert_eq!(identity(&reader).unwrap(), mid);
++                exact(&reader, &expected_manifest).unwrap();
++                assert_eq!(reader.metadata().unwrap().len(), 0);
++                drop(reader);
++                // Test-only cleanup after verifying the released protocol.
++                let cleanup_manifest = leaf(&root, "wosy.toml", FILE_OPEN);
++                assert_eq!(identity(&cleanup_manifest).unwrap(), mid);
++                remove_owned(&cleanup_manifest).unwrap();
++                for (target, original, child_id) in released {
++                    let directory = child(&root, target, access,
++                        0, FILE_OPEN, FILE_DIRECTORY_FILE).unwrap();
++                    assert_eq!(identity(&directory).unwrap(), original);
++                    let cleanup_leaf = leaf(&directory, "empty.w", FILE_OPEN);
++                    assert_eq!(identity(&cleanup_leaf).unwrap(), child_id);
++                    remove_owned(&cleanup_leaf).unwrap();
++                    drop(cleanup_leaf);
++                    remove_owned(&directory).unwrap();
++                }
++            } else {
++                remove_owned(&manifest).unwrap();
++                drop(manifest);
++                for (target, handle, empty, original, child_id) in moved.drain(..).rev() {
++                    drop(empty);
++                    rename_owned_no_replace(&handle, stage.file(), target).unwrap();
++                    assert_eq!(identity(&handle).unwrap(), original);
++                    let recovered = leaf(&handle, "empty.w", FILE_OPEN);
++                    assert_eq!(identity(&recovered).unwrap(), child_id);
++                    assert_eq!(recovered.metadata().unwrap().len(), 0);
++                    remove_owned(&recovered).unwrap();
++                    drop(recovered);
++                    remove_owned(&handle).unwrap();
++                }
++                for name in ["src", "scripts"] {
++                    assert!(!scratch.path().join(name).exists());
++                }
++                if let Some(unchanged) = incumbent {
++                    assert!(scratch.path().join("wosy.toml").exists());
++                    assert_ne!(identity(&unchanged).unwrap(), mid);
++                    exact(&unchanged, &expected_manifest).unwrap();
++                    assert_eq!(unchanged.metadata().unwrap().len(), 0);
++                    remove_owned(&unchanged).unwrap(); // test fixture cleanup only
++                } else {
++                    assert!(!scratch.path().join("wosy.toml").exists());
++                }
++            }
++            for entry in [control_leaf, controls, manifest_control] {
++                remove_owned(&entry).unwrap();
++                drop(entry);
++            }
++            stage.remove_empty(&root, "transaction").unwrap();
++            println!("empty init acceptance {scenario} PASS");
++        }
++    }
++
++    #[test]
++    fn init_authorizes_all_stock_finals_before_writing_windows() {
++        use windows_sys::Win32::Storage::FileSystem::WRITE_DAC;
++        let scratch = Scratch::new();
++        let root = open_root_with_access(scratch.path(), ACCESS | READ_CONTROL).unwrap();
++        let plan = ScaffoldPlan::memory_only("qualified_stock");
++        assert_eq!(plan.0.len(), 11);
++        assert_eq!(plan.0.last().unwrap().0, "wosy.toml");
++        assert!(ROOT_ENTRIES.iter().all(|entry| plan.0.iter().any(|(path, _)|
++            path == entry || path.strip_prefix(*entry).is_some_and(|relative| relative.starts_with('/')))));
++        let open_dir = |name| child(&root, name, GENERIC_READ | DELETE | FILE_ADD_FILE,
++            0, FILE_CREATE, FILE_DIRECTORY_FILE).unwrap();
++        let src = open_dir("src");
++        let scripts = open_dir("scripts");
++        let ref_src = open_dir("control_src");
++        let ref_scripts = open_dir("control_scripts");
++        InitSecurity::read(&ref_src).unwrap().require_same(&InitSecurity::read(&src).unwrap()).unwrap();
++        InitSecurity::read(&ref_scripts).unwrap().require_same(&InitSecurity::read(&scripts).unwrap()).unwrap();
++        let root_before = InitSecurity::read(&root).unwrap();
++        let mut files = Vec::new();
++        let mut controls = Vec::new();
++        for (index, (path, _)) in plan.0.iter().enumerate() {
++            let (parent, reference, name) = if let Some(name) = path.strip_prefix("src/") {
++                (&src, &ref_src, name)
++            } else if let Some(name) = path.strip_prefix("scripts/") {
++                (&scripts, &ref_scripts, name)
++            } else { (&root, &root, *path) };
++            let reference_name = format!("reference_{index}");
++            let control = child(reference, &reference_name, GENERIC_READ | DELETE, 0,
++                FILE_CREATE, FILE_NON_DIRECTORY_FILE).unwrap();
++            let natural = InitSecurity::read(&control).unwrap();
++            let handle = child(parent, name, GENERIC_READ | GENERIC_WRITE | DELETE | WRITE_DAC,
++                0, FILE_CREATE, FILE_NON_DIRECTORY_FILE).unwrap();
++            files.push(EmptyFinal { path: *path, identity: identity(&handle).unwrap(), handle, natural });
++            controls.push(control);
++        }
++        let dirs = [
++            (&root, root_before, identity(&root).unwrap()),
++            (&src, InitSecurity::read(&ref_src).unwrap(), identity(&src).unwrap()),
++            (&scripts, InitSecurity::read(&ref_scripts).unwrap(), identity(&scripts).unwrap()),
++        ];
++        let last = files.len() - 1;
++        assert!(AuthorizedEmpty::authorize(&plan, &mut files[..last], &dirs).is_err());
++        files[last].natural.control ^= 0x0400;
++        assert!(AuthorizedEmpty::authorize(&plan, &mut files, &dirs).is_err());
++        assert!(files.iter().all(|file| file.handle.metadata().unwrap().len() == 0));
++        println!("stock empty receipt failure PASS: 11 handles write-free");
++        files[last].natural.control ^= 0x0400;
++        AuthorizedEmpty::authorize(&plan, &mut files, &dirs).unwrap().write_all_then_manifest().unwrap();
++        let manifest = files.pop().unwrap();
++        let manifest_identity = manifest.identity;
++        drop(files);
++        let independent_read = || child(&root, "wosy.toml", GENERIC_READ, FILE_SHARE_READ,
++            FILE_OPEN, FILE_NON_DIRECTORY_FILE);
++        assert_eq!(independent_read().unwrap_err().raw_os_error(), Some(32));
++        drop(manifest);
++        let opened = independent_read().unwrap();
++        assert_eq!(identity(&opened).unwrap(), manifest_identity);
++        assert_eq!(opened.metadata().unwrap().len(), plan.0.last().unwrap().1.len() as u64);
++        for (path, content) in &plan.0 {
++            assert_eq!(std::fs::read(scratch.path().join(path)).unwrap(), content.as_bytes());
++        }
++        println!("full stock guarded writer PASS: all files exact and manifest released last");
++    }
++
++    #[test]
++    fn init_integrated_private_stock_transaction_windows() {
++        use std::collections::BTreeMap;
++        use windows_sys::Win32::Storage::FileSystem::WRITE_DAC;
++        for mode in ["receipt-denial", "write-recovery", "commit"] {
++            let scratch = Scratch::new();
++            let root = open_root_with_access(scratch.path(), ACCESS | READ_CONTROL).unwrap();
++            let root_policy = InitSecurity::read(&root).unwrap();
++            let stage = InitStage::create(&root, "qualified_stage").unwrap();
++            let plan = ScaffoldPlan::memory_only("qualified_stock");
++            let access = GENERIC_READ | GENERIC_WRITE | DELETE | WRITE_DAC;
++            let open = |parent: &File, name: &str, kind, disposition| child(parent, name,
++                access, 0, disposition, kind).unwrap();
++            let private = |handle: &File, intended: &[u8], is_dir| {
++                let policy = InitSecurity::parse(intended).unwrap();
++                native_empty_acl(handle, &owner_system_only(&policy.owner, is_dir), true).unwrap();
++                private_allow_principals(&InitSecurity::read(handle).unwrap(), &policy.owner, true).unwrap();
++            };
++            let finish = |handle: &File, intended: &[u8], is_dir: bool| {
++                let metadata = handle.metadata().unwrap();
++                assert_eq!(metadata.is_dir(), is_dir);
++                if !is_dir {
++                    assert!(metadata.is_file());
++                    assert_eq!(metadata.len(), 0);
++                }
++                restore_empty_native_descriptor(handle, intended).unwrap();
++                InitSecurity::parse(intended).unwrap()
++                    .require_same(&InitSecurity::read(handle).unwrap()).unwrap();
++            };
++            let mut parents = BTreeMap::new();
++            let mut files_by_path = BTreeMap::new();
++            let mut controls = Vec::new();
++            for top in ROOT_ENTRIES.iter().copied() {
++                if matches!(top, "src" | "scripts") {
++                    let reference = open(&root, &format!("reference_{top}"), FILE_DIRECTORY_FILE, FILE_CREATE);
++                    let intended = security(&reference).unwrap();
++                    let directory = open(&root, &format!("input_{top}"), FILE_DIRECTORY_FILE, FILE_CREATE);
++                    let directory_id = identity(&directory).unwrap();
++                    rename_owned_no_replace(&directory, stage.file(), top).unwrap();
++                    private(&directory, &intended, true);
++                    let mut children = Vec::new();
++                    for (path, _) in &plan.0 {
++                        let Some((ancestor, name)) = path.split_once('/') else { continue; };
++                        if ancestor != top { continue; }
++                        let control = open(&reference, name, FILE_NON_DIRECTORY_FILE, FILE_CREATE);
++                        let natural = security(&control).unwrap();
++                        let empty = open(&directory, name, FILE_NON_DIRECTORY_FILE, FILE_CREATE);
++                        let id = identity(&empty).unwrap();
++                        private(&empty, &natural, false);
++                        assert_eq!(empty.metadata().unwrap().len(), 0);
++                        drop(empty);
++                        controls.push(control);
++                        children.push((*path, name, natural, id));
++                    }
++                    rename_owned_no_replace(&directory, &root, top).unwrap();
++                    assert_eq!(identity(&directory).unwrap(), directory_id);
++                    finish(&directory, &intended, true);
++                    for (path, name, natural, id) in children {
++                        let empty = open(&directory, name, FILE_NON_DIRECTORY_FILE, FILE_OPEN);
++                        assert_eq!(identity(&empty).unwrap(), id);
++                        finish(&empty, &natural, false);
++                        files_by_path.insert(path, EmptyFinal { path, handle: empty,
++                            identity: id, natural: InitSecurity::parse(&natural).unwrap() });
++                    }
++                    controls.push(reference);
++                    parents.insert(top, (directory, InitSecurity::parse(&intended).unwrap(), directory_id));
++                } else {
++                    let control = open(&root, "file_reference", FILE_NON_DIRECTORY_FILE, FILE_CREATE);
++                    let natural = security(&control).unwrap();
++                    let empty = open(&root, "file_input", FILE_NON_DIRECTORY_FILE, FILE_CREATE);
++                    let id = identity(&empty).unwrap();
++                    rename_owned_no_replace(&empty, stage.file(), top).unwrap();
++                    private(&empty, &natural, false);
++                    rename_owned_no_replace(&empty, &root, top).unwrap();
++                    assert_eq!(identity(&empty).unwrap(), id);
++                    finish(&empty, &natural, false);
++                    remove_owned(&control).unwrap();
++                    drop(control);
++                    files_by_path.insert(top, EmptyFinal { path: top, handle: empty,
++                        identity: id, natural: InitSecurity::parse(&natural).unwrap() });
++                }
++            }
++
++            let mut files: Vec<_> = plan.0.iter().map(|(path, _)| files_by_path.remove(*path).unwrap()).collect();
++            assert!(files_by_path.is_empty());
++            // Independent natural descriptors are retained for all parents.
++            let mut dirs = vec![(&root, root_policy, identity(&root).unwrap())];
++            for (_, (dir, expected, expected_id)) in &parents {
++                assert_eq!(identity(dir).unwrap(), *expected_id);
++                expected.require_same(&InitSecurity::read(dir).unwrap()).unwrap();
++                dirs.push((dir, InitSecurity::read(dir).unwrap(), *expected_id));
++            }
++            let manifest_index = files.len() - 1;
++            let inaccessible = || child(&root, "wosy.toml", GENERIC_READ,
++                FILE_SHARE_READ, FILE_OPEN, FILE_NON_DIRECTORY_FILE);
++            assert_eq!(inaccessible().unwrap_err().raw_os_error(), Some(32));
++            if mode == "receipt-denial" {
++                files[manifest_index].natural.control ^= 0x0400;
++                assert!(AuthorizedEmpty::authorize(&plan, &mut files, &dirs).is_err());
++                assert!(files.iter().all(|entry| entry.handle.metadata().unwrap().len() == 0));
++                for entry in files.iter().rev().filter(|entry| !entry.path.contains('/')) {
++                    rename_owned_no_replace(&entry.handle, stage.file(), entry.path).unwrap();
++                    assert_eq!(identity(&entry.handle).unwrap(), entry.identity);
++                }
++                // Windows forbids moving a parent while leaves are open.
++                drop(files);
++                for (name, (dir, _, id)) in parents.iter().rev() {
++                    rename_owned_no_replace(dir, stage.file(), name).unwrap();
++                    assert_eq!(identity(dir).unwrap(), *id);
++                }
++                assert!(ROOT_ENTRIES.iter().all(|name| !scratch.path().join(name).exists()));
++            } else if mode == "write-recovery" {
++                let authorized = AuthorizedEmpty::authorize(&plan, &mut files, &dirs).unwrap();
++                // Same writer as success; inject before its second write.
++                assert!(authorized.write_until(|index| index != 1).is_err());
++                assert_eq!(files[0].handle.metadata().unwrap().len(), plan.0[0].1.len() as u64);
++                assert!(files[1..].iter().all(|entry| entry.handle.metadata().unwrap().len() == 0));
++                let manifest = &files[manifest_index];
++                rename_owned_no_replace(&manifest.handle, stage.file(), "wosy.toml").unwrap();
++                assert_eq!(identity(&manifest.handle).unwrap(), manifest.identity);
++                assert!(!scratch.path().join("wosy.toml").exists());
++                drop(files);
++                drop(dirs);
++                drop(parents);
++                assert_eq!(std::fs::read(scratch.path().join(plan.0[0].0)).unwrap(), plan.0[0].1.as_bytes());
++                // Preserve the known written prefix with no public commit marker.
++            } else {
++                AuthorizedEmpty::authorize(&plan, &mut files, &dirs).unwrap().write_all_then_manifest().unwrap();
++                let manifest = files.pop().unwrap();
++                drop(files);
++                drop(dirs);
++                drop(parents);
++                assert_eq!(inaccessible().unwrap_err().raw_os_error(), Some(32));
++                for (path, bytes) in &plan.0[..manifest_index] {
++                    assert_eq!(std::fs::read(scratch.path().join(path)).unwrap(), bytes.as_bytes());
++                }
++                drop(manifest);
++                assert_eq!(std::fs::read(scratch.path().join("wosy.toml")).unwrap(),
++                    plan.0[manifest_index].1.as_bytes());
++            }
++            // Scratch owns every reference and all test paths on every cut.
++            println!("integrated stock init {mode} PASS");
++            let _ = controls;
++        }
++    }
++
++    // Compare old/new target handles on the native OS. A newer kernel may
++    // accept legacy; it must never overwrite, and the new case must pass.
++    #[test]
++    fn init_named_destination_guard_windows() {
++        let scratch = Scratch::new();
++        let held = open_root_with_access(scratch.path(), ACCESS).unwrap();
++        let legacy_owner = GitDirectory::new_detached_windows(held.try_clone().unwrap()).unwrap();
++        let legacy = legacy_owner.detached_private_stage(Path::new("legacy")).unwrap();
++        let source = child(&held, "legacy_input", GENERIC_READ | DELETE,
++            0, FILE_CREATE, FILE_DIRECTORY_FILE).unwrap();
++        match rename_owned_no_replace(&source, legacy.file(), "src") {
++            Ok(()) => println!("legacy destination accepted by this Windows kernel"),
++            Err(error) => {
++                assert_eq!(error.raw_os_error(), Some(32), "{error}");
++                assert!(!scratch.path().join("legacy/src").exists());
++                println!("legacy destination sharing conflict: {error}");
++            }
++        }
++        remove_owned(&source).unwrap();
++        drop(source);
++        legacy.remove_empty().unwrap();
++
++        let stage = InitStage::create(&held, "qualified").unwrap();
++        let known_acl = InitSecurity::read(stage.file()).unwrap();
++        let known_id = stage.identity.clone();
++        let denied = child(&held, "qualified", DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE,
++            FILE_OPEN, FILE_DIRECTORY_FILE).unwrap_err();
++        assert_eq!(denied.raw_os_error(), Some(32));
++        let source = Entry::stage_inherited(&held, stage.file(), "src", GENERIC_READ | DELETE,
++            FILE_DIRECTORY_FILE).unwrap();
++        let source_id = InitStage::directory_id(&source).unwrap();
++        let incumbent = child(&held, "src", GENERIC_READ | DELETE, 0, FILE_CREATE,
++            FILE_DIRECTORY_FILE).unwrap();
++        let incumbent_id = InitStage::directory_id(&incumbent).unwrap();
++        assert!(rename_owned_no_replace(&source, &held, "src").is_err());
++        assert_eq!(InitStage::directory_id(&incumbent).unwrap(), incumbent_id);
++        assert_eq!(InitStage::directory_id(&source).unwrap(), source_id);
++        assert_eq!(InitStage::directory_id(stage.file()).unwrap(), known_id);
++        assert_eq!(InitSecurity::read(stage.file()).unwrap(), known_acl);
++        rename_owned_no_replace(&source, &held, "published").unwrap();
++        rename_owned_no_replace(&source, stage.file(), "src").unwrap();
++        assert!(!scratch.path().join("published").exists());
++        assert_eq!(InitStage::directory_id(&source).unwrap(), source_id);
++        remove_owned(&source).unwrap();
++        drop(source);
++        stage.remove_empty(&held, "qualified").unwrap();
++        assert!(!scratch.path().join("qualified").exists());
++        remove_owned(&incumbent).unwrap();
++    }
++
++    #[test]
++    fn init_cleanup_refuses_misdirected_and_nonempty_windows() {
++        let scratch = Scratch::new();
++        let held = open_root_with_access(scratch.path(), ACCESS).unwrap();
++        let stage = InitStage::create(&held, "original").unwrap();
++        let bystander = InitStage::create(&held, "bystander").unwrap();
++        drop(bystander);
++        assert!(stage.remove_empty(&held, "bystander").unwrap_err().to_string().contains("identity or ACL changed"));
++        assert!(scratch.path().join("original").is_dir());
++        assert!(scratch.path().join("bystander").is_dir());
++
++        let stage = InitStage::create(&held, "nonempty").unwrap();
++        let entry = Entry::file(stage.file(), "kept", b"keep").unwrap();
++        drop(entry);
++        assert!(stage.remove_empty(&held, "nonempty").is_err());
++        assert_eq!(std::fs::read(scratch.path().join("nonempty/kept")).unwrap(), b"keep");
++    }
++}
+diff --git a/crates/wosy-project/src/packages/snapshot_windows.rs b/crates/wosy-project/src/packages/snapshot_windows.rs
+index 50ad43e21e487acce3c7aedcaacff631823fc9fd..6e6f0d5fe73a97779123c3c3d686be5989f56bdd 100644
+--- a/crates/wosy-project/src/packages/snapshot_windows.rs
++++ b/crates/wosy-project/src/packages/snapshot_windows.rs
+@@ -198,6 +198,14 @@ fn replace(file: &File, directory: &File) -> io::Result<()> {
+ }
+ 
+ fn replace_named(file: &File, directory: &File, name: &str) -> io::Result<()> {
++    rename_named(file, directory, name, FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS)
++}
++
++fn move_fresh_named(file: &File, directory: &File, name: &str) -> io::Result<()> {
++    rename_named(file, directory, name, 0)
++}
++
++fn rename_named(file: &File, directory: &File, name: &str, flags: u32) -> io::Result<()> {
+     #[repr(C)]
+     struct Rename {
+         flags: u32,
+@@ -207,7 +215,7 @@ fn replace_named(file: &File, directory: &File, name: &str) -> io::Result<()> {
+     }
+     const _: () = assert!(offset_of!(Rename, name) == offset_of!(FILE_RENAME_INFORMATION, FileName));
+     let mut info = Rename {
+-        flags: FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS,
++        flags,
+         root: directory.as_raw_handle(), len: 0, name: [0; 16],
+     };
+     let encoded = name.encode_utf16();
+diff --git a/crates/wosy-project/src/packages/windows_native_git_backend.rs b/crates/wosy-project/src/packages/windows_native_git_backend.rs
+index f5f526d5bcf298602f7d8407c48bfd99b1165d6b..4d2c4ba532dacfedffb59afaee90d1b5852a4d3c 100644
+--- a/crates/wosy-project/src/packages/windows_native_git_backend.rs
++++ b/crates/wosy-project/src/packages/windows_native_git_backend.rs
+@@ -1,6 +1,8 @@
+ use super::*;
+ use super::native_git_selection::{ALIAS, alias_payload, create_owned_alias, mount_payload, open_alias};
+-use crate::packages::{GitDirectory, GitProject, PackageLock, anchored::DetachedWindowsStage};
++use crate::packages::{GitDirectory, GitProject, PackageLock, init::windows::InitSecurity,
++    windows_fs::{OwnedDescriptor, child_with_security}};
++use std::path::PathBuf;
+ use crate::packages::git_sync::{Staging, installed_tree_matches, verify_installed_deps};
+ use std::os::windows::ffi::OsStringExt;
+ use windows_sys::{
+@@ -63,8 +65,67 @@ pub(in crate::packages) fn read_project(snapshot: &Snapshot, root: &Path) -> Res
+     Ok(GitProject { root: root.to_owned(), directory, selected_deps })
+ }
+ 
++struct AdoptionStage {
++    guard: File,
++    parent: GitDirectory,
++    name: String,
++    id: Vec<u8>,
++    acl: InitSecurity,
++}
++
++impl AdoptionStage {
++    fn create(parent: &GitDirectory, root: &File, name: String) -> Result<Self, String> {
++        let descriptor = OwnedDescriptor::from_sddl("D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)")
++            .map_err(git_error)?;
++        // This exact guard prevents replacement without taking DELETE. Server
++        // 2022 can reject a rename into a directory held with DELETE.
++        let guard = child_with_security(root, &name, READ | FILE_ADD_SUBDIRECTORY | FILE_ADD_FILE,
++            FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_CREATE, FILE_DIRECTORY_FILE, Some(&descriptor))
++            .map_err(git_error)?;
++        let acl = InitSecurity::read(&guard).map_err(git_error)?;
++        let id = GitDirectory::new_detached_windows(guard.try_clone().map_err(git_error)?)?
++            .identity().to_vec();
++        Ok(Self { guard, parent: parent.clone(), name, id, acl })
++    }
++
++    fn directory(&self) -> Result<GitDirectory, String> {
++        GitDirectory::new_detached_windows(self.guard.try_clone().map_err(git_error)?)
++    }
++
++    fn discard(self) -> io::Result<()> {
++        let Self { guard, parent, name, id, acl } = self;
++        // Other scopes have released their clones. Reopen with DELETE only for
++        // cleanup, relative to the retained parent; an altered entry is retained.
++        drop(guard);
++        parent.dispose_unpublished_windows_generation(Path::new(&name), &id, &acl)
++    }
++}
++
++type CheckoutAcls = Vec<(PathBuf, Identity, InitSecurity)>;
++
++fn checkout_acls(root: &File) -> Result<CheckoutAcls, String> {
++    let mut result = vec![(PathBuf::new(), identity(root).map_err(git_error)?,
++        InitSecurity::read(root).map_err(git_error)?)];
++    let directory = GitDirectory::new_detached_windows(root.try_clone().map_err(git_error)?)?;
++    let mut stack = vec![PathBuf::new()];
++    while let Some(parent) = stack.pop() {
++        let current = directory.directory(&parent)?.ok_or("held checkout directory disappeared")?;
++        for leaf in current.entries().map_err(git_error)? {
++            let path = parent.join(leaf);
++            let handle = directory.open(&path)?.ok_or("held checkout entry disappeared")?;
++            let meta = handle.metadata().map_err(git_error)?;
++            if meta.is_dir() { stack.push(path.clone()); }
++            else if !meta.is_file() { return Err("staged checkout entry is not a regular file".into()); }
++            result.push((path, identity(&handle).map_err(git_error)?,
++                InitSecurity::read(&handle).map_err(git_error)?));
++        }
++    }
++    result.sort_unstable_by(|left, right| left.0.cmp(&right.0));
++    Ok(result)
++}
++
+ struct Draft {
+-    stage: Option<DetachedWindowsStage>,
++    stage: Option<AdoptionStage>,
+     files: Vec<File>,
+     journal_owns: bool,
+ }
+@@ -74,7 +135,7 @@ impl Drop for Draft {
+         if self.journal_owns { return; }
+         // Discard only handles this draft created; never inspect a sibling path.
+         for file in &self.files { let _ = remove_owned(file); }
+-        if let Some(stage) = self.stage.take() { let _ = stage.remove_tree(); }
++        if let Some(stage) = self.stage.take() { let _ = stage.discard(); }
+     }
+ }
+ 
+@@ -133,9 +194,9 @@ impl<'a> Writer<'a> {
+ 
+     fn adopt(&self, mut staged: Staging, pins: &PackageLock, draft: &mut Draft) -> Result<(String, GitDirectory), String> {
+         let label = format!("{GEN_PREFIX}{}", uuid::Uuid::now_v7());
+-        let stage = self.directory.detached_private_stage(Path::new(&label)).map_err(git_error)?;
++        let stage = AdoptionStage::create(&self.directory, &self.owner, label.clone())?;
+         let stage = draft.stage.insert(stage);
+-        let target = stage.file();
++        let target = &stage.guard;
+         let receipts = child(target, ".wosy-pins", READ | FILE_ADD_FILE, SHARE, FILE_CREATE, FILE_DIRECTORY_FILE)
+             .map_err(git_error)?;
+         let generation = stage.directory()?;
+@@ -143,15 +204,21 @@ impl<'a> Writer<'a> {
+             let adopted = staged.windows_materialize_single_stage(&self.directory, name, pin, |origin, expected| {
+                 let parent = origin.parent().ok_or("missing native Git stage parent")?;
+                 let from = open_root_with_access(parent, FILE_READ_ATTRIBUTES).map_err(git_error)?;
+-                let held = child(&from, name, FILE_READ_ATTRIBUTES | DELETE, SHARE, FILE_OPEN, FILE_DIRECTORY_FILE)
++                let held = child(&from, name, READ | DELETE, SHARE, FILE_OPEN, FILE_DIRECTORY_FILE)
+                     .map_err(git_error)?;
+                 let candidate = GitDirectory::new_detached_windows(held.try_clone().map_err(git_error)?)?;
+                 if candidate.identity() != expected || identity(&from).map_err(git_error)?.0 != identity(target).map_err(git_error)?.0 {
+                     return Err("native staging checkout custody changed".into());
+                 }
+                 drop(candidate);
+-                replace_named(&held, target, name)
++                let before_acl = checkout_acls(&held)?;
++                move_fresh_named(&held, target, name)
+                     .map_err(|error| format!("cannot move staged native checkout {name}: {error}"))?;
++                let after_acl = checkout_acls(&held)?;
++                if before_acl != after_acl {
++                    return Err("native checkout identity or exact access-control policy changed before publication".into());
++                }
++                stage.acl.require_same(&InitSecurity::read(target).map_err(git_error)?).map_err(git_error)?;
+                 drop(held);
+                 let moved = generation.directory(Path::new(name))?.ok_or("moved native dependency disappeared")?;
+                 if moved.identity() != expected { return Err("moved native dependency changed identity".into()); }

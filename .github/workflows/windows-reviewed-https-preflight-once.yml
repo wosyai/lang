@@ -1,4 +1,4 @@
-name: Windows committed-archive rename matrix (one-off)
+name: Windows qualified stock init and local packages (one-off)
 on:
   push:
     branches: [test/windows-reviewed-https-preflight-once]
@@ -7,95 +7,68 @@ permissions:
 jobs:
   qualify:
     runs-on: windows-2022
-    timeout-minutes: 4
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
+          path: qualification
           persist-credentials: false
-          sparse-checkout: .github/windows-native-qa/wosy-win-git-held-rename-probe.ps1
-          sparse-checkout-cone-mode: false
-      - name: Committed-archive canary (not the Wosy caller)
-        shell: powershell
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: exact-source
+          ref: 7dc91bd4cd637c8a3798239d9e2481ccf47d56a4
+          persist-credentials: false
+      - name: Run exact native Wosy qualification in runner scratch
+        shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $ProgressPreference = 'SilentlyContinue'
-          $parent = Join-Path $env:RUNNER_TEMP ('wosy-canary-' + [guid]::NewGuid().ToString('N'))
-          $owned = $false
-          $failed = $false
-          $state = @{ phaseSeen=$false }
-          try {
-            if ($PSVersionTable.PSEdition -cne 'Desktop' -or $PSVersionTable.PSVersion.Major -ne 5 -or
-                [Environment]::OSVersion.Version.Build -ne 20348 -or
-                (Test-Path -LiteralPath $parent)) { throw 'Canary preflight failed' }
-            [void][IO.Directory]::CreateDirectory($parent)
-            $owned = $true
-            $env:GIT_ALLOW_PROTOCOL = 'file'
-            # Read exact tracked bytes, not Git-for-Windows checkout EOL translation.
-            $git = (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source
-            $start = [Diagnostics.ProcessStartInfo]::new($git, 'cat-file blob HEAD:.github/windows-native-qa/wosy-win-git-held-rename-probe.ps1')
-            $start.WorkingDirectory = $env:GITHUB_WORKSPACE
-            $start.UseShellExecute = $false
-            $start.RedirectStandardOutput = $true
-            $start.RedirectStandardError = $true
-            $p = [Diagnostics.Process]::Start($start)
-            $buffer = [IO.MemoryStream]::new()
-            try {
-              $stderr = $p.StandardError.ReadToEndAsync()
-              $p.StandardOutput.BaseStream.CopyTo($buffer)
-              $p.WaitForExit()
-              if ($p.ExitCode -ne 0 -or $buffer.Length -ne 10556) { throw 'Canary blob extraction failed' }
-              $bytes = $buffer.ToArray()
-            } finally { $p.Dispose(); $buffer.Dispose() }
-            $sha = [Security.Cryptography.SHA256]::Create()
-            try { $actual = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '') } finally { $sha.Dispose() }
-            if ($actual -cne 'D1AC35E2B93B0BBD5553E33FE9C200DFFFD9A2E99926F4A7F1D99A2363415B4C') { throw 'Canary blob integrity failed' }
-            $probe = [ScriptBlock]::Create([Text.Encoding]::UTF8.GetString($bytes))
-            $expected = @('0-False-False','0-False-True')
-            $state = @{ index=0; part=0; cleaned=$false; phaseSeen=$false }
-            & $probe -ScratchParent $parent 2>$null 3>$null 4>$null 5>$null 6>$null | ForEach-Object {
-              $line = [string]$_
-              if ($line -ceq 'probe-cleanup ok' -or $line -ceq 'probe-cleanup failed') {
-                $state.cleaned = $line -ceq 'probe-cleanup ok'
-                Write-Host $line
-              } elseif ($line -cmatch '\Afailed (compile-api|archive|custody|rename|id-held|incumbent|namespace|tree-shape|git-bytes|pin-bytes|acl-source|acl-target|id-reopen) (none|[03]-(?:True|False)-(?:True|False))\z') {
-                if ($state.phaseSeen -or ($Matches[2] -cne 'none' -and $Matches[2] -cnotin $expected)) { throw 'Invalid failure receipt' }
-                $state.phaseSeen=$true
-                Write-Host ('failed-phase={0} case={1}' -f $Matches[1],$Matches[2])
-              } else {
-                if ($state.index -ge $expected.Count) { throw 'Unexpected case data' }
-                $case = [regex]::Escape($expected[$state.index])
-                $match = switch ($state.part) {
-                  0 { [regex]::Match($line, "\Arename $case ([0-9]{1,5})\z") }
-                  1 { [regex]::Match($line, "\Apresence $case [01] [01]\z") }
-                  2 { [regex]::Match($line, "\Acardinality $case [012]\z") }
-                  3 { [regex]::Match($line, "\Aacl-root $case(?: [01]){8}\z") }
-                  4 { [regex]::Match($line, "\Aacl-leaf $case(?: [01]){8}\z") }
-                  5 { [regex]::Match($line, "\Averified $case\z") }
-                }
-                if (!$match.Success -or ($state.part -eq 0 -and [int]$match.Groups[1].Value -gt 65535)) { throw 'Invalid canary receipt' }
-                Write-Host $line
-                $state.part++
-                if ($state.part -eq 6) { $state.part=0; $state.index++ }
-              }
-            }
-            if ($state.index -ne $expected.Count -or !$state.cleaned) { throw 'Incomplete canary receipts' }
-          } catch {
-            $m = [regex]::Match($_.Exception.Message, '\AWOSY-CANARY (compile-api|archive|custody|rename|id-held|incumbent|namespace|tree-shape|git-bytes|pin-bytes|acl-source|acl-target|id-reopen|cleanup) (none|[03]-(?:True|False)-(?:True|False))\z')
-            if ($state.phaseSeen) { }
-            elseif ($m.Success) { Write-Host ('failed-phase={0} case={1}' -f $m.Groups[1].Value,$m.Groups[2].Value) }
-            else { Write-Host 'failed-phase=wrapper case=none' }
-            $failed = $true
-          } finally {
-            if ($owned) {
-              try {
-                if ((Get-Item -LiteralPath $parent).Attributes -band [IO.FileAttributes]::ReparsePoint -or
-                    @(Get-ChildItem -LiteralPath $parent -Force).Count) { throw 'Unexpected canary cleanup state' }
-                Remove-Item -LiteralPath $parent
-                Write-Host 'wrapper-cleanup=ok'
-              } catch {
-                $failed = $true
-                Write-Host 'wrapper-cleanup=failed'
-              }
+          Write-Host 'BEGIN exact Windows base, toolchain, and source identities'
+          $sealed = Join-Path $env:GITHUB_WORKSPACE 'qualification/.github/windows-native-qa'
+          $source = Join-Path $env:GITHUB_WORKSPACE 'exact-source'
+          $records = @{
+            'qualify.ps1' = '1896f477b42e4502a86b78fcaad457ce3e84d4567eb3ef9ed8f264589cfe1ad7'
+            'installed-source.patch' = '33e807ba8956cd1d7352cbe3b3530da486f11d60a2aff95dee504580ceffd253'
+            'wosy-win-init-native-validation.ps1' = '2a25d0634ebe912e3a4d1cc2e6db3a6efcb6fdee3bb8e0274dba3967e107c5a9'
+          }
+          foreach ($item in $records.GetEnumerator()) {
+            if ((Get-FileHash -LiteralPath (Join-Path $sealed $item.Key)).Hash -ne $item.Value) {
+              throw "Exact input hash mismatch: $($item.Key)"
             }
           }
-          if ($failed) { throw 'Windows committed-archive rename canary failed' }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
+          if (!$vs) { throw 'Hosted runner lacks x64 MSVC' }
+          Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          if (!$env:LIB) { throw 'MSVC/SDK x64 library paths missing' }
+          $git = (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source
+          $cargo = (Get-Command cargo.exe -CommandType Application | Select-Object -First 1).Source
+          $patch = Join-Path $sealed 'installed-source.patch'
+          & $git -C $source apply --index $patch
+          if ($LASTEXITCODE) { throw 'Exact isolated installed candidate did not apply' }
+          $tree = & $git -C $source write-tree
+          if ($LASTEXITCODE -or $tree -cne 'f7800505a54451fd3c48aebf08c9b390c1daeaf7') { throw 'Unexpected installed candidate source tree' }
+          Write-Host "PASS exact installed candidate source tree $tree"
+          # The fresh qualification runner has no sccache. Override only this process.
+          $env:RUSTC_WRAPPER = ''
+          if (!(Test-Path Env:RUSTC_WRAPPER) -or $env:RUSTC_WRAPPER -cne '') { throw 'Expected an empty process-local Cargo wrapper override' }
+          Push-Location $source
+          $priorPolicy = $env:GIT_ALLOW_PROTOCOL
+          try {
+            $env:GIT_ALLOW_PROTOCOL = 'file'
+            Write-Host 'BEGIN fetch locked registry dependencies'
+            & $cargo fetch --locked --target x86_64-pc-windows-msvc
+            if ($LASTEXITCODE) { throw 'Locked dependency fetch failed' }
+          } finally {
+            [Environment]::SetEnvironmentVariable('GIT_ALLOW_PROTOCOL',$priorPolicy,'Process')
+            Pop-Location
+          }
+          # The private runner requires a clean committed checkout with exact candidate tree.
+          & $git -C $source -c user.name='Wosy qualification' -c user.email='qualification@example.invalid' -c commit.gpgsign=false commit --no-gpg-sign -m 'Isolated exact Windows qualification source'
+          if ($LASTEXITCODE) { throw 'Cannot freeze temporary source checkout' }
+          $actual = & $git -C $source rev-parse 'HEAD^{tree}'
+          if ($LASTEXITCODE -or $actual -cne 'f7800505a54451fd3c48aebf08c9b390c1daeaf7') { throw 'Temporary source commit differs' }
+          $env:WOSY_WINDOWS_QUALIFICATION_SOURCE = $source
+          $env:WOSY_WINDOWS_QUALIFICATION_RECIPE = Join-Path $sealed 'wosy-win-init-native-validation.ps1'
+          & (Join-Path $sealed 'qualify.ps1')

@@ -195,7 +195,7 @@ try {
     $git=(Get-Command git.exe -CommandType Application | Select-Object -First 1).Source
     $ps51=Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe'
     $tree=Invoke-Stage VerifyTree $git @('rev-parse','HEAD^{tree}') 15 -WorkingDirectory $source
-    if ($tree -cne '6acb61ce183fcd7b338b85f52ea4a4ab4d36c9a8') { throw 'Wrong frozen private CLI source tree' }
+    if ($tree -cne 'f7800505a54451fd3c48aebf08c9b390c1daeaf7') { throw 'Wrong frozen private CLI source tree' }
     $previous=@{}
     foreach($key in @('PATH','LLVM_SYS_181_PREFIX','CARGO_NET_OFFLINE','GIT_ALLOW_PROTOCOL','PSModulePath')) {
         $previous[$key]=[Environment]::GetEnvironmentVariable($key,'Process')
