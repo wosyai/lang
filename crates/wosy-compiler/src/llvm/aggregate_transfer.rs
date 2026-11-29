@@ -127,6 +127,7 @@ pub(super) struct AggregateEmitter<'ctx, 'plan> {
     projected_checked_pending: BTreeMap<usize, PointerValue<'ctx>>,
     projected_checked_live: BTreeMap<usize, (PointerValue<'ctx>, bool)>,
     projected_checked_consumed: usize,
+    inline_checked_discarded: BTreeSet<usize>,
     projected_checked_sent: bool,
     checked_backing_receiver: Option<PointerValue<'ctx>>,
     checked_backing_released: bool,
@@ -302,6 +303,7 @@ impl<'ctx, 'plan> AggregateEmitter<'ctx, 'plan> {
             projected_checked_pending: BTreeMap::new(),
             projected_checked_live: BTreeMap::new(),
             projected_checked_consumed: 0,
+            inline_checked_discarded: BTreeSet::new(),
             projected_checked_sent: false,
             checked_backing_receiver: None,
             checked_backing_released: false,
@@ -2084,7 +2086,7 @@ pub(super) fn emit_call<'ctx, 'module>(
     if aggregate.plan.multi_receives.contains_key(&ordinal) {
         return emit_multiple_owner_call(context, state, expression, arguments, project, ordinal).map(Some);
     }
-    if aggregate.plan.inline_checked_receivers.contains(&ordinal) {
+    if aggregate.plan.inline_checked_receivers.contains(&ordinal) || aggregate.plan.inline_checked_discards.contains_key(&ordinal) {
         return emit_inline_checked_backing(context, state, expression, arguments, project, ordinal).map(Some);
     }
     let forwards = forwards_checked_backing(&aggregate.plan, ordinal);
@@ -2137,7 +2139,9 @@ pub(super) fn try_emit_indexed_checked_backing<'ctx, 'module>(
     arguments: &[ScalarExpression], project: (&ScalarModule, &[&ScalarModule]),
 ) -> Result<Option<EmitValue<'ctx>>, String> {
     let Some(ordinal) = state.body_call_nodes.and_then(|nodes| nodes.expression_ordinal(expression)) else { return Ok(None); };
-    if !state.aggregate.as_ref().is_some_and(|frame| frame.plan.inline_checked_receivers.contains(&ordinal)) {
+    if !state.aggregate.as_ref().is_some_and(|frame|
+        frame.plan.inline_checked_receivers.contains(&ordinal) || frame.plan.inline_checked_discards.contains_key(&ordinal))
+    {
         return Ok(None);
     }
     emit_inline_checked_backing(context, state, expression, arguments, Some(project), ordinal).map(Some)
@@ -2166,7 +2170,10 @@ fn emit_inline_checked_backing<'ctx, 'module>(
         .map_err(builder_error)?;
     let base = state.builder.build_load(pointer, slot, "inline_checked_backing_base").map_err(builder_error)?.into_pointer_value();
     let frame = state.aggregate.as_mut().ok_or("missing inline checked caller frame")?;
-    if !frame.plan.projected_checked_receivers.contains_key(&ordinal)
+    if let Some(&optional) = frame.plan.inline_checked_discards.get(&ordinal) {
+        if !frame.inline_checked_discarded.insert(ordinal) { return Err("duplicate discarded anonymous checked receipt".into()); }
+        release_projected_checked_backings(context, state, std::iter::once((base, optional)))?;
+    } else if !frame.plan.projected_checked_receivers.contains_key(&ordinal)
         || frame.projected_checked_pending.insert(ordinal, base).is_some()
     {
         return Err("duplicate or unsealed inline checked origin receipt".into());
@@ -3385,6 +3392,7 @@ pub(super) fn finish_return<'ctx>(
     if aggregate.plan.projected_checked_return.is_some() != aggregate.projected_checked_sent
         || !aggregate.projected_checked_pending.is_empty() || !aggregate.projected_checked_live.is_empty()
         || aggregate.projected_checked_consumed != aggregate.plan.projected_checked_receivers.len()
+        || aggregate.inline_checked_discarded.len() != aggregate.plan.inline_checked_discards.len()
     {
         return Err("incomplete checked projected return transfer or release".into());
     }

@@ -4854,6 +4854,50 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %selector) {{
 }
 
 #[test]
+fn checked_projected_reference_retires_discard_before_next_anonymous_call() {
+    let text = authored_inline_checked_table().replace("    *u64(u64) selected = slots[selector];\n", "")
+        .replace("    *u64 chosen = selected(count);", "    slots[selector](count + 1);\n    *u64 chosen = slots[selector](count + 2);");
+    let optional = nullable_inline_checked_table(&text)
+        .replace("    slots[selector](count + 1);", "    slots[selector](count);")
+        .replace("chosen = slots[selector](count + 2);", "chosen = slots[selector](count + 1);");
+    for (nullable, text) in [(false, text.as_str()), (true, optional.as_str())] {
+        let source = source("checked_projected_inline_family_discard", "src/main.w");
+        for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            let prepared = prepare_scalar_project_with_access(vec![(declarations(&source, &text), Vec::new())],
+                vec![source.clone()], ScalarPreparationInputs { target_layout },
+                Some(wosy_stdlib_source::CheckedAccessComponent::linked()))
+                .unwrap_or_else(|failure| panic!("{target_layout:?}: {:?}", failure.diagnostics));
+            let build = analyze_scalar_build(&prepared);
+            assert!(build.diagnostics().is_empty(), "{target_layout:?}: {:?}", build.diagnostics());
+            let ir = emit_scalar_build_project_llvm(&build).unwrap_or_else(|failure| panic!("{target_layout:?}: {failure}")).to_text();
+            let relevant = ir.lines().filter(|line| line.contains("inline_checked_backing_call") && line.contains(" = call ")
+                || line.contains("call void @__wosy_core_free(ptr %inline_checked_backing_base")).collect::<Vec<_>>();
+            assert_eq!(relevant.len(), 4);
+            assert!(relevant[0].contains(" = call ") && relevant[1].contains("@__wosy_core_free")
+                && relevant[2].contains(" = call ") && relevant[3].contains("@__wosy_core_free"), "{relevant:?}");
+            assert_eq!(ir.matches("icmp ne ptr %inline_checked_backing_base").count(), if nullable { 2 } else { 0 });
+            if let Some(dir) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
+                let context = Context::create();
+                let module = context.create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
+                    ir.as_bytes(), "discarded and consumed anonymous checked originals")).unwrap();
+                module.verify().unwrap();
+                let observer = function_with_suffix(&module, "observe");
+                let layout = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+                let ir = ir.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
+                let adapter = format!(r#"
+define i64 @wosy_checked_projected_observe(i64 %count, i64 %selector) {{
+    %result = call i64 @{observer}(i64 %count, i64 %selector)
+    ret i64 %result
+}}
+"#);
+                std::fs::write(std::path::PathBuf::from(dir).join(format!("{layout}-inline-checked-discard{}.ll",
+                    if nullable { "-null" } else { "" })), format!("{ir}{adapter}")).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
 fn checked_projected_reference_returns_an_interior_copy_row_field() {
     let source_text = include_str!("fixtures/projected-owner-returned-indexed-reference.w")
         .replace("struct Leaf { u64[] payload; }",
