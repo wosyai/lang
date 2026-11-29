@@ -5033,6 +5033,70 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %index) {{
     }
 }
 
+#[test]
+fn checked_projected_reference_preserves_one_concrete_generic_original_through_grounded_recursive_relays() {
+    let text = include_str!("fixtures/projected-owner-returned-indexed-reference.w")
+        .replace("*u64(u64,u64) _make = fn(count,index) {",
+            "generic T;\n*!u64(u64,u64,T) _make = fn(count,index,tag) {\n    T exact = tag;\n    exact;")
+        .replace("&root[0].tips[0].payload[index]", "&!root[0].tips[0].payload[index]")
+        .replace("u64(u64,u64) observe", r#"*!u64(u64,u64,u64) _relay = fn(count,index,remaining) {
+    if (remaining == 0) { _make<bool>(count,index,true) } else { _relay(count,index,remaining-1) }
+};
+u64(u64,u64) observe"#)
+        .replace("*u64 result = _make(count,index);\n    if (result == null) { 0 } else { *result }",
+            "*!u64 result = _relay(count,index,64+count+index); *result = 37; *result");
+    let mutual = text.replace("_relay(count,index,remaining-1)", "_again(count,index,remaining-1)")
+        .replace("u64(u64,u64) observe",
+            "*!u64(u64,u64,u64) _again = fn(count,index,remaining) { _relay(count,index,remaining) };\nu64(u64,u64) observe");
+    let nullable = text.replace("&!root[0].tips[0].payload[index]",
+        "if (index == count) { null } else { &!root[0].tips[0].payload[index] }")
+        .replace("*result = 37; *result", "if (result == null) { 0 } else { *result = 37; *result }");
+    let two = mutual.replace("_make<bool>(count,index,true)",
+        "if (index == 0) { _make<bool>(count,index,true) } else { _make<u16>(count+1,index,300) }");
+    let source = source("checked-grounded-concrete-recursive-relay", "src/main.w");
+    for (suffix, text) in [("", &text), ("-mutual", &mutual), ("-null", &nullable), ("-two", &two)] {
+        for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            let prepared = prepare_scalar_project_with_access(vec![(declarations(&source, &text), Vec::new())],
+                vec![source.clone()], ScalarPreparationInputs { target_layout }, Some(wosy_stdlib_source::CheckedAccessComponent::linked()))
+                .unwrap_or_else(|failure| panic!("{target_layout:?}: {:?}", failure.diagnostics));
+            let build = analyze_scalar_build(&prepared);
+            assert!(build.diagnostics().is_empty(), "{target_layout:?}: {:?}", build.diagnostics());
+            let ir = emit_scalar_build_project_llvm(&build).unwrap_or_else(|failure| panic!("{target_layout:?}: {failure}")).to_text();
+            let context = Context::create();
+            let module = context.create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
+                ir.as_bytes(), "grounded recursive relay keeps actual projected ownership")).unwrap();
+            module.verify().unwrap();
+            use inkwell::values::AnyValue;
+            let relay = module.get_function(&function_with_suffix(&module, "_relay")).unwrap();
+            assert_eq!(relay.count_params(), 4);
+            let body = relay.print_to_string().to_string();
+            assert_eq!(body.lines().filter(|line| line.contains("checked_backing_call") && line.contains(" = call ")).count(), if suffix == "-two" { 3 } else { 2 });
+            assert!(!body.contains("@__wosy_core_alloc") && !body.contains("@__wosy_core_free"));
+            if matches!(suffix, "-mutual" | "-two") {
+                let mutual_ir = module.get_function(&function_with_suffix(&module, "_again")).unwrap();
+                assert_eq!(mutual_ir.count_params(), 4);
+                let body = mutual_ir.print_to_string().to_string();
+                assert_eq!(body.lines().filter(|line| line.contains("checked_backing_call") && line.contains(" = call ")).count(), 1);
+                assert!(!body.contains("@__wosy_core_alloc") && !body.contains("@__wosy_core_free"));
+            }
+            assert_eq!(ir.contains("checked_projected_present"), suffix == "-null");
+            let observer = function_with_suffix(&module, "observe");
+            if let Some(dir) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
+                let layout = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+                let ir = ir.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
+                let adapter = format!(r#"
+define i64 @wosy_checked_projected_observe(i64 %count, i64 %index) {{
+    %result = call i64 @{observer}(i64 %count, i64 %index)
+    ret i64 %result
+}}
+    "#);
+                std::fs::write(std::path::PathBuf::from(dir).join(format!("{layout}-checked-grounded-concrete-recursive-relay{suffix}.ll")),
+                    format!("{ir}{adapter}")).unwrap();
+            }
+        }
+    }
+}
+
 fn authored_inline_checked_table() -> String {
     include_str!("fixtures/projected-owner-inline-tree.w")
         .replace("Branch[](u64)", "*u64(u64)")
