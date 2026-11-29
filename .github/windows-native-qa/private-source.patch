@@ -1,0 +1,161 @@
+diff --git a/crates/wosy-cli/Cargo.toml b/crates/wosy-cli/Cargo.toml
+index 2ca8e4f6bc9ff7c7ebad8dbfc5fe674256f0138d..623f67656c0400a5e59b8b5b113c65f97109bb10 100644
+--- a/crates/wosy-cli/Cargo.toml
++++ b/crates/wosy-cli/Cargo.toml
+@@ -5,6 +5,7 @@ edition.workspace = true
+ license.workspace = true
+ 
+ [features]
++private-windows-reviewed-https = ["wosy-project/private-windows-reviewed-https"]
+ # The standard CLI exposes `check`. The opt-out keeps a build-only developer configuration.
+ default = ["internal-checker"]
+ internal-checker = ["wosy-compiler/internal-checker", "wosy-project/internal-checker", "dep:rustix", "dep:libc", "dep:toml_edit"]
+diff --git a/crates/wosy-project/Cargo.toml b/crates/wosy-project/Cargo.toml
+index e9303dfc2fae348d040f02754ec684a9dd7b8545..730c0f7a4d35a59ae2315dc9642a6c3b4f50fe8d 100644
+--- a/crates/wosy-project/Cargo.toml
++++ b/crates/wosy-project/Cargo.toml
+@@ -5,6 +5,7 @@ edition.workspace = true
+ license.workspace = true
+ 
+ [features]
++private-windows-reviewed-https = []
+ internal-checker = []
+ 
+ [dependencies]
+diff --git a/crates/wosy-project/src/packages/git_sync.rs b/crates/wosy-project/src/packages/git_sync.rs
+index 11ec534daad819d59da1482defc1b5fde533b75d..0d31a7196309c65ae64ed666921d06f25cf452ee 100644
+--- a/crates/wosy-project/src/packages/git_sync.rs
++++ b/crates/wosy-project/src/packages/git_sync.rs
+@@ -347,13 +347,21 @@ impl Staging {
+         source: &GitSource,
+         revision: &GitOid,
+     ) -> Result<PristinePackage, String> {
+-        #[cfg(windows)]
++        #[cfg(all(windows, feature = "private-windows-reviewed-https"))]
++        let reviewed_https = is_reviewed_windows_https(git, source);
++        #[cfg(all(windows, feature = "private-windows-reviewed-https"))]
++        let owned_origin = if reviewed_https { None } else { hold_private_origin(git, source)? };
++        #[cfg(all(windows, not(feature = "private-windows-reviewed-https")))]
+         let owned_origin = hold_private_origin(git, source)?;
+         let (checkout, unused_repository, stage) = {
+             let staging = self.workspace(git)?;
+             let (checkout, repository) = staging.git_paths(slot)?;
+             (checkout, repository, staging.handle.clone())
+         };
++        #[cfg(all(windows, feature = "private-windows-reviewed-https"))]
++        if reviewed_https && revision.as_str() != WINDOWS_HTTPS_PIN {
++            return Err("private Windows HTTPS accepts only the reviewed exact commit".into());
++        }
+         let key = (source.origin.clone(), revision.clone());
+         let repository = if let Some(repository) = self.exact.get(&key) {
+             repository.clone()
+@@ -362,6 +370,15 @@ impl Staging {
+             if let Some((origin, _metadata)) = &owned_origin {
+                 fetch_windows_local(&git.directory, &stage, &unused_repository, origin, revision, false)?;
+             } else {
++                #[cfg(feature = "private-windows-reviewed-https")]
++                if reviewed_https {
++                    fetch_windows_reviewed_https(git, &stage, &unused_repository, revision)?;
++                }
++                #[cfg(feature = "private-windows-reviewed-https")]
++                if !reviewed_https {
++                    fetch_exact(&git.directory, &stage, &unused_repository, source, revision)?;
++                }
++                #[cfg(not(feature = "private-windows-reviewed-https"))]
+                 fetch_exact(&git.directory, &stage, &unused_repository, source, revision)?;
+             }
+             #[cfg(not(windows))]
+@@ -406,6 +423,13 @@ impl Staging {
+         source: &GitSource,
+         history: bool,
+     ) -> Result<(PristinePackage, GitOid), String> {
++        #[cfg(all(windows, feature = "private-windows-reviewed-https"))]
++        if is_reviewed_windows_https(git, source) {
++            if history { return Err("private Windows HTTPS does not qualify advancing the reviewed pin".into()); }
++            let revision = GitOid::from_rev_parse(format!("{WINDOWS_HTTPS_PIN}\n").as_bytes())?;
++            let pristine = self.fetch(git, slot, source, &revision)?;
++            return Ok((pristine, revision));
++        }
+         #[cfg(windows)]
+         let owned_origin = hold_private_origin(git, source)?;
+         let (checkout, unused_repository, stage) = {
+@@ -1370,6 +1394,70 @@ fn fetch_windows_local(
+ }
+ 
+ 
++#[cfg(all(windows, feature = "private-windows-reviewed-https"))]
++const WINDOWS_HTTPS_ORIGIN: &str = "https://github.com/wosyai/lang.git";
++#[cfg(all(windows, feature = "private-windows-reviewed-https"))]
++const WINDOWS_HTTPS_PIN: &str = "4fb804b663eb11ce73591bc39113979f10db13d0";
++
++#[cfg(all(windows, feature = "private-windows-reviewed-https"))]
++fn is_reviewed_windows_https(git: &GitProject, source: &GitSource) -> bool {
++    git.directory.is_detached_windows()
++        && source.origin == WINDOWS_HTTPS_ORIGIN
++        && source.package_path == "stdlib"
++}
++
++#[cfg(all(windows, feature = "private-windows-reviewed-https"))]
++fn fetch_windows_reviewed_https(
++    git: &GitProject, stage: &GitDirectory, repository: &Path, revision: &GitOid,
++) -> Result<(), String> {
++    if revision.as_str() != WINDOWS_HTTPS_PIN {
++        return Err("private Windows HTTPS accepts only the reviewed exact commit".into());
++    }
++    if std::env::var_os("GIT_ALLOW_PROTOCOL").is_some_and(|allowed|
++        !allowed.to_str().is_some_and(|list| list.split(':').any(|name| name == "https")))
++    {
++        return Err("private Windows HTTPS is excluded by GIT_ALLOW_PROTOCOL".into());
++    }
++    fs::create_dir(repository).map_err(|error| format!("cannot create held bare repository: {error}"))?;
++    let cwd = held_bare_receiver(stage, repository)?;
++    checked_output(
++        git_command(&git.directory, stage, None)?.current_dir(cwd)
++            .args(["init", "--quiet", "--bare", "--template=", "--object-format=sha1", "."]),
++        "init private HTTPS receiver",
++    )?;
++    let home = stage.descriptor_path().map_err(|error| format!("cannot open held HTTPS home: {error}"))?;
++    let mut command = git_command(&git.directory, stage, Some(repository))?;
++    // The inherited Windows command is already config-isolated and relative to
++    // the verified bare receiver. Only this exact fetch opens HTTPS.
++    command.env("GIT_ALLOW_PROTOCOL", "https")
++        .env("HOME", &home).env("USERPROFILE", &home).env("XDG_CONFIG_HOME", &home)
++        .env("GCM_INTERACTIVE", "never");
++    for key in [
++        "GIT_ASKPASS", "SSH_ASKPASS", "GIT_SSL_NO_VERIFY", "GIT_SSL_CAINFO",
++        "GIT_SSL_CAPATH", "GIT_SSL_CERT", "GIT_SSL_KEY", "GIT_SSL_CERT_PASSWORD_PROTECTED",
++        "GIT_SSL_VERSION", "GIT_SSL_CIPHER_LIST", "CURL_CA_BUNDLE", "SSL_CERT_FILE",
++        "SSL_CERT_DIR", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "NETRC",
++        "GIT_TRACE", "GIT_TRACE_CURL", "GIT_CURL_VERBOSE", "SSLKEYLOGFILE",
++        "GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE2_PERF",
++    ] {
++        command.env_remove(key);
++    }
++    // Global options must precede the fetch subcommand, even after --git-dir.
++    checked_output(command.args([
++        "-c", "protocol.allow=never", "-c", "protocol.https.allow=always",
++        "-c", "http.sslVerify=true", "-c", "http.schannelCheckRevoke=true",
++        "-c", "http.followRedirects=false", "-c", "http.proxy=",
++        "-c", "http.extraHeader=", "-c", "http.emptyAuth=false",
++        "-c", "http.delegation=none", "-c", "credential.helper=", "-c", "core.askPass=",
++        "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--depth=1", "--",
++        WINDOWS_HTTPS_ORIGIN, WINDOWS_HTTPS_PIN,
++    ]), "fetch private reviewed HTTPS pin")?;
++    if read_oid(&git.directory, stage, repository, "FETCH_HEAD^{commit}")? != *revision {
++        return Err("private Windows HTTPS returned a different commit".into());
++    }
++    Ok(())
++}
++
+ fn fetch_exact(
+     project: &GitDirectory,
+     stage: &GitDirectory,
+@@ -1444,7 +1532,7 @@ fn validate_windows_blob_path(path: &Path) -> Result<(), String> {
+         let stem = name.split('.').next().unwrap_or("").trim_end_matches(' ').to_ascii_uppercase();
+         let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+             || ["COM", "LPT"].iter().any(|prefix| stem.strip_prefix(prefix)
+-                .is_some_and(|suffix| matches!(suffix, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")));
++                .is_some_and(|suffix| matches!(suffix, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "┬╣" | "┬▓" | "┬│")));
+         if reserved || name.ends_with(['.', ' ']) || name.encode_utf16().count() > 255
+             || name.chars().any(|c| c < ' ' || matches!(c, ':' | '/' | '\\' | '<' | '>' | '"' | '|' | '?' | '*')) {
+             return Err(format!("invalid Windows Git file component {name:?}"));

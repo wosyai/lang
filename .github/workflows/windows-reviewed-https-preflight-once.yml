@@ -1,4 +1,4 @@
-name: Windows exact LLVM archive selective extraction (one-off)
+name: Windows exact Wosy release links and package check (one-off)
 on:
   push:
     branches: [test/windows-reviewed-https-preflight-once]
@@ -7,22 +7,60 @@ permissions:
 jobs:
   qualify:
     runs-on: windows-2022
-    timeout-minutes: 15
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
+          path: qualification
           persist-credentials: false
-      - name: Verify pinned archive with runner-provided 7-Zip
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: exact-source
+          ref: 7dc91bd4cd637c8a3798239d9e2481ccf47d56a4
+          persist-credentials: false
+      - name: Run exact native Wosy qualification in runner scratch
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          Write-Host 'BEGIN exact native SDK and archive-only qualification'
-          $script = '.github/wosy-win-llvm-archive-7zip.ps1'
-          if ((Get-FileHash -LiteralPath $script).Hash -ne '19db1c7c4b68bbfc6412eed54335d3ee00273607bbdd9011f2a05e1f8d85bd36') { throw 'Diagnostic script integrity failure' }
+          $ProgressPreference = 'SilentlyContinue'
+          Write-Host 'BEGIN exact Windows base, toolchain, and source identities'
+          $sealed = Join-Path $env:GITHUB_WORKSPACE 'qualification/.github/windows-native-qa'
+          $source = Join-Path $env:GITHUB_WORKSPACE 'exact-source'
+          $records = @{
+            'qualify.ps1' = '667c4f5fcb69297d80dba2932c5bf88b298f94fa9baf6b435b84750a90e6958a'
+            'private-source.patch' = '2f026dcf13b1d86c87d086511af6dc2e35b1249547505f07deb69deb78322cb4'
+            'private-qualification.ps1' = '71e6cab1db30d214333198839537aea2e39a3628536dd102f235ae2cafcac406'
+          }
+          foreach ($item in $records.GetEnumerator()) {
+            if ((Get-FileHash -LiteralPath (Join-Path $sealed $item.Key)).Hash -ne $item.Value) {
+              throw "Exact input hash mismatch: $($item.Key)"
+            }
+          }
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
           $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
-          if (!$vs) { throw 'Runner lacks exact native x64 C++ tools' }
+          if (!$vs) { throw 'Hosted runner lacks x64 MSVC' }
           Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
           Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
-          if (!$env:LIB) { throw 'Runner did not provide x64 MSVC/SDK LIB' }
-          & $script
+          if (!$env:LIB) { throw 'MSVC/SDK x64 library paths missing' }
+          $git = (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source
+          $cargo = (Get-Command cargo.exe -CommandType Application | Select-Object -First 1).Source
+          $patch = Join-Path $sealed 'private-source.patch'
+          & $git -C $source apply --index $patch
+          if ($LASTEXITCODE) { throw 'Exact isolated source patch did not apply' }
+          $tree = & $git -C $source write-tree
+          if ($LASTEXITCODE -or $tree -cne '1cea541916b461f08b3b5a383be76b1fed2455d9') { throw "Unexpected source tree: $tree" }
+          Write-Host "PASS exact source tree $tree"
+          Push-Location $source
+          $priorPolicy = $env:GIT_ALLOW_PROTOCOL
+          try {
+            $env:GIT_ALLOW_PROTOCOL = 'file'
+            Write-Host 'BEGIN fetch locked registry dependencies'
+            & $cargo fetch --locked --target x86_64-pc-windows-msvc
+            if ($LASTEXITCODE) { throw 'Locked dependency fetch failed' }
+          } finally {
+            [Environment]::SetEnvironmentVariable('GIT_ALLOW_PROTOCOL',$priorPolicy,'Process')
+            Pop-Location
+          }
+          $env:WOSY_WINDOWS_QUALIFICATION_SOURCE = $source
+          $env:WOSY_WINDOWS_QUALIFICATION_RECIPE = Join-Path $sealed 'private-qualification.ps1'
+          & (Join-Path $sealed 'qualify.ps1')

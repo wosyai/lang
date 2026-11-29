@@ -1,2 +1,4 @@
 wosy-win-llvm-archive-diagnostic.ps1 text eol=lf
 wosy-win-llvm-archive-7zip.ps1 text eol=lf
+windows-native-qa/*.ps1 text eol=lf
+windows-native-qa/*.patch text eol=lf
