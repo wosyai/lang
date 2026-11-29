@@ -23516,24 +23516,89 @@ run(true,3,5,7,6);
             Err(failure) => failure.into_ordered_diagnostics(),
         };
         assert!(diagnostics.iter().any(|error| error.code == "B0003"), "{diagnostics:?}");
+        let composed = text.replace("*(u64[]) view = &restored[0].child;",
+            "Row[] ending = restored; *(u64[]) view = &ending[0].child;");
+        for (candidate, fixture) in [(text, "indexed-carrier-move"),
+            (composed.as_str(), "indexed-carrier-composed")] {
+            let prepared = prepare(candidate).unwrap_or_else(|failure| panic!("{:?}", failure.into_ordered_diagnostics()));
+            let build = analyze_scalar_build(&prepared);
+            assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+            let ir = emit_scalar_build_project_llvm(&build).unwrap().to_text();
+            let run = project_function_name(&source, "run");
+            let caller = self_tail_test_body(&ir, "i64", &run);
+            assert_eq!(caller.matches("call ptr @__wosy_core_alloc").count(), 3, "{caller}");
+            assert_eq!(caller.matches("call void @__wosy_core_free").count(), 3, "{caller}");
+            if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
+                let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+                let adapter = format!(r#"
+    define i64 @wosy_indexed_carrier_move(i64 %flag, i64 %rows, i64 %first, i64 %other, i64 %i) {{
+        %change = icmp ne i64 %flag, 0
+        %value = call i64 @{run}(i1 %change, i64 %rows, i64 %first, i64 %other, i64 %i)
+        ret i64 %value
+    }}
+    "#);
+                write_projected_owner_qualification(out, target, fixture, &ir, &adapter);
+            }
+        }
+    }
+}
+
+#[test]
+fn projected_owner_indexed_child_accepts_a_generic_move_only_inline_row() {
+    let text = "%%start
+struct Cell { u8 tag; u64 value; }
+struct Row { u64 marker; Cell[] child; }
+generic T;
+unit(*!(T[]),u64,T) write = fn(view,index,item) { (*view)[index] = item; };
+u64(u64,u64,u64,u64) run = fn(count,extent,index,sentinel) {
+    Row[count] rows;
+    Cell[extent] backing;
+    rows[0].child = backing;
+    Cell item = { .tag = 23; .value = sentinel; };
+    write<Cell>(&!rows[0].child,index,item);
+    sentinel
+};
+run(3,5,4,101);
+%%end";
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let source = SourceIdentity::new("project".into(), "package".into(), "src/projected-indexed-move-row-value.w".into(), "r1".into());
+        let prepare = |text: &str| {
+            let parsed = parse_source(source.clone(), text.to_owned(), &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            crate::prepare_scalar_project_with_access(
+                vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+                vec![source.clone()], ScalarPreparationInputs { target_layout: layout },
+                Some(wosy_stdlib_source::CheckedAccessComponent::linked()))
+        };
+        let repeated = text.replace("    sentinel
+", "    write<Cell>(&!rows[0].child,index,item);
+    sentinel
+");
+        let diagnostics = match prepare(&repeated) {
+            Ok(prepared) => analyze_scalar_build(&prepared).diagnostics().to_vec(),
+            Err(failure) => failure.into_ordered_diagnostics(),
+        };
+        assert!(diagnostics.iter().any(|error| error.code == "B0003"), "{diagnostics:?}");
         let prepared = prepare(text).unwrap_or_else(|failure| panic!("{:?}", failure.into_ordered_diagnostics()));
         let build = analyze_scalar_build(&prepared);
         assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
         let ir = emit_scalar_build_project_llvm(&build).unwrap().to_text();
         let run = project_function_name(&source, "run");
         let caller = self_tail_test_body(&ir, "i64", &run);
-        assert_eq!(caller.matches("call ptr @__wosy_core_alloc").count(), 3, "{caller}");
-        assert_eq!(caller.matches("call void @__wosy_core_free").count(), 3, "{caller}");
+        let worker = super::generic_specialization_name(&project_function_name(&source, "write"),
+            &[ScalarType::Struct(crate::ScalarStructId { source: source.clone(), index: 0 })]);
+        assert!(caller.contains(&format!("call void @{worker}")), "{caller}");
+        let writer = self_tail_test_body(&ir, "internal void", &worker);
+        assert!(writer.contains("getelementptr inbounds [16 x i8]"), "{writer}");
         if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
             let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
             let adapter = format!(r#"
-define i64 @wosy_indexed_carrier_move(i64 %flag, i64 %rows, i64 %first, i64 %other, i64 %i) {{
-    %change = icmp ne i64 %flag, 0
-    %value = call i64 @{run}(i1 %change, i64 %rows, i64 %first, i64 %other, i64 %i)
-    ret i64 %value
+define i64 @wosy_indexed_move_row(i64 %rows, i64 %extent, i64 %i, i64 %value) {{
+    %output = call i64 @{run}(i64 %rows, i64 %extent, i64 %i, i64 %value)
+    ret i64 %output
 }}
 "#);
-            write_projected_owner_qualification(out, target, "indexed-carrier-move", &ir, &adapter);
+            write_projected_owner_qualification(out, target, "indexed-move-row", &ir, &adapter);
         }
     }
 }

@@ -915,7 +915,7 @@ impl<'a> ProjectedExtents<'a> {
             roots.push(Probe::Before(exit, owner, &[]));
         }
         for (&issue, receipt) in &self.facts.indexed_owner_borrows {
-            if self.facts.indexed_detached_roots.contains_key(&receipt.owner) {
+            if wrapped.contains(self.indexed_root(&receipt.owner)) {
                 roots.push(Probe::Before(issue, &receipt.owner, &[]));
             }
         }
@@ -1265,9 +1265,15 @@ impl<'a> ProjectedExtents<'a> {
                 match transition {
                     T::Construction { owner, .. } | T::Standard { owner, .. } =>
                         if !live.owners.insert((owner, None)) { return None; },
-                    T::IndexedMove { owner, transfer, .. } => {
+                    T::IndexedMove { owner, source, transfer, .. } => {
                         if !live.pending.remove(&(*transfer, None)) || !live.owners.insert((owner, None)) {
                             return None;
+                        }
+                        // A vacant carrier is not a second owner. Its
+                        // cleanup obligation follows the one actual local
+                        // owner after another complete array move.
+                        for detached in live.vacant.values_mut() {
+                            if *detached == Some(*source) { *detached = Some(*owner); }
                         }
                     }
                     T::FieldFromLiteral { owner, field, transfer, .. }

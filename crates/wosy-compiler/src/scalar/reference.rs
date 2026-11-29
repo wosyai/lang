@@ -6916,6 +6916,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     || previous != element || transfer.successors.as_slice() != [bind]
                 { return None; }
                 let root = self.proof_points.indexed_owner_moves.get(source).map(|receipt| receipt.root.clone())
+                    .or_else(|| self.proof_points.indexed_detached_roots.get(source).cloned())
                     .or_else(|| self.cfg.allocations.contains(source).then(|| source.clone()))?;
                 Some((destination.clone(), super::control::IndexedOwnerMove {
                     source: source.clone(), root, bind, value, moved: *moved, rhs: primary_ordinal,
