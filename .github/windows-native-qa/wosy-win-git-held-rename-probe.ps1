@@ -3,7 +3,9 @@ $ScratchParent=(Resolve-Path -LiteralPath $ScratchParent).ProviderPath
 $ErrorActionPreference='Stop'
 $root=Join-Path $ScratchParent ('rename-'+[guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($root)
-$env:TEMP=$root;$env:TMP=$root
+$oldTemp=$env:TEMP;$oldTmp=$env:TMP
+$env:TEMP=$ScratchParent;$env:TMP=$ScratchParent
+$phase='compile-api';$caseId='none'
 try {
 Add-Type -TypeDefinition @"
 using System;
@@ -38,6 +40,9 @@ public static class FreshRename {
  }
 }
 "@
+[Environment]::SetEnvironmentVariable('TEMP',$oldTemp,'Process')
+[Environment]::SetEnvironmentVariable('TMP',$oldTmp,'Process')
+$phase='archive'
 $git=(Get-Command git.exe -CommandType Application | Select-Object -First 1).Source
 $env:GIT_ALLOW_PROTOCOL='file';$env:GIT_CONFIG_NOSYSTEM='1';$env:GIT_CONFIG_GLOBAL='NUL';$env:GIT_TERMINAL_PROMPT='0'
 function GitFixture { & $git @args; if($LASTEXITCODE){throw 'owned Git failed'} }
@@ -65,6 +70,7 @@ foreach($flags in @([uint32]3,[uint32]0)){
  if(!$flags){$cells+=,@($false,$true)}
  foreach($variant in $cells){
   $d=$variant[0];$incumbent=$variant[1]
+  $caseId="$flags-$d-$incumbent";$phase='custody'
   $cell=Join-Path $root "$flags-$d-$incumbent"
   $from=Join-Path $cell 'source_parent\outer'
   $target=Join-Path $cell 'target'
@@ -98,6 +104,7 @@ foreach($flags in @([uint32]3,[uint32]0)){
   try {
    $sourceId=[FreshRename]::Id($source);$targetId=[FreshRename]::Id($targetHandle)
    if($sourceId -ceq $targetId){throw 'unexpected alias'}
+   $phase='rename'
    $code=[FreshRename]::Rename($source,$targetHandle,'outer',$flags)
    if([FreshRename]::Id($source) -cne $sourceId -or [FreshRename]::Id($targetHandle) -cne $targetId){throw 'held identity changed'}
    if([FreshRename]::Id($pinHandle) -cne $pinHandleId -or [FreshRename]::Id($ancestor) -cne $ancestorId){throw 'pin/ancestor changed'}
@@ -107,6 +114,7 @@ foreach($flags in @([uint32]3,[uint32]0)){
    $old=[FreshRename]::Open($published,$attrs,7)
    try{if([FreshRename]::Id($old) -cne $oldId){throw 'incumbent identity changed'}}finally{$old.Dispose()}
   }
+  $phase='verify'
   if($code -eq 0){$chosen=$published;$absent=$from}else{$chosen=$from;$absent=$published}
   if((!$incumbent -and (Test-Path -LiteralPath $absent)) -or @(Get-ChildItem -LiteralPath $chosen -Force).Count -ne 1 -or
       (Get-FileHash -LiteralPath (Join-Path $chosen 'library.w')).Hash -cne $contentHash -or
@@ -118,7 +126,11 @@ foreach($flags in @([uint32]3,[uint32]0)){
  }
 }
 Write-Output "OS $([Environment]::OSVersion.VersionString); PS $($PSVersionTable.PSVersion)"
+}catch{
+ throw "WOSY-CANARY $phase $caseId"
 }finally{
+ [Environment]::SetEnvironmentVariable('TEMP',$oldTemp,'Process')
+ [Environment]::SetEnvironmentVariable('TMP',$oldTmp,'Process')
  if((Split-Path -Parent $root) -cne $ScratchParent -or (Split-Path -Leaf $root) -cnotmatch '^rename-[a-f0-9]{32}$' -or ((Get-Item -LiteralPath $root).Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'scratch custody'}
  Remove-Item -LiteralPath $root -Recurse -Force
 }

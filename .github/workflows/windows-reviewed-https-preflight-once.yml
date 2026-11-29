@@ -42,12 +42,12 @@ jobs:
               $stderr = $p.StandardError.ReadToEndAsync()
               $p.StandardOutput.BaseStream.CopyTo($buffer)
               $p.WaitForExit()
-              if ($p.ExitCode -ne 0 -or $buffer.Length -ne 7705) { throw 'Canary blob extraction failed' }
+              if ($p.ExitCode -ne 0 -or $buffer.Length -ne 8201) { throw 'Canary blob extraction failed' }
               $bytes = $buffer.ToArray()
             } finally { $p.Dispose(); $buffer.Dispose() }
             $sha = [Security.Cryptography.SHA256]::Create()
             try { $actual = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '') } finally { $sha.Dispose() }
-            if ($actual -cne 'CFCC5E8A37EE56A2373CDAD29C32790AF54EAE88DBE7410A21E265EE700CDDBF') { throw 'Canary blob integrity failed' }
+            if ($actual -cne 'B537E2C05E7C5CFD27EBB458B95AC56455484550C59DD3C18BDB6B623602EB50') { throw 'Canary blob integrity failed' }
             $probe = [ScriptBlock]::Create([Text.Encoding]::UTF8.GetString($bytes))
             $receipts = @(& $probe -ScratchParent $parent 2>$null 3>$null 4>$null 5>$null 6>$null)
             $expected = @('3-True-False','3-False-False','0-True-False','0-False-False','0-False-True')
@@ -62,6 +62,9 @@ jobs:
             if ($seen.Count -ne $expected.Count) { throw 'Incomplete canary matrix' }
             foreach ($case in $expected) { Write-Host ('case {0} Win32={1}' -f $case,$seen[$case]) }
           } catch {
+            $m = [regex]::Match($_.Exception.Message, '\AWOSY-CANARY (compile-api|archive|custody|rename|verify) (none|[03]-(?:True|False)-(?:True|False))\z')
+            if ($m.Success) { Write-Host ('failed-phase={0} case={1}' -f $m.Groups[1].Value,$m.Groups[2].Value) }
+            else { Write-Host 'failed-phase=wrapper case=none' }
             $failed = $true
           } finally {
             if ($owned) {
