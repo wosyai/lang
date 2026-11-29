@@ -1737,10 +1737,10 @@ fn proof_where_intersects_multiple_wide_unions_before_exact_array_witnesses() {
 }
 
 #[test]
-fn proof_where_keeps_independent_domains_separate_and_rejects_coupled_disjunctions() {
+fn proof_where_keeps_independent_and_coupled_domains_exact() {
     use wosy_compiler::{
         check_loaded_scalar_ordered_local_proof_contexts, parse_proof_source, ScalarCheckerScope,
-        ScalarOrderedCheckerOutcome, ScalarPreparationInputs, ScalarTargetLayout,
+        ScalarPreparationInputs, ScalarTargetLayout,
     };
     let owner = wosy_syntax::SourceIdentity::new("local".into(), "app".into(), "src/main.w".into(),
         "typed-independent-proof-where".into());
@@ -1766,14 +1766,20 @@ fn proof_where_keeps_independent_domains_separate_and_rejects_coupled_disjunctio
         for scope in [ScalarCheckerScope::CurrentPackage, ScalarCheckerScope::MainFlowOnly] {
             let valid = verify("(left == 0 || left == 1) && (right == 3 || right == 4)", scope).unwrap();
             assert!(valid.active && valid.aggregate_diagnostics.is_empty());
-            let bad = verify("(left == 0 || left == 1 || left == 2) && (right == 3 || right == 4)", scope).unwrap();
-            let [failure] = bad.aggregate_diagnostics.as_slice() else { panic!("one failing input pair") };
-            for (axis, value) in [2, 3].into_iter().enumerate() {
-                assert!(failure.witness.intervals_at(0, axis).unwrap()
-                    .map(|(lo, hi)| (lo.to_string(), hi.to_string()))
-                    .eq([(value.to_string(), value.to_string())]));
+            let alternate = verify("left <= 1 || right == 4", scope).unwrap();
+            assert!(alternate.active && alternate.aggregate_diagnostics.is_empty());
+            for filter in [
+                "(left == 0 || left == 1 || left == 2) && (right == 3 || right == 4)",
+                "left == 2 || right == 3",
+            ] {
+                let bad = verify(filter, scope).unwrap();
+                let [failure] = bad.aggregate_diagnostics.as_slice() else { panic!("one failing input pair: {filter}") };
+                for (axis, value) in [2, 3].into_iter().enumerate() {
+                    assert!(failure.witness.intervals_at(0, axis).unwrap()
+                        .map(|(lo, hi)| (lo.to_string(), hi.to_string()))
+                        .eq([(value.to_string(), value.to_string())]));
+                }
             }
-            assert!(matches!(verify("left == 2 || right == 3", scope), Err(ScalarOrderedCheckerOutcome::Unsupported)));
         }
     }
 }
@@ -2022,5 +2028,58 @@ fn wide_extended_integer_identities_keep_the_actual_correlations_and_checked_flo
             "possible zero denominator must not become a proved identity");
         assert!(run("key <= -500", "key % -1", "computed == 0").is_err(),
             "the signed lower endpoint cannot be silently discarded");
+    }
+}
+
+#[test]
+fn cross_axis_array_entry_alternatives_preserve_author_selection() {
+    use wosy_compiler::{
+        check_loaded_scalar_ordered_local_proof_contexts, parse_proof_source,
+        ScalarCheckerScope, ScalarPreparationInputs, ScalarTargetLayout,
+    };
+    let owner = wosy_syntax::SourceIdentity::new("local".into(), "app".into(), "src/main.w".into(),
+        "precise-disjunctive-array-entry".into());
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        for scope in [ScalarCheckerScope::CurrentPackage, ScalarCheckerScope::MainFlowOnly] {
+            for broadened in [false, true] {
+                let alternative = if broadened { "b <= 1" } else { "b == 1" };
+                let actual = if scope == ScalarCheckerScope::MainFlowOnly {
+                    "u8[2] x = make(0,0); u8[2] y = make(0,1); u8[2] z = make(1,0); u8[2] both = make(1,1);"
+                } else { "" };
+                let src = format!(r#"%%start
+                    u8[2](u8,u8) make = fn(a,b) {{
+                        if (a == 1 && b == 0) {{ [0,7] }} else {{ [7,0] }}
+                    }};
+                    proof author_guard for make(a,b) -> (items)
+                        where (a == 0 || {alternative})
+                        forall (u64 i where i == 0) ensures (items[i] == 7) {{}}
+                    proof independent_guard for make(a,b) -> (items)
+                        where (a == 1 && b == 0)
+                        forall (u64 i where i == 1) ensures (items[i] == 7) {{}}
+                    {actual}
+                %%end"#);
+                let (_, catalog) = parse_proof_source(owner.clone(), src.clone(), &[]).ok().unwrap();
+                let evidence = check_loaded_scalar_ordered_local_proof_contexts(
+                    Vec::new(), [(catalog, Vec::new())], vec![owner.clone()],
+                    ScalarPreparationInputs { target_layout }, scope, Vec::new(),
+                ).unwrap();
+                assert!(evidence.active);
+                if broadened {
+                    let [failure] = evidence.aggregate_diagnostics.as_slice()
+                        else { panic!("overlapping OR terms must report one failure for the author's proof"); };
+                    let at = failure.proof.range.start as usize;
+                    assert!(src[at..].starts_with("proof author_guard"));
+                    let cell = failure.cell.as_ref().unwrap();
+                    assert_eq!((cell.index.to_string(), cell.value.to_string()), ("0".into(), "0".into()));
+                    for (axis,value) in [1,0].into_iter().enumerate() {
+                        assert!(failure.witness.intervals_at(0,axis).unwrap()
+                            .map(|(lo,hi)| (lo.to_string(),hi.to_string()))
+                            .eq([(value.to_string(),value.to_string())]));
+                    }
+                } else {
+                    assert!(evidence.aggregate_diagnostics.is_empty());
+                }
+            }
+        }
     }
 }

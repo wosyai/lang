@@ -14,6 +14,7 @@ pub(super) struct ArrayProof<'a> {
     failed_step: Option<ByteSpan>,
     shifted_witness: Option<(String, BigInt)>,
     entry_filter: Option<Vec<CheckerPredicate>>,
+    entry_decision: Option<std::rc::Rc<EntryDecisionPlan>>,
     domain: IntegerSet,
     quantifier: FixedArrayQuantifier<BigInt>,
     relation: IntegerRelation,
@@ -92,7 +93,15 @@ impl<'a> ArrayProof<'a> {
         } else {
             (target_domain, None)
         };
-        let entry_filter = prepare_proof_entry_filter_in_scope(proof, source, owner.target_layout, &inputs, body, true)?;
+        let (entry_filter, entry_decision) = match typed_proof_where(proof, source, owner.target_layout, &inputs, body)? {
+            Some(expression) => match proof_entry_filters(&expression, &inputs, body, true) {
+                Ok(filter) => (Some(filter), None),
+                Err(ProjectCheck::Unsupported) => (None, Some(std::rc::Rc::new(
+                    EntryDecisionPlan::prepare(&expression, &inputs, body, array_work)?))),
+                Err(error) => return Err(error),
+            },
+            None => (None, None),
+        };
         let goal_node = child(if existential { &quantifier } else { &ensures }, SyntaxKind::Expression)?;
         // The ordinary scalar derivation is recursive; reject before handling
         // a deep or oversized language shape outside this narrow proposition.
@@ -145,6 +154,7 @@ impl<'a> ArrayProof<'a> {
                     branches.push(Self {
                         proof, source, owner: &owner.source, target, goal: wosy_syntax::byte_span(&goal_node),
                         failed_step: Some(witness_step_span(&leaf)?), shifted_witness, entry_filter: Some(filter.to_vec()),
+                        entry_decision: entry_decision.clone(),
                         domain: image.into_owned(), quantifier, relation, expected: expected.clone(), body, result: &output.ty,
                     });
                     Ok(())
@@ -188,7 +198,7 @@ impl<'a> ArrayProof<'a> {
         }
         let goal = if matches!(quantifier_kind, FixedArrayQuantifier::FindWitness) { &quantifier } else { &goal_node };
         Ok(vec![Self { proof, source, owner: &owner.source, target, goal: wosy_syntax::byte_span(goal), failed_step, shifted_witness,
-            entry_filter, domain, quantifier: quantifier_kind, relation, expected, body,
+            entry_filter, entry_decision, domain, quantifier: quantifier_kind, relation, expected, body,
             result: &output.ty }])
     }
 
@@ -638,7 +648,11 @@ impl ActualIntegerObserver for Evidence<'_, '_> {
             let cost = guard.activation_replay_work().ok_or(ProjectCheck::Unsupported)?;
             charge_call_work(&mut self.work, cost).ok_or(ProjectCheck::Unsupported)?;
             let check = plan.check();
-            let selected = (guard.accepts(args) && check.applicable()).then_some(check);
+            let selected = if guard.accepts(args) && check.applicable() {
+                let accepted = plan.entry_decision.as_ref().map_or(Ok(true), |decision|
+                    decision.accepts(args, &mut self.work))?;
+                accepted.then_some(check)
+            } else { None };
             applicable |= selected.is_some();
             checks.push(selected);
         }
@@ -710,7 +724,8 @@ impl SymbolicRootProof for Symbolic<'_, '_, '_> {
             let enabled = !matches!(&entry, SymbolicEntry::Nullary)
                 || self.guards[id].as_ref().ok_or(ProjectCheck::Unsupported)?.accepts(&[]);
             let domain = match &entry {
-                SymbolicEntry::Guarded { rectangles, .. } => Some(rectangles[index].as_slice()),
+                SymbolicEntry::Guarded { rectangles, originals, .. } =>
+                    Some(rectangles.get(originals[index].clone()).ok_or(ProjectCheck::Unsupported)?),
                 _ => None,
             };
             checks.push(FixedArraySymbolicCheck { check: self.cohort.plans[id].check(), enabled, entry: domain });
@@ -718,7 +733,7 @@ impl SymbolicRootProof for Symbolic<'_, '_, '_> {
         let no_nullary_claims = [CheckerPredicate::Boolean(false)];
         let entries = match &entry {
             SymbolicEntry::Shared(filter) => FixedArrayEntries::Common(filter),
-            SymbolicEntry::Guarded { arity, rectangles } => FixedArrayEntries::Guarded { arity: *arity, rectangles },
+            SymbolicEntry::Guarded { arity, rectangles, .. } => FixedArrayEntries::Guarded { arity: *arity, rectangles },
             SymbolicEntry::Nullary if checks.iter().any(|check| check.enabled) => FixedArrayEntries::Common(&[]),
             SymbolicEntry::Nullary => FixedArrayEntries::Common(&no_nullary_claims),
         };
@@ -742,7 +757,11 @@ impl SymbolicRootProof for Symbolic<'_, '_, '_> {
 enum SymbolicEntry<'a> {
     Shared(&'a [CheckerPredicate]),
     Nullary,
-    Guarded { arity: usize, rectangles: Vec<Vec<IntegerSet>> },
+    Guarded {
+        arity: usize,
+        rectangles: Vec<Vec<IntegerSet>>,
+        originals: Vec<std::ops::Range<usize>>,
+    },
 }
 
 impl Symbolic<'_, '_, '_> {
@@ -750,9 +769,11 @@ impl Symbolic<'_, '_, '_> {
         &mut self, group: &Group, first: &'a ArrayProof<'_>,
     ) -> Result<SymbolicEntry<'a>, ProjectCheck> {
         let common = first.entry_filter.as_deref().unwrap_or_default();
-        let mut same = true;
+        let mut same = first.entry_decision.is_none();
         for &id in &group.ids[1..] {
-            let filter = self.cohort.plans[id].entry_filter.as_deref().unwrap_or_default();
+            let plan = &self.cohort.plans[id];
+            if plan.entry_decision.is_some() { same = false; break; }
+            let filter = plan.entry_filter.as_deref().unwrap_or_default();
             let guards = filter.iter().chain(common).try_fold(0usize, |cost, predicate| {
                 cost.checked_add(match predicate {
                     CheckerPredicate::EntryDomain { values, .. } => values.interval_count().checked_add(1)?,
@@ -767,10 +788,153 @@ impl Symbolic<'_, '_, '_> {
         if first.body.boundary.parameters.is_empty() { return Ok(SymbolicEntry::Nullary); }
 
         let arity = first.body.boundary.parameters.len();
-        let rectangles = group.ids.iter().map(|&id| {
-            self.guards[id].as_ref().and_then(|guard| guard.integer_rectangle(first.body, &mut self.work))
-                .ok_or(ProjectCheck::Unsupported)
-        }).collect::<Result<Vec<_>, _>>()?;
-        Ok(SymbolicEntry::Guarded { arity, rectangles })
+        let mut rectangles = Vec::new();
+        let mut originals = Vec::with_capacity(group.ids.len());
+        for &id in &group.ids {
+            let base = self.guards[id].as_ref()
+                .and_then(|guard| guard.integer_rectangle(first.body, &mut self.work))
+                .ok_or(ProjectCheck::Unsupported)?;
+            let begin = rectangles.len();
+            if let Some(decision) = self.cohort.plans[id].entry_decision.as_ref() {
+                rectangles.extend(decision.boxes(base, &mut self.work)?);
+            } else {
+                rectangles.push(base);
+            }
+            originals.push(begin..rectangles.len());
+        }
+        Ok(SymbolicEntry::Guarded { arity, rectangles, originals })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EntryDecision {
+    Reject,
+    Accept,
+    Check(usize),
+}
+
+enum EntryDecisionBuild<'a> {
+    Visit(&'a ScalarExpression, [EntryDecision; 2]),
+    Left(&'a ScalarExpression, [EntryDecision; 2], usize),
+}
+
+struct EntryDecisionPlan {
+    arity: usize,
+    entry: EntryDecision,
+    rules: Vec<(usize, IntegerRelation, BigInt, [EntryDecision; 2])>,
+}
+
+impl EntryDecisionPlan {
+    // Typed source is verified first. Exact startup points use the same
+    // decision plan as the disjoint symbolic entry boxes.
+    fn prepare(
+        expression: &ScalarExpression, inputs: &[String], body: &FunctionCallSites, work: &mut usize,
+    ) -> Result<Self, ProjectCheck> {
+        let parameters = &body.boundary.parameters;
+        let bindings = body.boundary.checker_parameter_bindings.as_deref().ok_or(ProjectCheck::Unsupported)?;
+        if bindings.len() != parameters.len() { return Err(ProjectCheck::Unsupported); }
+        let axes: HashMap<_, _> = bindings.iter().enumerate().map(|(idx, id)| (id, idx)).collect();
+        let mut stack = vec![EntryDecisionBuild::Visit(expression, [EntryDecision::Reject, EntryDecision::Accept])];
+        let mut rules = Vec::new();
+        let mut next = None;
+        while let Some(build) = stack.pop() {
+            charge_call_work(work, 1).ok_or(ProjectCheck::Unsupported)?;
+            match build {
+                EntryDecisionBuild::Left(left, mut exits, continuation) => {
+                    exits[continuation] = next.take().ok_or(ProjectCheck::Unsupported)?;
+                    stack.push(EntryDecisionBuild::Visit(left, exits));
+                }
+                EntryDecisionBuild::Visit(ScalarExpression::Unary { operator: UnaryOperator::LogicalNot, operand, .. }, mut exits) => {
+                    exits.swap(0, 1);
+                    stack.push(EntryDecisionBuild::Visit(operand, exits));
+                }
+                EntryDecisionBuild::Visit(ScalarExpression::Binary { operator, left, right, .. }, exits)
+                    if matches!(operator, BinaryOperator::And | BinaryOperator::Or) =>
+                {
+                    stack.push(EntryDecisionBuild::Left(left, exits, usize::from(*operator == BinaryOperator::And)));
+                    stack.push(EntryDecisionBuild::Visit(right, exits));
+                }
+                EntryDecisionBuild::Visit(atom, exits) => {
+                    next = Some(match proof_input_condition::<false>(atom, inputs, body, false)? {
+                        CheckerPredicate::Boolean(value) => exits[usize::from(value)],
+                        CheckerPredicate::Integer(atom) => {
+                            let axis = *axes.get(&atom.binding).ok_or(ProjectCheck::Unsupported)?;
+                            if parameters[axis].ty != atom.ty { return Err(ProjectCheck::Unsupported); }
+                            let op = IntegerRelation::from_operator(&atom.operator).ok_or(ProjectCheck::Unsupported)?;
+                            if exits[0] == exits[1] { exits[0] }
+                            else {
+                                let id = rules.len();
+                                rules.push((axis, op, atom.bound, exits));
+                                EntryDecision::Check(id)
+                            }
+                        }
+                        _ => return Err(ProjectCheck::Unsupported),
+                    });
+                }
+            }
+        }
+
+        Ok(Self { arity: parameters.len(), entry: next.ok_or(ProjectCheck::Unsupported)?, rules })
+    }
+
+    fn accepts(&self, arguments: &[&BigInt], work: &mut usize) -> Result<bool, ProjectCheck> {
+        if arguments.len() != self.arity { return Err(ProjectCheck::Unsupported); }
+        let mut entry = self.entry;
+        loop {
+            charge_call_work(work, 1).ok_or(ProjectCheck::Unsupported)?;
+            match entry {
+                EntryDecision::Reject => return Ok(false),
+                EntryDecision::Accept => return Ok(true),
+                EntryDecision::Check(id) => {
+                    let (axis, relation, bound, exits) = self.rules.get(id).ok_or(ProjectCheck::Unsupported)?;
+                    entry = exits[usize::from(relation.accepts(arguments[*axis].cmp(bound)))];
+                }
+            }
+        }
+    }
+
+    fn boxes(&self, full: Vec<IntegerSet>, work: &mut usize) -> Result<Vec<Vec<IntegerSet>>, ProjectCheck> {
+        if full.len() != self.arity { return Err(ProjectCheck::Unsupported); }
+        if full.iter().any(IntegerSet::is_empty) { return Ok(Vec::new()); }
+        let mut boxes = Vec::new();
+        let mut pending = vec![(self.entry, full)];
+        while let Some((mut entry, mut domains)) = pending.pop() {
+            loop {
+                charge_call_work(work, 1).ok_or(ProjectCheck::Unsupported)?;
+                match entry {
+                    EntryDecision::Accept => { boxes.push(domains); break; }
+                    EntryDecision::Reject => break,
+                    EntryDecision::Check(id) => {
+                        let (axis, relation, bound, exits) = self.rules.get(id).ok_or(ProjectCheck::Unsupported)?;
+                        let axis = *axis;
+                        charge_call_work(work, domains[axis].interval_count()).ok_or(ProjectCheck::Unsupported)?;
+                        let (yes, no) = domains[axis].split_relation(*relation, bound);
+                        match (yes.is_empty(), no.is_empty()) {
+                            (true, true) => break,
+                            (true, false) => { domains[axis] = no; entry = exits[0]; }
+                            (false, true) => { domains[axis] = yes; entry = exits[1]; }
+                            (false, false) if exits[0] == EntryDecision::Reject => {
+                                domains[axis] = yes;
+                                entry = exits[1];
+                            }
+                            (false, false) if exits[1] == EntryDecision::Reject => {
+                                domains[axis] = no;
+                                entry = exits[0];
+                            }
+                            (false, false) => {
+                                let cost = domains.iter().map(IntegerSet::interval_count).fold(domains.len(), usize::saturating_add);
+                                charge_call_work(work, cost).ok_or(ProjectCheck::Unsupported)?;
+                                let mut alternative = domains.clone();
+                                alternative[axis] = no;
+                                pending.push((exits[0], alternative));
+                                domains[axis] = yes;
+                                entry = exits[1];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(boxes)
     }
 }

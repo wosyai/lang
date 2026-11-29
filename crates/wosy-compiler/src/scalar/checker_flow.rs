@@ -6287,7 +6287,7 @@ pub(super) struct FixedArraySymbolicCheck<'a> {
     pub(super) enabled: bool,
     // A claim's original parameter domains, not the marginals of the
     // shared row union. None means the common entry applies as-is.
-    pub(super) entry: Option<&'a [IntegerSet]>,
+    pub(super) entry: Option<&'a [Vec<IntegerSet>]>,
 }
 
 #[cfg(feature = "internal-checker")]
@@ -6651,13 +6651,48 @@ struct UnwitnessedArrayRows<'a> {
 
 #[cfg(feature = "internal-checker")]
 impl<'a> UnwitnessedArrayRows<'a> {
-    fn new(path: &'a [IntegerRow], entry: Option<&[IntegerSet]>, work: &mut usize) -> Option<Self> {
+    fn new(path: &'a [IntegerRow], entry: Option<&[Vec<IntegerSet>]>, work: &mut usize) -> Option<Self> {
         charge_call_work(work, path.len())?;
         let mut rows = Vec::with_capacity(path.len());
         let mut left = 0;
         'sources: for original in path {
             let mut row = Cow::Borrowed(original);
-            for (axis, entry) in entry.into_iter().flatten().enumerate() {
+            let joined;
+            let entry = match entry {
+                None => None,
+                Some([]) => { rows.push(None); continue; }
+                Some([only]) => Some((0, only.as_slice())),
+                Some(rectangles) => {
+                    let axis = rectangles.first()?.len().checked_sub(1)?;
+                    let mut suffixes = Vec::new();
+                    'rectangles: for rectangle in rectangles {
+                        let (last, prefix) = rectangle.split_last()?;
+                        if prefix.len() != axis { return None; }
+                        let mut partial = false;
+                        for (index, domain) in prefix.iter().enumerate() {
+                            let current = original.get(index)?;
+                            charge_call_work(work, domain.interval_count().saturating_add(current.interval_count()))?;
+                            match current.intersection(domain) {
+                                IntegerIntersection::Empty => continue 'rectangles,
+                                IntegerIntersection::Unchanged => {}
+                                IntegerIntersection::Changed(_) => partial = true,
+                            }
+                        }
+                        // Shared entry construction partitions every prefix
+                        // coordinate by its active boxes. The last may be an
+                        // exact union, never independent prefix marginals.
+                        if partial { return None; }
+                        suffixes.push(last);
+                    }
+                    if suffixes.is_empty() { rows.push(None); continue; }
+                    charge_call_work(work, suffixes.iter().map(|domain| domain.interval_count())
+                        .fold(suffixes.len(), usize::saturating_add))?;
+                    joined = IntegerSet::union(suffixes);
+                    Some((axis, std::slice::from_ref(&joined)))
+                }
+            };
+            for (axis, entry) in entry.into_iter().flat_map(|(start, domains)|
+                domains.iter().enumerate().map(move |(index, domain)| (start + index, domain))) {
                 let domain = row.get(axis)?;
                 charge_call_work(work, domain.interval_count().saturating_add(entry.interval_count()).saturating_add(1))?;
                 match domain.intersection(entry) {
