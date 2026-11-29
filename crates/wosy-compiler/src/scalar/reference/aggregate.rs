@@ -3763,7 +3763,8 @@ impl ClosedAggregates {
         let mut receivers = Vec::new();
         let mut named_relays = BTreeMap::new();
         let mut named_sources = BTreeMap::new();
-        let mut mixed_producer_roots = BTreeMap::new();
+        let mut mixed_named_forwards = BTreeMap::<BodyKey, Option<BTreeMap<usize, BodyKey>>>::new();
+        let mut realized_named_forwards = BTreeSet::new();
         let mut receiver_indices = BTreeMap::new();
         let mut receiver_aliases = BTreeMap::new();
         let mut candidate_mixed = BTreeMap::new();
@@ -3842,20 +3843,16 @@ impl ClosedAggregates {
                     for &branch in selected.iter().filter(|branch| !uses.calls.contains_key(branch)) {
                         let point = caller.cfg.primary_call_point(OccurrenceOrdinal(branch))
                             .ok_or("missing typed direct branch of an inline return")?;
-                        let mut producer = target_body(declarations, caller.cfg, point)
+                        let producer = target_body(declarations, caller.cfg, point)
                             .filter(|target| *target != body)
                             .ok_or("inline return changed its direct producer")?;
-                        // Descend only through an exact private forwarding edge,
-                        // then check *all* users in the reverse direction starting
-                        // at the ground, physical original. No template or
-                        // ordinary checked-result type licenses this output.
-                        let mut route = BTreeSet::new();
-                        let mut pending_named_source = None;
-                        while !named_sources.contains_key(&producer) {
-                            if let Some(&seed) = mixed_producer_roots.get(&producer) { producer = seed; break; }
-                            if !route.insert(producer) || producer == body {
-                                return Err("mixed checked relay is not grounded in a physical original".into());
-                            }
+                        // Close both directions: every selected named output
+                        // must reach a physical original and every authorized
+                        // ABI change must include all observed callers.
+                        let mut pending = vec![producer];
+                        while let Some(producer) = pending.pop() {
+                            if named_sources.contains_key(&producer) || !realized_named_forwards.insert(producer) { continue; }
+                            if producer == body { return Err("mixed return recurses through its own named branch".into()); }
                             if census.opaque || census.excluded.contains(&(producer.0, producer.1))
                                 || census.exact_external_uses.contains(&producer)
                             { return Err("mixed checked return would change an unclosed producer ABI".into()); }
@@ -3894,89 +3891,74 @@ impl ClosedAggregates {
                                 query.closed_indexed_checked_alternatives_for_mode(project, returned.expression, inner, mode)
                             };
                             if let Some(proven) = proven {
-                                pending_named_source = Some(proven);
-                                break;
-                            }
-                            let exact = references.function_result(producer.0, producer.1, producer.2)
-                                .ok_or("missing checked relay flow")?;
-                            let intermediate = Body { facts: Some(&exact.aggregate), cfg: &exact.cfg, sites: source_sites,
-                                source: input.source, is_monomorphic: true, supports_input_result: false };
-                            let allowed = source_sites.call_occurrences.iter().filter_map(|site| {
-                                let point = exact.cfg.primary_call_point(site.ordinal)?;
-                                target_body(declarations, &exact.cfg, point).map(|_| (point, site.ordinal.0))
-                            }).collect();
-                            let (leaves, _) = query.checked_forward_leaves_for_mode(returned.expression, &allowed, mode)
-                                .ok_or("mixed direct branch did not prove its physical original backing")?;
-                            let occurrence = OccurrenceOrdinal(*leaves.first().filter(|_| leaves.len() == 1)
-                                .ok_or("mixed named relay requires one exact forwarding occurrence")?);
-                            let point = exact.cfg.primary_call_point(occurrence).ok_or("missing mixed named relay occurrence")?;
-                            let callee = target_body(declarations, &exact.cfg, point).ok_or("missing mixed named relay target")?;
-                            closed_checked_projected_forward(&intermediate, occurrence, callee, declarations, mode, Some(project))
-                                .ok_or("mixed named relay changed its sole forwarded original")?;
-                            producer = callee;
-                        }
-                        if let Some(proven) = pending_named_source {
-                            let mut pending_siblings = vec![producer];
-                            let mut visited_siblings = BTreeSet::from([producer]);
-                            while let Some(target) = pending_siblings.pop() {
-                                if census.excluded.contains(&(target.0, target.1)) || census.exact_external_uses.contains(&target) {
-                                    return Err("sibling forwards the selected original outside a closed callable boundary".into());
+                                if mixed_named_forwards.get(&producer).is_some_and(Option::is_some) {
+                                    return Err("mixed checked declaration is both producer and forwarding arm".into());
                                 }
-                                let incoming = census.consumers.get(&target)
-                                    .filter(|incoming| !incoming.is_empty()).ok_or("unobserved mixed checked producer or relay")?;
-                                for &CheckedBackingUse { body: other, occurrence, closed } in incoming {
-                                    if !closed { return Err("mixed direct producer has an unclosed caller".into()); }
-                                    if other == body && selected.contains(&occurrence.0) { continue; }
-                                    let input = module_at(other.0).ok_or("missing sibling checked receiver module")?;
-                                    let sites = input.calls.function_body(other.1, other.2)
-                                        .ok_or("missing typed sibling checked receiver")?;
-                                    let exact = references.function_result(other.0, other.1, other.2)
-                                        .ok_or("missing sibling checked receiver flow")?;
-                                    let sibling = Body { facts: Some(&exact.aggregate), cfg: &exact.cfg, sites,
-                                        source: input.source, is_monomorphic: true, supports_input_result: false };
-                                    let actual = sibling.cfg.primary_call_point(occurrence)
-                                        .filter(|&actual| target_body(declarations, sibling.cfg, actual) == Some(target))
-                                        .ok_or("sibling no longer names the direct producer at this occurrence")?;
-                                    let index = if sites.call_occurrences.len() > 1 {
-                                        receiver_indices.entry(other).or_insert_with(|| selected_receiver_index(&sibling)).as_ref()
-                                    } else { None };
-                                    let aliases = receiver_aliases.entry(other).or_insert_with(std::cell::OnceCell::new);
-                                    if let Some(use_) = classify_closed_projected_use(&sibling, occurrence, actual, index, aliases, mode) {
-                                        let (_, nullable) = checked_projected_call_origins(&sibling, actual, mode)
-                                            .ok_or("sibling no longer receives the same projected original")?;
-                                        if nullable && !use_.optional() { return Err("sibling lost its actual nullable original".into()); }
-                                        receivers.push((other, occurrence.0, use_.with_optional(nullable), sites.structure.root.0, mode));
+                                named_sources.insert(producer, proven);
+                            } else {
+                                let exact = references.function_result(producer.0, producer.1, producer.2)
+                                    .ok_or("missing checked relay flow")?;
+                                let intermediate = Body { facts: Some(&exact.aggregate), cfg: &exact.cfg, sites: source_sites,
+                                    source: input.source, is_monomorphic: true, supports_input_result: false };
+                                let edges = mixed_named_forwards.entry(producer).or_insert_with(||
+                                    exact_mixed_named_forward_edges(&intermediate, producer, project, references, declarations, mode))
+                                    .as_ref().ok_or("mixed direct branch did not prove its physical original backing")?;
+                                pending.extend(edges.values().copied());
+                            }
+                            let target = producer;
+                            let incoming = census.consumers.get(&target)
+                                .filter(|incoming| !incoming.is_empty()).ok_or("unobserved mixed checked producer or relay")?;
+                            for &CheckedBackingUse { body: other, occurrence, closed } in incoming {
+                                if !closed { return Err("mixed direct producer has an unclosed caller".into()); }
+                                if other == body && selected.contains(&occurrence.0) { continue; }
+                                let input = module_at(other.0).ok_or("missing sibling checked receiver module")?;
+                                let sites = input.calls.function_body(other.1, other.2)
+                                    .ok_or("missing typed sibling checked receiver")?;
+                                let exact = references.function_result(other.0, other.1, other.2)
+                                    .ok_or("missing sibling checked receiver flow")?;
+                                let sibling = Body { facts: Some(&exact.aggregate), cfg: &exact.cfg, sites,
+                                    source: input.source, is_monomorphic: true, supports_input_result: false };
+                                let actual = sibling.cfg.primary_call_point(occurrence)
+                                    .filter(|&actual| target_body(declarations, sibling.cfg, actual) == Some(target))
+                                    .ok_or("sibling no longer names the direct producer at this occurrence")?;
+                                let index = if sites.call_occurrences.len() > 1 {
+                                    receiver_indices.entry(other).or_insert_with(|| selected_receiver_index(&sibling)).as_ref()
+                                } else { None };
+                                let aliases = receiver_aliases.entry(other).or_insert_with(std::cell::OnceCell::new);
+                                if let Some(use_) = classify_closed_projected_use(&sibling, occurrence, actual, index, aliases, mode) {
+                                    let (_, nullable) = checked_projected_call_origins(&sibling, actual, mode)
+                                        .ok_or("sibling no longer receives the same projected original")?;
+                                    if nullable && !use_.optional() { return Err("sibling lost its actual nullable original".into()); }
+                                    receivers.push((other, occurrence.0, use_.with_optional(nullable), sites.structure.root.0, mode));
+                                    continue;
+                                }
+                                if let Some(other_inline) = tables.get(&other)
+                                    .filter(|_| reservations.bodies.get(&other) == Some(&true)) {
+                                    let protocol = candidate_mixed.entry((other, mode == ScalarReferenceMutability::Mutable))
+                                        .or_insert_with(|| exact_inline_conditional_return_leaves(
+                                            &sibling, other, other_inline, project, references, declarations, mode)
+                                            .filter(|leaves| leaves.iter().any(|leaf| other_inline.calls.contains_key(leaf))));
+                                    if protocol.as_ref().is_some_and(|leaves| leaves.contains(&occurrence.0)) {
+                                        required_mixed.insert((other, occurrence.0));
                                         continue;
                                     }
-                                    if let Some(other_inline) = tables.get(&other)
-                                        .filter(|_| reservations.bodies.get(&other) == Some(&true)) {
-                                        let protocol = candidate_mixed.entry((other, mode == ScalarReferenceMutability::Mutable))
-                                            .or_insert_with(|| exact_inline_conditional_return_leaves(
-                                                &sibling, other, other_inline, project, references, declarations, mode)
-                                                .filter(|leaves| leaves.iter().any(|leaf| other_inline.calls.contains_key(leaf))));
-                                        if protocol.as_ref().is_some_and(|leaves| leaves.contains(&occurrence.0)) {
-                                            required_mixed.insert((other, occurrence.0));
-                                            continue;
-                                        }
-                                    }
-                                    let ScalarItem::Function(wrapper) = input.items.get(other.1)
-                                        .ok_or("missing declared sibling relay")?
-                                        else { return Err("invalid declared sibling relay".into()); };
-                                    let authored = other.2.map_or(Some(wrapper), |arm| wrapper.overload_arms.get(arm))
-                                        .ok_or("missing exact sibling relay arm")?;
-                                    if other == body || other == target || authored.body.unsafe_context
-                                        || !crate::scalar::typecheck::is_module_private_name(&wrapper.name)
-                                        || closed_checked_projected_forward(&sibling, occurrence, target, declarations, mode, Some(project)).is_none()
-                                    { return Err("another caller would escape the selected direct original".into()); }
-                                    if named_relays.insert(other, occurrence.0).is_some_and(|previous| previous != occurrence.0) {
-                                        return Err("sibling relay has conflicting original output occurrences".into());
-                                    }
-                                    if visited_siblings.insert(other) { pending_siblings.push(other); }
                                 }
+                                let ScalarItem::Function(wrapper) = input.items.get(other.1)
+                                    .ok_or("missing declared sibling relay")?
+                                    else { return Err("invalid declared sibling relay".into()); };
+                                let authored = other.2.map_or(Some(wrapper), |arm| wrapper.overload_arms.get(arm))
+                                    .ok_or("missing exact sibling relay arm")?;
+                                if other == body || authored.body.unsafe_context || !authored.generic_parameters.is_empty()
+                                    || !crate::scalar::typecheck::is_module_private_name(&wrapper.name)
+                                { return Err("another caller would escape the selected direct original".into()); }
+                                let edges = mixed_named_forwards.entry(other).or_insert_with(||
+                                    exact_mixed_named_forward_edges(&sibling, other, project, references, declarations, mode));
+                                if edges.as_ref().and_then(|edges| edges.get(&occurrence.0)) != Some(&target) {
+                                    return Err("sibling relay did not forward this exact output occurrence".into());
+                                }
+                                pending.push(other);
                             }
-                            named_sources.insert(producer, proven);
                         }
-                        mixed_producer_roots.extend(route.into_iter().map(|target| (target, producer)));
                     }
                     let optional = selected.iter().try_fold(false, |nullable, &ordinal| {
                         if plan.inline_checked_uses.contains(&ordinal) { return None; }
@@ -4049,6 +4031,32 @@ impl ClosedAggregates {
         }
         if !required_mixed.is_subset(&realized_mixed) {
             return Err("another mixed caller did not seal the promised exact backing".into());
+        }
+        let mut reversed = BTreeMap::<BodyKey, Vec<BodyKey>>::new();
+        let mut grounded = named_sources.keys().copied().collect::<BTreeSet<_>>();
+        for (&body, edges) in &mixed_named_forwards {
+            let Some(edges) = edges else { continue; };
+            if !realized_named_forwards.contains(&body) { return Err("named mixed forward was not realized".into()); }
+            for &target in edges.values() { reversed.entry(target).or_default().push(body); }
+        }
+        let mut pending = grounded.iter().copied().collect::<Vec<_>>();
+        while let Some(target) = pending.pop() {
+            for body in reversed.remove(&target).into_iter().flatten() {
+                if grounded.insert(body) { pending.push(body); }
+            }
+        }
+        for (body, edges) in mixed_named_forwards {
+            let Some(edges) = edges else { continue; };
+            if !grounded.contains(&body) { return Err("named mixed return has no physical original".into()); }
+            if named_relays.remove(&body).is_some_and(|occurrence| edges.len() != 1 || !edges.contains_key(&occurrence)) {
+                return Err("competing named mixed and inline forwarding outputs".into());
+            }
+            let plan = self.bodies.entry(body).or_default();
+            if plan.checked_backing_wrapper.is_some() || plan.projected_checked_return.is_some() || plan.checked_backing_producer.is_some() {
+                return Err("mixed named relay already has another backing protocol".into());
+            }
+            plan.checked_backing_wrapper = edges.first_key_value().map(|(&ordinal, _)| ordinal);
+            if edges.len() > 1 { plan.checked_backing_return_leaves = edges.into_keys().collect(); }
         }
         for (body, source) in named_sources {
             let plan = self.bodies.entry(body).or_default();
@@ -7249,6 +7257,35 @@ fn checked_projected_call_origins<'a>(
     }
     if !fresh { return None; }
     Some((origins, optional))
+}
+
+fn exact_mixed_named_forward_edges(
+    caller: &Body<'_>, body: BodyKey, project: &ScalarProject,
+    references: &ProjectReferenceResults,
+    declarations: &HashMap<(&SourceIdentity, ByteSpan), (usize, usize)>,
+    mode: ScalarReferenceMutability,
+) -> Option<BTreeMap<usize, BodyKey>> {
+    let sites = caller.sites;
+    if !wholly_checked_receiver_body(caller) || !sites.structure.module_storage_uses.is_empty()
+        || !sites.boundary.parameters.iter().all(|formal| passive_checked_relay_argument(project, &formal.ty))
+        || !matches!(sites.boundary.root_outputs.as_slice(),
+            [RootOutputType { output: 0, ty: ScalarType::CheckedReference { mutability, inner } }]
+                if *mutability == mode && ordinary_value(inner))
+    { return None; }
+    let root = sites.structure.blocks.get(sites.structure.root.0)?;
+    let mut outputs = root.final_outputs();
+    let returned = outputs.next().filter(|slot| slot.output == 0)?;
+    if outputs.next().is_some() { return None; }
+    let exact = references.projected_array_extents(body.0, body.1, body.2)?;
+    let allowed = sites.call_occurrences.iter().filter_map(|site| {
+        let point = caller.cfg.primary_call_point(site.ordinal)?;
+        target_body(declarations, caller.cfg, point).map(|_| (point, site.ordinal.0))
+    }).collect();
+    let (leaves, _) = exact.checked_forward_leaves_for_mode(returned.expression, &allowed, mode)?;
+    leaves.into_iter().map(|ordinal| {
+        let point = caller.cfg.primary_call_point(OccurrenceOrdinal(ordinal))?;
+        Some((ordinal, target_body(declarations, caller.cfg, point)?))
+    }).collect()
 }
 
 fn exact_inline_conditional_return_leaves(

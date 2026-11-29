@@ -5224,6 +5224,19 @@ u64(u64) observe_sibling = fn(count) {
             "    &root[0].tips[0].payload[0]\n} };\n*u64(u64,Tag) _peer1")
         .replace("; *result };", "; if (result == null) { 0 } else { *result } };")
         .replace("    *held\n};", "    if (held == null) { 0 } else { *held }\n};");
+    let (_, passive_source_with_peers) = mixed_passive_copy_peer_return.split_once("*u64(u64,Tag) _direct").unwrap();
+    let (passive_source, _) = passive_source_with_peers.split_once("*u64(u64,Tag) _peer1").unwrap();
+    let mixed_passive_copy_peer_choice = mixed_passive_copy_peer_return
+        .replace("tag.markers[0]; _peer1(count,tag)", "tag.markers[0]; if (count <= 4) { _peer1(count,tag) } else { _alt(count,tag) }")
+        .replace("%%end", &format!("*u64(u64,Tag) _alt{}%%end", passive_source.replace("tag.markers[0]", "tag.markers[1]")));
+    let mixed_passive_copy_peer_choice_null = mixed_passive_copy_peer_choice
+        .replace("if (count <= 4) { _peer1(count,tag) } else { _alt(count,tag) }",
+            "if (count > 4) { _peer1(count,tag) } else { _alt(count,tag) }")
+        .replace("_alt = fn(count,tag) {", "_alt = fn(count,tag) { if (count == 1) { null } else {")
+        .replace("    &root[0].tips[0].payload[0]\n};\n%%end",
+            "    &root[0].tips[0].payload[0]\n} };\n%%end")
+        .replace("; *result };", "; if (result == null) { 0 } else { *result } };")
+        .replace("    *held\n};", "    if (held == null) { 0 } else { *held }\n};");
     let (before_choose, choose_tail) = mixed.split_once("*u64(u64,u64) _choose").unwrap();
     let (choose_body, remaining) = choose_tail.split_once("*u64(u64,u64) _later").unwrap();
     let two_mixed = format!("{before_choose}*u64(u64,u64) _choose{choose_body}*u64(u64,u64) _other{choose_body}*u64(u64,u64) _later{remaining}")
@@ -5248,7 +5261,9 @@ u64(u64) observe_sibling = fn(count) {
         ("-mixed-overload", &mixed_overload), ("-mixed-passive-copy", &mixed_passive_copy),
         ("-mixed-passive-copy-peers", &mixed_passive_copy_peers),
         ("-mixed-passive-copy-peers-return", &mixed_passive_copy_peer_return),
-        ("-mixed-passive-copy-peers-return-null", &mixed_passive_copy_peer_return_null), ("-mixed-two-roots", &two_mixed), ("-mixed-two-roots-null", &two_mixed_nullable)] {
+        ("-mixed-passive-copy-peers-return-null", &mixed_passive_copy_peer_return_null),
+        ("-mixed-passive-copy-peers-return-choice", &mixed_passive_copy_peer_choice),
+        ("-mixed-passive-copy-peers-return-choice-null", &mixed_passive_copy_peer_choice_null), ("-mixed-two-roots", &two_mixed), ("-mixed-two-roots-null", &two_mixed_nullable)] {
         for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
             let prepared = prepare_scalar_project_with_access(vec![(declarations(&source, &text), Vec::new())],
                 vec![source.clone()], ScalarPreparationInputs { target_layout }, Some(wosy_stdlib_source::CheckedAccessComponent::linked()))
@@ -5304,6 +5319,18 @@ u64(u64) observe_sibling = fn(count) {
                 assert_eq!(other.count_params(), 3);
                 let other_ir = other.print_to_string().to_string();
                 assert!(other_ir.contains("inline_checked_backing_call") && other_ir.contains("%checked_backing_call = call"), "{other_ir}");
+            }
+            if suffix.contains("-peers-return-choice") {
+                let relay = module.get_function(&function_with_suffix(&module, "_peer2")).unwrap();
+                let callees = relay.get_basic_blocks().into_iter().flat_map(|block| block.get_instructions())
+                    .filter(|instruction| instruction.get_name().is_some_and(|name|
+                        name.to_bytes().starts_with(b"checked_backing_call")))
+                    .filter_map(|instruction| CallSiteValue::try_from(instruction).ok()?.get_called_fn_value())
+                    .collect::<Vec<_>>();
+                assert_eq!(callees.len(), 2);
+                for name in ["_peer1", "_alt"] {
+                    assert!(callees.contains(&module.get_function(&function_with_suffix(&module, name)).unwrap()));
+                }
             }
             if suffix.contains("-peers") {
                 for name in ["_peer1", "_peer2"] {
@@ -5367,6 +5394,18 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %selector) {{
                 let built = analyze_scalar_build(&prepared);
                 assert!(!built.diagnostics().is_empty() || emit_scalar_build_project_llvm(&built).is_err(),
                     "an unresolved mixed caller cannot share another wrapper's sealed physical backing");
+            }
+            if suffix.ends_with("-peers-return-choice") {
+                let doubled = text.replace("tag.markers[0]; if (count <= 4) { _peer1(count,tag) } else { _alt(count,tag) }",
+                    "*u64 first = _peer1(count,tag); *u64 second = _alt(count,tag); if (count <= 4) { first } else { second }");
+                assert_ne!(&doubled, text);
+                let attempted = prepare_scalar_project_with_access(vec![(declarations(&source, &doubled), Vec::new())],
+                    vec![source.clone()], ScalarPreparationInputs { target_layout }, Some(wosy_stdlib_source::CheckedAccessComponent::linked()));
+                if let Ok(prepared) = attempted {
+                    let build = analyze_scalar_build(&prepared);
+                    assert!(!build.diagnostics().is_empty() || emit_scalar_build_project_llvm(&build).is_err(),
+                        "two executed origins cannot share one caller-owned forwarding slot");
+                }
             }
             if suffix.starts_with("-mixed-passive-copy-peers-return") {
                 let escaped = text.replace("_peer2", "peer2");
