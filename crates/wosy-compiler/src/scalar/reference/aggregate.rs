@@ -3763,6 +3763,7 @@ impl ClosedAggregates {
         let mut receivers = Vec::new();
         let mut named_relays = BTreeMap::new();
         let mut named_sources = BTreeMap::new();
+        let mut mixed_producer_roots = BTreeMap::new();
         let mut receiver_indices = BTreeMap::new();
         let mut receiver_aliases = BTreeMap::new();
         let mut candidate_mixed = BTreeMap::new();
@@ -3841,13 +3842,80 @@ impl ClosedAggregates {
                     for &branch in selected.iter().filter(|branch| !uses.calls.contains_key(branch)) {
                         let point = caller.cfg.primary_call_point(OccurrenceOrdinal(branch))
                             .ok_or("missing typed direct branch of an inline return")?;
-                        let producer = target_body(declarations, caller.cfg, point)
+                        let mut producer = target_body(declarations, caller.cfg, point)
                             .filter(|target| *target != body)
                             .ok_or("inline return changed its direct producer")?;
-                        if census.opaque || census.excluded.contains(&(producer.0, producer.1))
-                            || census.exact_external_uses.contains(&producer)
-                        { return Err("mixed checked return would change an unclosed producer ABI".into()); }
-                        if !named_sources.contains_key(&producer) {
+                        // Descend only through an exact private forwarding edge,
+                        // then check *all* users in the reverse direction starting
+                        // at the ground, physical original. No template or
+                        // ordinary checked-result type licenses this output.
+                        let mut route = BTreeSet::new();
+                        let mut pending_named_source = None;
+                        while !named_sources.contains_key(&producer) {
+                            if let Some(&seed) = mixed_producer_roots.get(&producer) { producer = seed; break; }
+                            if !route.insert(producer) || producer == body {
+                                return Err("mixed checked relay is not grounded in a physical original".into());
+                            }
+                            if census.opaque || census.excluded.contains(&(producer.0, producer.1))
+                                || census.exact_external_uses.contains(&producer)
+                            { return Err("mixed checked return would change an unclosed producer ABI".into()); }
+                            let input = module_at(producer.0).ok_or("missing direct checked producer module")?;
+                            let ScalarItem::Function(declared) = input.items.get(producer.1)
+                                .ok_or("missing declared checked producer")?
+                                else { return Err("invalid declared checked producer".into()); };
+                            let authored = producer.2.map_or(Some(declared), |arm| declared.overload_arms.get(arm))
+                                .ok_or("missing exact checked producer arm")?;
+                            if authored.body.unsafe_context || !authored.generic_parameters.is_empty()
+                                || !crate::scalar::typecheck::is_module_private_name(&declared.name)
+                            { return Err("direct branch does not have a closed checked producer".into()); }
+                            let source_sites = input.calls.function_body(producer.1, producer.2)
+                                .ok_or("missing typed direct checked producer")?;
+                            if source_sites.has_declared_unsafe_calls()
+                                || !source_sites.boundary.parameters.iter().all(|formal| passive_checked_relay_argument(project, &formal.ty))
+                            { return Err("direct branch cannot change another checked producer ABI".into()); }
+                            let [RootOutputType { output: 0, ty: ScalarType::CheckedReference { inner, mutability } }] =
+                                source_sites.boundary.root_outputs.as_slice()
+                                else { return Err("direct branch has no exact checked result".into()); };
+                            if *mutability != mode || !ordinary_value(inner) {
+                                return Err("direct and inline checked branches disagree on result mode".into());
+                            }
+                            let root = source_sites.structure.blocks.get(source_sites.structure.root.0)
+                                .ok_or("missing exact direct producer root")?;
+                            let mut outputs = root.final_outputs();
+                            let returned = outputs.next().filter(|slot| slot.output == 0)
+                                .ok_or("missing actual direct checked result")?;
+                            if outputs.next().is_some() { return Err("multiple direct checked return outputs".into()); }
+                            let query = references.projected_array_extents(producer.0, producer.1, producer.2)
+                                .ok_or("missing direct checked return flow")?;
+                            let proven = if let Some((_, _, _, field)) = query.checked_returned_backing(returned.expression) {
+                                crate::scalar::static_calls::projected_fields(project, field)
+                                    .and_then(|lanes| query.closed_checked_returned_owner(&lanes, returned.expression))
+                            } else {
+                                query.closed_indexed_checked_alternatives_for_mode(project, returned.expression, inner, mode)
+                            };
+                            if let Some(proven) = proven {
+                                pending_named_source = Some(proven);
+                                break;
+                            }
+                            let exact = references.function_result(producer.0, producer.1, producer.2)
+                                .ok_or("missing checked relay flow")?;
+                            let intermediate = Body { facts: Some(&exact.aggregate), cfg: &exact.cfg, sites: source_sites,
+                                source: input.source, is_monomorphic: true, supports_input_result: false };
+                            let allowed = source_sites.call_occurrences.iter().filter_map(|site| {
+                                let point = exact.cfg.primary_call_point(site.ordinal)?;
+                                target_body(declarations, &exact.cfg, point).map(|_| (point, site.ordinal.0))
+                            }).collect();
+                            let (leaves, _) = query.checked_forward_leaves_for_mode(returned.expression, &allowed, mode)
+                                .ok_or("mixed direct branch did not prove its physical original backing")?;
+                            let occurrence = OccurrenceOrdinal(*leaves.first().filter(|_| leaves.len() == 1)
+                                .ok_or("mixed named relay requires one exact forwarding occurrence")?);
+                            let point = exact.cfg.primary_call_point(occurrence).ok_or("missing mixed named relay occurrence")?;
+                            let callee = target_body(declarations, &exact.cfg, point).ok_or("missing mixed named relay target")?;
+                            closed_checked_projected_forward(&intermediate, occurrence, callee, declarations, mode, Some(project))
+                                .ok_or("mixed named relay changed its sole forwarded original")?;
+                            producer = callee;
+                        }
+                        if let Some(proven) = pending_named_source {
                             let mut pending_siblings = vec![producer];
                             let mut visited_siblings = BTreeSet::from([producer]);
                             while let Some(target) = pending_siblings.pop() {
@@ -3858,7 +3926,7 @@ impl ClosedAggregates {
                                     .filter(|incoming| !incoming.is_empty()).ok_or("unobserved mixed checked producer or relay")?;
                                 for &CheckedBackingUse { body: other, occurrence, closed } in incoming {
                                     if !closed { return Err("mixed direct producer has an unclosed caller".into()); }
-                                    if target == producer && other == body && selected.contains(&occurrence.0) { continue; }
+                                    if other == body && selected.contains(&occurrence.0) { continue; }
                                     let input = module_at(other.0).ok_or("missing sibling checked receiver module")?;
                                     let sites = input.calls.function_body(other.1, other.2)
                                         .ok_or("missing typed sibling checked receiver")?;
@@ -3906,42 +3974,9 @@ impl ClosedAggregates {
                                     if visited_siblings.insert(other) { pending_siblings.push(other); }
                                 }
                             }
-                            let input = module_at(producer.0).ok_or("missing direct checked producer module")?;
-                            let ScalarItem::Function(declared) = input.items.get(producer.1)
-                                .ok_or("missing declared checked producer")?
-                                else { return Err("invalid declared checked producer".into()); };
-                            let authored = producer.2.map_or(Some(declared), |arm| declared.overload_arms.get(arm))
-                                .ok_or("missing exact checked producer arm")?;
-                            if authored.body.unsafe_context || !authored.generic_parameters.is_empty()
-                                || !crate::scalar::typecheck::is_module_private_name(&declared.name)
-                            { return Err("direct branch does not have a closed checked producer".into()); }
-                            let source_sites = input.calls.function_body(producer.1, producer.2)
-                                .ok_or("missing typed direct checked producer")?;
-                            if source_sites.has_declared_unsafe_calls()
-                                || !source_sites.boundary.parameters.iter().all(|formal| passive_checked_relay_argument(project, &formal.ty))
-                            { return Err("direct branch cannot change another checked producer ABI".into()); }
-                            let [RootOutputType { output: 0, ty: ScalarType::CheckedReference { inner, mutability } }] =
-                                source_sites.boundary.root_outputs.as_slice()
-                                else { return Err("direct branch has no exact checked result".into()); };
-                            if *mutability != mode || !ordinary_value(inner) {
-                                return Err("direct and inline checked branches disagree on result mode".into());
-                            }
-                            let root = source_sites.structure.blocks.get(source_sites.structure.root.0)
-                                .ok_or("missing exact direct producer root")?;
-                            let mut outputs = root.final_outputs();
-                            let returned = outputs.next().filter(|slot| slot.output == 0)
-                                .ok_or("missing actual direct checked result")?;
-                            if outputs.next().is_some() { return Err("multiple direct checked return outputs".into()); }
-                            let query = references.projected_array_extents(producer.0, producer.1, producer.2)
-                                .ok_or("missing direct checked return flow")?;
-                            let proven = if let Some((_, _, _, field)) = query.checked_returned_backing(returned.expression) {
-                                crate::scalar::static_calls::projected_fields(project, field)
-                                    .and_then(|lanes| query.closed_checked_returned_owner(&lanes, returned.expression))
-                            } else {
-                                query.closed_indexed_checked_alternatives_for_mode(project, returned.expression, inner, mode)
-                            }.ok_or("mixed direct branch did not prove its physical original backing")?;
                             named_sources.insert(producer, proven);
                         }
+                        mixed_producer_roots.extend(route.into_iter().map(|target| (target, producer)));
                     }
                     let optional = selected.iter().try_fold(false, |nullable, &ordinal| {
                         if plan.inline_checked_uses.contains(&ordinal) { return None; }

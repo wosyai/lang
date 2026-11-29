@@ -5216,6 +5216,14 @@ u64(u64) observe_sibling = fn(count) {
     *held
 };
 %%end"#);
+    let mixed_passive_copy_peer_return = mixed_passive_copy_peers
+        .replace("_direct(count+tag.delta,tag)", "_peer2(count+tag.delta,tag)");
+    let mixed_passive_copy_peer_return_null = mixed_passive_copy_peer_return
+        .replace("_direct = fn(count,tag) {", "_direct = fn(count,tag) { if (count == 1) { null } else {")
+        .replace("    &root[0].tips[0].payload[0]\n};\n*u64(u64,Tag) _peer1",
+            "    &root[0].tips[0].payload[0]\n} };\n*u64(u64,Tag) _peer1")
+        .replace("; *result };", "; if (result == null) { 0 } else { *result } };")
+        .replace("    *held\n};", "    if (held == null) { 0 } else { *held }\n};");
     let (before_choose, choose_tail) = mixed.split_once("*u64(u64,u64) _choose").unwrap();
     let (choose_body, remaining) = choose_tail.split_once("*u64(u64,u64) _later").unwrap();
     let two_mixed = format!("{before_choose}*u64(u64,u64) _choose{choose_body}*u64(u64,u64) _other{choose_body}*u64(u64,u64) _later{remaining}")
@@ -5238,7 +5246,9 @@ u64(u64) observe_sibling = fn(count) {
         ("-mixed-sibling-discard", &mixed_sibling_discard), ("-mixed-sibling-immediate", &mixed_sibling_immediate),
         ("-mixed-sibling-peers", &mixed_sibling_peers), ("-mixed-sibling-peers-null", &mixed_sibling_peers_null),
         ("-mixed-overload", &mixed_overload), ("-mixed-passive-copy", &mixed_passive_copy),
-        ("-mixed-passive-copy-peers", &mixed_passive_copy_peers), ("-mixed-two-roots", &two_mixed), ("-mixed-two-roots-null", &two_mixed_nullable)] {
+        ("-mixed-passive-copy-peers", &mixed_passive_copy_peers),
+        ("-mixed-passive-copy-peers-return", &mixed_passive_copy_peer_return),
+        ("-mixed-passive-copy-peers-return-null", &mixed_passive_copy_peer_return_null), ("-mixed-two-roots", &two_mixed), ("-mixed-two-roots-null", &two_mixed_nullable)] {
         for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
             let prepared = prepare_scalar_project_with_access(vec![(declarations(&source, &text), Vec::new())],
                 vec![source.clone()], ScalarPreparationInputs { target_layout }, Some(wosy_stdlib_source::CheckedAccessComponent::linked()))
@@ -5305,7 +5315,7 @@ u64(u64) observe_sibling = fn(count) {
                 }
             }
             assert_eq!(ir.lines().filter(|line| line.contains("call void @__wosy_core_free(ptr %checked_backing_base")).count(),
-                if suffix.starts_with("-mixed-sibling") || suffix.ends_with("-passive-copy-peers") || suffix.starts_with("-mixed-two-roots") { 2 } else { 1 });
+                if suffix.starts_with("-mixed-sibling") || suffix.starts_with("-mixed-passive-copy-peers") || suffix.starts_with("-mixed-two-roots") { 2 } else { 1 });
             let observer = function_with_suffix(&module, "observe");
             if let Some(dir) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
                 let layout = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
@@ -5330,7 +5340,7 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %selector) {{
                     std::fs::write(dir.join(format!("{layout}-checked-anonymous-result-forward{suffix}-other.ll")),
                         format!("{ir}{actual}")).unwrap();
                 }
-                if suffix.starts_with("-mixed-sibling") || suffix.ends_with("-passive-copy-peers") {
+                if suffix.starts_with("-mixed-sibling") || suffix.starts_with("-mixed-passive-copy-peers") {
                     let sibling = function_with_suffix(&module, "observe_sibling");
                     let adapter = format!(r#"
 define i64 @wosy_checked_projected_observe(i64 %count, i64 %selector) {{
@@ -5357,6 +5367,15 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %selector) {{
                 let built = analyze_scalar_build(&prepared);
                 assert!(!built.diagnostics().is_empty() || emit_scalar_build_project_llvm(&built).is_err(),
                     "an unresolved mixed caller cannot share another wrapper's sealed physical backing");
+            }
+            if suffix.starts_with("-mixed-passive-copy-peers-return") {
+                let escaped = text.replace("_peer2", "peer2");
+                let prepared = prepare_scalar_project_with_access(vec![(declarations(&source, &escaped), Vec::new())],
+                    vec![source.clone()], ScalarPreparationInputs { target_layout }, Some(wosy_stdlib_source::CheckedAccessComponent::linked()))
+                    .unwrap_or_else(|failure| panic!("public peer must reach reference analysis: {:?}", failure.diagnostics));
+                let built = analyze_scalar_build(&prepared);
+                assert!(!built.diagnostics().is_empty() || emit_scalar_build_project_llvm(&built).is_err(),
+                    "a returned peer cannot use the physical source's hidden output when it escapes the private route");
             }
             if suffix.starts_with("-mixed-passive-copy") {
                 let noncopy = text.replace("struct copy Tag", "struct Tag");
