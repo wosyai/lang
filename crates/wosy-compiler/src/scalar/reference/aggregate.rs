@@ -3730,6 +3730,7 @@ impl ClosedAggregates {
         let mut forward_uses = None;
         let mut receivers = Vec::new();
         let mut named_relays = BTreeMap::new();
+        let mut named_sources = BTreeMap::new();
         let mut receiver_indices = BTreeMap::new();
         let mut receiver_aliases = BTreeMap::new();
         for (&(module, item, arm), uses) in tables {
@@ -3782,6 +3783,17 @@ impl ClosedAggregates {
                         return Err("inline checked result changed its immediate read receipt".into());
                     }
                 } else {
+                    if forward_uses.is_none() {
+                        let declarations: HashMap<_, _> = project.modules.iter().enumerate().flat_map(|(module, row)|
+                            row.items.iter().enumerate().filter_map(move |(item, entry)| match entry {
+                                ScalarItem::Function(function) => Some(((&row.source, function.name_span), (module, item))),
+                                _ => None,
+                            })).collect();
+                        let census = CheckedBackingUseCensus::collect(reservations, &module_at, &declarations,
+                            reservations.modules.iter().filter_map(|&module| calls.modules.get(module)?.as_ref().ok().map(|row| &row.initialization)))?;
+                        forward_uses = Some((declarations, census));
+                    }
+                    let (declarations, census) = forward_uses.as_ref().expect("authored inline forwarding census");
                     let selected = if lexical_checked_forward_terminal(&caller, occurrence, point, mode, optional).is_some() {
                         BTreeSet::from([ordinal])
                     } else {
@@ -3799,22 +3811,80 @@ impl ClosedAggregates {
                         if outputs.next().is_some() { return Err("inline checked conditional has multiple results".into()); }
                         let exact = references.projected_array_extents(module, item, arm)
                             .ok_or("missing exact checked return flow")?;
-                        let allowed = uses.calls.keys().copied().map(|ordinal| {
+                        let mut allowed = uses.calls.keys().copied().map(|ordinal| {
                             let point = caller.cfg.primary_call_point(OccurrenceOrdinal(ordinal))?;
                             matches!(&caller.cfg.points.get(point.0)?.kind,
                                 CfgPointKind::Call { target: ResolvedCallTarget::LocalCallable(_), output: 0, .. })
                                 .then_some((point, ordinal))
                         }).collect::<Option<BTreeMap<_, _>>>()
                             .ok_or("inline conditional call changed its resolved target")?;
+                        for call in &sites.call_occurrences {
+                            let Some(point) = caller.cfg.primary_call_point(call.ordinal) else { continue; };
+                            if target_body(declarations, caller.cfg, point).is_some() {
+                                allowed.insert(point, call.ordinal.0);
+                            }
+                        }
                         exact.checked_forward_leaves_for_mode(returned.expression, &allowed, mode)
                             .filter(|(leaves, _)| leaves.contains(&ordinal)).map(|(leaves, _)| leaves)
                             .ok_or("inline checked result lacks an exact single leaf on every return")?
                     };
+                    for &branch in selected.iter().filter(|branch| !uses.calls.contains_key(branch)) {
+                        let point = caller.cfg.primary_call_point(OccurrenceOrdinal(branch))
+                            .ok_or("missing typed direct branch of an inline return")?;
+                        let producer = target_body(declarations, caller.cfg, point)
+                            .filter(|target| *target != body)
+                            .ok_or("inline return changed its direct producer")?;
+                        if census.opaque || census.excluded.contains(&(producer.0, producer.1))
+                            || census.exact_external_uses.contains(&producer)
+                        { return Err("mixed checked return would change an unclosed producer ABI".into()); }
+                        let incoming = census.consumers.get(&producer)
+                            .filter(|incoming| !incoming.is_empty()).ok_or("unobserved mixed checked producer")?;
+                        if incoming.iter().any(|site| site.body != body || !site.closed || !selected.contains(&site.occurrence.0)) {
+                            return Err("mixed inline return does not own all uses of its direct producer".into());
+                        }
+                        if !named_sources.contains_key(&producer) {
+                            let input = module_at(producer.0).ok_or("missing direct checked producer module")?;
+                            let ScalarItem::Function(declared) = input.items.get(producer.1)
+                                .ok_or("missing declared checked producer")?
+                                else { return Err("invalid declared checked producer".into()); };
+                            let authored = producer.2.map_or(Some(declared), |arm| declared.overload_arms.get(arm))
+                                .ok_or("missing exact checked producer arm")?;
+                            if authored.body.unsafe_context || !authored.generic_parameters.is_empty()
+                                || !crate::scalar::typecheck::is_module_private_name(&declared.name)
+                            { return Err("direct branch does not have a closed checked producer".into()); }
+                            let source_sites = input.calls.function_body(producer.1, producer.2)
+                                .ok_or("missing typed direct checked producer")?;
+                            if source_sites.has_declared_unsafe_calls()
+                                || !source_sites.boundary.parameters.iter().all(|formal| ordinary_value(&formal.ty))
+                            { return Err("direct branch cannot change another checked producer ABI".into()); }
+                            let [RootOutputType { output: 0, ty: ScalarType::CheckedReference { inner, mutability } }] =
+                                source_sites.boundary.root_outputs.as_slice()
+                                else { return Err("direct branch has no exact checked result".into()); };
+                            if *mutability != mode || !ordinary_value(inner) {
+                                return Err("direct and inline checked branches disagree on result mode".into());
+                            }
+                            let root = source_sites.structure.blocks.get(source_sites.structure.root.0)
+                                .ok_or("missing exact direct producer root")?;
+                            let mut outputs = root.final_outputs();
+                            let returned = outputs.next().filter(|slot| slot.output == 0)
+                                .ok_or("missing actual direct checked result")?;
+                            if outputs.next().is_some() { return Err("multiple direct checked return outputs".into()); }
+                            let query = references.projected_array_extents(producer.0, producer.1, producer.2)
+                                .ok_or("missing direct checked return flow")?;
+                            let proven = if let Some((_, _, _, field)) = query.checked_returned_backing(returned.expression) {
+                                crate::scalar::static_calls::projected_fields(project, field)
+                                    .and_then(|lanes| query.closed_checked_returned_owner(&lanes, returned.expression))
+                            } else {
+                                query.closed_indexed_checked_alternatives_for_mode(project, returned.expression, inner, mode)
+                            }.ok_or("mixed direct branch did not prove its physical original backing")?;
+                            named_sources.insert(producer, proven);
+                        }
+                    }
                     let optional = selected.iter().try_fold(false, |nullable, &ordinal| {
                         if plan.inline_checked_uses.contains(&ordinal) { return None; }
                         let point = caller.cfg.primary_call_point(OccurrenceOrdinal(ordinal))?;
-                        let (_, present) = checked_projected_call_origins(&caller, point, mode)?;
-                        Some(nullable || present)
+                        let (_, may_be_null) = checked_projected_call_origins(&caller, point, mode)?;
+                        Some(nullable || may_be_null)
                     }).ok_or("inline conditional result changed its original or shared an already consumed call")?;
                     let Some(ScalarItem::Function(declaration)) = project.modules[module].items.get(item)
                         else { return Err("missing declared enclosing inline callable".into()); };
@@ -3827,17 +3897,6 @@ impl ClosedAggregates {
                         || plan.checked_backing_wrapper.is_some() || plan.projected_checked_return.is_some()
                         || plan.checked_backing_producer.is_some()
                     { return Err("inline checked result lacks a sealed exact receiver or return".into()); }
-                    if forward_uses.is_none() {
-                        let declarations: HashMap<_, _> = project.modules.iter().enumerate().flat_map(|(module, row)|
-                            row.items.iter().enumerate().filter_map(move |(item, entry)| match entry {
-                                ScalarItem::Function(function) => Some(((&row.source, function.name_span), (module, item))),
-                                _ => None,
-                            })).collect();
-                        let census = CheckedBackingUseCensus::collect(reservations, &module_at, &declarations,
-                            reservations.modules.iter().filter_map(|&module| calls.modules.get(module)?.as_ref().ok().map(|row| &row.initialization)))?;
-                        forward_uses = Some((declarations, census));
-                    }
-                    let (declarations, census) = forward_uses.as_ref().expect("authored inline forwarding census");
                     let mut pending = vec![body];
                     let mut visited = BTreeSet::from([body]);
                     while let Some(target) = pending.pop() {
@@ -3887,6 +3946,12 @@ impl ClosedAggregates {
                 }
                 if !plan.inline_checked_uses.insert(ordinal) { return Err("duplicate inline checked call occurrence".into()); }
             }
+        }
+        for (body, source) in named_sources {
+            let plan = self.bodies.entry(body).or_default();
+            if plan.checked_backing_wrapper.is_some() || plan.checked_backing_producer.is_some()
+                || plan.projected_checked_return.replace(source).is_some()
+            { return Err("mixed direct producer already has another checked backing protocol".into()); }
         }
         for (body, ordinal) in named_relays {
             let plan = self.bodies.entry(body).or_default();

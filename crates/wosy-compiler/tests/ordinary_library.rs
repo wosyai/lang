@@ -5153,10 +5153,34 @@ fn checked_projected_reference_forwards_a_selected_anonymous_original_to_its_cal
     } else {
         *!u64 first = slots[selector](count+1); *!u64 moved = first; moved
     }"#);
+    let direct = r#"
+*u64(u64) _direct = fn(count) {
+    Branch[count+1] root;
+    Leaf[count+2] leaves;
+    u64[] selected = [second_factory; count+1];
+    u64[] sibling = [first_factory; count+3];
+    leaves[0].payload = selected;
+    leaves[1].payload = sibling;
+    root[0].tips = leaves;
+    &root[0].tips[0].payload[0]
+};
+%%end"#;
+    let mixed = relayed.replace("    slots[selector](count)",
+        "    if (selector == 0) { slots[0](count) } else { _direct(count+1) }").replace("%%end", direct);
+    let mixed_nullable = nullable_inline_checked_table(&mixed).replace("; *result };",
+        "; if (result == null) { 0 } else { *result } };");
+    let mixed_named_nullable = mixed
+        .replace("_direct = fn(count) {", "_direct = fn(count) { if (count == 1) { null } else {")
+        .replace("    &root[0].tips[0].payload[0]\n};\n%%end", "    &root[0].tips[0].payload[0]\n} };\n%%end")
+        .replace("; *result };", "; if (result == null) { 0 } else { *result } };");
+    let mixed_exclusive = mixed.replace("*u64(", "*!u64(").replace("*u64 result", "*!u64 result")
+        .replace("&root[0].tips[0].payload[0]", "&!root[0].tips[0].payload[0]")
+        .replace("; *result };", "; *result = 37; *result };");
     let source = source("checked-anonymous-result-forward", "src/main.w");
     for (suffix, text) in [("", &text), ("-relayed", &relayed), ("-null", &optional), ("-exclusive", &exclusive),
         ("-lexical", &lexical), ("-lexical-exclusive", &lexical_exclusive),
-        ("-conditional", &branch), ("-conditional-null", &branch_null), ("-conditional-exclusive", &branch_exclusive)] {
+        ("-conditional", &branch), ("-conditional-null", &branch_null), ("-conditional-exclusive", &branch_exclusive),
+        ("-mixed", &mixed), ("-mixed-null", &mixed_nullable), ("-mixed-named-null", &mixed_named_nullable), ("-mixed-exclusive", &mixed_exclusive)] {
         for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
             let prepared = prepare_scalar_project_with_access(vec![(declarations(&source, &text), Vec::new())],
                 vec![source.clone()], ScalarPreparationInputs { target_layout }, Some(wosy_stdlib_source::CheckedAccessComponent::linked()))
@@ -5174,6 +5198,12 @@ fn checked_projected_reference_forwards_a_selected_anonymous_original_to_its_cal
             let body = relay.print_to_string().to_string();
             assert_eq!(body.lines().filter(|line| line.contains("inline_checked_backing_call") && line.contains(" = call ")).count(), if suffix.contains("-conditional") { 2 } else { 1 });
             assert!(!body.contains("@__wosy_core_alloc") && !body.contains("@__wosy_core_free"));
+            if suffix.starts_with("-mixed") {
+                assert!(body.lines().any(|line| line.contains("checked_backing_call") && line.contains(" = call ")),
+                    "named leaf and anonymous leaf must use the same output ABI: {body}");
+                let producer = module.get_function(&function_with_suffix(&module, "_direct")).unwrap();
+                assert_eq!(producer.count_params(), 2);
+            }
             assert_eq!(ir.lines().filter(|line| line.contains("call void @__wosy_core_free(ptr %checked_backing_base")).count(), 1);
             let observer = function_with_suffix(&module, "observe");
             if let Some(dir) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
@@ -5187,6 +5217,15 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %selector) {{
     "#);
                 std::fs::write(std::path::PathBuf::from(dir).join(format!("{layout}-checked-anonymous-result-forward{suffix}.ll")),
                     format!("{ir}{adapter}")).unwrap();
+            }
+            if suffix == "-mixed" {
+                let escaped = text.replace("_direct", "direct");
+                let prepared = prepare_scalar_project_with_access(vec![(declarations(&source, &escaped), Vec::new())],
+                    vec![source.clone()], ScalarPreparationInputs { target_layout }, Some(wosy_stdlib_source::CheckedAccessComponent::linked()))
+                    .unwrap_or_else(|failure| panic!("public direct alternative must reach checked analysis: {:?}", failure.diagnostics));
+                let built = analyze_scalar_build(&prepared);
+                assert!(!built.diagnostics().is_empty() || emit_scalar_build_project_llvm(&built).is_err(),
+                    "a private selected anonymous origin cannot authorize an unclosed direct branch");
             }
             let public = text.replace("_choose", "choose");
             if let Ok(prepared) = prepare_scalar_project_with_access(vec![(declarations(&source, &public), Vec::new())],
