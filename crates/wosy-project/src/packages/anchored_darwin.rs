@@ -132,36 +132,45 @@ pub(super) fn entry_names(dir: &File) -> io::Result<impl Iterator<Item = io::Res
         unsafe { libc::close(scan); }
         return Err(error);
     }
-    struct DirStream(*mut libc::DIR);
+    struct DirStream {
+        ptr: *mut libc::DIR,
+        done: bool,
+    }
+
     impl Drop for DirStream {
         fn drop(&mut self) {
             // SAFETY: fdopendir succeeded; this closes the stream and its fd.
-            unsafe { libc::closedir(self.0); }
+            unsafe { libc::closedir(self.ptr); }
         }
     }
-    let stream = DirStream(ptr);
-    let mut done = false;
-    Ok(std::iter::from_fn(move || {
-        if done { return None; }
-        loop {
-        // SAFETY: errno is this thread's slot and the stream is uniquely used
-        // here. d_name is NUL-terminated and valid until the next call.
-        let entry = unsafe {
-            *libc::__error() = 0;
-            libc::readdir(stream.0)
-        };
-        if entry.is_null() {
-            let error = io::Error::last_os_error();
-            done = true;
-            return (error.raw_os_error() != Some(0)).then_some(Err(error));
+
+    impl Iterator for DirStream {
+        type Item = io::Result<OsString>;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            if self.done { return None; }
+            loop {
+                // SAFETY: self owns the stream until Drop. errno is this
+                // thread's slot; d_name remains live until the next read.
+                let entry = unsafe {
+                    *libc::__error() = 0;
+                    libc::readdir(self.ptr)
+                };
+                if entry.is_null() {
+                    let error = io::Error::last_os_error();
+                    self.done = true;
+                    return (error.raw_os_error() != Some(0)).then_some(Err(error));
+                }
+                // SAFETY: readdir returned a live NUL-terminated name.
+                let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
+                if name != b"." && name != b".." {
+                    return Some(Ok(OsString::from_vec(name.to_vec())));
+                }
+            }
         }
-        // SAFETY: readdir returned a live entry as described above.
-        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
-        if name != b"." && name != b".." {
-            return Some(Ok(OsString::from_vec(name.to_vec())));
-        }
-        }
-    }))
+    }
+
+    Ok(DirStream { ptr, done: false })
 }
 
 pub(super) fn mkdir(dir: &File, name: &Path, mode: u32) -> io::Result<()> {
