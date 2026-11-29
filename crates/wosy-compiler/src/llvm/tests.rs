@@ -3347,7 +3347,8 @@ fn invalidation_of_joined_alias_selects_exact_runtime_owner_on_both_targets() {
 }
 
 #[test]
-fn rejects_fixed_array_lengths_that_exceed_llvm_array_size() {
+fn native64_wide_fixed_array_keeps_exact_extent_and_wasm32_boundary() {
+    let layouts = crate::scalar::layout::ScalarLayoutIndex::project(&[]);
     let context = Context::create();
     let array = ScalarType::Array {
         element: Box::new(ScalarType::U8),
@@ -3355,16 +3356,35 @@ fn rejects_fixed_array_lengths_that_exceed_llvm_array_size() {
         length_span: ByteSpan::new(0, 1),
         span: ByteSpan::new(0, 1),
     };
+    let native = storage_type(&context, &array, &layouts, ScalarTargetLayout::NATIVE64)
+        .expect("Native64 supports a fixed array with a u64 extent");
+    assert_eq!(native.print_to_string().to_str().unwrap(), "[4294967296 x i8]");
     assert_eq!(
-        storage_type(
-            &context,
-            &array,
-            &crate::scalar::layout::ScalarLayoutIndex::project(&[]),
-            ScalarTargetLayout::NATIVE64
-        )
-        .unwrap_err(),
+        storage_type(&context, &array, &layouts, ScalarTargetLayout::WASM32).unwrap_err(),
         "fixed array length exceeds LLVM array size"
     );
+}
+
+#[test]
+fn native64_wide_fixed_array_still_checks_byte_and_datalayout_arithmetic() {
+    let layouts = crate::scalar::layout::ScalarLayoutIndex::project(&[]);
+    let context = Context::create();
+    let span = ByteSpan::new(0, 1);
+    for (element, length, error) in [
+        (ScalarType::U8, u64::MAX / 8 + 1, "aggregate bit size exceeds LLVM DataLayout range"),
+        (ScalarType::U64, u64::MAX / 8 + 1, "aggregate byte size overflows u64"),
+    ] {
+        let array = ScalarType::Array {
+            element: Box::new(element),
+            length,
+            length_span: span,
+            span,
+        };
+        assert_eq!(
+            storage_type(&context, &array, &layouts, ScalarTargetLayout::NATIVE64).unwrap_err(),
+            error
+        );
+    }
 }
 
 #[test]
