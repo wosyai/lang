@@ -850,6 +850,13 @@ impl<'a> ProjectedExtents<'a> {
     pub(in crate::scalar) fn checked_forward_leaves(
         &self, ordinal: OccurrenceOrdinal, allowed: &BTreeMap<CfgPointId, usize>,
     ) -> Option<(BTreeSet<usize>, CfgPointId)> {
+        self.checked_forward_leaves_for_mode(ordinal, allowed, crate::scalar::ScalarReferenceMutability::Shared)
+    }
+
+    pub(in crate::scalar) fn checked_forward_leaves_for_mode(
+        &self, ordinal: OccurrenceOrdinal, allowed: &BTreeMap<CfgPointId, usize>,
+        mode: crate::scalar::ScalarReferenceMutability,
+    ) -> Option<(BTreeSet<usize>, CfgPointId)> {
         use CfgPointKind as K;
         let mut by_occurrence = BTreeSet::new();
         let output = self.authenticated_checked_return_leaves(ordinal, |_| {}, |value, origins| {
@@ -861,7 +868,7 @@ impl<'a> ProjectedExtents<'a> {
             for &origin in value.possible_origins.as_ref()? {
                 match self.cfg.facts.get(origin.0)? {
                     crate::scalar::ReferenceOrigin::Null { .. } => {},
-                    crate::scalar::ReferenceOrigin::Fresh { loan, .. } if matches!(loan.origin_place.binding.kind,
+                    crate::scalar::ReferenceOrigin::Fresh { loan, .. } if loan.mode == mode && matches!(loan.origin_place.binding.kind,
                         crate::scalar::ReferenceBindingKind::CallOutput { point: actual, output: 0 } if actual == point) => fresh = true,
                     _ => return None,
                 }

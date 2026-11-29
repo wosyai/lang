@@ -107,6 +107,7 @@ pub(crate) struct CallablePointFacts {
     pub(super) forward_initial_graph: Option<ForwardInitialGraph>,
     pub(super) has_grouped_assignment_capture: Option<bool>,
     pub(super) pending_named_reborrow: Option<PendingNamedReborrow>,
+    pub(super) projected_result_scalar_writes: BTreeMap<super::CfgPointId, super::CfgPointId>,
     pub(super) projected_result_shared_reborrows: BTreeMap<super::CfgPointId, super::CfgPointId>,
     pub(super) indexed_holders: Option<Box<super::reference::SelectedIndexedHolders>>,
     pub(super) raw_address_exposures: Vec<(super::CfgPointId, Option<super::ReferenceBindingId>)>,

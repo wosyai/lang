@@ -7829,6 +7829,20 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             );
                         }
                     }
+                    if capture.is_none() && matches!(&target.place,
+                        ScalarPlace::Dereference { pointer, .. } if matches!(pointer.as_ref(), ScalarExpression::Name { .. }))
+                    {
+                        if let CfgPointKind::Read { binding } = &self.cfg.points[pointer_point.0].kind {
+                            if matches!(self.binding_types.get(binding),
+                                Some(ScalarType::CheckedReference { mutability: ScalarReferenceMutability::Mutable, inner })
+                                    if aggregate::ordinary_value(inner) && **inner == output_types[position])
+                            {
+                                if let Some(&origin) = self.projected_result_exclusive_holders.as_ref().and_then(|rows| rows.get(binding)) {
+                                    self.proof_points.projected_result_scalar_writes.insert(self.cursor.expect("typed result scalar store"), origin);
+                                }
+                            }
+                        }
+                    }
                     if capture.is_none()
                         && (self.proof_points.pending_named_reborrow.is_some() || self.has_projected_child || self.has_joined_root_reborrow)
                         && matches!(&self.cfg.points[pointer_point.0].kind,
@@ -10609,11 +10623,12 @@ fn write_projected_reference(
     });
 }
 
-fn exact_inline_exclusive_write_holder<'a>(
+fn exact_projected_exclusive_write_holder<'a>(
     point: &ReferenceFlowPoint, original: &'a [ReferenceFlowPoint], facts: &[ReferenceOrigin],
     state: &ReferenceEdgeState, families: &[(CfgPointId, std::sync::Arc<[ReferenceOrigin]>)],
+    named: Option<CfgPointId>, contracts: &HashMap<CfgPointId, CallOriginTransfer<'_>>,
 ) -> Option<&'a ReferenceBindingId> {
-    if families.is_empty() { return None; }
+    if families.is_empty() && named.is_none() { return None; }
     let CfgPointKind::AssignThrough { pointer_point, place: ScalarPlace::Dereference { .. }, .. } = &point.kind else {
         return None;
     };
@@ -10635,8 +10650,10 @@ fn exact_inline_exclusive_write_holder<'a>(
         };
         if selected.replace(call).is_some_and(|prior| prior != call) { return None; }
     }
-    families.binary_search_by_key(&selected?, |&(call, _)| call).ok()?;
-    Some(binding)
+    let call = selected?;
+    if families.binary_search_by_key(&call, |&(point, _)| point).is_ok()
+        || (named == Some(call) && matches!(contracts.get(&call), Some(CallOriginTransfer::Explicit(_))))
+    { Some(binding) } else { None }
 }
 
 fn assignment_pointer_candidates(
@@ -11189,6 +11206,7 @@ struct ReferenceTransferCfg<'a> {
     checked_shared_copy_installs: &'a [CfgPointId],
     resolved_checked_call_outputs: &'a [CfgPointId],
     inline_checked_origins: &'a [(CfgPointId, std::sync::Arc<[ReferenceOrigin]>)],
+    projected_result_scalar_writes: Option<&'a BTreeMap<CfgPointId, CfgPointId>>,
     projected_result_shared_reborrows: Option<&'a BTreeMap<CfgPointId, CfgPointId>>,
     checked_pointee_reads: &'a [CfgPointId],
     joined_reborrow_descendants: &'a [CfgPointId],
@@ -11243,6 +11261,7 @@ impl<'a> ReferenceTransferCfg<'a> {
             checked_shared_copy_installs: proof.map_or(&[], |proof| &proof.checked_shared_copy_installs),
             resolved_checked_call_outputs: proof.map_or(&[], |proof| &proof.resolved_checked_call_outputs),
             inline_checked_origins: &[],
+            projected_result_scalar_writes: proof.map(|proof| &proof.projected_result_scalar_writes).filter(|sites| !sites.is_empty()),
             projected_result_shared_reborrows: proof.map(|proof| &proof.projected_result_shared_reborrows).filter(|sites| !sites.is_empty()),
             checked_pointee_reads: proof.map_or(&[], |proof| &proof.checked_pointee_reads),
             joined_reborrow_descendants: proof.map_or(&[], |proof| &proof.joined_reborrow_descendants),
@@ -13595,8 +13614,9 @@ fn transfer_reference_facts(
                     };
                 }
             }
-            let inline_exclusive_write = assignment_pointer.as_ref().and_then(|_| exact_inline_exclusive_write_holder(
-                &point, original_points, cfg.facts, &state, cfg.inline_checked_origins));
+            let projected_exclusive_write = assignment_pointer.as_ref().and_then(|_| exact_projected_exclusive_write_holder(
+                &point, original_points, cfg.facts, &state, cfg.inline_checked_origins,
+                cfg.projected_result_scalar_writes.and_then(|stores| stores.get(&id)).copied(), contracts));
             if let Some(origins) = assignment_pointer {
                 if let Some(origins) = origins.filter(|origins| !origins.is_empty()) {
                     let CfgPointKind::AssignThrough {
@@ -13607,9 +13627,9 @@ fn transfer_reference_facts(
                     };
                     for origin in &origins {
                         if matches!(&cfg.facts[origin.0], ReferenceOrigin::Invalid { .. })
-                            || matches!(&cfg.facts[origin.0], ReferenceOrigin::Null { .. }) && inline_exclusive_write.is_none()
+                            || matches!(&cfg.facts[origin.0], ReferenceOrigin::Null { .. }) && projected_exclusive_write.is_none()
                         {
-                            // The private inline consumer retains the linked
+                            // The typed checked consumer retains the linked
                             // checked null trap before its ordinary scalar store.
                             errors.push(ReferenceAnalysisError::MissingContext {
                                 source_span: point.source_span.clone(),
@@ -14276,7 +14296,7 @@ fn transfer_reference_facts(
                         }
                         let origins = conflicting_live_loan_except_holder(
                             &liveness, &cfg.facts, &state, id, &target,
-                            LoanAccess::WriteThrough(candidate, projected_write), inline_exclusive_write,
+                            LoanAccess::WriteThrough(candidate, projected_write), projected_exclusive_write,
                         );
                         if !origins.is_empty() {
                             errors.push(ReferenceAnalysisError::ConflictingPlace {
@@ -20336,6 +20356,7 @@ fn derive_function_specialized_copy_policies<'a>(
                     checked_shared_copy_installs: &template_result.proof_points.checked_shared_copy_installs,
                     resolved_checked_call_outputs: &template_result.proof_points.resolved_checked_call_outputs,
                     inline_checked_origins: &[],
+                    projected_result_scalar_writes: None,
                     projected_result_shared_reborrows: None,
                     checked_pointee_reads: &template_result.proof_points.checked_pointee_reads,
                     joined_reborrow_descendants: &template_result.proof_points.joined_reborrow_descendants,

@@ -2133,9 +2133,12 @@ pub(super) fn emit_call<'ctx, 'module>(
 }
 
 fn forwards_checked_backing(plan: &ClosedBody, ordinal: usize) -> bool {
-    plan.checked_backing_wrapper.is_some() &&
+    plan.checked_backing_wrapper.is_some() && if !plan.checked_backing_generic_forwards.is_empty() {
+        plan.checked_backing_generic_forwards.contains(&ordinal)
+    } else {
         plan.projected_tree.as_ref().filter(|tree| !tree.forwarded_checked.is_empty())
             .map_or(plan.checked_backing_wrapper == Some(ordinal), |tree| tree.forwarded_checked.contains(&ordinal))
+    }
 }
 
 fn inline_checked_use(plan: &ClosedBody, ordinal: usize) -> bool {
@@ -3435,10 +3438,14 @@ pub(super) fn finish_return<'ctx>(
         return Err("incomplete checked projected return transfer or release".into());
     }
     if let Some(call) = aggregate.plan.checked_backing_wrapper {
-        let exact = aggregate.plan.projected_tree.as_ref().filter(|tree| !tree.forwarded_checked.is_empty())
-            .map_or_else(|| aggregate.checked_backing_forwarded.len() == 1
-                && aggregate.checked_backing_forwarded.contains(&call),
-                |tree| aggregate.checked_backing_forwarded == tree.forwarded_checked);
+        let exact = if !aggregate.plan.checked_backing_generic_forwards.is_empty() {
+            aggregate.checked_backing_forwarded == aggregate.plan.checked_backing_generic_forwards
+        } else {
+            aggregate.plan.projected_tree.as_ref().filter(|tree| !tree.forwarded_checked.is_empty())
+                .map_or_else(|| aggregate.checked_backing_forwarded.len() == 1
+                    && aggregate.checked_backing_forwarded.contains(&call),
+                    |tree| aggregate.checked_backing_forwarded == tree.forwarded_checked)
+        };
         if !exact { return Err("private checked backing wrapper did not forward all its exact outputs".into()); }
     }
     if aggregate.plan.checked_backing_producer.is_some() && aggregate.checked_backing_arms != 0b11 {

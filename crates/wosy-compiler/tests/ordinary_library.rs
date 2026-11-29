@@ -4698,6 +4698,65 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %index) {{
     }
 }
 
+#[test]
+fn checked_projected_reference_joins_actual_generic_variants_at_private_return() {
+    let text = include_str!("fixtures/projected-owner-returned-indexed-reference.w")
+        .replace("*u64(u64,u64) _make = fn(count,index) {",
+            "generic T;\n*!u64(u64,u64,T) _make = fn(count,index,tag) {\n    T exact = tag;\n    exact;")
+        .replace("&root[0].tips[0].payload[index]", "&!root[0].tips[0].payload[index]")
+        .replace("u64(u64,u64) observe", r#"*!u64(u64,u64) _relay = fn(count,index) {
+    if (index == 0) { _make<u8>(count,index,7) } else { _make<u16>(count+1,index,300) }
+};
+u64(u64,u64) observe"#)
+        .replace("*u64 result = _make(count,index);\n    if (result == null) { 0 } else { *result }",
+            "*!u64 result = _relay(count,index); *result = 37; *result");
+    let optional = text.replace("&!root[0].tips[0].payload[index]",
+        "if (index == count) { null } else { &!root[0].tips[0].payload[index] }")
+        .replace("*result = 37; *result", "if (result == null) { 0 } else { *result = 37; *result }");
+    let source = source("checked-generic-joined-return", "src/main.w");
+    for (nullable, text) in [(false, text.as_str()), (true, optional.as_str())] {
+        for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            let prepare = |text: &str| prepare_scalar_project_with_access(vec![(declarations(&source, text), Vec::new())],
+                vec![source.clone()], ScalarPreparationInputs { target_layout },
+                Some(wosy_stdlib_source::CheckedAccessComponent::linked()));
+            let prepared = prepare(&text).unwrap_or_else(|failure| panic!("{target_layout:?}: {:?}", failure.diagnostics));
+            let build = analyze_scalar_build(&prepared);
+            assert!(build.diagnostics().is_empty(), "{target_layout:?}: {:?}", build.diagnostics());
+            let ir = emit_scalar_build_project_llvm(&build).unwrap_or_else(|failure| panic!("{target_layout:?}: {failure}")).to_text();
+            let context = Context::create();
+            let module = context.create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
+                ir.as_bytes(), "exact generic variant join at private return")).unwrap();
+            module.verify().unwrap();
+            use inkwell::values::AnyValue;
+            let relay = module.get_function(&function_with_suffix(&module, "_relay")).unwrap();
+            let relay_ir = relay.print_to_string().to_string();
+            assert_eq!(relay.count_params(), 3);
+            assert_eq!(relay_ir.lines().filter(|line| line.contains("checked_backing_call") && line.contains(" = call ")).count(), 2);
+            assert!(!relay_ir.contains("@__wosy_core_free") && !relay_ir.contains("@__wosy_core_alloc"));
+            assert_eq!(ir.lines().filter(|line| line.contains("call void @__wosy_core_free(ptr %checked_backing_base")).count(), 1);
+            assert_eq!(ir.contains("checked_projected_present"), nullable);
+            let observer = function_with_suffix(&module, "observe");
+            if let Some(dir) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
+                let layout = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+                let ir = ir.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
+                let adapter = format!(r#"
+define i64 @wosy_checked_projected_observe(i64 %count, i64 %index) {{
+    %result = call i64 @{observer}(i64 %count, i64 %index)
+    ret i64 %result
+}}
+    "#);
+                std::fs::write(std::path::PathBuf::from(dir).join(format!("{layout}-checked-generic-joined-return{}.ll", if nullable { "-null" } else { "" })),
+                    format!("{ir}{adapter}")).unwrap();
+            }
+            let escaped = prepare(&text.replace("_relay", "relay"))
+                .unwrap_or_else(|failure| panic!("public relay negative must reach typed analysis: {:?}", failure.diagnostics));
+            let built = analyze_scalar_build(&escaped);
+            assert!(!built.diagnostics().is_empty() || emit_scalar_build_project_llvm(&built).is_err(),
+                "unclosed public branch cannot forward its private physical owner");
+        }
+    }
+}
+
 fn authored_inline_checked_table() -> String {
     include_str!("fixtures/projected-owner-inline-tree.w")
         .replace("Branch[](u64)", "*u64(u64)")
