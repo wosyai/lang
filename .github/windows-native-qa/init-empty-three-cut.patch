@@ -1,0 +1,146 @@
+diff --git a/crates/wosy-project/src/packages/init_windows.rs b/crates/wosy-project/src/packages/init_windows.rs
+index 1195a90d0a76a19d2475e5071e4cca9bf725b942..8070cf59e461f89a313b249109ecadb792fa517c 100644
+--- a/crates/wosy-project/src/packages/init_windows.rs
++++ b/crates/wosy-project/src/packages/init_windows.rs
+@@ -722,6 +722,141 @@ mod tests {
+         assert!(restored_dir.is_ok() && restored_file.is_ok() && final_dir.is_ok() && final_file.is_ok(), "explicit protected stage did not restore exact final inheritance");
+     }
+ 
++    #[test]
++    fn init_empty_manifest_last_three_cut_windows() {
++        use windows_sys::Win32::Storage::FileSystem::WRITE_DAC;
++        for scenario in ["incumbent", "acl-mismatch", "commit"] {
++            let scratch = Scratch::new();
++            let root = open_root_with_access(scratch.path(), ACCESS | READ_CONTROL).unwrap();
++            let stage = InitStage::create(&root, "transaction").unwrap();
++            let access = GENERIC_READ | DELETE | WRITE_DAC;
++            let dir = |parent: &File, name| child(parent, name, access | FILE_ADD_FILE,
++                0, FILE_CREATE, FILE_DIRECTORY_FILE).unwrap();
++            let leaf = |parent: &File, name, operation| child(parent, name, access,
++                0, operation, FILE_NON_DIRECTORY_FILE).unwrap();
++            let exact = |handle: &File, expected: &[u8]|
++                InitSecurity::parse(expected).unwrap().require_same(&InitSecurity::read(handle).unwrap());
++            let protect = |handle: &File, expected: &[u8], directory| {
++                let expected = InitSecurity::parse(expected).unwrap();
++                native_empty_acl(handle, &owner_system_only(&expected.owner, directory), true).unwrap();
++                private_allow_principals(&InitSecurity::read(handle).unwrap(), &expected.owner, true).unwrap();
++            };
++            let denied = |parent: &File, name| {
++                let result = child(parent, name, GENERIC_READ, FILE_SHARE_READ,
++                    FILE_OPEN, FILE_NON_DIRECTORY_FILE);
++                assert_eq!(result.unwrap_err().raw_os_error(), Some(32), "{scenario} {name}");
++            };
++
++            let controls = dir(&root, "direct_dir");
++            let expected_dir = security(&controls).unwrap();
++            let control_leaf = leaf(&controls, "empty.w", FILE_CREATE);
++            let expected_leaf = security(&control_leaf).unwrap();
++            let manifest_control = leaf(&root, "direct_manifest", FILE_CREATE);
++            let expected_manifest = security(&manifest_control).unwrap();
++
++            let mut moved = Vec::new();
++            for (source, target) in [("source_a", "src"), ("source_b", "scripts")] {
++                let handle = dir(&root, source);
++                exact(&handle, &expected_dir).unwrap();
++                let original = identity(&handle).unwrap();
++                rename_owned_no_replace(&handle, stage.file(), target).unwrap();
++                protect(&handle, &expected_dir, true);
++                let empty = leaf(&handle, "empty.w", FILE_CREATE);
++                let child_id = identity(&empty).unwrap();
++                protect(&empty, &expected_leaf, false);
++                assert_eq!(empty.metadata().unwrap().len(), 0);
++                drop(empty);
++                rename_owned_no_replace(&handle, &root, target).unwrap();
++                assert_eq!(identity(&handle).unwrap(), original);
++                let empty = leaf(&handle, "empty.w", FILE_OPEN);
++                assert_eq!(identity(&empty).unwrap(), child_id);
++                restore_empty_native_descriptor(&handle, &expected_dir).unwrap();
++                restore_empty_native_descriptor(&empty, &expected_leaf).unwrap();
++                exact(&handle, &expected_dir).unwrap();
++                exact(&empty, &expected_leaf).unwrap();
++                denied(&handle, "empty.w");
++                moved.push((target, handle, empty, original, child_id));
++            }
++
++            let manifest = leaf(&root, "new_manifest", FILE_CREATE);
++            exact(&manifest, &expected_manifest).unwrap();
++            let mid = identity(&manifest).unwrap();
++            rename_owned_no_replace(&manifest, stage.file(), "wosy.toml").unwrap();
++            protect(&manifest, &expected_manifest, false);
++            let incumbent = (scenario == "incumbent").then(|| leaf(&root, "wosy.toml", FILE_CREATE));
++            if let Some(incumbent) = &incumbent {
++                let incumbent_id = identity(&incumbent).unwrap();
++                assert!(rename_owned_no_replace(&manifest, &root, "wosy.toml").is_err());
++                assert_eq!(identity(&incumbent).unwrap(), incumbent_id);
++                assert_ne!(incumbent_id, mid);
++                exact(&incumbent, &expected_manifest).unwrap();
++                assert_eq!(incumbent.metadata().unwrap().len(), 0);
++            } else {
++                rename_owned_no_replace(&manifest, &root, "wosy.toml").unwrap();
++                assert_eq!(identity(&manifest).unwrap(), mid);
++                restore_empty_native_descriptor(&manifest, &expected_manifest).unwrap();
++                exact(&manifest, &expected_manifest).unwrap();
++                denied(&root, "wosy.toml");
++                assert_eq!(manifest.metadata().unwrap().len(), 0);
++                if scenario == "acl-mismatch" {
++                    // Model receipt rejection without modifying any real ACL.
++                    let mut mismatch = InitSecurity::parse(&expected_manifest).unwrap();
++                    mismatch.control ^= 0x0400;
++                    assert!(mismatch.require_same(&InitSecurity::read(&manifest).unwrap()).is_err());
++                    rename_owned_no_replace(&manifest, stage.file(), "new_manifest").unwrap();
++                }
++            }
++            if scenario == "commit" {
++                drop(manifest);
++                for (_, handle, empty, _, child_id) in moved.drain(..) {
++                    drop(empty);
++                    let reader = leaf(&handle, "empty.w", FILE_OPEN);
++                    assert_eq!(identity(&reader).unwrap(), child_id);
++                    exact(&reader, &expected_leaf).unwrap();
++                    remove_owned(&reader).unwrap();
++                    drop(reader);
++                    remove_owned(&handle).unwrap();
++                }
++                let reader = leaf(&root, "wosy.toml", FILE_OPEN);
++                assert_eq!(identity(&reader).unwrap(), mid);
++                exact(&reader, &expected_manifest).unwrap();
++                remove_owned(&reader).unwrap();
++            } else {
++                remove_owned(&manifest).unwrap();
++                drop(manifest);
++                for (target, handle, empty, original, child_id) in moved.drain(..).rev() {
++                    drop(empty);
++                    rename_owned_no_replace(&handle, stage.file(), target).unwrap();
++                    assert_eq!(identity(&handle).unwrap(), original);
++                    let recovered = leaf(&handle, "empty.w", FILE_OPEN);
++                    assert_eq!(identity(&recovered).unwrap(), child_id);
++                    assert_eq!(recovered.metadata().unwrap().len(), 0);
++                    remove_owned(&recovered).unwrap();
++                    drop(recovered);
++                    remove_owned(&handle).unwrap();
++                }
++                for name in ["src", "scripts"] {
++                    assert!(!scratch.path().join(name).exists());
++                }
++                if let Some(unchanged) = incumbent {
++                    assert!(scratch.path().join("wosy.toml").exists());
++                    assert_ne!(identity(&unchanged).unwrap(), mid);
++                    exact(&unchanged, &expected_manifest).unwrap();
++                    assert_eq!(unchanged.metadata().unwrap().len(), 0);
++                    remove_owned(&unchanged).unwrap(); // test fixture cleanup only
++                } else {
++                    assert!(!scratch.path().join("wosy.toml").exists());
++                }
++            }
++            for entry in [control_leaf, controls, manifest_control] {
++                remove_owned(&entry).unwrap();
++                drop(entry);
++            }
++            stage.remove_empty(&root, "transaction").unwrap();
++            println!("empty init acceptance {scenario} PASS");
++        }
++    }
++
+     // Compare old/new target handles on the native OS. A newer kernel may
+     // accept legacy; it must never overwrite, and the new case must pass.
+     #[test]
