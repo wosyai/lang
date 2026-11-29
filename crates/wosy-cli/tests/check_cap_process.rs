@@ -3555,7 +3555,12 @@ fn a_closed_source_cache_proves_initial_cells_and_authenticated_arrivals() {
         for flags in [&["--declared-package"][..],&["--declared-package","--all-errors"][..]] {
             fixture.package("",target,"dev","",original);
             assert_terminal(&fixture.run(flags),0,b"",b"");
+            let inert=original.replace("%%end","unit() idle=fn{}; unit() initialize=fn{idle();}; initialize(); %%end");
+            fixture.package("",target,"dev","",&inert);
+            assert_terminal(&fixture.run(flags),0,b"",b"");
             for changed in [
+                original.replace("i32 seed=7;","i32 seed=0;")
+                    .replace("%%end","unit() corrupt=fn{values[1]=1;}; unit() initialize=fn{corrupt();}; initialize(); %%end"),
                 original.replace("values=blank","values=[0,1]"),
                 original.replace("lookup(x,1)","lookup(x,2)"),
                 original.replace("seed_key[cell]!=seed","seed_key[cell]!=0"),

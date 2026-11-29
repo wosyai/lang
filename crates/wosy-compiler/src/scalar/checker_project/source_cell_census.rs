@@ -555,20 +555,88 @@ fn total_ordinary_integer_plan(plan:&ordered_float_prefix::ReadonlyValuePlan)->b
 // or externally supplied callback may establish or alter a protected
 // cell/lifetime. Explicitly typed unknown effects need a separate proof,
 // not this certificate's affirmative result.
+/// Establish noninterference only. Ordinary initialization still executes its
+/// own flow, including failures and return/termination, independently.
+fn initializer_calls_are_cell_neutral(
+    project: &ScalarProject, calls: &ProjectCallSiteResults, ordinal:usize,
+    topology:&ModuleInitializationTopology,
+) -> Option<()> {
+    if topology.call_targets.is_empty() { return Some(()); }
+    let canonical:HashSet<_>=topology.calls.iter().copied().collect();
+    if canonical.len()!=topology.calls.len() || canonical.len()!=topology.call_targets.len() { return None; }
+    let mut pending=Vec::new();
+    let scope=&project.modules.get(ordinal)?.source;
+    for (&site,resolution) in &topology.call_targets {
+        if !canonical.contains(&site) || topology.occurrences.get(site.0).is_none() { return None; }
+        let ModuleInitializationCallTarget::Direct {
+            declaration,concrete:ConcreteCallSelection::Declaration,
+        }=resolution else { return None; };
+        let target=*topology.structure.checker_direct_targets.get(&site)?;
+        let owner=project.modules.get(target.0)?;
+        let ScalarItem::Function(f)=owner.items.get(target.1)? else { return None; };
+        let callee=calls.function_body(target.0,target.1,None)?;
+        let signature=topology.checked_call_signatures.get(&site)?;
+        if owner.source!=declaration.source || f.name_span!=declaration.range
+            || owner.source.project!=scope.project || owner.source.package!=scope.package
+            || !f.generic_parameters.is_empty() || !f.overload_arms.is_empty()
+            || !signature.parameters.is_empty() || !callee.boundary.parameters.is_empty()
+            || !matches!(signature.outputs.outputs.as_slice(),[result] if result.ty==ScalarType::Unit)
+            || !callee.checker_returns_unit()
+        { return None; }
+        pending.push(target);
+    }
+    let mut checked=HashSet::new();
+    while let Some(target)=pending.pop() {
+        if !checked.insert(target) { continue; }
+        let body=calls.function_body(target.0,target.1,None)?;
+        let st=&body.structure;
+        if !body.checker_returns_unit() || !body.boundary.parameters.is_empty()
+            || !body.arms.is_empty() || !body.assignments.is_empty()
+            || !body.callable_escapes.is_empty() || !body.allocation_length_calls.is_empty()
+            || body.contextual_formal().is_some() || !st.module_storage_uses.is_empty()
+            || !st.prepared_callable_value_uses.is_empty() || !st.checker_contextual_occurrences.is_empty()
+            || !st.checker_directives.is_empty() || st.blocks.iter().any(|block|block.unsafe_context)
+        { return None; }
+        let mut associated=vec![false;body.sites.len()];
+        for call in &body.call_occurrences {
+            *associated.get_mut(call.site)?=true;
+            let signature=body.checked_call_signatures.get(&call.ordinal)?;
+            if !signature.parameters.is_empty() || !matches!(signature.outputs.outputs.as_slice(),[result] if result.ty==ScalarType::Unit) {
+                return None;
+            }
+            pending.push(authenticate_prepared_direct_edge(project,calls,target.0,body,call.ordinal,signature)?);
+        }
+        if associated.into_iter().any(|seen|!seen) { return None; }
+    }
+    Some(())
+}
+
 fn closed_cell_effects(project:&ScalarProject,calls:&ProjectCallSiteResults)->bool {
     use super::super::CoreOperationId::*;
     for (ordinal,module) in project.modules.iter().enumerate() {
         let Some(region)=calls.initialization_region(ordinal) else {return false;};
         let ModuleInitializationDetail::Occurrences(topology)=&region.detail else {return false;};
-        if !topology.call_targets.is_empty() || !topology.callable_escapes.is_empty()
+        if initializer_calls_are_cell_neutral(project,calls,ordinal,topology).is_none() || !topology.callable_escapes.is_empty()
             || !topology.identities.roots.is_empty()
             || topology.identities.destinations.values().any(|dst| matches!(dst,
                 super::super::control::InitializationDestination::Existing(_)))
             || topology.structure.blocks.iter().any(|block|block.unsafe_context)
         {return false;}
+        let mut neutral_executables=HashSet::new();
+        if !topology.call_targets.is_empty() {
+            let Some(root)=topology.structure.blocks.get(topology.structure.root.0) else { return false; };
+            for item in &root.items {
+                if let BlockItemKind::Evaluation { expression } = item.kind {
+                    if topology.call_targets.contains_key(&expression) {
+                        neutral_executables.insert(item.position);
+                    }
+                }
+            }
+        }
         for (item,declaration) in module.items.iter().enumerate() {
             match declaration {
-                ScalarItem::Extern(_) | ScalarItem::Executable(_) => return false,
+                ScalarItem::Extern(_) => return false,
+                ScalarItem::Executable(_) if !neutral_executables.contains(&item) => return false,
                 ScalarItem::Function(_) => {
                     let Some(body)=calls.function_body(ordinal,item,None) else {return false;};
                     let mut pending=vec![body];

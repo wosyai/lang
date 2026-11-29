@@ -23309,6 +23309,8 @@ i32(i32) transform=fn(x) { x };
         %%end"#;
         let cases=[
             (canonical.to_owned(),true),
+            (canonical.replace("%%end","unit() idle=fn{}; unit() initialize=fn{idle();}; initialize(); %%end"),true),
+            (canonical.replace("%%end","unit() corrupt=fn{values[1]=1;}; unit() initialize=fn{corrupt();}; initialize(); %%end"),false),
             (canonical.replace("values=blank","values=[0,1]"),false),
             (canonical.replace("lookup(x,1)","lookup(x,2)"),false),
             (canonical.replace("lookup(x,1)","if(x<x){lookup(x,1)}else{0}"),false),
