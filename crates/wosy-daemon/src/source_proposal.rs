@@ -878,7 +878,6 @@ impl SourceStorageWorker {
         &self, binding: BaseCstProposalBinding, proposal: impl Into<Arc<BaseCstProposal>>,
         request: RootedClosedComptimeRequest, declaration_bytes: usize, lifetime: Duration,
     ) -> Result<PreparedPendingFirstComptime> {
-        request.check_selector_bytes()?;
         let captured_binding = binding.clone();
         let (base, observation) = self.prepare_base_cst_observing(binding, proposal.into(), request.source_limits,
             declaration_bytes, AdmissionLease::Open(lifetime), Some(request.file.clone()), move |store, valid| {
@@ -912,7 +911,6 @@ impl SourceStorageWorker {
         &self, binding: BaseCstProposalBinding, proposal: Arc<BaseCstProposal>,
         request: RootedClosedComptimeRequest, declaration_bytes: usize, lifetime: Duration, max_wasip1_stdout: Option<usize>,
     ) -> Result<PreparedPendingPairCallGraphComptime> {
-        request.check_selector_bytes()?;
         let captured_binding = binding.clone();
         let (base, (projection, configuration_inputs, ordinary_no_exports)) = self.prepare_base_cst_observing(binding, proposal, request.source_limits,
             declaration_bytes, AdmissionLease::Open(lifetime), Some(request.file.clone()), move |store, valid| {

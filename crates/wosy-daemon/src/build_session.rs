@@ -424,7 +424,6 @@ impl BuildDiagnosticSession<'_> {
     pub async fn project_direct_function_comptime(
         &self, request: RootedClosedComptimeRequest,
     ) -> Result<RootedDirectFunctionComptimeProjection> {
-        request.check_selector_bytes()?;
         let slot = self.worker.try_slot()?;
         let lease = Arc::clone(&self.lease);
         self.worker.spawn_reserved(slot, move |store| {
@@ -535,7 +534,6 @@ impl BuildDiagnosticSession<'_> {
         &self, request: RootedClosedComptimeRequest,
         project: impl FnOnce(&SourceStore, &SourceLease, RootedClosedComptimeRequest) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        request.check_selector_bytes()?;
         let slot = self.worker.try_slot()?;
         let lease = Arc::clone(&self.lease);
         self.worker.spawn_reserved(slot, move |store| project(store, &lease, request)).await?
@@ -544,7 +542,6 @@ impl BuildDiagnosticSession<'_> {
     async fn project_closed_comptime_in(
         &self, request: RootedClosedComptimeRequest, scope: SiteScope,
     ) -> Result<RootedClosedComptimeProjection> {
-        request.check_selector_bytes()?;
         let slot = self.worker.try_slot()?;
         let lease = Arc::clone(&self.lease);
         self.worker.spawn_reserved(slot, move |store| {

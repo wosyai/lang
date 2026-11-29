@@ -1254,3 +1254,58 @@ panel_draw = "draw"
         Arc::into_inner(store).unwrap().close().await.unwrap();
     });
 }
+
+#[test]
+#[ignore = "large authored LLVM fixture; run separately from routine tests"]
+fn selected_comptime_honors_the_explicit_ir_budget_and_long_authored_identifier() {
+    use std::fmt::Write;
+    use wosy_compiler::ScalarTargetLayout;
+    use wosy_daemon::{BaseCstAdmissionLimits, RootedClosedComptimeProjection, RootedClosedComptimeRequest};
+    let scratch = project();
+    let root = &scratch.0;
+    let id = format!("prepare{}", "long".repeat(1100));
+    let mut source = format!("%%start\nu32 selected = comptime {id} {{\n");
+    source.push_str("u32 value0 = 1;\n");
+    for index in 1..16_000 {
+        writeln!(source, "u32 value{index} = value{} ^ {};", index - 1, index + 1).unwrap();
+    }
+    source.push_str("value15999\n};\n%%end\n");
+    fs::write(root.join("main.w"), source).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    rt.block_on(async {
+        let store = Arc::new(SourceStore::open(&root.join("store"), 8 << 20).unwrap());
+        let worker = storage(&store);
+        let mut client = SqliteSourceState::open(root, ClientSourceLimits {
+            nodes: usize::MAX, encoded_bytes: usize::MAX,
+        }).unwrap();
+        select(&mut client, &store).await;
+        let selected = client.acknowledged_build_source("app").unwrap().unwrap();
+        let session = worker.open_build_diagnostics(selected, Duration::from_secs(60)).await.unwrap().unwrap();
+        let request = |output_bytes| RootedClosedComptimeRequest {
+            profile: "dev".into(), file: wosy_protocol::FileKey {
+                package: "app".into(), path: wosy_project::PackageRelativePath::new("main.w".into()).unwrap(),
+            },
+            id: id.clone(), evaluator_layout: ScalarTargetLayout::NATIVE64, output_bytes,
+            source_limits: BaseCstAdmissionLimits {
+                records: usize::MAX, record_bytes: usize::MAX, graph_edges: usize::MAX,
+                expanded_record_bytes: usize::MAX, cst_occurrences: usize::MAX,
+                cst_depth: usize::MAX, authored_bytes: usize::MAX,
+            },
+        };
+        let output = session.project_first_entry_comptime(request(16 << 20)).await.unwrap();
+        let fragment = match output {
+            RootedClosedComptimeProjection::Emitted(fragment) => fragment,
+            RootedClosedComptimeProjection::Refused(wosy_daemon::RootedClosedComptimeRefusal::Compiler(
+                wosy_compiler::ClosedComptimeRejection::OrdinaryDiagnostics(items),
+            )) => panic!("unexpected compiler diagnostics ({}): {:?}", items.len(), items.first()),
+            other => panic!("unexpected bounded projection: {other:?}"),
+        };
+        assert_eq!(fragment.id, id);
+        assert!(fragment.bytes.len() > 1 << 20, "actual bytes: {}", fragment.bytes.len());
+        let declined = session.project_first_entry_comptime(request(1 << 20)).await.unwrap_err();
+        assert!(declined.to_string().contains("byte budget"), "{declined:?}");
+        drop(session);
+        drop(worker);
+        Arc::into_inner(store).unwrap().close().await.unwrap();
+    });
+}

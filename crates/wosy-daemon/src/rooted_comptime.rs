@@ -18,9 +18,6 @@ use wosy_compiler::{
 use wosy_protocol::{source_preparation_parts, CstKindEncoding, FileKey, NodeId};
 use wosy_syntax::{FreshParseResult, SourceSpan};
 
-const MAX_SELECTOR_BYTES: usize = 4096;
-const MAX_EVALUATOR_IR_BYTES: usize = 1 << 20;
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SiteScope {
     AuthoredFile,
@@ -37,16 +34,6 @@ pub struct RootedClosedComptimeRequest {
     pub evaluator_layout: ScalarTargetLayout,
     pub source_limits: BaseCstAdmissionLimits,
     pub output_bytes: usize,
-}
-
-impl RootedClosedComptimeRequest {
-    pub(super) fn check_selector_bytes(&self) -> Result<()> {
-        let bytes = self.profile.len().saturating_add(self.file.package.len())
-            .saturating_add(self.file.path.as_path().as_os_str().as_encoded_bytes().len())
-            .saturating_add(self.id.len());
-        if bytes > MAX_SELECTOR_BYTES { return Err("closed comptime selector exceeds byte budget".into()); }
-        Ok(())
-    }
 }
 
 #[derive(Debug)]
@@ -281,7 +268,7 @@ impl RootedOrderedComptime {
 
 impl RootedComptimeIdentity {
     fn fragment(self, fragment: ClosedComptimeFragment, output_bytes: usize) -> Result<RootedClosedComptimeFragment> {
-        let (bytes, digest) = bounded_partition_bytes(fragment.llvm(), output_bytes.min(MAX_EVALUATOR_IR_BYTES))?;
+        let (bytes, digest) = bounded_partition_bytes(fragment.llvm(), output_bytes)?;
         Ok(RootedClosedComptimeFragment {
             source_root: self.root, authored_cst: self.authored_cst, compiler_image: self.compiler_image,
             target: self.target, profile: self.profile, id: fragment.id().into(), site: fragment.site().clone(),
@@ -325,7 +312,7 @@ fn bounded_evaluators(
     fragments: Vec<ClosedComptimeFragment>, output_bytes: usize,
 ) -> Result<Vec<RootedStartupComptimeEvaluator>> {
     let mut evaluators = Vec::with_capacity(fragments.len());
-    let mut remaining = output_bytes.min(MAX_EVALUATOR_IR_BYTES);
+    let mut remaining = output_bytes;
     for fragment in fragments {
         let (bytes, digest) = bounded_partition_bytes(fragment.llvm(), remaining)?;
         remaining -= bytes.len();
@@ -373,7 +360,7 @@ impl SourceStore {
             Err(reason) => return Ok(RootedPairCallGraphComptimeProjection::Refused(compiler_refusal(reason))),
         };
         let (typed, evaluators) = if max_wasip1_stdout.is_some() {
-            let plan = plan.into_bounded_wasip1_output(request.output_bytes.min(MAX_EVALUATOR_IR_BYTES))?;
+            let plan = plan.into_bounded_wasip1_output(request.output_bytes)?;
             let evaluators = plan.evaluators().iter().map(|evaluator| RootedStartupComptimeEvaluator {
                 bytes: StartupEvaluatorBytes::Wasip1(evaluator.shared_ir()),
                 digest: NodeId(*blake3::hash(evaluator.bytes()).as_bytes()),
@@ -416,7 +403,6 @@ impl SourceStore {
                     evaluator_layout: request.evaluator_layout, source_limits: request.source_limits,
                     output_bytes: request.output_bytes,
                 };
-                automatic.check_selector_bytes()?;
                 &automatic
             } else {
                 request
@@ -445,7 +431,6 @@ impl SourceStore {
             profile, file: config.entry, id: String::new(), evaluator_layout: ScalarTargetLayout::WASM32,
             source_limits: limits, output_bytes,
         };
-        request.check_selector_bytes()?;
         self.project_selected_pair_wasip1_for_lease(lease, request, max_stdout, true)
     }
 
@@ -458,7 +443,6 @@ impl SourceStore {
                 profile, file: config.entry.clone(), id: String::new(), evaluator_layout: ScalarTargetLayout::WASM32,
                 source_limits: limits, output_bytes,
             };
-            request.check_selector_bytes()?;
             Ok(request)
         }, |input, request| {
             if input.artifact.backend != "llvm" || input.artifact.output != "wasm-wasip1" {
@@ -491,7 +475,6 @@ impl SourceStore {
                 evaluator_layout: request.evaluator_layout, source_limits: request.source_limits,
                 output_bytes: request.output_bytes,
             };
-            automatic.check_selector_bytes()?;
             Ok(match self.project_pair_call_graph_from_verified_parse(
                 input.source.root, input.source.authored_cst, input.source.target, &automatic,
                 &input.fresh, Some(wosy_compiler::OrderedClosedWasip1::MAX_STDOUT),
