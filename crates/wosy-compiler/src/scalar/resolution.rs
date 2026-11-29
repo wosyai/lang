@@ -204,17 +204,39 @@ fn resolve_expression_type_operands(
             resolve(right);
         }
         ScalarExpression::Unary { operand, .. } | ScalarExpression::ValueField { receiver: operand, .. } => resolve(operand),
-        ScalarExpression::StructLiteral { fields, .. } => {
-            for field in fields {
-                resolve(&mut field.value);
-            }
-        }
-        ScalarExpression::ArrayLiteral { elements, .. } => {
-            for element in elements {
-                resolve(element);
-            }
-        }
+        ScalarExpression::StructLiteral { .. } | ScalarExpression::ArrayLiteral { .. } =>
+            visit_aggregate_leaves_mut(expression, resolve),
         _ => {}
+    }
+}
+
+// Aggregate rows are a concrete authored/decoded tree with no independent
+// local type or place scope. Keep one cursor per nested container and keep
+// the original order before delegating scalar and effectful leaves.
+fn visit_aggregate_leaves_mut(
+    root: &mut ScalarExpression, mut visit: impl FnMut(&mut ScalarExpression),
+) {
+    enum Frame<'a> {
+        Struct(std::slice::IterMut<'a, super::ScalarStructLiteralField>),
+        Array(std::slice::IterMut<'a, ScalarExpression>),
+    }
+    let mut stack = Vec::new();
+    let mut next = root;
+    loop {
+        match next {
+            ScalarExpression::StructLiteral { fields, .. } => stack.push(Frame::Struct(fields.iter_mut())),
+            ScalarExpression::ArrayLiteral { elements, .. } => stack.push(Frame::Array(elements.iter_mut())),
+            other => visit(other),
+        }
+        next = loop {
+            let Some(frame) = stack.last_mut() else { return; };
+            let child = match frame {
+                Frame::Struct(fields) => fields.next().map(|field| &mut field.value),
+                Frame::Array(elements) => elements.next(),
+            };
+            if let Some(child) = child { break child; }
+            stack.pop();
+        };
     }
 }
 
@@ -525,32 +547,10 @@ fn resolve_expression_places(
             overloads,
             owners,
         ),
-        ScalarExpression::StructLiteral { fields, .. } => {
-            for field in fields {
-                resolve_expression_places(
-                    &mut field.value,
-                    scope,
-                    program,
-                    names,
-                    unsafe_context,
-                    overloads,
-                    owners,
-                );
-            }
-        }
-        ScalarExpression::ArrayLiteral { elements, .. } => {
-            for element in elements {
-                resolve_expression_places(
-                    element,
-                    scope,
-                    program,
-                    names,
-                    unsafe_context,
-                    overloads,
-                    owners,
-                );
-            }
-        }
+        ScalarExpression::StructLiteral { .. } | ScalarExpression::ArrayLiteral { .. } =>
+            visit_aggregate_leaves_mut(expression, |leaf| {
+                resolve_expression_places(leaf, scope, program, names, unsafe_context, overloads, owners);
+            }),
         ScalarExpression::Binary { left, right, .. } => {
             resolve_expression_places(
                 left,
@@ -1419,38 +1419,10 @@ fn resolve_expression_module_places(
             overloads,
             owners,
         ),
-        ScalarExpression::StructLiteral { fields, .. } => {
-            for field in fields {
-                resolve_expression_module_places(
-                    &mut field.value,
-                    scope,
-                    module,
-                    modules,
-                    names,
-                    unsafe_context,
-                    declarations,
-                    current_module,
-                    overloads,
-                    owners,
-                );
-            }
-        }
-        ScalarExpression::ArrayLiteral { elements, .. } => {
-            for element in elements {
-                resolve_expression_module_places(
-                    element,
-                    scope,
-                    module,
-                    modules,
-                    names,
-                    unsafe_context,
-                    declarations,
-                    current_module,
-                    overloads,
-                    owners,
-                );
-            }
-        }
+        ScalarExpression::StructLiteral { .. } | ScalarExpression::ArrayLiteral { .. } =>
+            visit_aggregate_leaves_mut(expression, |leaf| {
+                resolve_expression_module_places(leaf, scope, module, modules, names, unsafe_context, declarations, current_module, overloads, owners);
+            }),
         ScalarExpression::Binary { left, right, .. } => {
             resolve_expression_module_places(
                 left,
@@ -1787,6 +1759,43 @@ fn resolve_module_place(
                 overloads,
                 owners,
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod aggregate_resolution_worklist_tests {
+    use super::*;
+    use wosy_syntax::ByteSpan;
+
+    #[test]
+    fn aggregate_place_resolution_walker_visits_deep_and_wide_leaves_in_order() {
+        let span = ByteSpan::new(0, 1);
+        let value = |index| ScalarExpression::Boolean { value: index, span };
+        let mut nested = value(true);
+        for _ in 0..4096 {
+            nested = ScalarExpression::ArrayLiteral { elements: vec![nested], span };
+        }
+        let mut root = ScalarExpression::ArrayLiteral { elements: vec![nested, value(false)], span };
+        let mut order = Vec::new();
+        visit_aggregate_leaves_mut(&mut root, |leaf| {
+            let ScalarExpression::Boolean { value, .. } = leaf else { panic!("not a leaf") };
+            order.push(*value);
+            *value = !*value;
+        });
+        assert_eq!(order, [true, false]);
+        order.clear();
+        visit_aggregate_leaves_mut(&mut root, |leaf| {
+            let ScalarExpression::Boolean { value, .. } = leaf else { panic!("not a leaf") };
+            order.push(*value);
+        });
+        assert_eq!(order, [false, true]);
+
+        let mut pending = vec![root];
+        while let Some(node) = pending.pop() {
+            if let ScalarExpression::ArrayLiteral { elements, .. } = node {
+                pending.extend(elements);
+            }
         }
     }
 }

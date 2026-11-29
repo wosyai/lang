@@ -6660,10 +6660,7 @@ fn validate_unit_if_positions_in_block(
     source: &SourceIdentity,
     diagnostics: &mut Vec<super::Diagnostic>,
 ) {
-    for (index, item) in block.items.iter().enumerate() {
-        let statement = index + 1 != block.items.len() || block.terminated_items[index];
-        validate_unit_if_positions_in_item(item, statement, source, diagnostics);
-    }
+    validate_unit_if_worklist(UnitIfPosition::Block(block), source, diagnostics);
 }
 
 fn validate_unit_if_positions_in_item(
@@ -6672,121 +6669,97 @@ fn validate_unit_if_positions_in_item(
     source: &SourceIdentity,
     diagnostics: &mut Vec<super::Diagnostic>,
 ) {
-    match item {
-        ScalarBlockItem::LocalBinding(binding) => {
-            validate_unit_if_position(&binding.value, false, source, diagnostics)
-        }
-        ScalarBlockItem::Expression(expression) => {
-            validate_unit_if_position(expression, statement, source, diagnostics)
-        }
-        ScalarBlockItem::Assignment(assignment) => {
-            for value in &assignment.values {
-                validate_unit_if_position(value, false, source, diagnostics);
-            }
-        }
-    }
+    validate_unit_if_worklist(UnitIfPosition::Item(item, statement), source, diagnostics);
+}
+
+// Preserve authored diagnostics and order without recursing through a
+// resolved aggregate or an arbitrary mixed expression spine.
+enum UnitIfPosition<'a> {
+    Expression(&'a ScalarExpression, bool),
+    Block(&'a ScalarBlock),
+    Item(&'a ScalarBlockItem, bool),
+    Place(&'a ScalarPlace),
 }
 
 fn validate_unit_if_position(
-    expression: &ScalarExpression,
-    statement: bool,
-    source: &SourceIdentity,
+    expression: &ScalarExpression, statement: bool, source: &SourceIdentity,
     diagnostics: &mut Vec<super::Diagnostic>,
 ) {
-    match expression {
-        ScalarExpression::UnitIf {
-            condition,
-            then_branch,
-            span,
-        } => {
-            if !statement {
-                diagnostics.push(super::Diagnostic {
-                    code: "B0003".to_owned(),
-                    severity: super::DiagnosticSeverity::Error,
-                    message: "if without else is only valid as a unit statement".to_owned(),
-                    labels: vec![super::DiagnosticLabel {
-                        kind: super::DiagnosticLabelKind::Primary,
-                        span: SourceSpan::new(source.clone(), *span),
-                        message: "if without else is only valid as a unit statement".to_owned(),
-                    }],
-                    notes: Vec::new(),
-                });
-            }
-            validate_unit_if_position(condition, false, source, diagnostics);
-            validate_unit_if_positions_in_block(then_branch, source, diagnostics);
-        }
-        ScalarExpression::If {
-            condition,
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            validate_unit_if_position(condition, false, source, diagnostics);
-            validate_unit_if_positions_in_block(then_branch, source, diagnostics);
-            validate_unit_if_positions_in_block(else_branch, source, diagnostics);
-        }
-        ScalarExpression::Binary { left, right, .. } => {
-            validate_unit_if_position(left, false, source, diagnostics);
-            validate_unit_if_position(right, false, source, diagnostics);
-        }
-        ScalarExpression::Unary { operand, .. } | ScalarExpression::ValueField { receiver: operand, .. } => {
-            validate_unit_if_position(operand, false, source, diagnostics);
-        }
-        ScalarExpression::Call { arguments, .. } => {
-            for argument in arguments {
-                validate_unit_if_position(argument, false, source, diagnostics);
-            }
-        }
-        ScalarExpression::RawAddress { place, .. }
-        | ScalarExpression::CheckedAddress { place, .. }
-        | ScalarExpression::Dereference { place, .. } => {
-            validate_unit_if_position_in_place(place, source, diagnostics)
-        }
-        ScalarExpression::IndexedRead { place, .. } => {
-            validate_unit_if_position_in_place(place, source, diagnostics)
-        }
-        ScalarExpression::StructLiteral { fields, .. } => {
-            for field in fields {
-                validate_unit_if_position(&field.value, false, source, diagnostics);
-            }
-        }
-        ScalarExpression::ArrayLiteral { elements, .. } => {
-            for element in elements {
-                validate_unit_if_position(element, false, source, diagnostics);
-            }
-        }
-        ScalarExpression::Block(block) => {
-            validate_unit_if_positions_in_block(block, source, diagnostics)
-        }
-        ScalarExpression::Name { .. }
-        | ScalarExpression::Member { .. }
-        | ScalarExpression::Integer { .. }
-        | ScalarExpression::InvalidInteger { .. }
-        | ScalarExpression::Float { .. }
-        | ScalarExpression::InvalidFloat { .. }
-        | ScalarExpression::Boolean { .. }
-        | ScalarExpression::Char { .. }
-        | ScalarExpression::Utf8 { .. } => {}
-    }
+    validate_unit_if_worklist(UnitIfPosition::Expression(expression, statement), source, diagnostics);
 }
 
-fn validate_unit_if_position_in_place(
-    place: &ScalarPlace,
-    source: &SourceIdentity,
-    diagnostics: &mut Vec<super::Diagnostic>,
+fn validate_unit_if_worklist(
+    seed: UnitIfPosition<'_>, source: &SourceIdentity, diagnostics: &mut Vec<super::Diagnostic>,
 ) {
-    match place {
-        ScalarPlace::Dereference { pointer, .. } => {
-            validate_unit_if_position(pointer, false, source, diagnostics)
+    use UnitIfPosition::{Block, Expression, Item, Place};
+    let mut todo = vec![seed];
+    while let Some(next) = todo.pop() {
+        match next {
+            Block(block) => todo.extend(block.items.iter().enumerate().rev().map(|(index, item)| {
+                Item(item, index + 1 != block.items.len() || block.terminated_items[index])
+            })),
+            Item(ScalarBlockItem::LocalBinding(binding), _) => todo.push(Expression(&binding.value, false)),
+            Item(ScalarBlockItem::Expression(expr), statement) => todo.push(Expression(expr, statement)),
+            Item(ScalarBlockItem::Assignment(assignment), _) =>
+                todo.extend(assignment.values.iter().rev().map(|expr| Expression(expr, false))),
+            Place(ScalarPlace::Dereference { pointer, .. }) => todo.push(Expression(pointer, false)),
+            Place(ScalarPlace::Field { base, .. }) => todo.push(Place(base)),
+            Place(ScalarPlace::Index { base, index, .. }) => {
+                todo.push(Expression(index, false));
+                todo.push(Place(base));
+            }
+            Place(ScalarPlace::Name { .. }) => {}
+            Expression(expression, statement) => match expression {
+                ScalarExpression::UnitIf { condition, then_branch, span } => {
+                    if !statement {
+                        diagnostics.push(super::Diagnostic {
+                            code: "B0003".to_owned(),
+                            severity: super::DiagnosticSeverity::Error,
+                            message: "if without else is only valid as a unit statement".to_owned(),
+                            labels: vec![super::DiagnosticLabel {
+                                kind: super::DiagnosticLabelKind::Primary,
+                                span: SourceSpan::new(source.clone(), *span),
+                                message: "if without else is only valid as a unit statement".to_owned(),
+                            }],
+                            notes: Vec::new(),
+                        });
+                    }
+                    todo.push(Block(then_branch));
+                    todo.push(Expression(condition, false));
+                }
+                ScalarExpression::If { condition, then_branch, else_branch, .. } => {
+                    todo.push(Block(else_branch));
+                    todo.push(Block(then_branch));
+                    todo.push(Expression(condition, false));
+                }
+                ScalarExpression::Binary { left, right, .. } => {
+                    todo.push(Expression(right, false));
+                    todo.push(Expression(left, false));
+                }
+                ScalarExpression::Unary { operand, .. }
+                | ScalarExpression::ValueField { receiver: operand, .. } => todo.push(Expression(operand, false)),
+                ScalarExpression::Call { arguments, .. } =>
+                    todo.extend(arguments.iter().rev().map(|expr| Expression(expr, false))),
+                ScalarExpression::RawAddress { place, .. }
+                | ScalarExpression::CheckedAddress { place, .. }
+                | ScalarExpression::Dereference { place, .. }
+                | ScalarExpression::IndexedRead { place, .. } => todo.push(Place(place)),
+                ScalarExpression::StructLiteral { fields, .. } =>
+                    todo.extend(fields.iter().rev().map(|field| Expression(&field.value, false))),
+                ScalarExpression::ArrayLiteral { elements, .. } =>
+                    todo.extend(elements.iter().rev().map(|expr| Expression(expr, false))),
+                ScalarExpression::Block(block) => todo.push(Block(block)),
+                ScalarExpression::Name { .. }
+                | ScalarExpression::Member { .. }
+                | ScalarExpression::Integer { .. }
+                | ScalarExpression::InvalidInteger { .. }
+                | ScalarExpression::Float { .. }
+                | ScalarExpression::InvalidFloat { .. }
+                | ScalarExpression::Boolean { .. }
+                | ScalarExpression::Char { .. }
+                | ScalarExpression::Utf8 { .. } => {}
+            }
         }
-        ScalarPlace::Field { base, .. } => {
-            validate_unit_if_position_in_place(base, source, diagnostics)
-        }
-        ScalarPlace::Index { base, index, .. } => {
-            validate_unit_if_position_in_place(base, source, diagnostics);
-            validate_unit_if_position(index, false, source, diagnostics);
-        }
-        ScalarPlace::Name { .. } => {}
     }
 }
 

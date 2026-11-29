@@ -548,3 +548,34 @@ fn diagnostic_wrappers_preserve_exact_source_qualified_structure_and_bytes() {
         serde_json::to_vec(&expected).unwrap()
     );
 }
+
+#[test]
+fn deeply_nested_aggregate_unit_if_reports_authored_order_without_recursing() {
+    let source = source();
+    let condition = |span| ScalarExpression::Boolean { value: false, span };
+    let unsupported = |span| ScalarExpression::UnitIf {
+        condition: Box::new(condition(span)),
+        then_branch: ScalarBlock { items: vec![], terminated_items: vec![], expressions: vec![],
+            final_output_values: vec![], span, unsafe_context: false },
+        span,
+    };
+    let first = ByteSpan::new(1, 2);
+    let second = ByteSpan::new(3, 4);
+    let message = "if without else is only valid as a unit statement";
+    let mut deep = unsupported(first);
+    for _ in 0..4096 {
+        deep = ScalarExpression::ArrayLiteral { elements: vec![deep], span: first };
+    }
+    let many = ScalarExpression::ArrayLiteral { elements: vec![deep, unsupported(second)], span: first };
+    let mut diagnostics = Vec::new();
+    validate_unit_if_position(&many, false, &source, &mut diagnostics);
+    assert_eq!(diagnostics, [expected(&source, message, first), expected(&source, message, second)]);
+
+    // The independent general AST destructor is not the traversal under test.
+    let mut pending = vec![many];
+    while let Some(node) = pending.pop() {
+        if let ScalarExpression::ArrayLiteral { elements, .. } = node {
+            pending.extend(elements);
+        }
+    }
+}
