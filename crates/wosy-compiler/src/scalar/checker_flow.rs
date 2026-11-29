@@ -8961,6 +8961,35 @@ fn radix_lexical_representatives(
     Some(IntegerInputs(scoped))
 }
 
+#[cfg(feature = "internal-checker")]
+fn compound_terminal_pair<'a>(
+    tree: &'a super::reference::CheckerOrdinaryBoolean, roots: &IntegerRoots<'_>,
+) -> Option<([usize; 2], Vec<OrdinaryIntegerAtom<'a>>)> {
+    use super::reference::CheckerOrdinaryBoolean as B;
+    let mut pending = vec![tree];
+    let mut lexical = Vec::new();
+    let mut literals = Vec::new();
+    while let Some(node) = pending.pop() {
+        match node {
+            B::And(children) | B::Or(children) => pending.extend(children.iter()),
+            B::Not(inner) => pending.push(inner),
+            B::Constant(_) => {}
+            B::Lexical(comparison) => lexical.push(prepared_comparison_axes(roots, comparison)?),
+            B::Integer(predicate) => {
+                let (axis, ty) = roots.lookup(&predicate.binding)?;
+                if ty != &predicate.ty { return None; }
+                let relation = IntegerRelation::from_operator(&predicate.operator)?;
+                literals.push((axis, relation, &predicate.bound));
+            }
+            _ => return None,
+        }
+    }
+    let pair = same_terminal_lexical_pair(&lexical)?;
+    if !literals.iter().all(|(axis, _, _)| pair.contains(axis)) { return None; }
+    Some((pair, literals.into_iter().map(|(axis, relation, bound)|
+        OrdinaryIntegerAtom::Literal(axis, relation, bound)).collect()))
+}
+
 // On Require only, a pure tree over one unchanged lexical pair has
 // exactly three categories. The ordinary ordered checker can use one real
 // representative per category and preserve each original short circuit.
@@ -9053,19 +9082,24 @@ fn project_callable_compound_directive<'a>(
             } else {
                 let representatives;
                 let domain = if require {
-                    match compound_lexical_operands(tree, roots) {
-                        Some(operands) if carries_radix => {
+                    if carries_radix {
+                        if let Some(operands) = compound_lexical_operands(tree, roots) {
                             representatives = radix_lexical_representatives(&before, &operands, &mut work)?;
                             &representatives
+                        } else { &before }
+                    } else if let Some((axes, literals)) = compound_terminal_pair(tree, roots) {
+                        let mut cells = None::<IntegerInputs>;
+                        for atom in literals {
+                            // Literal boundaries must remain exact before picking
+                            // order representatives within each fixed-truth cell.
+                            let [mut lower, upper] =
+                                cells.as_ref().unwrap_or(&before).ordinary_atom(atom, [true, true], &mut work)?;
+                            lower.0.extend(upper.0);
+                            cells = Some(lower);
                         }
-                        Some(operands) => {
-                            if let Some(axes) = same_terminal_lexical_pair(&operands) {
-                                representatives = terminal_pair_order_representatives(&before, axes, &mut work)?;
-                                &representatives
-                            } else { &before }
-                        }
-                        None => &before,
-                    }
+                        representatives = terminal_pair_order_representatives(cells.as_ref().unwrap_or(&before), axes, &mut work)?;
+                        &representatives
+                    } else { &before }
                 } else { &before };
                 domain.ordinary_boolean(tree, roots, [require, !require],
                     &mut work, Some((calls, *condition, tracker)))?

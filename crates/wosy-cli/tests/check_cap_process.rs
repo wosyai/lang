@@ -2878,6 +2878,10 @@ fn pure_terminal_pairs_keep_all_order_paths_without_materializing_the_domain() {
             }
             assert_eq!(verify("left < right && right <= left").len(), 2,
                 "short-circuit and evaluated-RHS failures remain separate structural paths");
+            assert_eq!(verify("left > 0 && left <= right && right <= 3").len(), 3,
+                "each false position in the exact route-score shape has a distinct witness");
+            assert!(verify("left > 0 || right > 3 || left < right || right <= left").is_empty(),
+                "literal guards do not lose the remaining pair order");
         }
     }
 }
