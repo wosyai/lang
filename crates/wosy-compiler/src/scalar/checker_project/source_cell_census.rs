@@ -791,3 +791,234 @@ pub(super) fn checked_strict_upper_on_store_path(
     }
     bound
 }
+
+/// Recover the actual requirement directly following the pair, not a
+/// reconstructed predicate implied by its diagnostic text.
+#[cfg(test)]
+pub(super) fn exact_paired_integer_demand(
+    body:&FunctionCallSites,first:&Access,second:&Access,
+)->Option<(ByteSpan,BigInt)> {
+    let (block,prior,_)=single_cell_store_value(body,first)?;
+    let (last_block,last,_)=single_cell_store_value(body,second)?;
+    if last_block!=block || prior.checked_add(1)?!=last || first.root==second.root{return None;}
+    let st=&body.structure;
+    let ordered=st.blocks.get(block.0)?;
+    let directive_item=ordered.items.iter().find(|it|Some(it.position)==last.checked_add(1))?;
+    let BlockItemKind::Evaluation{expression:at}=directive_item.kind else {return None;};
+    let directive=st.checker_directives.get(&at)?;
+    if directive.operation!=CheckerOperation::Require{return None;}
+    let OccurrenceNode::Expression(condition)=*st.edges.get(&(
+        OccurrenceParent::Expression(at),OccurrenceEdge::CallArgument(0)))? else {return None;};
+    if body.occurrences.get(condition.0)?.span!=directive.condition
+        || st.checked_types.expressions.get(&condition)!=Some(&ScalarType::Bool){return None;}
+    let ty=st.checked_types.places.get(&first.place)?;
+    if !is_integer_type(ty) || st.checked_types.places.get(&second.place)!=Some(ty){return None;}
+    let tuple_index=immutable_selector_formals(body,&first.indices)?;
+    if tuple_index!=immutable_selector_formals(body,&second.indices)?{return None;}
+    let cell=|expression| {
+        if st.checked_types.expressions.get(&expression)!=Some(ty){return None;}
+        let OccurrenceNode::Place(place)=*st.edges.get(&(
+            OccurrenceParent::Expression(expression),OccurrenceEdge::ExpressionPlace))? else {return None;};
+        let selected=typed_provider_place(body,place,ty)?;
+        if immutable_selector_formals(body,&selected.selectors)?!=tuple_index{return None;}
+        if selected.declaration==&first.root{Some(0)}
+        else if selected.declaration==&second.root{Some(1)} else {None}
+    };
+    let mut pending=vec![condition];
+    let mut positive=false;
+    let mut ordered=false;
+    let mut upper=None;
+    while let Some(part)=pending.pop(){
+        if let Some(cut)=body.short_circuits.get(&part){
+            if !cut.evaluate_right_when || cut.bypass || cut.join!=part{return None;}
+            pending.extend([cut.right,cut.left]);
+            continue;
+        }
+        let (left,operator,right)=st.prepared_range_binary.get(&part)?;
+        let (op,left,right)=match operator {
+            BinaryOperator::Greater=>(&BinaryOperator::Less,*right,*left),
+            BinaryOperator::GreaterEqual=>(&BinaryOperator::LessEqual,*right,*left),
+            op=>(op,*left,*right),
+        };
+        match (op,cell(left),cell(right)){
+            (BinaryOperator::Less,None,Some(0)) if !positive
+                && st.prepared_range_literals.get(&left).is_some_and(|n|n==&BigInt::from(0))
+                 => {positive=true;}
+            (BinaryOperator::LessEqual,Some(0),Some(1)) if !ordered=> {ordered=true;}
+            (BinaryOperator::LessEqual,Some(1),None) if upper.is_none()
+                => {upper=Some(st.prepared_range_literals.get(&right)?.clone());}
+            _=>return None,
+        }
+    }
+    (positive && ordered).then_some((body.occurrences.get(at.0)?.span,upper?))
+}
+
+/// Derives only the generation-zero value produced by the actual declaration.
+/// A post-declaration writer or hostile external call is a distinct premise.
+#[cfg(test)]
+pub(super) fn exact_scalar_array_cold_seed(
+    project:&ScalarProject,calls:&ProjectCallSiteResults,storage:&SourceSpan,module_index:usize,
+)->Option<Vec<BigInt>> {
+    let module=project.modules.get(module_index)?;
+    if module.source!=storage.source{return None;}
+    let (item,source)=module.items.iter().enumerate().find_map(|(item,decl)|match decl {
+        ScalarItem::Binding(binding) if binding.name_span==storage.range=>Some((item,binding)),
+        _=>None,
+    })?;
+    let region=calls.initialization_region(module_index)?;
+    let mut declarations=region.steps.iter().filter(|step|step.item==item);
+    declarations.next()?;
+    if declarations.next().is_some(){return None;}
+    let ModuleInitializationDetail::Occurrences(topology)=&region.detail else {return None;};
+    let root=topology.structure.blocks.get(topology.structure.root.0)?;
+    let checked=root.items.iter().find(|candidate|candidate.position==item)?;
+    let BlockItemKind::Binding(binding)=&checked.kind else {return None;};
+    let BindingInitialization::Outputs(outputs)=&binding.initialization else {return None;};
+    let [slot]=binding.receivers() else {return None;};
+    if slot.span!=source.name_span || slot.ty!=source.declared_type
+        || source.is_allocation || slot.contextual_storage.is_some() || !outputs.secondary.is_empty()
+    {return None;}
+    let ScalarType::Array{element,length,..}= &slot.ty else {return None;};
+    if !is_integer_type(element){return None;}
+    let ordinals=project.modules.iter().enumerate().map(|(i,m)|(&m.source,i)).collect();
+    let mut work=0;
+    let mut preparation=PassiveLiteralPreparation{
+        occurrences:&topology.occurrences,structure:&topology.structure,project,ordinals:&ordinals,
+        copies:None,work:&mut work,maximum_depth:0,
+    };
+    let value=Rc::new(preparation.node(outputs.primary,&slot.ty,&source.value,0)?);
+    let source=InitializerValue::PassiveAggregate {
+        ty:&slot.ty,generation:0,depth:preparation.maximum_depth,value,
+    };
+    (0..*length).map(|index| {
+        let (ObservedExactValue::Integer(actual,value),_)=observed_passive_array_element(&source,&[index],element,None)?
+            else {return None;};
+        (actual==**element).then_some(value)
+    }).collect()
+}
+
+/// Strong bounded source-prefix evidence, deliberately not an assertion
+/// about foreign mutation or lifecycle. Borrow/escape-free known source
+/// declarations reached by this interval have no effect on the selected
+/// lane storage. This helper is used only for an evidence test.
+#[cfg(test)]
+pub(super) fn owner_step_prefix_disjoint(
+    project:&ScalarProject,calls:&ProjectCallSiteResults,store:&Access,read:OccurrenceOrdinal,
+    protected:&[&Access],
+)->Option<Vec<PreparedCallable>> {
+    use super::super::CoreOperationId::*;
+    let (_,_,rhs)=single_cell_store_value(calls.function_body(store.owner.0,store.owner.1,None)?,store)?;
+    let body=calls.function_body(store.owner.0,store.owner.1,None)?;
+    let parents=super::range_envelopes::occurrence_parents(body)?;
+    let first=ordered_statement_path(&parents,OccurrenceParent::Expression(read))?;
+    let latest=ordered_statement_path(&parents,OccurrenceParent::Expression(rhs))?;
+    if !known_statement_precedes(&first,&latest) || !body.arms.is_empty() || body.contextual_formal().is_some()
+        || !body.callable_escapes.is_empty() || body.structure.blocks.iter().any(|block|block.unsafe_context) {return None;}
+    let mut stack=vec![(store.owner,true)];
+    let mut seen=HashSet::from([store.owner]);
+    let mut result=Vec::new();
+    while let Some(((module,item),restrict_to_prefix))=stack.pop(){
+        let body=calls.function_body(module,item,None)?;
+        if body.contextual_formal().is_some() || !body.arms.is_empty() || !body.callable_escapes.is_empty()
+            || body.structure.blocks.iter().any(|block|block.unsafe_context)
+        {return None;}
+        for other in protected.iter().filter(|other|other.owner==(module,item)
+            && !matches!(other.kind,AccessKind::Read)) {
+            if restrict_to_prefix {
+                let path=ordered_statement_path(&parents,OccurrenceParent::Place(other.place))?;
+                if known_statement_precedes(&path,&first)||known_statement_precedes(&latest,&path){continue;}
+            }
+            // The adjacent score store is immediately before this exact
+            // next-gate store. It affects the other component, not the
+            // saved cell. Unknown/whole/escape forms are never exempt.
+            if (module,item)==store.owner && other.root!=store.root && matches!(other.kind,AccessKind::Write{..}){
+                continue;
+            }
+            if other.place==store.place && (module,item)==store.owner && matches!(other.kind,AccessKind::Write{..}){
+                continue;
+            }
+            return None;
+        }
+        for call in &body.call_occurrences {
+            if restrict_to_prefix {
+                let path=ordered_statement_path(&parents,OccurrenceParent::Expression(call.ordinal))?;
+                if known_statement_precedes(&path,&first)||known_statement_precedes(&latest,&path){continue;}
+            }
+            let resolved=body.resolved_call_site(call.ordinal)?;
+            match resolved.target {
+                ResolvedCallTarget::Core(IntExtend|IntTrunc|SintToFloat|UintToFloat
+                    |FloatExtend|FloatTrunc|FloatToSintTrunc|FloatToUintTrunc)=>{}
+                ResolvedCallTarget::ModuleCallable{concrete:ConcreteCallSelection::Declaration,..}=>{
+                    let signature=body.checked_call_signatures.get(&call.ordinal)?;
+                    let target=authenticate_prepared_direct_edge(project,calls,module,body,call.ordinal,signature)?;
+                    if target==store.owner{return None;}
+                    if seen.insert(target){result.push(target);stack.push((target,false));}
+                }
+                _=>return None,
+            }
+        }
+    }
+    Some(result)
+}
+
+#[cfg(test)]
+fn ordered_statement_path(
+    parents:&HashMap<OccurrenceParent,(OccurrenceParent,OccurrenceEdge)>,
+    mut cursor:OccurrenceParent,
+)->Option<Vec<(BlockOrdinal,usize)>> {
+    let mut path=Vec::new();
+    while let Some(&(parent,edge))=parents.get(&cursor){
+        if let OccurrenceParent::Block(block)=parent {
+            let item=match edge {
+                OccurrenceEdge::BindingRoot{item,..}|OccurrenceEdge::BindingAllocationLength{item,..}
+                |OccurrenceEdge::QueryAllocationPlaceholder{item,..}|OccurrenceEdge::ExpressionItem{item}
+                |OccurrenceEdge::FinalOutput{item,..}|OccurrenceEdge::AssignmentRhs{item,..}
+                |OccurrenceEdge::AssignmentDestination{item,..}=>item,
+                _=>return None,
+            };
+            path.push((block,item));
+        }
+        cursor=parent;
+    }
+    path.reverse();
+    matches!(cursor,OccurrenceParent::Block(_)).then_some(path)
+}
+
+#[cfg(test)]
+fn known_statement_precedes(left:&[(BlockOrdinal,usize)],right:&[(BlockOrdinal,usize)])->bool {
+    for (&(a,i),&(b,j)) in left.iter().zip(right){
+        // Different branch blocks are incomparable. Preserve all their
+        // effects conservatively rather than treating their lexical order
+        // as a permitted execution order.
+        if a!=b{return false;}
+        if i!=j{return i<j;}
+    }
+    false
+}
+
+/// Close the algebra for every modeled prior nonnegative ordered lane,
+/// not by enumerating the cap. "No admissible predecessor" is returned
+/// separately and must not witness a reachable demand.
+#[cfg(test)]
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub(super) enum ProvedAffineStep {
+    Infeasible,
+    Preserves { positive_first:bool },
+}
+
+#[cfg(test)]
+pub(super) fn prove_guarded_affine_pair_step(
+    ty:&ScalarType,cap:&BigInt,strict_old_second:&BigInt,first_delta:&BigInt,second_delta:&BigInt,
+)->Option<ProvedAffineStep>{
+    use num_bigint::Sign;
+    let zero=BigInt::from(0);
+    if cap.sign()==Sign::Minus || !integer_literal_fits_type(cap,ty)
+        || !integer_literal_fits_type(first_delta,ty) || !integer_literal_fits_type(second_delta,ty)
+    {return None;}
+    let highest=cap.clone().min(strict_old_second - BigInt::from(1));
+    if highest<zero{return Some(ProvedAffineStep::Infeasible);}
+    if first_delta<&zero || second_delta<first_delta || &(highest+second_delta)>cap{return None;}
+    // 0 <= a <= b <= highest and 0 <= delta_a <= delta_b imply
+    // 0 <= a+delta_a <= b+delta_b <= cap. All results fit their checked leaf type.
+    Some(ProvedAffineStep::Preserves {positive_first:first_delta>&zero})
+}

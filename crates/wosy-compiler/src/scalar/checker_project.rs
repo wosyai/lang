@@ -23110,7 +23110,9 @@ i32(i32) transform=fn(x) { x };
     #[ignore = "requires independently pinned actual Flying Low engine"]
     fn pinned_flight_score_and_gate_progress_share_the_typed_lane_of_every_writer() {
         use source_cell_census::{authored_function_uses,checked_cell_increment,checked_strict_upper_on_store_path,
-            immutable_selector_formals,single_cell_store_value,AccessKind};
+            exact_paired_integer_demand,exact_scalar_array_cold_seed,immutable_selector_formals,
+            owner_step_prefix_disjoint,prove_guarded_affine_pair_step,single_cell_store_value,AccessKind,
+            ProvedAffineStep};
         use wosy_syntax::SourceSpan;
         let root=std::path::PathBuf::from(std::env::var_os("WOSY_TEST_AUTHORED_GAME_PAIRS").unwrap()).join("authored/flight/src");
         let sid=|path:&str|SourceIdentity::new("pinned".into(),"flight".into(),path.into(),"flight-typed-progress-writers".into());
@@ -23136,6 +23138,13 @@ i32(i32) transform=fn(x) { x };
             let module=&project.modules[owner];
             let f=|name| (owner,module.items.iter().position(|item|
                 matches!(item,ScalarItem::Function(f) if f.name==name)).unwrap());
+            let frame=f("frame");
+            let frame_body=calls.function_body(frame.0,frame.1,None).unwrap();
+            let literals=immutable_integer_join_requirements(frame_body)
+                .expect("both authored render-packing bounds follow from immutable typed branch joins");
+            assert_eq!(literals.len(),2);
+            assert!(literals.iter().all(|span| frame_body.structure.checker_directives.iter().any(|(at,directive)|
+                directive.operation==CheckerOperation::Require && frame_body.occurrences[at.0].span==*span)));
             let names=["ring_score","next_gate"];
             let roots=names.map(|name| SourceSpan::new(module.source.clone(),
                 module.items.iter().find_map(|item|match item{
@@ -23145,9 +23154,13 @@ i32(i32) transform=fn(x) { x };
             let score=f("score_gate");
             let timeout=f("step_course");
             let reset=f("reset_mission");
+            let protected=uses.iter().collect::<Vec<_>>();
             let mut paired=Vec::new();
+            let mut bases=Vec::new();
             let mut arithmetic=HashMap::new();
             for (name,root) in names.into_iter().zip(&roots) {
+                bases.push(exact_scalar_array_cold_seed(project,calls,root,owner)
+                    .expect("generation-zero initializer of the actual selected typed array"));
                 let mut writers=HashSet::new();
                 for access in uses.iter().filter(|a|a.root==*root) {
                     assert_ne!(access.kind,AccessKind::Opaque);
@@ -23168,6 +23181,10 @@ i32(i32) transform=fn(x) { x };
                             let limit=checked_strict_upper_on_store_path(body,access,old)
                                 .expect("the authored strict gate bound dominates the actual write");
                             assert_eq!(limit,BigInt::from(3));
+                            let direct_effects=owner_step_prefix_disjoint(project,calls,access,step.value_read,&protected)
+                                .expect("all source calls from captured old gate to this write preserve the protected cells");
+                            assert!(direct_effects.contains(&f(if owner==score{"gate_z"}else{"gate_deadline"})));
+                            if owner!=score {assert!(!direct_effects.contains(&score),"scoring occurs after the timeout store");}
                             Some(limit)
                         } else {
                             assert!(step.snapshot.is_none());
@@ -23175,7 +23192,7 @@ i32(i32) transform=fn(x) { x };
                         };
                         assert!(arithmetic.insert((name,owner),(step.amount,limit)).is_none());
                     }
-                    if owner==score {paired.push((block,item));}
+                    if owner==score {paired.push((block,item,access));}
                     assert!(writers.insert(owner),"one write per source transition");
                 }
                 assert_eq!(writers,if name=="ring_score" {HashSet::from([score,reset])}
@@ -23189,21 +23206,32 @@ i32(i32) transform=fn(x) { x };
             let (score_step,_)=&arithmetic[&("ring_score",score)];
             let (gate_step,score_limit)=&arithmetic[&("next_gate",score)];
             let (timeout_step,timeout_limit)=&arithmetic[&("next_gate",timeout)];
-            let cap=score_limit.as_ref().unwrap();
-            assert_eq!(Some(cap),timeout_limit.as_ref());
-            let plus=|old:i32,increment:&BigInt| super::super::checker_flow::apply_observed_integer_operator(
-                &ScalarType::I32,&BinaryOperator::Add,old.into(),increment.clone()).unwrap();
-            for gate in 0..=i32::try_from(cap).unwrap() {
-                for score in 0..=gate {
-                    let (old_score,old_gate)=(BigInt::from(score),BigInt::from(gate));
-                    if &old_gate<cap {
-                        let (new_score,new_gate)=(plus(score,score_step),plus(gate,gate_step));
-                        assert!(new_score>BigInt::from(0) && new_score<=new_gate && &new_gate<=cap);
-                        let next=plus(gate,timeout_step);
-                        assert!(old_score<=next && &next<=cap);
-                    }
-                }
+            let score_body=calls.function_body(score.0,score.1,None).unwrap();
+            let (_,cap)=exact_paired_integer_demand(score_body,score_write.2,next_write.2)
+                .expect("the true source predicate over this exact pair immediately after the stores");
+            assert_eq!(Some(&cap),score_limit.as_ref());
+            assert_eq!(Some(&cap),timeout_limit.as_ref());
+            let [score_base,gate_base]=bases.as_slice() else {panic!("actual pair cold state");};
+            assert_eq!(score_base.len(),3);
+            assert_eq!(score_base.len(),gate_base.len());
+            for (score,gate) in score_base.iter().zip(gate_base) {
+                assert!(score>=&BigInt::from(0) && score<=gate && gate<=&cap);
             }
+            let preserved=|a:&BigInt,b:&BigInt,guard:&BigInt|
+                prove_guarded_affine_pair_step(&ScalarType::I32,&cap,guard,a,b);
+            let zero=BigInt::from(0);
+            let score_guard=score_limit.as_ref().unwrap();
+            let timeout_guard=timeout_limit.as_ref().unwrap();
+            assert_eq!(preserved(score_step,gate_step,score_guard),
+                Some(ProvedAffineStep::Preserves{positive_first:true}));
+            assert_eq!(preserved(&zero,timeout_step,timeout_guard),
+                Some(ProvedAffineStep::Preserves{positive_first:false}));
+            assert_eq!(preserved(&(score_step+1),gate_step,score_guard),None,
+                "over-credit cannot establish the required inequality");
+            assert_eq!(preserved(score_step,gate_step,&(score_guard+1)),None,
+                "weakening the real guard permits progression above the requirement");
+            assert_eq!(preserved(score_step,gate_step,&zero),Some(ProvedAffineStep::Infeasible),
+                "an infeasible transition cannot witness a returning state");
             use source_call_census::{SourceCallCensus,SourceOwner,SourceUseKind};
             let census=SourceCallCensus::build(project,calls,[score,timeout,reset]).unwrap();
             let mut solver=range_envelopes::PreparedEnvelopes::new(project,calls);
