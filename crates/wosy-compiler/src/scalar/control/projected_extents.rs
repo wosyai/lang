@@ -112,6 +112,7 @@ pub(crate) struct EmittableIndexedOwnerRelease {
     pub(crate) place: usize,
     pub(crate) selector: usize,
     pub(crate) mode: crate::scalar::ScalarReferenceMutability,
+    pub(crate) descendants: BTreeMap<IndexedChildKey, IndexedChildPresence>,
 }
 
 impl EmittableIndexedOwnerRelease {
@@ -131,7 +132,7 @@ pub(crate) struct EmittableIndexedRootRelease {
     pub(crate) address: usize,
     pub(crate) place: usize,
     pub(crate) mode: crate::scalar::ScalarReferenceMutability,
-    pub(crate) children: BTreeMap<(IndexedOwnerRow, ScalarStructFieldId), IndexedChildPresence>,
+    pub(crate) children: BTreeMap<IndexedChildKey, IndexedChildPresence>,
 }
 
 #[derive(Clone, Debug)]
@@ -219,6 +220,7 @@ struct IndexedCarrierFlow {
     nested_installs: BTreeMap<CfgPointId, ReferenceBindingId>,
     subtree_choices: BTreeMap<ReferenceBindingId, ReferenceBindingId>,
     optional_subtrees: BTreeMap<CfgPointId, BTreeMap<IndexedChildKey, ReferenceBindingId>>,
+    explicit_indexed_descendants: BTreeMap<usize, BTreeMap<IndexedChildKey, IndexedChildPresence>>,
     terminal: BTreeMap<ProjectedFieldLane, ReferenceBindingId>,
     replacement: BTreeMap<CfgPointId, (ReferenceBindingId, BTreeMap<(IndexedOwnerRow, ScalarStructFieldId), IndexedChildPresence>)>,
 }
@@ -865,7 +867,7 @@ impl<'a> ProjectedExtents<'a> {
                 || indexed_releases.insert(event.call.0, EmittableIndexedOwnerRelease {
                     owner: receipt.owner.clone(), prefix: receipt.prefix.clone(), field: receipt.field.clone(), element: receipt.element.clone(),
                     row: receipt.row.clone(), address: receipt.address.0, place: receipt.issuance.0,
-                    selector: receipt.selector.0, mode: receipt.mode,
+                    selector: receipt.selector.0, mode: receipt.mode, descendants: BTreeMap::new(),
                 }).is_some()
             { return None; }
         }
@@ -1070,6 +1072,20 @@ impl<'a> ProjectedExtents<'a> {
                 }
                 optional_subtrees.insert(occurrences.get(&point)?.0, selected);
             }
+        }
+        for (call, descendants) in carrier_flow.explicit_indexed_descendants {
+            indexed_releases.get_mut(&call)?.descendants = descendants;
+        }
+        for receipts in indexed_releases.values_mut().map(|release| &mut release.descendants)
+            .chain(indexed_root_releases.values_mut().map(|release| &mut release.children))
+        {
+            let mut normalized = BTreeMap::new();
+            for (key, status) in std::mem::take(receipts) {
+                if normalized.insert(logical_key(key), status).is_some_and(|prior| prior != status) {
+                    return None;
+                }
+            }
+            *receipts = normalized;
         }
         let conditional_children = logical_presence(conditional_children);
         let branch_children = logical_presence(branch_children);
@@ -1293,6 +1309,33 @@ impl<'a> ProjectedExtents<'a> {
         type Owner<'a> = (&'a ReferenceBindingId, Option<&'a ScalarStructFieldId>);
         type ChildRows<'a> = BTreeMap<&'a ScalarStructFieldId, BTreeMap<&'a IndexedOwnerRow, IndexedChildPresence>>;
         type NestedRoots<'a> = BTreeMap<&'a ReferenceBindingId, BTreeMap<(&'a IndexedOwnerRow, &'a ScalarStructFieldId), &'a ReferenceBindingId>>;
+
+        // Capture the exact live/retired state at this particular free,
+        // independently of any later cleanup or branch.
+        fn release_inventory<'a>(
+            root: &'a ReferenceBindingId,
+            children: &BTreeMap<&'a ReferenceBindingId, ChildRows<'a>>,
+            nested: &NestedRoots<'a>,
+        ) -> Option<BTreeMap<IndexedChildKey, IndexedChildPresence>> {
+            let mut receipts = BTreeMap::new();
+            let mut seen = BTreeSet::new();
+            let mut pending = vec![(root, false)];
+            while let Some((owner, retired)) = pending.pop() {
+                if !seen.insert(owner) { return None; }
+                let fields = children.get(owner)?;
+                for (&field, rows) in fields {
+                    for (&row, &presence) in rows {
+                        let presence = if retired { IndexedChildPresence::Released } else { presence };
+                        let key = (owner.clone(), row.clone(), field.clone());
+                        if receipts.insert(key, presence).is_some() { return None; }
+                        if let Some(&child) = nested.get(owner).and_then(|edges| edges.get(&(row, field))) {
+                            pending.push((child, presence == IndexedChildPresence::Released));
+                        }
+                    }
+                }
+            }
+            Some(receipts)
+        }
 
         // Remove a tree of concrete typed owners. A root can be in only one
         // incoming edge; a repeated or missing allocation cannot be retired.
@@ -1581,11 +1624,7 @@ impl<'a> ProjectedExtents<'a> {
                 // Keep the pair inventory until the scope or the
                 // complementary predecessor is sealed. Absence of the
                 // live root lane forbids every child use here.
-                for (&field, rows) in live.children.get(root)? {
-                    for (&row, &presence) in rows {
-                        release.children.insert((row.clone(), field.clone()), presence);
-                    }
-                }
+                release.children = release_inventory(root, &live.children, &live.nested)?;
             }
             if let Some(&call) = indexed_releases.0.get(&point.id) {
                 let release = indexed_releases.1.get(&call)?;
@@ -1610,13 +1649,8 @@ impl<'a> ProjectedExtents<'a> {
                     // Keep the authored inventory available on alternate
                     // predecessors. Presence, not the sidecar's existence,
                     // says whether this path still owns a child.
-                    let mut pending = vec![subtree];
-                    while let Some(owner) = pending.pop() {
-                        if live.children.get(owner)?.values().any(|fields|
-                            fields.values().any(|p| *p != IndexedChildPresence::Live))
-                        { return None; }
-                        if let Some(children) = live.nested.get(owner) { pending.extend(children.values().copied()); }
-                    }
+                    let receipts = release_inventory(subtree, &live.children, &live.nested)?;
+                    if carrier_flow.explicit_indexed_descendants.insert(call, receipts).is_some() { return None; }
                 }
                 *live.children.get_mut(root)?.get_mut(&release.field)?.get_mut(&release.row)? = IndexedChildPresence::Released;
             }

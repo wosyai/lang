@@ -23889,12 +23889,29 @@ run(3,5,7,4);
             Err(failure) => failure.into_ordered_diagnostics(),
         };
         assert!(diagnostics.iter().any(|error| error.code == "B0003"), "{diagnostics:?}");
+        let retired_mixed = mixed_index.replace("    index
+};", "    unsafe { core.free(&upper[0].lower); }; index
+};");
+        let retired_root = mixed_index.replace("    index
+};", "    unsafe { core.free(&upper); }; index
+};");
+        let retired_twice = retired_mixed.replace("}; index", "}; unsafe { core.free(&upper[0].lower); }; index");
+        for invalid in [&retired_twice, &retired_mixed.replace("}; index",
+            "}; *(u64[]) gone = &upper[0].lower[0].payload; (*gone)[index]")] {
+            let diagnostics = match prepare(invalid) {
+                Ok(prepared) => analyze_scalar_build(&prepared).diagnostics().to_vec(),
+                Err(failure) => failure.into_ordered_diagnostics(),
+            };
+            assert!(diagnostics.iter().any(|error| error.code == "B0003"), "{diagnostics:?}");
+        }
         for (program, suffix, allocations, frees, stores, flags) in [(text, "indexed-selected-tree", 5, 3, 4, 0),
             (guarded_cleanup.as_str(), "indexed-selected-tree-different-rows", 5, 4, 6, 2),
             (deep_optional.as_str(), "indexed-selected-tree-deep-optional", 7, 6, 10, 4),
             (carrier.as_str(), "indexed-selected-tree-carrier", 5, 4, 5, 0),
             (mixed_carrier.as_str(), "indexed-selected-tree-carrier-mixed", 4, 4, 5, 1),
-            (mixed_index.as_str(), "indexed-selected-tree-index-mixed", 4, 3, 4, 1)] {
+            (mixed_index.as_str(), "indexed-selected-tree-index-mixed", 4, 3, 4, 1),
+            (retired_mixed.as_str(), "indexed-selected-tree-index-mixed-free", 4, 3, 4, 1),
+            (retired_root.as_str(), "indexed-selected-tree-index-mixed-root-free", 4, 3, 4, 1)] {
             let prepared = prepare(program).unwrap_or_else(|failure| panic!("{:?}", failure.into_ordered_diagnostics()));
             let build = analyze_scalar_build(&prepared);
             assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());

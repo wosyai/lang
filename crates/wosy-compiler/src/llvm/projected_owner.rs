@@ -599,6 +599,7 @@ fn retire_indexed_child_tree<'ctx>(
     context: &'ctx Context, state: &mut EmitState<'ctx, '_>,
     owners: &mut IndexedChildOwners<'ctx>, plan: &ClosedProjectedOwner,
     child: IndexedChild<'ctx>, presence: IndexedChildPresence, retain_descendants: bool,
+    mut event: Option<&mut BTreeMap<IndexedChildKey, IndexedChildPresence>>,
 ) -> Result<(), String> {
     enum Task<'ctx> {
         Retire(IndexedChild<'ctx>, IndexedChildPresence),
@@ -633,9 +634,13 @@ fn retire_indexed_child_tree<'ctx>(
             pending.push(Task::Retire(child, presence));
             for ((row, field), descendant) in descendants.into_iter().rev() {
                 let key = (root.clone(), row, field);
-                let status = if presence == IndexedChildPresence::Released { presence }
-                    else { plan.conditional_children.get(&key).or_else(|| plan.branch_children.get(&key))
-                        .copied().unwrap_or(IndexedChildPresence::Live) };
+                let proven = if let Some(event) = event.as_deref_mut() {
+                    event.remove(&key).ok_or("explicit indexed release did not certify this descendant")?
+                } else {
+                    plan.conditional_children.get(&key).or_else(|| plan.branch_children.get(&key))
+                        .copied().unwrap_or(IndexedChildPresence::Live)
+                };
+                let status = if presence == IndexedChildPresence::Released { presence } else { proven };
                 pending.push(Task::Retire(descendant, status));
             }
         } else {
@@ -744,7 +749,7 @@ pub(super) fn replace<'ctx>(
         { return Err("replacement lost a live previous child".into()); }
         for (key, child) in children {
             let presence = inventory.get(&key).ok_or("replacement found an unplanned previous child")?;
-            retire_indexed_child_tree(context, state, &mut frame.children, &frame.plan, child, *presence, false)?;
+            retire_indexed_child_tree(context, state, &mut frame.children, &frame.plan, child, *presence, false, None)?;
         }
     }
     if replacement.retire_previous {
@@ -820,7 +825,7 @@ pub(super) fn install_indexed_owner<'ctx>(
         {
             return Err("indexed replacement disagrees with the checked predecessor".into());
         }
-        retire_indexed_child_tree(context, state, &mut frame.children, &frame.plan, previous, install.previous, false)?;
+        retire_indexed_child_tree(context, state, &mut frame.children, &frame.plan, previous, install.previous, false, None)?;
         (flag, slot)
     } else {
         if install.previous != IndexedChildPresence::Released {
@@ -896,9 +901,11 @@ pub(super) fn release_indexed_root<'ctx>(
     } else {
         frame.children.remove(root)
     }.ok_or("indexed array release lacks its owned child inventory")?;
-    for (key, child) in children {
+    for ((row, field), child) in children {
+        let key = (root.clone(), row, field);
         let presence = release.children.remove(&key).ok_or("unexpected child during indexed array release")?;
-        retire_indexed_child_tree(context, state, &mut frame.children, &frame.plan, child, presence, flag.is_some())?;
+        retire_indexed_child_tree(context, state, &mut frame.children, &frame.plan, child, presence,
+            flag.is_some(), Some(&mut release.children))?;
     }
     if release.children.values().any(|presence| *presence != IndexedChildPresence::Released) {
         return Err("indexed array release lost a child that was still live".into());
@@ -925,7 +932,7 @@ pub(super) fn release_indexed_child<'ctx>(
     let Some(frame) = state.projected_owner.as_ref() else { return Ok(false); };
     let Some(nodes) = state.body_call_nodes else { return Ok(false); };
     let Some(ordinal) = nodes.expression_ordinal(expression) else { return Ok(false); };
-    let Some(release) = frame.plan.indexed_releases.get(&ordinal).cloned() else { return Ok(false); };
+    let Some(mut release) = frame.plan.indexed_releases.get(&ordinal).cloned() else { return Ok(false); };
     let ScalarExpression::Call { arguments, span, .. } = expression else {
         return Err("indexed child release lost its exact core invocation".into());
     };
@@ -959,7 +966,10 @@ pub(super) fn release_indexed_child<'ctx>(
     }
     let retain = child.flag.is_some();
     retire_indexed_child_tree(context, state, &mut frame.children, &frame.plan, child,
-        IndexedChildPresence::Live, retain)?;
+        IndexedChildPresence::Live, retain, Some(&mut release.descendants))?;
+    if release.descendants.values().any(|presence| *presence != IndexedChildPresence::Released) {
+        return Err("explicit indexed subtree release omitted a live descendant".into());
+    }
     state.projected_owner = Some(frame);
     Ok(true)
 }
@@ -1188,7 +1198,7 @@ pub(super) fn release_root<'ctx>(
             let key = (root.clone(), index, field);
             let presence = frame.plan.conditional_children.get(&key).or_else(|| frame.plan.branch_children.get(&key))
                 .copied().unwrap_or(IndexedChildPresence::Live);
-            retire_indexed_child_tree(context, state, &mut frame.children, &frame.plan, child, presence, false)?;
+            retire_indexed_child_tree(context, state, &mut frame.children, &frame.plan, child, presence, false, None)?;
         }
         let pair = take_generated(state, &mut frame, &owner, &element)?;
         release_pair(context, state, pair)?;
@@ -1211,7 +1221,7 @@ pub(super) fn release_root<'ctx>(
                         let key = (root.clone(), index, field);
                         let presence = frame.plan.conditional_children.get(&key).or_else(|| frame.plan.branch_children.get(&key))
                             .copied().unwrap_or(IndexedChildPresence::Live);
-                        retire_indexed_child_tree(context, state, &mut frame.children, &frame.plan, child, presence, false)?;
+                        retire_indexed_child_tree(context, state, &mut frame.children, &frame.plan, child, presence, false, None)?;
                     }
                 }
                 slot.current(context, state)?
@@ -1226,7 +1236,7 @@ pub(super) fn release_root<'ctx>(
                         let key = (root.clone(), index, field);
                         let presence = frame.plan.conditional_children.get(&key).or_else(|| frame.plan.branch_children.get(&key))
                             .copied().unwrap_or(IndexedChildPresence::Live);
-                        retire_indexed_child_tree(context, state, &mut frame.children, &frame.plan, child, presence, false)?;
+                        retire_indexed_child_tree(context, state, &mut frame.children, &frame.plan, child, presence, false, None)?;
                     }
                 }
                 take_generated(state, &mut frame, &detached, &element)?
