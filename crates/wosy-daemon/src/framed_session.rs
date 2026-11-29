@@ -15,7 +15,7 @@ use wosy_protocol::{
     BuildSessionRefusal as Refusal, BuildSessionReply, BuildSessionRequest as Request,
     write_encoded_session_frame, BuildSessionResponse, BuildSourceSelection, Delta, BASE_DECLARATION_PROJECTION_VERSION,
     OrdinaryLlvmBuilderWitness, OrdinaryLlvmProjection, BUILD_DIAGNOSTIC_VERSION, BUILD_RECONCILIATION_VERSION,
-    MAX_ORDINARY_LLVM_PROFILE_BYTES, MAX_SESSION_FRAME_BYTES, ORDINARY_EXECUTABLE_BUILDER_INPUT_VERSION, ORDINARY_LLVM_BUILDER_INPUT_VERSION, ORDINARY_LLVM_PROJECTION_VERSION,
+    MAX_SESSION_FRAME_BYTES, ORDINARY_EXECUTABLE_BUILDER_INPUT_VERSION, ORDINARY_LLVM_BUILDER_INPUT_VERSION, ORDINARY_LLVM_PROJECTION_VERSION,
 };
 
 type Reply = BuildSessionReply<Diagnostic>;
@@ -150,7 +150,7 @@ impl SourceStorageWorker {
         limits: BaseCstAdmissionLimits, max_partition_bytes: usize, cutoff: Instant,
         require_completed_projection: bool,
     ) -> Result<BuildSessionEnd> {
-        if profile.is_empty() || profile.len() > MAX_ORDINARY_LLVM_PROFILE_BYTES {
+        if profile.is_empty() {
             return Err("invalid selected ordinary LLVM profile".into());
         }
         let lifetime = cutoff.saturating_duration_since(Instant::now());
@@ -368,7 +368,7 @@ async fn run<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             Some(Command { id, request: Request::ProjectOrdinaryLlvm { version, profile } }) => {
                 let supported = matches!(version, ORDINARY_LLVM_PROJECTION_VERSION | ORDINARY_LLVM_BUILDER_INPUT_VERSION | ORDINARY_EXECUTABLE_BUILDER_INPUT_VERSION);
                 let scope = ordinary_llvm.as_ref().filter(|scope| scope.version == version
-                    && profile.len() <= MAX_ORDINARY_LLVM_PROFILE_BYTES
+                    && !profile.is_empty()
                     && scope.pinned_profile.as_ref().is_none_or(|selected| selected == &profile)).cloned();
                 if let Some(scope) = scope {
                     if selected_projection_only { ordinary_llvm = None; }

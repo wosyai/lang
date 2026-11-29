@@ -56,7 +56,7 @@ impl SourceStorageWorker {
         &self, private_directory: &Path, selected: BuildSourceSelection, profile: String,
         limits: super::BaseCstAdmissionLimits, max_partition_bytes: usize, activator: u32,
     ) -> Result<NativeKnownExecutableInputs<'_>> {
-        if profile.is_empty() || profile.len() > wosy_protocol::MAX_ORDINARY_LLVM_PROFILE_BYTES {
+        if profile.is_empty() {
             return Err("invalid native executable projection profile".into());
         }
         let native = self.listen_native_known_diagnostics(private_directory, selected)?;

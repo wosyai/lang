@@ -19,7 +19,7 @@ use wosy_project::PackageRelativePath;
 use wosy_protocol::{
     walk_cst, BuildDiagnosticResponse, BuildSessionRefusal, CstEvent, CstExpansionBudget,
     BuildSessionReply, BuildSessionRequest, BuildSourceSelection, FileEntry, FileKey, NodeId, OrdinaryLlvmProjection,
-    MAX_ORDINARY_LLVM_PROFILE_BYTES, MAX_SESSION_FRAME_BYTES, ORDINARY_EXECUTABLE_BUILDER_INPUT_VERSION, ORDINARY_LLVM_BUILDER_INPUT_VERSION,
+    MAX_SESSION_FRAME_BYTES, ORDINARY_EXECUTABLE_BUILDER_INPUT_VERSION, ORDINARY_LLVM_BUILDER_INPUT_VERSION,
     ORDINARY_LLVM_PROJECTION_VERSION,
 };
 use wosy_syntax::SourceIdentity;
@@ -331,7 +331,7 @@ impl SqliteSourceState {
         selected: &BuildSourceSelection, profile: &str, timeout: Duration, max_authored_source_bytes: usize,
         max_partition_bytes: usize, output: PathBuf,
     ) -> Result<AcknowledgedOrdinaryLlvm<AcknowledgedOrdinaryBuilderInputs>> {
-        let deadline = llvm_deadline(profile, timeout)?;
+        let deadline = diagnostic_deadline(timeout)?;
         let expected_peer = AuthorizedOrdinaryBuilderPeer::from_open_executable(executable.try_clone()?)?;
         require_diagnostic_time(deadline)?;
         let mut child = Some(child);
@@ -395,7 +395,7 @@ impl SqliteSourceState {
         Opening: Future<Output = Result<Stream>>,
         Stream: AsyncRead + AsyncWrite + Unpin + 'static,
     {
-        let deadline = llvm_deadline(profile, timeout)?;
+        let deadline = diagnostic_deadline(timeout)?;
         let captured = match self.capture_live(target, profile, deadline, max_authored_source_bytes, false)? {
             Ok(capture) => capture.captured,
             Err(outcome) => return Ok(outcome.into()),
@@ -425,7 +425,7 @@ impl SqliteSourceState {
         Opening: Future<Output = Result<Stream>>,
         Stream: AsyncRead + AsyncWrite + Unpin + 'static,
     {
-        let deadline = llvm_deadline(profile, timeout)?;
+        let deadline = diagnostic_deadline(timeout)?;
         let Ok(initial) = self.capture_live(target, profile, deadline, max_authored_source_bytes, true)? else {
             return Ok(None);
         };
@@ -502,7 +502,7 @@ impl SqliteSourceState {
         Opening: Future<Output = Result<Stream>>,
         Stream: AsyncRead + AsyncWrite + Unpin + 'static,
     {
-        let deadline = llvm_deadline(profile, timeout)?;
+        let deadline = diagnostic_deadline(timeout)?;
         let LiveCapture { captured, builder } = match self.capture_live(target, profile, deadline, max_authored_source_bytes, true)? {
             Ok(capture) => capture,
             Err(outcome) => return Ok(outcome.into()),
@@ -647,11 +647,6 @@ impl SqliteSourceState {
             captured.converse_command(self, stream, deadline, command, verify).await
         }).await
     }
-}
-
-fn llvm_deadline(profile: &str, timeout: Duration) -> Result<Instant> {
-    if profile.len() > MAX_ORDINARY_LLVM_PROFILE_BYTES { return Err("ordinary LLVM profile exceeds the byte budget".into()); }
-    diagnostic_deadline(timeout)
 }
 
 fn matches_ordinary_builder(
@@ -814,7 +809,7 @@ impl SqliteSourceState {
         use wosy_project::packages::{observe_owned_local_comptime_inputs, ComptimeExecutionAttempt, LocalComptimeInputScope};
         let Some(plan) = owner.plan() else { return Ok(None); };
         let Some(evaluators) = plan.wasip1_output() else { return Ok(None); };
-        let deadline = budget.timeout.map(|timeout| llvm_deadline(plan.profile(), timeout)).transpose()?;
+        let deadline = budget.timeout.map(|timeout| diagnostic_deadline(timeout)).transpose()?;
         let Ok(initial) = self.capture_live(plan.target(), plan.profile(), deadline, usize::MAX, true)? else { return Ok(None); };
         let source = initial.captured.source;
         if source.selection().root != plan.source_root()
@@ -866,7 +861,7 @@ impl SqliteSourceState {
     ) -> Result<Option<SelectedPairOrdinaryInputs>> {
         use wosy_project::{packages::{ComptimeExecutionAttempt, LocalComptimeInputScope}, ArtifactComptimeObservation};
         let Some(plan) = owner.plan() else { return Ok(None); };
-        let deadline = budget.timeout.map(|timeout| llvm_deadline(plan.profile(), timeout)).transpose()?;
+        let deadline = budget.timeout.map(|timeout| diagnostic_deadline(timeout)).transpose()?;
         let Ok(initial) = self.capture_live(plan.target(), plan.profile(), deadline, usize::MAX, true)? else { return Ok(None); };
         let source = initial.captured.source;
         if source.selection().root != plan.source_root() || source.selection().project != plan.project()
@@ -916,7 +911,7 @@ impl SqliteSourceState {
         use wosy_project::{ArtifactComptimeObservation, ArtifactComptimeSiteObservation};
         use wosy_project::packages::{observe_owned_local_comptime_watch_batch, ComptimeExecutionAttempt, LocalComptimeInputScope};
         let Some(plan) = owner.plan() else { return Ok(None); };
-        let deadline = budget.timeout.map(|timeout| llvm_deadline(plan.profile(), timeout)).transpose()?;
+        let deadline = budget.timeout.map(|timeout| diagnostic_deadline(timeout)).transpose()?;
         let Ok(initial) = self.capture_live(plan.target(), plan.profile(), deadline, usize::MAX, true)? else {
             return Ok(None);
         };
@@ -988,7 +983,7 @@ impl SqliteSourceState {
         &mut self, source: &AcknowledgedSourceGeneration, profile: &str,
         ordinary: &PendingBuilderInputs, timeout: Duration,
     ) -> Result<bool> {
-        let deadline = llvm_deadline(profile, timeout)?;
+        let deadline = diagnostic_deadline(timeout)?;
         let selection = source.selection();
         if ordinary.manifest.comptime.as_ref().is_some_and(|item| item.source_root != selection.root.0) {
             return Ok(false);
@@ -1010,7 +1005,7 @@ impl SqliteSourceState {
         timeout: Duration,
         max_authored_source_bytes: usize,
     ) -> Result<Option<PathBuf>> {
-        let deadline = llvm_deadline(profile, timeout)?;
+        let deadline = diagnostic_deadline(timeout)?;
         let Some((source, ordinary, prepared)) = execution.into_selected_parts() else {
             return Ok(None);
         };
@@ -1053,7 +1048,7 @@ impl SqliteSourceState {
             return Ok(None);
         }
         let prepared = stage.prepare(&plan.inputs.manifest)?;
-        let deadline = llvm_deadline(&plan.profile, timeout)?;
+        let deadline = diagnostic_deadline(timeout)?;
         let target = &plan.source.selection().target;
         let Ok(live) = self.capture_live(target, &plan.profile, deadline, max_authored_source_bytes, true)? else {
             return Ok(None);
@@ -1335,7 +1330,7 @@ main_artifact = "main"
         let stage = StagedArtifactGeneration::create(store).unwrap();
         let paths = BuilderInputPaths::new(stage.output_dir());
         let LiveCapture { captured, builder } = source.capture_live("app", "wasm",
-            llvm_deadline("wasm", TIME).unwrap(), BYTES, true).unwrap().ok().unwrap();
+            diagnostic_deadline(TIME).unwrap(), BYTES, true).unwrap().ok().unwrap();
         let observed = builder.unwrap();
         let (_, artifact, profile, _) = observed.configuration.artifact_profile("app", "wasm").unwrap();
         // This creates only a disposable storage fixture, not a native plan

@@ -1309,3 +1309,44 @@ fn selected_comptime_honors_the_explicit_ir_budget_and_long_authored_identifier(
         Arc::into_inner(store).unwrap().close().await.unwrap();
     });
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ordinary_builder_handoff_accepts_long_configured_profile_within_wire_budget() {
+    use wosy_cli::local_build_daemon::prepare_local_builder_inputs;
+    use wosy_daemon::BaseCstAdmissionLimits;
+    use wosy_protocol::{BuildSessionCommand, BuildSessionCommandId, BuildSessionRequest, SessionFrameError,
+        MAX_SESSION_FRAME_BYTES, ORDINARY_LLVM_PROJECTION_VERSION};
+
+    let profile="é".repeat(800);
+    let p=project();
+    let configured=MANIFEST.replace(".profiles.wasm]",&format!(".profiles.\"{profile}\"]"));
+    fs::write(p.0.join("wosy.toml"),configured).unwrap();
+    fs::write(p.0.join("main.w"),"%%start\ni32 value = 42;\n%%end\n").unwrap();
+    let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let store=Arc::new(SourceStore::open(&p.0.join("store"),8 << 20).unwrap());
+        let mut local=client(&p.0);
+        select(&mut local,&store).await;
+        let limits=BaseCstAdmissionLimits {records:usize::MAX,record_bytes:usize::MAX,
+            graph_edges:usize::MAX,expanded_record_bytes:usize::MAX,cst_occurrences:usize::MAX,
+            cst_depth:usize::MAX,authored_bytes:usize::MAX};
+        let output=p.0.join("never-materialized");
+        let result=prepare_local_builder_inputs(&mut local,Arc::clone(&store),"app",&profile,
+            output.clone(),limits,Duration::from_secs(10)).await.unwrap().unwrap();
+        assert_eq!(result.source().selection().target,"app");
+        assert!(result.inputs().manifest.identity.artifact_identity.contains(&profile));
+        assert!(!output.exists());
+        Arc::into_inner(store).unwrap().close().await.unwrap();
+    });
+
+    let command=BuildSessionCommand {
+        id:BuildSessionCommandId(7),
+        request:BuildSessionRequest::ProjectOrdinaryLlvm {
+            version:ORDINARY_LLVM_PROJECTION_VERSION,
+            profile:"a".repeat(MAX_SESSION_FRAME_BYTES),
+        },
+    };
+    assert!(matches!(wosy_protocol::encode_session_frame(&command),Err(SessionFrameError::TooLarge)),
+        "the actual encoded transport frame retains its original operational bound");
+}
