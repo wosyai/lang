@@ -1113,7 +1113,31 @@ fn check_package_symbolic_roots<const COLLECT: bool, const ENTRY_EVIDENCE: bool,
 ) -> Result<bool, ProjectCheck> {
     let (project, calls) = prepared.parts();
     let dormant = &project.modules[startup_count..];
+    #[cfg(feature = "internal-checker")]
+    let formerly_pending_proved=if COLLECT && ENTRY_EVIDENCE && !prepared.has_opaque_artifact()
+        && authored_roots.iter().any(|(&module,items)|items.iter().any(|&item|
+            calls.function_body(module,item,None).is_some_and(stateful_independent_shape)))
+    {
+        let mut proved=false;
+        if let Some(snapshot)=independent_guard::CompletedSourceValues::authenticate(prepared,&initialization) {
+            let mut arbitrary=HashMap::new();
+            for (&module,items) in &mut authored_roots {
+                if let Some(stable)=snapshot.for_module(module) {
+                    items.retain(|&item| {
+                        let body=calls.function_body(module,item,None);
+                        let exact=body.and_then(|body|prove_independent_current_state(project,calls,
+                            (module,item),body,&mut arbitrary,Some(stable))).is_some();
+                        proved|=exact;
+                        !exact
+                    });
+                }
+            }
+        }
+        proved
+    } else {false};
     let CheckedInitialization { visits, mut reached, ordinals, mut had_obligations, .. } = initialization;
+    #[cfg(feature = "internal-checker")]
+    { had_obligations|=formerly_pending_proved; }
     // A concrete startup visit neither covers an intended external wrapper
     // nor rules out additional entry through an uncertified builder.
     reached.retain(|target| !prepared.may_enter_independently(*target));
@@ -6631,6 +6655,11 @@ mod prepared {
 
         pub(in crate::scalar) fn parts(&self) -> (&ScalarProject, &ProjectCallSiteResults) {
             (&self.project, &self.calls)
+        }
+
+        #[cfg(feature = "internal-checker")]
+        pub(super) fn has_opaque_artifact(&self)->bool {
+            matches!(self.artifact_entries,ArtifactEntries::CustomBuilder {..})
         }
 
         pub(super) fn may_enter_independently(&self, target: PreparedCallable) -> bool {
@@ -12517,13 +12546,26 @@ fn prove_state_cleared_independent_requirements(
     project:&ScalarProject,calls:&ProjectCallSiteResults,target:PreparedCallable,body:&FunctionCallSites,
     arbitrary:&mut HashMap<usize,super::checker_flow::ProjectedStorage>,
 )->Option<Vec<ByteSpan>> {
+    prove_independent_current_state(project,calls,target,body,arbitrary,None)
+}
+
+#[cfg(feature = "internal-checker")]
+fn stateful_independent_shape(body:&FunctionCallSites)->bool {
+    body.boundary.parameters.is_empty() && !body.assignments.is_empty() && body.arms.is_empty()
+        && !body.structure.checker_directives.is_empty() && body.structure.checker_directives.values()
+            .all(|d|d.operation==CheckerOperation::Require)
+}
+
+#[cfg(feature = "internal-checker")]
+fn prove_independent_current_state(
+    project:&ScalarProject,calls:&ProjectCallSiteResults,target:PreparedCallable,body:&FunctionCallSites,
+    arbitrary:&mut HashMap<usize,super::checker_flow::ProjectedStorage>,
+    stable:Option<&independent_guard::GuardRow>,
+)->Option<Vec<ByteSpan>> {
     use super::checker_flow::ProjectedStorage;
-    if !body.boundary.parameters.is_empty() || body.assignments.is_empty() || !body.arms.is_empty()
-        || body.structure.checker_directives.is_empty() || body.structure.checker_directives.values()
-            .any(|d|d.operation!=CheckerOperation::Require)
-    {return None;}
+    if !stateful_independent_shape(body) {return None;}
     let module=project.modules.get(target.0)?;
-    let storage=arbitrary.entry(target.0).or_insert_with(|| {
+    let mut storage=arbitrary.entry(target.0).or_insert_with(|| {
         let mut storage=ProjectedStorage::default();
         for item in &module.items {
             let ScalarItem::Binding(binding)=item else {continue;};
@@ -12541,6 +12583,7 @@ fn prove_state_cleared_independent_requirements(
         }
         storage
     }).clone();
+    if let Some(stable)=stable {stable.apply(&mut storage)?;}
     let evaluate=|mut storage:ProjectedStorage| {
         let mut dispatch=stateful_provider::Dispatch::default();
         let (_,trace,_,failure)=stateful_provider::run(project,calls,target,Vec::new(),&mut storage,true,&mut dispatch,
@@ -12678,6 +12721,10 @@ fn plan_closed_authored_roots(
             // plan. No value from initialized storage is substituted.
             || closed_dormant_float_plan(project, calls, (module, item), body, module < startup_count).is_some()) {
             super::checker_flow::charge_call_work(&mut history_work, body.occurrences.len()).ok_or(ProjectCheck::Unsupported)?;
+        } else if allow_startup_scalars && !owner.has_opaque_artifact() && module<startup_count
+            && stateful_independent_shape(body) {
+            // A source-only candidate may have a sealed stable value after
+            // actual initialization. This route proves nothing at planning.
         } else if !body.checker_returns_unit() || plan_finite_projected_history(project, calls, (module, item), &mut planned_histories, &mut history_work, owner.callable_value_graph()).is_none() {
             return Err(ProjectCheck::Unsupported);
         }
@@ -13552,6 +13599,8 @@ fn collect_unreached_authored_paths(
     let work = std::cell::Cell::new(0);
     let selected = RefCell::new((search, effects));
     use super::checker_flow::CallableHistoryCompletion;
+    let mut stable_startup=None;
+    let mut arbitrary=HashMap::new();
     for &(ordinal, item) in callable_roots {
         if initialization.reached.contains(&(ordinal, item)) && !owner.may_enter_independently((ordinal, item)) { continue; }
         let expected = if ordinal < count { InitializationVisit::Completed } else { InitializationVisit::Unseen };
@@ -13584,6 +13633,16 @@ fn collect_unreached_authored_paths(
         let graph = ClosedAuthoredHistories { project, calls, visits: symbolic_visits, work: &work,
             observed: &nested_active, record: &record, callbacks:owner.callable_value_graph() };
         let body = calls.function_body(ordinal, item, None).ok_or(ProjectCheck::Unsupported)?;
+        if expected==InitializationVisit::Completed && !owner.has_opaque_artifact() && stateful_independent_shape(body) {
+            let stable=stable_startup.get_or_insert_with(||independent_guard::CompletedSourceValues::authenticate(owner,initialization))
+                .as_ref().and_then(|snapshot|snapshot.for_module(ordinal));
+            if let Some(stable)=stable {
+                if prove_independent_current_state(project,calls,(ordinal,item),body,&mut arbitrary,Some(stable)).is_some() {
+                    active=true;
+                    continue;
+                }
+            }
+        }
         let result = if let Some(plan) = mixed_guard_plan(project, calls, (ordinal, item), body,
             !independent_entry && expected == InitializationVisit::Completed)
         {
@@ -24414,6 +24473,39 @@ i32(i32) transform=fn(x) { x };
                 program.replace("total==5","total==6"),program.replace("position==-4.6","position==0.0"),
                 program.replace("veto && position","veto || position")] {
                 assert!(!matches!(prepare(&code).run_private_authored_root(std::num::NonZeroUsize::MIN),
+                    Ok((report,_)) if report.directives.is_empty()));
+            }
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    fn source_initialized_values_need_completed_state_and_no_mutable_entry_channel() {
+        let app=source("src/main.w","source-postinit-guard");
+        let body=format!(r#"%%start
+            i32 fixed=7; i32 current=1;
+            i32() update=fn{{
+                current=3;
+                core.require(fixed+current==10,{OUTPUT});
+                current
+            }};
+        %%end"#);
+        for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+            let prepare=|text:&str,opaque:bool| {
+                let owner=prepare_loaded_scalar_ordered_local_proof_contexts(
+                    vec![(declarations(&app,text),Vec::new())],[],vec![app.clone()],
+                    ScalarPreparationInputs {target_layout},ScalarCheckerScope::CurrentPackage,Vec::new()).unwrap();
+                if opaque {owner.with_selected_opaque_artifact(&app,None).unwrap()} else {owner}
+            };
+            assert!(prepare(&body,false).run().unwrap().directives.is_empty());
+            assert!(prepare(&body,false).run_private_authored_root(std::num::NonZeroUsize::MIN).unwrap().0.directives.is_empty());
+            for (text,opaque) in [
+                (body.clone(),true),
+                (body.replace("%%end","unit() mutate=fn{fixed=9;}; %%end"),false),
+                (body.replace("i32 fixed=7","i32 fixed=8"),false),
+            ] {
+                assert!(!matches!(prepare(&text,opaque).run(),Ok(report) if report.directives.is_empty()));
+                assert!(!matches!(prepare(&text,opaque).run_private_authored_root(std::num::NonZeroUsize::MIN),
                     Ok((report,_)) if report.directives.is_empty()));
             }
         }

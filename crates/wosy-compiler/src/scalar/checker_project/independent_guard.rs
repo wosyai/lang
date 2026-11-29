@@ -151,3 +151,98 @@ fn stable(project:&ScalarProject,calls:&ProjectCallSiteResults,root:PreparedCall
     }
     Some(())
 }
+
+/// Values read from the *successfully completed* Wosy initialization,
+/// restricted to identities no prepared function can mutate or expose.
+/// The caller must withhold this receipt from unverified artifact ingress.
+pub(super) struct CompletedSourceValues {
+    values: HashMap<usize,GuardRow>,
+}
+
+impl CompletedSourceValues {
+    pub(super) fn authenticate(owner:&PreparedCheckerProject,init:&CheckedInitialization<'_>)->Option<Self> {
+        let (project,calls)=owner.parts();
+        if owner.has_opaque_artifact()
+            || init.visits.iter().any(|visit|*visit!=InitializationVisit::Completed)
+            || init.visits.len()!=project.modules.len()
+        {return None;}
+        use super::super::control::InitializationDestination;
+        let mut written=HashSet::new();
+        for (ordinal,module) in project.modules.iter().enumerate() {
+            let region=calls.initialization_region(ordinal)?;
+            let ModuleInitializationDetail::Occurrences(topology)=&region.detail else {return None;};
+            if !topology.callable_escapes.is_empty()||topology.structure.blocks.iter().any(|block|block.unsafe_context)
+            {return None;}
+            for root in topology.identities.roots.values() {
+                if let InitializationStorage::Module(span)=root {
+                    written.insert(SourceSpan::new(module.source.clone(),*span));
+                }
+            }
+            for destination in topology.identities.destinations.values() {
+                if let InitializationDestination::Existing(InitializationStorage::Module(span))=destination {
+                    written.insert(SourceSpan::new(module.source.clone(),*span));
+                }
+            }
+            let mut pending=module.items.iter().enumerate()
+                .filter(|(_,item)|matches!(item,ScalarItem::Function(_)))
+                .map(|(item,_)|calls.function_body(ordinal,item,None)).collect::<Option<Vec<_>>>()?;
+            while let Some(body)=pending.pop() {
+                if body.structure.blocks.iter().any(|block|block.unsafe_context)
+                    || !body.callable_escapes.is_empty()
+                    || !body.structure.prepared_callable_value_uses.is_empty()
+                {return None;}
+                for at in (0..body.occurrences.len()).map(OccurrenceOrdinal) {
+                    if let Some(NamedPlaceRootIdentity::ModuleValue(decl))=body.prepared_named_place_root(at) {
+                        written.insert(decl.clone());
+                    }
+                    if let Some(DirectDestinationIdentity::Module(decl))=body.prepared_direct_destination(at) {
+                        written.insert(decl.clone());
+                    }
+                }
+                for call in &body.call_occurrences {
+                    match body.resolved_call_site(call.ordinal)?.target {
+                        ResolvedCallTarget::Core(_)=>{},
+                        ResolvedCallTarget::ModuleCallable {..}=>{
+                            let signature=body.checked_call_signatures.get(&call.ordinal)?;
+                            let (provider,_)=authenticate_prepared_direct_edge(project,calls,ordinal,body,call.ordinal,signature)?;
+                            if init.visits.get(provider)!=Some(&InitializationVisit::Completed) {return None;}
+                        }
+                        // An opaque effect or indirect entry may participate
+                        // in the interval after snapshot creation.
+                        _=>return None,
+                    }
+                }
+                pending.extend(&body.arms);
+            }
+        }
+        let mut values=HashMap::new();
+        for (ordinal,module) in project.modules.iter().enumerate() {
+            let mut facts=HashMap::new();
+            for item in &module.items {
+                let ScalarItem::Binding(binding)=item else {continue;};
+                let decl=SourceSpan::new(module.source.clone(),binding.name_span);
+                if written.contains(&decl) {continue;}
+                if let Some(value)=init.projected_storage.observed_atom(&decl) {
+                    // Accept only the typed value from the original
+                    // literal producer, not an incidental solver choice
+                    // from a potentially varying startup call.
+                    let exact_literal=match (&binding.value,&value) {
+                        (super::super::ScalarExpression::Integer {value,..},ObservedExactValue::Integer(_,actual))=>value==actual,
+                        (super::super::ScalarExpression::Float {value,..},ObservedExactValue::F32(actual))=>
+                            (*value as f32).to_bits()==actual.0,
+                        (super::super::ScalarExpression::Boolean {value,..},ObservedExactValue::Boolean(actual))=>value==actual,
+                        (super::super::ScalarExpression::Member {enum_tag:Some(tag),..},ObservedExactValue::Enum(_,actual))=>tag==actual,
+                        _=>false,
+                    };
+                    if exact_literal&&value.ty()==binding.declared_type {facts.insert(decl,value);}
+                }
+            }
+            if !facts.is_empty() {values.insert(ordinal,GuardRow {facts});}
+        }
+        Some(Self {values})
+    }
+
+    pub(super) fn for_module(&self,ordinal:usize)->Option<&GuardRow> {
+        self.values.get(&ordinal)
+    }
+}
