@@ -864,11 +864,20 @@ impl<'a> ScalarBuildValidation<'a> {
 pub(super) fn projected_field_lanes<'a>(
     project: &ScalarProject, fields: impl IntoIterator<Item = &'a ScalarStructFieldId>,
 ) -> Option<BTreeMap<ScalarStructFieldId, ScalarType>> {
+    projected_field_lanes_by(fields, |id| project.modules.iter()
+        .find(|module| module.source == id.source)?
+        .structs.iter().find(|structure| structure.id == *id))
+}
+
+pub(super) fn projected_field_lanes_by<'a, 'p>(
+    fields: impl IntoIterator<Item = &'a ScalarStructFieldId>,
+    lookup: impl Fn(&ScalarStructId) -> Option<&'p ScalarStruct>,
+) -> Option<BTreeMap<ScalarStructFieldId, ScalarType>> {
     let mut lanes = BTreeMap::new();
     let mut visited = BTreeSet::new();
     for field in fields {
         if visited.insert(&field.structure) {
-            lanes.extend(projected_fields(project, field)?);
+            lanes.extend(projected_fields_by(field, &lookup)?);
         } else if !lanes.contains_key(field) {
             return None;
         }
@@ -879,14 +888,17 @@ pub(super) fn projected_field_lanes<'a>(
 pub(super) fn projected_fields(
     project: &ScalarProject, id: &ScalarStructFieldId,
 ) -> Option<BTreeMap<ScalarStructFieldId, ScalarType>> {
-    let structure = project.modules.iter()
-        .find(|module| module.source == id.structure.source)?
-        .structs.iter().find(|structure| structure.id == id.structure)?;
+    projected_fields_by(id, &|id| project.modules.iter()
+        .find(|module| module.source == id.source)?
+        .structs.iter().find(|structure| structure.id == *id))
+}
+
+fn projected_fields_by<'p>(
+    id: &ScalarStructFieldId, lookup: &impl Fn(&ScalarStructId) -> Option<&'p ScalarStruct>,
+) -> Option<BTreeMap<ScalarStructFieldId, ScalarType>> {
+    let structure = lookup(&id.structure)?;
     if structure.fields.get(id.index)?.id != *id { return None; }
     let mut lanes = BTreeMap::new();
-    let lookup = |id: &ScalarStructId| project.modules.iter()
-        .find(|module| module.source == id.source)?
-        .structs.iter().find(|structure| structure.id == *id);
     for field in &structure.fields {
         if let ScalarType::RuntimeArray { element, .. } = &field.ty {
             if !(reference::aggregate::ordinary_value(element) || matches!(element.as_ref(), ScalarType::Struct(id)

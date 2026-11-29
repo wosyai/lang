@@ -3626,12 +3626,14 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         let leaf = self.call_sites.structure.checked_types.places.get(&place_ordinal);
                         let typed = matches!(ty, Some(ScalarType::CheckedReference { mutability: mode, inner })
                             if mode == mutability && Some(inner.as_ref()) == leaf);
-                        if parent_id.is_some() || !typed
-                            || !self.record_runtime_array_field_site(borrow, place_ordinal, proof_place.as_ref(), Some((*mutability, id)))
-                        {
+                        if parent_id.is_some() || !typed {
                             return Err(self.missing_context(span, ReferenceAnalysisErrorReason::MissingDereferencedArrayExtent));
                         }
-                        self.proof_points.runtime_field_borrows.insert(span, (borrow, id));
+                        if self.record_runtime_array_field_site(borrow, place_ordinal, proof_place.as_ref(), Some((*mutability, id))) {
+                            self.proof_points.runtime_field_borrows.insert(span, (borrow, id));
+                        } else if !self.record_indexed_owner_borrow(borrow, ordinal, place_ordinal, id) {
+                            return Err(self.missing_context(span, ReferenceAnalysisErrorReason::MissingDereferencedArrayExtent));
+                        }
                     }
                     if parent_id.is_none() && self.exact_local_runtime_copy_row(place, place_ordinal, ordinal, *mutability) {
                         self.proof_points.runtime_field_borrows.insert(span, (borrow, id));
@@ -3945,6 +3947,39 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 .is_some_and(|item| item.copy_policy == CopyPolicy::Copy))
     }
 
+    fn record_indexed_owner_borrow(
+        &mut self, point: CfgPointId, address: OccurrenceOrdinal, issuance: OccurrenceOrdinal,
+        origin: ReferenceOriginId,
+    ) -> bool {
+        if !self.capture_call_points || !self.capture_projected_owners { return false; }
+        let receipt = (|| {
+            let CfgPointKind::Borrow { place, loan } = &self.cfg.points.get(point.0)?.kind else { return None; };
+            if loan.mode != ScalarReferenceMutability::Shared || loan.origin_place != *place
+                || (!self.proof_points.detached_projected_arrays.contains_key(&place.binding)
+                    && !self.cfg.allocations.contains(&place.binding))
+            { return None; }
+            let ScalarPlace::Field { base, field: ScalarFieldReference::Resolved(field), .. } = &place.place else { return None; };
+            let ScalarPlace::Index { base, index, .. } = base.as_ref() else { return None; };
+            if !matches!(base.as_ref(), ScalarPlace::Name { .. }) { return None; }
+            let ScalarExpression::Integer { value, .. } = index.as_ref() else { return None; };
+            let row = u64::try_from(value).ok()?;
+            let prefix = self.place_ordinal(OccurrenceParent::Place(issuance), OccurrenceEdge::PlaceBase);
+            let selector = self.expression_ordinal(OccurrenceParent::Place(prefix), OccurrenceEdge::PlaceIndex);
+            let types = &self.call_sites.structure.checked_types;
+            let ScalarType::RuntimeArray { element, .. } = types.places.get(&issuance)? else { return None; };
+            if !aggregate::ordinary_value(element) || types.expressions.get(&selector) != Some(&ScalarType::U64)
+                || !matches!(types.places.get(&prefix), Some(ScalarType::Struct(id)) if id == &field.structure)
+            { return None; }
+            Some(super::control::IndexedOwnerBorrow {
+                owner: place.binding.clone(), field: field.clone(), element: element.as_ref().clone(),
+                row, issuance, address, selector, origin,
+            })
+        })();
+        let Some(receipt) = receipt else { return false; };
+        self.proof_points.indexed_owner_borrows.insert(point, receipt);
+        true
+    }
+
     fn record_indexed_owner_install(&mut self, point: CfgPointId, destination: OccurrenceOrdinal, rhs: CfgPointId, written: OccurrenceOrdinal) {
         if !self.capture_call_points || !self.capture_projected_owners { return; }
         let installed = (|| {
@@ -4243,7 +4278,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
         } else {
             self.read_place_expressions(place, scope, source)?;
         }
-        let pointer_point = match canonical_root {
+        let pointer_point = match canonical_root.as_ref() {
             None => None,
             Some(root) => match root.place {
                 ScalarPlace::Dereference { span, .. } => {
@@ -4305,6 +4340,15 @@ impl<'a> ReferenceFlowBuilder<'a> {
             self.cfg.runtime_array_exclusive_sites.insert(point, site);
         }
         if let Some((access, handle, field)) = runtime_read {
+            if !self.proof_points.indexed_owner_borrows.is_empty() && handle.is_some() && field.is_none() {
+                if let Some(root) = &canonical_root {
+                    let handle = self.expression_ordinal(OccurrenceParent::Place(root.ordinal), OccurrenceEdge::DereferencePointer);
+                    let selector = self.expression_ordinal(OccurrenceParent::Place(access), OccurrenceEdge::PlaceIndex);
+                    if self.call_sites.structure.checked_types.expressions.get(&selector) == Some(&ScalarType::U64) {
+                        self.proof_points.indexed_owner_reads.insert(point, super::control::IndexedOwnerRead { access, handle, selector });
+                    }
+                }
+            }
             self.cfg.runtime_array_read_sites.insert(point, RuntimeArrayReadSite {
                 occurrence: access.0, handle, field, origin: RuntimeArrayReadOrigin::Unseen,
             });
@@ -20048,8 +20092,30 @@ fn build_function_reference_cfg(
         let eligible_private_runtime_read = builder.capture_private_runtime_reads
             && !builder.cfg.runtime_array_read_sites.is_empty()
             && aggregate::private_runtime_read_declaration(function);
+        let sealed_indexed = (|| {
+            if function.body.unsafe_context || !function.generic_parameters.is_empty()
+                || builder.proof_points.indexed_owner_reads.is_empty()
+            { return None; }
+            let mut fields = builder.proof_points.projected_array_accesses.values().map(|access| &access.field)
+                .chain(builder.proof_points.indexed_owner_installs.values().filter_map(|install|
+                    install.carrier.as_ref().map(|(_, field)| field))).peekable();
+            let lanes = if fields.peek().is_some() {
+                super::static_calls::projected_field_lanes_by(fields, |id|
+                    builder.structs.iter().find(|structure| structure.id == *id))?
+            } else { BTreeMap::new() };
+            let extents = super::control::projected_extents::ProjectedExtents::new(&builder.cfg, &builder.proof_points)?;
+            let ScalarType::Callable { outputs, .. } = &function.signature else { return None; };
+            let [output] = outputs.outputs.as_slice() else { return None; };
+            let plan = if output.ty == ScalarType::Unit {
+                extents.closed_owners(&lanes, HashMap::new())?
+            } else if aggregate::ordinary_value(&output.ty) {
+                extents.closed_plain_scalar_owner(&lanes, &BTreeSet::new())?
+            } else { return None; };
+            Some(plan.indexed_reads.into_values().map(|read| read.point).collect::<HashSet<_>>())
+        })();
         let mut rejected_runtime_reads: Vec<_> = builder.cfg.runtime_array_read_sites.keys().copied()
             .filter(|&point| builder.cfg.runtime_array_read_origin(point).is_none()
+                && !sealed_indexed.as_ref().is_some_and(|reads| reads.contains(&point))
                 && !(eligible_private_runtime_read && builder.cfg.pending_runtime_array_formal(point).is_some()))
             .collect();
         rejected_runtime_reads.sort_unstable();

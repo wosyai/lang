@@ -5512,6 +5512,18 @@ fn checked_address_type_in_module(
             if super::reference::aggregate::ordinary_value(&inner) {
                 return ScalarType::CheckedReference { mutability, inner: Box::new(inner) };
             }
+            // This nominates only a shared borrow of a literal row's
+            // array child. A closed ordinary owner must authenticate the
+            // reaching installation and actual use before any lowering.
+            if mutability == ScalarReferenceMutability::Shared
+                && matches!(base.as_ref(), ScalarPlace::Index { index, .. }
+                    if matches!(index.as_ref(), ScalarExpression::Integer { value, .. }
+                        if u64::try_from(value).is_ok()))
+                && matches!(&inner, ScalarType::RuntimeArray { element, .. }
+                    if super::reference::aggregate::ordinary_value(element))
+            {
+                return ScalarType::CheckedReference { mutability, inner: Box::new(inner) };
+            }
             if inner != ScalarType::Error {
                 diagnostics.push(module_diagnostic(module, "B0003",
                     "checked runtime field borrow requires an ordinary Copy field", span));

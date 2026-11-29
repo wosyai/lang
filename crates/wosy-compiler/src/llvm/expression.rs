@@ -727,23 +727,15 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
         ScalarExpression::Block(block) => {
             emit_project_block(context, state, block, module, modules)
         }
-        ScalarExpression::RawAddress { place, .. }
-        | ScalarExpression::CheckedAddress { place, .. } => Ok(EmitValue::Basic(
-            state
-                .builder
-                .build_ptr_to_int(
-                    place_pointer(
-                        context,
-                        state,
-                        place,
-                        Some(ProjectCallScope { module, modules }),
-                    )?,
-                    pointer_integer_type(context, state.target_layout),
-                    "address",
-                )
-                .map_err(builder_error)?
-                .into(),
-        )),
+        ScalarExpression::RawAddress { place, .. } | ScalarExpression::CheckedAddress { place, .. } => {
+            let address = match super::projected_owner::capture_indexed_address(state, expression)? {
+                Some(address) => address,
+                None => place_pointer(context, state, place, Some(ProjectCallScope { module, modules }))?,
+            };
+            Ok(EmitValue::Basic(state.builder.build_ptr_to_int(
+                address, pointer_integer_type(context, state.target_layout), "address",
+            ).map_err(builder_error)?.into()))
+        }
         ScalarExpression::StructLiteral { .. } => {
             return Err("struct literal requires an expected struct type".to_owned())
         }
