@@ -2255,8 +2255,18 @@ fn lexical_conditional_owner_choice_releases_selected_original_after_read() {
                         let excess = text.replace("    read_whole(&chosen);",
                             &"    read_whole(&chosen);\n".repeat(3));
                         assert_ne!(excess, text);
-                        assert!(emit(&excess).expect_err("four observations exceed the lexical corridor budget")
-                            .contains("aggregate owning call has no proved endpoint"));
+                        let excess = emit(&excess).expect("certified observations have no fixed count limit");
+                        let module = context.create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(excess.as_bytes(), target)).unwrap();
+                        module.verify().unwrap();
+                        let selected = module.get_function(&symbol("drive")).unwrap();
+                        let calls: Vec<_> = selected.get_basic_blocks().into_iter().flat_map(|block| block.get_instructions())
+                            .filter(|row| row.get_opcode() == InstructionOpcode::Call)
+                            .filter_map(|row| CallSiteValue::try_from(row).ok()?.get_called_fn_value()).collect();
+                        let whole = symbol("read_whole");
+                        let consume = symbol("consume");
+                        let end = calls.iter().position(|callee| callee.get_name().to_str().ok() == Some(&consume)).unwrap();
+                        assert_eq!(calls[..end].iter().filter(|callee| callee.get_name().to_str().ok() == Some(&whole)).count(), 3);
+                        assert!(!calls[end..].iter().any(|callee| callee.get_name().to_str().ok() == Some(&whole)));
                     }
                     if use_site == "consume" {
                         let cycle = text.replace("u64(Packet) consume = fn(packet) { packet.length };",
@@ -2295,10 +2305,22 @@ fn lexical_conditional_owner_choice_releases_selected_original_after_read() {
                         format!("if (depth < {split}) {{ {low} }} else {{ {high} }}")
                     }
                     if !recommitting {
-                        let many = text.replace("else { make_long(2) }", &format!("else {{ {} }}", choice_tree(0, 8)));
-                        assert_eq!(many.matches("make_long(2)").count(), 8);
-                        assert!(emit(&many).expect_err("nine owning leaves exceed the closed proof bound")
-                            .contains("aggregate owning call has no proved endpoint"));
+                        let many = text.replace("else { make_long(2) }", &format!("else {{ {} }}", choice_tree(0, 32)));
+                        assert_eq!(many.matches("make_long(2)").count(), 32);
+                        let many = emit(&many).expect("the number of compatible owning leaves is not a proof limit");
+                        let module = context.create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(many.as_bytes(), target)).unwrap();
+                        module.verify().unwrap();
+                        let selected = module.get_function(&symbol("drive")).unwrap();
+                        let instructions = selected.get_basic_blocks().into_iter().flat_map(|block| block.get_instructions());
+                        let mut owners = 0;
+                        let mut frees = 0;
+                        for row in instructions.filter(|row| row.get_opcode() == InstructionOpcode::Call) {
+                            let Some(callee) = CallSiteValue::try_from(row).unwrap().get_called_fn_value() else { continue; };
+                            let name = callee.get_name().to_str().unwrap();
+                            if name == symbol("make_short") || name == symbol("make_long") { owners += 1; }
+                            if name == "__wosy_core_free" { frees += 1; }
+                        }
+                        assert_eq!((owners, frees), (33, 1), "{target}: every leaf reaches the single selected cleanup");
                     }
                 }
             }
