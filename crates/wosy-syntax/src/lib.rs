@@ -1031,7 +1031,7 @@ fn kind(rule: Rule) -> SyntaxKind {
         Rule::raw_address => SyntaxKind::RawAddress,
         Rule::checked_address => SyntaxKind::CheckedAddress,
         Rule::parenthesized_dereference_place => SyntaxKind::ParenthesizedDereferencePlace,
-        Rule::indexed_place | Rule::indexed_value_place => SyntaxKind::IndexedPlace,
+        Rule::indexed_place | Rule::indexed_value_place | Rule::checked_indexed_field_place => SyntaxKind::IndexedPlace,
         Rule::index_suffix => SyntaxKind::IndexSuffix,
         Rule::index_field_suffix => SyntaxKind::IndexFieldSuffix,
         Rule::direct_field_chain_tail => SyntaxKind::DirectFieldChainTail,
@@ -1164,6 +1164,25 @@ mod tests {
                 .count(),
             8
         );
+    }
+
+    #[test]
+    fn checked_address_preserves_alternating_indexes_and_fields_in_source_order() {
+        let text = "%%start
+*u8 borrow = &rows[1].inner[2].payload[3].value;
+*!u8 mut_ref = &!rows[1].inner[2].payload[3].value;
+%%end";
+        let parsed = parse(identity(), text.into(), &[]);
+        assert!(parsed.is_valid(), "{:?}", parsed.errors);
+        assert_eq!(parsed.reconstruct(), text);
+        let places: Vec<_> = parsed.root.descendants().filter(|node| node.kind() == SyntaxKind::IndexedPlace).collect();
+        assert_eq!(places.len(), 2);
+        for place in places {
+            let suffixes: Vec<_> = place.children().map(|node| (node.kind(), node.text().to_string())).collect();
+            assert_eq!(suffixes, [(SyntaxKind::IndexSuffix, "[1]".into()), (SyntaxKind::IndexFieldSuffix, ".inner".into()),
+                (SyntaxKind::IndexSuffix, "[2]".into()), (SyntaxKind::IndexFieldSuffix, ".payload".into()),
+                (SyntaxKind::IndexSuffix, "[3]".into()), (SyntaxKind::IndexFieldSuffix, ".value".into())]);
+        }
     }
 
     #[test]
