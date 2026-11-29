@@ -3733,6 +3733,10 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         self.record_projected_array_access(borrow, place_ordinal, None);
                         if self.proof_points.projected_array_accesses.contains_key(&borrow) {
                             self.proof_points.projected_checked_result_addresses.insert(borrow, (ordinal, id));
+                        } else if let Some((receipt, Some(selector))) =
+                            self.indexed_owner_borrow_receipt(borrow, ordinal, place_ordinal, id, true)
+                        {
+                            self.proof_points.indexed_checked_result_addresses.insert(borrow, (receipt, place_ordinal, selector));
                         }
                     }
                     let mut indexed_field = proof_place.as_ref();
@@ -4092,58 +4096,77 @@ impl<'a> ReferenceFlowBuilder<'a> {
         &mut self, point: CfgPointId, address: OccurrenceOrdinal, issuance: OccurrenceOrdinal,
         origin: ReferenceOriginId,
     ) -> bool {
-        if !self.capture_call_points || !self.capture_projected_owners { return false; }
-        let receipt = (|| {
-            let CfgPointKind::Borrow { place, loan } = &self.cfg.points.get(point.0)?.kind else { return None; };
-            if loan.origin_place != *place
-                || (!self.proof_points.detached_projected_arrays.contains_key(&place.binding)
-                    && !self.cfg.allocations.contains(&place.binding)
-                    && !self.proof_points.indexed_owner_moves.contains_key(&place.binding))
-            { return None; }
-            let types = &self.call_sites.structure.checked_types;
-            let mut current = &place.place;
-            let mut ordinal = issuance;
-            let mut path = Vec::new();
-            let mut final_selector = None;
-            loop {
-                let ScalarPlace::Field { base, field: ScalarFieldReference::Resolved(field), .. } = current else { return None; };
-                let ScalarPlace::Index { base, index, .. } = base.as_ref() else { return None; };
-                let row_place = self.place_ordinal(OccurrenceParent::Place(ordinal), OccurrenceEdge::PlaceBase);
-                let parent = self.place_ordinal(OccurrenceParent::Place(row_place), OccurrenceEdge::PlaceBase);
-                let selector = self.expression_ordinal(OccurrenceParent::Place(row_place), OccurrenceEdge::PlaceIndex);
-                let row = self.typed_indexed_owner_row(index, selector)?;
-                let ScalarType::RuntimeArray { element, .. } = types.places.get(&ordinal)? else { return None; };
-                if !matches!(types.places.get(&row_place), Some(ScalarType::Struct(id)) if id == &field.structure)
-                    || !matches!(types.places.get(&parent), Some(ScalarType::RuntimeArray { element, .. })
-                        if matches!(element.as_ref(), ScalarType::Struct(id) if id == &field.structure))
-                { return None; }
-                if path.is_empty() {
-                    if !matches!(element.as_ref(), ScalarType::Struct(_))
-                        && !aggregate::ordinary_inline_row(element, &|id| self.structs.iter().find(|row| row.id == *id))
-                    {
-                        return None;
-                    }
-                    final_selector = Some(selector);
-                }
-                path.push(super::control::IndexedOwnerProjection {
-                    field: field.clone(), element: element.as_ref().clone(), row, selector: selector.0,
-                });
-                if matches!(base.as_ref(), ScalarPlace::Name { .. }) { break; }
-                current = base.as_ref();
-                ordinal = parent;
-            }
-            path.reverse();
-            let super::control::IndexedOwnerProjection { field, element, row, .. } = path.pop()?;
-            let selector = final_selector?;
-            Some(super::control::IndexedOwnerBorrow {
-                owner: place.binding.clone(), prefix: path, field, element,
-                row, issuance, address, selector, origin, mode: loan.mode,
-            })
-        })();
-        let Some(receipt) = receipt else { return false; };
+        let Some((receipt, None)) = self.indexed_owner_borrow_receipt(point, address, issuance, origin, false)
+            else { return false; };
         self.proof_points.indexed_owner_origins.insert(origin);
         self.proof_points.indexed_owner_borrows.insert(point, receipt);
         true
+    }
+
+    fn indexed_owner_borrow_receipt(
+        &self, point: CfgPointId, address: OccurrenceOrdinal, issuance: OccurrenceOrdinal,
+        origin: ReferenceOriginId, scalar_tail: bool,
+    ) -> Option<(super::control::IndexedOwnerBorrow, Option<OccurrenceOrdinal>)> {
+        if !self.capture_call_points || !self.capture_projected_owners { return None; }
+
+        let CfgPointKind::Borrow { place, loan } = &self.cfg.points.get(point.0)?.kind else { return None; };
+        if loan.origin_place != *place
+            || (!self.proof_points.detached_projected_arrays.contains_key(&place.binding)
+                && !self.cfg.allocations.contains(&place.binding)
+                && !self.proof_points.indexed_owner_moves.contains_key(&place.binding))
+        { return None; }
+        let types = &self.call_sites.structure.checked_types;
+        let mut current = &place.place;
+        let mut ordinal = issuance;
+        let leaf_selector = if scalar_tail {
+            let ScalarPlace::Index { base, .. } = current else { return None; };
+            let selector = self.expression_ordinal(OccurrenceParent::Place(issuance), OccurrenceEdge::PlaceIndex);
+            ordinal = self.place_ordinal(OccurrenceParent::Place(issuance), OccurrenceEdge::PlaceBase);
+            let ScalarType::RuntimeArray { element, .. } = types.places.get(&ordinal)? else { return None; };
+            if types.places.get(&issuance) != Some(element.as_ref()) || !aggregate::ordinary_value(element)
+                || types.expressions.get(&selector) != Some(&ScalarType::U64)
+                || self.proof_points.evaluations.get(&selector).is_none()
+            { return None; }
+            current = base;
+            Some(selector)
+        } else { None };
+        let issuance = ordinal;
+        let mut path = Vec::new();
+        let mut final_selector = None;
+        loop {
+            let ScalarPlace::Field { base, field: ScalarFieldReference::Resolved(field), .. } = current else { return None; };
+            let ScalarPlace::Index { base, index, .. } = base.as_ref() else { return None; };
+            let row_place = self.place_ordinal(OccurrenceParent::Place(ordinal), OccurrenceEdge::PlaceBase);
+            let parent = self.place_ordinal(OccurrenceParent::Place(row_place), OccurrenceEdge::PlaceBase);
+            let selector = self.expression_ordinal(OccurrenceParent::Place(row_place), OccurrenceEdge::PlaceIndex);
+            let row = self.typed_indexed_owner_row(index, selector)?;
+            let ScalarType::RuntimeArray { element, .. } = types.places.get(&ordinal)? else { return None; };
+            if !matches!(types.places.get(&row_place), Some(ScalarType::Struct(id)) if id == &field.structure)
+                || !matches!(types.places.get(&parent), Some(ScalarType::RuntimeArray { element, .. })
+                    if matches!(element.as_ref(), ScalarType::Struct(id) if id == &field.structure))
+            { return None; }
+            if path.is_empty() {
+                if !matches!(element.as_ref(), ScalarType::Struct(_))
+                    && !aggregate::ordinary_inline_row(element, &|id| self.structs.iter().find(|row| row.id == *id))
+                {
+                    return None;
+                }
+                final_selector = Some(selector);
+            }
+            path.push(super::control::IndexedOwnerProjection {
+                field: field.clone(), element: element.as_ref().clone(), row, selector: selector.0,
+            });
+            if matches!(base.as_ref(), ScalarPlace::Name { .. }) { break; }
+            current = base.as_ref();
+            ordinal = parent;
+        }
+        path.reverse();
+        let super::control::IndexedOwnerProjection { field, element, row, .. } = path.pop()?;
+        let selector = final_selector?;
+        Some((super::control::IndexedOwnerBorrow {
+            owner: place.binding.clone(), prefix: path, field, element,
+            row, issuance, address, selector, origin, mode: loan.mode,
+        }, leaf_selector))
     }
 
     fn recognize_indexed_root_release(

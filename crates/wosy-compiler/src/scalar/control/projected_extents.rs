@@ -97,6 +97,7 @@ pub(crate) struct EmittableProjectedReturn {
     pub(crate) field: ScalarStructFieldId,
     pub(crate) ordinal: usize,
     pub(crate) checked_reference: bool,
+    pub(crate) indexed: Option<EmittableIndexedCheckedResult>,
     read: CfgPointId,
     moved: CfgPointId,
     output: CfgPointId,
@@ -164,6 +165,13 @@ impl EmittableIndexedOwnerBorrow {
         &self.owner == owner && self.selections().next()
             .is_some_and(|(selected, member)| member == field && !selected.known_distinct(row))
     }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct EmittableIndexedCheckedResult {
+    pub(crate) backing: EmittableIndexedOwnerBorrow,
+    pub(crate) element_place: usize,
+    pub(crate) element_selector: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -578,10 +586,19 @@ impl<'a> ProjectedExtents<'a> {
     ) -> Option<(CfgPointId, CfgPointId, &ReferenceBindingId, &ScalarStructFieldId)> {
         use CfgPointKind as K;
         let &issue = self.facts.evaluations.get(&ordinal)?;
-        let &(expression, origin) = self.facts.projected_checked_result_addresses.get(&issue)?;
-        if expression != ordinal { return None; }
-        let access = self.checked_access_shape(issue)?;
-        let source = access.detached_from.as_ref().unwrap_or(&access.owner);
+        let (origin, source, field) = if let Some(&(expression, origin)) =
+            self.facts.projected_checked_result_addresses.get(&issue)
+        {
+            if expression != ordinal { return None; }
+            let access = self.checked_access_shape(issue)?;
+            (origin, access.detached_from.as_ref().unwrap_or(&access.owner), &access.field)
+        } else {
+            let (receipt, _, selector) = self.facts.indexed_checked_result_addresses.get(&issue)?;
+            if receipt.address != ordinal { return None; }
+            let evaluated = *self.facts.evaluations.get(selector)?;
+            self.install_corridor(evaluated, issue, &[])?;
+            (receipt.origin, &receipt.owner, &receipt.field)
+        };
         let issued = self.cfg.points.get(issue.0)?;
         let [output] = issued.successors.as_slice() else { return None; };
         let output = self.cfg.points.get(output.0)?;
@@ -594,7 +611,7 @@ impl<'a> ProjectedExtents<'a> {
             if loan == recorded && allocation.declaration_span == place.binding.declaration_span
                 && allocation.function_span == place.binding.function_span && allocation.source == place.binding.source)
         { return None; }
-        Some((issue, output.id, source, &access.field))
+        Some((issue, output.id, source, field))
     }
 
     pub(in crate::scalar) fn detached_return_field(&self, ordinal: OccurrenceOrdinal) -> Option<&ScalarStructFieldId> {
@@ -618,7 +635,7 @@ impl<'a> ProjectedExtents<'a> {
         { return None; }
         self.closed_owners_with_return(lanes, HashMap::new(), Some(EmittableProjectedReturn {
             owner: binding.clone(), source: source.clone(), field: field.clone(),
-            ordinal: ordinal.0, checked_reference: false, read, moved, output: *output,
+            ordinal: ordinal.0, checked_reference: false, indexed: None, read, moved, output: *output,
         }), None, &BTreeSet::new())
     }
 
@@ -626,11 +643,20 @@ impl<'a> ProjectedExtents<'a> {
         &self, lanes: &BTreeMap<ScalarStructFieldId, ScalarType>, ordinal: OccurrenceOrdinal,
     ) -> Option<ClosedProjectedOwner> {
         let (read, output, source, field) = self.checked_returned_backing(ordinal)?;
-        let access = self.facts.projected_array_accesses.get(&read)?;
         if !lanes.contains_key(field) { return None; }
+        let indexed = self.facts.indexed_checked_result_addresses.get(&read)
+            .map(|(receipt, place, selector)| EmittableIndexedCheckedResult {
+                backing: EmittableIndexedOwnerBorrow {
+                    owner: receipt.owner.clone(), prefix: receipt.prefix.clone(), field: receipt.field.clone(),
+                    element: receipt.element.clone(), row: receipt.row.clone(), address: receipt.address.0,
+                    place: receipt.issuance.0, selector: receipt.selector.0, mode: receipt.mode,
+                },
+                element_place: place.0, element_selector: selector.0,
+            });
+        let owner = if indexed.is_some() { source } else { &self.facts.projected_array_accesses.get(&read)?.owner };
         self.closed_owners_with_return(lanes, HashMap::new(), Some(EmittableProjectedReturn {
-            owner: access.owner.clone(), source: source.clone(), field: field.clone(),
-            ordinal: ordinal.0, checked_reference: true, read, moved: output, output,
+            owner: owner.clone(), source: source.clone(), field: field.clone(),
+            ordinal: ordinal.0, checked_reference: true, indexed, read, moved: output, output,
         }), None, &BTreeSet::new())
     }
 
@@ -846,6 +872,11 @@ impl<'a> ProjectedExtents<'a> {
                 owner: access.owner.clone(), selector: access.index.0, field: access.field.clone(),
                 detached: access.detached_from.is_some(),
             }).is_some() { return None; }
+        }
+        for &point in self.facts.indexed_checked_result_addresses.keys() {
+            if !returning.as_ref().is_some_and(|output| output.read == point && output.indexed.is_some())
+                || !typed_effects.insert(point)
+            { return None; }
         }
         for (&call, borrow) in &borrows {
             if borrow.indexed.is_some() {
@@ -1523,10 +1554,25 @@ impl<'a> ProjectedExtents<'a> {
                 // tree attached to the result needs its own return inventory.
                 let root = root_of(&live.aliases, &result.owner);
                 if !live.loans.is_empty() || !live.pending.is_empty() || live.transferred_result
-                    || !live.indexed_loans.is_empty() || live.children.contains_key(root) || live.nested_owners.contains(root)
+                    || !live.indexed_loans.is_empty()
                 { return None; }
                 let lane = (&result.source, Some(&result.field));
-                if result.checked_reference && result.owner == result.source {
+                if let Some(indexed) = &result.indexed {
+                    let backing = &indexed.backing;
+                    if !live.owners.contains(&(&result.owner, None)) { return None; }
+                    let mut parent = root;
+                    for step in &backing.prefix {
+                        if live.children.get(parent)?.get(&step.field)?.get(&step.row) != Some(&IndexedChildPresence::Live) {
+                            return None;
+                        }
+                        parent = *live.nested.get(parent)?.get(&(&step.row, &step.field))?;
+                    }
+                    if live.nested.get(parent).is_some_and(|children| children.contains_key(&(&backing.row, &backing.field)))
+                        || live.children.get_mut(parent)?.get_mut(&backing.field)?.remove(&backing.row) != Some(IndexedChildPresence::Live)
+                    { return None; }
+                } else if live.children.contains_key(root) || live.nested_owners.contains(root) {
+                    return None;
+                } else if result.checked_reference && result.owner == result.source {
                     if live.carried.contains_key(&lane) || !live.owners.remove(&lane) { return None; }
                 } else if !live.owners.remove(&(&result.owner, None))
                     || live.vacant.remove(&lane) != Some(Some(&result.owner))

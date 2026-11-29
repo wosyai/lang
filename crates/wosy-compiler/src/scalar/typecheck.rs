@@ -5468,6 +5468,35 @@ fn checked_address_type_in_module(
     overloads: &ScalarTypingView<'_>,
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> ScalarType {
+    if mutability == ScalarReferenceMutability::Shared {
+        if let ScalarPlace::Index { base, index, .. } = place {
+            let mut cursor = base.as_ref();
+            let rooted = loop {
+                let ScalarPlace::Field { base, field: ScalarFieldReference::Resolved(_), .. } = cursor
+                    else { break false; };
+                let ScalarPlace::Index { base, .. } = base.as_ref() else { break false; };
+                if let ScalarPlace::Name { name, .. } = base.as_ref() {
+                    break matches!(scope.get(name), Some(ScalarType::RuntimeArray { element, .. })
+                        if matches!(element.as_ref(), ScalarType::Struct(_)));
+                }
+                cursor = base;
+            };
+            if rooted {
+                let array = place_type_in_module(base, scope, module, modules, diagnostics, overloads, inference);
+                let selector = expression_type_in_module_expected(index, Some(&ScalarType::U64), scope,
+                    &BTreeSet::new(), &BTreeMap::new(), module, modules, diagnostics, false, overloads, inference);
+                if let ScalarType::RuntimeArray { element, .. } = array {
+                    if selector == ScalarType::U64 && super::reference::aggregate::ordinary_value(&element) {
+                        inference.record_place_type(place, &element);
+                        return ScalarType::CheckedReference { mutability, inner: element };
+                    }
+                }
+                diagnostics.push(module_diagnostic(module, "B0003",
+                    "checked indexed child borrow requires an ordinary element and a u64 selector", span));
+                return ScalarType::Error;
+            }
+        }
+    }
     if let Some((base, index)) = named_checked_runtime_projection_index(place, mutability, scope) {
         let array = checked_dereference_type_in_module(base, span, scope, module, modules,
             diagnostics, false, overloads, inference);

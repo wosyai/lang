@@ -4442,6 +4442,59 @@ u64 top_result = drive(2);
     verify_projected_checked_result(&source_text, 0);
 }
 
+#[test]
+fn checked_projected_reference_retires_only_unescaped_indexed_siblings() {
+    let source_text = include_str!("fixtures/projected-owner-returned-indexed-reference.w");
+    let src = source("checked_projected_indexed_return", "src/main.w");
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_scalar_project_with_access(
+            vec![(declarations(&src, source_text), Vec::new())], vec![src.clone()],
+            ScalarPreparationInputs { target_layout },
+            Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+        ).unwrap_or_else(|failure| panic!("{:?}", failure.diagnostics));
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        let llvm = emit_scalar_build_project_llvm(&build)
+            .unwrap_or_else(|error| panic!("{target_layout:?}: {error}")).to_text();
+        let context = Context::create();
+        let buffer = MemoryBuffer::create_from_memory_range_copy(llvm.as_bytes(), "returned indexed field backing");
+        let module = context.create_module_from_ir(buffer).unwrap();
+        module.verify().unwrap();
+        use inkwell::values::AnyValue;
+        let producer = module.get_function(&function_with_suffix(&module, "_make")).unwrap()
+            .print_to_string().to_string();
+        let caller_name = function_with_suffix(&module, "observe");
+        let caller = module.get_function(&caller_name).unwrap()
+            .print_to_string().to_string();
+        assert_eq!(producer.matches("call ptr @__wosy_core_alloc(").count(), 4, "{producer}");
+        assert_eq!(producer.matches("call void @__wosy_core_free(").count(), 3, "{producer}");
+        assert_eq!(caller.matches("call void @__wosy_core_free(ptr %checked_backing_base)").count(), 1, "{caller}");
+        if let Some(dir) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
+            let layout = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+            let llvm = llvm.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
+            let adapter = format!(r#"
+define i64 @wosy_checked_projected_observe(i64 %count, i64 %index) {{
+    %value = call i64 @{caller_name}(i64 %count, i64 %index)
+    ret i64 %value
+}}
+"#);
+            std::fs::write(std::path::PathBuf::from(dir).join(format!("{layout}-projected-indexed-checked-return.ll")),
+                format!("{llvm}{adapter}")).unwrap();
+        }
+        let missing = source_text.replace("tips[0].payload[index]", "tips[2].payload[index]");
+        let invalid = prepare_scalar_project_with_access(
+            vec![(declarations(&src, &missing), Vec::new())], vec![src.clone()],
+            ScalarPreparationInputs { target_layout },
+            Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+        );
+        if let Ok(invalid) = invalid {
+            let invalid = analyze_scalar_build(&invalid);
+            assert!(emit_scalar_build_project_llvm(&invalid).is_err(),
+                "an absent row must not borrow the selected sibling's backing");
+        }
+    }
+}
+
 fn verify_projected_checked_result(source_text: &str, wrapper_count: usize) {
     let src = source("checked_projected_return", "src/main.w");
     for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
