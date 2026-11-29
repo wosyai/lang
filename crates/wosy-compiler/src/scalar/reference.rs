@@ -4054,7 +4054,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
             let CfgPointKind::Borrow { place, loan } = &self.cfg.points.get(point.0)?.kind else { return None; };
             if loan.origin_place != *place
                 || (!self.proof_points.detached_projected_arrays.contains_key(&place.binding)
-                    && !self.cfg.allocations.contains(&place.binding))
+                    && !self.cfg.allocations.contains(&place.binding)
+                    && !self.proof_points.indexed_owner_moves.contains_key(&place.binding))
             { return None; }
             let ScalarPlace::Field { base, field: ScalarFieldReference::Resolved(field), .. } = &place.place else { return None; };
             let ScalarPlace::Index { base, index, .. } = base.as_ref() else { return None; };
@@ -4113,7 +4114,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
             let ScalarPlace::Index { base, index, .. } = base.as_ref() else { return None; };
             let ScalarPlace::Name { .. } = base.as_ref() else { return None; };
             let carrier = self.proof_points.detached_projected_arrays.get(&target.binding).cloned();
-            if carrier.is_none() && !self.cfg.allocations.contains(&target.binding) { return None; }
+            if carrier.is_none() && !self.cfg.allocations.contains(&target.binding)
+                && !self.proof_points.indexed_owner_moves.contains_key(&target.binding) { return None; }
             let [ReferencePlaceProjection::Index(_), ReferencePlaceProjection::Field(ScalarFieldReference::Resolved(field))] =
                 target.projections.as_slice() else { return None; };
             if field != child_field { return None; }
@@ -6815,6 +6817,37 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 if let CfgPointKind::Bind { binding: detached } = &self.cfg.points[bind.0].kind {
                     self.proof_points.detached_projected_arrays.insert(detached.clone(), (source.clone(), field.clone()));
                 }
+            }
+        }
+        if self.capture_call_points && self.capture_projected_owners
+            && scope == ReferenceScopeId(0) && outputs.secondary.is_empty()
+        {
+            let moved_owner = (|| {
+                let ScalarType::RuntimeArray { element, .. } = &receiver.ty else { return None; };
+                if !matches!(element.as_ref(), ScalarType::Struct(_)) || binding.is_allocation { return None; }
+                let value = initializer?;
+                let bind = self.cursor?;
+                let read = self.cfg.points.get(value.0)?;
+                let CfgPointKind::Read { binding: source } = &read.kind else { return None; };
+                let Some(PlainNameIdentity::Lexical(actual)) = calls.prepared_plain_name(primary_ordinal) else { return None; };
+                if actual != source { return None; }
+                let [moved] = read.successors.as_slice() else { return None; };
+                let transfer = self.cfg.points.get(moved.0)?;
+                let CfgPointKind::Move { owner, place, ty: ScalarType::RuntimeArray { element: previous, .. } } = &transfer.kind
+                    else { return None; };
+                let CfgPointKind::Bind { binding: destination } = &self.cfg.points.get(bind.0)?.kind else { return None; };
+                if *source == *destination || owner != source || &place.binding != source || !place.projections.is_empty()
+                    || previous != element || transfer.successors.as_slice() != [bind]
+                { return None; }
+                let root = self.proof_points.indexed_owner_moves.get(source).map(|receipt| receipt.root.clone())
+                    .or_else(|| self.cfg.allocations.contains(source).then(|| source.clone()))?;
+                Some((destination.clone(), super::control::IndexedOwnerMove {
+                    source: source.clone(), root, bind, value, moved: *moved, rhs: primary_ordinal,
+                    element: element.as_ref().clone(),
+                }))
+            })();
+            if let Some((destination, receipt)) = moved_owner {
+                self.proof_points.indexed_owner_moves.insert(destination, receipt);
             }
         }
         if let Some((output, count, placeholder)) = widened_factory {

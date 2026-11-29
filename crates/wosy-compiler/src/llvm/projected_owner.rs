@@ -191,6 +191,10 @@ impl<'ctx> BranchChildSlot<'ctx> {
 type IndexedChildOwners<'ctx> =
     BTreeMap<ReferenceBindingId, BTreeMap<(IndexedOwnerRow, ScalarStructFieldId), IndexedChild<'ctx>>>;
 
+fn indexed_root<'a>(plan: &'a ClosedProjectedOwner, owner: &'a ReferenceBindingId) -> &'a ReferenceBindingId {
+    plan.indexed_move_roots.get(owner).unwrap_or(owner)
+}
+
 pub(super) struct ProjectedOwnerEmitter<'ctx> {
     plan: ClosedProjectedOwner,
     branch_child_slots: BTreeMap<IndexedChildKey, BranchChildSlot<'ctx>>,
@@ -451,7 +455,7 @@ pub(super) fn finish_binding<'ctx>(
                 (field, slot)
             }
             EmittableProjectedBinding::Generated { .. } | EmittableProjectedBinding::Standard { .. }
-            | EmittableProjectedBinding::Detach { .. } =>
+            | EmittableProjectedBinding::Detach { .. } | EmittableProjectedBinding::IndexedMove { .. } =>
                 return Err("specialized projected owner reached ordinary field installation".into()),
         };
         if frame.fields.insert((event.owner, field), slot).is_some() {
@@ -468,6 +472,29 @@ pub(super) fn detach_binding<'ctx>(
     let Some(key) = selected_binding(state, binding) else { return Ok(false); };
     let Some([event]) = state.projected_owner.as_ref().and_then(|frame| frame.plan.bindings.get(&key))
         .map(Vec::as_slice) else { return Ok(false); };
+    if let EmittableProjectedBinding::IndexedMove { source, rhs } = &event.kind {
+        let [receiver] = binding.receivers.as_slice() else { return Err("indexed owner move lost its receiver".into()); };
+        let nodes = state.body_call_nodes.ok_or("indexed owner move lacks its source occurrence")?;
+        if receiver.name_span != event.owner.declaration_span
+            || nodes.expression_ordinal(&binding.value) != Some(*rhs)
+            || nodes.lexical_expression_binding(&binding.value) != Some(source)
+            || !matches!(&receiver.ty, ScalarType::RuntimeArray { element, .. } if element.as_ref() == &event.element)
+        { return Err("indexed owner move changed its source or receiver".into()); }
+        let event = event.clone();
+        let source = source.clone();
+        let mut frame = state.projected_owner.take().expect("closed indexed array move");
+        if !frame.bindings.insert(key) || indexed_root(&frame.plan, &event.owner) != indexed_root(&frame.plan, &source) {
+            return Err("indexed owner move changed its allocation identity".into());
+        }
+        let pair = take_generated(state, &mut frame, &source, &event.element)?;
+        state.storage.insert(receiver.name.clone(), (pair.backing, receiver.ty.clone()));
+        install_runtime_array_binding_owner(state, &receiver.name, true, true, None);
+        if frame.generated.insert(event.owner, NamedPair { name: receiver.name.clone(), pair }).is_some() {
+            return Err("duplicate indexed owner move".into());
+        }
+        state.projected_owner = Some(frame);
+        return Ok(true);
+    }
     let EmittableProjectedBinding::Detach { source, field, rhs } = &event.kind
         else { return Ok(false); };
     let [receiver] = binding.receivers.as_slice() else { return Err("projected partial move lost its receiver".into()); };
@@ -673,10 +700,11 @@ pub(super) fn install_indexed_owner<'ctx>(
     memory::check_release_index(state, selected, outer.pair.extent)?;
     let child = take_generated(state, &mut frame, &install.child, &install.element)?;
     let key = (install.index, install.field);
-    let planned_key = (install.owner.clone(), key.0.clone(), key.1.clone());
+    let root = indexed_root(&frame.plan, &install.owner).clone();
+    let planned_key = (root.clone(), key.0.clone(), key.1.clone());
     let tracked = frame.plan.conditional_children.contains_key(&planned_key);
     let selected = frame.plan.branch_children.contains_key(&planned_key);
-    let children = frame.children.entry(install.owner).or_default();
+    let children = frame.children.entry(root).or_default();
     let previous = children.remove(&key);
     let (flag, slot) = if let Some(previous) = previous {
         let flag = previous.flag;
@@ -759,7 +787,7 @@ pub(super) fn release_indexed_child<'ctx>(
     let mut frame = state.projected_owner.take().expect("prepared indexed child release");
     if !frame.indexed_releases.insert(ordinal) { return Err("duplicate indexed child release".into()); }
     let key = (release.row, release.field);
-    let children = frame.children.get_mut(&release.owner).ok_or("indexed child lacks its owning array")?;
+    let children = frame.children.get_mut(indexed_root(&frame.plan, &release.owner)).ok_or("indexed child lacks its owning array")?;
     let child = children.get(&key).ok_or("indexed child release lacks an active backing")?.clone();
     let pair = child.current(context, state)?;
     if !pair.matches(state.target_layout, &release.element) {
@@ -796,7 +824,7 @@ pub(super) fn capture_indexed_address<'ctx>(
             if owner == &borrow.owner)
         || !frame.indexed_borrows.insert(ordinal)
     { return Err("indexed child borrow differs from its checked occurrence".into()); }
-    let pair = frame.children.get(&borrow.owner)
+    let pair = frame.children.get(indexed_root(&frame.plan, &borrow.owner))
         .and_then(|children| children.get(&(borrow.row.clone(), borrow.field.clone())))
         .ok_or("indexed child borrow lacks its live backing")?.clone();
     let element = borrow.element.clone();
@@ -827,7 +855,7 @@ pub(super) fn capture_index<'ctx>(
             || nodes.expression_ordinal(pointer) != Some(read.handle) || nodes.expression_ordinal(index) != Some(read.selector)
             || nodes.lexical_expression_binding(pointer) != Some(&read.binding) || !frame.indexed_accesses.insert(ordinal)
         { return Err("indexed loan read does not match its checked occurrence".into()); }
-        let pair = frame.children.get(&borrow.owner)
+        let pair = frame.children.get(indexed_root(&frame.plan, &borrow.owner))
             .and_then(|children| children.get(&(borrow.row.clone(), borrow.field.clone())))
             .ok_or("indexed loan read lacks its original backing")?.clone();
         let pair = pair.current(context, state)?;
@@ -897,7 +925,7 @@ pub(super) fn capture_borrow<'ctx>(
             || !matches!(nodes.named_place_root(base), Some(crate::scalar::control::NamedPlaceRootIdentity::Lexical(owner)) if owner == &loan.owner)
             || !frame.indexed_borrows.insert(indexed.address)
         { return Err("projected loan changed its exact indexed owner".into()); }
-        frame.children.get(&loan.owner).and_then(|children| children.get(&(indexed.row.clone(), field.clone())))
+        frame.children.get(indexed_root(&frame.plan, &loan.owner)).and_then(|children| children.get(&(indexed.row.clone(), field.clone())))
             .ok_or("projected indexed loan lacks a live child pair")?.current(context, state)?
     } else {
         if frame.plan.elements.get(field) != Some(element)
@@ -956,9 +984,10 @@ pub(super) fn release_root<'ctx>(
     let mut frame = state.projected_owner.take().expect("projected root cleanup");
     let direct = frame.plan.indexed_plain_releases.clone();
     for (owner, element) in direct {
-        let children = frame.children.remove(&owner).ok_or("ordinary indexed owner lost its child receipts")?;
+        let root = indexed_root(&frame.plan, &owner);
+        let children = frame.children.remove(root).ok_or("ordinary indexed owner lost its child receipts")?;
         for ((index, field), child) in children {
-            let key = (owner.clone(), index, field);
+            let key = (root.clone(), index, field);
             let presence = frame.plan.conditional_children.get(&key).or_else(|| frame.plan.branch_children.get(&key))
                 .copied().unwrap_or(IndexedChildPresence::Live);
             retire_indexed_child(context, state, child, presence)?;

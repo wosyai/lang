@@ -78,6 +78,7 @@ pub(crate) struct CallablePointFacts {
     pub(super) indexed_owner_origins: HashSet<super::ReferenceOriginId>,
     pub(super) indexed_owner_borrows: HashMap<super::CfgPointId, IndexedOwnerBorrow>,
     pub(super) indexed_owner_installs: HashMap<super::CfgPointId, IndexedOwnerInstall>,
+    pub(super) indexed_owner_moves: BTreeMap<super::ReferenceBindingId, IndexedOwnerMove>,
     pub(super) definitions: HashMap<(BlockOrdinal, usize, usize), BindingDefinition>,
     // None is the explicit detached/unprepared transfer mode.
     pub(super) scope_exit_bindings: Option<HashMap<super::CfgPointId, ScopeExitBindings>>,
@@ -298,6 +299,16 @@ impl IndexedOwnerRow {
     pub(super) fn known_distinct(&self, other: &Self) -> bool {
         matches!((self, other), (Self::Literal(a), Self::Literal(b)) if a != b)
     }
+}
+
+pub(super) struct IndexedOwnerMove {
+    pub(super) source: super::ReferenceBindingId,
+    pub(super) root: super::ReferenceBindingId,
+    pub(super) bind: super::CfgPointId,
+    pub(super) value: super::CfgPointId,
+    pub(super) moved: super::CfgPointId,
+    pub(super) rhs: OccurrenceOrdinal,
+    pub(super) element: ScalarType,
 }
 
 pub(super) struct IndexedOwnerRelease {

@@ -23344,3 +23344,70 @@ define i64 @wosy_indexed_copy_return(i64 %rows, i64 %count, i64 %index, i64 %sen
         }
     }
 }
+
+#[test]
+fn projected_owner_whole_indexed_array_move_retains_allocation_and_child_slot() {
+    let text = "%%start
+struct Row { u64 marker; u64[] child; }
+u64(bool,bool,u64,u64,u64,u64,u64) run = fn(before,after,count,original_len,left_len,right_len,index) {
+    Row[count] rows;
+    u64[original_len] original;
+    rows[0].child = original;
+    if (before) {
+        u64[left_len] left;
+        rows[0].child = left;
+    };
+    Row[] middle = rows;
+    if (after) {
+        u64[right_len] right;
+        middle[0].child = right;
+    };
+    Row[] final_owner = middle;
+    *(u64[]) view = &final_owner[0].child;
+    (*view)[index]
+};
+run(true,false,3,5,7,9,6);
+%%end";
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let source = SourceIdentity::new("project".into(), "package".into(), "src/projected-indexed-whole-move.w".into(), "r1".into());
+        let prepare = |text: &str| {
+            let parsed = parse_source(source.clone(), text.to_owned(), &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            crate::prepare_scalar_project_with_access(
+                vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+                vec![source.clone()], ScalarPreparationInputs { target_layout: layout },
+                Some(wosy_stdlib_source::CheckedAccessComponent::linked()))
+        };
+        let original_used = text.replace("view = &final_owner[0].child", "view = &rows[0].child; final_owner");
+        let live_across_move = text.replace("    Row[] middle = rows;", "    *(u64[]) prior = &rows[0].child; Row[] middle = rows;")
+            .replace("    (*view)[index]", "    (*view)[index] ^ (*prior)[index]");
+        for invalid in [original_used, live_across_move] {
+            let diagnostics = match prepare(&invalid) {
+                Ok(prepared) => analyze_scalar_build(&prepared).diagnostics().to_vec(),
+                Err(failure) => failure.into_ordered_diagnostics(),
+            };
+            assert!(diagnostics.iter().any(|error| error.code == "B0003"), "{diagnostics:?}");
+        }
+        let prepared = prepare(text).unwrap_or_else(|failure| panic!("{:?}", failure.into_ordered_diagnostics()));
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        let ir = emit_scalar_build_project_llvm(&build).unwrap().to_text();
+        let run = project_function_name(&source, "run");
+        let caller = self_tail_test_body(&ir, "i64", &run);
+        assert_eq!(caller.matches("alloca { ptr, i64 }").count(), 1, "{caller}");
+        assert_eq!(caller.matches("store { ptr, i64 }").count(), 3, "{caller}");
+        assert_eq!(caller.matches("call ptr @__wosy_core_alloc").count(), 4, "{caller}");
+        if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
+            let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+            let adapter = format!(r#"
+define i64 @wosy_indexed_whole_move(i64 %left, i64 %right, i64 %rows, i64 %original, i64 %a, i64 %b, i64 %i) {{
+    %before = icmp ne i64 %left, 0
+    %after = icmp ne i64 %right, 0
+    %value = call i64 @{run}(i1 %before, i1 %after, i64 %rows, i64 %original, i64 %a, i64 %b, i64 %i)
+    ret i64 %value
+}}
+"#);
+            write_projected_owner_qualification(out, target, "indexed-whole-move", &ir, &adapter);
+        }
+    }
+}
