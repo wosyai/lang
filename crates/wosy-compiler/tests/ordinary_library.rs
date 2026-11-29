@@ -4744,7 +4744,25 @@ define i64 @wosy_checked_projected_observe_clean(i64 %count, i64 %index) {{
 
 #[test]
 fn indexed_tree_inline_callable_family_transfers_each_selected_original() {
+    verify_inline_tree_family(false);
+}
+
+#[test]
+fn indexed_tree_inline_families_share_actual_formal_row_identity() {
+    verify_inline_tree_family(true);
+}
+
+fn verify_inline_tree_family(formal_rows: bool) {
     let fixture = include_str!("fixtures/projected-owner-inline-tree.w");
+    let shifted;
+    let fixture = if formal_rows {
+        shifted = fixture.replace("Branch[](u64)", "Branch[](u64,u64)")
+            .replace("fn(count)", "fn(count,row)")
+            .replace("root[0].tips = leaves", "root[row].tips = leaves")
+            .replace("selected(count)", "selected(count,selector)")
+            .replace("incoming[0].tips", "incoming[selector].tips");
+        shifted.as_str()
+    } else { fixture };
     let src = source("projected_indexed_tree_inline_owner", "src/main.w");
     for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         let prepare = |text| prepare_scalar_project_with_access(
@@ -4767,7 +4785,7 @@ fn indexed_tree_inline_callable_family_transfers_each_selected_original() {
         assert_eq!(arms.len(), 2);
         for arm in arms {
             assert_eq!(arm.get_linkage(), inkwell::module::Linkage::Private);
-            assert_eq!(arm.count_params(), 2);
+            assert_eq!(arm.count_params(), if formal_rows { 3 } else { 2 });
             assert!(arm.get_last_param().unwrap().is_pointer_value());
             let ir = arm.print_to_string().to_string();
             assert!(ir.contains("tree_backing") && !ir.contains("@__wosy_core_free("), "{ir}");
@@ -4787,13 +4805,18 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %selection) {{
     ret i64 %value
 }}
 "#);
-            std::fs::write(std::path::Path::new(&path).join(format!("indexed-tree-inline-{layout}.ll")),
+            std::fs::write(std::path::Path::new(&path).join(format!("indexed-tree-inline{}-{layout}.ll", if formal_rows { "-stable" } else { "" })),
                 format!("{llvm}{adapter}")).unwrap();
         }
         let different = fixture.replacen("leaves[1].payload = sibling", "leaves[2].payload = sibling", 1);
-        let wrong = fixture.replace("second = &incoming[0].tips[1].payload", "second = &incoming[0].tips[2].payload");
-        let escape = fixture.replace("    Branch[](u64) selected =", "    slots;
-    Branch[](u64) selected =");
+        let wrong = if formal_rows {
+            fixture.replace("second = &incoming[selector].tips[1].payload", "second = &incoming[0].tips[1].payload")
+        } else {
+            fixture.replace("second = &incoming[0].tips[1].payload", "second = &incoming[0].tips[2].payload")
+        };
+        let declaration = if formal_rows { "    Branch[](u64,u64) selected =" } else { "    Branch[](u64) selected =" };
+        let escape = fixture.replace(declaration, &format!("    slots;
+{declaration}"));
         for invalid in [&different, &wrong, &escape] {
             match prepare(invalid) {
                 Ok(prepared) => {
@@ -4803,6 +4826,65 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %selection) {{
                 }
                 Err(errors) => assert!(errors.diagnostics.iter().any(|d| d.code == "B0003"), "{:?}", errors.diagnostics),
             }
+        }
+    }
+}
+
+#[test]
+fn indexed_tree_mixed_anonymous_and_named_receipts_share_the_exact_formal_handoff() {
+    let fixture = include_str!("fixtures/projected-owner-inline-tree.w");
+    let named = include_str!("fixtures/projected-owner-returned-indexed-tree.w")
+        .split_once("Branch[](u64) _build").unwrap().1.split_once("u64(u64,u64) observe").unwrap().0
+        .replace("[factory;", "[first_factory;");
+    let definitions = format!("Branch[](u64) _build{named}{}", r#"u64(Branch[],Branch[]) _receive = fn(left,right) {
+    *(u64[]) first = &left[0].tips[0].payload;
+    *(u64[]) second = &left[0].tips[1].payload;
+    *(u64[]) third = &right[0].tips[0].payload;
+    *(u64[]) fourth = &right[0].tips[1].payload;
+    (*first)[0] + (*second)[0] + (*third)[0] + (*fourth)[0]
+};
+u64(u64,u64) observe"#);
+    let fixture = fixture.replace("u64(u64,u64) observe", &definitions)
+        .replace(r#"    *(u64[]) first = &incoming[0].tips[0].payload;
+    *(u64[]) second = &incoming[0].tips[1].payload;
+    (*first)[0] + (*second)[0]"#, r#"    Branch[] another = _build(count);
+    _receive(incoming,another)"#);
+    let src = source("projected_indexed_tree_inline_formal", "src/main.w");
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_scalar_project_with_access(
+            vec![(declarations(&src, &fixture), Vec::new())], vec![src.clone()],
+            ScalarPreparationInputs { target_layout },
+            Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+        ).unwrap_or_else(|failure| panic!("{target_layout:?}: {:?}", failure.diagnostics));
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{target_layout:?}: {:?}", build.diagnostics());
+        let llvm = emit_scalar_build_project_llvm(&build)
+            .unwrap_or_else(|error| panic!("{target_layout:?}: {error}")).to_text();
+        let context = Context::create();
+        let memory = MemoryBuffer::create_from_memory_range_copy(llvm.as_bytes(), "mixed indexed tree formal");
+        let module = context.create_module_from_ir(memory).unwrap();
+        module.verify().unwrap();
+        use inkwell::values::AnyValue;
+        let function = module.get_function(&function_with_suffix(&module, "_receive")).unwrap();
+        assert_eq!(function.count_params(), 4);
+        assert_eq!(function.get_linkage(), inkwell::module::Linkage::Internal);
+        let ir = function.print_to_string().to_string();
+        assert_eq!(ir.matches("call void @__wosy_core_free(").count(), 8, "{ir}");
+        let observer_name = function_with_suffix(&module, "observe");
+        let observer = module.get_function(&observer_name).unwrap().print_to_string().to_string();
+        assert!(observer.contains("call ptr %inline_tree_callee") && observer.contains("tree_consumer"), "{observer}");
+        assert!(!observer.contains("@__wosy_core_free(") && !observer.contains("@__wosy_core_alloc("), "{observer}");
+        if let Some(path) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
+            let layout = if target_layout == ScalarTargetLayout::NATIVE64 { "native64" } else { "wasm32" };
+            let llvm = llvm.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
+            let adapter = format!(r#"
+define i64 @wosy_checked_projected_observe(i64 %count, i64 %selection) {{
+    %value = call i64 @{observer_name}(i64 %count, i64 %selection)
+    ret i64 %value
+}}
+"#);
+            std::fs::write(std::path::Path::new(&path).join(format!("indexed-tree-inline-formal-{layout}.ll")),
+                format!("{llvm}{adapter}")).unwrap();
         }
     }
 }

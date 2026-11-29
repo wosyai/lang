@@ -361,19 +361,40 @@ pub(super) struct InlineTreeBody {
     pub(super) table_operations: BTreeSet<usize>,
 }
 
+fn inline_tree_receipt_shape(
+    shape: &control::projected_tree::IndexedTreeShape,
+    owner: &ScalarFunction, table: &ScalarBinding,
+) -> control::projected_tree::IndexedTreeShape {
+    let mut shape = shape.clone();
+    let authored = std::mem::take(&mut shape.formal_rows);
+    for node in &mut shape.nodes {
+        let control::IndexedOwnerRow::Stable(binding) = &node.row else { continue; };
+        let Some(&formal) = authored.get(binding) else { continue; };
+        let mut normalized = binding.clone();
+        normalized.function_span = owner.span;
+        normalized.declaration_span = table.name_span;
+        normalized.block_span = owner.body.span;
+        normalized.kind = ReferenceBindingKind::ProjectedTreeFormalLane { formal, lane: 0 };
+        shape.formal_rows.insert(normalized.clone(), formal);
+        node.row = control::IndexedOwnerRow::Stable(normalized);
+    }
+    shape
+}
+
 pub(super) fn collect_prepared_inline_tree_calls(
     outer: &PreparedScalarProject,
     arms: &BTreeMap<PreparedInlineOwner, PreparedAnonymousCallable>,
 ) -> Result<InlineTreeCalls, Vec<Diagnostic>> {
-    let mut tables = BTreeMap::<(usize, usize), HashMap<ByteSpan, (&control::projected_tree::IndexedTreeShape, usize)>>::new();
+    let mut tables = BTreeMap::<(usize, usize), HashMap<ByteSpan, (control::projected_tree::IndexedTreeShape, usize)>>::new();
     for (owner, arm) in arms {
         let Some(shape) = arm.indexed_tree_shape() else { continue; };
         let row = &outer.project().modules[owner.module];
         let missing = || vec![arm_diagnostic(&row.source, arm.function().span, "missing exact indexed tree table binding")];
         let Some(ScalarItem::Function(function)) = row.items.get(owner.item) else { return Err(missing()); };
         let Some(ScalarBlockItem::LocalBinding(binding)) = function.body.items.get(owner.binding) else { return Err(missing()); };
+        let shape = inline_tree_receipt_shape(shape, function, binding);
         let shapes = tables.entry((owner.module, owner.item)).or_default();
-        let existing = shapes.entry(binding.name_span).or_insert((shape, 0));
+        let existing = shapes.entry(binding.name_span).or_insert_with(|| (shape.clone(), 0));
         let ScalarType::Array { length, .. } = &binding.declared_type else { return Err(missing()); };
         if u64::try_from(owner.rank).ok().is_none_or(|rank| rank >= *length)
             || shape != existing.0 || owner.rank != existing.1
