@@ -4,6 +4,9 @@ use rowan::{GreenNodeBuilder, Language, SyntaxNode, SyntaxToken};
 use serde::ser::{SerializeSeq, SerializeStruct};
 use serde::{Deserialize, Serialize, Serializer};
 
+mod main_flow;
+pub use main_flow::{main_flow_semantic_shape, verify_main_flow_source, MAIN_FLOW_SOURCE_CONTRACT};
+
 #[derive(pest_derive::Parser)]
 #[grammar = "grammar.pest"]
 struct WosyParser;

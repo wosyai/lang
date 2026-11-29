@@ -1,0 +1,341 @@
+//! Locally embedded typed Check coordination. This module neither starts
+//! an external executable nor exposes a protocol command or effect writer.
+use super::{
+    base_declarations::Flights, storage_worker::{QueryCancellation, QueryPhases, QueryWorker},
+    MainFlowInputPreparation, MainFlowInputRefusal, MainFlowSourceInput, Result, SourceStorageWorker,
+};
+use std::{collections::HashMap, sync::{Arc, Mutex}};
+use wosy_protocol::NodeId;
+
+/// The trusted in-process embedding supplies identities of its exact checker
+/// image, semantic policy, and owned result schema. These must describe the
+/// immutable evaluator captured by the coordinator, not a client declaration.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct MainFlowSemanticEpoch {
+    pub checker_image: NodeId,
+    pub semantic_policy: NodeId,
+    pub result_schema: NodeId,
+}
+
+pub enum MainFlowEvaluation<T> {
+    /// The checker has discharged the query. This may hold negative
+    /// diagnostics just as it may hold a successful result.
+    Complete(T),
+    /// Evidence and resumable state, not a completed verdict.
+    Partial(T),
+    /// Reported evidence without a verdict or a continuation. Never memoized.
+    Unsupported(T),
+    /// This embedding cannot evaluate the selected semantic input.
+    Unavailable,
+}
+
+/// Implemented by a trusted compiler embedding, not by the client or the
+/// transport. It owns the semantic parser, exact authority check and owned
+/// diagnostic/witness layout. No result values are converted by the daemon.
+pub trait EmbeddedMainFlowChecker: Send + Sync + 'static {
+    type Report: Send + Sync + 'static;
+
+    /// A cheap, nonblocking and non-reentrant observation from this compiler
+    /// instance. An embedding must never advertise an old identity for changed semantics or an old
+    /// result schema for a new report. If the instance retires its epoch,
+    /// an existing coordinator stops rather than updating its cache key.
+    fn semantic_epoch(&self) -> MainFlowSemanticEpoch;
+
+    /// Opt in to verified local graphs. This capability is fixed for the
+    /// lifetime of the coordinator, like the embedded semantic epoch.
+    fn accepts_local_graphs(&self) -> bool { false }
+
+    fn evaluate(
+        &self, input: &MainFlowSourceInput, previous: Option<&Self::Report>,
+    ) -> Result<MainFlowEvaluation<Self::Report>>;
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MainFlowCheckOrigin {
+    Derived,
+    Resumed,
+    Reused,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MainFlowCheckCompletion {
+    Complete,
+    Partial,
+    Unsupported,
+}
+
+pub enum MainFlowCheck<T> {
+    Evaluated(RootedMainFlowCheck<T>),
+    /// Authored explanatory evidence, neither a verdict nor resumable progress.
+    Unsupported(RootedMainFlowCheck<T>),
+    Unavailable,
+    Refused(MainFlowInputRefusal),
+}
+
+/// A result rooted in immutable inputs. A client-side generation must
+/// still be observed immediately before delivery. No file intent has run.
+pub struct RootedMainFlowCheck<T> {
+    input: NodeId,
+    root: NodeId,
+    epoch: MainFlowSemanticEpoch,
+    origin: MainFlowCheckOrigin,
+    completion: MainFlowCheckCompletion,
+    report: Arc<T>,
+}
+
+impl<T> RootedMainFlowCheck<T> {
+    pub fn input(&self) -> NodeId { self.input }
+    pub fn root(&self) -> NodeId { self.root }
+    pub fn epoch(&self) -> MainFlowSemanticEpoch { self.epoch }
+    pub fn origin(&self) -> MainFlowCheckOrigin { self.origin }
+    pub fn completion(&self) -> MainFlowCheckCompletion { self.completion }
+    pub fn report(&self) -> &T { &self.report }
+}
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+struct QueryIdentity {
+    input: NodeId,
+    epoch: MainFlowSemanticEpoch,
+}
+
+struct Saved<T> {
+    completion: MainFlowCheckCompletion,
+    report: Arc<T>,
+}
+
+struct Registry<T> {
+    retired: bool,
+    saved: HashMap<QueryIdentity, Saved<T>>,
+}
+
+enum Lookup<T> {
+    Deliver(RootedMainFlowCheck<T>),
+    Evaluate(Option<Arc<T>>),
+}
+
+/// One real storage coordinator and one immutable trusted checker instance.
+/// Results are retained in memory per exact input/epoch for the lifetime of
+/// this embedding, not advertised as persistent Check roots. A new epoch
+/// must construct a new coordinator, including when only the result ABI changes.
+pub struct MainFlowCheckCoordinator<C: EmbeddedMainFlowChecker> {
+    storage: Arc<SourceStorageWorker>,
+    checker: C,
+    epoch: MainFlowSemanticEpoch,
+    local_graphs: bool,
+    flights: Flights<QueryIdentity>,
+    registry: Mutex<Registry<C::Report>>,
+}
+
+impl<C: EmbeddedMainFlowChecker> MainFlowCheckCoordinator<C> {
+    /// Not a mechanism for discovering or certifying a checker. A caller
+    /// unable to supply a trusted compatible embedding must leave Check off.
+    #[doc(hidden)]
+    pub fn new(storage: Arc<SourceStorageWorker>, checker: C) -> Self {
+        let epoch = checker.semantic_epoch();
+        let local_graphs = checker.accepts_local_graphs();
+        Self { storage, checker, epoch, local_graphs, flights: Flights::default(),
+            registry: Mutex::new(Registry { retired: false, saved: HashMap::new() }) }
+    }
+
+    pub fn epoch(&self) -> MainFlowSemanticEpoch { self.epoch }
+
+    // When both guards are needed, the per-input flight precedes this
+    // registry. No code under the registry lock takes a flight, enters storage, waits
+    // for a task, or evaluates a checker. The one checker callback here
+    // is the cheap, non-reentrant semantic identity observation.
+    // Cache lookup/commit and its resulting direct-delivery decision are
+    // linearized against retirement under this same mutex.
+    fn with_current<R>(
+        &self, epoch: MainFlowSemanticEpoch,
+        apply: impl FnOnce(&mut HashMap<QueryIdentity, Saved<C::Report>>) -> R,
+    ) -> Option<R> {
+        if epoch != self.epoch { return None; }
+        let mut registry = self.registry.lock().expect("MainFlow Check result registry");
+        if registry.retired { return None; }
+        if self.checker.semantic_epoch() != epoch {
+            registry.retired = true;
+            let old = std::mem::take(&mut registry.saved);
+            drop(registry);
+            drop(old);
+            return None;
+        }
+        Some(apply(&mut registry.saved))
+    }
+
+    /// A retired embedding cannot newly deliver even an already-rooted report.
+    #[doc(hidden)]
+    pub fn accepts_epoch(&self, epoch: MainFlowSemanticEpoch) -> bool {
+        self.with_current(epoch, |_| ()).is_some()
+    }
+
+    /// Prepare from the same storage worker that will own the Check query.
+    /// The client supplies only a previously acknowledged selection; this
+    /// operation does not acknowledge a generation or install a backend.
+    pub async fn prepare_input(
+        &self, selection: wosy_protocol::BuildSourceSelection, profile: String,
+        prior: Option<Arc<MainFlowSourceInput>>, deadline: std::time::Instant,
+    ) -> Result<MainFlowInputPreparation> {
+        let slot = self.storage.try_slot()?;
+        let local_graphs = self.local_graphs;
+        let (_observer, cancellation) = QueryCancellation::observe_before(Some(deadline));
+        self.storage.spawn_reserved_query(slot, Some(cancellation), move |worker| async move {
+            worker.phase(None, move |store| {
+                store.prepare_main_flow_source(&selection, &profile, prior.as_ref(), local_graphs)
+            }).await
+        }).await?
+    }
+
+    #[doc(hidden)]
+    pub async fn check(
+        self: &Arc<Self>, input: Arc<MainFlowSourceInput>, deadline: std::time::Instant,
+    ) -> Result<MainFlowCheck<C::Report>> {
+        if !self.accepts_epoch(self.epoch()) { return Ok(MainFlowCheck::Unavailable); }
+        let own = Arc::clone(self);
+        let slot = self.storage.try_slot()?;
+        let (_observer, cancellation) = QueryCancellation::observe_before(Some(deadline));
+        self.storage.spawn_reserved_query(slot, Some(cancellation), move |worker| async move {
+            own.check_rooted(worker, input).await
+        }).await?
+    }
+
+    async fn check_rooted(self: Arc<Self>, worker: QueryWorker, input: Arc<MainFlowSourceInput>) -> Result<MainFlowCheck<C::Report>> {
+        let root = input.selection().root;
+        let basis = Arc::clone(&input);
+        let local_graphs = self.local_graphs;
+        // Take the actual source retention guard before observing the index;
+        // the previously prepared packet itself cannot establish store ownership.
+        let source = worker.phase(None, move |store| {
+            let Some((tx, read)) = store.begin_source_read(root)? else {
+                return Ok(Err(MainFlowInputRefusal::SourceUnavailable));
+            };
+            drop(tx);
+            match store.prepare_main_flow_source(basis.selection(), basis.profile(), Some(&basis), local_graphs)? {
+                MainFlowInputPreparation::Ready(current) if Arc::ptr_eq(&basis, &current) => Ok(Ok(read)),
+                MainFlowInputPreparation::Ready(_) => Ok(Err(MainFlowInputRefusal::UnverifiedGrammar)),
+                MainFlowInputPreparation::Refused(reason) => Ok(Err(reason)),
+            }
+        }).await?;
+        let source = match source {
+            Ok(source) => source,
+            Err(reason) => return Ok(MainFlowCheck::Refused(reason)),
+        };
+        let phases = QueryPhases::new(&worker.store, Some(&worker), Some(&source));
+        let key = QueryIdentity { input: input.identity(), epoch: self.epoch() };
+        let gate = self.flights.acquire(key);
+        let _guard = phases.lock(&gate).await?;
+        phases.check_active()?;
+        let rooted = |origin, completion, report| RootedMainFlowCheck {
+            input: key.input, root, epoch: key.epoch, origin, completion, report,
+        };
+        let lookup = self.with_current(key.epoch, |saved| match saved.get(&key) {
+            Some(Saved { completion: MainFlowCheckCompletion::Complete, report }) =>
+                Lookup::Deliver(rooted(MainFlowCheckOrigin::Reused, MainFlowCheckCompletion::Complete, Arc::clone(report))),
+            Some(prior) => Lookup::Evaluate(Some(Arc::clone(&prior.report))),
+            None => Lookup::Evaluate(None),
+        });
+        let previous = match lookup {
+            Some(Lookup::Deliver(result)) => return Ok(MainFlowCheck::Evaluated(result)),
+            Some(Lookup::Evaluate(previous)) => previous,
+            None => return Ok(MainFlowCheck::Unavailable),
+        };
+        let origin = if previous.is_some() { MainFlowCheckOrigin::Resumed } else { MainFlowCheckOrigin::Derived };
+        let owner = Arc::clone(&self);
+        let evaluated = phases.run(move |_| {
+            if !owner.accepts_epoch(key.epoch) { return Ok(MainFlowEvaluation::Unavailable); }
+            owner.checker.evaluate(&input, previous.as_deref())
+        }).await?;
+        let (completion, report) = match evaluated {
+            MainFlowEvaluation::Complete(report) => (MainFlowCheckCompletion::Complete, report),
+            MainFlowEvaluation::Partial(report) => (MainFlowCheckCompletion::Partial, report),
+            MainFlowEvaluation::Unsupported(report) => {
+                let report = Arc::new(report);
+                return Ok(match self.with_current(key.epoch, |_| rooted(
+                    origin, MainFlowCheckCompletion::Unsupported, report,
+                )) {
+                    Some(result) => MainFlowCheck::Unsupported(result),
+                    None => MainFlowCheck::Unavailable,
+                });
+            }
+            // Keep any earlier partial facts so a later compatible request
+            // can resume them; never return them as a new complete result.
+            MainFlowEvaluation::Unavailable => {
+                self.accepts_epoch(key.epoch);
+                return Ok(MainFlowCheck::Unavailable);
+            }
+        };
+        let report = Arc::new(report);
+        let committed = self.with_current(key.epoch, |saved| {
+            let previous = saved.insert(key, Saved { completion, report: Arc::clone(&report) });
+            (rooted(origin, completion, report), previous)
+        });
+        // In particular, replacement of a partial report need not drop
+        // its arbitrarily large owned evidence while the registry is locked.
+        match committed {
+            Some((result, old)) => { drop(old); Ok(MainFlowCheck::Evaluated(result)) }
+            None => Ok(MainFlowCheck::Unavailable),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        num::NonZeroUsize,
+        sync::{atomic::{AtomicU8, Ordering}, mpsc},
+        time::{Duration, SystemTime, UNIX_EPOCH},
+    };
+
+    struct TestEpoch(Arc<AtomicU8>);
+    impl EmbeddedMainFlowChecker for TestEpoch {
+        type Report = Vec<u64>;
+        fn semantic_epoch(&self) -> MainFlowSemanticEpoch {
+            MainFlowSemanticEpoch {
+                checker_image: NodeId([1; 32]),
+                semantic_policy: NodeId([self.0.load(Ordering::SeqCst); 32]),
+                result_schema: NodeId([3; 32]),
+            }
+        }
+        fn evaluate(&self, _: &MainFlowSourceInput, _: Option<&Vec<u64>>) -> Result<MainFlowEvaluation<Vec<u64>>> {
+            unreachable!("this control begins after evidence computation")
+        }
+    }
+
+    #[test]
+    fn admission_decision_and_registry_commit_exclude_retirement_between_them() {
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("wosy-main-flow-admission-{}-{stamp}", std::process::id()));
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        runtime.block_on(async {
+            let store = Arc::new(crate::SourceStore::open(&path, 8 << 20).unwrap());
+            let one = NonZeroUsize::MIN;
+            let storage = SourceStorageWorker::new(Arc::clone(&store), runtime.handle().clone(), one, one, one).unwrap();
+            let revision = Arc::new(AtomicU8::new(2));
+            let owner = Arc::new(MainFlowCheckCoordinator::new(Arc::new(storage), TestEpoch(Arc::clone(&revision))));
+            let epoch = owner.epoch();
+            let key = QueryIdentity { input: NodeId([4; 32]), epoch };
+            let (entered, in_registry) = mpsc::channel();
+            let (resume, held) = mpsc::channel();
+            let flight = Arc::clone(&owner);
+            let active = std::thread::spawn(move || flight.with_current(epoch, |saved| {
+                entered.send(()).unwrap();
+                held.recv().unwrap();
+                saved.insert(key, Saved { completion: MainFlowCheckCompletion::Complete, report: Arc::new(vec![37]) });
+            }));
+            in_registry.recv_timeout(Duration::from_secs(5)).unwrap();
+            revision.store(5, Ordering::SeqCst);
+            // Retirement on any other key cannot pass between this flight's
+            // successful observation and its cache/delivery decision.
+            assert!(matches!(owner.registry.try_lock(), Err(std::sync::TryLockError::WouldBlock)));
+            resume.send(()).unwrap();
+            assert_eq!(active.join().unwrap(), Some(()));
+            assert!(!owner.accepts_epoch(epoch));
+            assert!(owner.registry.lock().unwrap().saved.is_empty());
+            revision.store(2, Ordering::SeqCst);
+            assert!(owner.with_current(epoch, |_| ()).is_none());
+            drop(owner);
+            Arc::try_unwrap(store).ok().unwrap().close().await.unwrap();
+        });
+        std::fs::remove_dir_all(path).unwrap();
+    }
+}

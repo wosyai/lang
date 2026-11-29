@@ -25,7 +25,7 @@ use wosy_protocol::{
 use wosy_syntax::SourceIdentity;
 #[path = "main_flow_input.rs"]
 mod main_flow_input;
-pub use main_flow_input::{SelectedMainFlowInput, SelectedMainFlowPreparation};
+pub use main_flow_input::{CurrentMainFlowCheck, LocalNativeMainFlow, SelectedMainFlowCheck, SelectedMainFlowInput, SelectedMainFlowPreparation};
 
 pub enum ProjectDiagnosticExchange {
     StaleSelection,

@@ -1,10 +1,19 @@
-use std::{fs, path::{Path, PathBuf}, time::{Duration, SystemTime, UNIX_EPOCH}};
+use std::{
+    fs, num::NonZeroUsize, path::{Path, PathBuf},
+    sync::{Arc, atomic::{AtomicUsize, Ordering}}, time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use tokio::time::Instant;
 use wosy_cli::{
     source_recovery::ClientSourceLimits,
-    source_state::{ReplaySource, SelectedMainFlowInput, SelectedMainFlowPreparation, SqliteSourceState},
+    source_state::{ReplaySource, SelectedMainFlowCheck, SelectedMainFlowInput, SelectedMainFlowPreparation, SqliteSourceState},
 };
-use wosy_daemon::{MainFlowInputPreparation, MainFlowInputRefusal, SourceStore};
+use wosy_daemon::{
+    EmbeddedMainFlowChecker, MainFlowCheckCompletion, MainFlowCheckCoordinator, MainFlowCheckOrigin,
+    MainFlowEvaluation, MainFlowInputPreparation, MainFlowInputRefusal, MainFlowSemanticEpoch,
+    MainFlowSourceInput, SourceStorageWorker, SourceStore,
+};
+use wosy_protocol::NodeId;
+type CheckError = Box<dyn std::error::Error + Send + Sync>;
 
 const INPUT: &str = "%%start\n# WHY: café ☕\ncore.require(true, { .stdout = \"\"; .stderr = \"\"; .code = 0; .files = []; });\ncore.require(false, { .stdout = \"first\"; .stderr = \"\"; .code = 19; .files = []; });\n%%end\n";
 const MANIFEST: &str = r#"
@@ -155,4 +164,829 @@ fn source_handoff_binds_exact_authored_project_profile_and_delivery_generation()
         assert!(!root.join(".wosy/artifacts").exists());
         store.close().await.unwrap();
     });
+}
+
+fn epoch(seed: u8) -> MainFlowSemanticEpoch {
+    MainFlowSemanticEpoch { checker_image: NodeId([1; 32]), semantic_policy: NodeId([seed; 32]), result_schema: NodeId([5; 32]) }
+}
+fn storage(store: &Arc<SourceStore>) -> Arc<SourceStorageWorker> {
+    let n = NonZeroUsize::new(4).unwrap();
+    Arc::new(SourceStorageWorker::new(Arc::clone(store), tokio::runtime::Handle::current(), n, n, n).unwrap())
+}
+
+/// This is a scheduling control, not a substitute for the independent
+/// semantic evaluator exercised by the ignored exact-source gate below.
+struct SchedulerControl {
+    calls: Arc<AtomicUsize>,
+    current_epoch: Arc<AtomicUsize>,
+    first_is_partial: bool,
+    retire_during_evaluation: bool,
+    edit: Option<PathBuf>,
+}
+#[derive(Debug, Eq, PartialEq)]
+struct ControlReport {
+    diagnostics: Vec<&'static str>,
+    witness: Vec<(i64, i64)>,
+}
+impl EmbeddedMainFlowChecker for SchedulerControl {
+    type Report = ControlReport;
+    fn semantic_epoch(&self) -> MainFlowSemanticEpoch { epoch(self.current_epoch.load(Ordering::SeqCst) as u8) }
+    fn evaluate(
+        &self, _input: &MainFlowSourceInput, previous: Option<&ControlReport>,
+    ) -> Result<MainFlowEvaluation<ControlReport>, CheckError> {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.retire_during_evaluation { self.current_epoch.fetch_add(1, Ordering::SeqCst); }
+        if let Some(path) = &self.edit { fs::write(path, INPUT.replace("require(false", "require(true "))?; }
+        let first = ControlReport { diagnostics: vec!["first"], witness: vec![(3, 3)] };
+        Ok(match (self.first_is_partial, n) {
+            (true, 0) => { assert!(previous.is_none()); MainFlowEvaluation::Partial(first) }
+            (true, 1) => { assert_eq!(previous, Some(&first)); MainFlowEvaluation::Unavailable }
+            (true, 2) => {
+                assert_eq!(previous, Some(&first));
+                MainFlowEvaluation::Complete(ControlReport {
+                    diagnostics: vec!["first", "second"], witness: vec![(3, 3), (7, 8)],
+                })
+            }
+            _ => MainFlowEvaluation::Complete(first),
+        })
+    }
+}
+
+#[test]
+fn typed_dispatch_resumes_partial_queries_under_exact_epoch_and_revalidates_delivery() {
+    let scratch = project();
+    let root = &scratch.0;
+    let mut client = client(root);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    rt.block_on(async {
+        let store = Arc::new(SourceStore::open(&root.join("store"), 8 << 20).unwrap());
+        let worker = storage(&store);
+        select(&mut client, &store).await;
+        let a = ready(prepare(&mut client, &store, "dev", None));
+        assert!(matches!(a.check::<SchedulerControl>(&mut client, None, deadline(), 1 << 20).await.unwrap(),
+            SelectedMainFlowCheck::Unavailable));
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let initial_epoch = Arc::new(AtomicUsize::new(2));
+        let first = Arc::new(MainFlowCheckCoordinator::new(Arc::clone(&worker), SchedulerControl {
+            calls: Arc::clone(&calls), current_epoch: Arc::clone(&initial_epoch),
+            first_is_partial: true, retire_during_evaluation: false, edit: None,
+        }));
+        let SelectedMainFlowCheck::Evaluated(partial) = a.check(&mut client, Some(&first), deadline(), 1 << 20).await.unwrap()
+            else { panic!("expected partial evidence"); };
+        assert_eq!(partial.checked().origin(), MainFlowCheckOrigin::Derived);
+        assert_eq!(partial.checked().completion(), MainFlowCheckCompletion::Partial);
+        assert_eq!(partial.checked().report().diagnostics, ["first"]);
+        assert!(matches!(a.check(&mut client, Some(&first), deadline(), 1 << 20).await.unwrap(),
+            SelectedMainFlowCheck::Unavailable));
+        let SelectedMainFlowCheck::Evaluated(complete) = a.check(&mut client, Some(&first), deadline(), 1 << 20).await.unwrap()
+            else { panic!("expected resumed terminal record"); };
+        assert_eq!(complete.checked().origin(), MainFlowCheckOrigin::Resumed);
+        assert_eq!(complete.checked().completion(), MainFlowCheckCompletion::Complete);
+        assert_eq!(complete.checked().report().diagnostics, ["first", "second"]);
+        assert_eq!(complete.checked().report().witness, [(3, 3), (7, 8)]);
+        let SelectedMainFlowCheck::Evaluated(warm) = a.check(&mut client, Some(&first), deadline(), 1 << 20).await.unwrap()
+            else { panic!("expected warm unchanged record"); };
+        assert_eq!(warm.checked().origin(), MainFlowCheckOrigin::Reused);
+        assert!(std::ptr::eq(warm.checked().report(), complete.checked().report()));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        initial_epoch.store(3, Ordering::SeqCst);
+        assert!(matches!(a.check(&mut client, Some(&first), deadline(), 1 << 20).await.unwrap(),
+            SelectedMainFlowCheck::Unavailable));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        initial_epoch.store(2, Ordering::SeqCst);
+        assert!(matches!(a.check(&mut client, Some(&first), deadline(), 1 << 20).await.unwrap(),
+            SelectedMainFlowCheck::Unavailable));
+
+        let epoch_calls = Arc::new(AtomicUsize::new(0));
+        let next = Arc::new(MainFlowCheckCoordinator::new(Arc::clone(&worker), SchedulerControl {
+            calls: Arc::clone(&epoch_calls), current_epoch: Arc::new(AtomicUsize::new(3)),
+            first_is_partial: false, retire_during_evaluation: false, edit: None,
+        }));
+        let SelectedMainFlowCheck::Evaluated(new_epoch) = a.check(&mut client, Some(&next), deadline(), 1 << 20).await.unwrap()
+            else { panic!("expected new semantic epoch to derive"); };
+        assert_eq!(new_epoch.checked().origin(), MainFlowCheckOrigin::Derived);
+        assert_eq!(new_epoch.checked().epoch(), epoch(3));
+        assert_eq!(epoch_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(new_epoch.source().generation(), a.source().generation());
+        let mut other_client = SqliteSourceState::open(root, ClientSourceLimits { nodes: 25_000, encoded_bytes: 16 << 20 }).unwrap();
+        let other = ready(prepare(&mut other_client, &store, "wasm", None));
+        let parallel = ready(prepare(&mut client, &store, "wasm", None));
+        let (left, right) = tokio::join!(
+            other.check(&mut other_client, Some(&next), deadline(), 1 << 20),
+            parallel.check(&mut client, Some(&next), deadline(), 1 << 20),
+        );
+        let (SelectedMainFlowCheck::Evaluated(left), SelectedMainFlowCheck::Evaluated(right)) =
+            (left.unwrap(), right.unwrap()) else { panic!("expected both equal-root observers"); };
+        assert!(matches!((left.checked().origin(), right.checked().origin()),
+            (MainFlowCheckOrigin::Derived, MainFlowCheckOrigin::Reused) | (MainFlowCheckOrigin::Reused, MainFlowCheckOrigin::Derived)));
+        assert!(std::ptr::eq(left.checked().report(), right.checked().report()));
+        assert_eq!(epoch_calls.load(Ordering::SeqCst), 2);
+
+
+        let missing_root = Arc::new(SourceStore::open(&root.join("another-store"), 8 << 20).unwrap());
+        let not_called = Arc::new(AtomicUsize::new(0));
+        let foreign = Arc::new(MainFlowCheckCoordinator::new(storage(&missing_root), SchedulerControl {
+            calls: Arc::clone(&not_called), current_epoch: Arc::new(AtomicUsize::new(3)),
+            first_is_partial: false, retire_during_evaluation: false, edit: None,
+        }));
+        assert!(matches!(a.check(&mut client, Some(&foreign), deadline(), 1 << 20).await.unwrap(),
+            SelectedMainFlowCheck::Refused(MainFlowInputRefusal::SourceUnavailable)));
+        assert_eq!(not_called.load(Ordering::SeqCst), 0);
+        drop(foreign);
+        Arc::try_unwrap(missing_root).ok().unwrap().close().await.unwrap();
+
+        let retirement_calls = Arc::new(AtomicUsize::new(0));
+        let retiring = Arc::new(MainFlowCheckCoordinator::new(Arc::clone(&worker), SchedulerControl {
+            calls: Arc::clone(&retirement_calls), current_epoch: Arc::new(AtomicUsize::new(3)),
+            first_is_partial: false, retire_during_evaluation: true, edit: None,
+        }));
+        for _ in 0..2 {
+            assert!(matches!(a.check(&mut client, Some(&retiring), deadline(), 1 << 20).await.unwrap(),
+                SelectedMainFlowCheck::Unavailable));
+        }
+        assert_eq!(retirement_calls.load(Ordering::SeqCst), 1);
+        drop(retiring);
+
+        let changing = Arc::new(MainFlowCheckCoordinator::new(Arc::clone(&worker), SchedulerControl {
+            calls: Arc::new(AtomicUsize::new(0)), current_epoch: Arc::new(AtomicUsize::new(2)),
+            first_is_partial: false, retire_during_evaluation: false, edit: Some(root.join("main.w")),
+        }));
+        assert!(matches!(a.check(&mut client, Some(&changing), deadline(), 1 << 20).await.unwrap(),
+            SelectedMainFlowCheck::WorkspaceChanged));
+        drop(changing);
+        drop(first);
+        drop(next);
+        drop(worker);
+        Arc::try_unwrap(store).ok().unwrap().close().await.unwrap();
+    });
+}
+
+struct ParkComputedReport {
+    semantic_revision: Arc<AtomicUsize>,
+    evaluations: Arc<AtomicUsize>,
+    computed: Arc<tokio::sync::Notify>,
+    resume: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl EmbeddedMainFlowChecker for ParkComputedReport {
+    type Report = ControlReport;
+    fn semantic_epoch(&self) -> MainFlowSemanticEpoch {
+        epoch(self.semantic_revision.load(Ordering::SeqCst) as u8)
+    }
+
+    fn evaluate(&self, input: &MainFlowSourceInput, previous: Option<&ControlReport>)
+        -> Result<MainFlowEvaluation<ControlReport>, CheckError>
+    {
+        assert!(previous.is_none());
+        self.evaluations.fetch_add(1, Ordering::SeqCst);
+        let report = MainFlowEvaluation::Complete(ControlReport {
+            diagnostics: vec!["first", "second"],
+            witness: vec![(3, 3), (7, 8)],
+        });
+        if input.profile() == "dev" {
+            // All owned evidence is already computed. Stop this flight
+            // until a different key retires the embedding; no evaluation
+            // takes place after this barrier.
+            self.computed.notify_one();
+            self.resume.lock().unwrap().recv()?;
+        }
+        Ok(report)
+    }
+}
+
+#[test]
+fn retired_epoch_cannot_deliver_a_computed_report_or_a_previously_warm_other_key() {
+    use std::{future::{Future, poll_fn}, task::Poll};
+
+    let scratch = project();
+    let root = &scratch.0;
+    let mut client = client(root);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    rt.block_on(async {
+        let store = Arc::new(SourceStore::open(&root.join("store"), 8 << 20).unwrap());
+        select(&mut client, &store).await;
+        let owner = ready(prepare(&mut client, &store, "dev", None));
+        let selected = owner.source().selection();
+        let prepare_direct = |profile| {
+            let MainFlowInputPreparation::Ready(input) =
+                store.prepare_common_main_flow_source(selected, profile, None).unwrap()
+                else { panic!("expected rooted input"); };
+            input
+        };
+        let a = prepare_direct("dev");
+        let b = prepare_direct("wasm");
+        assert_ne!(a.identity(), b.identity());
+
+        let revision = Arc::new(AtomicUsize::new(2));
+        let evaluations = Arc::new(AtomicUsize::new(0));
+        let computed = Arc::new(tokio::sync::Notify::new());
+        let (resume, wait) = std::sync::mpsc::channel();
+        let coordinator = Arc::new(MainFlowCheckCoordinator::new(storage(&store), ParkComputedReport {
+            semantic_revision: Arc::clone(&revision), evaluations: Arc::clone(&evaluations),
+            computed: Arc::clone(&computed), resume: std::sync::Mutex::new(wait),
+        }));
+        {
+            let rooted = coordinator.check(Arc::clone(&b), deadline().into_std()).await.unwrap();
+            let wosy_daemon::MainFlowCheck::Evaluated(rooted) = rooted else { panic!("expected initial different key"); };
+            assert_eq!(rooted.origin(), MainFlowCheckOrigin::Derived);
+        }
+
+        let first_owner = Arc::clone(&coordinator);
+        let first = Arc::clone(&a);
+        let active = tokio::spawn(async move { first_owner.check(first, deadline().into_std()).await });
+        tokio::time::timeout(Duration::from_secs(5), computed.notified()).await.unwrap();
+
+        let same = coordinator.check(Arc::clone(&a), deadline().into_std());
+        tokio::pin!(same);
+        poll_fn(|cx| {
+            assert!(same.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        }).await;
+        assert_eq!(evaluations.load(Ordering::SeqCst), 2);
+
+        revision.store(3, Ordering::SeqCst);
+        assert!(matches!(coordinator.check(Arc::clone(&b), deadline().into_std()).await.unwrap(),
+            wosy_daemon::MainFlowCheck::Unavailable));
+        // Restoring the old label does not restore the retired binding.
+        revision.store(2, Ordering::SeqCst);
+        resume.send(()).unwrap();
+        assert!(matches!(active.await.unwrap().unwrap(), wosy_daemon::MainFlowCheck::Unavailable));
+        assert!(matches!(same.await.unwrap(), wosy_daemon::MainFlowCheck::Unavailable));
+        for input in [a, b] {
+            assert!(matches!(coordinator.check(input, deadline().into_std()).await.unwrap(),
+                wosy_daemon::MainFlowCheck::Unavailable));
+        }
+        assert_eq!(evaluations.load(Ordering::SeqCst), 2);
+    });
+}
+
+#[cfg(unix)]
+mod typed_consumer_conformance {
+    use super::*;
+    use serde_json::{json, Value};
+    use std::{io::Write, process::{Command, Stdio}};
+
+    fn test_input(owner: &SelectedMainFlowInput) -> Value {
+        let provenance = owner.source();
+        let input = owner.input();
+        request_for(input, json!({ "root": provenance.selection().root.hex(),
+            "source_epoch": provenance.generation(), "prepared": input.identity().hex(), "profile": input.profile() }))
+    }
+
+    fn request_for(input: &MainFlowSourceInput, request: Value) -> Value {
+        json!({
+            "request": request, "source": input.source(), "text": input.text(), "categories": input.categories(),
+            "shape": input.shape().hex(), "profile": input.profile(), "width": input.layout().pointer_size,
+            "alignment": input.layout().pointer_alignment,
+        })
+    }
+
+    // This is a private fixture, not production checker discovery, wire
+    // authority, or reusable outputs. The caller supplies the exact built
+    // test binary; no inherited standard input or shell interprets requests.
+    fn observed_probe(probe: Option<&Path>, project: &Path, request: &Value) -> Option<Value> {
+        let probe = probe?;
+        assert!(probe.is_absolute() && probe.is_file());
+        let mut child = Command::new(probe).arg("--readiness").current_dir(project)
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(&serde_json::to_vec(request).unwrap()).unwrap();
+        drop(stdin);
+        let result = child.wait_with_output().unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        assert!(result.stderr.is_empty());
+        let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(report["request"], request["request"]);
+        Some(report)
+    }
+
+    fn current_body<'a>(owner: &SelectedMainFlowInput, client: &mut SqliteSourceState, report: &'a Value)
+        -> Option<&'a Value>
+    {
+        let expected = test_input(owner);
+        if report["request"] != expected["request"] || !owner.is_current_live(client, deadline(), 1 << 20).unwrap() {
+            return None;
+        }
+        let body = &report["body"];
+        if body["state"] != "complete" || !body["active"].is_boolean() { return None; }
+        let text = owner.input().text();
+        let range = |value: &Value| serde_json::from_value::<wosy_syntax::ByteSpan>(value.clone())
+            .ok().is_some_and(|span| text.get(span.start as usize..span.end as usize).is_some());
+        for d in body["directives"].as_array()? {
+            if d["source"] != expected["source"] || !range(&d["directive"]) || !range(&d["condition"])
+                || !d["output_spans"].as_array().is_some_and(|spans| spans.len() == 4 && spans.iter().all(range)) {
+                return None;
+            }
+            if d["files"].as_array()?.iter().any(|f| !range(&f["path_span"]) || !range(&f["text_span"])) {
+                return None;
+            }
+            let axes = d["witness"]["axes"].as_array()?.len();
+            if d["witness"]["rows"].as_array()?.iter().any(|row|
+                !row["intervals"].as_array().is_some_and(|cols| cols.len() == axes)) {
+                return None;
+            }
+        }
+        Some(body)
+    }
+
+    struct FixtureChecker {
+        binary: PathBuf,
+        project: PathBuf,
+        calls: Arc<AtomicUsize>,
+        epoch: MainFlowSemanticEpoch,
+    }
+
+    impl EmbeddedMainFlowChecker for FixtureChecker {
+        type Report = Value;
+        fn semantic_epoch(&self) -> MainFlowSemanticEpoch { self.epoch }
+
+        fn evaluate(
+            &self, input: &MainFlowSourceInput, previous: Option<&Value>,
+        ) -> Result<MainFlowEvaluation<Value>, CheckError> {
+            assert!(previous.is_none(), "this fixture always returns a terminal response");
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let request = request_for(input, json!({
+                "root": input.selection().root.hex(), "prepared": input.identity().hex(),
+                "profile": input.profile(),
+            }));
+            let report = observed_probe(Some(&self.binary), &self.project, &request).unwrap();
+            let body = report["body"].clone();
+            Ok(match body["state"].as_str() {
+                Some("complete" | "invalid") => MainFlowEvaluation::Complete(body),
+                Some("unmatched_input" | "unsupported" | "unrepresented") => MainFlowEvaluation::Unavailable,
+                _ => return Err("invalid independent Check fixture response".into()),
+            })
+        }
+    }
+
+    async fn checked(
+        owner: &SelectedMainFlowInput, client: &mut SqliteSourceState, coordinator: &Arc<MainFlowCheckCoordinator<FixtureChecker>>,
+    ) -> wosy_cli::source_state::CurrentMainFlowCheck<Value> {
+        let SelectedMainFlowCheck::Evaluated(result) = owner.check(client, Some(coordinator), deadline(), 1 << 20).await.unwrap()
+            else { panic!("selected source did not produce an independent checker result"); };
+        assert_eq!(result.source().generation(), owner.source().generation());
+        assert_eq!(result.checked().root(), owner.source().selection().root);
+        assert_eq!(result.checked().input(), owner.input().identity());
+        assert_eq!(result.checked().completion(), MainFlowCheckCompletion::Complete);
+        result
+    }
+
+    fn authored_slice<'a>(source: &'a str, value: &Value) -> &'a str {
+        let span: wosy_syntax::ByteSpan = serde_json::from_value(value.clone()).unwrap();
+        source.get(span.start as usize..span.end as usize).expect("exact UTF-8 authored boundaries")
+    }
+
+    #[test]
+    #[ignore = "needs the exact independent Dev3 fixture specified by WOSY_DEV3_MAIN_FLOW_TEST_PROBE"]
+    fn comment_edit_rederives_exact_utf8_check_locations_and_rejects_old_delivery() {
+        let binary = PathBuf::from(std::env::var_os("WOSY_DEV3_MAIN_FLOW_TEST_PROBE").unwrap());
+        let scratch = project();
+        let root = &scratch.0;
+        let mut client = client(root);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        rt.block_on(async {
+            let store = Arc::new(SourceStore::open(&root.join("store"), 8 << 20).unwrap());
+            let file = root.join("main.w");
+            let original = INPUT.replace(".code = 19; .files = []",
+                ".code = 19; .files = [{ .path = \"effect.txt\"; .text = \"saída\"; }]");
+            let prefix = "# WHY: posição ☕\n";
+            let edited = original.replace("core.require(false", &format!("{prefix}core.require(false"));
+            assert!(prefix.len() > prefix.chars().count());
+            let calls = Arc::new(AtomicUsize::new(0));
+            let coordinator = |calls| Arc::new(MainFlowCheckCoordinator::new(storage(&store), FixtureChecker {
+                binary: binary.clone(), project: root.clone(), calls,
+                epoch: MainFlowSemanticEpoch {
+                    checker_image: NodeId(*blake3::hash(&fs::read(&binary).unwrap()).as_bytes()),
+                    semantic_policy: NodeId(*blake3::hash(b"fixture MainFlowOnly typed producer v1").as_bytes()),
+                    result_schema: NodeId(*blake3::hash(b"fixture ordered proof evidence v1").as_bytes()),
+                },
+            }));
+            let incremental = coordinator(Arc::clone(&calls));
+            let fresh_calls = Arc::new(AtomicUsize::new(0));
+            let fresh = coordinator(Arc::clone(&fresh_calls));
+            fs::write(&file, &original).unwrap();
+            select(&mut client, &store).await;
+            for profile in ["dev", "wasm"] {
+                // The previous iteration already restored and acknowledged
+                // A. A profile change is not a new source upload.
+                let acknowledged = client.capture_acknowledged_source("app").unwrap().unwrap();
+                let unchanged = client.stage("app").unwrap();
+                assert_eq!(unchanged.root, acknowledged.selection().root);
+                assert!(unchanged.pending.is_none());
+                assert_eq!(client.capture_acknowledged_source("app").unwrap().unwrap().generation(),
+                    acknowledged.generation());
+                let a = ready(prepare(&mut client, &store, profile, None));
+                let initial = checked(&a, &mut client, &incremental).await;
+                let initial_body = initial.checked().report();
+                let initial_reply = json!({ "request": test_input(&a)["request"], "body": initial_body });
+
+                fs::write(&file, &edited).unwrap();
+                assert!(current_body(&a, &mut client, &initial_reply).is_none());
+                select(&mut client, &store).await;
+                let b = ready(prepare(&mut client, &store, profile, Some(&a)));
+                assert_ne!(a.input().identity(), b.input().identity());
+                let changed = checked(&b, &mut client, &incremental).await;
+                assert_eq!(changed.checked().origin(), MainFlowCheckOrigin::Derived);
+                let rebuilt = checked(&b, &mut client, &fresh).await;
+                assert_eq!(rebuilt.checked().origin(), MainFlowCheckOrigin::Derived);
+                let changed_reply = json!({ "request": test_input(&b)["request"], "body": changed.checked().report() });
+                let changed_body = current_body(&b, &mut client, &changed_reply).unwrap();
+                assert_eq!(changed_body, rebuilt.checked().report());
+                assert_eq!(changed_body["active"], initial_body["active"]);
+
+                let [prior] = initial_body["directives"].as_array().unwrap().as_slice() else { panic!("{initial_body}"); };
+                let [current] = changed_body["directives"].as_array().unwrap().as_slice() else { panic!("{changed_body}"); };
+                for field in ["operation", "code", "stdout", "stderr", "witness"] {
+                    assert_eq!(current[field], prior[field], "{profile}: {field}");
+                }
+                assert_eq!(current["code"], "19");
+                assert_eq!(current["stdout"], json!(b"first"));
+                assert_eq!(authored_slice(&edited, &current["condition"]), "false");
+                for field in ["directive", "condition"] {
+                    assert_eq!(authored_slice(&edited, &current[field]), authored_slice(&original, &prior[field]));
+                    assert_eq!(current[field]["start"].as_u64().unwrap(), prior[field]["start"].as_u64().unwrap() + prefix.len() as u64);
+                }
+                let outputs = current["output_spans"].as_array().unwrap();
+                let old_outputs = prior["output_spans"].as_array().unwrap();
+                assert_eq!(outputs.len(), 4);
+                for (now, before) in outputs.iter().zip(old_outputs) {
+                    assert_eq!(authored_slice(&edited, now), authored_slice(&original, before));
+                }
+                let [intent] = current["files"].as_array().unwrap().as_slice() else { panic!("{current}"); };
+                assert_eq!(intent["path"], "effect.txt");
+                assert_eq!(intent["text"], json!("saída".as_bytes()));
+                assert_eq!(authored_slice(&edited, &intent["path_span"]), "\"effect.txt\"");
+                assert_eq!(authored_slice(&edited, &intent["text_span"]), "\"saída\"");
+
+                fs::write(&file, &original).unwrap();
+                select(&mut client, &store).await;
+                let again = ready(prepare(&mut client, &store, profile, Some(&a)));
+                assert_eq!(again.input().identity(), a.input().identity());
+                assert_ne!(again.source().generation(), a.source().generation());
+                assert!(current_body(&again, &mut client, &initial_reply).is_none());
+                assert!(matches!(a.check(&mut client, Some(&incremental), deadline(), 1 << 20).await.unwrap(),
+                    SelectedMainFlowCheck::StaleSelection));
+                let reuse = checked(&again, &mut client, &incremental).await;
+                assert_eq!(reuse.checked().origin(), MainFlowCheckOrigin::Reused);
+                assert_eq!(reuse.checked().report(), initial_body);
+                assert!(!root.join("effect.txt").exists());
+                assert!(!root.join(".wosy/artifacts").exists());
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 4);
+            assert_eq!(fresh_calls.load(Ordering::SeqCst), 2);
+            drop(incremental);
+            drop(fresh);
+            Arc::try_unwrap(store).ok().unwrap().close().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn unavailable_typed_consumer_supplies_no_result() {
+        assert!(observed_probe(None, Path::new("."), &Value::Null).is_none());
+    }
+
+    #[test]
+    #[ignore = "needs the exact independent Dev3 fixture specified by WOSY_DEV3_MAIN_FLOW_TEST_PROBE"]
+    fn live_selected_declarations_match_real_typed_checker_without_publishing_effects() {
+        let binary = PathBuf::from(std::env::var_os("WOSY_DEV3_MAIN_FLOW_TEST_PROBE").unwrap());
+        let optional_cli = std::env::var_os("WOSY_DEV3_MAIN_FLOW_TEST_CLI").map(PathBuf::from);
+        let scratch = project();
+        let root = &scratch.0;
+        let mut client = client(root);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        rt.block_on(async {
+            let store = Arc::new(SourceStore::open(&root.join("store"), 8 << 20).unwrap());
+            let calls = Arc::new(AtomicUsize::new(0));
+            let image = NodeId(*blake3::hash(&fs::read(&binary).unwrap()).as_bytes());
+            let coordinator = Arc::new(MainFlowCheckCoordinator::new(storage(&store), FixtureChecker {
+                binary: binary.clone(), project: root.clone(), calls: Arc::clone(&calls),
+                epoch: MainFlowSemanticEpoch {
+                    checker_image: image,
+                    semantic_policy: NodeId(*blake3::hash(b"fixture MainFlowOnly typed producer v1").as_bytes()),
+                    result_schema: NodeId(*blake3::hash(b"fixture ordered proof evidence v1").as_bytes()),
+                },
+            }));
+            select(&mut client, &store).await;
+            for profile in ["dev", "wasm"] {
+                let owner = ready(prepare(&mut client, &store, profile, None));
+                let request = test_input(&owner);
+                let cold = checked(&owner, &mut client, &coordinator).await;
+                assert_eq!(cold.checked().origin(), MainFlowCheckOrigin::Derived);
+                let warm = checked(&owner, &mut client, &coordinator).await;
+                assert_eq!(warm.checked().origin(), MainFlowCheckOrigin::Reused);
+                assert!(std::ptr::eq(cold.checked().report(), warm.checked().report()));
+                let report = json!({ "request": request["request"], "body": cold.checked().report() });
+                let body = current_body(&owner, &mut client, &report).unwrap();
+                let [failed] = body["directives"].as_array().unwrap().as_slice() else { panic!("{body}"); };
+                assert_eq!(failed["source"], request["source"]);
+                assert_eq!(failed["operation"], "require");
+                assert_eq!(failed["code"], "19");
+                assert_eq!(failed["stdout"], json!(b"first"));
+                assert_eq!(failed["stderr"], json!([]));
+                let span: wosy_syntax::ByteSpan = serde_json::from_value(failed["condition"].clone()).unwrap();
+                assert_eq!(&INPUT[span.start as usize..span.end as usize], "false");
+                assert!(failed["witness"]["rows"].is_array());
+                assert_eq!(failed["files"], json!([]));
+                assert!(!root.join("effect.txt").exists());
+
+                if let Some(cli) = &optional_cli {
+                    let ordinary = Command::new(cli).args(["check", "app", "--profile", profile, "--main-flow-only"])
+                        .current_dir(root).env("NO_COLOR", "1").output().unwrap();
+                    assert_eq!(ordinary.status.code(), Some(19));
+                    assert_eq!((ordinary.stdout.as_slice(), ordinary.stderr.as_slice()), (b"first".as_slice(), b"".as_slice()));
+                }
+                for key in ["shape", "source", "width", "alignment", "text"] {
+                    let mut rejected = request.clone();
+                    match key {
+                        "source" => rejected["source"]["revision"] = json!("not the selected revision"),
+                        "width" => rejected["width"] = json!(if profile == "dev" { 4 } else { 8 }),
+                        "alignment" => rejected["alignment"] = json!(1),
+                        "shape" => rejected["shape"] = json!("another semantic shape"),
+                        "text" => rejected["text"] = json!(INPUT.replace("café", "cafè")),
+                        _ => unreachable!(),
+                    }
+                    let report = observed_probe(Some(&binary), root, &rejected).unwrap();
+                    assert_eq!(report["body"]["state"], "unmatched_input");
+                    assert!(current_body(&owner, &mut client, &report).is_none());
+                }
+                for corruption in ["source", "span", "width"] {
+                    let mut invalid = report.clone();
+                    match corruption {
+                        "source" => invalid["body"]["directives"][0]["source"]["path"] = json!("foreign.w"),
+                        "span" => invalid["body"]["directives"][0]["condition"]["end"] = json!(u32::MAX),
+                        "width" => invalid["body"]["directives"][0]["witness"]["rows"] = json!([{ "intervals": [null] }]),
+                        _ => unreachable!(),
+                    }
+                    assert!(current_body(&owner, &mut client, &invalid).is_none());
+                }
+            }
+
+            let a = ready(prepare(&mut client, &store, "dev", None));
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+            let original = checked(&a, &mut client, &coordinator).await;
+            let zero = json!({ "request": test_input(&a)["request"], "body": original.checked().report() });
+            assert!(current_body(&a, &mut client, &zero).is_some());
+            let edited = INPUT.replace("require(false", "require(true ");
+            let file = root.join("main.w");
+            fs::write(&file, edited).unwrap();
+            assert!(current_body(&a, &mut client, &zero).is_none());
+            assert!(matches!(a.check(&mut client, Some(&coordinator), deadline(), 1 << 20).await.unwrap(),
+                SelectedMainFlowCheck::WorkspaceChanged));
+            select(&mut client, &store).await;
+            assert!(matches!(a.check(&mut client, Some(&coordinator), deadline(), 1 << 20).await.unwrap(),
+                SelectedMainFlowCheck::StaleSelection));
+            for profile in ["dev", "wasm"] {
+                let b = ready(prepare(&mut client, &store, profile, Some(&a)));
+                let positive = checked(&b, &mut client, &coordinator).await;
+                assert_eq!(positive.checked().origin(), MainFlowCheckOrigin::Derived);
+                let positive = json!({ "request": test_input(&b)["request"], "body": positive.checked().report() });
+                let result = current_body(&b, &mut client, &positive).unwrap();
+                assert_eq!(result["active"], true);
+                assert_eq!(result["directives"], json!([]));
+                assert!(current_body(&a, &mut client, &positive).is_none());
+                if let Some(cli) = &optional_cli {
+                    let ordinary = Command::new(cli).args(["check", "app", "--profile", profile, "--main-flow-only"])
+                        .current_dir(root).env("NO_COLOR", "1").output().unwrap();
+                    assert!(ordinary.status.success() && ordinary.stdout.is_empty() && ordinary.stderr.is_empty());
+                }
+            }
+            fs::write(&file, INPUT).unwrap();
+            select(&mut client, &store).await;
+            let a2 = ready(prepare(&mut client, &store, "dev", Some(&a)));
+            assert_eq!(a.input().identity(), a2.input().identity());
+            assert!(a2.reused_input);
+            assert!(current_body(&a, &mut client, &zero).is_none());
+            assert!(current_body(&a2, &mut client, &zero).is_none());
+            let fresh = checked(&a2, &mut client, &coordinator).await;
+            assert_ne!(fresh.source().generation(), original.source().generation());
+            assert_eq!(fresh.checked().origin(), MainFlowCheckOrigin::Reused);
+            assert_eq!(fresh.checked().report(), &zero["body"]);
+            assert_eq!(calls.load(Ordering::SeqCst), 4);
+            // The result may describe a file, but no receiver reads or writes
+            // that destination and the selected state stays the same.
+            let with_files = INPUT.replacen("require(true", "require(false", 1).replace(".code = 19; .files = []",
+                ".code = 19; .files = [{ .path = \"effect.txt\"; .text = \"saída\"; }]");
+            fs::write(&file, &with_files).unwrap();
+            select(&mut client, &store).await;
+            for profile in ["dev", "wasm"] {
+                let owner = ready(prepare(&mut client, &store, profile, None));
+                let before = owner.source().generation();
+                let observed = checked(&owner, &mut client, &coordinator).await;
+                let report = json!({ "request": test_input(&owner)["request"], "body": observed.checked().report() });
+                let accepted = current_body(&owner, &mut client, &report).unwrap();
+                let [first, failed] = accepted["directives"].as_array().unwrap().as_slice() else { panic!("{accepted}"); };
+                assert_eq!(first["code"], "0");
+                assert_eq!(failed["code"], "19");
+                assert!(first["directive"]["start"].as_u64().unwrap() < failed["directive"]["start"].as_u64().unwrap());
+                assert!(failed["witness"]["rows"].is_array());
+                let [intent] = failed["files"].as_array().unwrap().as_slice() else { panic!("{failed}"); };
+                assert_eq!(intent["path"], "effect.txt");
+                assert_eq!(intent["text"], json!("saída".as_bytes()));
+                let span: wosy_syntax::ByteSpan = serde_json::from_value(intent["path_span"].clone()).unwrap();
+                assert_eq!(&with_files[span.start as usize..span.end as usize], "\"effect.txt\"");
+                assert_eq!(client.capture_acknowledged_source("app").unwrap().unwrap().generation(), before);
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 6);
+            println!("independent CLI comparison in this run={}", optional_cli.is_some());
+            assert!(!root.join(".wosy/artifacts").exists());
+            assert!(!root.join("effect.txt").exists());
+            drop(coordinator);
+            Arc::try_unwrap(store).ok().unwrap().close().await.unwrap();
+        });
+    }
+}
+
+mod native_check_boundary {
+    use super::*;
+    use wosy_compiler::{
+        DeferredCheckEffects, DeferredCheckFile, Diagnostic, DiagnosticLabel, DiagnosticLabelKind,
+        DiagnosticSeverity, NativeCheckEntry, NativeCheckProgress, NativeCheckReport, NativeMainFlowChecker,
+        NativeMainFlowSource, NativeMainFlowVersion,
+    };
+    use wosy_cli::source_state::LocalNativeMainFlow;
+    use wosy_daemon::NativeMainFlowBinding;
+    use wosy_syntax::{ByteSpan, SourceSpan};
+
+    struct NativeControl {
+        calls: Arc<AtomicUsize>,
+        bad_span: bool,
+    }
+
+    #[derive(Debug, Eq, PartialEq)]
+    struct Witness {
+        declaration: SourceSpan,
+        rows: Vec<(i32, i32)>,
+    }
+
+    impl NativeMainFlowChecker for NativeControl {
+        type Evidence = Witness;
+
+        fn version(&self) -> NativeMainFlowVersion {
+            NativeMainFlowVersion { image: [1; 32], semantics: [2; 32], evidence_schema: [3; 32] }
+        }
+
+        fn check(
+            &self, source: &NativeMainFlowSource, previous: Option<&NativeCheckReport<Witness>>,
+        ) -> Result<NativeCheckProgress<Witness>, CheckError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            let span_start = source.source_text().find("☕").unwrap() as u32;
+            let origin = SourceSpan::new(source.canonical().source.clone(), ByteSpan::new(span_start, span_start + 3));
+            assert_eq!(source.source_text(), INPUT);
+            assert!(matches!((source.profile(), source.layout().pointer_size), ("dev", 8) | ("wasm", 4)));
+            let warning = || NativeCheckEntry::Diagnostic(Diagnostic {
+                code: "test-control".into(), severity: DiagnosticSeverity::Warning, message: "owned report".into(),
+                labels: vec![DiagnosticLabel { kind: DiagnosticLabelKind::Primary,
+                    span: origin.clone(), message: "exact authored range".into() }],
+                notes: vec!["keep order".into(), "keep this too".into()],
+            });
+            let evidence = || NativeCheckEntry::Evidence {
+                origin: origin.clone(), owned: Witness { declaration: origin.clone(), rows: vec![(-9, -4), (7, 31)] },
+            };
+            let effects = || NativeCheckEntry::Effects {
+                origin: origin.clone(), deferred: DeferredCheckEffects {
+                    stdout: vec![b'a', 0, 0xff], stderr: vec![0x01], code: 19u8.into(),
+                    files: vec![DeferredCheckFile {
+                        path: "in-process-effect.txt".into(), bytes: vec![0, 0xfe],
+                        path_span: Some(origin.clone()),
+                        bytes_span: Some(if self.bad_span {
+                            if n == 0 {
+                                SourceSpan::new(origin.source.clone(), ByteSpan::new(span_start + 1, span_start + 3))
+                            } else {
+                                let mut foreign = origin.clone();
+                                foreign.source.path.push_str(".other");
+                                foreign
+                            }
+                        } else { origin.clone() }),
+                    }],
+                    stdout_span: Some(origin.clone()), stderr_span: None, code_span: Some(origin.clone()),
+                    files_span: Some(origin.clone()),
+                },
+            };
+            if self.bad_span {
+                assert!(previous.is_none());
+                return Ok(NativeCheckProgress::Complete(NativeCheckReport::from_ordered(vec![warning(), effects()])));
+            }
+            if source.profile() == "wasm" {
+                assert!(previous.is_none(), "another layout cannot inherit this partial witness");
+                return Ok(NativeCheckProgress::Unsupported(NativeCheckReport::from_ordered(vec![evidence()])));
+            }
+            Ok(match n {
+                0 => {
+                    assert!(previous.is_none());
+                    NativeCheckProgress::Partial(NativeCheckReport::from_ordered(vec![warning(), evidence()]))
+                }
+                1 => {
+                    assert_eq!(previous.unwrap().ordered(), &[warning(), evidence()]);
+                    NativeCheckProgress::Unsupported(NativeCheckReport::from_ordered(vec![warning()]))
+                }
+                2 => {
+                    assert_eq!(previous.unwrap().ordered(), &[warning(), evidence()]);
+                    NativeCheckProgress::Complete(NativeCheckReport::from_ordered(vec![warning(), evidence(), effects()]))
+                }
+                _ => panic!("the terminal report must not be reevaluated"),
+            })
+        }
+    }
+
+    #[test]
+    fn internal_native_boundary_preserves_ordered_reports_without_executing_intents() {
+        let scratch = project();
+        let root = &scratch.0;
+        let mut client = client(root);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        rt.block_on(async {
+            let store = Arc::new(SourceStore::open(&root.join("store"), 8 << 20).unwrap());
+            select(&mut client, &store).await;
+            let input = ready(prepare(&mut client, &store, "dev", None));
+            let wasm = ready(prepare(&mut client, &store, "wasm", None));
+            // This digest was already emitted by the independent grammar
+            // fixture. Moving the alphabet into shared syntax must not
+            // change the previous authored contract.
+            assert_eq!(input.input().shape().hex(),
+                "75fd12de56819cf2754f38a6b39789916200162edbb79313f9e709676983bf30");
+            assert!(NativeMainFlowSource::verify(
+                input.input().source(), &INPUT.replace("café", "cafè"), input.input().categories(),
+                input.input().shape().0, "dev", wosy_compiler::ScalarTargetLayout::NATIVE64,
+            ).is_none());
+            assert!(NativeMainFlowSource::verify(
+                input.input().source(), INPUT, input.input().categories(), [99; 32],
+                "dev", wosy_compiler::ScalarTargetLayout::NATIVE64,
+            ).is_none());
+
+            assert!(matches!(input.check::<NativeMainFlowBinding<NativeControl>>(&mut client, None, deadline(), 1 << 20).await.unwrap(),
+                SelectedMainFlowCheck::Unavailable));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let unrelated = Arc::new(SourceStore::open(&root.join("unrelated-store"), 8 << 20).unwrap());
+            let detached_calls = Arc::new(AtomicUsize::new(0));
+            let detached = LocalNativeMainFlow::attach(&storage(&unrelated), NativeControl {
+                calls: Arc::clone(&detached_calls), bad_span: false,
+            });
+            assert!(matches!(
+                detached.prepare(&mut client, "app", "dev", deadline(), 1 << 20, Some(&input)).await.unwrap(),
+                SelectedMainFlowPreparation::Refused(wosy_daemon::MainFlowInputRefusal::SourceUnavailable)
+            ));
+            assert!(matches!(
+                detached.check(&input, &mut client, deadline(), 1 << 20).await.unwrap(),
+                SelectedMainFlowCheck::Refused(wosy_daemon::MainFlowInputRefusal::SourceUnavailable)
+            ));
+            assert_eq!(detached_calls.load(Ordering::SeqCst), 0);
+            drop(detached);
+            Arc::try_unwrap(unrelated).ok().unwrap().close().await.unwrap();
+
+            let worker = storage(&store);
+            let native = LocalNativeMainFlow::attach(&worker, NativeControl { calls: Arc::clone(&calls), bad_span: false });
+            let input = ready(native.prepare(&mut client, "app", "dev", deadline(), 1 << 20, Some(&input)).await.unwrap());
+            assert!(input.reused_input);
+            let wasm = ready(native.prepare(&mut client, "app", "wasm", deadline(), 1 << 20, Some(&wasm)).await.unwrap());
+            assert!(wasm.reused_input);
+            for (expected, len) in [
+                (MainFlowCheckCompletion::Partial, 2),
+                (MainFlowCheckCompletion::Unsupported, 1),
+                (MainFlowCheckCompletion::Complete, 3),
+                (MainFlowCheckCompletion::Complete, 3),
+            ] {
+                let answer = native.check(&input, &mut client, deadline(), 1 << 20).await.unwrap();
+                let result = match answer {
+                    SelectedMainFlowCheck::Unsupported(result) if expected == MainFlowCheckCompletion::Unsupported => result,
+                    SelectedMainFlowCheck::Evaluated(result) if expected != MainFlowCheckCompletion::Unsupported => result,
+                    _ => panic!("expected the corresponding rooted in-process report"),
+                };
+                assert_eq!(result.source().generation(), input.source().generation());
+                assert_eq!(result.checked().completion(), expected);
+                let ordered = result.checked().report().ordered();
+                assert_eq!(ordered.len(), len);
+                assert!(matches!(ordered.first(), Some(NativeCheckEntry::Diagnostic(_))));
+                if let [_, NativeCheckEntry::Evidence { owned, .. }, NativeCheckEntry::Effects { deferred, .. }] = ordered {
+                    assert_eq!(owned.rows, [(-9, -4), (7, 31)]);
+                    assert_eq!(deferred.stdout, [b'a', 0, 0xff]);
+                    assert_eq!(deferred.stderr, [0x01]);
+                    assert_eq!(deferred.code.to_string(), "19");
+                    assert_eq!(deferred.files[0].bytes, [0, 0xfe]);
+                }
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 3);
+            for _ in 0..2 {
+                let SelectedMainFlowCheck::Unsupported(result) =
+                    native.check(&wasm, &mut client, deadline(), 1 << 20).await.unwrap()
+                    else { panic!("unsupported evidence must be returned without verdict authority"); };
+                assert_eq!(result.checked().origin(), MainFlowCheckOrigin::Derived);
+                assert_eq!(result.checked().completion(), MainFlowCheckCompletion::Unsupported);
+                assert!(matches!(result.checked().report().ordered(), [NativeCheckEntry::Evidence { .. }]));
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 5);
+
+            let foreign_calls = Arc::new(AtomicUsize::new(0));
+            let invalid = LocalNativeMainFlow::attach(&worker, NativeControl {
+                calls: Arc::clone(&foreign_calls), bad_span: true,
+            });
+            for _ in 0..2 {
+                let failed = invalid.check(&input, &mut client, deadline(), 1 << 20).await;
+                assert!(matches!(failed, Err(error) if error.to_string().contains("outside its verified authored source")));
+            }
+            assert_eq!(foreign_calls.load(Ordering::SeqCst), 2);
+            assert!(!root.join(".wosy/artifacts").exists());
+            assert!(!root.join("in-process-effect.txt").exists());
+        });
+    }
 }

@@ -70,7 +70,6 @@ impl SqliteSourceState {
         &mut self, store: &SourceStore, target: &str, profile: &str, deadline: Instant,
         max_authored_source_bytes: usize, prior: Option<&SelectedMainFlowInput>,
     ) -> Result<SelectedMainFlowPreparation> {
-        use SelectedMainFlowPreparation as Outcome;
         let captured = match self.capture_live(target, profile, deadline, max_authored_source_bytes, false)? {
             Ok(live) => live.captured,
             Err(reason) => return Ok(reason.into()),
@@ -78,20 +77,143 @@ impl SqliteSourceState {
         let prior = prior.map(|prepared| &prepared.input);
         let start = Instant::now();
         let prepared = store.prepare_common_main_flow_source(captured.selection(), profile, prior)?;
-        let daemon_input_elapsed = start.elapsed();
-        require_diagnostic_time(deadline)?;
+        complete_preparation(self, captured.source, profile, deadline, max_authored_source_bytes,
+            prepared, prior, start.elapsed())
+    }
+}
 
-        if let Some(reason) = reobserve(self, &captured.source, profile, deadline, max_authored_source_bytes)? {
-            return Ok(reason.into());
+fn complete_preparation(
+    client: &mut SqliteSourceState, source: AcknowledgedSourceGeneration, profile: &str,
+    deadline: Instant, max_authored_source_bytes: usize, prepared: MainFlowInputPreparation,
+    prior: Option<&Arc<MainFlowSourceInput>>, daemon_input_elapsed: Duration,
+) -> Result<SelectedMainFlowPreparation> {
+    use SelectedMainFlowPreparation as Outcome;
+    require_diagnostic_time(deadline)?;
+    if let Some(reason) = reobserve(client, &source, profile, deadline, max_authored_source_bytes)? {
+        return Ok(reason.into());
+    }
+    Ok(match prepared {
+        MainFlowInputPreparation::Ready(input) => Outcome::Ready(SelectedMainFlowInput {
+            source, reused_input: prior.is_some_and(|prior| Arc::ptr_eq(prior, &input)),
+            daemon_input_elapsed, input,
+        }),
+        MainFlowInputPreparation::Refused(reason) => Outcome::Refused(reason),
+    })
+}
+
+/// Internal client connection to one explicitly linked native Check
+/// provider. The handle carries no command-level authority to apply effects.
+pub struct LocalNativeMainFlow<C: wosy_compiler::NativeMainFlowChecker> {
+    coordinator: Arc<wosy_daemon::MainFlowCheckCoordinator<wosy_daemon::NativeMainFlowBinding<C>>>,
+}
+
+impl<C: wosy_compiler::NativeMainFlowChecker> LocalNativeMainFlow<C> {
+    /// The embedding supplies its actual compiler provider and the existing
+    /// daemon worker. A caller with no provider keeps its incumbent path.
+    pub fn attach(worker: &Arc<wosy_daemon::SourceStorageWorker>, checker: C) -> Self {
+        Self { coordinator: worker.attach_native_main_flow(checker) }
+    }
+
+    pub async fn prepare(
+        &self, client: &mut SqliteSourceState, target: &str, profile: &str, deadline: Instant,
+        max_authored_source_bytes: usize, prior: Option<&SelectedMainFlowInput>,
+    ) -> Result<SelectedMainFlowPreparation> {
+        client.prepare_selected_embedded_main_flow(&self.coordinator, target, profile, deadline, max_authored_source_bytes, prior).await
+    }
+
+    pub async fn check(
+        &self, owner: &SelectedMainFlowInput, client: &mut SqliteSourceState, deadline: Instant,
+        max_authored_source_bytes: usize,
+    ) -> Result<SelectedMainFlowCheck<wosy_compiler::NativeCheckReport<C::Evidence>>> {
+        owner.check(client, Some(&self.coordinator), deadline, max_authored_source_bytes).await
+    }
+}
+
+impl SqliteSourceState {
+    /// Explicit trusted embedding, using the same source selection and live
+    /// freshness checks as the native root-only route.
+    pub async fn prepare_selected_embedded_main_flow<C:wosy_daemon::EmbeddedMainFlowChecker>(
+        &mut self, coordinator:&wosy_daemon::MainFlowCheckCoordinator<C>, target:&str, profile:&str,
+        deadline:Instant, max_authored_source_bytes:usize, prior:Option<&SelectedMainFlowInput>,
+    ) -> Result<SelectedMainFlowPreparation> {
+        let captured = match self.capture_live(target, profile, deadline, max_authored_source_bytes, false)? {
+            Ok(live) => live.captured,
+            Err(reason) => return Ok(reason.into()),
+        };
+        let prior = prior.map(|prepared| &prepared.input);
+        let start = Instant::now();
+        let prepared = coordinator.prepare_input(
+            captured.selection().clone(), profile.to_owned(), prior.cloned(), deadline.into_std(),
+        ).await?;
+        complete_preparation(self, captured.source, profile, deadline, max_authored_source_bytes,
+            prepared, prior, start.elapsed())
+    }
+}
+
+pub enum SelectedMainFlowCheck<T> {
+    Evaluated(CurrentMainFlowCheck<T>),
+    Unsupported(CurrentMainFlowCheck<T>),
+    NotAcknowledged,
+    StaleSelection,
+    WorkspaceChanged,
+    ProfileNotSelected,
+    Refused(MainFlowInputRefusal),
+    Unavailable,
+}
+
+impl<T> From<LiveCaptureRefusal> for SelectedMainFlowCheck<T> {
+    fn from(value: LiveCaptureRefusal) -> Self {
+        match value {
+            LiveCaptureRefusal::NotAcknowledged => Self::NotAcknowledged,
+            LiveCaptureRefusal::StaleSelection => Self::StaleSelection,
+            LiveCaptureRefusal::WorkspaceChanged => Self::WorkspaceChanged,
+            LiveCaptureRefusal::ProfileNotSelected => Self::ProfileNotSelected,
         }
-        match prepared {
-            MainFlowInputPreparation::Ready(input) => {
-                let owner = SelectedMainFlowInput { source: captured.source.clone(),
-                    reused_input: prior.is_some_and(|prior| Arc::ptr_eq(prior, &input)),
-                    daemon_input_elapsed, input };
-                Ok(Outcome::Ready(owner))
+    }
+}
+
+/// A Check report observed for one current client generation. Retaining this
+/// handle does not lock the live workspace or authorize applying file intents.
+pub struct CurrentMainFlowCheck<T> {
+    generation: AcknowledgedSourceGeneration,
+    checked: wosy_daemon::RootedMainFlowCheck<T>,
+}
+
+impl<T> CurrentMainFlowCheck<T> {
+    pub fn source(&self) -> &AcknowledgedSourceGeneration { &self.generation }
+    pub fn checked(&self) -> &wosy_daemon::RootedMainFlowCheck<T> { &self.checked }
+}
+
+impl SelectedMainFlowInput {
+    /// This is the internal client submission path. There is no default
+    /// embedded checker and an unavailable context has no Check result.
+    #[doc(hidden)]
+    pub async fn check<C: wosy_daemon::EmbeddedMainFlowChecker>(
+        &self, client: &mut SqliteSourceState, coordinator: Option<&Arc<wosy_daemon::MainFlowCheckCoordinator<C>>>,
+        deadline: Instant, max_authored_source_bytes: usize,
+    ) -> Result<SelectedMainFlowCheck<C::Report>> {
+        use SelectedMainFlowCheck as Outcome;
+        let Some(coordinator) = coordinator else { return Ok(Outcome::Unavailable); };
+        let revalidate = |client: &mut SqliteSourceState| reobserve(
+            client, &self.source, self.input.profile(), deadline, max_authored_source_bytes,
+        );
+        if let Some(reason) = revalidate(client)? { return Ok(reason.into()); }
+        let epoch = coordinator.epoch();
+        let answer = coordinator.check(Arc::clone(&self.input), deadline.into_std()).await?;
+        if let Some(reason) = revalidate(client)? { return Ok(reason.into()); }
+        if !coordinator.accepts_epoch(epoch) { return Ok(Outcome::Unavailable); }
+        let admit = |checked: wosy_daemon::RootedMainFlowCheck<C::Report>| {
+            if checked.input() != self.input.identity() || checked.root() != self.source.selection().root
+                || checked.epoch() != epoch {
+                return Err("Check response is not rooted in the submitted input and checker epoch".into());
             }
-            MainFlowInputPreparation::Refused(reason) => Ok(Outcome::Refused(reason)),
+            Ok(CurrentMainFlowCheck { generation: self.source.clone(), checked })
+        };
+        match answer {
+            wosy_daemon::MainFlowCheck::Evaluated(checked) => admit(checked).map(Outcome::Evaluated),
+            wosy_daemon::MainFlowCheck::Unsupported(checked) => admit(checked).map(Outcome::Unsupported),
+            wosy_daemon::MainFlowCheck::Unavailable => Ok(Outcome::Unavailable),
+            wosy_daemon::MainFlowCheck::Refused(reason) => Ok(Outcome::Refused(reason)),
         }
     }
 }

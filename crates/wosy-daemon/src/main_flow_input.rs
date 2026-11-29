@@ -3,8 +3,8 @@
 use super::{source_proposal::same_cst, ConfiguredSourceView, Result, SourceStore};
 use std::sync::Arc;
 use wosy_project::TargetLayout;
-use wosy_protocol::{BuildSourceSelection, NodeId};
-use wosy_syntax::{CstNode, SourceIdentity, SyntaxKind as Kind};
+use wosy_protocol::{BuildSourceSelection, Import, NodeId};
+use wosy_syntax::SourceIdentity;
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum MainFlowInputRefusal {
@@ -26,21 +26,70 @@ pub struct MainFlowSourceInput {
     selection: BuildSourceSelection,
     profile: String,
     layout: TargetLayout,
+    categories: Vec<String>,
+    identity: NodeId,
+    authored: AuthoredInput,
+}
+
+enum AuthoredInput {
+    Root { source: SourceIdentity, text: String, shape: NodeId },
+    LocalGraph(Box<[MainFlowAuthoredModule]>),
+}
+
+/// Immutable authored graph in entry-first, ordered namespace traversal.
+pub struct MainFlowAuthoredModule {
     source: SourceIdentity,
     text: String,
-    categories: Vec<String>,
-    shape: NodeId,
-    identity: NodeId,
+    edges: Box<[MainFlowAuthoredEdge]>,
+}
+
+pub struct MainFlowAuthoredEdge {
+    import: Import,
+    target: usize,
+}
+
+impl MainFlowAuthoredModule {
+    pub fn source(&self) -> &SourceIdentity { &self.source }
+    pub fn text(&self) -> &str { &self.text }
+    pub fn edges(&self) -> &[MainFlowAuthoredEdge] { &self.edges }
+}
+
+impl MainFlowAuthoredEdge {
+    pub fn import(&self) -> &Import { &self.import }
+    pub fn target(&self) -> usize { self.target }
 }
 
 impl MainFlowSourceInput {
     pub fn selection(&self) -> &BuildSourceSelection { &self.selection }
     pub fn profile(&self) -> &str { &self.profile }
     pub fn layout(&self) -> TargetLayout { self.layout }
-    pub fn source(&self) -> &SourceIdentity { &self.source }
-    pub fn text(&self) -> &str { &self.text }
+    pub fn source(&self) -> &SourceIdentity {
+        match &self.authored {
+            AuthoredInput::Root { source, .. } => source,
+            AuthoredInput::LocalGraph(modules) => &modules[0].source,
+        }
+    }
+    pub fn text(&self) -> &str {
+        match &self.authored {
+            AuthoredInput::Root { text, .. } => text,
+            AuthoredInput::LocalGraph(modules) => &modules[0].text,
+        }
+    }
+    pub fn modules(&self) -> Option<&[MainFlowAuthoredModule]> {
+        match &self.authored {
+            AuthoredInput::Root { .. } => None,
+            AuthoredInput::LocalGraph(modules) => Some(modules),
+        }
+    }
     pub fn categories(&self) -> &[String] { &self.categories }
-    pub fn shape(&self) -> NodeId { self.shape }
+    /// Grammar stamp for the root-only contract. For local graphs this
+    /// returns the authenticated aggregate root, not an entry grammar stamp.
+    pub fn shape(&self) -> NodeId {
+        match self.authored {
+            AuthoredInput::Root { shape, .. } => shape,
+            AuthoredInput::LocalGraph(_) => self.selection.root,
+        }
+    }
     pub fn identity(&self) -> NodeId { self.identity }
 }
 
@@ -52,6 +101,13 @@ impl SourceStore {
     pub fn prepare_common_main_flow_source(
         &self, selected: &BuildSourceSelection, profile: &str, prior: Option<&Arc<MainFlowSourceInput>>,
     ) -> Result<MainFlowInputPreparation> {
+        self.prepare_main_flow_source(selected, profile, prior, false)
+    }
+
+    pub(super) fn prepare_main_flow_source(
+        &self, selected: &BuildSourceSelection, profile: &str, prior: Option<&Arc<MainFlowSourceInput>>,
+        allow_local_graph: bool,
+    ) -> Result<MainFlowInputPreparation> {
         use MainFlowInputPreparation::{Ready, Refused};
         use MainFlowInputRefusal::*;
         let Some(view) = self.snapshot(selected.root)? else { return Ok(Refused(SourceUnavailable)); };
@@ -62,78 +118,85 @@ impl SourceStore {
         }
         if config.parser.schema.0 != *wosy_syntax::base_cst_schema() { return Ok(Refused(UnverifiedGrammar)); }
         let Some(artifact) = config.profiles.get(profile) else { return Ok(Refused(ProfileNotSelected)); };
-        if artifact.exports.is_some() || view.files.len() != 1
-            || !view.module_edges.get(&config.entry).is_some_and(Vec::is_empty)
-        {
+        let graph = view.files.len() != 1 || !view.module_edges.get(&config.entry).is_some_and(Vec::is_empty);
+        if artifact.exports.is_some() || (graph && (!allow_local_graph || config.namespaces.values().any(|n| n.git.is_some()))) {
             return Ok(Refused(OutsideCommonScope));
         }
         let layout = artifact.target_layout()?;
-        if let Some(prior) = prior.filter(|prior| &prior.selection == selected && prior.profile == profile) {
+        if let Some(prior) = prior.filter(|prior| &prior.selection == selected && prior.profile == profile && prior.modules().is_some() == graph) {
             return Ok(Ready(Arc::clone(prior)));
+        }
+        if graph {
+            use std::collections::BTreeMap;
+            let by_node = view.modules.iter().map(|(key, id)| (*id, key)).collect::<BTreeMap<_,_>>();
+            let mut pending = vec![*view.modules.get(&config.entry).ok_or("missing entry module")?];
+            let mut ordinals = BTreeMap::new();
+            let mut ordered = Vec::new();
+            while let Some(id) = pending.pop() {
+                if ordinals.contains_key(&id) { continue; }
+                let key = *by_node.get(&id).ok_or("unselected module")?;
+                let edges = view.module_edges.get(key).ok_or("unselected module edges")?;
+                ordinals.insert(id, ordered.len());
+                ordered.push(key);
+                pending.extend(edges.iter().rev());
+            }
+            if ordered.len() != view.files.len() { return Ok(Refused(UnverifiedGrammar)); }
+            let mut modules = Vec::<MainFlowAuthoredModule>::with_capacity(ordered.len());
+            for key in ordered {
+                let authored = view.authored(key)?;
+                let text = authored.cst.root.text().to_string();
+                let fresh = wosy_syntax::parse_with_snapshot(authored.cst.source.clone(), text, &config.parser.categories);
+                let parsed = fresh.result();
+                let roles = same_cst(&authored.cst.root, &parsed.canonical_root.root);
+                if !parsed.is_valid() || parsed.comments != authored.comments || roles.is_none()
+                    || blake3::hash(parsed.text.as_bytes()).to_hex().as_str() != authored.cst.source.revision
+                {
+                    return Ok(Refused(UnverifiedGrammar));
+                }
+                // This authored packet has no client ComptimeResultRoot.
+                if roles == Some(true) { return Ok(Refused(OutsideCommonScope)); }
+                let imports = &view.files[key].metadata.imports;
+                let dependencies = &view.module_edges[key];
+                if imports.len() != dependencies.len() { return Ok(Refused(UnverifiedGrammar)); }
+                let edges = imports.iter().zip(dependencies).map(|(import, id)| {
+                    ordinals.get(id).map(|&target| MainFlowAuthoredEdge { import: import.clone(), target })
+                        .ok_or("dependency outside selected graph")
+                }).collect::<std::result::Result<Box<[_]>,_>>()?;
+                modules.push(MainFlowAuthoredModule { source: authored.cst.source, text: fresh.into_result().text, edges });
+            }
+            // The retained root already binds all authored bytes, ordered
+            // imports, config and parser policy. Separate this key domain from
+            // the root-only grammar and bind layout/profile explicitly.
+            let mut identity = blake3::Hasher::new_derive_key("Wosy selected local MainFlow graph v1");
+            identity.update(&selected.root.0).update(&config.parser.id().0)
+                .update(&layout.pointer_size.to_be_bytes()).update(&layout.pointer_alignment.to_be_bytes())
+                .update(profile.as_bytes());
+            return Ok(Ready(Arc::new(MainFlowSourceInput {
+                selection: selected.clone(), profile: profile.to_owned(), layout,
+                categories: config.parser.categories, identity: NodeId(*identity.finalize().as_bytes()),
+                authored: AuthoredInput::LocalGraph(modules.into_boxed_slice()),
+            })));
         }
         let authored = view.authored(&config.entry)?;
         let text = authored.cst.root.text().to_string();
         let fresh = wosy_syntax::parse_with_snapshot(
             authored.cst.source.clone(), text, &config.parser.categories,
-        ).into_result();
-        if !fresh.is_valid() || fresh.comments != authored.comments
-            || !matches!(same_cst(&authored.cst.root, &fresh.canonical_root.root), Some(_))
+        );
+        let parsed = fresh.result();
+        if !parsed.is_valid() || parsed.comments != authored.comments
+            || !matches!(same_cst(&authored.cst.root, &parsed.canonical_root.root), Some(_))
         {
             return Ok(Refused(UnverifiedGrammar));
         }
-        let Some(shape) = common_shape(&fresh.canonical_root.root, &fresh.text) else { return Ok(Refused(OutsideCommonScope)); };
+        let Some(shape) = wosy_syntax::main_flow_semantic_shape(&fresh).map(NodeId) else { return Ok(Refused(OutsideCommonScope)); };
         let mut identity = blake3::Hasher::new_derive_key("Wosy common MainFlowOnly authored input v1");
         identity.update(&selected.root.0).update(&config.parser.id().0).update(&shape.0)
             .update(&layout.pointer_size.to_be_bytes()).update(&layout.pointer_alignment.to_be_bytes())
             .update(profile.as_bytes());
         Ok(Ready(Arc::new(MainFlowSourceInput {
-            selection: selected.clone(), profile: profile.to_owned(), layout, source: authored.cst.source,
-            text: fresh.text, categories: config.parser.categories, shape,
-            identity: NodeId(*identity.finalize().as_bytes()),
+            selection: selected.clone(), profile: profile.to_owned(), layout,
+            categories: config.parser.categories, identity: NodeId(*identity.finalize().as_bytes()),
+            authored: AuthoredInput::Root { source: authored.cst.source, text: fresh.into_result().text, shape },
         })))
     }
-}
-
-// The tag alphabet is semantic, not SyntaxKind's discriminants or Debug
-// spellings. Each receiver must explicitly bind its parser's node AND token
-// roles; a raw number, unknown role, or missing occurrence cannot qualify.
-fn common_shape(root: &CstNode, authored: &str) -> Option<NodeId> {
-    let mut hash = blake3::Hasher::new_derive_key("Wosy common MainFlowOnly semantic occurrences v1");
-    hash.update(blake3::hash(authored.as_bytes()).as_bytes());
-    for event in root.preorder_with_tokens() {
-        use rowan::WalkEvent::*;
-        let (edge, occurrence) = match event {
-            Enter(node) => (0, node),
-            Leave(node) if node.as_node().is_some() => (1, node),
-            Leave(_) => continue,
-        };
-        let kind = match (occurrence.as_node().is_some(), occurrence.kind()) {
-            (true, Kind::Root) => 0,
-            (true, Kind::Item) => 1,
-            (true, Kind::TopLevelItem) => 2,
-            (true, Kind::Call) => 3,
-            (true, Kind::QualifiedCall) => 4,
-            (true, Kind::Expression) => 5,
-            (true, Kind::Primary) => 6,
-            (true, Kind::StructLiteral) => 7,
-            (true, Kind::StructLiteralField) => 8,
-            (true, Kind::ArrayLiteral) => 9,
-            (false, Kind::BoundaryStart) => 10,
-            (false, Kind::BoundaryEnd) => 11,
-            (false, Kind::TypedComment) => 12,
-            (false, Kind::LineEnding) => 13,
-            (false, Kind::Whitespace) => 14,
-            (false, Kind::Punctuation) => 15,
-            (false, Kind::Identifier) => 16,
-            (false, Kind::String) => 17,
-            (false, Kind::Integer) => 18,
-            (false, Kind::Boolean) => 19,
-            (false, Kind::ArrayLiteral) => 20,
-            _ => return None,
-        };
-        let range = occurrence.text_range();
-        hash.update(&[edge, kind]).update(&u32::from(range.start()).to_be_bytes())
-            .update(&u32::from(range.end()).to_be_bytes());
-    }
-    Some(NodeId(*hash.finalize().as_bytes()))
 }

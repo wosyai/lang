@@ -1,0 +1,70 @@
+//! Adapter for a real in-process Check evaluator. A fixture or process is
+//! not part of this contract, and no default backend is selected here.
+use super::{
+    EmbeddedMainFlowChecker, MainFlowCheckCoordinator, MainFlowEvaluation, MainFlowSemanticEpoch,
+    MainFlowSourceInput, Result, SourceStorageWorker,
+};
+use std::sync::Arc;
+use wosy_compiler::{
+    NativeCheckProgress, NativeCheckReport, NativeMainFlowChecker, NativeMainFlowSource, ScalarTargetLayout,
+};
+use wosy_protocol::NodeId;
+
+impl SourceStorageWorker {
+    /// Attach an explicitly linked native checker to this daemon's existing
+    /// worker lifetime. No transport discovery or default checker selection
+    /// occurs. Keep the returned coordinator for repeat requests.
+    pub fn attach_native_main_flow<C: NativeMainFlowChecker>(
+        self: &Arc<Self>, checker: C,
+    ) -> Arc<MainFlowCheckCoordinator<NativeMainFlowBinding<C>>> {
+        Arc::new(MainFlowCheckCoordinator::new(Arc::clone(self), NativeMainFlowBinding { checker }))
+    }
+}
+
+pub struct NativeMainFlowBinding<C> {
+    checker: C,
+}
+
+impl<C: NativeMainFlowChecker> EmbeddedMainFlowChecker for NativeMainFlowBinding<C> {
+    type Report = NativeCheckReport<C::Evidence>;
+
+    fn semantic_epoch(&self) -> MainFlowSemanticEpoch {
+        let version = self.checker.version();
+        let mut semantic = blake3::Hasher::new_derive_key("Wosy native MainFlow binding policy v1");
+        semantic.update(wosy_syntax::MAIN_FLOW_SOURCE_CONTRACT.as_bytes())
+            .update(wosy_syntax::base_cst_schema())
+            .update(&version.semantics);
+        let mut schema = blake3::Hasher::new_derive_key("Wosy rooted native MainFlow ordered report ABI v1");
+        schema.update(&version.evidence_schema);
+        MainFlowSemanticEpoch {
+            checker_image: NodeId(version.image),
+            semantic_policy: NodeId(*semantic.finalize().as_bytes()),
+            result_schema: NodeId(*schema.finalize().as_bytes()),
+        }
+    }
+
+    fn evaluate(
+        &self, input: &MainFlowSourceInput, previous: Option<&Self::Report>,
+    ) -> Result<MainFlowEvaluation<Self::Report>> {
+        let layout = ScalarTargetLayout {
+            pointer_size: input.layout().pointer_size,
+            pointer_alignment: input.layout().pointer_alignment,
+        };
+        let Some(source) = NativeMainFlowSource::verify(
+            input.source(), input.text(), input.categories(), input.shape().0, input.profile(), layout,
+        ) else { return Ok(MainFlowEvaluation::Unavailable); };
+        let progress = self.checker.check(&source, previous)?;
+        let report = match &progress {
+            NativeCheckProgress::Complete(report) | NativeCheckProgress::Partial(report)
+                | NativeCheckProgress::Unsupported(report) => report,
+        };
+        if !source.admits(report) {
+            return Err("native Check report contains locations outside its verified authored source".into());
+        }
+        Ok(match progress {
+            NativeCheckProgress::Complete(report) => MainFlowEvaluation::Complete(report),
+            NativeCheckProgress::Partial(report) => MainFlowEvaluation::Partial(report),
+            NativeCheckProgress::Unsupported(report) => MainFlowEvaluation::Unsupported(report),
+        })
+    }
+}
