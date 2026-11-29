@@ -22305,3 +22305,88 @@ read:
         }
     }
 }
+
+#[test]
+fn projected_owner_seals_distinct_callees_as_one_ownership_protocol() {
+    let text = "%%start
+struct Row { u64 marker; u64 sentinel; u64[] child; }
+struct Pack { Row[] rows; }
+generic T;
+unit(*!(Row[]),u64,u64) mark = fn(view,index,value) { (*view)[index].marker = value; };
+generic T;
+*u64(*(Row[]),u64) link = fn(view,index) {
+    *u64 cell = &(*view)[index].marker;
+    cell
+};
+unit(u64,u64) run = fn(count,index) {
+    Row[count] backing;
+    Pack old = { .rows = backing; };
+    Pack live = old;
+    *u64 selected = link<bool>(&live.rows,index);
+    *selected;
+    *selected;
+    mark<bool>(&!live.rows,index,202);
+};
+run(5,4);
+%%end";
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let source = SourceIdentity::new("project".into(), "package".into(), "src/projected-multiple-callees.w".into(), "r1".into());
+        let prepare = |text: &str| {
+            let parsed = parse_source(source.clone(), text.to_owned(), &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            crate::prepare_scalar_project_with_access(
+                vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+                vec![source.clone()], ScalarPreparationInputs { target_layout: layout },
+                Some(wosy_stdlib_source::CheckedAccessComponent::linked()))
+        };
+        let prepared = prepare(text).unwrap_or_else(|failure| panic!("{:?}", failure.into_ordered_diagnostics()));
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        let ir = emit_scalar_build_project_llvm(&build).unwrap().to_text();
+        let run = project_function_name(&source, "run");
+        let caller = self_tail_test_body(&ir, "void", &run);
+        let mark = super::generic_specialization_name(&project_function_name(&source, "mark"), &[ScalarType::Bool]);
+        let link = super::generic_specialization_name(&project_function_name(&source, "link"), &[ScalarType::Bool]);
+        let word = if layout == ScalarTargetLayout::WASM32 { "i32" } else { "i64" };
+        let loan = caller.find(&format!("call {word} @{link}")).unwrap();
+        let write = caller.find(&format!("call void @{mark}")).unwrap();
+        let release = caller.find("call void @__wosy_core_free").unwrap();
+        assert!(loan < write && write < release && caller.contains("projected_array_pair"), "{caller}");
+
+        let unresolved = text.replace("run(5,4);", "
+unit(u64,u64) outside = fn(count,index) {
+    Row[count] direct;
+    mark<bool>(&!direct,index,5);
+};
+run(5,4);
+outside(5,4);");
+        let errors = match prepare(&unresolved) {
+            Ok(prepared) => analyze_scalar_build(&prepared).diagnostics().to_vec(),
+            Err(failure) => failure.into_ordered_diagnostics(),
+        };
+        assert!(errors.iter().any(|error| error.code == "B0003"
+            && error.message.contains("runtime array write requires the extent")), "{errors:?}");
+        assert!(errors.iter().any(|error| error.code == "B0003"
+            && error.message.contains("runtime array indexing requires the extent")), "{errors:?}");
+
+        let overlap = text.replace("    *selected;\n    *selected;\n    mark<bool>(&!live.rows,index,202);",
+            "    *selected;\n    mark<bool>(&!live.rows,index,202);\n    *selected;");
+        let errors = match prepare(&overlap) {
+            Ok(prepared) => analyze_scalar_build(&prepared).diagnostics().to_vec(),
+            Err(failure) => failure.into_ordered_diagnostics(),
+        };
+        assert!(errors.iter().flat_map(|error| &error.labels)
+            .any(|label| label.message == "origin of conflicting place or loan"), "{errors:?}");
+
+        if let Some(out) = std::env::var_os("WOSY_PROJECTED_OWNER_QUALIFICATION_IR_DIR") {
+            let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+            let adapter = format!(r#"
+define void @wosy_multiple_callees(i64 %count, i64 %index) {{
+    call void @{run}(i64 %count, i64 %index)
+    ret void
+}}
+"#);
+            write_projected_owner_qualification(out, target, "projected-multiple-callees", &ir, &adapter);
+        }
+    }
+}

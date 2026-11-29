@@ -11953,14 +11953,14 @@ impl ProjectReferenceResults {
         }
         let mut certified_projected = BTreeMap::new();
         for (caller, candidates) in projected_candidates {
-            let Some((first, origin)) = candidates.values().next() else { continue; };
-            if candidates.values().any(|(site, _)| site.target != first.target) { continue; }
+            let Some((_, origin)) = candidates.values().next() else { continue; };
+            let targets: BTreeSet<_> = candidates.values().map(|(site, _)| site.target).collect();
             let Some(lanes) = crate::scalar::static_calls::projected_fields(project, &origin.field)
                 else { continue; };
             let Some(query) = self.projected_array_extents(caller.0, caller.1, caller.2) else { continue; };
             let borrows = candidates.iter().map(|(&call, (_, borrow))| (call, borrow.clone())).collect();
             let Some(closed) = query.closed_owners(&lanes, borrows) else { continue; };
-            certified_projected.insert(caller, (first.target, closed));
+            certified_projected.insert(caller, (targets, closed));
             for (occurrence, (site, _)) in candidates {
                 local_sites.insert((caller, occurrence), site);
             }
@@ -12025,8 +12025,34 @@ impl ProjectReferenceResults {
                 sealed.extend(component);
             }
         }
-        plans.projected.extend(certified_projected.into_iter()
-            .filter_map(|(caller, (target, owner))| sealed.contains(&target).then_some((caller, owner))));
+        // A caller can share the checked pair with several distinct
+        // routes, but the caller's descriptor storage and cleanup are one
+        // indivisible protocol. A rejected use invalidates every route
+        // co-owned by that caller plus its forwarding component. Link the
+        // group as a star, then propagate each rejection once; do not
+        // repeatedly rescan every occurrence to compute the closure.
+        for (&key, route) in &routes {
+            if let PrivateRuntimeAccessRoute::Forward { target: Some(target), .. } = *route {
+                linked.entry(key).or_default().push(target);
+                linked.entry(target).or_default().push(key);
+            }
+        }
+        for (targets, _) in certified_projected.values() {
+            if let Some(&first) = targets.first() {
+                for &other in targets.iter().skip(1) {
+                    linked.entry(first).or_default().push(other);
+                    linked.entry(other).or_default().push(first);
+                }
+            }
+        }
+        let mut rejected: Vec<_> = routes.keys().copied().filter(|key| !sealed.contains(key)).collect();
+        while let Some(key) = rejected.pop() {
+            for &dependent in linked.get(&key).into_iter().flatten() {
+                if sealed.remove(&dependent) { rejected.push(dependent); }
+            }
+        }
+        plans.projected.extend(certified_projected.into_iter().filter_map(|(caller, (targets, owner))|
+            targets.iter().all(|target| sealed.contains(target)).then_some((caller, owner))));
         for target in sealed {
             if let Some(instances) = generic_instances.remove(&target) {
                 plans.generic_writers.insert(target, instances);
