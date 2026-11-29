@@ -5080,15 +5080,23 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %selector) {{
     }
 }
 
-#[test]
-fn checked_projected_reference_preserves_exclusive_backing_of_exact_named_producer() {
+fn check_named_exclusive_projected_receiver(relays: usize, artifact: &str) {
     let text = include_str!("fixtures/projected-owner-returned-indexed-reference.w")
         .replace("*u64(u64,u64) _make", "*!u64(u64,u64) _make")
         .replace("&root[0].tips[0].payload[index]", "&!root[0].tips[0].payload[index]")
         .replace("*u64 result = _make", "*!u64 result = _make")
         .replace("if (result == null) { 0 } else { *result }", "*result = 37; *result");
-    let source = source("checked_projected_exclusive_named", "src/main.w");
-    let escaped = text.replace("_make", "make");
+    let mut receivers = String::new();
+    let mut producer = "_make".to_owned();
+    for relay in 0..relays {
+        let name = format!("_relay{relay}");
+        receivers.push_str(&format!("*!u64(u64,u64) {name} = fn(count,index) {{ {producer}(count,index) }};\n"));
+        producer = name;
+    }
+    let text = text.replace("u64(u64,u64) observe", &format!("{receivers}u64(u64,u64) observe"))
+        .replace("*!u64 result = _make", &format!("*!u64 result = {producer}"));
+    let source = source(artifact, "src/main.w");
+    let escaped = text.replace(&producer, producer.trim_start_matches('_'));
     for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         let prepared = prepare_scalar_project_with_access(vec![(declarations(&source, &text), Vec::new())],
             vec![source.clone()], ScalarPreparationInputs { target_layout },
@@ -5112,7 +5120,7 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %index) {{
     ret i64 %result
 }}
 "#);
-            std::fs::write(std::path::PathBuf::from(dir).join(format!("{layout}-named-checked-exclusive.ll")),
+            std::fs::write(std::path::PathBuf::from(dir).join(format!("{layout}-{artifact}.ll")),
                 format!("{ir}{adapter}")).unwrap();
         }
         let result = prepare_scalar_project_with_access(vec![(declarations(&source, &escaped), Vec::new())],
@@ -5120,10 +5128,24 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %index) {{
             Some(wosy_stdlib_source::CheckedAccessComponent::linked()));
         match result {
             Err(failure) => assert!(!failure.diagnostics.is_empty()),
-            Ok(prepared) => assert!(!analyze_scalar_build(&prepared).diagnostics().is_empty(),
-                "{target_layout:?}: public producer cannot acquire the private receipt ABI"),
+            Ok(prepared) => {
+                let build = analyze_scalar_build(&prepared);
+                assert!(!build.diagnostics().is_empty() || emit_scalar_build_project_llvm(&build).is_err(),
+                    "{target_layout:?}: public producer or relay cannot acquire the private receipt ABI");
+            }
         }
     }
+}
+
+
+#[test]
+fn checked_projected_reference_preserves_exclusive_backing_of_exact_named_producer() {
+    check_named_exclusive_projected_receiver(0, "named-checked-exclusive");
+}
+
+#[test]
+fn checked_projected_reference_preserves_exclusive_backing_of_exact_named_relay() {
+    check_named_exclusive_projected_receiver(3, "named-relay-checked-exclusive");
 }
 
 #[test]

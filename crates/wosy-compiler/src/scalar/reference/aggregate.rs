@@ -6557,11 +6557,12 @@ fn closed_checked_backing_consumers(
 fn closed_checked_projected_forward(
     caller: &Body<'_>, occurrence: OccurrenceOrdinal, producer: BodyKey,
     declarations: &HashMap<(&SourceIdentity, ByteSpan), (usize, usize)>,
+    mode: ScalarReferenceMutability,
 ) -> Option<()> {
     if !caller.sites.boundary.parameters.iter().all(|formal| ordinary_value(&formal.ty))
         || !matches!(caller.sites.boundary.root_outputs.as_slice(), [RootOutputType {
-            output: 0, ty: ScalarType::CheckedReference { mutability: ScalarReferenceMutability::Shared, inner },
-        }] if ordinary_value(inner))
+            output: 0, ty: ScalarType::CheckedReference { mutability, inner },
+        }] if *mutability == mode && ordinary_value(inner))
         || !caller.sites.declared_unsafe_calls.is_empty()
         || !caller.sites.structure.module_storage_uses.is_empty()
     { return None; }
@@ -6584,7 +6585,7 @@ fn closed_checked_projected_forward(
     for id in origins {
         match caller.cfg.facts.get(id.0)? {
             ReferenceOrigin::Null { .. } => {},
-            ReferenceOrigin::Fresh { loan, .. } if matches!(loan.origin_place.binding.kind,
+            ReferenceOrigin::Fresh { loan, .. } if loan.mode == mode && matches!(loan.origin_place.binding.kind,
                 ReferenceBindingKind::CallOutput { point, output: 0 } if point == call) => fresh = true,
             _ => return None,
         }
@@ -9716,12 +9717,11 @@ fn closed_aggregates<'a>(
                                 && !receive.1
                             { continue 'projected; }
                             receivers.push((site.body, site.occurrence.0, receive));
-                        } else if mode == ScalarReferenceMutability::Shared
-                            && crate::scalar::typecheck::is_module_private_name(&function.name) && !function.body.unsafe_context
+                        } else if crate::scalar::typecheck::is_module_private_name(&function.name) && !function.body.unsafe_context
                             && !result.bodies.contains_key(&site.body)
                             && current != site.body
-                            && (closed_checked_projected_forward(&caller, site.occurrence, current, &declarations).is_some()
-                                || composed_indexed.get(&site.body).is_some_and(|plan|
+                            && (closed_checked_projected_forward(&caller, site.occurrence, current, &declarations, mode).is_some()
+                                || mode == ScalarReferenceMutability::Shared && composed_indexed.get(&site.body).is_some_and(|plan|
                                     plan.forwarded_checked.contains(&site.occurrence.0)))
                         {
                             wrappers.entry(site.body).or_default().insert(site.occurrence.0);
@@ -12528,7 +12528,7 @@ impl ProjectReferenceResults {
                     || uses.declaration_escapes.contains(&identity) || uses.exact_external_uses.contains(&call.body)
                     || uses.instantiated_initializers.contains_key(&call.body)
                 { return None; }
-                closed_checked_projected_forward(&caller, call.occurrence, target, &declarations)?;
+                closed_checked_projected_forward(&caller, call.occurrence, target, &declarations, ScalarReferenceMutability::Shared)?;
                 match relays.entry(call.body) {
                     std::collections::btree_map::Entry::Vacant(entry) => {
                         entry.insert((call.occurrence.0, variant));
