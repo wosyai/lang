@@ -74,7 +74,7 @@ enum Expr<'a> {
     Lexical(&'a ReferenceBindingId,&'a ScalarType),
     Module(Place<'a>),
     Binary(OccurrenceOrdinal,&'a BinaryOperator,OccurrenceOrdinal,&'a ScalarType),
-    Extend(OccurrenceOrdinal),
+    Convert(OccurrenceOrdinal, &'a ScalarType),
     Getter,
     FromFloatCall(Vec<OccurrenceOrdinal>,&'a ScalarType),
     ProviderCall(Vec<(OccurrenceOrdinal,&'a ScalarType)>),
@@ -97,15 +97,8 @@ fn expression(calls: &FunctionCallSites, at: OccurrenceOrdinal) -> Option<Expr<'
     if observed_getter_signature(calls,at).is_some() { return Some(Expr::Getter); }
     if let Some(args) = observed_float_argument_sites(calls,at,ty) { return Some(Expr::FromFloatCall(args,ty)); }
     if let Some(args) = observed_mixed_provider_arguments(calls,at) { return Some(Expr::ProviderCall(args)); }
-    use super::super::{CoreOperationId,ResolvedCallTarget};
-    if calls.resolved_call_site(at)?.target != ResolvedCallTarget::Core(CoreOperationId::IntExtend) { return None; }
-    let sig = calls.checked_call_signatures.get(&at)?;
-    if sig.parameters.as_slice() != [ScalarType::I32] || *ty != ScalarType::U64
-        || !matches!(sig.outputs.outputs.as_slice(),[out] if out.ty == ScalarType::U64)
-    { return None; }
-    let OccurrenceNode::Expression(arg) = st.edges.get(&(
-        OccurrenceParent::Expression(at),OccurrenceEdge::CallArgument(0)))? else { return None; };
-    (st.checked_types.expressions.get(arg)? == &ScalarType::I32).then_some(Expr::Extend(*arg))
+    let (argument, input) = super::exact_numeric_conversion(calls, at)?;
+    Some(Expr::Convert(argument, input))
 }
 
 pub(super) fn sites<'a>(calls: &'a FunctionCallSites, at: OccurrenceOrdinal,
@@ -121,7 +114,7 @@ pub(super) fn sites<'a>(calls: &'a FunctionCallSites, at: OccurrenceOrdinal,
                 if let Some((_,i)) = value.index { todo.push(i); }
             }
             Expr::Binary(l,_,r,_) => todo.extend([r,l]),
-            Expr::Extend(input) => { core(at); todo.push(input); }
+            Expr::Convert(input, _) => { core(at); todo.push(input); }
             Expr::Getter => core(at),
             Expr::FromFloatCall(args,_) => {
                 core(at);
@@ -158,7 +151,7 @@ pub(super) fn evaluate_pure_argument(calls: &FunctionCallSites, at: OccurrenceOr
 
 fn evaluate_in_lane(calls: &FunctionCallSites, at: OccurrenceOrdinal, roots: &IntegerRoots<'_>,
     row: &mut IntegerRow, use_current_cells: bool) -> Option<BigInt> {
-    enum Step<'a> { Eval(OccurrenceOrdinal), Read(Place<'a>), Apply(&'a BinaryOperator,&'a ScalarType), Extend }
+    enum Step<'a> { Eval(OccurrenceOrdinal), Read(Place<'a>), Apply(&'a BinaryOperator,&'a ScalarType), Convert(OccurrenceOrdinal,&'a ScalarType) }
     use Step::*;
     let charge = roots.callable_history?;
     let mut todo = vec![Eval(at)];
@@ -197,9 +190,10 @@ fn evaluate_in_lane(calls: &FunctionCallSites, at: OccurrenceOrdinal, roots: &In
                     if &ty != expected { return None; }
                     values.push(value);
                 }
-                Expr::Extend(input) => {
-                    if !use_current_cells { return None; }
-                    todo.extend([Extend,Eval(input)]);
+                Expr::Convert(input, ty) => {
+                    // The scalar operation itself is pure. Its operand still
+                    // goes through the same current-cell capability checks.
+                    todo.extend([Convert(at, ty), Eval(input)]);
                 }
             }
             Read(place) => {
@@ -214,11 +208,9 @@ fn evaluate_in_lane(calls: &FunctionCallSites, at: OccurrenceOrdinal, roots: &In
                 if value < min || value > max { return None; }
                 values.push(value);
             }
-            Extend => {
-                // The prepared operation sign-extends its i32 source. The
-                // unsigned destination interprets those same 64 bits as u64.
-                let signed = i32::try_from(&values.pop()?).ok()?;
-                values.push(BigInt::from(i64::from(signed) as u64));
+            Convert(site, input) => {
+                let (_, value) = super::apply_exact_integer_conversion(calls, site, input, values.pop()?)?;
+                values.push(value);
             }
         }
     }

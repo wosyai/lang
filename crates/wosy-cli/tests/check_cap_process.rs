@@ -3046,6 +3046,32 @@ fn exact_nested_wide_startup_distinguishes_rank_arithmetic_and_bitwise_controls(
 }
 
 #[test]
+fn completed_source_snapshot_recognizes_authored_signed_literals_only_with_live_authority() {
+    for layout in ["native", "wasm-wasip1"] {
+        let fixture = Fixture::new();
+        let source = r#"%%start
+            f32 fixed=-1.6;
+            i32 offset=-7;
+            i32 latest=0;
+            unit() dormant=fn{
+                latest=0;
+                core.require(fixed<0.0 && offset==-7,{.stdout="";.stderr="ordinary signed literal";.code=84;.files=[];});
+            };
+        %%end"#;
+        fixture.package("", layout, "dev", "", source);
+        assert_terminal(&fixture.run(&["--declared-package"]), 0, b"", b"");
+        fixture.package("", layout, "dev", "", &source.replace("fixed=-1.6", "fixed=1.6"));
+        assert!(!fixture.run(&["--declared-package"]).status.success());
+        fixture.package("", layout, "dev", "", &source.replace(
+            "                latest=0;", "                latest=0; fixed=1.6;"));
+        assert!(!fixture.run(&["--declared-package"]).status.success());
+        fixture.package("", layout, "dev", OPAQUE_CHECK_BUILDER, source);
+        assert!(!fixture.run(&["--declared-package"]).status.success(),
+            "an authored startup literal does not authorize an opaque artifact entry");
+    }
+}
+
+#[test]
 fn exact_plain_startup_return_applies_resolved_mixed_width_integer_conversions() {
     for layout in ["native", "wasm-wasip1"] {
         let fixture = Fixture::new();

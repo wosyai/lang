@@ -279,7 +279,9 @@ impl CompletedSourceValues {
                     // literal producer, not an incidental solver choice
                     // from a potentially varying startup call.
                     let exact_literal=match (&binding.value,&value) {
-                        (super::super::ScalarExpression::Integer {value,..},ObservedExactValue::Integer(_,actual))=>value==actual,
+                        (expression,ObservedExactValue::Integer(_,actual))=>
+                            // A typed unary negative can be the original exact literal too.
+                            super::super::typecheck::concrete_integer_literal(expression).is_some_and(|value| value.as_ref()==actual),
                         (super::super::ScalarExpression::Float {value,..},ObservedExactValue::F32(actual))=>
                             (*value as f32).to_bits()==actual.0,
                         (super::super::ScalarExpression::Boolean {value,..},ObservedExactValue::Boolean(actual))=>value==actual,

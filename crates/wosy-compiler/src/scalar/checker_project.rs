@@ -45421,6 +45421,36 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
 
     #[cfg(feature = "internal-checker")]
     #[test]
+    fn observed_pure_arguments_admit_conversions_but_not_disguised_current_reads() {
+        use super::super::checker_flow::{ProjectedStorage, test_prepare_pure_observed_return_argument};
+        let app=source("src/main.w","pure-mixed-width-argument");
+        let text=r#"%%start
+            i8 current=-123;
+            i32(i8) pure=fn(input){core.int_trunc<i32>(core.int_extend<u64>(input))};
+            i32(i8) reads=fn(input){core.int_trunc<i32>(core.int_extend<u64>(current)) + core.int_extend<i32>(input)};
+        %%end"#;
+        for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+            let prepared=prepare_checker_project(vec![(declarations(&app,text),Vec::new())],vec![app.clone()],
+                ScalarPreparationInputs {target_layout}).unwrap();
+            let (project,calls)=prepared.parts(); let root=&project.modules[0];
+            let identity=root.items.iter().find_map(|item|match item {
+                ScalarItem::Binding(b) if b.name=="current"=>Some(wosy_syntax::SourceSpan::new(app.clone(),b.name_span)),
+                _=>None,
+            }).unwrap();
+            let mut storage=ProjectedStorage::default();
+            storage.observe_scalar(identity,&ScalarType::I8,&BigInt::from(-123));
+            let body=|name| calls.function_body(0,root.items.iter().position(|x|
+                matches!(x,ScalarItem::Function(f) if f.name==name)).unwrap(),None).unwrap();
+            assert_eq!(test_prepare_pure_observed_return_argument(body("pure"),&(-128).into(),storage.clone(),false),Some((-128).into()));
+            assert_eq!(test_prepare_pure_observed_return_argument(body("reads"),&3.into(),storage.clone(),true),
+                Some((-120).into()),"same read succeeds only in the stateful lane");
+            assert_eq!(test_prepare_pure_observed_return_argument(body("reads"),&3.into(),storage,false),None,
+                "an authenticated pure conversion may not launder the stateful operand");
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
     fn observed_provider_uses_typed_integer_conversion_across_mutable_store() {
         use super::super::checker_flow::ProjectedStorage;
         use super::stateful_provider::{ProviderStop, take_requirement_results};

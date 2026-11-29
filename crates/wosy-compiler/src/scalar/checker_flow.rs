@@ -4514,6 +4514,33 @@ pub(super) fn search_callable_history_frame(
 }
 
 #[cfg(all(test, feature = "internal-checker"))]
+pub(super) fn test_prepare_pure_observed_return_argument(
+    calls: &FunctionCallSites, input: &BigInt, storage: ProjectedStorage, allow_current: bool,
+) -> Option<BigInt> {
+    let [parameter] = calls.boundary.parameters.as_slice() else { return None; };
+    let [formal] = calls.boundary.checker_parameter_bindings.as_deref()? else { return None; };
+    let [block] = calls.structure.blocks.as_slice() else { return None; };
+    let [item] = block.items.as_slice() else { return None; };
+    let BlockItemKind::FinalOutput(slot) = item.kind else { return None; };
+    let mut roots = IntegerRoots::default();
+    roots.add(formal, &parameter.ty);
+    let work = std::cell::Cell::new(0);
+    let tracker = std::cell::RefCell::new(CallableHistories {
+        shared: false, work: &work, outgoing_call: None, scalar_return_steps: None, step_owner: None,
+        stopped: false, nodes: Vec::new(), interned: HashMap::new(),
+        unit_return_arity: None, unit_return_paths: None, received_unit_paths: None,
+    });
+    roots.callable_history = Some(&tracker);
+    let mut row = exact_integer_entry_row(&[input]);
+    row.storage = Some(Rc::new(storage));
+    if allow_current {
+        observed_integer::evaluate(calls, slot.expression, &roots, &mut row)
+    } else {
+        observed_integer::evaluate_pure_argument(calls, slot.expression, &roots, &mut row)
+    }
+}
+
+#[cfg(all(test, feature = "internal-checker"))]
 pub(super) fn test_first_complete_history_packet(
     calls: &FunctionCallSites, mut inspect: impl FnMut(IntegerCheckFailure<'_>),
 ) -> Option<()> {
@@ -5988,7 +6015,7 @@ fn compute_observed_unit_operands(calls: &FunctionCallSites, expression: Occurre
         }
         if !calls.structure.prepared_range_binary.contains_key(argument) { continue; }
         // Only literal and lexical arithmetic leaves are admitted. The
-        // same evaluator rejects a storage read, getter, or any other call
+        // same evaluator rejects a storage read, getter, or impure call
         // before consuming an effect in this lane.
         #[cfg(test)]
         OBSERVED_UNIT_ARGUMENT_EVALUATIONS.with(|total| total.set(total.get().saturating_add(1)));
@@ -13032,7 +13059,7 @@ impl<'a> ExactIntegerTree<'a> {
 }
 
 #[cfg(feature = "internal-checker")]
-fn exact_numeric_conversion(
+pub(super) fn exact_numeric_conversion(
     calls: &FunctionCallSites, site: OccurrenceOrdinal,
 ) -> Option<(OccurrenceOrdinal, &ScalarType)> {
     use super::{CoreOperationId, ResolvedCallTarget};
