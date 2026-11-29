@@ -202,7 +202,7 @@ pub(super) fn bind_formal<'ctx>(
     // exactly the root paired with this same sidecar; no runtime comparison
     // or duplicate allocation is needed in the callee.
     let pairs = read_tree_records(context, state, storage, &input.shape, Some(backing))?;
-    super::projected_owner::bind_tree_formal(context, state, formal, name, ty, backing, input, pairs)
+    super::projected_owner::bind_tree_formal(context, state, formal, name, ty, backing, storage, input, pairs)
 }
 
 pub(super) fn repack_retired_children<'ctx>(

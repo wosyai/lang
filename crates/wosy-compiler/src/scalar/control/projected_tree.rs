@@ -68,7 +68,7 @@ pub(crate) enum IndexedTreeInputOrigin {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(super) enum IndexedTreeInputKey {
+pub(crate) enum IndexedTreeInputKey {
     Call(usize),
     Formal(usize),
 }
@@ -96,7 +96,7 @@ impl IndexedTreeInput {
 
 #[derive(Clone, Debug)]
 pub(crate) struct IndexedTreeHandoffLane {
-    pub(crate) receipt: usize,
+    pub(crate) receipt: IndexedTreeInputKey,
     pub(crate) owner: ReferenceBindingId,
     pub(crate) input: IndexedTreeInput,
     // A precise subset of source slots can be retired before this actual move.

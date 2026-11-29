@@ -4642,6 +4642,104 @@ fn indexed_tree_owning_formal_receives_the_original_caller_sidecar() {
 }
 
 #[test]
+fn indexed_tree_handoff_forwards_original_receipts_through_private_owning_formals() {
+    let original = include_str!("fixtures/projected-owner-returned-indexed-tree.w");
+    let mut fixture = original.replace("u64(u64,u64) observe = fn(count,index) {\n    Branch[] incoming = _build(count);",
+        "u64(Branch[],u64) _read = fn(incoming,index) {");
+    let mut suffix = String::new();
+    // Several owned handoffs are independently checked. A middle formal
+    // moves to a new binding before forwarding its original sidecar.
+    for hop in 0..16 {
+        let next = if hop == 0 { "_read".to_owned() } else { format!("_hop{}",hop-1) };
+        suffix.push_str(&format!("u64(Branch[],u64) _hop{hop} = fn(owner,index) {{ Branch[] moved = owner; {next}(moved,index) }};\n"));
+    }
+    suffix.push_str("u64(u64,u64) observe = fn(count,index) { Branch[] from = _build(count); _hop15(from,index) };\n%%end");
+    fixture = fixture.replace("%%end", &suffix);
+    let src = source("projected_indexed_tree_formal_chain", "src/main.w");
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let build = |fixture| {
+            let prepared = prepare_scalar_project_with_access(
+                vec![(declarations(&src, fixture), Vec::new())], vec![src.clone()],
+                ScalarPreparationInputs { target_layout },
+                Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+            ).unwrap_or_else(|failure| panic!("{target_layout:?}: {:?}", failure.diagnostics));
+            let build = analyze_scalar_build(&prepared);
+            assert!(build.diagnostics().is_empty(), "{target_layout:?}: {:?}", build.diagnostics());
+            emit_scalar_build_project_llvm(&build).unwrap().to_text()
+        };
+        let llvm = build(&fixture);
+        let duplicate = fixture.replace("_hop14(moved,index)", "_double(moved,index,moved)")
+            .replace("%%end", r#"u64(Branch[],u64,Branch[]) _double = fn(left,index,right) {
+    *(u64[]) first = &left[0].tips[0].payload;
+    *(u64[]) second = &right[0].tips[1].payload;
+    (*first)[index] + (*second)[0]
+};
+%%end"#);
+        let diagnostics = match prepare_scalar_project_with_access(
+            vec![(declarations(&src, &duplicate), Vec::new())], vec![src.clone()],
+            ScalarPreparationInputs { target_layout },
+            Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+        ) {
+            Ok(prepared) => analyze_scalar_build(&prepared).diagnostics().to_vec(),
+            Err(failure) => failure.diagnostics.clone(),
+        };
+        assert!(!diagnostics.is_empty(), "{target_layout:?} accepted duplicate consumption of one owning formal");
+
+        let context = Context::create();
+        let mem = MemoryBuffer::create_from_memory_range_copy(llvm.as_bytes(), "owning handoff chain");
+        let module = context.create_module_from_ir(mem).unwrap();
+        module.verify().unwrap();
+        use inkwell::values::AnyValue;
+        for hop in 0..16 {
+            let relay = module.get_function(&function_with_suffix(&module, &format!("_hop{hop}"))).unwrap();
+            assert_eq!(relay.get_linkage(), inkwell::module::Linkage::Internal);
+            assert_eq!(relay.count_params(), 3);
+            let ir = relay.print_to_string().to_string();
+            assert!(!ir.contains("__wosy_core_free") && !ir.contains("__wosy_core_alloc"), "{ir}");
+            let call = relay.get_basic_blocks().into_iter().flat_map(|block| block.get_instructions())
+                .find(|point| point.get_opcode() == InstructionOpcode::Call).unwrap();
+            assert_eq!(call.get_operand(2).unwrap().value(), relay.get_last_param(), "{ir}");
+        }
+        let terminal = module.get_function(&function_with_suffix(&module, "_read")).unwrap().print_to_string().to_string();
+        assert_eq!(terminal.matches("call void @__wosy_core_free(").count(), 4, "{terminal}");
+
+        let retired = fixture
+            .replace("    *(u64[]) second = &incoming[0].tips[1].payload;\n", "")
+            .replace("(*first)[index] + (*second)[0]", "(*first)[index]")
+            .replace("Branch[] moved = owner; _hop7(moved,index)",
+                "Branch[] moved = owner; if (index != 0) { unsafe { core.free(&moved[0].tips[1].payload); }; } else {}; _hop7(moved,index)");
+        let retired_llvm = build(&retired);
+        let retired_mem = MemoryBuffer::create_from_memory_range_copy(retired_llvm.as_bytes(), "retired middle formal");
+        let retired_module = context.create_module_from_ir(retired_mem).unwrap();
+        retired_module.verify().unwrap();
+        let retired_step = retired_module.get_function(&function_with_suffix(&retired_module, "_hop8")).unwrap()
+            .print_to_string().to_string();
+        assert!(retired_step.contains("tree_handoff_retained_child"), "{retired_step}");
+        assert_eq!(retired_step.matches("call void @__wosy_core_free(").count(), 1, "{retired_step}");
+        let retired_terminal = retired_module.get_function(&function_with_suffix(&retired_module, "_read")).unwrap()
+            .print_to_string().to_string();
+        assert!(retired_terminal.contains("tree_received_live"), "{retired_terminal}");
+        assert_eq!(retired_terminal.matches("call void @__wosy_core_free(").count(), 4, "{retired_terminal}");
+        if let Some(path) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
+            let layout = if target_layout == ScalarTargetLayout::NATIVE64 { "native64" } else { "wasm32" };
+            let llvm = llvm.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
+            let observer = function_with_suffix(&module, "observe");
+            let adapter = format!(r#"
+define i64 @wosy_checked_projected_observe(i64 %count, i64 %index) {{
+    %value = call i64 @{observer}(i64 %count, i64 %index)
+    ret i64 %value
+}}
+"#);
+            std::fs::write(std::path::Path::new(&path).join(format!("projected-formal-chain-{layout}.ll")),
+                format!("{llvm}{adapter}")).unwrap();
+            let llvm = retired_llvm.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
+            std::fs::write(std::path::Path::new(&path).join(format!("projected-formal-chain-retired-{layout}.ll")),
+                format!("{llvm}{adapter}")).unwrap();
+        }
+    }
+}
+
+#[test]
 fn indexed_tree_handoff_preserves_previously_retired_child_state() {
     let input = include_str!("fixtures/projected-owner-returned-indexed-tree.w");
     let source_text = input.replace("u64(u64,u64) observe = fn(count,index) {", r#"u64(Branch[],u64) _read = fn(incoming,index) {

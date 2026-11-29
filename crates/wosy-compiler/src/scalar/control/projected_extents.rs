@@ -1057,8 +1057,7 @@ impl<'a> ProjectedExtents<'a> {
         }
         let mut tree_handoff = None;
         if let Some((occurrence, point)) = handoff {
-            if !formals.is_empty()
-                || !self.facts.indexed_owner_root_releases.is_empty()
+            if !self.facts.indexed_owner_root_releases.is_empty()
                 || self.cfg.primary_call_point(occurrence) != Some(point)
                 || !call_points.insert(point)
             { return None; }
@@ -1073,7 +1072,6 @@ impl<'a> ProjectedExtents<'a> {
             for (formal, &argument) in argument_points.iter().enumerate() {
                 let K::Read { binding: owner } = &self.cfg.points.get(argument.0)?.kind else { continue; };
                 let Some(&key) = by_owner.get(owner) else { continue; };
-                let IndexedTreeInputKey::Call(receipt) = key else { return None; };
                 let input = *inputs.get(&key)?;
                 let transfer = point_of_exact_move(self.cfg, argument)?;
                 let K::Move { ty: ScalarType::RuntimeArray { element, .. }, .. } = &self.cfg.points.get(transfer.0)?.kind
@@ -1085,7 +1083,7 @@ impl<'a> ProjectedExtents<'a> {
                     || indexed_plain_releases.remove(owner).is_none()
                 { return None; }
                 lanes.insert(formal, IndexedTreeHandoffLane {
-                    receipt, owner: owner.clone(), input: input.clone(), retired: BTreeSet::new(),
+                    receipt: key, owner: owner.clone(), input: input.clone(), retired: BTreeSet::new(),
                     cohort_conditions: BTreeSet::new(),
                 });
             }
@@ -1268,7 +1266,7 @@ impl<'a> ProjectedExtents<'a> {
                     reaches_handoff.get(next.0).copied().unwrap_or(false));
             }
             for lane in handoff.lanes.values_mut() {
-                let key = IndexedTreeInputKey::Call(lane.receipt);
+                let key = lane.receipt;
                 for (&(_, slot), addresses) in child_events.range((key, 0)..=(key, usize::MAX)) {
                     if addresses.iter().any(|address| reaches_handoff.get(address.0) == Some(&true)) {
                         lane.retired.insert(slot);

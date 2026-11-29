@@ -138,6 +138,7 @@ impl<'ctx> ProjectedPairSlot<'ctx> {
 
 use crate::scalar::control::{ClosedProjectedOwner, EmittableProjectedBinding, EmittableProjectedBindingEvent};
 use crate::scalar::{ReferenceBindingId, ScalarStructFieldId};
+use crate::scalar::control::projected_tree::IndexedTreeInputKey;
 
 #[derive(Clone)]
 struct NamedPair<'ctx> {
@@ -256,7 +257,7 @@ pub(super) struct ProjectedOwnerEmitter<'ctx> {
     pending_trees: BTreeMap<usize, Vec<IndexedTreeRecord<'ctx>>>,
     received_trees: BTreeSet<usize>,
     tree_formals: BTreeSet<usize>,
-    handoff_sidecars: BTreeMap<usize, PointerValue<'ctx>>,
+    handoff_sidecars: BTreeMap<IndexedTreeInputKey, PointerValue<'ctx>>,
     handed_off_tree: bool,
     released: bool,
     returned: bool,
@@ -1243,8 +1244,9 @@ pub(super) fn stage_tree_input<'ctx>(
     if !frame.plan.received_trees.contains_key(&occurrence)
         || frame.pending_trees.insert(occurrence, pairs).is_some()
     { return Err("duplicate indexed tree output receipt".into()); }
-    if frame.plan.tree_handoff.as_ref().is_some_and(|handoff| handoff.lanes.values().any(|lane| lane.receipt == occurrence))
-        && frame.handoff_sidecars.insert(occurrence, storage).is_some()
+    let key = IndexedTreeInputKey::Call(occurrence);
+    if frame.plan.tree_handoff.as_ref().is_some_and(|handoff| handoff.lanes.values().any(|lane| lane.receipt == key))
+        && frame.handoff_sidecars.insert(key, storage).is_some()
     { return Err("duplicate indexed tree outgoing sidecar".into()); }
     Ok(())
 }
@@ -1271,7 +1273,7 @@ pub(super) fn bind_tree_input<'ctx>(
 
 pub(super) fn bind_tree_formal<'ctx>(
     context: &'ctx Context, state: &mut EmitState<'ctx, '_>, formal: usize,
-    name: &str, ty: &ScalarType, backing: PointerValue<'ctx>,
+    name: &str, ty: &ScalarType, backing: PointerValue<'ctx>, storage: PointerValue<'ctx>,
     input: crate::scalar::control::projected_tree::IndexedTreeInput,
     pairs: Vec<IndexedTreeRecord<'ctx>>,
 ) -> Result<(), String> {
@@ -1280,6 +1282,10 @@ pub(super) fn bind_tree_formal<'ctx>(
         || !matches!(ty, ScalarType::RuntimeArray { element, .. } if element.as_ref() == &input.shape.root_element)
         || !frame.tree_formals.insert(formal)
     { return Err("indexed tree input changed its typed formal".into()); }
+    let key = IndexedTreeInputKey::Formal(formal);
+    if frame.plan.tree_handoff.as_ref().is_some_and(|handoff| handoff.lanes.values().any(|lane| lane.receipt == key))
+        && frame.handoff_sidecars.insert(key, storage).is_some()
+    { return Err("duplicate indexed tree outgoing formal sidecar".into()); }
     install_tree_input(context, state, input, name, ty, backing, pairs)
 }
 
