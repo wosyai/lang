@@ -3829,7 +3829,7 @@ impl ClosedAggregates {
                         forward_uses = Some((declarations, census));
                     }
                     let (declarations, census) = forward_uses.as_ref().expect("authored inline forwarding census");
-                    let selected = if lexical_checked_forward_terminal(&caller, occurrence, point, mode, optional).is_some() {
+                    let selected = if lexical_checked_forward_terminal(&caller, occurrence, point, mode, optional, Some(project)).is_some() {
                         BTreeSet::from([ordinal])
                     } else {
                         candidate_mixed.entry((body, mode == ScalarReferenceMutability::Mutable))
@@ -3898,7 +3898,7 @@ impl ClosedAggregates {
                                         .ok_or("missing exact sibling relay arm")?;
                                     if other == body || other == target || authored.body.unsafe_context
                                         || !crate::scalar::typecheck::is_module_private_name(&wrapper.name)
-                                        || closed_checked_projected_forward(&sibling, occurrence, target, declarations, mode).is_none()
+                                        || closed_checked_projected_forward(&sibling, occurrence, target, declarations, mode, Some(project)).is_none()
                                     { return Err("another caller would escape the selected direct original".into()); }
                                     if named_relays.insert(other, occurrence.0).is_some_and(|previous| previous != occurrence.0) {
                                         return Err("sibling relay has conflicting original output occurrences".into());
@@ -3995,7 +3995,7 @@ impl ClosedAggregates {
                             let authored = match user.2 { Some(arm) => wrapper.overload_arms.get(arm), None => Some(wrapper) }
                                 .ok_or("missing exact relay arm of returned inline allocation")?;
                             if !crate::scalar::typecheck::is_module_private_name(&wrapper.name) || authored.body.unsafe_context
-                                || closed_checked_projected_forward(&caller, occurrence, target, declarations, mode).is_none()
+                                || closed_checked_projected_forward(&caller, occurrence, target, declarations, mode, Some(project)).is_none()
                             { return Err("unsealed caller use of a returned inline allocation".into()); }
                             if named_relays.insert(user, occurrence.0).is_some_and(|prior| prior != occurrence.0) {
                                 return Err("conflicting lexical forwarding for a returned inline allocation".into());
@@ -6845,9 +6845,9 @@ fn closed_checked_backing_consumers(
 fn closed_checked_projected_forward(
     caller: &Body<'_>, occurrence: OccurrenceOrdinal, producer: BodyKey,
     declarations: &HashMap<(&SourceIdentity, ByteSpan), (usize, usize)>,
-    mode: ScalarReferenceMutability,
+    mode: ScalarReferenceMutability, project: Option<&ScalarProject>,
 ) -> Option<()> {
-    if !caller.sites.boundary.parameters.iter().all(|formal| ordinary_value(&formal.ty))
+    if !caller.sites.boundary.parameters.iter().all(|formal| project.map_or_else(|| ordinary_value(&formal.ty), |project| passive_checked_relay_argument(project, &formal.ty)))
         || !matches!(caller.sites.boundary.root_outputs.as_slice(), [RootOutputType {
             output: 0, ty: ScalarType::CheckedReference { mutability, inner },
         }] if *mutability == mode && ordinary_value(inner))
@@ -6859,7 +6859,7 @@ fn closed_checked_projected_forward(
         let call = caller.cfg.primary_call_point(occurrence)?;
         if target_body(declarations, caller.cfg, call)? != producer { return None; }
         let (_, optional) = checked_projected_call_origins(caller, call, mode)?;
-        return lexical_checked_forward_terminal(caller, occurrence, call, mode, optional);
+        return lexical_checked_forward_terminal(caller, occurrence, call, mode, optional, project);
     };
     if !matches!(&item.kind, BlockItemKind::FinalOutput(slot) if slot.output == 0 && slot.expression == occurrence) {
         return None;
@@ -7252,10 +7252,10 @@ fn exact_inline_conditional_return_leaves(
 
 fn lexical_checked_forward_terminal(
     caller: &Body<'_>, occurrence: OccurrenceOrdinal, call: CfgPointId,
-    mode: ScalarReferenceMutability, optional: bool,
+    mode: ScalarReferenceMutability, optional: bool, project: Option<&ScalarProject>,
 ) -> Option<()> {
     if !wholly_checked_receiver_body(caller)
-        || !caller.sites.boundary.parameters.iter().all(|formal| ordinary_value(&formal.ty))
+        || !caller.sites.boundary.parameters.iter().all(|formal| project.map_or_else(|| ordinary_value(&formal.ty), |project| passive_checked_relay_argument(project, &formal.ty)))
         || !matches!(caller.sites.boundary.root_outputs.as_slice(), [RootOutputType {
             output: 0, ty: ScalarType::CheckedReference { inner, mutability },
         }] if *mutability == mode && ordinary_value(inner))
@@ -10235,7 +10235,7 @@ fn closed_aggregates<'a>(
                             && !result.bodies.contains_key(&site.body)
                             && found.is_some_and(|point| target_body(&declarations, caller.cfg, point) == Some(current))
                             && (current != site.body && (
-                                    closed_checked_projected_forward(&caller, site.occurrence, current, &declarations, mode).is_some()
+                                    closed_checked_projected_forward(&caller, site.occurrence, current, &declarations, mode, None).is_some()
                                     || mode == ScalarReferenceMutability::Shared && composed_indexed.get(&site.body).is_some_and(|plan|
                                         plan.forwarded_checked.contains(&site.occurrence.0)))
                                 // A recursive leaf is reached only after a real
@@ -13129,7 +13129,7 @@ impl ProjectReferenceResults {
                 let relay = match relays.entry(call.body) {
                     std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::btree_map::Entry::Vacant(entry) => {
-                        let leaves = if call.body != target && closed_checked_projected_forward(&caller, call.occurrence, target, &declarations, mode).is_some() {
+                        let leaves = if call.body != target && closed_checked_projected_forward(&caller, call.occurrence, target, &declarations, mode, Some(project)).is_some() {
                             BTreeSet::from([call.occurrence.0])
                         } else {
                             let exact = self.projected_array_extents(call.body.0, call.body.1, call.body.2)?;

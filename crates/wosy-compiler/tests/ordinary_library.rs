@@ -5207,6 +5207,15 @@ fn checked_projected_reference_forwards_a_selected_anonymous_original_to_its_cal
             "{ Tag tag = { .delta = 1; .markers = [17,19]; }; _choose(count,selector,tag) }")
         .replace("*u64(u64) _direct = fn(count) {\n    Branch[count+1]",
             "*u64(u64,Tag) _direct = fn(count,tag) {\n    tag.markers[0];\n    Branch[count+1]");
+    let mixed_passive_copy_peers = mixed_passive_copy
+        .replace("%%end", r#"*u64(u64,Tag) _peer1 = fn(count,tag) { *u64 first = _direct(count,tag); *u64 next = first; next };
+*u64(u64,Tag) _peer2 = fn(count,tag) { tag.markers[0]; _peer1(count,tag) };
+u64(u64) observe_sibling = fn(count) {
+    Tag tag = { .delta = 1; .markers = [17,19]; };
+    *u64 held = _peer2(count+tag.delta,tag);
+    *held
+};
+%%end"#);
     let (before_choose, choose_tail) = mixed.split_once("*u64(u64,u64) _choose").unwrap();
     let (choose_body, remaining) = choose_tail.split_once("*u64(u64,u64) _later").unwrap();
     let two_mixed = format!("{before_choose}*u64(u64,u64) _choose{choose_body}*u64(u64,u64) _other{choose_body}*u64(u64,u64) _later{remaining}")
@@ -5228,7 +5237,8 @@ fn checked_projected_reference_forwards_a_selected_anonymous_original_to_its_cal
         ("-mixed", &mixed), ("-mixed-null", &mixed_nullable), ("-mixed-named-null", &mixed_named_nullable), ("-mixed-exclusive", &mixed_exclusive), ("-mixed-sibling", &mixed_sibling),
         ("-mixed-sibling-discard", &mixed_sibling_discard), ("-mixed-sibling-immediate", &mixed_sibling_immediate),
         ("-mixed-sibling-peers", &mixed_sibling_peers), ("-mixed-sibling-peers-null", &mixed_sibling_peers_null),
-        ("-mixed-overload", &mixed_overload), ("-mixed-passive-copy", &mixed_passive_copy), ("-mixed-two-roots", &two_mixed), ("-mixed-two-roots-null", &two_mixed_nullable)] {
+        ("-mixed-overload", &mixed_overload), ("-mixed-passive-copy", &mixed_passive_copy),
+        ("-mixed-passive-copy-peers", &mixed_passive_copy_peers), ("-mixed-two-roots", &two_mixed), ("-mixed-two-roots-null", &two_mixed_nullable)] {
         for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
             let prepared = prepare_scalar_project_with_access(vec![(declarations(&source, &text), Vec::new())],
                 vec![source.clone()], ScalarPreparationInputs { target_layout }, Some(wosy_stdlib_source::CheckedAccessComponent::linked()))
@@ -5242,7 +5252,7 @@ fn checked_projected_reference_forwards_a_selected_anonymous_original_to_its_cal
             module.verify().unwrap();
             use inkwell::values::AnyValue;
             let relay = module.get_function(&function_with_suffix(&module, "_choose")).unwrap();
-            assert_eq!(relay.count_params(), if suffix == "-mixed-passive-copy" { 4 } else { 3 });
+            assert_eq!(relay.count_params(), if suffix.starts_with("-mixed-passive-copy") { 4 } else { 3 });
             let body = relay.print_to_string().to_string();
             assert_eq!(body.lines().filter(|line| line.contains("inline_checked_backing_call") && line.contains(" = call ")).count(), if suffix.contains("-conditional") { 2 } else { 1 });
             assert!(!body.contains("@__wosy_core_alloc") && !body.contains("@__wosy_core_free"));
@@ -5253,8 +5263,8 @@ fn checked_projected_reference_forwards_a_selected_anonymous_original_to_its_cal
                     .filter_map(|instruction| CallSiteValue::try_from(instruction).ok()?.get_called_fn_value());
                 let producer = direct.next().expect("named leaf and anonymous leaf must use the same output ABI");
                 assert!(direct.next().is_none());
-                assert_eq!(producer.count_params(), if suffix == "-mixed-passive-copy" { 3 } else { 2 });
-                if suffix == "-mixed-passive-copy" {
+                assert_eq!(producer.count_params(), if suffix.starts_with("-mixed-passive-copy") { 3 } else { 2 });
+                if suffix.starts_with("-mixed-passive-copy") {
                     assert!(relay.get_nth_param(2).unwrap().is_pointer_value());
                     assert!(producer.get_nth_param(1).unwrap().is_pointer_value());
                     let producer_ir = producer.print_to_string().to_string();
@@ -5289,13 +5299,13 @@ fn checked_projected_reference_forwards_a_selected_anonymous_original_to_its_cal
                 for name in ["_peer1", "_peer2"] {
                     let peer = module.get_function(&function_with_suffix(&module, name)).unwrap();
                     let ir = peer.print_to_string().to_string();
-                    assert_eq!(peer.count_params(), 2);
+                    assert_eq!(peer.count_params(), if suffix.starts_with("-mixed-passive-copy") { 3 } else { 2 });
                     assert!(ir.contains("checked_backing_call = call") && !ir.contains("alloca ptr")
                         && !ir.contains("@__wosy_core_alloc") && !ir.contains("@__wosy_core_free"), "{ir}");
                 }
             }
             assert_eq!(ir.lines().filter(|line| line.contains("call void @__wosy_core_free(ptr %checked_backing_base")).count(),
-                if suffix.starts_with("-mixed-sibling") || suffix.starts_with("-mixed-two-roots") { 2 } else { 1 });
+                if suffix.starts_with("-mixed-sibling") || suffix.ends_with("-passive-copy-peers") || suffix.starts_with("-mixed-two-roots") { 2 } else { 1 });
             let observer = function_with_suffix(&module, "observe");
             if let Some(dir) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
                 let layout = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
@@ -5320,7 +5330,7 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %selector) {{
                     std::fs::write(dir.join(format!("{layout}-checked-anonymous-result-forward{suffix}-other.ll")),
                         format!("{ir}{actual}")).unwrap();
                 }
-                if suffix.starts_with("-mixed-sibling") {
+                if suffix.starts_with("-mixed-sibling") || suffix.ends_with("-passive-copy-peers") {
                     let sibling = function_with_suffix(&module, "observe_sibling");
                     let adapter = format!(r#"
 define i64 @wosy_checked_projected_observe(i64 %count, i64 %selector) {{
@@ -5348,7 +5358,7 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %selector) {{
                 assert!(!built.diagnostics().is_empty() || emit_scalar_build_project_llvm(&built).is_err(),
                     "an unresolved mixed caller cannot share another wrapper's sealed physical backing");
             }
-            if suffix == "-mixed-passive-copy" {
+            if suffix.starts_with("-mixed-passive-copy") {
                 let noncopy = text.replace("struct copy Tag", "struct Tag");
                 assert_ne!(noncopy, *text);
                 let unsafe_plan = prepare_scalar_project_with_access(vec![(declarations(&source, &noncopy), Vec::new())],
