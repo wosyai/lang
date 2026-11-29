@@ -53,6 +53,8 @@ pub struct StoredSemanticSnapshot {
     pub root: SemanticSnapshotRoot,
     pub scope: SemanticSnapshotScope,
     pub children: SemanticSnapshotChildren,
+    pub checker_epoch: super::MainFlowSemanticEpoch,
+    pub check_input: NodeId,
 }
 
 pub(super) struct SnapshotPlan {
@@ -190,6 +192,8 @@ impl SourceStore {
         }
         let check: CheckProjection = serde_json::from_slice(&component(children.check, Kind::SemanticCheck)?.data)?;
         self.retained_semantic_payload(&check.payload, false)?;
-        Ok(Some(StoredSemanticSnapshot { root, scope, children }))
+        let checker_epoch = super::MainFlowSemanticEpoch { checker_image: check.image,
+            semantic_policy: check.policy, result_schema: check.schema };
+        Ok(Some(StoredSemanticSnapshot { root, scope, children, checker_epoch, check_input: check.input }))
     }
 }

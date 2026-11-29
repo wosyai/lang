@@ -61,5 +61,9 @@ impl SemanticSnapshotRoot {
         }))
     }
 
+    /// Interpret an identifier from a local selector. This does not
+    /// attest that the immutable root exists or has complete closure.
+    pub fn from_identity(id: NodeId) -> Self { Self(id) }
+
     pub fn identity(self) -> NodeId { self.0 }
 }

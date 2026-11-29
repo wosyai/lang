@@ -191,6 +191,51 @@ impl SelectedMainFlowInput {
     /// This is the internal client submission path. There is no default
     /// embedded checker and an unavailable context has no Check result.
     #[doc(hidden)]
+    /// Resolve or produce a complete historical graph, then select it
+    /// for this exact still-live SQLite acknowledgement. No Check effects
+    /// or external builder run here; ordinary default routing is unchanged.
+    #[cfg(target_os = "linux")]
+    pub async fn persist_semantic_snapshot<C: wosy_daemon::EmbeddedMainFlowChecker>(
+        &self, client: &mut SqliteSourceState,
+        coordinator: &Arc<wosy_daemon::MainFlowCheckCoordinator<C>>,
+        source_limits: wosy_daemon::BaseCstAdmissionLimits, output_bytes: usize,
+        build_first: bool, deadline: Instant, max_authored_source_bytes: usize,
+    ) -> Result<Option<wosy_protocol::SemanticSnapshotRoot>>
+    where C::Report: serde::Serialize {
+        let profile = self.input.profile();
+        let selection = self.source.selection();
+        let revalidate = |client: &mut SqliteSourceState| {
+            reobserve(client, &self.source, profile, deadline, max_authored_source_bytes)
+        };
+        if revalidate(client)?.is_some() { return Ok(None); }
+        let epoch = coordinator.epoch();
+        let matches = |row: &wosy_daemon::StoredSemanticSnapshot| {
+            row.scope.authored == selection.root && row.scope.project == selection.project
+                && row.scope.target == selection.target && row.scope.profile == profile
+                && row.checker_epoch == epoch && row.check_input == self.input.identity()
+        };
+        let already = match client.acknowledged_semantic_snapshot(&self.source, profile)? {
+            Some(id) => coordinator.read_semantic_snapshot(id).await?.filter(matches),
+            None => None,
+        };
+        let snapshot = if let Some(row) = already { row.root } else {
+            let Some(new) = coordinator.persist_common_semantic_snapshot(selection.clone(), profile.to_owned(),
+                source_limits, output_bytes, build_first, deadline.into_std()).await? else { return Ok(None); };
+            let Some(row) = coordinator.read_semantic_snapshot(new).await?.filter(matches)
+                else { return Err("durable semantic snapshot does not match the selected checker/source".into()); };
+            row.root
+        };
+        if revalidate(client)?.is_some() { return Ok(None); }
+        let activated = client.select_durable_semantic(&self.source, profile, snapshot, |tx| {
+            if Instant::now() >= deadline { return Ok(false); }
+            match coordinator.finish_semantic_snapshot(epoch, || tx.commit()) {
+                Some(result) => { result?; Ok(true) }
+                None => Ok(false),
+            }
+        })?;
+        Ok(activated.then_some(snapshot))
+    }
+
     pub async fn check<C: wosy_daemon::EmbeddedMainFlowChecker>(
         &self, client: &mut SqliteSourceState, coordinator: Option<&Arc<wosy_daemon::MainFlowCheckCoordinator<C>>>,
         deadline: Instant, max_authored_source_bytes: usize,

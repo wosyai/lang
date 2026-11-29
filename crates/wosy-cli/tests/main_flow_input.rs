@@ -1097,6 +1097,15 @@ fn durable_common_semantic_snapshot_requires_two_exact_owned_projections_and_reo
         assert!(complete.persist_common_semantic_snapshot(foreign, "dev".into(), limits,
             usize::MAX, true, deadline()).await.is_err());
         let old: SemanticSnapshotRoot = snapshot.root;
+        let selected_once = ready(client.prepare_selected_embedded_main_flow(&complete, "app", "dev",
+            Instant::from_std(deadline()), usize::MAX, None).await.unwrap());
+        assert_eq!(selected_once.persist_semantic_snapshot(&mut client, &complete, limits,
+            usize::MAX, false, Instant::from_std(deadline()), usize::MAX).await.unwrap(), Some(old));
+        assert_eq!(client.acknowledged_semantic_snapshot(selected_once.source(), "dev").unwrap(), Some(old));
+        // The row is not read as current from a bare source digest and
+        // a warm request can resolve the already-held complete root.
+        assert_eq!(selected_once.persist_semantic_snapshot(&mut client, &complete, limits,
+            usize::MAX, true, Instant::from_std(deadline()), usize::MAX).await.unwrap(), Some(old));
         let MainFlowInputPreparation::Ready(initial_input) = complete.prepare_input(selected.clone(),
             "dev".into(), None, deadline()).await.unwrap() else { panic!("historical input is verifiable"); };
         let report = serde_json::to_vec(&vec![initial_input.identity().hex(),
@@ -1114,6 +1123,20 @@ fn durable_common_semantic_snapshot_requires_two_exact_owned_projections_and_reo
         let retention = store.inspect_source_retention(new.root, &[selected.root], &[], 20_000).unwrap();
         assert_eq!(retention.plan.candidate_roots, 0, "historical semantic graph retains the old authored graph");
         assert!(retention.protected.referenced >= 2 && retention.protected.missing == 0);
+        fs::write(root.join("library.w"), "%%start\ni32 value = 7;\n%%end\n").unwrap();
+        select(&mut client, &store).await;
+        let reverted = ready(client.prepare_selected_embedded_main_flow(&complete, "app", "dev",
+            Instant::from_std(deadline()), usize::MAX, None).await.unwrap());
+        assert_eq!(reverted.source().selection().root, selected_once.source().selection().root);
+        assert_ne!(reverted.source().generation(), selected_once.source().generation());
+        assert!(client.acknowledged_semantic_snapshot(selected_once.source(), "dev").unwrap().is_none());
+        assert!(selected_once.persist_semantic_snapshot(&mut client, &complete, limits,
+            usize::MAX, false, Instant::from_std(deadline()), usize::MAX).await.unwrap().is_none());
+        assert_eq!(reverted.persist_semantic_snapshot(&mut client, &complete, limits,
+            usize::MAX, true, Instant::from_std(deadline()), usize::MAX).await.unwrap(), Some(old));
+        let reopened = self::client(root);
+        assert_eq!(reopened.acknowledged_semantic_snapshot(reverted.source(), "dev").unwrap(), Some(old));
+        drop(reopened);
         drop(partial);
         drop(complete);
         drop(worker);

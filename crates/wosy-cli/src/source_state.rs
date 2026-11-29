@@ -16,6 +16,8 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>
 mod diagnostics;
 mod diagnostic_report;
 mod publication_selection;
+#[cfg(target_os = "linux")]
+mod semantic_selection;
 mod delta;
 mod current_view;
 mod pending_comptime;
@@ -180,7 +182,7 @@ impl SqliteSourceState {
                  PRAGMA main.user_version = 1;
                  PRAGMA cst.user_version = 1;",
             )?,
-            (1..=6, 1) => {}
+            (1..=7, 1) => {}
             _ => return Err("incompatible local source state schema".into()),
         }
         if version < 2 {
@@ -216,6 +218,19 @@ impl SqliteSourceState {
             )?;
         }
         if version < 6 { pin_reconciliation::initialize(&tx)?; }
+        if version < 7 {
+            tx.execute_batch(
+                "CREATE TABLE selected_semantic_snapshots (
+                    target TEXT NOT NULL,
+                    profile TEXT NOT NULL,
+                    source BLOB NOT NULL CHECK (length(source) = 32),
+                    generation INTEGER NOT NULL CHECK (generation > 0),
+                    snapshot BLOB NOT NULL CHECK (length(snapshot) = 32),
+                    PRIMARY KEY (target, profile)
+                 ) STRICT, WITHOUT ROWID;
+                 PRAGMA main.user_version = 7;",
+            )?;
+        }
         tx.commit()?;
         Ok(Self { project, db, limits })
     }

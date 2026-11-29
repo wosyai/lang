@@ -227,6 +227,26 @@ impl<C: EmbeddedMainFlowChecker> MainFlowCheckCoordinator<C> {
         }).await?
     }
 
+    /// Read a historical graph in this coordinator's owned store. Its
+    /// checkout association and epoch still need the final client cut.
+    #[cfg(target_os = "linux")]
+    pub async fn read_semantic_snapshot(
+        &self, root: wosy_protocol::SemanticSnapshotRoot,
+    ) -> Result<Option<super::StoredSemanticSnapshot>> {
+        let slot = self.storage.try_slot()?;
+        self.storage.spawn_reserved(slot, move |store| store.read_semantic_snapshot(root)).await?
+    }
+
+    /// Linearize a staged local metadata commit with semantic retirement.
+    /// The caller supplies only the final participating SQLite commit, not
+    /// earlier capture, tool execution, transport or external effects.
+    #[cfg(target_os = "linux")]
+    pub fn finish_semantic_snapshot<T>(
+        &self, epoch: MainFlowSemanticEpoch, commit: impl FnOnce() -> T,
+    ) -> Option<T> {
+        self.with_current(epoch, |_| commit())
+    }
+
     /// Complete independently-rooted Build and Check on the same held
     /// source; their order does not authorize or replace the other query.
     /// This is only the currently supported common comptime-free artifact,
