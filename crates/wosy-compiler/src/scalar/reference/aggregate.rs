@@ -9860,11 +9860,14 @@ fn closed_aggregates<'a>(
                             receivers.push((site.body, site.occurrence.0, receive, body_sites.structure.root.0));
                         } else if crate::scalar::typecheck::is_module_private_name(&function.name) && !authored.body.unsafe_context
                             && !result.bodies.contains_key(&site.body)
-                            && current != site.body
                             && found.is_some_and(|point| target_body(&declarations, caller.cfg, point) == Some(current))
-                            && (closed_checked_projected_forward(&caller, site.occurrence, current, &declarations, mode).is_some()
-                                || mode == ScalarReferenceMutability::Shared && composed_indexed.get(&site.body).is_some_and(|plan|
-                                    plan.forwarded_checked.contains(&site.occurrence.0))
+                            && (current != site.body && (
+                                    closed_checked_projected_forward(&caller, site.occurrence, current, &declarations, mode).is_some()
+                                    || mode == ScalarReferenceMutability::Shared && composed_indexed.get(&site.body).is_some_and(|plan|
+                                        plan.forwarded_checked.contains(&site.occurrence.0)))
+                                // A recursive leaf is reached only after a real
+                                // producer has entered this relay. It must be
+                                // part of the exact exclusive return footprint.
                                 || relay_leaves.entry(site.body).or_insert_with(|| checked_relay_leaves(site.body, &caller, mode))
                                     .as_ref().is_some_and(|calls| calls.contains(&site.occurrence.0)))
                         {
