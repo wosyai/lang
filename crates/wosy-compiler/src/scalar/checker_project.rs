@@ -7021,8 +7021,13 @@ mod prepared {
     #[cfg(feature = "internal-checker")]
     type FixedIndexRequest = (usize, usize, super::super::reference::OccurrenceOrdinal);
 
-    #[cfg(feature = "internal-checker")]
-    const MAX_FIXED_INDEX_OBSERVATION_REQUESTS: usize = 16;
+    #[cfg(all(test, feature = "internal-checker"))]
+    thread_local! { static FIXED_INDEX_CAPTURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+    #[cfg(all(test, feature = "internal-checker"))]
+    pub(super) fn take_fixed_index_captures() -> usize {
+        FIXED_INDEX_CAPTURES.with(|count| count.replace(0))
+    }
 
     // Opt-in checker-only results for the ordinary whole-package route.
     // Staged cover stays private until this preparation's terminal verdict.
@@ -7064,35 +7069,6 @@ mod prepared {
         prepared: &'a PreparedCheckerProject, requests: &[FixedIndexRequest],
     ) -> (ScalarOrderedCheckerOutcome, Option<CompletedFixedIndexCheck<'a>>) {
         use super::super::static_calls::{PreparedReadKind, PreparedReadShape};
-        let snapshot = prepared.occurrence_snapshot();
-        let root = prepared.project.initialization_order.first();
-        let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
-        let mut seen = HashSet::new();
-        if requests.len() <= MAX_FIXED_INDEX_OBSERVATION_REQUESTS {
-            for &(module, item, occurrence) in requests {
-                if !seen.insert((module, item, occurrence)) { continue; }
-                let same_package = root.zip(prepared.project.modules.get(module))
-                    .is_some_and(|(root, candidate)| root.project == candidate.source.project
-                        && root.package == candidate.source.package);
-                if !same_package { continue; }
-                let Some(read) = snapshot.read(module, item, occurrence, PreparedReadKind::FixedIndex) else { continue; };
-                groups.entry((module, item)).or_default().push((occurrence, read));
-            }
-        }
-        let mut reads = HashMap::new();
-        #[cfg(test)]
-        let mut observed_bodies = 0;
-        for ((module, item), candidates) in groups {
-            #[cfg(test)]
-            { observed_bodies += 1; }
-            let Some(evidence) = prepared.observe_runtime_fixed_indices(module, item) else { continue; };
-            for (occurrence, read) in candidates {
-                let PreparedReadShape::FixedIndex(shape) = read.shape() else { continue; };
-                if evidence.covers_read(occurrence, shape.extent) {
-                    reads.insert((module, item, occurrence), read);
-                }
-            }
-        }
         // No caller-supplied scope/startup count/verdict, and nothing
         // publishes from partial initialization or a nonpassing Check.
         let run = run_prepared_ordered_check_profiles::<_, false, true>(
@@ -7101,7 +7077,42 @@ mod prepared {
         );
         let finished = run.as_ref().is_ok_and(|run| run.finished_all_initialization);
         let outcome = terminal_ordered_outcome(run.map(|run| (run.active, run.directives)));
-        let completed = (finished && matches!(outcome, ScalarOrderedCheckerOutcome::Passed) && !reads.is_empty())
+        // No observation can affect this verdict. Denied or incomplete
+        // checks never spend work on privately staging evidence.
+        if !finished || !matches!(outcome, ScalarOrderedCheckerOutcome::Passed) {
+            return (outcome, None);
+        }
+        let snapshot = prepared.occurrence_snapshot();
+        let root = prepared.project.initialization_order.first();
+        let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
+        let mut seen = HashSet::new();
+        for &(module, item, occurrence) in requests {
+            if !seen.insert((module, item, occurrence)) { continue; }
+            let same_package = root.zip(prepared.project.modules.get(module))
+                .is_some_and(|(root, candidate)| root.project == candidate.source.project
+                    && root.package == candidate.source.package);
+            if !same_package { continue; }
+            let Some(read) = snapshot.read(module, item, occurrence, PreparedReadKind::FixedIndex) else { continue; };
+            groups.entry((module, item)).or_default().push((occurrence, read));
+        }
+        let mut reads = HashMap::new();
+        #[cfg(test)]
+        let mut observed_bodies = 0;
+        for ((module, item), candidates) in groups {
+            #[cfg(test)]
+            {
+                observed_bodies += 1;
+                FIXED_INDEX_CAPTURES.with(|count| count.set(count.get().saturating_add(1)));
+            }
+            let Some(evidence) = prepared.observe_runtime_fixed_indices(module, item) else { continue; };
+            for (occurrence, read) in candidates {
+                let PreparedReadShape::FixedIndex(shape) = read.shape() else { continue; };
+                if evidence.covers_read(occurrence, shape.extent) {
+                    reads.insert((module, item, occurrence), read);
+                }
+            }
+        }
+        let completed = (!reads.is_empty())
             .then_some(CompletedFixedIndexCheck {
                 reads,
                 #[cfg(test)]
@@ -30097,14 +30108,56 @@ core.require(false, {leaf_output});
             assert!(!observed.describes(&project, 0, 1, *dead, 2));
             assert!(!observed.describes(&project, 0, 2, *pair, 2));
             assert!(!observed.describes(&prepare(&input), 0, 0, *pair, 2));
-            let over = vec![(0, 0, *pair); 17];
-            let (outcome, observed) = prepared::check_ordinary_package_with_fixed_index_observations(&project, &over);
+            let repeated = vec![(0, 0, *pair); 1_024];
+            let (outcome, observed) = prepared::check_ordinary_package_with_fixed_index_observations(&project, &repeated);
             assert!(matches!(outcome, ScalarOrderedCheckerOutcome::Passed));
-            assert!(observed.is_none());
+            let observed = observed.unwrap();
+            assert_eq!(observed.observed_bodies(), 1);
+            assert!(observed.describes(&project, 0, 0, *pair, 2));
             let refuted = prepare(&input.replace("value >= 1", "value > 1"));
+            let _ = prepared::take_fixed_index_captures();
             let (outcome, observed) = prepared::check_ordinary_package_with_fixed_index_observations(&refuted, &requests);
             assert!(matches!(outcome, ScalarOrderedCheckerOutcome::Failed(_)));
             assert!(observed.is_none());
+            assert_eq!(prepared::take_fixed_index_captures(), 0);
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    fn fixed_index_observation_uses_every_distinct_prepared_read_after_completed_check() {
+        let src = source("src/main.w", "many-distinct-fixed-index-requests");
+        let mut input = String::from("%%start\n");
+        for item in 0..40 {
+            input.push_str(&format!(r#"
+                unit(u64) probe{item} = fn(index) {{
+                    i8[2] pair = [3, 9];
+                    if (index < 2) {{ i8 selected = pair[index]; if (selected == 3) {{}}; }};
+                }};
+            "#));
+        }
+        input.push_str(&format!("unit(u8) verify = fn(value) {{ core.require(value >= 1, {OUTPUT}); }}; verify(1); %%end"));
+        for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            let project = prepare_checker_project(
+                vec![(declarations(&src, &input), Vec::new())], vec![src.clone()], ScalarPreparationInputs { target_layout },
+            ).unwrap();
+            let snapshot = project.occurrence_snapshot();
+            let requests = (0..40).map(|item| {
+                let (_, body) = snapshot.monomorphic_body(0, item).unwrap();
+                let mut reads = body.structure.checker_ordinary_scalar_locals.values()
+                    .filter(|local| body.fixed_index_read_shape(local.source).is_some());
+                let observed = reads.next().unwrap().source;
+                assert!(reads.next().is_none());
+                (0, item, observed)
+            }).collect::<Vec<_>>();
+            let (outcome, result) = prepared::check_ordinary_package_with_fixed_index_observations(&project, &requests);
+            assert!(matches!(outcome, ScalarOrderedCheckerOutcome::Passed));
+            let result = result.unwrap();
+            assert_eq!(result.observed_bodies(), 40);
+            for (module, item, observation) in requests {
+                assert!(result.describes(&project, module, item, observation, 2));
+                assert!(!result.describes(&project, module, item, observation, 3));
+            }
         }
     }
 
