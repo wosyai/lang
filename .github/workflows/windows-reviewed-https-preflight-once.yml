@@ -1,4 +1,4 @@
-name: Windows exact Wosy release links and package check (one-off)
+name: Windows empty init ACL round trips (one-off)
 on:
   push:
     branches: [test/windows-reviewed-https-preflight-once]
@@ -7,7 +7,7 @@ permissions:
 jobs:
   qualify:
     runs-on: windows-2022
-    timeout-minutes: 40
+    timeout-minutes: 14
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -31,6 +31,7 @@ jobs:
             'private-source.patch' = '2f026dcf13b1d86c87d086511af6dc2e35b1249547505f07deb69deb78322cb4'
             'init-stage.patch' = 'e2b7163a815e5133ab967e86440647fb4db9144564f7cc0cac6e35e8607401c4'
             'init-security.patch' = '3af1b31deca0de21b4097b59454cfe781a1dfdf513e998ea3f0b5c77464ec13f'
+            'init-empty-roundtrip.patch' = '08ab5a24cebe3571ad1496f4ffd238374724a8d903bd962c9529f7e56520d058'
             'private-qualification.ps1' = '71e6cab1db30d214333198839537aea2e39a3628536dd102f235ae2cafcac406'
           }
           foreach ($item in $records.GetEnumerator()) {
@@ -63,6 +64,12 @@ jobs:
           if ($LASTEXITCODE) { throw 'Exact init security patch did not apply' }
           $tree = & $git -C $source write-tree
           if ($LASTEXITCODE -or $tree -cne '7504237aae14f5fac23113aabd3e3c3ab004b51d') { throw "Unexpected ACL qualification source tree: $tree" }
+          Write-Host "PASS exact init ACL tree $tree"
+          $canaryPatch = Join-Path $sealed 'init-empty-roundtrip.patch'
+          & $git -C $source apply --index $canaryPatch
+          if ($LASTEXITCODE) { throw 'Exact test-only patch did not apply' }
+          $tree = & $git -C $source write-tree
+          if ($LASTEXITCODE -or $tree -cne '7b9d29943ad1796e6df7828c6d0bf801cf7685dd') { throw "Unexpected empty-entry canary source tree: $tree" }
           Write-Host "PASS exact source tree $tree"
           # The fresh qualification runner has no sccache. Override only this process.
           $env:RUSTC_WRAPPER = ''
@@ -78,6 +85,19 @@ jobs:
             [Environment]::SetEnvironmentVariable('GIT_ALLOW_PROTOCOL',$priorPolicy,'Process')
             Pop-Location
           }
-          $env:WOSY_WINDOWS_QUALIFICATION_SOURCE = $source
-          $env:WOSY_WINDOWS_QUALIFICATION_RECIPE = Join-Path $sealed 'private-qualification.ps1'
-          & (Join-Path $sealed 'qualify.ps1')
+          # Empty entries only; no shipped binary or live Git operation in this canary.
+          $before = $env:GIT_ALLOW_PROTOCOL
+          $beforeTarget = $env:CARGO_TARGET_DIR
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP ('wosy-init-empty-' + $env:GITHUB_RUN_ID)
+          Push-Location -LiteralPath $source
+          try {
+            $env:GIT_ALLOW_PROTOCOL = 'file'
+            Write-Host "BEGIN empty-file and empty-directory ACL round trips; OS $([Environment]::OSVersion)"
+            & $cargo test --offline --locked -p wosy-project --lib --jobs 2 inheritance_round_trip_windows -- --nocapture --test-threads=1
+            $result = $LASTEXITCODE
+            if ($result -ne 0) { throw "The empty-entry ACL round-trip canary returned $result; inspect each observation above" }
+          } finally {
+            Pop-Location
+            [Environment]::SetEnvironmentVariable('GIT_ALLOW_PROTOCOL',$before,'Process')
+            [Environment]::SetEnvironmentVariable('CARGO_TARGET_DIR',$beforeTarget,'Process')
+          }

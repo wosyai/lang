@@ -1,0 +1,72 @@
+diff --git a/crates/wosy-project/src/packages/init_windows.rs b/crates/wosy-project/src/packages/init_windows.rs
+index f91c7beab90ac2616a57844b7b907b04f219158d..c08d7a45217568f4b30673b782d940a26e51385e 100644
+--- a/crates/wosy-project/src/packages/init_windows.rs
++++ b/crates/wosy-project/src/packages/init_windows.rs
+@@ -350,6 +350,67 @@ mod tests {
+         assert!(InitSecurity::parse(&moved).is_err());
+     }
+ 
++    // Qualification only: create empty objects, compare exact inherited policy
++    // at each held checkpoint, and never write any scaffold data or ACLs.
++    fn empty_acl_round_trip(kind: u32, description: &str) {
++        let scratch = Scratch::new();
++        let held = open_root_with_access(scratch.path(), ACCESS | READ_CONTROL).unwrap();
++        let actual_root = InitSecurity::read(&held).unwrap();
++        let stage = InitStage::create(&held, "roundtrip_stage").unwrap();
++        let actual_stage = InitSecurity::read(stage.file()).unwrap();
++        let fresh = |parent: &File, name| child(parent, name, GENERIC_READ | DELETE,
++            0, FILE_CREATE, kind).unwrap();
++        let staged_control = fresh(stage.file(), "private_control");
++        let expectation_inside = InitSecurity::read(&staged_control).unwrap();
++        let moving = fresh(&held, "roundtrip_input");
++        let original_id = identity(&moving).unwrap();
++        let original_acl = InitSecurity::read(&moving).unwrap();
++        let initial_control = fresh(&held, "initial_control");
++        original_acl.require_same(&InitSecurity::read(&initial_control).unwrap())
++            .unwrap_or_else(|e| panic!("{description} independent initial parent control: {e}"));
++
++        rename_owned_no_replace(&moving, stage.file(), "probe")
++            .unwrap_or_else(|e| panic!("{description} held inbound no-replace: {e}"));
++        assert_eq!(identity(&moving).unwrap(), original_id, "{description} inlet identity");
++        let observed_inside = InitSecurity::read(&moving).unwrap();
++        let describe = |phase, result: io::Result<()>| match result {
++            Ok(()) => println!("{description} {phase}: equivalent"),
++            Err(error) => println!("{description} {phase}: {error}"),
++        };
++        describe("private versus initial", original_acl.require_same(&observed_inside));
++        describe("private versus direct stage control", expectation_inside.require_same(&observed_inside));
++
++        rename_owned_no_replace(&moving, &held, "roundtrip_return")
++            .unwrap_or_else(|e| panic!("{description} held outbound no-replace: {e}"));
++        assert_eq!(identity(&moving).unwrap(), original_id, "{description} returned identity");
++        let returned_acl = InitSecurity::read(&moving).unwrap();
++        let direct_final = fresh(&held, "final_control");
++        let expected_final = InitSecurity::read(&direct_final).unwrap();
++        let compare_return = expected_final.require_same(&returned_acl);
++        describe("returned versus initial", original_acl.require_same(&returned_acl));
++        describe("returned versus direct final control", expected_final.require_same(&returned_acl));
++        actual_root.require_same(&InitSecurity::read(&held).unwrap()).unwrap();
++        actual_stage.require_same(&InitSecurity::read(stage.file()).unwrap()).unwrap();
++        original_acl.require_same(&expected_final).unwrap();
++
++        for file in [moving, direct_final, initial_control, staged_control] {
++            remove_owned(&file).unwrap();
++            drop(file);
++        }
++        stage.remove_empty(&held, "roundtrip_stage").unwrap();
++        compare_return.unwrap_or_else(|error| panic!("{description} does not recover direct inheritance: {error}"));
++    }
++
++    #[test]
++    fn init_empty_directory_inheritance_round_trip_windows() {
++        empty_acl_round_trip(FILE_DIRECTORY_FILE, "empty directory");
++    }
++
++    #[test]
++    fn init_empty_file_inheritance_round_trip_windows() {
++        empty_acl_round_trip(FILE_NON_DIRECTORY_FILE, "empty file");
++    }
++
+     // Compare old/new target handles on the native OS. A newer kernel may
+     // accept legacy; it must never overwrite, and the new case must pass.
+     #[test]
