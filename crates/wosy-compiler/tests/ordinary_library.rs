@@ -4734,7 +4734,7 @@ u64(u64,u64) observe"#)
             let prepared = prepare(&text).unwrap_or_else(|failure| panic!("{target_layout:?}: {:?}", failure.diagnostics));
             let build = analyze_scalar_build(&prepared);
             assert!(build.diagnostics().is_empty(), "{target_layout:?}: {:?}", build.diagnostics());
-            let ir = emit_scalar_build_project_llvm(&build).unwrap_or_else(|failure| panic!("{target_layout:?}: {failure}")).to_text();
+            let ir = emit_scalar_build_project_llvm(&build).unwrap_or_else(|failure| panic!("{target_layout:?}/{suffix}: {failure}")).to_text();
             let context = Context::create();
             let module = context.create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
                 ir.as_bytes(), "exact generic variant join at private return")).unwrap();
@@ -5199,6 +5199,14 @@ fn checked_projected_reference_forwards_a_selected_anonymous_original_to_its_cal
         .replace("*u64(u64) _direct = fn(count) {", "_direct = overload { u64() => fn() { 73 }; *u64(u64) => fn(count) {")
         .replace("    &root[0].tips[0].payload[0]\n};\n%%end",
             "    &root[0].tips[0].payload[0]\n}; };\nu64() observe_scalar = fn() { _direct() };\n%%end");
+    let mixed_passive_copy = mixed
+        .replace("struct Leaf", "struct copy Tag { u64 delta; u64[2] markers; }\nstruct Leaf")
+        .replace("*u64(u64,u64) _choose = fn(count,selector)", "*u64(u64,u64,Tag) _choose = fn(count,selector,tag)")
+        .replace("_direct(count+1)", "_direct(count+tag.delta,tag)")
+        .replace("{ _choose(count,selector) }",
+            "{ Tag tag = { .delta = 1; .markers = [17,19]; }; _choose(count,selector,tag) }")
+        .replace("*u64(u64) _direct = fn(count) {\n    Branch[count+1]",
+            "*u64(u64,Tag) _direct = fn(count,tag) {\n    tag.markers[0];\n    Branch[count+1]");
     let (before_choose, choose_tail) = mixed.split_once("*u64(u64,u64) _choose").unwrap();
     let (choose_body, remaining) = choose_tail.split_once("*u64(u64,u64) _later").unwrap();
     let two_mixed = format!("{before_choose}*u64(u64,u64) _choose{choose_body}*u64(u64,u64) _other{choose_body}*u64(u64,u64) _later{remaining}")
@@ -5220,7 +5228,7 @@ fn checked_projected_reference_forwards_a_selected_anonymous_original_to_its_cal
         ("-mixed", &mixed), ("-mixed-null", &mixed_nullable), ("-mixed-named-null", &mixed_named_nullable), ("-mixed-exclusive", &mixed_exclusive), ("-mixed-sibling", &mixed_sibling),
         ("-mixed-sibling-discard", &mixed_sibling_discard), ("-mixed-sibling-immediate", &mixed_sibling_immediate),
         ("-mixed-sibling-peers", &mixed_sibling_peers), ("-mixed-sibling-peers-null", &mixed_sibling_peers_null),
-        ("-mixed-overload", &mixed_overload), ("-mixed-two-roots", &two_mixed), ("-mixed-two-roots-null", &two_mixed_nullable)] {
+        ("-mixed-overload", &mixed_overload), ("-mixed-passive-copy", &mixed_passive_copy), ("-mixed-two-roots", &two_mixed), ("-mixed-two-roots-null", &two_mixed_nullable)] {
         for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
             let prepared = prepare_scalar_project_with_access(vec![(declarations(&source, &text), Vec::new())],
                 vec![source.clone()], ScalarPreparationInputs { target_layout }, Some(wosy_stdlib_source::CheckedAccessComponent::linked()))
@@ -5234,7 +5242,7 @@ fn checked_projected_reference_forwards_a_selected_anonymous_original_to_its_cal
             module.verify().unwrap();
             use inkwell::values::AnyValue;
             let relay = module.get_function(&function_with_suffix(&module, "_choose")).unwrap();
-            assert_eq!(relay.count_params(), 3);
+            assert_eq!(relay.count_params(), if suffix == "-mixed-passive-copy" { 4 } else { 3 });
             let body = relay.print_to_string().to_string();
             assert_eq!(body.lines().filter(|line| line.contains("inline_checked_backing_call") && line.contains(" = call ")).count(), if suffix.contains("-conditional") { 2 } else { 1 });
             assert!(!body.contains("@__wosy_core_alloc") && !body.contains("@__wosy_core_free"));
@@ -5245,7 +5253,16 @@ fn checked_projected_reference_forwards_a_selected_anonymous_original_to_its_cal
                     .filter_map(|instruction| CallSiteValue::try_from(instruction).ok()?.get_called_fn_value());
                 let producer = direct.next().expect("named leaf and anonymous leaf must use the same output ABI");
                 assert!(direct.next().is_none());
-                assert_eq!(producer.count_params(), 2);
+                assert_eq!(producer.count_params(), if suffix == "-mixed-passive-copy" { 3 } else { 2 });
+                if suffix == "-mixed-passive-copy" {
+                    assert!(relay.get_nth_param(2).unwrap().is_pointer_value());
+                    assert!(producer.get_nth_param(1).unwrap().is_pointer_value());
+                    let producer_ir = producer.print_to_string().to_string();
+                    for (ir, field) in [(&body, "%delta"), (&producer_ir, "%markers")] {
+                        assert!(ir.contains("alloca [24 x i8]") && ir.contains(field) && ir.contains("@llvm.memmove"), "{ir}");
+                    }
+                    assert!(producer.get_nth_param(2).unwrap().is_pointer_value(), "the output original has its own hidden slot");
+                }
                 if suffix.starts_with("-mixed-two-roots") {
                     let other = module.get_function(&function_with_suffix(&module, "_other")).unwrap();
                     let actual = other.get_basic_blocks().into_iter().flat_map(|block| block.get_instructions())
@@ -5330,6 +5347,17 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %selector) {{
                 let built = analyze_scalar_build(&prepared);
                 assert!(!built.diagnostics().is_empty() || emit_scalar_build_project_llvm(&built).is_err(),
                     "an unresolved mixed caller cannot share another wrapper's sealed physical backing");
+            }
+            if suffix == "-mixed-passive-copy" {
+                let noncopy = text.replace("struct copy Tag", "struct Tag");
+                assert_ne!(noncopy, *text);
+                let unsafe_plan = prepare_scalar_project_with_access(vec![(declarations(&source, &noncopy), Vec::new())],
+                    vec![source.clone()], ScalarPreparationInputs { target_layout }, Some(wosy_stdlib_source::CheckedAccessComponent::linked()));
+                if let Ok(prepared) = unsafe_plan {
+                    let build = analyze_scalar_build(&prepared);
+                    assert!(!build.diagnostics().is_empty() || emit_scalar_build_project_llvm(&build).is_err(),
+                        "a NonCopy argument cannot borrow the passive boundary proof");
+                }
             }
             if suffix == "-mixed" {
                 let escaped = text.replace("_direct", "direct");

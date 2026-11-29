@@ -1009,6 +1009,38 @@ pub(in crate::scalar) fn ordinary_value(ty: &ScalarType) -> bool {
         ScalarType::U64 | ScalarType::U128 | ScalarType::F32 | ScalarType::F64)
 }
 
+// Nominal Copy arguments also use the ordinary call ABI. Admit only
+// fixed, passive representations: passing a checked/owning field is a
+// separate input-custody protocol, not a consequence of this output.
+pub(in crate::scalar) fn passive_checked_relay_argument(project: &ScalarProject, ty: &ScalarType) -> bool {
+    if ordinary_value(ty) { return true; }
+    if !matches!(ty, ScalarType::Struct(_) | ScalarType::Enum(_) | ScalarType::Array { .. }) { return false; }
+    let mut todo = vec![ty];
+    let mut verified = HashSet::new();
+    while let Some(ty) = todo.pop() {
+        match ty {
+            ty if ordinary_value(ty) => {},
+            ScalarType::Struct(id) => {
+                if !verified.insert(id) { continue; }
+                let Some(module) = project.modules.iter().find(|module| module.source == id.source) else { return false; };
+                let Some(row) = module.structs.iter().find(|row| row.id == *id) else { return false; };
+                if row.copy_policy != CopyPolicy::Copy || !module.layouts.aggregate(id).is_some_and(|layout|
+                    layout.target == module.target_layout && layout.layout.is_some())
+                { return false; }
+                todo.extend(row.fields.iter().map(|field| &field.ty));
+            }
+            ScalarType::Enum(id) => {
+                if !project.modules.iter().find(|module| module.source == id.source).is_some_and(|module|
+                    module.enums.iter().any(|entry| entry.id == *id && entry.copy_policy == CopyPolicy::Copy))
+                { return false; }
+            }
+            ScalarType::Array { element, .. } => todo.push(element),
+            _ => return false,
+        }
+    }
+    true
+}
+
 #[derive(Clone, Default, PartialEq)]
 pub(super) struct AggregateEdgeState {
     values: BTreeMap<CfgPointId, Value>,
@@ -3802,7 +3834,7 @@ impl ClosedAggregates {
                     } else {
                         candidate_mixed.entry((body, mode == ScalarReferenceMutability::Mutable))
                             .or_insert_with(|| exact_inline_conditional_return_leaves(
-                                &caller, body, uses, references, declarations, mode))
+                                &caller, body, uses, project, references, declarations, mode))
                             .as_ref().filter(|leaves| leaves.contains(&ordinal)).cloned()
                             .ok_or("inline checked result lacks an exact single leaf on every return")?
                     };
@@ -3852,7 +3884,7 @@ impl ClosedAggregates {
                                         .filter(|_| reservations.bodies.get(&other) == Some(&true)) {
                                         let protocol = candidate_mixed.entry((other, mode == ScalarReferenceMutability::Mutable))
                                             .or_insert_with(|| exact_inline_conditional_return_leaves(
-                                                &sibling, other, other_inline, references, declarations, mode)
+                                                &sibling, other, other_inline, project, references, declarations, mode)
                                                 .filter(|leaves| leaves.iter().any(|leaf| other_inline.calls.contains_key(leaf))));
                                         if protocol.as_ref().is_some_and(|leaves| leaves.contains(&occurrence.0)) {
                                             required_mixed.insert((other, occurrence.0));
@@ -3886,7 +3918,7 @@ impl ClosedAggregates {
                             let source_sites = input.calls.function_body(producer.1, producer.2)
                                 .ok_or("missing typed direct checked producer")?;
                             if source_sites.has_declared_unsafe_calls()
-                                || !source_sites.boundary.parameters.iter().all(|formal| ordinary_value(&formal.ty))
+                                || !source_sites.boundary.parameters.iter().all(|formal| passive_checked_relay_argument(project, &formal.ty))
                             { return Err("direct branch cannot change another checked producer ABI".into()); }
                             let [RootOutputType { output: 0, ty: ScalarType::CheckedReference { inner, mutability } }] =
                                 source_sites.boundary.root_outputs.as_slice()
@@ -7186,13 +7218,14 @@ fn checked_projected_call_origins<'a>(
 
 fn exact_inline_conditional_return_leaves(
     caller: &Body<'_>, body: BodyKey, uses: &crate::scalar::anonymous_callable::InlineCheckedBody,
+    project: &ScalarProject,
     references: &ProjectReferenceResults,
     declarations: &HashMap<(&SourceIdentity, ByteSpan), (usize, usize)>,
     mode: ScalarReferenceMutability,
 ) -> Option<BTreeSet<usize>> {
     let sites = caller.sites;
     if !wholly_checked_receiver_body(caller) || !sites.structure.module_storage_uses.is_empty()
-        || !sites.boundary.parameters.iter().all(|formal| ordinary_value(&formal.ty))
+        || !sites.boundary.parameters.iter().all(|formal| passive_checked_relay_argument(project, &formal.ty))
         || !matches!(sites.boundary.root_outputs.as_slice(),
             [RootOutputType { output: 0, ty: ScalarType::CheckedReference { mutability, inner } }]
                 if *mutability == mode && ordinary_value(inner))
