@@ -11,15 +11,15 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 8aa2be4679c4d94b5478364f11d1009128bb0614
+          ref: 4836528948e484f5a26e5b1ffa9efed6cd16ca25
           persist-credentials: false
 
       - name: Verify exact source and native toolchain
         shell: bash
         run: |
           set -euo pipefail
-          candidate=8aa2be4679c4d94b5478364f11d1009128bb0614
-          tree=2e2f50fe76f1f05bf6ca9171bcc86b9f9ef5d9af
+          candidate=4836528948e484f5a26e5b1ffa9efed6cd16ca25
+          tree=6a3caa7b7d4bd816b3adeec53fd07905ba6e7ff2
           test "$(uname -s):$(uname -m)" = Darwin:arm64
           test "$(git rev-parse HEAD)" = "$candidate"
           test "$(git rev-parse 'HEAD^{tree}')" = "$tree"
