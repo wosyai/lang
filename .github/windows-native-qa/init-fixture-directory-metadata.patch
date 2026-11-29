@@ -1,0 +1,43 @@
+diff --git a/crates/wosy-project/src/packages/init_windows.rs b/crates/wosy-project/src/packages/init_windows.rs
+index 4348264745184e79fd5a8284310827d4ad9184d6..4b70cb600497169b84262c41ca3a26f31530b8a5 100644
+--- a/crates/wosy-project/src/packages/init_windows.rs
++++ b/crates/wosy-project/src/packages/init_windows.rs
+@@ -1037,8 +1037,13 @@ mod tests {
+                 native_empty_acl(handle, &owner_system_only(&policy.owner, is_dir), true).unwrap();
+                 private_allow_principals(&InitSecurity::read(handle).unwrap(), &policy.owner, true).unwrap();
+             };
+-            let finish = |handle: &File, intended: &[u8]| {
+-                assert_eq!(handle.metadata().unwrap().len(), 0);
++            let finish = |handle: &File, intended: &[u8], is_dir: bool| {
++                let metadata = handle.metadata().unwrap();
++                assert_eq!(metadata.is_dir(), is_dir);
++                if !is_dir {
++                    assert!(metadata.is_file());
++                    assert_eq!(metadata.len(), 0);
++                }
+                 restore_empty_native_descriptor(handle, intended).unwrap();
+                 InitSecurity::parse(intended).unwrap()
+                     .require_same(&InitSecurity::read(handle).unwrap()).unwrap();
+@@ -1070,11 +1075,11 @@ mod tests {
+                     }
+                     rename_owned_no_replace(&directory, &root, top).unwrap();
+                     assert_eq!(identity(&directory).unwrap(), directory_id);
+-                    finish(&directory, &intended);
++                    finish(&directory, &intended, true);
+                     for (path, name, natural, id) in children {
+                         let empty = open(&directory, name, FILE_NON_DIRECTORY_FILE, FILE_OPEN);
+                         assert_eq!(identity(&empty).unwrap(), id);
+-                        finish(&empty, &natural);
++                        finish(&empty, &natural, false);
+                         files_by_path.insert(path, EmptyFinal { path, handle: empty,
+                             identity: id, natural: InitSecurity::parse(&natural).unwrap() });
+                     }
+@@ -1089,7 +1094,7 @@ mod tests {
+                     private(&empty, &natural, false);
+                     rename_owned_no_replace(&empty, &root, top).unwrap();
+                     assert_eq!(identity(&empty).unwrap(), id);
+-                    finish(&empty, &natural);
++                    finish(&empty, &natural, false);
+                     remove_owned(&control).unwrap();
+                     drop(control);
+                     files_by_path.insert(top, EmptyFinal { path: top, handle: empty,
