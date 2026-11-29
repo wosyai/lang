@@ -4581,7 +4581,7 @@ fn derive_expression(node: &CstNode) -> ScalarExpression {
                 .find(|child| {
                     matches!(
                         child.kind(),
-                        SyntaxKind::PlaceTarget | SyntaxKind::ParenthesizedDereferencePlace
+                        SyntaxKind::IndexedPlace | SyntaxKind::PlaceTarget | SyntaxKind::ParenthesizedDereferencePlace
                     )
                 })
                 .expect("checked address target");
@@ -4715,34 +4715,20 @@ fn derive_place(node: &CstNode) -> ScalarPlace {
                         span: token_span(&name),
                     }
                 });
-            for suffix in children
-                .iter()
-                .filter(|child| child.kind() == SyntaxKind::IndexSuffix)
+            for suffix in children.iter().filter(|child|
+                matches!(child.kind(), SyntaxKind::IndexSuffix | SyntaxKind::IndexFieldSuffix))
             {
-                let index = suffix
-                    .children()
-                    .find(|child| child.kind() == SyntaxKind::Expression)
-                    .expect("indexed place expression");
-                let index_span = wosy_syntax::byte_span(&index);
-                place = ScalarPlace::Index {
-                    base: Box::new(place),
-                    index: Box::new(derive_expression(&index)),
-                    span: ByteSpan::new(
-                        wosy_syntax::byte_span(node).start,
-                        wosy_syntax::byte_span(&suffix).end,
-                    ),
-                    index_span,
-                };
-            }
-            if let Some(suffix) = children.iter().find(|child| child.kind() == SyntaxKind::IndexFieldSuffix) {
-                let field = direct_token(suffix, SyntaxKind::Identifier).expect("indexed field name");
-                place = ScalarPlace::Field {
-                    base: Box::new(place),
-                    field: ScalarFieldReference::Unresolved {
-                        name: field.text().to_owned(),
-                        span: token_span(&field),
-                    },
-                    span: wosy_syntax::byte_span(node),
+                let span = ByteSpan::new(wosy_syntax::byte_span(node).start, wosy_syntax::byte_span(suffix).end);
+                place = if suffix.kind() == SyntaxKind::IndexSuffix {
+                    let index = suffix.children().find(|child| child.kind() == SyntaxKind::Expression)
+                        .expect("indexed place expression");
+                    ScalarPlace::Index { base: Box::new(place),
+                        index_span: wosy_syntax::byte_span(&index), index: Box::new(derive_expression(&index)), span }
+                } else {
+                    let field = direct_token(suffix, SyntaxKind::Identifier).expect("indexed field name");
+                    ScalarPlace::Field { base: Box::new(place), field: ScalarFieldReference::Unresolved {
+                        name: field.text().to_owned(), span: token_span(&field),
+                    }, span }
                 };
             }
             place
