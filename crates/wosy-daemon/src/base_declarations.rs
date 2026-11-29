@@ -403,7 +403,7 @@ impl SourceStore {
         Ok(Some(declarations))
     }
 
-    fn pack_payload(&self, bytes: Vec<u8>, persist: bool) -> Result<Vec<u8>> {
+    pub(super) fn pack_payload(&self, bytes: Vec<u8>, persist: bool) -> Result<Vec<u8>> {
         if bytes.len() <= INLINE_BYTES {
             let mut payload = Vec::with_capacity(1 + bytes.len());
             payload.push(INLINE);

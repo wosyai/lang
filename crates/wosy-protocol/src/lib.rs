@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 use wosy_project::packages::{LockedInputId, PatchStackId};
 use wosy_project::{ArtifactProfile, ByteSpan, PackageRelativePath, SourceIdentity};
 
+mod semantic_snapshot;
+pub use semantic_snapshot::{SemanticSnapshotChildren, SemanticSnapshotRoot, SemanticSnapshotScope};
 mod comptime_result;
 pub use comptime_result::{verify_observed_artifact_scalar, ComptimeIdentityError, ComptimeInputs, ComptimeKey, ComptimeResult, ComptimeResultRoot, ComptimeScalarValue, ComptimeValue, ComptimeWatchIdentity};
 
@@ -95,6 +97,10 @@ pub enum Kind {
     ModuleDeclarations,
     BuildDiagnosticReceipt,
     SavedBuildDiagnostic,
+    SemanticSnapshot,
+    SemanticComptime,
+    SemanticBuild,
+    SemanticCheck,
 }
 
 impl Kind {
@@ -104,6 +110,7 @@ impl Kind {
             Token, Syntax, Annotations, File, ExecutableFile, AnnotationFile, Executables,
             AnnotationTree, Dependencies, Module, Config, SourcePreparation, NamespaceFacts,
             BaseDeclarations, ModuleDeclarations, BuildDiagnosticReceipt, SavedBuildDiagnostic,
+            SemanticSnapshot, SemanticComptime, SemanticBuild, SemanticCheck,
         ];
         tags.get(tag.checked_sub(1)? as usize).copied()
     }

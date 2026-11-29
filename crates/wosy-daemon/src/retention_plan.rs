@@ -775,6 +775,48 @@ impl SourceStore {
         let mut marks = Marks::default();
         let mut saved_roots = BTreeMap::new();
         let mut pinned = BTreeSet::new();
+        let mut semantic_components = BTreeMap::new();
+        // Durable semantic snapshots keep their authored input and all
+        // owned projections, independently of the source-only catalog.
+        rows(&tx, super::semantic_snapshot::SEMANTIC_ROOTS, |catalog_key, value| {
+            let id = decode_id(&catalog_key[1..])?;
+            if value != id.0 { return Err("incomplete semantic snapshot marker".into()); }
+            let record = reader.verified(id)?;
+            let (root, selected, components) = wosy_protocol::SemanticSnapshotRoot::decode(&record)
+                .ok_or("invalid retained semantic snapshot shape")?;
+            if root.identity() != id || !published.contains(&selected.authored)
+                || reader.root_owner(selected.authored)?.owner != selected.project {
+                return Err("semantic snapshot lost its exact authored owner".into());
+            }
+            pinned.insert(selected.authored);
+            if marks.nodes.len() >= limit { return Err("source retention plan exceeded node budget".into()); }
+            marks.nodes.insert(id, Mark {
+                classes: PROTECTED, graph_classes: [0; 2], encoded_bytes: record.encoded_len(), is_projection: false,
+            });
+            for (id, kind) in [(components.comptime, Kind::SemanticComptime),
+                (components.build, Kind::SemanticBuild), (components.check, Kind::SemanticCheck)] {
+                if let Some(binding) = semantic_components.insert(id, (kind, selected.authored)) {
+                    if binding != (kind, selected.authored) {
+                        return Err("semantic snapshot component has conflicting proven owners".into());
+                    }
+                    continue;
+                }
+                if marks.nodes.len() >= limit { return Err("source retention plan exceeded node budget".into()); }
+                let payload = reader.verified(id)?;
+                if payload.kind != kind || payload.children != [selected.authored] {
+                    return Err("invalid retained semantic snapshot component ownership".into());
+                }
+                if let Some(digest) = super::semantic_snapshot::component_payload_digest(&payload)? {
+                    *marks.cas.entry(digest).or_default() |= PROTECTED;
+                }
+                marks.nodes.insert(id, Mark { classes: PROTECTED, graph_classes: [0; 2],
+                    encoded_bytes: payload.encoded_len(), is_projection: false });
+            }
+            framed_hash(&mut epoch, catalog_key);
+            framed_hash(&mut epoch, value);
+            Ok(())
+        })?;
+
         let mut pin_count = 0;
         rows(&tx, pins::PINS, |pin_key, value| {
             if pin_count >= limit { return Err("source retention plan exceeded pin budget".into()); }

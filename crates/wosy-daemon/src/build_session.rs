@@ -332,6 +332,21 @@ impl SourceStorageWorker {
 }
 
 impl BuildDiagnosticSession<'_> {
+    pub(super) async fn stage_semantic_snapshot(
+        &self, scope: wosy_protocol::SemanticSnapshotScope, build: super::RootedLlvmPartition,
+        check: super::semantic_snapshot::CompleteCheck,
+    ) -> Result<Option<super::semantic_snapshot::SnapshotPlan>> {
+        let slot = self.worker.try_slot()?;
+        let lease = Arc::clone(&self.lease);
+        self.worker.spawn_reserved(slot, move |store| {
+            store.stage_common_snapshot(&lease, scope, build, check)
+        }).await?
+    }
+
+    pub(super) fn with_live<T>(&self, apply: impl FnOnce() -> T) -> Option<T> {
+        self.lease.finish_current(apply)
+    }
+
     /// An expired or released lease cannot be renewed.
     pub fn renew(&self) -> bool { self.lease.renew() }
 

@@ -14,6 +14,9 @@ use wosy_syntax::{
     TypedComment,
 };
 
+mod semantic_snapshot;
+pub use semantic_snapshot::StoredSemanticSnapshot;
+
 const NODES: u8 = 1;
 const INTERN: u8 = 2;
 const EDGES_OUT: u8 = 3;
@@ -382,6 +385,8 @@ fn validate_shape(node: &Node) -> Result<()> {
         ModuleDeclarations => count >= 2,
         BuildDiagnosticReceipt => count == 4,
         SavedBuildDiagnostic => count == 1,
+        SemanticSnapshot => wosy_protocol::SemanticSnapshotRoot::decode(node).is_some(),
+        SemanticComptime | SemanticBuild | SemanticCheck => count == 1,
     };
     if good { Ok(()) } else { Err("invalid base source schema or node shape".into()) }
 }
@@ -411,6 +416,10 @@ enum Edge {
     ModuleDeclarationImport,
     ReceiptDeclarations,
     SavedDiagnosticSource,
+    SemanticComptime,
+    SemanticBuild,
+    SemanticCheck,
+    SemanticSource,
 }
 
 fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
@@ -451,6 +460,17 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
             _ => (Edge::ReceiptDeclarations, Exact(ModuleDeclarations)),
         },
         SavedBuildDiagnostic => (Edge::SavedDiagnosticSource, Exact(SourcePreparation)),
+        SemanticSnapshot => match i {
+            0 => (Edge::Config, Exact(Config)),
+            1 => (Edge::Executable, Exact(Executables)),
+            2 => (Edge::Annotation, Exact(AnnotationTree)),
+            3 => (Edge::Dependencies, Exact(Dependencies)),
+            4 => (Edge::SemanticComptime, Exact(SemanticComptime)),
+            5 => (Edge::SemanticBuild, Exact(SemanticBuild)),
+            _ => (Edge::SemanticCheck, Exact(SemanticCheck)),
+        },
+        SemanticComptime | SemanticBuild | SemanticCheck =>
+            (Edge::SemanticSource, Exact(SourcePreparation)),
         Token | Annotations | Config => unreachable!("validated leaf"),
     }
 }

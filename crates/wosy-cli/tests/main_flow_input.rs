@@ -1033,3 +1033,100 @@ fn repeated_selected_edits_retire_sqlite_payloads_without_discarding_live_reacha
     assert_eq!(local.retire_unreferenced_local_source(&[]).unwrap().removed_nodes,0);
     eprintln!("32 exact SQLite edit cuts: max retained {maximum} nodes, reclaimed {removed} after publication");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn durable_common_semantic_snapshot_requires_two_exact_owned_projections_and_reopens() {
+    use wosy_daemon::BaseCstAdmissionLimits;
+    use wosy_protocol::SemanticSnapshotRoot;
+
+    struct CommonChecker { complete: bool, calls: Arc<AtomicUsize> }
+    impl EmbeddedMainFlowChecker for CommonChecker {
+        type Report = Vec<String>;
+        fn semantic_epoch(&self) -> MainFlowSemanticEpoch { epoch(if self.complete { 29 } else { 30 }) }
+        fn accepts_local_graphs(&self) -> bool { true }
+        fn evaluate(&self, input: &MainFlowSourceInput, _: Option<&Self::Report>)
+            -> Result<MainFlowEvaluation<Self::Report>, CheckError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let modules = input.modules().expect("real admitted local typed graph");
+            assert_eq!(modules.len(), 2);
+            assert!(modules[1].text().contains("i32 value = "));
+            let report = vec![input.identity().hex(), "typed fixture evidence".repeat(4_096)];
+            Ok(if self.complete { MainFlowEvaluation::Complete(report) } else { MainFlowEvaluation::Partial(report) })
+        }
+    }
+    let scratch = project();
+    let root = &scratch.0;
+    fs::write(root.join("main.w"), "%%start\nlib = namespace app \"library.w\";\ni32 selected = lib.value;\n%%end\n").unwrap();
+    fs::write(root.join("library.w"), "%%start\ni32 value = 7;\n%%end\n").unwrap();
+    let path = root.join("snapshots");
+    let limits = BaseCstAdmissionLimits { records: usize::MAX, record_bytes: usize::MAX,
+        graph_edges: usize::MAX, expanded_record_bytes: usize::MAX, cst_occurrences: usize::MAX,
+        cst_depth: usize::MAX, authored_bytes: usize::MAX };
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    rt.block_on(async {
+        let store = Arc::new(SourceStore::open(&path, 8 << 20).unwrap());
+        let worker = storage(&store);
+        let mut client = client(root);
+        select(&mut client, &store).await;
+        let selected = client.acknowledged_build_source("app").unwrap().unwrap();
+        let deadline = || std::time::Instant::now() + Duration::from_secs(20);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let complete = Arc::new(MainFlowCheckCoordinator::new(Arc::clone(&worker),
+            CommonChecker { complete: true, calls: Arc::clone(&calls) }));
+        let partial = Arc::new(MainFlowCheckCoordinator::new(Arc::clone(&worker),
+            CommonChecker { complete: false, calls: Arc::clone(&calls) }));
+        let capture = |owner: &Arc<MainFlowCheckCoordinator<CommonChecker>>, build_first| {
+            let owner = Arc::clone(owner);
+            let selected = selected.clone();
+            async move { owner.persist_common_semantic_snapshot(
+                selected, "dev".into(), limits, usize::MAX, build_first, deadline(),
+            ).await.unwrap() }
+        };
+        assert!(capture(&partial, false).await.is_none());
+        let first = capture(&complete, true).await.expect("real compiled IR and complete Check");
+        assert_eq!(capture(&complete, false).await, Some(first));
+        assert_eq!(calls.load(Ordering::Relaxed), 2, "complete Check reused independently of Build order");
+        let snapshot = store.read_semantic_snapshot(first).unwrap().unwrap();
+        assert_eq!(snapshot.scope.authored, selected.root);
+        assert_eq!(snapshot.scope.profile, "dev");
+        assert_ne!(snapshot.children.build, snapshot.children.check);
+        assert_ne!(snapshot.children.comptime, snapshot.children.build);
+        let mut foreign = selected.clone();
+        foreign.project.push_str("-different");
+        assert!(complete.persist_common_semantic_snapshot(foreign, "dev".into(), limits,
+            usize::MAX, true, deadline()).await.is_err());
+        let old: SemanticSnapshotRoot = snapshot.root;
+        let MainFlowInputPreparation::Ready(initial_input) = complete.prepare_input(selected.clone(),
+            "dev".into(), None, deadline()).await.unwrap() else { panic!("historical input is verifiable"); };
+        let report = serde_json::to_vec(&vec![initial_input.identity().hex(),
+            "typed fixture evidence".repeat(4_096)]).unwrap();
+        let cas = path.join("cas").join(blake3::hash(&report).to_hex().to_string());
+        assert_eq!(fs::read(&cas).unwrap(), report);
+
+        fs::write(root.join("library.w"), "%%start\ni32 value = 9;\n%%end\n").unwrap();
+        select(&mut client, &store).await;
+        let new = client.acknowledged_build_source("app").unwrap().unwrap();
+        assert_ne!(new.root, selected.root);
+        let newer = complete.persist_common_semantic_snapshot(new.clone(), "dev".into(), limits,
+            usize::MAX, false, deadline()).await.unwrap().expect("updated complete snapshot");
+        assert_ne!(old, newer);
+        let retention = store.inspect_source_retention(new.root, &[selected.root], &[], 20_000).unwrap();
+        assert_eq!(retention.plan.candidate_roots, 0, "historical semantic graph retains the old authored graph");
+        assert!(retention.protected.referenced >= 2 && retention.protected.missing == 0);
+        drop(partial);
+        drop(complete);
+        drop(worker);
+        Arc::into_inner(store).unwrap().close().await.unwrap();
+        let historical = SourceStore::open(&path, 8 << 20).unwrap();
+        assert_eq!(historical.read_semantic_snapshot(old).unwrap().unwrap().root, old);
+        assert_eq!(historical.read_semantic_snapshot(newer).unwrap().unwrap().root, newer);
+        fs::write(&cas, vec![0; report.len()]).unwrap();
+        assert!(historical.read_semantic_snapshot(old).err().unwrap().to_string().contains("CAS payload"));
+        assert_eq!(historical.read_semantic_snapshot(newer).unwrap().unwrap().root, newer);
+        fs::write(&cas, &report).unwrap();
+        assert_eq!(historical.read_semantic_snapshot(old).unwrap().unwrap().root, old);
+        historical.close().await.unwrap();
+        assert!(!root.join(".wosy/artifacts").exists());
+    });
+}
