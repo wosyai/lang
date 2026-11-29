@@ -4390,11 +4390,28 @@ beta_other:
 
 #[test]
 fn checked_reference_return_keeps_the_original_projected_backing() {
-    let source_text = include_str!("fixtures/projected-owner-returned-reference.w");
+    let authored = include_str!("fixtures/projected-owner-returned-reference.w");
+    let source_text = {
+        let mut wrappers = String::new();
+        let mut previous = "_make".to_owned();
+        for depth in 0..13 {
+            let name = format!("_carry{depth}");
+            wrappers.push_str(&format!("*u64(u64,u64) {name} = fn(count,index) {{ {previous}(count,index) }};\n"));
+            previous = name;
+        }
+        authored.replace("u64(u64,u64) observe", &format!("{wrappers}u64(u64,u64) observe"))
+            .replace("*u64 result = _make(count,index);", &format!("*u64 result = {previous}(count,index);"))
+            .replace("%%end", r#"
+u64(u64,u64) direct = fn(count,index) {
+    *u64 result = _make(count,index);
+    if (result == null) { 0 } else { *result }
+};
+%%end"#)
+    };
     let src = source("checked_projected_return", "src/main.w");
     for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         let prepared = prepare_scalar_project_with_access(
-            vec![(declarations(&src, source_text), Vec::new())], vec![src.clone()],
+            vec![(declarations(&src, &source_text), Vec::new())], vec![src.clone()],
             ScalarPreparationInputs { target_layout },
             Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
         ).unwrap_or_else(|failure| panic!("{:?}", failure.diagnostics));
@@ -4411,11 +4428,22 @@ fn checked_reference_return_keeps_the_original_projected_backing() {
         let definition = module.get_function(&producer_name).unwrap();
         assert_eq!(definition.get_linkage(), inkwell::module::Linkage::Internal);
         let producer = definition.print_to_string().to_string();
+        for depth in 0..13 {
+            let wrapper = module.get_function(&function_with_suffix(&module, &format!("_carry{depth}"))).unwrap();
+            assert_eq!(wrapper.get_linkage(), inkwell::module::Linkage::Internal);
+            let ir = wrapper.print_to_string().to_string();
+            assert!(!ir.contains("call ptr @__wosy_core_alloc("), "{ir}");
+            assert!(!ir.contains("call void @__wosy_core_free"), "{ir}");
+        }
         let caller = module.get_function(&caller_name).unwrap().print_to_string().to_string();
         assert_eq!(producer.matches("call ptr @__wosy_core_alloc(").count(), 1, "{producer}");
         assert!(!producer.contains("call void @__wosy_core_free"), "{producer}");
-        assert_eq!(caller.matches("call void @__wosy_core_free").count(), 1, "{caller}");
-        assert!(caller.contains("call void @__wosy_core_free(ptr %checked_backing_base)"), "{caller}");
+        let direct_name = function_with_suffix(&module, "direct");
+        let direct = module.get_function(&direct_name).unwrap().print_to_string().to_string();
+        for consumer in [&caller, &direct] {
+            assert_eq!(consumer.matches("call void @__wosy_core_free").count(), 1, "{consumer}");
+            assert!(consumer.contains("call void @__wosy_core_free(ptr %checked_backing_base)"), "{consumer}");
+        }
         let layout = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
         if let Some(dir) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
             let text = ir.to_text().replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
@@ -4429,7 +4457,7 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %index) {{
                 format!("{text}{adapter}")).unwrap();
         }
         let escaped = source_text.replace("u64(u64,u64) observe", "*u64(u64,u64) observe")
-            .replace("if (result == null) { 0 } else { *result }", "result");
+            .replacen("if (result == null) { 0 } else { *result }", "result", 1);
         let prepared = prepare_scalar_project_with_access(
             vec![(declarations(&src, &escaped), Vec::new())], vec![src.clone()],
             ScalarPreparationInputs { target_layout },

@@ -307,7 +307,8 @@ pub(super) fn finish_block_return<'ctx, 'module>(
         capture_inline_return(context, state, value, outputs)?
     } else { value };
     if let BlockEmission::Return(outputs) = emission {
-        if state.aggregate.as_ref().is_some_and(|aggregate| aggregate.plan().projected_checked_return.is_some()) {
+        if state.aggregate.as_ref().is_some_and(|aggregate| aggregate.plan().projected_checked_return.is_some()
+            || (outputs.outputs.len() == 1 && aggregate.plan().checked_backing_wrapper.is_some())) {
             // The authored checked address already points into the owned
             // array. Do not replace its identity with an automatic copy.
             state.fresh_return_outputs.clear();

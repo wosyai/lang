@@ -6382,6 +6382,47 @@ fn closed_checked_backing_consumers(
     Some(receivers)
 }
 
+// A source-private wrapper may pass through the exact checked referent
+// and the matching hidden backing together. Test the authored output and
+// its CFG origin; a call to the right declaration is not sufficient.
+fn closed_checked_projected_forward(
+    caller: &Body<'_>, occurrence: OccurrenceOrdinal, producer: BodyKey,
+    declarations: &HashMap<(&SourceIdentity, ByteSpan), (usize, usize)>,
+) -> Option<()> {
+    if !caller.sites.boundary.parameters.iter().all(|formal| ordinary_value(&formal.ty))
+        || !matches!(caller.sites.boundary.root_outputs.as_slice(), [RootOutputType {
+            output: 0, ty: ScalarType::CheckedReference { mutability: ScalarReferenceMutability::Shared, inner },
+        }] if ordinary_value(inner))
+        || !caller.sites.declared_unsafe_calls.is_empty()
+        || !caller.sites.structure.module_storage_uses.is_empty()
+    { return None; }
+    let root = caller.sites.structure.blocks.get(caller.sites.structure.root.0)?;
+    let [item] = root.items.as_slice() else { return None; };
+    if !matches!(&item.kind, BlockItemKind::FinalOutput(slot) if slot.output == 0 && slot.expression == occurrence) {
+        return None;
+    }
+    let call = caller.cfg.primary_call_point(occurrence)?;
+    if target_body(declarations, caller.cfg, call)? != producer { return None; }
+    let at = caller.cfg.points.get(call.0)?;
+    let [next] = at.successors.as_slice() else { return None; };
+    let terminal = caller.cfg.points.get(next.0)?;
+    if !matches!(terminal.kind, CfgPointKind::ReturnOutput {
+        output: 0, value_point, checked: true,
+    } if value_point == call) { return None; }
+    let origins = at.possible_origins.as_ref()?;
+    if terminal.possible_origins.as_ref() != Some(origins) || origins.is_empty() { return None; }
+    let mut fresh = false;
+    for id in origins {
+        match caller.cfg.facts.get(id.0)? {
+            ReferenceOrigin::Null { .. } => {},
+            ReferenceOrigin::Fresh { loan, .. } if matches!(loan.origin_place.binding.kind,
+                ReferenceBindingKind::CallOutput { point, output: 0 } if point == call) => fresh = true,
+            _ => return None,
+        }
+    }
+    fresh.then_some(())
+}
+
 fn closed_checked_projected_receiver(
     caller: &Body<'_>, occurrence: OccurrenceOrdinal,
     producer: BodyKey, declarations: &HashMap<(&SourceIdentity, ByteSpan), (usize, usize)>,
@@ -9280,32 +9321,63 @@ fn closed_aggregates<'a>(
         Ok(result)
     };
     if outgoing.is_empty() {
-        if !projected_checked_returns.is_empty() {
-            let uses = CheckedBackingUseCensus::collect(reservations, &module_at, &declarations, initializers.clone())?;
-            for (&producer, plan) in projected_checked_returns {
-                let identity = (producer.0, producer.1);
-                let Some(receivers) = uses.consumers.get(&identity) else { continue; };
-                if uses.opaque || uses.excluded.contains(&identity) || result.bodies.contains_key(&producer) {
-                    continue;
-                }
-                let certified = receivers.iter().map(|site| {
-                    if !site.closed || site.body == producer || projected_checked_returns.contains_key(&site.body) {
-                        return None;
+        let checked_backing_uses = (!projected_checked_returns.is_empty()).then(||
+            CheckedBackingUseCensus::collect(reservations, &module_at, &declarations, initializers.clone()))
+            .transpose()?;
+        if let Some(uses) = &checked_backing_uses {
+            let mut routes = Vec::new();
+            let mut wrapper_claims = BTreeMap::<BodyKey, usize>::new();
+            'projected: for (&producer, plan) in projected_checked_returns {
+                if result.bodies.contains_key(&producer) { continue; }
+                let mut pending = vec![producer];
+                let mut visited = BTreeSet::from([producer]);
+                let mut wrappers = BTreeMap::new();
+                let mut receivers = Vec::new();
+                while let Some(current) = pending.pop() {
+                    let identity = (current.0, current.1);
+                    if uses.opaque || uses.excluded.contains(&identity) { continue 'projected; }
+                    let Some(sites) = uses.consumers.get(&identity) else { continue 'projected; };
+                    for site in sites {
+                        if !site.closed || projected_checked_returns.contains_key(&site.body) {
+                            continue 'projected;
+                        }
+                        let Some(input) = module_at(site.body.0) else { continue 'projected; };
+                        let Some(ScalarItem::Function(function)) = input.items.get(site.body.1)
+                            else { continue 'projected; };
+                        let Some(body_sites) = input.calls.function_body(site.body.1, site.body.2)
+                            else { continue 'projected; };
+                        let Some((facts, cfg)) = result_at(site.body, function) else { continue 'projected; };
+                        let caller = Body { facts, cfg, sites: body_sites, source: input.source,
+                            is_monomorphic: true, supports_input_result: false };
+                        if let Some(receive) = closed_checked_projected_receiver(
+                            &caller, site.occurrence, current, &declarations,
+                        ) {
+                            receivers.push((site.body, site.occurrence.0, receive));
+                        } else if crate::scalar::typecheck::is_module_private_name(&function.name)
+                            && !function.body.unsafe_context
+                            && !result.bodies.contains_key(&site.body)
+                            && visited.insert(site.body)
+                            && closed_checked_projected_forward(&caller, site.occurrence, current, &declarations).is_some()
+                        {
+                            wrappers.insert(site.body, site.occurrence.0);
+                            pending.push(site.body);
+                        } else { continue 'projected; }
                     }
-                    let input = module_at(site.body.0)?;
-                    let ScalarItem::Function(function) = input.items.get(site.body.1)? else { return None; };
-                    let sites = input.calls.function_body(site.body.1, site.body.2)?;
-                    let (facts, cfg) = result_at(site.body, function)?;
-                    let caller = Body { facts, cfg, sites, source: input.source, is_monomorphic: true,
-                        supports_input_result: false };
-                    let receive = closed_checked_projected_receiver(&caller, site.occurrence, producer, &declarations)?;
-                    Some((site.body, site.occurrence.0, receive))
-                }).collect::<Option<Vec<_>>>();
-                let Some(certified) = certified else { continue; };
-                if certified.iter().any(|(caller, call, _)| result.bodies.get(caller).is_some_and(|body|
-                    body.projected_checked_receivers.contains_key(call))) { continue; }
+                }
+                if receivers.is_empty() { continue; }
+                for &wrapper in wrappers.keys() { *wrapper_claims.entry(wrapper).or_default() += 1; }
+                routes.push((producer, plan, wrappers, receivers));
+            }
+            for (producer, plan, wrappers, receivers) in routes {
+                if wrappers.keys().any(|wrapper| wrapper_claims.get(wrapper) != Some(&1))
+                    || receivers.iter().any(|(caller, call, _)| result.bodies.get(caller).is_some_and(|body|
+                        body.projected_checked_receivers.contains_key(call)))
+                { continue; }
                 result.bodies.entry(producer).or_default().projected_checked_return = Some(plan.clone());
-                for (caller, call, receive) in certified {
+                for (wrapper, occurrence) in wrappers {
+                    result.bodies.entry(wrapper).or_default().checked_backing_wrapper = Some(occurrence);
+                }
+                for (caller, call, receive) in receivers {
                     result.bodies.entry(caller).or_default().projected_checked_receivers.insert(call, receive);
                 }
             }
@@ -9366,8 +9438,10 @@ fn closed_aggregates<'a>(
         // long private return graph must not rescan every other function
         // for each selected forwarder.
         if producers.peek().is_some() {
-            let backing_uses = CheckedBackingUseCensus::collect(
-                reservations, &module_at, &declarations, initializers.clone())?;
+            let backing_uses = match checked_backing_uses {
+                Some(uses) => uses,
+                None => CheckedBackingUseCensus::collect(reservations, &module_at, &declarations, initializers.clone())?,
+            };
             let mut routes = Vec::new();
             let mut claims = BTreeMap::<BodyKey, usize>::new();
             'candidate: for (producer, plan) in producers {
