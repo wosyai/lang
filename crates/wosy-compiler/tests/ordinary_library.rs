@@ -4288,6 +4288,15 @@ i32(u64, bool) inspect_{tag} = fn(count, flag) {{
     value, status = {previous}(count, flag);
     if (value != null && status) {{ 1 }} else {{ 0 }}
 }};
+(*Packet{suffix}, bool)(u64, bool) relay_{tag}_side = fn(count, flag) {{
+    *Packet{suffix} value, bool status = {previous}(count, flag);
+    value, status
+}};
+i32(u64, bool) inspect_{tag}_other = fn(count, flag) {{
+    *Packet{suffix} value = null; bool status = false;
+    value, status = relay_{tag}_side(count, flag);
+    if (value != null && status) {{ 1 }} else {{ 0 }}
+}};
 "#));
         text
     };
@@ -4326,13 +4335,14 @@ i32(u64, bool) inspect_{tag} = fn(count, flag) {{
             for (name, depth, admitted) in [("alpha", 14, !escaped), ("beta", 2, true)] {
                 let function = |symbol: String| module.get_function(&function_with_suffix(&module, &symbol)).unwrap();
                 let make = function(format!("make_{name}"));
-                let sink = function(format!("inspect_{name}"));
-                let sink_ir = sink.print_to_string().to_string();
                 assert_eq!(make.count_params(), if admitted { 3 } else { 2 });
                 assert_eq!(make.get_linkage() == Linkage::Internal, admitted);
-                assert_eq!(sink_ir.matches("call void @__wosy_core_free(ptr %checked_backing_base)").count(), usize::from(admitted));
-                for index in 0..depth {
-                    let relay = function(format!("relay_{name}_{index}"));
+                for sink in [format!("inspect_{name}"), format!("inspect_{name}_other")] {
+                    let sink_ir = function(sink).print_to_string().to_string();
+                    assert_eq!(sink_ir.matches("call void @__wosy_core_free(ptr %checked_backing_base)").count(), usize::from(admitted));
+                }
+                for ordinal in (0..depth).map(|index| index.to_string()).chain(std::iter::once("side".to_owned())) {
+                    let relay = function(format!("relay_{name}_{ordinal}"));
                     let body = relay.print_to_string().to_string();
                     assert_eq!(relay.get_linkage() == Linkage::Internal, admitted);
                     assert_eq!(relay.count_params(), if admitted { 3 } else { 2 });
@@ -4344,17 +4354,28 @@ i32(u64, bool) inspect_{tag} = fn(count, flag) {{
                 if let Some(output) = std::env::var_os("WOSY_DEV4_CHECKED_COHORTS_IR_DIR") {
                     let alpha = function_with_suffix(&module, "inspect_alpha");
                     let beta = function_with_suffix(&module, "inspect_beta");
+                    let alpha_other = function_with_suffix(&module, "inspect_alpha_other");
+                    let beta_other = function_with_suffix(&module, "inspect_beta_other");
                     let adapter = format!(r#"
 define i32 @wosy_select_checked_backing(i32 %which, i64 %count, i32 %flag) {{
     %predicate = icmp ne i32 %flag, 0
-    %first = icmp eq i32 %which, 0
-    br i1 %first, label %alpha, label %beta
+    switch i32 %which, label %beta_other [
+      i32 0, label %alpha
+      i32 1, label %alpha_other
+      i32 2, label %beta
+    ]
 alpha:
     %a = call i32 @{alpha}(i64 %count, i1 %predicate)
     ret i32 %a
+alpha_other:
+    %aa = call i32 @{alpha_other}(i64 %count, i1 %predicate)
+    ret i32 %aa
 beta:
     %b = call i32 @{beta}(i64 %count, i1 %predicate)
     ret i32 %b
+beta_other:
+    %bb = call i32 @{beta_other}(i64 %count, i1 %predicate)
+    ret i32 %bb
 }}
 "#);
                     let layout = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };

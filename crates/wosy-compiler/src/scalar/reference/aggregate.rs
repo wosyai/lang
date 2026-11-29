@@ -6277,90 +6277,107 @@ enum CheckedBackingIncoming {
     Wrapper(usize),
 }
 
-fn closed_checked_backing_consumer<'a>(
-    reservations: &AggregateReservations,
-    module_at: &impl Fn(usize) -> Option<ModuleInput<'a>>,
-    bodies: &BTreeMap<BodyKey, Body<'_>>,
-    declarations: &HashMap<(&SourceIdentity, ByteSpan), (usize, usize)>,
-    initializers: impl Iterator<Item = &'a ModuleInitializationRegion>,
-    producer: BodyKey,
-) -> Result<Option<(BodyKey, CheckedBackingIncoming)>, String> {
-    let input = module_at(producer.0).ok_or_else(|| "missing checked backing module".to_owned())?;
-    let Some(ScalarItem::Function(definition)) = input.items.get(producer.1) else {
-        return Err("missing checked backing declaration".into());
-    };
-    let same_declaration = |source: &SourceIdentity, span| source == input.source && span == definition.name_span;
-    let mut consumer = None;
-    for (&key @ (module, item, arm), &monomorphic) in &reservations.bodies {
-        let input = module_at(module).ok_or_else(|| "missing checked backing user module".to_owned())?;
-        let sites = input.calls.function_body(item, arm).ok_or_else(|| "missing checked backing user body".to_owned())?;
-        if sites.callable_escapes.iter().any(|decl| same_declaration(&decl.source, decl.range)) {
-            return Ok(None);
-        }
-        if sites.allocation_length_call_targets.values().any(|target| matches!(target,
-            ResolvedCallTarget::ModuleCallable { source, declaration_span, .. } if same_declaration(source, *declaration_span)))
-        {
-            return Ok(None);
-        }
-        for call in &sites.call_occurrences {
-            let Some(site) = sites.sites.get(call.site) else { return Ok(None) };
-            let ResolvedCallTarget::ModuleCallable { source, declaration_span, concrete } = &site.target else { continue };
-            if !same_declaration(source, *declaration_span) { continue }
-            if consumer.is_some() || !monomorphic || key == producer || arm.is_some()
-                || !sites.allocation_length_call_targets.is_empty()
-                || !matches!(concrete, ConcreteCallSelection::Declaration)
-            {
-                return Ok(None);
+#[derive(Clone, Copy)]
+struct CheckedBackingUse {
+    body: BodyKey,
+    occurrence: OccurrenceOrdinal,
+    closed: bool,
+}
+
+#[derive(Default)]
+struct CheckedBackingUseCensus {
+    excluded: BTreeSet<(usize, usize)>,
+    consumers: BTreeMap<(usize, usize), Vec<CheckedBackingUse>>,
+    opaque: bool,
+}
+
+impl CheckedBackingUseCensus {
+    fn collect<'a>(
+        reservations: &AggregateReservations,
+        module_at: &impl Fn(usize) -> Option<ModuleInput<'a>>,
+        declarations: &HashMap<(&SourceIdentity, ByteSpan), (usize, usize)>,
+        initializers: impl Iterator<Item = &'a ModuleInitializationRegion>,
+    ) -> Result<Self, String> {
+        let mut census = Self::default();
+        let identity = |source, span| declarations.get(&(source, span)).copied();
+        for (&body @ (module, item, arm), &monomorphic) in &reservations.bodies {
+            let input = module_at(module).ok_or("missing checked backing user module")?;
+            let sites = input.calls.function_body(item, arm).ok_or("missing checked backing user body")?;
+            census.excluded.extend(sites.callable_escapes.iter().filter_map(|decl| identity(&decl.source, decl.range)));
+            for target in sites.allocation_length_call_targets.values() {
+                if let ResolvedCallTarget::ModuleCallable { source, declaration_span, .. } = target {
+                    census.excluded.extend(identity(source, *declaration_span));
+                }
             }
-            let Some(body) = bodies.get(&key) else { return Ok(None) };
-            let Some(facts) = body.facts else { return Ok(None) };
-            let incoming = if let Some((destination, callee, point)) = facts.checked_backing_assignment {
-                if callee != call.ordinal.0 || target_body(declarations, body.cfg, point) != Some(producer) {
-                    return Ok(None);
-                }
-                if sites.call_occurrences.len() != 1 {
-                    let Some(passive) = facts.passive_descriptor_read.as_ref() else { return Ok(None) };
-                    let Some(reader) = target_body(declarations, body.cfg, passive.call) else { return Ok(None) };
-                    if !bodies.get(&reader).and_then(|body| body.facts)
-                        .and_then(|facts| facts.read_formal_fields.get(&0))
-                        .is_some_and(|field| field == &passive.field)
-                        || prove_read_views((reader, ReadSource::Carrier(0)), bodies, declarations, &mut BTreeSet::new()).is_err()
-                    {
-                        return Ok(None);
-                    }
-                }
-                CheckedBackingIncoming::Sink((destination, callee))
-            } else if let Some((callee, point)) = facts.checked_backing_forward {
-                if sites.call_occurrences.len() != 1 || callee != call.ordinal
-                    || target_body(declarations, body.cfg, point) != Some(producer)
-                {
-                    return Ok(None);
-                }
-                CheckedBackingIncoming::Wrapper(callee.0)
-            } else {
-                return Ok(None);
-            };
-            consumer = Some((key, incoming));
+            for call in &sites.call_occurrences {
+                let Some(site) = sites.sites.get(call.site) else { census.opaque = true; continue; };
+                let ResolvedCallTarget::ModuleCallable { source, declaration_span, concrete } = &site.target else { continue };
+                let Some(target) = identity(source, *declaration_span) else { continue; };
+                let closed = monomorphic && arm.is_none() && sites.allocation_length_call_targets.is_empty()
+                    && matches!(concrete, ConcreteCallSelection::Declaration);
+                census.consumers.entry(target).or_default().push(CheckedBackingUse {
+                    body, occurrence: call.ordinal, closed,
+                });
+            }
         }
-    }
-    if consumer.is_none() { return Ok(None) }
-    for region in initializers {
-        let ModuleInitializationDetail::Occurrences(topology) = &region.detail else { return Ok(None) };
-        if topology.callable_escapes.iter().any(|decl| same_declaration(&decl.source, decl.range))
-            || topology.calls.iter().any(|call| {
+        for region in initializers {
+            let ModuleInitializationDetail::Occurrences(topology) = &region.detail else {
+                census.opaque = true;
+                continue;
+            };
+            census.excluded.extend(topology.callable_escapes.iter().filter_map(|decl| identity(&decl.source, decl.range)));
+            for call in &topology.calls {
                 match region.call_target(*call) {
                     Some(ModuleInitializationCallTarget::Direct { declaration, .. }
-                        | ModuleInitializationCallTarget::Generic { declaration, .. }) =>
-                        same_declaration(&declaration.source, declaration.range),
-                    Some(_) => false,
-                    None => true,
+                        | ModuleInitializationCallTarget::Generic { declaration, .. }) => {
+                        census.excluded.extend(identity(&declaration.source, declaration.range));
+                    }
+                    None => census.opaque = true,
+                    _ => {}
                 }
-            })
-        {
-            return Ok(None);
+            }
         }
+        Ok(census)
     }
-    Ok(consumer)
+}
+
+fn closed_checked_backing_consumers(
+    census: &CheckedBackingUseCensus,
+    bodies: &BTreeMap<BodyKey, Body<'_>>,
+    declarations: &HashMap<(&SourceIdentity, ByteSpan), (usize, usize)>,
+    producer: BodyKey,
+) -> Option<Vec<(BodyKey, CheckedBackingIncoming)>> {
+    let identity = (producer.0, producer.1);
+    if census.opaque || census.excluded.contains(&identity) { return None; }
+    let sites = census.consumers.get(&identity)?;
+    let mut receivers = Vec::with_capacity(sites.len());
+    for &CheckedBackingUse { body: key, occurrence, closed } in sites {
+        if !closed || key == producer { return None; }
+        let body = bodies.get(&key)?;
+        let facts = body.facts?;
+        let incoming = if let Some((destination, callee, point)) = facts.checked_backing_assignment {
+            if callee != occurrence.0 || target_body(declarations, body.cfg, point) != Some(producer) {
+                return None;
+            }
+            if body.sites.call_occurrences.len() != 1 {
+                let passive = facts.passive_descriptor_read.as_ref()?;
+                let reader = target_body(declarations, body.cfg, passive.call)?;
+                if !bodies.get(&reader).and_then(|body| body.facts)
+                    .and_then(|facts| facts.read_formal_fields.get(&0))
+                    .is_some_and(|field| field == &passive.field)
+                    || prove_read_views((reader, ReadSource::Carrier(0)), bodies, declarations, &mut BTreeSet::new()).is_err()
+                { return None; }
+            }
+            CheckedBackingIncoming::Sink((destination, callee))
+        } else if let Some((callee, point)) = facts.checked_backing_forward {
+            if body.sites.call_occurrences.len() != 1 || callee != occurrence
+                || target_body(declarations, body.cfg, point) != Some(producer)
+            { return None; }
+            CheckedBackingIncoming::Wrapper(callee.0)
+        } else { return None; };
+        receivers.push((key, incoming));
+    }
+    Some(receivers)
 }
 
 #[derive(Clone, Copy)]
@@ -9193,7 +9210,7 @@ fn closed_aggregates<'a>(
         Ok(result)
     };
     if outgoing.is_empty() {
-        let producers = bodies.iter().filter_map(|(&key, body)| {
+        let mut producers = bodies.iter().filter_map(|(&key, body)| {
             if !body.is_monomorphic || key.2.is_some() {
                 return None;
             }
@@ -9244,44 +9261,51 @@ fn closed_aggregates<'a>(
                 return None;
             }
             Some((key, ClosedCheckedBacking { receipt, arms, failure }))
-        });
-        // A private checked backing route is an exact, source-censused
-        // producer, zero or more forwarders, and one validated sink.
-        // Independent routes have independent hidden result slots.
-        let mut routes = Vec::new();
-        let mut claims = BTreeMap::<BodyKey, usize>::new();
-        for (producer, plan) in producers {
-            let mut body = producer;
-            let mut seen = BTreeSet::from([producer]);
-            let mut forwarders = Vec::new();
-            let sink = loop {
-                let Some((next, incoming)) = closed_checked_backing_consumer(
-                    reservations, &module_at, &bodies, &declarations, initializers.clone(), body,
-                )? else { break None; };
-                if !seen.insert(next) { break None; }
-                match incoming {
-                    CheckedBackingIncoming::Sink(install) => break Some((next, install)),
-                    CheckedBackingIncoming::Wrapper(ordinal) => {
-                        forwarders.push((next, ordinal));
-                        body = next;
+        }).peekable();
+        // Build one exact use index for the whole program. Traversing a
+        // long private return graph must not rescan every other function
+        // for each selected forwarder.
+        if producers.peek().is_some() {
+            let backing_uses = CheckedBackingUseCensus::collect(
+                reservations, &module_at, &declarations, initializers.clone())?;
+            let mut routes = Vec::new();
+            let mut claims = BTreeMap::<BodyKey, usize>::new();
+            'candidate: for (producer, plan) in producers {
+                let mut pending = vec![producer];
+                let mut seen = BTreeSet::from([producer]);
+                let mut forwarders = Vec::new();
+                let mut sinks = Vec::new();
+                while let Some(body) = pending.pop() {
+                    let Some(receivers) = closed_checked_backing_consumers(&backing_uses, &bodies, &declarations, body)
+                    else { continue 'candidate; };
+                    for (next, incoming) in receivers {
+                        if !seen.insert(next) { continue 'candidate; }
+                        match incoming {
+                            CheckedBackingIncoming::Sink(install) => sinks.push((next, install)),
+                            CheckedBackingIncoming::Wrapper(ordinal) => {
+                                forwarders.push((next, ordinal));
+                                pending.push(next);
+                            }
+                        }
                     }
                 }
-            };
-            if let Some((consumer, install)) = sink {
+                if sinks.is_empty() { continue; }
                 for &body in &seen { *claims.entry(body).or_default() += 1; }
-                routes.push((producer, plan, forwarders, consumer, install, seen));
+                routes.push((producer, plan, forwarders, sinks, seen));
             }
-        }
-        for (producer, plan, forwarders, consumer, install, seen) in routes {
-            // Do not mutate any source in two private ABI cohorts.
-            if seen.iter().any(|body| claims.get(body) != Some(&1)) { continue; }
-            result.bodies.entry(producer).or_default().checked_backing_producer = Some(plan);
-            for (wrapper, ordinal) in forwarders {
-                result.bodies.entry(wrapper).or_default().checked_backing_wrapper = Some(ordinal);
+            for (producer, plan, forwarders, sinks, seen) in routes {
+                // No ABI change for a source shared by competing owners.
+                if seen.iter().any(|body| claims.get(body) != Some(&1)) { continue; }
+                result.bodies.entry(producer).or_default().checked_backing_producer = Some(plan);
+                for (wrapper, ordinal) in forwarders {
+                    result.bodies.entry(wrapper).or_default().checked_backing_wrapper = Some(ordinal);
+                }
+                for (consumer, install) in sinks {
+                    let receiver = result.bodies.entry(consumer).or_default();
+                    receiver.checked_backing_consumer = Some(install);
+                    receiver.checked_backing_optional = plan.failure.is_some();
+                }
             }
-            let receiver = result.bodies.entry(consumer).or_default();
-            receiver.checked_backing_consumer = Some(install);
-            receiver.checked_backing_optional = plan.failure.is_some();
         }
         return finalize_cohorts(result);
     }

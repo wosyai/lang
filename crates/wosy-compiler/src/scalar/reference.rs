@@ -3239,7 +3239,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         scope,
                         BTreeSet::new(),
                     );
-                    if scalar_effect {
+                    if scalar_effect && self.aggregate_facts.array_formal.is_some() {
                         self.aggregate_facts.array_independent_scalar_effects.insert(read);
                     }
                     return Ok(ReferenceValue::Other);
@@ -7441,7 +7441,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         scope,
                         BTreeSet::new(),
                     );
-                    if independent_scalar_effect {
+                    if independent_scalar_effect && self.aggregate_facts.array_formal.is_some() {
                         self.aggregate_facts.array_independent_scalar_effects.insert(install);
                     }
                     self.record_frozen_install(slot.destination, FrozenInstall { rhs: rhs_point, install });
