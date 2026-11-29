@@ -8689,9 +8689,12 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                     && output.state_files.is_empty() && !output.has_module_values
                     && matches!(output.code_value,super::checker_directive::CheckerCode::Literal(_))
                     && is_candidate_retained_requirement_predicate(condition, predicate.is_none(), |name| {
-                        let WalkMode::Callable(callable) = &self.mode else { return false; };
-                        matches!(callable.target_resolver.plain_name(name, names),
-                            Some(PlainNameIdentity::ModuleValue(_)))
+                        let WalkMode::Callable(callable) = &self.mode else { return (false,false); };
+                        match callable.target_resolver.plain_name(name, names) {
+                            Some(PlainNameIdentity::ModuleValue(_)) => (true,false),
+                            Some(PlainNameIdentity::Lexical(_)) => (false,types.get(name)==Some(&ScalarType::F32)),
+                            _ => (false,false),
+                        }
                     }))
             {
                 // The ordinary checker has already type-checked this
@@ -12839,17 +12842,23 @@ fn build_function_reference_cfg(
 
 #[cfg(feature = "internal-checker")]
 fn is_candidate_retained_requirement_predicate(root:&ScalarExpression,
-    mut scalar_tree: bool, is_module_value: impl Fn(&str)->bool) -> bool {
+    mut scalar_tree: bool, name_lanes: impl Fn(&str)->(bool,bool)) -> bool {
     // Retain the call-free scalar tree for the range engine, or the
     // existing storage-aware shapes for the consuming VM. This is only
     // an occurrence-retention sieve; neither receives authority from it.
     let mut uses_storage=false;
+    let mut uses_float_local=false;
+    let mut calls=false;
     let mut pending=vec![root];
     while let Some(node)=pending.pop() {
         match node {
             ScalarExpression::Boolean {..}|ScalarExpression::Integer {..}=>{}
             ScalarExpression::Float {..}=>scalar_tree=false,
-            ScalarExpression::Name {name,..}=>uses_storage |= is_module_value(name),
+            ScalarExpression::Name {name,..}=>{
+                let (module,float_local)=name_lanes(name);
+                uses_storage|=module;
+                uses_float_local|=float_local;
+            }
             ScalarExpression::Binary {operator,left,right,..} if matches!(operator,
                 BinaryOperator::And|BinaryOperator::Or|BinaryOperator::Equal|BinaryOperator::NotEqual
                 |BinaryOperator::Less|BinaryOperator::LessEqual|BinaryOperator::Greater|BinaryOperator::GreaterEqual
@@ -12858,6 +12867,7 @@ fn is_candidate_retained_requirement_predicate(root:&ScalarExpression,
             ScalarExpression::Unary {operator,operand,..} if matches!(operator,super::UnaryOperator::LogicalNot|super::UnaryOperator::Negate)=>
                 pending.push(operand),
             ScalarExpression::Call {receiver:None,arguments,..}=>{
+                calls=true;
                 scalar_tree=false;
                 pending.extend(arguments.iter());
             }
@@ -12874,5 +12884,8 @@ fn is_candidate_retained_requirement_predicate(root:&ScalarExpression,
             _=>return false,
         }
     }
-    uses_storage || scalar_tree
+    // A resolved local F32 can also be an exact VM operand. Keep only
+    // its call-free tree; actual type, order and values remain obligations
+    // of the provider, not facts established by this retention sieve.
+    uses_storage || scalar_tree || (uses_float_local && !calls)
 }

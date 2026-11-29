@@ -1122,14 +1122,15 @@ fn check_package_symbolic_roots<const COLLECT: bool, const ENTRY_EVIDENCE: bool,
     #[cfg(feature = "internal-checker")]
     let formerly_pending_proved = {
         let mut proved=false;
-        if let Some(snapshot)=&stable_source {
+        if COLLECT && ENTRY_EVIDENCE {
             let mut arbitrary=HashMap::new();
             for (&module,items) in &mut authored_roots {
-                if let Some(stable)=snapshot.for_module(module) {
+                let stable=stable_source.as_ref().and_then(|snapshot|snapshot.for_module(module));
+                if stable.is_some() || !Proof::ENABLED {
                     items.retain(|&item| {
                         let body=calls.function_body(module,item,None);
                         let exact=body.and_then(|body|prove_independent_current_state(project,calls,
-                            (module,item),body,&mut arbitrary,Some(stable))).is_some();
+                            (module,item),body,&mut arbitrary,stable)).is_some();
                         proved|=exact;
                         !exact
                     });
@@ -13056,8 +13057,10 @@ fn prove_typed_local_roots(
             if let Some(sites) = literal_boolean_requirements(body)
                 .or_else(|| immutable_integer_join_requirements(body))
                 .or_else(|| envelopes.close_guarded_formals((module,item)))
-                .or_else(|| owner.may_enter_independently((module,item)).then(||
-                    prove_state_cleared_independent_requirements(project,calls,(module,item),body,&mut arbitrary)).flatten()) {
+                // A proof that starts with arbitrary typed state is
+                // sufficient for a source root too. This supplies no
+                // startup facts and never selects a failed trial as proof.
+                .or_else(|| prove_state_cleared_independent_requirements(project,calls,(module,item),body,&mut arbitrary)) {
                 proven.extend(sites.into_iter().map(|span| wosy_syntax::SourceSpan::new(source.clone(), span)));
             } else {
                 kept.push(item);
@@ -40094,6 +40097,49 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
         }
         let missing = false_proof.replace("%%end", "unchanged(); %%end");
         assert!(matches!(run(&missing, ScalarCheckerScope::CurrentPackage), Err(ScalarOrderedCheckerOutcome::Unsupported)));
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    fn typed_local_f32_requirement_retains_only_call_free_source_operands() {
+        use super::super::reference::{OccurrenceEdge,OccurrenceNode,OccurrenceParent,PlainNameIdentity};
+        let app=source("src/main.w","typed-local-f32-argument-retention");
+        let program=r#"%%start
+            f32() sample=fn{-2.0};
+            unit() local=fn{
+                f32 z=-1.6;
+                core.require(z < 0.0,{.stdout="";.stderr="typed literal";.code=88;.files=[];});
+            };
+            unit() invokes=fn{
+                f32 z=-1.6;
+                core.require(z < sample(),{.stdout="";.stderr="ordinary nested call";.code=88;.files=[];});
+            };
+        %%end"#;
+        for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+            let owner=prepare_checker_project(
+                vec![(declarations(&app,program),Vec::new())],vec![app.clone()],
+                ScalarPreparationInputs {target_layout},
+            ).unwrap();
+            let (project,calls)=owner.parts();
+            for (name,retain) in [("local",true),("invokes",false)] {
+                let item=project.modules[0].items.iter().position(|item|
+                    matches!(item,ScalarItem::Function(f) if f.name==name)).unwrap();
+                let body=calls.function_body(0,item,None).unwrap();
+                let directives=body.structure.checker_directives.iter().collect::<Vec<_>>();
+                let [(at,directive)]=directives.as_slice() else { panic!("one original requirement"); };
+                let edge=body.structure.edges.get(&(OccurrenceParent::Expression(**at),OccurrenceEdge::CallArgument(0)));
+                if retain {
+                    let Some(OccurrenceNode::Expression(condition))=edge else { panic!("missing typed operand"); };
+                    let (left,BinaryOperator::Less,right)=body.structure.projected_f32_comparisons.get(condition).unwrap()
+                        else { panic!("wrong typed comparison"); };
+                    assert!(matches!(body.prepared_plain_name(*left),Some(PlainNameIdentity::Lexical(_))));
+                    assert_eq!(body.structure.checked_types.expressions.get(right),Some(&ScalarType::F32));
+                    assert_eq!(body.occurrences[condition.0].span,directive.condition);
+                } else {
+                    assert!(edge.is_none(),"the local retention lane never authenticates a call");
+                }
+            }
+        }
     }
 
     #[cfg(feature = "internal-checker")]

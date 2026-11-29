@@ -3046,6 +3046,30 @@ fn exact_nested_wide_startup_distinguishes_rank_arithmetic_and_bitwise_controls(
 }
 
 #[test]
+fn state_cleared_typed_local_proof_does_not_depend_on_builder_opacity() {
+    let source=r#"%%start
+        i32 live=0;
+        unit() path=fn{
+            live=1;
+            f32 cell=-1.6;
+            f32 shifted=cell+0.2;
+            core.require(shifted<0.0,{.stdout="";.stderr="state-cleared local";.code=89;.files=[];});
+        };
+    %%end"#;
+    for layout in ["native","wasm-wasip1"] {
+        for manifest in ["",OPAQUE_CHECK_BUILDER] {
+            let fixture=Fixture::new();
+            for flags in [&["--declared-package"][..],&["--declared-package","--all-errors"][..]] {
+                fixture.package("",layout,"dev",manifest,source);
+                assert_terminal(&fixture.run(flags),0,b"",b"");
+                fixture.package("",layout,"dev",manifest,&source.replace("-1.6","0.4"));
+                assert!(!fixture.run(flags).status.success());
+            }
+        }
+    }
+}
+
+#[test]
 fn completed_source_observes_only_authenticated_literal_array_cells() {
     for layout in ["native", "wasm-wasip1"] {
         let fixture=Fixture::new();
@@ -3087,6 +3111,18 @@ fn completed_source_observes_only_authenticated_literal_array_cells() {
         assert_terminal(&fixture.run(&["--declared-package","--all-errors"]),0,b"",b"");
         fixture.package("",layout,"dev","",&geometry.replace("-1.6","0.4"));
         assert_terminal(&fixture.run(&["--declared-package"]),88,b"",b"geometry receipt");
+
+        let using_local=geometry.replace("core.require(points[1][1]<0.0,",
+            "f32 z=points[1][1]; f32 shifted=z+0.2; core.require(shifted<0.0,");
+        fixture.package("",layout,"dev","",&using_local);
+        assert_terminal(&fixture.run(&["--declared-package","--all-errors"]),0,b"",b"");
+        fixture.package("",layout,"dev","",&using_local.replace("-1.6","0.4"));
+        assert_terminal(&fixture.run(&["--declared-package","--all-errors"]),88,b"",b"geometry receipt");
+        let lexical_literal=using_local.replace("f32 z=points[1][1]", "f32 z=-1.6");
+        fixture.package("",layout,"dev","",&lexical_literal);
+        assert_terminal(&fixture.run(&["--declared-package"]),0,b"",b"");
+        fixture.package("",layout,"dev",OPAQUE_CHECK_BUILDER,&using_local);
+        assert!(!fixture.run(&["--declared-package"]).status.success());
     }
 }
 
