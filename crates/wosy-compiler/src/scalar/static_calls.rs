@@ -445,6 +445,44 @@ impl PreparedScalarProject {
         self.calls.has_closed_shared_scalar_reader(module, declaration)
     }
 
+    pub(crate) fn callable_module_replacement_owners(
+        &self, module: usize, item: usize,
+    ) -> std::collections::BTreeSet<(String, Vec<(usize, bool)>)> {
+        let Some(sites) = self.calls.function_body(module, item, None) else { return Default::default(); };
+        let source_module = &self.project.modules[module];
+        let names: std::collections::HashMap<_, _> = source_module.items.iter().filter_map(|item| {
+            let ScalarItem::Binding(binding) = item else { return None; };
+            Some((binding.name_span, &binding.name))
+        }).collect();
+        let mut requirements: std::collections::BTreeSet<_> = sites.module_replacement_requirements(&source_module.source)
+            .into_iter().filter_map(|(span, conditions)|
+            Some(((*names.get(&span)?).clone(), conditions))
+        ).collect();
+        let functions: std::collections::HashMap<_, _> = source_module.items.iter().enumerate().filter_map(|(index, item)| {
+            let ScalarItem::Function(function) = item else { return None; };
+            Some((function.name_span, index))
+        }).collect();
+        let mut visited = std::collections::HashSet::new();
+        let mut pending = vec![sites];
+        while let Some(body) = pending.pop() {
+            for site in &body.sites {
+                let ResolvedCallTarget::ModuleCallable { source, declaration_span, .. } = &site.target
+                    else { continue; };
+                if source != &source_module.source || !visited.insert(*declaration_span) { continue; }
+                let Some(callee) = functions.get(declaration_span)
+                    .and_then(|&index| self.calls.function_body(module, index, None)) else { continue; };
+                // The callee's parameter indices belong to its own frame.
+                for (span, _) in callee.module_replacement_requirements(source) {
+                    if let Some(name) = names.get(&span) {
+                        requirements.insert(((*name).clone(), Vec::new()));
+                    }
+                }
+                pending.push(callee);
+            }
+        }
+        requirements
+    }
+
     pub(crate) fn body_overload_reservations(
         &self,
         module: usize,

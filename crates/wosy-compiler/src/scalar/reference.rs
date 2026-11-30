@@ -2330,15 +2330,17 @@ impl<'a> ReferenceFlowBuilder<'a> {
             }
             ScalarExpression::Call { arguments, .. } => {
                 let target = self.call_target(expression, ordinal)?;
-                if target == ResolvedCallTarget::Core(CoreOperationId::Rebind)
-                    && module_callable_rebind_places(calls, ordinal, &self.source).is_some()
-                {
-                    // Both addresses are immediate operands naming the same
-                    // module allocation. Only the count may have other effects.
-                    let [_, _, length] = arguments.as_slice() else {
-                        unreachable!("prepared same-backing rebind arity");
-                    };
-                    self.expression_child(length, scope, parent, OccurrenceEdge::CallArgument(2))?;
+                let same_backing = target == ResolvedCallTarget::Core(CoreOperationId::Rebind)
+                    && module_callable_rebind_places(calls, ordinal, &self.source).is_some();
+                let replacement = matches!(target, ResolvedCallTarget::Core(CoreOperationId::Free | CoreOperationId::Rebind))
+                    && module_callable_replacement_places(calls, &self.source).contains_key(&ordinal);
+                if same_backing || replacement {
+                    // The checked address identifies the module slot. Other
+                    // operands are still evaluated in the authored order.
+                    let first = if same_backing { 2 } else { 1 };
+                    for (index, argument) in arguments.iter().enumerate().skip(first) {
+                        self.expression_child(argument, scope, parent, OccurrenceEdge::CallArgument(index))?;
+                    }
                     self.point(CfgPointKind::Evaluate(expression.clone()), span, scope, BTreeSet::new());
                     return Ok(ReferenceValue::Other);
                 }
@@ -16921,6 +16923,116 @@ fn module_callable_rebind_places(sites: &FunctionCallSites, call: OccurrenceOrdi
         .then_some([address, raw])
 }
 
+pub(super) fn module_callable_replacement_places(
+    sites: &FunctionCallSites, source: &SourceIdentity,
+) -> HashMap<OccurrenceOrdinal, OccurrenceOrdinal> {
+    let PlainNameFacts::Prepared(names) = &sites.plain_names else { return HashMap::new(); };
+    let targets: HashMap<_, _> = sites.call_occurrences.iter()
+        .map(|call| (call.ordinal, &sites.sites[call.site].target)).collect();
+    let owner_place = |call| {
+        let place = sites.structure.direct_extent_place(call)?;
+        let owner = sites.structure.module_address_declaration(place)?;
+        let Some(ScalarType::RuntimeArray { element, .. }) = sites.structure.checked_types.places.get(&place)
+            else { return None; };
+        (&owner.source == source && matches!(element.as_ref(),
+            ScalarType::Bool | ScalarType::U8 | ScalarType::U16 | ScalarType::U32
+            | ScalarType::U64 | ScalarType::U128 | ScalarType::I8 | ScalarType::I16
+            | ScalarType::I32 | ScalarType::I64 | ScalarType::I128))
+            .then_some((owner, place))
+    };
+    let local_operand = |call, index| {
+        let Some(OccurrenceNode::Expression(argument)) = sites.structure.edges.get(&(
+            OccurrenceParent::Expression(call), OccurrenceEdge::CallArgument(index),
+        )) else { return false; };
+        matches!(names.get(argument), Some(PlainNameIdentity::Lexical(_)))
+    };
+    let mut accepted = HashMap::new();
+    for block in &sites.structure.blocks {
+        for pair in block.items.windows(2) {
+            let [release, install] = pair else { continue; };
+            let (BlockItemKind::Evaluation { expression: release },
+                BlockItemKind::Evaluation { expression: install }) = (&release.kind, &install.kind)
+                else { continue; };
+            if targets.get(release).copied() != Some(&ResolvedCallTarget::Core(CoreOperationId::Free))
+                || targets.get(install).copied() != Some(&ResolvedCallTarget::Core(CoreOperationId::Rebind))
+                || !sites.checked_call_signatures.get(release).is_some_and(|signature| {
+                    matches!(signature.parameters.as_slice(), [ScalarType::CheckedReference { .. }])
+                })
+                || !local_operand(*install, 1) || !local_operand(*install, 2)
+            {
+                continue;
+            }
+            let (Some((old_owner, old_place)), Some((new_owner, new_place))) =
+                (owner_place(*release), owner_place(*install)) else { continue; };
+            if old_owner == new_owner {
+                accepted.extend([(*release, old_place), (*install, new_place)]);
+            }
+        }
+    }
+    accepted
+}
+
+impl FunctionCallSites {
+    pub(super) fn module_replacement_requirements(
+        &self, source: &SourceIdentity,
+    ) -> Vec<(ByteSpan, Vec<(usize, bool)>)> {
+        let places = module_callable_replacement_places(self, source);
+        if places.is_empty() { return Vec::new(); }
+        let blocks: HashMap<_, _> = self.structure.edges.iter().filter_map(|(&(parent, edge), node)| {
+            let OccurrenceNode::Block(block) = node else { return None; };
+            Some((*block, (parent, edge)))
+        }).collect();
+        let expressions: HashMap<_, _> = self.structure.edges.iter().filter_map(|(&(parent, _), node)| {
+            let OccurrenceNode::Expression(expression) = node else { return None; };
+            Some((*expression, parent))
+        }).collect();
+        let stable_parameter = |condition| {
+            let PlainNameFacts::Prepared(names) = &self.plain_names else { return None; };
+            let Some(PlainNameIdentity::Lexical(binding)) = names.get(&condition) else { return None; };
+            let parameter = self.boundary.parameters.iter().find(|parameter|
+                parameter.span == binding.declaration_span && parameter.ty == ScalarType::Bool)?;
+            let DirectDestinationFacts::Prepared(destinations) = &self.direct_destinations else { return None; };
+            let NamedPlaceRootFacts::Prepared(roots) = &self.named_place_roots else { return None; };
+            if destinations.values().any(|destination| matches!(destination,
+                DirectDestinationIdentity::Existing(destination) if destination == binding))
+                || roots.values().any(|root| matches!(root,
+                    NamedPlaceRootIdentity::Lexical(root) if root == binding))
+            {
+                return None;
+            }
+            Some(parameter.ordinal)
+        };
+        places.into_iter().filter_map(|(call, place)| {
+            let owner = self.structure.module_address_declaration(place)?;
+            let mut conditions = Vec::new();
+            let mut current = OccurrenceParent::Expression(call);
+            loop {
+                current = match current {
+                    OccurrenceParent::Expression(expression) => {
+                        let Some(&parent) = expressions.get(&expression) else { break; };
+                        parent
+                    }
+                    OccurrenceParent::Block(block) => {
+                        let Some(&(parent, edge)) = blocks.get(&block) else { break; };
+                        if let (OccurrenceParent::Expression(choice), OccurrenceEdge::ThenBranch | OccurrenceEdge::ElseBranch) = (parent, edge) {
+                            if let Some(ConditionalRegion::Value { condition, .. } | ConditionalRegion::Unit { condition, .. }) = self.conditionals.get(&choice) {
+                                if let Some(parameter) = stable_parameter(*condition) {
+                                    conditions.push((parameter, edge == OccurrenceEdge::ThenBranch));
+                                }
+                            }
+                        }
+                        parent
+                    }
+                    OccurrenceParent::Place(_) => break,
+                };
+            }
+            conditions.sort_unstable();
+            conditions.dedup();
+            Some((owner.range, conditions))
+        }).collect()
+    }
+}
+
 fn module_array_availability_blocks(initializer: &ModuleInitializationTopology) -> HashSet<BlockOrdinal> {
     // Visit only evaluation paths whose LLVM lowering joins the definite owners.
     let root = initializer.structure.root;
@@ -17081,8 +17193,9 @@ impl ProjectCallSiteResults {
                 escaped.extend(body.structure.exposed_module_callables.iter().cloned());
                 escaped.extend(body.structure.module_callable_writes.keys().cloned());
                 escaped.extend(body.callable_escapes.iter().cloned());
-                let rebind_uses: HashSet<_> = body.call_occurrences.iter().filter_map(|call|
+                let mut rebind_uses: HashSet<_> = body.call_occurrences.iter().filter_map(|call|
                     module_callable_rebind_places(body, call.ordinal, source)).flatten().collect();
+                rebind_uses.extend(module_callable_replacement_places(body, source).into_values());
                 lifecycle_owners.extend(rebind_uses.iter().filter_map(|&place|
                     body.structure.module_address_declaration(place).cloned()));
                 record(&body.structure, body.call_occurrences.iter().filter_map(|call|

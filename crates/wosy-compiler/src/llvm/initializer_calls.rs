@@ -14,6 +14,7 @@ pub(super) struct InitializerSymbols<'input> {
     functions: HashMap<SourceIdentity, HashMap<ByteSpan, FunctionSymbol<'input>>>,
     externs: HashMap<SourceSpan, String>,
     callable_bindings: std::collections::HashSet<SourceSpan>,
+    pub(super) module_replacement_owners: HashMap<SourceSpan, BTreeSet<(String, Vec<(usize, bool)>)>>,
     pub(super) inline_array_arms: HashMap<*const ScalarExpression, String>,
     pub(super) generated_array_factories: HashMap<*const ScalarExpression, (String, bool)>,
 }
@@ -257,7 +258,26 @@ impl<'ctx, 'module> EmitState<'ctx, 'module> {
                 ResolvedCallTarget::CallableField { .. } => PreparedCall::Indirect,
             }
         } else if let Some(nodes) = self.initializer_nodes {
-            match nodes.target(expression)? {
+            let target = nodes.target(expression)?;
+            if let ModuleInitializationCallTarget::Direct { declaration, .. } = target {
+                if declaration.source == *nodes.source() {
+                    if let Some(owners) = self.symbols().module_replacement_owners.get(declaration) {
+                        let ScalarExpression::Call { arguments, .. } = expression else {
+                            unreachable!("prepared initializer call");
+                        };
+                        if owners.iter().any(|(owner, conditions)| {
+                            self.runtime_array_owners.get(owner) != Some(&true)
+                                && !conditions.iter().any(|&(index, required)| matches!(
+                                    arguments.get(index), Some(ScalarExpression::Boolean { value, .. })
+                                        if *value != required
+                                ))
+                        }) {
+                            return Err("module array backing is unavailable after a move or release".into());
+                        }
+                    }
+                }
+            }
+            match target {
                 ModuleInitializationCallTarget::Core(operation) => PreparedCall::Core(*operation),
                 target => match self.initializer_symbol(target)? {
                     Some(symbol) => PreparedCall::Symbol(symbol),

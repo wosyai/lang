@@ -1130,6 +1130,8 @@ fn emit_single_module_llvm<'a>(
             continue;
         };
         initializer_symbols.function(source, function, function.name.clone());
+        generic_input.register_module_replacement_owners(&mut initializer_symbols, 0, item_ordinal,
+            source, function.name_span);
         if !function.generic_parameters.is_empty() || !function.overload_arms.is_empty() {
             continue;
         }
@@ -1635,6 +1637,8 @@ fn emit_project_llvm<'a>(
                     }
                 }
                 initializer_symbols.function(&source_module.source, function, name.clone());
+                generic_input.register_module_replacement_owners(&mut initializer_symbols, module_ordinal,
+                    item_ordinal, &source_module.source, function.name_span);
                 if !function.generic_parameters.is_empty() || !function.overload_arms.is_empty() {
                     continue;
                 }
@@ -6991,6 +6995,20 @@ enum GenericInitializerInput<'a> {
 }
 
 impl GenericInitializerInput<'_> {
+    fn register_module_replacement_owners(
+        self, symbols: &mut InitializerSymbols<'_>, module: usize, item: usize,
+        source: &wosy_syntax::SourceIdentity, declaration: wosy_syntax::ByteSpan,
+    ) {
+        if let Self::PreparedRows(prepared) = self {
+            let owners = prepared.callable_module_replacement_owners(module, item);
+            if !owners.is_empty() {
+                symbols.module_replacement_owners.insert(
+                    wosy_syntax::SourceSpan::new(source.clone(), declaration), owners,
+                );
+            }
+        }
+    }
+
     fn module_extent_declarations(self) -> HashMap<wosy_syntax::SourceSpan, crate::scalar::ModuleArrayExtentSource> {
         match self {
             Self::PreparedRows(prepared) => prepared.module_extent_declarations(),

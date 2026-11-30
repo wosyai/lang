@@ -1250,8 +1250,9 @@ fn emit_module_array_effect<'ctx, 'module>(
     let [address @ ScalarExpression::CheckedAddress { place: place @ crate::ScalarPlace::Name { name, .. }, .. }, tail @ ..] = arguments
         else { return Ok(false); };
     let initializer = state.initializer_nodes.and_then(|nodes| nodes.module_address_declaration(address)).is_some();
-    let callable = *operation == CoreOperationId::Rebind
-        && state.body_call_nodes.and_then(|nodes| nodes.module_address_declaration(place)).is_some();
+    let replacement = state.body_call_nodes.is_some_and(|nodes| nodes.is_module_array_replacement_place(place));
+    let callable = replacement || (*operation == CoreOperationId::Rebind
+        && state.body_call_nodes.and_then(|nodes| nodes.module_address_declaration(place)).is_some());
     if !initializer && !callable {
         return Ok(false);
     }
@@ -1266,6 +1267,19 @@ fn emit_module_array_effect<'ctx, 'module>(
     let pointer_type = context.ptr_type(AddressSpace::default());
     let owned = callable || state.runtime_array_owners.get(name) == Some(&true);
     let (backing, length) = match (operation, tail) {
+        (CoreOperationId::Free, []) if replacement => {
+            let current = state.builder.build_load(pointer_type, slot, "module_array_owner")
+                .map_err(builder_error)?.into_pointer_value();
+            let absent = state.builder.build_is_null(current, "module_array_release_absent")
+                .map_err(builder_error)?;
+            super::emit_checked_place_guard(context, state, absent,
+                "module_release_unavailable", "module_release_available")?;
+            let release = state.module.get_function(CORE_FREE_SYMBOL)
+                .ok_or_else(|| "core free runtime declaration is missing".to_owned())?;
+            state.builder.build_call(release, &[current.into()], "module_array_release")
+                .map_err(builder_error)?;
+            (pointer_type.const_null(), context.i64_type().const_zero())
+        }
         (CoreOperationId::Free, []) if owned => {
             super::ownership::release_runtime_array_owner(context, state, name)?;
             (pointer_type.const_null(), context.i64_type().const_zero())
@@ -1275,7 +1289,7 @@ fn emit_module_array_effect<'ctx, 'module>(
             (pointer_type.const_null(), context.i64_type().const_zero())
         }
         (CoreOperationId::Rebind, [raw, length]) => {
-            if owned {
+            if owned && !replacement {
                 let same_backing = matches!(raw, ScalarExpression::Call { arguments, .. }
                     if matches!(arguments.as_slice(),
                         [ScalarExpression::RawAddress { place: crate::ScalarPlace::Name { name: original, .. }, .. }]
@@ -1297,6 +1311,14 @@ fn emit_module_array_effect<'ctx, 'module>(
                 .map_err(builder_error)?;
             let absent = state.builder.build_is_null(pointer, "module_array_rebind_absent")
                 .map_err(builder_error)?;
+            if replacement {
+                let current = state.builder.build_load(pointer_type, slot, "module_array_before_install")
+                    .map_err(builder_error)?.into_pointer_value();
+                let occupied = state.builder.build_is_not_null(current, "module_array_install_occupied")
+                    .map_err(builder_error)?;
+                super::emit_checked_place_guard(context, state, occupied,
+                    "module_install_occupied", "module_install_available")?;
+            }
             if callable {
                 super::emit_checked_place_guard(context, state, absent,
                     "module_rebind_unavailable", "module_rebind_available")?;

@@ -30,6 +30,12 @@ pub(crate) struct InitializerCallNodes<'a> {
     items: PhantomData<&'a [ScalarItem]>,
 }
 
+impl InitializerCallNodes<'_> {
+    pub(crate) fn source(&self) -> &SourceIdentity {
+        self.source
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct BoundInitializerMember<'a> {
     pub(crate) identity: &'a InitializationMember,
@@ -1545,6 +1551,14 @@ impl<'a> CallableBodyCallNodes<'a> {
     pub(crate) fn module_address_declaration(&self, place: &ScalarPlace) -> Option<&'a SourceSpan> {
         let ordinal = *self.proof_nodes.places.get(&std::ptr::from_ref(place))?;
         self.proof_nodes.calls?.structure.module_address_declaration(ordinal)
+    }
+
+    pub(crate) fn is_module_array_replacement_place(&self, place: &ScalarPlace) -> bool {
+        let Some(ordinal) = self.proof_nodes.places.get(&std::ptr::from_ref(place)) else { return false; };
+        self.proof_nodes.calls.is_some_and(|calls| {
+            crate::scalar::reference::module_callable_replacement_places(calls, self.source)
+                .values().any(|candidate| candidate == ordinal)
+        })
     }
 
     pub(crate) fn final_output(&self, value: &ScalarExpression) -> Option<usize> {
