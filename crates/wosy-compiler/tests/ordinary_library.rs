@@ -5827,6 +5827,8 @@ u64(u64,u64) observe = fn(count,selector) {
         .replace("_choose(&!original[0],count,selector)", "_choose(&!original[0],count,0)");
     let exclusive_disjoint_move = exclusive_disjoint_join.replace("*moved = 37; u64 seen = *moved",
         "*!u64 again = moved; *again = 37; u64 seen = *again");
+    let exclusive_disjoint_reborrow = exclusive_disjoint_join.replace("*moved = 37; u64 seen = *moved",
+        "*u64 view = &*moved; u64 prior = *view; *moved = 37; u64 seen = *moved + prior");
     let exclusive_field_join = exclusive_index_joined
         .replace("struct Leaf", "struct Slots { u64[2] data; u64 sentinel; }\nstruct Leaf")
         .replace("u64[2] original = [71,83];", "Slots original = { .data = [71,83]; .sentinel = 0; };")
@@ -5856,6 +5858,7 @@ u64(u64,u64) observe = fn(count,selector) {
             ("-exclusive-disjoint-join", &exclusive_disjoint_join),
             ("-exclusive-disjoint-discard", &exclusive_disjoint_discard),
             ("-exclusive-disjoint-move", &exclusive_disjoint_move),
+            ("-exclusive-disjoint-reborrow", &exclusive_disjoint_reborrow),
             ("-exclusive-join-relay", &exclusive_join_relay),
             ("-relays-multi-exclusive-null", &exclusive_multiple)] {
             let prepared = prepare(text).unwrap_or_else(|failure| panic!("{target_layout:?}/{suffix}: {:?}", failure.diagnostics));
@@ -5920,6 +5923,13 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %selector) {{
         assert!(build.diagnostics().iter().any(|diagnostic| diagnostic.labels.iter().any(|label|
             &overlapping_join[label.span.range.start as usize..label.span.range.end as usize] == "&!original[0]")),
             "{target_layout:?} lost the exclusive element loan after the join: {:?}", build.diagnostics());
+        let live_join_child = exclusive_disjoint_reborrow.replace("u64 prior = *view; *moved = 37;",
+            "*moved = 37; u64 prior = *view;");
+        let prepared = prepare(&live_join_child).unwrap_or_else(|failure| panic!("typed joined shared child: {:?}", failure.diagnostics));
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().iter().any(|diagnostic| diagnostic.labels.iter().any(|label|
+            live_join_child[label.span.range.start as usize..label.span.range.end as usize].trim() == "&*moved")),
+            "{target_layout:?} lost the shared child of the joined reference: {:?}", build.diagnostics());
         let different = exclusive_index_joined.replace("else { result };", "else { &!original[1] };");
         let partial = different.replace("original[1] = 91;", "if (selector == 0) { *result = 91; };");
         for (case, text, loan) in [("different backing", &different, "&!original[1]"),

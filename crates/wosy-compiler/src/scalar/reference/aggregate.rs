@@ -7746,6 +7746,7 @@ fn validate_checked_receiver_uses<'a, 'b>(
     let mut alias_binds = HashSet::new();
     let mut joined_moves = BTreeMap::<CfgPointId, [bool; 2]>::new();
     let mut joined_locals = BTreeSet::new();
+    let mut shared_descendants = BTreeSet::new();
     let mut reached_forwarded_join = false;
     let is_exclusive_holder = |actual: &ReferenceBindingId, moved: &HashSet<&ReferenceBindingId>|
         mode == ScalarReferenceMutability::Mutable && (actual == binding || moved.contains(actual));
@@ -7790,7 +7791,9 @@ fn validate_checked_receiver_uses<'a, 'b>(
             moved_holders.insert(alias);
             continue;
         }
-        if !actual_origins.iter().all(|id| origins.contains(id) || joined_locals.contains(id)) {
+        if !matches!(point.kind, CfgPointKind::ReborrowThrough { .. })
+            && !actual_origins.iter().all(|id| origins.contains(id) || joined_locals.contains(id) || shared_descendants.contains(id))
+        {
             return None;
         }
         if reached_forwarded_join
@@ -7805,12 +7808,30 @@ fn validate_checked_receiver_uses<'a, 'b>(
         }
         if let CfgPointKind::ReborrowThrough { mode: ScalarReferenceMutability::Shared,
             place: ScalarPlace::Dereference { .. }, pointer_point } = &point.kind {
-            if mode != ScalarReferenceMutability::Mutable || !actual_origins.is_disjoint(originals)
-                || !actual_origins.iter().all(|id| caller.cfg.facts.get(id.0).and_then(projected_shared_child_parent)
-                    .is_some_and(|(parent, _, _)| parent == call)) { return None; }
+            if mode != ScalarReferenceMutability::Mutable || !actual_origins.is_disjoint(originals) { return None; }
             let read = caller.cfg.points.get(pointer_point.0)?;
             if !matches!(&read.kind, CfgPointKind::Read { binding: actual } if is_exclusive_holder(actual, &moved_holders))
                 || read.successors.as_slice() != [point.id] || read.scope != point.scope { return None; }
+            let parents = read.possible_origins.as_ref()?;
+            for &child in actual_origins {
+                let child_fact = caller.cfg.facts.get(child.0)?;
+                let child_loan = match child_fact {
+                    ReferenceOrigin::Fresh { loan, .. } | ReferenceOrigin::BorrowedFrom { loan, .. } => loan,
+                    _ => return None,
+                };
+                let parent = child_loan.parent.as_deref()?;
+                if child_loan.mode != ScalarReferenceMutability::Shared || parent.mode != ScalarReferenceMutability::Mutable
+                    || child_loan.origin_place.binding != parent.origin_place.binding
+                    || !parents.iter().any(|id| {
+                        if !originals.contains(id) && !joined_locals.contains(id) { return false; }
+                        let Some(parent_fact) = caller.cfg.facts.get(id.0) else { return false; };
+                        let parent_matches = matches!(parent_fact,
+                            ReferenceOrigin::Fresh { loan, .. } | ReferenceOrigin::BorrowedFrom { loan, .. } if loan == parent);
+                        parent_matches && super::is_deferred_reborrow_child(parent_fact, child_fact, child_loan)
+                    })
+                { return None; }
+                shared_descendants.insert(child);
+            }
             let [next] = point.successors.as_slice() else { return None; };
             let next = caller.cfg.points.get(next.0)?;
             let CfgPointKind::Bind { binding: child } = &next.kind else { return None; };
@@ -7821,6 +7842,7 @@ fn validate_checked_receiver_uses<'a, 'b>(
                 || !aliases.insert(child) || !alias_binds.insert(next.id) { return None; }
             continue;
         }
+        if matches!(point.kind, CfgPointKind::ReborrowThrough { .. }) { return None; }
         if let CfgPointKind::ReturnOutput { output, value_point, checked: false } = point.kind {
             // Returning the scalar loaded at an exact authorized use does
             // not export the loan, even if CFG provenance follows the load.

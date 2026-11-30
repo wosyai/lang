@@ -239,10 +239,11 @@ impl ReferenceOriginIndex {
     fn indexed_projected_children(facts: &[ReferenceOrigin]) -> Self {
         let mut index = Self::default();
         for (offset, fact) in facts.iter().enumerate() {
-            let ReferenceOrigin::Fresh { loan, .. } = fact else { continue; };
+            let (ReferenceOrigin::Fresh { loan, .. } | ReferenceOrigin::BorrowedFrom { loan, .. }) = fact
+                else { continue; };
             let Some(parent) = loan.parent.as_deref() else { continue; };
             if loan.mode != ScalarReferenceMutability::Shared || parent.mode != ScalarReferenceMutability::Mutable
-                || !matches!(parent.origin_place.binding.kind, ReferenceBindingKind::CallOutput { output: 0, .. })
+                || loan.origin_place.binding != parent.origin_place.binding
             { continue; }
             use std::collections::btree_map::Entry;
             let id = ReferenceOriginId(offset);
@@ -425,6 +426,12 @@ enum ExpressionReadMode {
     FixedCopyOwningArgument(ByteSpan, u64),
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ProjectedResultSource {
+    call: CfgPointId,
+    value: CfgPointId,
+}
+
 pub(super) struct ReferenceFlowBuilder<'a> {
     capture_call_points: bool,
     capture_private_runtime_reads: bool,
@@ -448,7 +455,7 @@ pub(super) struct ReferenceFlowBuilder<'a> {
     checked_result_origins: BTreeSet<ReferenceOriginId>,
     projected_root_result_candidates: HashSet<OccurrenceOrdinal>,
     private_mutable_projected_result: bool,
-    projected_result_exclusive_holders: Option<HashMap<ReferenceBindingId, CfgPointId>>,
+    projected_result_exclusive_holders: Option<HashMap<ReferenceBindingId, ProjectedResultSource>>,
     proof_points: CallablePointFacts,
     short_circuit_presence: Option<(OccurrenceOrdinal, ReferenceBindingId, bool)>,
     has_projected_child: bool,
@@ -1606,7 +1613,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             CfgPointKind::Move { owner, place, ty: moved_ty } if owner == binding
                 && place.binding == *binding && place.projections.is_empty() && moved_ty == ty)
         { return None; }
-        self.projected_result_exclusive_holders.as_ref()?.get(binding).copied()
+        Some(self.projected_result_exclusive_holders.as_ref()?.get(binding)?.call)
     }
 
     fn record_exclusive_checked_join(&mut self, join: CfgPointId, terminals: [CfgPointId; 2], ty: &ScalarType) {
@@ -7007,6 +7014,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 .filter(|point| Some(*point) == initializer
                     && (self.exact_prepared_checked_read(primary, primary_ordinal)
                         || self.exact_prepared_mixed_checked_receiver(primary, primary_ordinal)))
+                .map(|call| ProjectedResultSource { call, value: call })
                 .or_else(|| {
                     let holders = self.projected_result_exclusive_holders.as_ref()?;
                     let ScalarExpression::Name { .. } = primary else { return None; };
@@ -7020,9 +7028,13 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     { return None; }
                     holders.get(source).copied()
                 })
-                .or_else(|| Some(self.aggregate_result.exclusive_join_moves.get(&initializer?)?.call));
-            if let Some(call) = call {
-                self.projected_result_exclusive_holders.get_or_insert_with(HashMap::new).insert(id.clone(), call);
+                .or_else(|| {
+                    let value = initializer?;
+                    let call = self.aggregate_result.exclusive_join_moves.get(&value)?.call;
+                    Some(ProjectedResultSource { call, value })
+                });
+            if let Some(source) = call {
+                self.projected_result_exclusive_holders.get_or_insert_with(HashMap::new).insert(id.clone(), source);
             }
         }
         if (self.capture_projected_owners || self.capture_generic_tree_candidates)
@@ -7901,7 +7913,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                     if aggregate::ordinary_value(inner) && **inner == output_types[position])
                             {
                                 if let Some(&origin) = self.projected_result_exclusive_holders.as_ref().and_then(|rows| rows.get(binding)) {
-                                    self.proof_points.projected_result_scalar_writes.insert(self.cursor.expect("typed result scalar store"), origin);
+                                    self.proof_points.projected_result_scalar_writes.insert(self.cursor.expect("typed result scalar store"), origin.call);
                                 }
                             }
                         }
@@ -11293,7 +11305,7 @@ struct ReferenceTransferCfg<'a> {
     resolved_checked_call_outputs: &'a [CfgPointId],
     inline_checked_origins: &'a [(CfgPointId, std::sync::Arc<[ReferenceOrigin]>)],
     projected_result_scalar_writes: Option<&'a BTreeMap<CfgPointId, CfgPointId>>,
-    projected_result_shared_reborrows: Option<&'a BTreeMap<CfgPointId, CfgPointId>>,
+    projected_result_shared_reborrows: Option<&'a BTreeMap<CfgPointId, ProjectedResultSource>>,
     checked_pointee_reads: &'a [CfgPointId],
     joined_reborrow_descendants: &'a [CfgPointId],
     joined_shared_aliases: &'a [(CfgPointId, CfgPointId)],
@@ -13023,6 +13035,11 @@ fn transfer_reference_facts(
             }
         }
     }
+    if let Some(reborrows) = cfg.projected_result_shared_reborrows {
+        for (&point, source) in reborrows {
+            last_use[source.value.0] = last_use[source.value.0].max(point.0);
+        }
+    }
     for parent in cfg.named_reborrow_parents {
         last_use[parent.pointer.0] = last_use[parent.pointer.0].max(parent.borrow.0);
     }
@@ -14699,7 +14716,8 @@ fn transfer_reference_facts(
                     rhs
                 }
                 CfgPointKind::ReborrowThrough { mode, place, pointer_point } => 'reborrow: {
-                    if let Some(&call) = cfg.projected_result_shared_reborrows.and_then(|sites| sites.get(&id)) {
+                    if let Some(&source) = cfg.projected_result_shared_reborrows.and_then(|sites| sites.get(&id)) {
+                        let call = source.call;
                         // Before resolved-call replay the typed site has no
                         // dynamic parents yet. Never manufacture one from its type.
                         let exact_parent_call = match original_points.get(call.0).map(|point| &point.kind) {
@@ -14718,21 +14736,20 @@ fn transfer_reference_facts(
                             let CfgPointKind::Read { binding } = &read.kind else { return None; };
                             let originals = state.point_values.get(*pointer_point)?;
                             if originals.is_empty() || state.bindings.get(binding) != Some(originals)
-                                || read.successors.as_slice() != [id] || read.scope != point.scope { return None; }
+                                || read.successors.as_slice() != [id] || read.scope != point.scope
+                                || !originals.is_subset(state.point_values.get(source.value)?)
+                            { return None; }
                             let mut loans = Vec::new();
                             for &origin in originals {
                                 let parent = match cfg.facts.get(origin.0)? {
-                                    ReferenceOrigin::Fresh { loan, .. } => loan,
+                                    ReferenceOrigin::Fresh { loan, .. } | ReferenceOrigin::BorrowedFrom { loan, .. } => loan,
                                     // The checked address invokes the existing
                                     // linked null guard before it can create
                                     // a child. Null is never a child loan.
                                     ReferenceOrigin::Null { .. } => continue,
                                     _ => return None,
                                 };
-                                if parent.parent.is_some() || parent.mode != ScalarReferenceMutability::Mutable
-                                    || !matches!(parent.origin_place.binding.kind,
-                                        ReferenceBindingKind::CallOutput { point, output: 0 } if point == call)
-                                { return None; }
+                                if parent.mode != ScalarReferenceMutability::Mutable { return None; }
                                 let mut origin_place = parent.origin_place.clone();
                                 origin_place.place = place.clone();
                                 origin_place.projections.clear();
