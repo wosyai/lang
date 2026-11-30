@@ -374,6 +374,7 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
         .source_observations
         .iter()
         .map(|observation| {
+            observation.source.path.validate_source_file()?;
             let content_revision = if let Some((package, checkout)) =
                 configuration.git_package(&observation.source.package)?
             {
@@ -455,7 +456,7 @@ fn compile_project(
     target_layout: ScalarTargetLayout,
     root_exports: Option<&BTreeMap<String, String>>,
 ) -> Result<(LlvmPartition, Vec<SourceObservation>), String> {
-    let root_path = PackageRelativePath::new(project.source_root.clone())?;
+    let root_path = PackageRelativePath::source_file(project.source_root.clone())?;
     let root_project = root.to_string_lossy().into_owned();
     let packages = NamespacePackages {
         root_name: &project.package,
@@ -517,7 +518,8 @@ fn compile_project(
         for namespace in declarations.namespaces() {
             let module_path = serde_json::from_str::<String>(&namespace.path)
                 .map_err(|error| format!("invalid namespace path: {error}"))?;
-            let module_path = PackageRelativePath::new(module_path.into())?;
+            let module_path = PackageRelativePath::source_file(module_path.into())
+                .map_err(|error| format!("{}: {error}", path.as_path().display()))?;
             let module = packages
                 .resolve(&namespace.package, &module_path)
                 .ok_or_else(|| format!("dependency package {} is missing", namespace.package))?;

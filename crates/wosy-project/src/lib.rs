@@ -78,6 +78,31 @@ impl PackageRelativePath {
         Ok(Self(path))
     }
 
+    /// Resolve a Wosy source, not a manifest, dependency directory, or asset.
+    pub fn source_file(path: PathBuf) -> Result<Self, String> {
+        let path = Self::new(path)?;
+        path.validate_source_file()?;
+        Ok(path)
+    }
+
+    pub fn validate_source_file(&self) -> Result<(), String> {
+        let stem = self.0.file_stem().and_then(|part| part.to_str());
+        let valid_stem = stem.is_some_and(|stem| {
+            stem.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+                && stem.split('_').all(|word| {
+                    !word.is_empty()
+                        && word.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                })
+        });
+        if self.0.extension().and_then(|part| part.to_str()) != Some("w") || !valid_stem {
+            return Err(format!(
+                "source file {} must use snake_case with a .w extension",
+                self.0.display()
+            ));
+        }
+        Ok(())
+    }
+
     pub fn as_path(&self) -> &Path {
         &self.0
     }
@@ -557,12 +582,14 @@ impl ProjectConfiguration {
                 .and_then(Item::as_value)
                 .and_then(|value| value.as_str())
                 .ok_or_else(|| format!("target {name} has no root"))?;
+            let root = PackageRelativePath::source_file(PathBuf::from(root))
+                .map_err(|error| format!("target {name}: {error}"))?;
             let artifacts = parse_artifacts(table.get("artifacts"))?;
             let profiles = parse_target_profiles(table.get("profiles"))?;
             targets.insert(
                 name.to_owned(),
                 TargetConfig {
-                    root: PathBuf::from(root),
+                    root: root.0,
                     artifacts,
                     profiles,
                 },
@@ -1208,7 +1235,7 @@ impl ProjectContext {
         Ok(Self::new(
             root.to_path_buf(),
             package,
-            PathBuf::from(source),
+            PackageRelativePath::source_file(PathBuf::from(source))?.0,
             comment_categories,
         ))
     }
@@ -1262,6 +1289,25 @@ mod tests {
                 range: ByteSpan::new(4, 28),
             },
         }
+    }
+
+    #[test]
+    fn only_wosy_source_names_use_the_source_filename_rule() {
+        for valid in ["main.w", "src/field_motion.w", "src/parser_v2.w", "x2.w"] {
+            assert!(PackageRelativePath::source_file(valid.into()).is_ok(), "{valid}");
+        }
+        for invalid in [
+            "src/field-motion.w", "src/Field_motion.w", "src/fieldMotion.w",
+            "src/field__motion.w", "src/_field.w", "src/field_.w", "src/2field.w",
+            "src/ação.w", "src/field.extra.w", "src/main.W", "src/no_extension", "src/",
+        ] {
+            let error = PackageRelativePath::source_file(invalid.into()).unwrap_err();
+            assert!(error.contains("snake_case"), "{invalid}: {error}");
+        }
+        assert!(PackageRelativePath::new("wosy.toml".into()).is_ok());
+        assert!(PackageRelativePath::new("source-assets".into()).is_ok());
+        assert!(PackageRelativePath::source_file("../main.w".into())
+            .unwrap_err().contains("package root"));
     }
 
     #[test]
