@@ -855,6 +855,41 @@ fn check_ranked_actual_callback_keeps_typed_argument_and_selected_declaration() 
 }
 
 #[test]
+fn check_ranked_returning_callback_selects_each_callers_typed_return() {
+    let source=r#"%%start
+        i32(i32) ranked=fn(value){
+            if(value<12){
+                core.require(value>=0&&value<12,{.stdout="";.stderr="rank";.code=73;.files=[];});
+                ranked(value+1)
+            }else{value}
+        };
+        i32(i32) other=fn(value){value+10};
+        i32((i32(i32)),i32) terminal=fn(op,value){op(value)};
+        i32((i32(i32)),i32) relay=fn(op,value){terminal(op,value)};
+        i32() from_rank=fn{relay(ranked,10)};
+        i32() from_other=fn{i32 prior=relay(ranked,12);relay(other,7)+prior-12};
+        i32 left=from_rank();
+        i32 right=from_other();
+        core.require(left==12,{.stdout="";.stderr="left";.code=74;.files=[];});
+        core.require(right==17,{.stdout="";.stderr="right";.code=75;.files=[];});
+    %%end"#;
+    for layout in ["native","wasm-wasip1"] {
+        let fixture=Fixture::new();
+        fixture.package("",layout,"dev","",source);
+        for scope in ["--main-flow-only","--declared-package"] {
+            assert_terminal(&fixture.run(&[scope]),0,b"",b"");
+            assert_terminal(&fixture.run(&[scope,"--all-errors"]),0,b"",b"");
+        }
+        let bad=source.replace("value<12,{","value<11,{").replace("relay(other,7)","relay(other,6)");
+        fixture.package("",layout,"dev","",&bad);
+        for scope in ["--main-flow-only","--declared-package"] {
+            assert_terminal(&fixture.run(&[scope]),73,b"",b"rank");
+            assert_terminal(&fixture.run(&[scope,"--all-errors"]),73,b"",b"rankright");
+        }
+    }
+}
+
+#[test]
 fn check_nested_actual_callback_route_reuses_shape_not_lexical_values() {
     let app = |startup: &str| format!(r#"%%start
         unit(i32) _private = fn(value) {{

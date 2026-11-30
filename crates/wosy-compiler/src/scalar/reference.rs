@@ -7080,9 +7080,11 @@ impl FunctionCallSites {
     fn prepare_callback_relay(&self, source: &SourceIdentity, function_span: ByteSpan) -> Option<PreparedCallbackRelay> {
         let [callback, value] = self.boundary.parameters.as_slice() else { return None; };
         let ScalarType::Callable { parameters, outputs } = &callback.ty else { return None; };
+        let [result]=outputs.outputs.as_slice() else {return None;};
         if !is_integer_type(&value.ty) || !matches!(parameters.as_slice(), [input] if input == &value.ty)
-            || !matches!(outputs.outputs.as_slice(), [output] if output.ty == ScalarType::Unit)
-            || !self.checker_returns_unit() || !self.checker_pure_calling_frame()
+            || !matches!(result.ty,ScalarType::Unit|ScalarType::I32)
+            || !matches!(self.boundary.results.as_slice(),[actual] if actual.ty==result.ty)
+            || !self.checker_pure_calling_frame()
             || !self.structure.module_storage_uses.is_empty() || !self.callable_escapes.is_empty()
             || !self.conditionals.is_empty()
         { return None; }
@@ -7092,7 +7094,11 @@ impl FunctionCallSites {
         let block = self.structure.blocks.get(root.0)?;
         if block.unsafe_context { return None; }
         let (last, prefix) = block.items.split_last()?;
-        let BlockItemKind::Evaluation { expression: site } = last.kind else { return None; };
+        let site=match last.kind {
+            BlockItemKind::Evaluation {expression} if result.ty==ScalarType::Unit=>expression,
+            BlockItemKind::FinalOutput(ref slot) if result.ty==ScalarType::I32 && slot.output==0=>slot.expression,
+            _=>return None,
+        };
         if site != call.ordinal { return None; }
         let origin = |binding: &ReferenceBindingId, aliases: &HashMap<ByteSpan, usize>| {
             if binding == callback_id { Some(0) }
@@ -7129,7 +7135,7 @@ impl FunctionCallSites {
         };
         let signature = self.checked_call_signatures.get(&site)?;
         if signature.overload.is_some() || signature.overload_origin.is_some()
-            || !matches!(signature.outputs.outputs.as_slice(), [output] if output.ty == ScalarType::Unit)
+            || !matches!(signature.outputs.outputs.as_slice(), [output] if output.ty == result.ty)
         { return None; }
         match &self.sites.get(call.site)?.target {
             ResolvedCallTarget::LocalCallable(binding) if origin(binding,&aliases) == Some(0)

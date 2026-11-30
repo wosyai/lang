@@ -431,6 +431,14 @@ impl PreparedAuthoredIncoming {
                                 let callers = out.callback_parents.entry(route.callback).or_default();
                                 if callers.last() != Some(&parent) { callers.push(parent); }
                                 out.callback_routes.insert((parent,site),route);
+                            } else if let Some(route)=prepare_ranked_callable_forwarder(project,calls,parent,body,site) {
+                                // A typed returning route is not a value
+                                // escape, but only the ranked carrier
+                                // consumes it. Do not add it to the Unit
+                                // continuation's route table.
+                                relayed_arguments.insert(route.formal_site);
+                                let callers=out.callback_parents.entry(route.callback).or_default();
+                                if callers.last()!=Some(&parent) {callers.push(parent);}
                             }
                         }
                         let typed=body.checked_call_signatures.get(&site).is_some_and(|signature|

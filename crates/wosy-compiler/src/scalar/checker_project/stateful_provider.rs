@@ -1233,7 +1233,7 @@ pub(super) fn run<'a>(
                     let signature=body.checked_call_signatures.get(&at)?;
                     if !matches!(signature.outputs.outputs.as_slice(),[out] if &out.ty==ty) { return None; }
                     let route=if concrete.is_some() && !evaluating_requirement {
-                        super::prepare_body_callable_forwarder(project,calls,frame.target,body,at)
+                        super::prepare_ranked_callable_forwarder(project,calls,frame.target,body,at)
                     } else { None };
                     let first=usize::from(route.is_some());
                     let n=signature.parameters.len().checked_sub(first)?;

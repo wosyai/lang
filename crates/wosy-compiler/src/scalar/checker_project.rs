@@ -3281,7 +3281,7 @@ fn concrete_ranked_scalar_graph(project:&ScalarProject,calls:&ProjectCallSiteRes
         for call in &body.call_occurrences {
             let site=call.ordinal;
             if body.structure.checker_directives.contains_key(&site) {continue;}
-            if let Some(route)=prepare_body_callable_forwarder(project,calls,current,body,site) {
+            if let Some(route)=prepare_ranked_callable_forwarder(project,calls,current,body,site) {
                 // The relay chain is already checked to forward exactly
                 // the selected value without other reachable operations.
                 pending.push(route.callback);
@@ -4541,13 +4541,29 @@ fn prepare_startup_callable_forwarder(
         || !function.generic_parameters.is_empty() || !function.overload_arms.is_empty()
     { return None; }
     let signature = topology.checked_call_signatures.get(&occurrence)?;
-    prepare_callback_route(project,calls,wrapper,&topology.structure,occurrence,signature)
+    prepare_callback_route(project,calls,wrapper,&topology.structure,occurrence,signature,false)
 }
 
 #[cfg(feature = "internal-checker")]
 fn prepare_body_callable_forwarder(
     project: &ScalarProject, calls: &ProjectCallSiteResults, parent: PreparedCallable,
     body: &FunctionCallSites, occurrence: OccurrenceOrdinal,
+) -> Option<PreparedCallbackRoute> {
+    prepare_body_callable_forwarder_with_result(project,calls,parent,body,occurrence,false)
+}
+
+#[cfg(feature = "internal-checker")]
+fn prepare_ranked_callable_forwarder(
+    project: &ScalarProject, calls: &ProjectCallSiteResults, parent: PreparedCallable,
+    body: &FunctionCallSites, occurrence: OccurrenceOrdinal,
+) -> Option<PreparedCallbackRoute> {
+    prepare_body_callable_forwarder_with_result(project,calls,parent,body,occurrence,true)
+}
+
+#[cfg(feature = "internal-checker")]
+fn prepare_body_callable_forwarder_with_result(
+    project: &ScalarProject, calls: &ProjectCallSiteResults, parent: PreparedCallable,
+    body: &FunctionCallSites, occurrence: OccurrenceOrdinal, permit_i32:bool,
 ) -> Option<PreparedCallbackRoute> {
     let signature = body.checked_call_signatures.get(&occurrence)?;
     if !matches!(signature.parameters.as_slice(), [ScalarType::Callable { .. }, _]) || body.contextual_formal().is_some()
@@ -4556,18 +4572,19 @@ fn prepare_body_callable_forwarder(
     // This receipt does not establish that a foreign owner is initialized,
     // or that its captured context is the one currently active.
     if wrapper.0 != parent.0 || wrapper == parent { return None; }
-    let route = prepare_callback_route(project,calls,wrapper,&body.structure,occurrence,signature)?;
+    let route = prepare_callback_route(project,calls,wrapper,&body.structure,occurrence,signature,permit_i32)?;
     (route.callback != parent && !route.relays.contains(&parent)).then_some(route)
 }
 
 #[cfg(feature = "internal-checker")]
 fn prepare_callback_route(
     project: &ScalarProject, calls: &ProjectCallSiteResults, wrapper: PreparedCallable,
-    structure: &OccurrenceStructure, occurrence: OccurrenceOrdinal, signature: &CheckedCallSignature,
+    structure: &OccurrenceStructure, occurrence: OccurrenceOrdinal, signature: &CheckedCallSignature, permit_i32:bool,
 ) -> Option<PreparedCallbackRoute> {
     use super::reference::{OccurrenceEdge, OccurrenceNode, OccurrenceParent, PreparedCallbackRelay};
+    let [result]=signature.outputs.outputs.as_slice() else {return None;};
     if signature.overload.is_some() || signature.overload_origin.is_some()
-        || !matches!(signature.outputs.outputs.as_slice(), [out] if out.ty == ScalarType::Unit)
+        || !(result.ty==ScalarType::Unit || (permit_i32 && result.ty==ScalarType::I32))
     { return None; }
     let [callable_ty @ ScalarType::Callable { .. }, input] = signature.parameters.as_slice() else { return None; };
     if !is_integer_type(input) { return None; }
@@ -4585,7 +4602,9 @@ fn prepare_callback_route(
             && function.generic_parameters.is_empty() && function.overload_arms.is_empty())
     { return None; }
     let callback_body = calls.function_body(callback.0,callback.1,None)?;
-    if callback_body.contextual_formal().is_some() || !callback_body.checker_returns_unit() || !matches!(callback_body.boundary.parameters.as_slice(), [slot] if &slot.ty == input) {
+    if callback_body.contextual_formal().is_some()
+        || !matches!(callback_body.boundary.results.as_slice(),[output] if output.ty==result.ty)
+        || !matches!(callback_body.boundary.parameters.as_slice(), [slot] if &slot.ty == input) {
         return None;
     }
     let mut current = wrapper;
@@ -4596,6 +4615,7 @@ fn prepare_callback_route(
         if current == callback || current.0 != wrapper.0 || !seen.insert(current) { return None; }
         let body = calls.function_body(current.0,current.1,None)?;
         if body.contextual_formal().is_some() || body.boundary.parameters.len() != signature.parameters.len()
+            || !matches!(body.boundary.results.as_slice(),[output] if output.ty==result.ty)
             || !body.boundary.parameters.iter().zip(&signature.parameters)
                 .all(|(slot,ty)| super::scalar_type_equal(&slot.ty,ty))
         { return None; }
@@ -5961,7 +5981,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 || authenticate_prepared_direct_edge(project,calls,wrapper.0,caller,site,signature) != Some(wrapper)
                 || caller.contextual_formal().is_some()
             {return None;}
-            prepare_callback_route(project,calls,wrapper,&caller.structure,site,signature).map(Rc::new)
+            prepare_callback_route(project,calls,wrapper,&caller.structure,site,signature,false).map(Rc::new)
         });
         let Some(route) = route.as_ref().map(Rc::clone) else {return Ok(None);};
         let callback = route.callback;
