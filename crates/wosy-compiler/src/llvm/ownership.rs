@@ -731,18 +731,24 @@ pub(super) fn capture_runtime_array_release<'ctx, 'module>(
     state: &mut EmitState<'ctx, 'module>,
     name: &str,
 ) -> Result<Option<RuntimeArrayRelease<'ctx>>, String> {
-    if !state
+    let definitely_owned = state
         .runtime_array_owners
         .get(name)
         .copied()
-        .unwrap_or(false)
-    {
+        .unwrap_or(false);
+    let storage = state.storage.get(name).cloned();
+    let paired_module_slot = storage.as_ref().is_some_and(|(slot, _)| {
+        state.globals.runtime_extent_for_slot(*slot).is_some()
+            || state.project_names.is_some_and(|project|
+                project.scopes.iter().any(|scope| scope.globals.runtime_extent_for_slot(*slot).is_some()))
+    });
+    // Each edge clears the slot it moves from. At a join, a maybe-owned
+    // module slot can still contain its allocation. The standard free treats
+    // a cleared slot as a no-op, so cleanup follows the executed path.
+    if !definitely_owned && !paired_module_slot {
         return Ok(None);
     }
-    let (slot, ty) = state
-        .storage
-        .get(name)
-        .cloned()
+    let (slot, ty) = storage
         .ok_or_else(|| format!("missing runtime-array storage for {name}"))?;
     if !matches!(ty, ScalarType::RuntimeArray { .. }) {
         return Err(format!("runtime-array owner {name} has an invalid type"));

@@ -3518,7 +3518,9 @@ fn emit_unit_if<'ctx, 'module>(
     let enrolled = aggregate_transfer::begin_literal_array_unit(
         state, expression, then_branch, None, crate::scalar::ArrayWriterSide::Then,
     )?;
+    let bypass_module_owners = module_owners_at_join(state);
     emit_block(context, state, then_branch)?;
+    join_module_array_owners(state, bypass_module_owners);
     let then_end = state.builder.get_insert_block().ok_or_else(|| "missing if arm terminal".to_owned())?;
     state
         .builder
@@ -3576,7 +3578,9 @@ fn emit_project_unit_if<'ctx, 'module>(
     let enrolled = aggregate_transfer::begin_literal_array_unit(
         state, expression, then_branch, None, crate::scalar::ArrayWriterSide::Then,
     )?;
+    let bypass_module_owners = module_owners_at_join(state);
     emit_project_block(context, state, then_branch, module, modules)?;
+    join_module_array_owners(state, bypass_module_owners);
     let then_end = state.builder.get_insert_block().ok_or_else(|| "missing if arm terminal".to_owned())?;
     state
         .builder
@@ -3612,6 +3616,14 @@ fn module_owners_at_join<'module>(state: &EmitState<'_, 'module>) -> Vec<(&'modu
         state.globals.runtime_extent(*slot)?;
         Some((name, *state.runtime_array_owners.get(name)?))
     }).collect()
+}
+
+fn join_module_array_owners(state: &mut EmitState<'_, '_>, other: Vec<(&str, bool)>) {
+    for (name, owned) in other {
+        if let Some(current) = state.runtime_array_owners.get_mut(name) {
+            *current &= owned;
+        }
+    }
 }
 
 fn emit_if_value_with_route<'ctx, 'module, F>(
@@ -3667,9 +3679,7 @@ where
     }
     super::projected_owner::enter_other_arm(state, incoming_projected);
     let else_value = emit(state, else_branch)?;
-    if then_module_owners != module_owners_at_join(state) {
-        return Err("module array ownership availability differs between conditional arms".into());
-    }
+    join_module_array_owners(state, then_module_owners);
     super::projected_owner::join_arms(state, expression, then_projected)?;
     let else_owners = state.return_owner_flags.clone();
     state

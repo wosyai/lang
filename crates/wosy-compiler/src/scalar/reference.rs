@@ -16729,68 +16729,32 @@ fn module_array_rebind_uses(initializer: &ModuleInitializationTopology, source: 
     accepted
 }
 
-fn module_array_availability_joins(initializer: &ModuleInitializationTopology) -> HashSet<BlockOrdinal> {
-    #[derive(Default)]
-    struct Effects {
-        availability: HashMap<ByteSpan, bool>,
-        admitted: HashSet<BlockOrdinal>,
-    }
-    // The prepared walker numbers each block before its children. A block has
-    // one syntactic parent, so its effect can be transferred without cloning it.
-    let blocks = &initializer.structure.blocks;
-    let mut effects: Vec<Option<Effects>> = (0..blocks.len()).map(|_| None).collect();
+fn module_array_availability_blocks(initializer: &ModuleInitializationTopology) -> HashSet<BlockOrdinal> {
+    // Visit only evaluation paths whose LLVM lowering joins the definite owners.
     let root = initializer.structure.root;
-    for (ordinal, block) in blocks.iter().enumerate().rev() {
-        let mut path = Effects::default();
-        for item in &block.items {
+    let mut pending = vec![root];
+    let mut admitted = HashSet::new();
+    while let Some(ordinal) = pending.pop() {
+        if !admitted.insert(ordinal) { continue; }
+        for item in &initializer.structure.blocks[ordinal.0].items {
             let expression = match &item.kind {
-                BlockItemKind::Assignment { group } => {
-                    let Some(moves) = initializer.assignments.get(&(group.block, group.item))
-                        .and_then(|assignment| module_array_assignment(initializer, assignment, false))
-                    else { continue; };
-                    let sources: HashSet<_> = moves.iter().map(|movement| movement.source.1).collect();
-                    let destinations: HashSet<_> = moves.iter().map(|movement| movement.destination.1).collect();
-                    if sources != destinations {
-                        path.admitted.insert(BlockOrdinal(ordinal));
-                        path.availability.extend(sources.difference(&destinations).map(|&source| (source, false)));
-                        path.availability.extend(destinations.difference(&sources).map(|&destination| (destination, true)));
-                    }
-                    continue;
-                }
                 BlockItemKind::Evaluation { expression } => *expression,
                 BlockItemKind::FinalOutput(slot) => slot.expression,
                 _ => continue,
             };
-            let nested = match initializer.conditionals.get(&expression) {
-                Some(ConditionalRegion::Value { then_block, else_block, .. }) => {
-                    let then_effect = effects.get_mut(then_block.0).and_then(Option::take);
-                    let else_effect = effects.get_mut(else_block.0).and_then(Option::take);
-                    then_effect.zip(else_effect).and_then(|(mut left, right)| {
-                        if left.availability != right.availability { return None; }
-                        left.admitted.extend(right.admitted);
-                        Some(left)
-                    })
-                }
-                Some(ConditionalRegion::Unit { then_block, .. }) => {
-                    effects.get_mut(then_block.0).and_then(Option::take)
-                        .filter(|effect| effect.availability.is_empty())
-                }
-                None => match initializer.structure.edges.get(&(
+            match initializer.conditionals.get(&expression) {
+                Some(ConditionalRegion::Value { then_block, else_block, .. }) =>
+                    pending.extend([*then_block, *else_block]),
+                Some(ConditionalRegion::Unit { then_block, .. }) => pending.push(*then_block),
+                None => if let Some(OccurrenceNode::Block(block)) = initializer.structure.edges.get(&(
                     OccurrenceParent::Expression(expression), OccurrenceEdge::BlockBody,
                 )) {
-                    Some(OccurrenceNode::Block(block)) =>
-                        effects.get_mut(block.0).and_then(Option::take),
-                    _ => None,
+                    pending.push(*block);
                 },
-            };
-            if let Some(nested) = nested {
-                path.availability.extend(nested.availability);
-                path.admitted.extend(nested.admitted);
             }
         }
-        effects[ordinal] = Some(path);
     }
-    effects[root.0].take().map_or_else(HashSet::new, |path| path.admitted)
+    admitted
 }
 
 #[cfg(test)]
@@ -16834,9 +16798,9 @@ impl ProjectCallSiteResults {
             if let ModuleInitializationDetail::Occurrences(initializer) = &module.initialization.detail {
                 escaped.extend(initializer.callable_escapes.iter().cloned());
                 let mut move_uses = module_array_rebind_uses(initializer, source);
-                let availability_joins = module_array_availability_joins(initializer);
+                let availability_blocks = module_array_availability_blocks(initializer);
                 for (&(block, _), group) in &initializer.assignments {
-                    let needs_permutation = block != initializer.structure.root && !availability_joins.contains(&block);
+                    let needs_permutation = !availability_blocks.contains(&block);
                     let Some(moves) = module_array_assignment(initializer, group, needs_permutation) else { continue; };
                     for ModuleArrayMove { source: (source_use, source_binding), destination: (destination_use, destination_binding) } in moves {
                         move_uses.extend([source_use, destination_use]);
