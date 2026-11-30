@@ -3042,6 +3042,7 @@ pub(crate) mod layout;
 pub use layout::ScalarTargetLayouts;
 use layout::{resolve_program_struct_layouts, resolve_project_struct_layouts};
 mod resolution;
+pub(crate) use resolution::substitute_passive_array_allocation_types;
 use resolution::{
     enum_member_in_module, resolve_module_places, resolve_module_types_in_project,
     resolve_program_places, resolve_program_types,

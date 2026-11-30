@@ -1194,6 +1194,10 @@ impl<'a> ScalarBuildValidation<'a> {
             return Some(owner.clone());
         }
         let facts = self.results.callable_point_facts(module, item, arm)?;
+        let cfg = self.results.reference_cfg(module, item, arm)?;
+        if let Some(owner) = control::fixed_owner::close(&function.body, nodes, cfg, facts) {
+            return Some(owner);
+        }
         let mut fields = facts.projected_array_accesses.values().map(|access| &access.field)
             .chain(facts.indexed_owner_installs.values().filter_map(|install| install.carrier.as_ref().map(|(_, field)| field)))
             .chain(facts.indexed_carrier_roots.keys().map(|(_, field)| field))

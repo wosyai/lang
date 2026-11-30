@@ -1744,68 +1744,93 @@ fn resolve_module_place(
 pub(super) fn substitute_projected_body_types(
     body: &mut ScalarBlock, substitutions: &BTreeMap<String, ScalarType>,
 ) {
-    fn place(p: &mut ScalarPlace, types: &BTreeMap<String, ScalarType>) {
+    substitute_body_types(body, substitutions, true)
+}
+
+pub(crate) fn substitute_passive_array_allocation_types(
+    body: &mut ScalarBlock, substitutions: &BTreeMap<String, ScalarType>,
+) {
+    substitute_body_types(body, substitutions, false)
+}
+
+fn substitute_body_types(
+    body: &mut ScalarBlock, substitutions: &BTreeMap<String, ScalarType>, recheck: bool,
+) {
+    fn place(p: &mut ScalarPlace, types: &BTreeMap<String, ScalarType>, recheck: bool) {
         match p {
             ScalarPlace::Name { .. } => {}
-            ScalarPlace::Field { base, .. } => place(base, types),
-            ScalarPlace::Dereference { pointer, .. } => expression(pointer, types),
+            ScalarPlace::Field { base, .. } => place(base, types, recheck),
+            ScalarPlace::Dereference { pointer, .. } => expression(pointer, types, recheck),
             ScalarPlace::Index { base, index, .. } => {
-                place(base, types); expression(index, types);
+                place(base, types, recheck); expression(index, types, recheck);
             }
         }
     }
-    fn expression(e: &mut ScalarExpression, types: &BTreeMap<String, ScalarType>) {
+    fn expression(e: &mut ScalarExpression, types: &BTreeMap<String, ScalarType>, recheck: bool) {
         match e {
             ScalarExpression::Call { type_arguments, arguments, overload_selection, .. } => {
-                for arg in type_arguments { arg.ty = substitute_type(&arg.ty, types); }
-                for arg in arguments { expression(arg, types); }
-                // The concrete checker must select the call independently.
-                *overload_selection = None;
+                if recheck {
+                    for arg in type_arguments { arg.ty = substitute_type(&arg.ty, types); }
+                    // The concrete checker must select the call independently.
+                    *overload_selection = None;
+                }
+                for arg in arguments { expression(arg, types, recheck); }
             }
-            ScalarExpression::Block(body) => substitute_projected_body_types(body, types),
-            ScalarExpression::AnonymousCallable { body, .. } => substitute_projected_body_types(body, types),
+            ScalarExpression::Block(body) => substitute_body_types(body, types, recheck),
+            ScalarExpression::AnonymousCallable { body, .. } => substitute_body_types(body, types, recheck),
             ScalarExpression::If { condition, then_branch, else_branch, .. } => {
-                expression(condition, types);
-                substitute_projected_body_types(then_branch, types);
-                substitute_projected_body_types(else_branch, types);
+                expression(condition, types, recheck);
+                substitute_body_types(then_branch, types, recheck);
+                substitute_body_types(else_branch, types, recheck);
             }
             ScalarExpression::UnitIf { condition, then_branch, .. } => {
-                expression(condition, types);
-                substitute_projected_body_types(then_branch, types);
+                expression(condition, types, recheck);
+                substitute_body_types(then_branch, types, recheck);
             }
             ScalarExpression::IndexedInvoke { selected, arguments, .. } => {
-                expression(selected, types);
-                for arg in arguments { expression(arg, types); }
+                expression(selected, types, recheck);
+                for arg in arguments { expression(arg, types, recheck); }
             }
             ScalarExpression::GeneratedArray { factory, count, .. } => {
-                expression(factory, types); expression(count, types);
+                expression(factory, types, recheck); expression(count, types, recheck);
             }
             ScalarExpression::Dereference { place: p, .. } |
             ScalarExpression::IndexedRead { place: p, .. } |
             ScalarExpression::RawAddress { place: p, .. } |
-            ScalarExpression::CheckedAddress { place: p, .. } => place(p, types),
-            _ => resolve_expression_type_operands(e, &mut |operand| expression(operand, types)),
+            ScalarExpression::CheckedAddress { place: p, .. } => place(p, types, recheck),
+            _ => resolve_expression_type_operands(e, &mut |operand| expression(operand, types, recheck)),
         }
     }
     for item in &mut body.items {
         match item {
             ScalarBlockItem::LocalBinding(binding) => {
-                binding.declared_type = substitute_type(&binding.declared_type, substitutions);
-                for receiver in &mut binding.receivers {
-                    receiver.ty = substitute_type(&receiver.ty, substitutions);
-                    if let Some(count) = &mut receiver.allocation_length { expression(count, substitutions); }
+                let passive_allocation = binding.is_allocation
+                    && matches!(binding.receivers.as_slice(), [receiver]
+                        if matches!(&receiver.ty, ScalarType::RuntimeArray { element, .. }
+                            if matches!(element.as_ref(), ScalarType::Named { name, .. }
+                                if substitutions.get(name).is_some_and(super::reference::aggregate::ordinary_value))));
+                if recheck || passive_allocation {
+                    binding.declared_type = substitute_type(&binding.declared_type, substitutions);
+                    for receiver in &mut binding.receivers {
+                        receiver.ty = substitute_type(&receiver.ty, substitutions);
+                    }
+                    for output in &mut binding.output_sequence.outputs { output.ty = substitute_type(&output.ty, substitutions); }
+                    for output in &mut binding.output_values { output.ty = substitute_type(&output.ty, substitutions); }
                 }
-                for output in &mut binding.output_sequence.outputs { output.ty = substitute_type(&output.ty, substitutions); }
-                for output in &mut binding.output_values { output.ty = substitute_type(&output.ty, substitutions); }
-                expression(&mut binding.value, substitutions);
-                for value in binding.secondary_initializers_mut() { expression(value, substitutions); }
+                for receiver in &mut binding.receivers {
+                    if let Some(count) = &mut receiver.allocation_length { expression(count, substitutions, recheck); }
+                }
+                expression(&mut binding.value, substitutions, recheck);
+                for value in binding.secondary_initializers_mut() { expression(value, substitutions, recheck); }
             }
             ScalarBlockItem::Assignment(assignment) => {
-                for target in &mut assignment.targets { place(&mut target.place, substitutions); }
-                for value in &mut assignment.values { expression(value, substitutions); }
+                for target in &mut assignment.targets { place(&mut target.place, substitutions, recheck); }
+                for value in &mut assignment.values { expression(value, substitutions, recheck); }
             }
-            ScalarBlockItem::Expression(value) => expression(value, substitutions),
+            ScalarBlockItem::Expression(value) => expression(value, substitutions, recheck),
         }
     }
-    for output in &mut body.final_output_values { output.ty = substitute_type(&output.ty, substitutions); }
+    if recheck {
+        for output in &mut body.final_output_values { output.ty = substitute_type(&output.ty, substitutions); }
+    }
 }

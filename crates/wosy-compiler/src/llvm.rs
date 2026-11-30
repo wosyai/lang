@@ -7357,12 +7357,16 @@ fn insert_generic_specialization<'a>(
         let mut body = function.clone();
         body.signature = signature;
         body.generic_parameters.clear();
+        let substitutions = function.generic_parameters.iter().zip(arguments)
+            .map(|(formal, concrete)| (formal.name.clone(), concrete.clone())).collect();
+        // Concretize allocation layout for passive elements while retaining
+        // the scope, call selections, and ownership analysis of the template.
+        crate::scalar::substitute_passive_array_allocation_types(&mut body.body, &substitutions);
         LlvmSpecialization {
             function: Cow::Owned(body),
             name,
             template: function,
-            substitutions: function.generic_parameters.iter().zip(arguments)
-                .map(|(formal, concrete)| (formal.name.clone(), concrete.clone())).collect(),
+            substitutions,
             item_ordinal,
             arm_index: None,
         }

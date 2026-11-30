@@ -241,6 +241,7 @@ pub(super) struct ProjectedOwnerEmitter<'ctx> {
     live_roots: BTreeMap<ReferenceBindingId, PointerValue<'ctx>>,
     literal_members: BTreeMap<usize, (ScalarStructFieldId, ReferenceBindingId)>,
     generated: BTreeMap<ReferenceBindingId, NamedPair<'ctx>>,
+    fixed_arrays: BTreeMap<ReferenceBindingId, Vec<ProjectedArrayPair<'ctx>>>,
     children: IndexedChildOwners<'ctx>,
     vacant: BTreeSet<(ReferenceBindingId, ScalarStructFieldId)>,
     fields: BTreeMap<(ReferenceBindingId, ScalarStructFieldId), ProjectedPairSlot<'ctx>>,
@@ -268,11 +269,21 @@ pub(super) struct ProjectedOwnerEmitter<'ctx> {
 
 impl<'ctx> ProjectedOwnerEmitter<'ctx> {
     pub(super) fn new(plan: ClosedProjectedOwner) -> Self {
-        let literal_members = plan.bindings.values().flatten().filter_map(|event| {
-            let EmittableProjectedBinding::Literal { field, source, rhs } = &event.kind else { return None; };
-            Some((*rhs, (field.clone(), source.clone())))
-        }).collect();
+        let mut literal_members = BTreeMap::new();
+        for event in plan.bindings.values().flatten() {
+            match &event.kind {
+                EmittableProjectedBinding::Literal { field, source, rhs } => {
+                    literal_members.insert(*rhs, (field.clone(), source.clone()));
+                }
+                EmittableProjectedBinding::FixedArray { members } => {
+                    literal_members.extend(members.iter().map(|member|
+                        (member.rhs, (member.field.clone(), member.source.clone()))));
+                }
+                _ => {}
+            }
+        }
         Self { plan, branch_child_slots: BTreeMap::new(), live_roots: BTreeMap::new(), literal_members, generated: BTreeMap::new(), children: BTreeMap::new(), vacant: BTreeSet::new(), fields: BTreeMap::new(), bindings: BTreeSet::new(),
+            fixed_arrays: BTreeMap::new(),
             indexed_releases: BTreeSet::new(), indexed_root_releases: BTreeSet::new(), indexed_accesses: BTreeSet::new(), indexed_borrows: BTreeSet::new(), indexed_installs: BTreeSet::new(), replacements: BTreeSet::new(), accesses: BTreeSet::new(), borrows: BTreeSet::new(), indexed_return_base: None, indexed_return_arms: BTreeSet::new(), indexed_null_arms: BTreeSet::new(),
             root_replacements: BTreeSet::new(), pending_trees: BTreeMap::new(), received_trees: BTreeSet::new(), tree_formals: BTreeSet::new(),
             handoff_sidecars: BTreeMap::new(), handed_off_trees: BTreeSet::new(), released: false, returned: false }
@@ -285,7 +296,7 @@ impl<'ctx> ProjectedOwnerEmitter<'ctx> {
 
     pub(super) fn finish(self) -> Result<(), String> {
         if !self.released || self.returned != (self.plan.returning.is_some() || self.plan.returning_tree.is_some() || self.plan.checked_indexed_alternatives.is_some())
-            || !self.pending_trees.is_empty() || self.received_trees.len() != self.plan.received_trees.len() || !self.generated.is_empty() || !self.fields.is_empty() || !self.vacant.is_empty()
+            || !self.pending_trees.is_empty() || self.received_trees.len() != self.plan.received_trees.len() || !self.generated.is_empty() || !self.fixed_arrays.is_empty() || !self.fields.is_empty() || !self.vacant.is_empty()
             || self.tree_formals.len() != self.plan.formal_trees.len()
             || !self.handed_off_trees.iter().eq(self.plan.tree_handoffs.keys()) || !self.handoff_sidecars.is_empty()
             || self.bindings.len() != self.plan.bindings.len()
@@ -550,6 +561,22 @@ pub(super) fn finish_binding<'ctx>(
     let nodes = state.body_call_nodes.ok_or("projected field binding lacks canonical nodes")?;
     for event in events {
         let (field, slot) = match event.kind {
+            EmittableProjectedBinding::FixedArray { members } => {
+                let ScalarExpression::ArrayLiteral { elements, .. } = &binding.value
+                    else { return Err("fixed owning array lost its literal".into()); };
+                let mut inventory = Vec::with_capacity(members.len());
+                for member in members {
+                    if !elements.iter().any(|row| matches!(row, ScalarExpression::StructLiteral { fields, .. }
+                        if fields.iter().any(|field| nodes.expression_ordinal(&field.value) == Some(member.rhs)
+                            && nodes.lexical_expression_binding(&field.value) == Some(&member.source))))
+                    { return Err("fixed owning array lost its prepared member".into()); }
+                    inventory.push(take_generated(state, &mut frame, &member.source, &member.element)?);
+                }
+                if frame.fixed_arrays.insert(event.owner, inventory).is_some() {
+                    return Err("duplicate fixed owning array".into());
+                }
+                continue;
+            }
             EmittableProjectedBinding::Literal { field, source, rhs } => {
                 let ScalarExpression::StructLiteral { fields, .. } = &binding.value else {
                     return Err("projected field binding no longer has its prepared literal".into());
@@ -579,7 +606,8 @@ pub(super) fn finish_binding<'ctx>(
                 (field, slot)
             }
             EmittableProjectedBinding::Generated { .. } | EmittableProjectedBinding::Standard { .. }
-            | EmittableProjectedBinding::Detach { .. } | EmittableProjectedBinding::IndexedMove { .. } =>
+            | EmittableProjectedBinding::Detach { .. } | EmittableProjectedBinding::IndexedMove { .. }
+            | EmittableProjectedBinding::FixedArrayMove { .. } =>
                 return Err("specialized projected owner reached ordinary field installation".into()),
         };
         if frame.fields.insert((event.owner, field), slot).is_some() {
@@ -596,6 +624,32 @@ pub(super) fn detach_binding<'ctx>(
     let Some(key) = selected_binding(state, binding) else { return Ok(false); };
     let Some([event]) = state.projected_owner.as_ref().and_then(|frame| frame.plan.bindings.get(&key))
         .map(Vec::as_slice) else { return Ok(false); };
+    if let EmittableProjectedBinding::FixedArrayMove { source, rhs } = &event.kind {
+        let [receiver] = binding.receivers.as_slice() else { return Err("fixed owning move lost its receiver".into()); };
+        let nodes = state.body_call_nodes.ok_or("fixed owning move lacks its prepared nodes")?;
+        let ScalarExpression::Name { name, .. } = &binding.value
+            else { return Err("fixed owning move lost its source".into()); };
+        if receiver.name_span != event.owner.declaration_span || nodes.expression_ordinal(&binding.value) != Some(*rhs)
+            || nodes.lexical_expression_binding(&binding.value) != Some(source)
+        { return Err("fixed owning move changed its prepared owner".into()); }
+        let (backing, ScalarType::Array { element, length, .. }) = state.storage.get(name).cloned()
+            .ok_or("fixed owning move lost its storage")?
+        else { return Err("fixed owning move lost its array type".into()); };
+        if !matches!(&receiver.ty, ScalarType::Array { element: actual, length: count, .. }
+            if actual == &element && *count == length && element.as_ref() == &event.element)
+        { return Err("fixed owning move changed its storage type".into()); }
+        let owner = event.owner.clone();
+        let source = source.clone();
+        let mut frame = state.projected_owner.take().expect("prepared fixed owning move");
+        if !frame.bindings.insert(key) { return Err("duplicate fixed owning move".into()); }
+        let inventory = frame.fixed_arrays.remove(&source).ok_or("fixed owning move lost its child inventory")?;
+        if frame.fixed_arrays.insert(owner, inventory).is_some() {
+            return Err("fixed owning move would overwrite a live inventory".into());
+        }
+        state.storage.insert(receiver.name.clone(), (backing, receiver.ty.clone()));
+        state.projected_owner = Some(frame);
+        return Ok(true);
+    }
     if let EmittableProjectedBinding::IndexedMove { source, rhs } = &event.kind {
         let [receiver] = binding.receivers.as_slice() else { return Err("indexed owner move lost its receiver".into()); };
         let nodes = state.body_call_nodes.ok_or("indexed owner move lacks its source occurrence")?;
@@ -1725,6 +1779,14 @@ pub(super) fn release_root<'ctx>(
         frame.plan.indexed_plain_releases.iter().map(|(owner, element)| (owner.clone(), element.clone())).collect()
     };
     let mut frame = state.projected_owner.take().expect("projected root cleanup");
+    if root_block {
+        if !frame.fixed_arrays.keys().eq(frame.plan.fixed_array_releases.iter()) {
+            return Err("fixed owning array cleanup differs from the prepared terminal owners".into());
+        }
+        for (_, inventory) in std::mem::take(&mut frame.fixed_arrays) {
+            for child in inventory { release_pair(context, state, child)?; }
+        }
+    }
     for (owner, element) in direct {
         let root = indexed_root(&frame.plan, &owner);
         if let Some(key) = frame.plan.conditional_handoff_inputs.get(root) {

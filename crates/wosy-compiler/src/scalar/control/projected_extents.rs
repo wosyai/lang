@@ -54,6 +54,8 @@ pub(crate) enum EmittableProjectedBinding {
     Generated { construction: usize },
     Standard { count: usize, recover: bool },
     IndexedMove { source: ReferenceBindingId, rhs: usize },
+    FixedArray { members: Vec<super::fixed_owner::FixedOwnedMember> },
+    FixedArrayMove { source: ReferenceBindingId, rhs: usize },
     Literal { field: ScalarStructFieldId, source: ReferenceBindingId, rhs: usize },
     Move { field: ScalarStructFieldId, source: ReferenceBindingId },
     Detach { field: ScalarStructFieldId, source: ReferenceBindingId, rhs: usize },
@@ -287,6 +289,7 @@ struct IndexedCarrierFlow {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ClosedProjectedOwner {
     pub(crate) bindings: HashMap<(usize, usize, usize), Vec<EmittableProjectedBindingEvent>>,
+    pub(crate) fixed_array_releases: BTreeSet<ReferenceBindingId>,
     pub(crate) conditional_children: BTreeMap<IndexedChildKey, IndexedChildPresence>,
     pub(crate) branch_children: BTreeMap<IndexedChildKey, IndexedChildPresence>,
     pub(crate) initially_absent_children: BTreeSet<IndexedChildKey>,
@@ -2860,7 +2863,8 @@ impl<'a> ProjectedExtents<'a> {
             let planned: BTreeSet<_> = events.iter().filter_map(|event| match &event.kind {
                 EmittableProjectedBinding::Literal { field, .. } | EmittableProjectedBinding::Move { field, .. } => Some(field),
                 EmittableProjectedBinding::Generated { .. } | EmittableProjectedBinding::Standard { .. }
-                    | EmittableProjectedBinding::Detach { .. } | EmittableProjectedBinding::IndexedMove { .. } => None,
+                    | EmittableProjectedBinding::Detach { .. } | EmittableProjectedBinding::IndexedMove { .. }
+                    | EmittableProjectedBinding::FixedArray { .. } | EmittableProjectedBinding::FixedArrayMove { .. } => None,
             }).collect();
             if planned.is_empty() {
                 if events.len() != 1 { return None; }
@@ -2918,7 +2922,7 @@ impl<'a> ProjectedExtents<'a> {
             indexed_plain_releases.remove(&output.owner)?;
             Some((output.owner, output.ordinal, carrier_flow.returned_tree.take()?))
         } else { None };
-        Some(ClosedProjectedOwner { bindings, indexed_installs, indexed_move_roots, subtree_choices, optional_subtrees,
+        Some(ClosedProjectedOwner { bindings, fixed_array_releases: BTreeSet::new(), indexed_installs, indexed_move_roots, subtree_choices, optional_subtrees,
             indexed_carrier_roots: carrier_flow.terminal, indexed_releases, indexed_root_releases,
             indexed_root_release_points: root_release_at.into_keys().collect(), conditional_root_releases, conditional_children, branch_children, initially_absent_children, absent_child_joins,
             indexed_release_points: index_release_at.into_keys().collect(), indexed_borrows: indexed_loans.borrows,
@@ -4168,7 +4172,7 @@ impl<'a> ProjectedExtents<'a> {
 
 }
 
-fn point_of_exact_move(cfg: &ScalarReferenceCfg, value: CfgPointId) -> Option<CfgPointId> {
+pub(super) fn point_of_exact_move(cfg: &ScalarReferenceCfg, value: CfgPointId) -> Option<CfgPointId> {
     let point = cfg.points.get(value.0)?;
     let &[next] = point.successors.as_slice() else { return None; };
     if next <= value { return None; }
