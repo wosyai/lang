@@ -198,6 +198,49 @@ where C:EmbeddedMainFlowChecker<Report=NativeCheckReport<E>>, E:Send+Sync+'stati
     captured.preflight(coordinator,ObservedReport::Local(result))
 }
 
+async fn publish_pending_check<C:EmbeddedMainFlowChecker>(
+    client: &SqliteSourceState, coordinator: &MainFlowCheckCoordinator<C>, target: &str,
+    attempt: crate::source_state::SourceAttempt,
+    proposal: Option<(wosy_protocol::BaseCstProposalBinding, wosy_protocol::BaseCstProposal)>,
+    limits: ClientSourceLimits, deadline: Instant,
+) -> Result<()> {
+    use crate::source_state::PendingBasePublication;
+    if let Some((binding, proposal)) = proposal {
+        let admission = wosy_daemon::BaseCstAdmissionLimits {
+            records: limits.nodes, record_bytes: limits.encoded_bytes, graph_edges: usize::MAX,
+            expanded_record_bytes: usize::MAX, cst_occurrences: usize::MAX, cst_depth: usize::MAX,
+            authored_bytes: limits.encoded_bytes,
+        };
+        let pending = client.publish_local_proposal(binding, proposal, |binding, proposal| async move {
+            let lifetime = deadline.checked_duration_since(Instant::now()).filter(|value| !value.is_zero())
+                .ok_or("Check invocation deadline elapsed")?;
+            let reply = coordinator.publish_check_source_delta(binding, proposal, admission, lifetime).await?;
+            if Instant::now() >= deadline { return Err("Check invocation deadline elapsed".into()); }
+            Ok(reply)
+        }).await;
+        match pending {
+            Ok(PendingBasePublication::Applied(_)) => return Ok(()),
+            Ok(PendingBasePublication::PredecessorMissing) => {},
+            Ok(PendingBasePublication::StaleAttempt) => return Err("pending source lost delivery authority".into()),
+            Err(error) => { client.abandon(target, attempt)?; return Err(error); }
+        }
+    }
+    let pending=client.replay(target,ReplaySource::Pending)?.ok_or("missing pending source")?;
+    if pending.source.root!=attempt.root() || pending.attempt!=Some(attempt) {
+        return Err("pending source changed".into());
+    }
+    if let Err(error)=coordinator.publish_check_source(attempt.root(),&pending.source.delta).await {
+        client.abandon(target,attempt)?;
+        return Err(error);
+    }
+    if Instant::now()>=deadline {
+        client.abandon(target,attempt)?;
+        return Err("Check invocation deadline elapsed".into());
+    }
+    if !client.acknowledge(target,attempt)? { return Err("pending source lost delivery authority".into()); }
+    Ok(())
+}
+
 enum ObservedReport<E>{
     Local(CurrentMainFlowCheck<NativeCheckReport<E>>),
     #[cfg(target_os="linux")]
@@ -263,21 +306,18 @@ async fn capture_check_input<C:EmbeddedMainFlowChecker>(
     config.artifact_profile(&target,&profile)?;
     let max_authored_source_bytes=limits.encoded_bytes;
     let mut client=SqliteSourceState::open(&root,limits)?;
-    let stage=client.stage(&target)?;
+    if let Some(attempt)=client.selection(&target)?.pending {
+        let proposal = if client.pending_has_current_predecessor(&target, attempt)? {
+            let Some(bound) = client.proposal_if_current(&target, attempt)? else {
+                return Err("pending source changed".into());
+            };
+            Some(bound)
+        } else { None };
+        publish_pending_check(&client, coordinator, &target, attempt, proposal, limits, deadline).await?;
+    }
+    let stage=client.stage_local_proposal(&target)?;
     if let Some(attempt)=stage.pending{
-        let pending=client.replay(&target,ReplaySource::Pending)?.ok_or("missing pending source")?;
-        if pending.source.root!=stage.root || pending.attempt!=Some(attempt){
-            return Err("pending source changed".into())
-        }
-        if let Err(error)=coordinator.publish_check_source(stage.root,&pending.source.delta).await{
-            client.abandon(&target,attempt)?;
-            return Err(error)
-        }
-        if Instant::now()>=deadline{
-            client.abandon(&target,attempt)?;
-            return Err("Check invocation deadline elapsed".into())
-        }
-        if !client.acknowledge(&target,attempt)?{return Err("pending source lost delivery authority".into())}
+        publish_pending_check(&client, coordinator, &target, attempt, stage.proposal, limits, deadline).await?;
     }
     let mut prepared=client.prepare_selected_embedded_main_flow(
         coordinator,&target,&profile,deadline,max_authored_source_bytes,prior,
@@ -435,4 +475,73 @@ impl Plan{
         }
         Ok(status)
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn paired_check_admits_changed_file_and_refuses_expired_acknowledgement() {
+    use std::{fs, num::NonZeroUsize, time::{Duration, SystemTime, UNIX_EPOCH}};
+    use wosy_daemon::{MainFlowEvaluation, MainFlowSemanticEpoch, MainFlowSourceInput, SourceStorageWorker, SourceStore};
+    use wosy_protocol::NodeId;
+    struct NeverEvaluate;
+    impl EmbeddedMainFlowChecker for NeverEvaluate {
+        type Report = ();
+        fn semantic_epoch(&self) -> MainFlowSemanticEpoch {
+            let zero = NodeId([0; 32]);
+            MainFlowSemanticEpoch { checker_image: zero, semantic_policy: zero, result_schema: zero }
+        }
+        fn evaluate(&self, _: &MainFlowSourceInput, _: Option<&()>) -> Result<MainFlowEvaluation<()>> {
+            panic!("publishing authored source must not invoke a checker")
+        }
+    }
+    let nonce=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let path=std::env::temp_dir().join(format!("wosy-paired-check-delta-{}-{nonce}",std::process::id()));
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch { fn drop(&mut self) { let _=fs::remove_dir_all(&self.0); } }
+    let root=Scratch(path);
+    fs::create_dir(&root.0).unwrap();
+    fs::write(root.0.join("wosy.toml"), r#"[package]
+name="app"
+default_target="app"
+[comments]
+categories=[]
+[builders.unused]
+command=["fixture-unused"]
+toolchain_identity="source fixture"
+[runners.unused]
+command=["fixture-unused"]
+[targets.app]
+root="main.w"
+[targets.app.artifacts.main]
+artifact="App"
+[targets.app.artifacts.main.profiles.dev]
+backend="llvm"
+output="native"
+builder="unused"
+run_runner="unused"
+[targets.app.profiles.dev]
+main_artifact="main"
+"#).unwrap();
+    fs::write(root.0.join("main.w"), "%%start\ni32 answer = 7;\n%%end\n").unwrap();
+    let store=Arc::new(SourceStore::open(&root.0.join("graph"),8<<20).unwrap());
+    let one=NonZeroUsize::MIN;
+    let worker=Arc::new(SourceStorageWorker::new(Arc::clone(&store),tokio::runtime::Handle::current(),one,one,one).unwrap());
+    let coordinator=MainFlowCheckCoordinator::new(worker,NeverEvaluate);
+    let limits=ClientSourceLimits{nodes:10000,encoded_bytes:2<<20};
+    let mut client=SqliteSourceState::open(&root.0,limits).unwrap();
+    let first=client.stage_local_proposal("app").unwrap();
+    let deadline=|| Instant::now()+Duration::from_secs(15);
+    publish_pending_check(&client,&coordinator,"app",first.pending.unwrap(),first.proposal,limits,deadline()).await.unwrap();
+    fs::write(root.0.join("main.w"), "%%start\ni32 answer = 13;\n%%end\n").unwrap();
+    let second=client.stage_local_proposal("app").unwrap();
+    assert_eq!(second.proposal.as_ref().unwrap().1.files.len(),1);
+    publish_pending_check(&client,&coordinator,"app",second.pending.unwrap(),second.proposal,limits,deadline()).await.unwrap();
+    assert_eq!(client.selection("app").unwrap().selected,Some(second.root));
+    assert!(store.snapshot(second.root).unwrap().is_some());
+    fs::write(root.0.join("main.w"), "%%start\ni32 answer = 17;\n%%end\n").unwrap();
+    let expired=client.stage_local_proposal("app").unwrap();
+    let error=publish_pending_check(&client,&coordinator,"app",expired.pending.unwrap(),expired.proposal,limits,Instant::now()).await.unwrap_err();
+    assert!(error.to_string().contains("deadline elapsed"), "{error}");
+    assert_eq!(client.selection("app").unwrap().selected,Some(second.root));
+    assert_eq!(client.selection("app").unwrap().pending,None);
 }

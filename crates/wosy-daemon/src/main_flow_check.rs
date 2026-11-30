@@ -147,6 +147,15 @@ impl<C: EmbeddedMainFlowChecker> MainFlowCheckCoordinator<C> {
         Ok(())
     }
 
+    /// Admit only source records for the exact pending Check cut. This
+    /// neither chooses a checker nor admits a diagnostic or Check result.
+    pub async fn publish_check_source_delta(
+        &self, binding: wosy_protocol::BaseCstProposalBinding, proposal: wosy_protocol::BaseCstProposal,
+        limits: crate::BaseCstAdmissionLimits, lifetime: std::time::Duration,
+    ) -> Result<wosy_protocol::SourceDeltaPublication> {
+        self.storage.publish_bound_base_source(binding, proposal, limits, lifetime).await
+    }
+
     pub fn epoch(&self) -> MainFlowSemanticEpoch { self.epoch }
 
     // When both guards are needed, the per-input flight precedes this
