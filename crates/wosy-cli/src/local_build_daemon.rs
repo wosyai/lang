@@ -34,13 +34,9 @@ pub async fn stage_local_build_source(
     }
     let staged = source.stage(target)?;
     if let Some(attempt) = staged.pending {
-        let Some(pending) = source.replay(target, ReplaySource::Pending)? else {
-            return Ok(None);
-        };
-        if pending.attempt != Some(attempt) {
+        if publish_staged_source(source, store, target, &staged, attempt).await?.is_none() {
             return Ok(None);
         }
-        store.publish(pending.source.root, &pending.source.delta).await?;
         if !source.acknowledge(target, attempt)? {
             return Ok(None);
         }
@@ -48,6 +44,27 @@ pub async fn stage_local_build_source(
 
     Ok(source.capture_acknowledged_source(target)?
         .filter(|selected| selected.selection().root == staged.root))
+}
+
+async fn publish_staged_source(
+    source: &SqliteSourceState, store: &SourceStore, target: &str,
+    staged: &crate::source_state::SourceStage, attempt: crate::source_state::SourceAttempt,
+) -> Result<Option<wosy_daemon::SourcePublicationMode>> {
+    if let Some((base, added)) = staged.sparse.as_ref() {
+        let current = source.selection(target)?;
+        if current.pending != Some(attempt) || current.selected != Some(*base) {
+            return Ok(None);
+        }
+        if let Some(published) = store.publish_retained_delta(*base, attempt.root(), added).await? {
+            return Ok(Some(published.mode));
+        }
+    }
+    let Some(pending) = source.replay(target, ReplaySource::Pending)? else { return Ok(None); };
+    if pending.attempt != Some(attempt) {
+        return Ok(None);
+    }
+    store.publish(pending.source.root, &pending.source.delta).await?;
+    Ok(Some(wosy_daemon::SourcePublicationMode::Full))
 }
 
 /// Local callers outside the child comparison need the graph present in

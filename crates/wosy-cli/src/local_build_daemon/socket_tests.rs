@@ -190,3 +190,40 @@ fn unix_stream_frame_refusals_and_replay_are_bound_to_the_selected_project() {
 }
 
 mod process;
+
+#[tokio::test]
+async fn retained_source_generation_publishes_only_edited_branch_after_reopen() {
+    use wosy_daemon::SourcePublicationMode::{Full, Incremental};
+    let scratch = Scratch::new();
+    let project = scratch.0.join("project");
+    fs::create_dir(&project).unwrap();
+    fs::write(project.join("wosy.toml"), MANIFEST).unwrap();
+    fs::write(project.join("main.w"), "%%start\nleft = namespace app \"left.w\";\nright = namespace app \"right.w\";\ni32 answer = left.value + right.value;\n%%end\n").unwrap();
+    fs::write(project.join("left.w"), "%%start\ni32 value = 7;\n%%end\n").unwrap();
+    fs::write(project.join("right.w"), "%%start\ni32 value = 13;\n%%end\n").unwrap();
+    let mut local = SqliteSourceState::open(&project, ClientSourceLimits { nodes: 10_000, encoded_bytes: 2 << 20 }).unwrap();
+    let retained_path = scratch.0.join("retained");
+    let first_store = SourceStore::open(&retained_path, 8 << 20).unwrap();
+    let first = stage_local_build_source(&mut local, &first_store, "app").await.unwrap().unwrap();
+    first_store.close().await.unwrap();
+    let retained = SourceStore::open(&retained_path, 8 << 20).unwrap();
+    fs::write(project.join("right.w"), "%%start\ni32 value = 17;\n%%end\n").unwrap();
+    let changed = local.stage("app").unwrap();
+    assert_eq!((changed.parsed, changed.reused), (1, 2));
+    let attempt = changed.pending.unwrap();
+    assert_ne!(attempt.root(), first.selection().root);
+    assert_eq!(attempt.generation(), first.generation() + 1);
+    let (base, delta) = changed.sparse.as_ref().unwrap();
+    assert_eq!(*base, first.selection().root);
+    let complete = local.replay("app", ReplaySource::Pending).unwrap().unwrap();
+    assert!(delta.nodes.len() < complete.source.delta.nodes.len());
+    assert_eq!(publish_staged_source(&local, &retained, "app", &changed, attempt).await.unwrap(), Some(Incremental));
+    let fresh = SourceStore::open(&scratch.0.join("fresh"), 8 << 20).unwrap();
+    assert_eq!(publish_staged_source(&local, &fresh, "app", &changed, attempt).await.unwrap(), Some(Full));
+    assert!(retained.snapshot(attempt.root()).unwrap().is_some());
+    assert!(fresh.snapshot(attempt.root()).unwrap().is_some());
+    assert!(local.acknowledge("app", attempt).unwrap());
+    assert_eq!(publish_staged_source(&local, &fresh, "app", &changed, attempt).await.unwrap(), None);
+    eprintln!("consecutive generations {} -> {}: parsed {}, retained {} files, submitted {} of {} graph records",
+        first.generation(), attempt.generation(), changed.parsed, changed.reused, delta.nodes.len(), complete.source.delta.nodes.len());
+}
