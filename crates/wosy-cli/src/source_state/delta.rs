@@ -76,28 +76,14 @@ impl SqliteSourceState {
             trace_and_index(&tx, &self.project, target, root, self.limits, |id, bytes| {
                 if !known.contains(id) { novel.insert(id, bytes); }
             })?;
-        let partitions = partition_cst_files(&previous, &proposed, |id| novel.get(&id).map(Vec::as_slice))?;
-        let files = partitions.into_iter().map(|partition| {
-            let added = partition.added.into_iter().map(|id| {
-                let bytes = novel.remove(&id).expect("partition only contains once-assigned novel records");
-                CstAddition::from_canonical(id, bytes)
-            }).collect::<std::result::Result<_, _>>()?;
-            Ok(CstDelta {
-                file: partition.file, old_file_root: partition.old_file_root,
-                new_file_root: partition.new_file_root, added,
-            })
-        }).collect::<std::result::Result<_, &'static str>>()?;
-        let source_index = novel.into_iter().map(|(id, bytes)| SourceIndexAddition::from_canonical(id, bytes))
-            .collect::<std::result::Result<_, _>>()?;
         let project = self.project.to_str().ok_or("workspace path is not UTF-8")?;
         let binding = BaseCstProposalBinding {
             selected: BuildSourceSelection { root: base, project: project.into(), target: target.into() },
             proposed: root, attempt: attempt.generation(),
         };
+        let proposal = assemble_proposal(&binding, &previous, &proposed, novel)?;
         tx.commit()?;
-        Ok(Some((binding, BaseCstProposal {
-            version: BASE_CST_DELTA_VERSION, base, root, attempt: attempt.generation(), files, source_index,
-        })))
+        Ok(Some((binding, proposal)))
     }
 
     /// Publish one still-pending immutable base-source update via the
@@ -114,6 +100,18 @@ impl SqliteSourceState {
         let Some((binding, proposal)) = self.proposal_if_current(target, attempt)? else {
             return Ok(PendingBasePublication::StaleAttempt);
         };
+        self.publish_local_proposal(binding, proposal, publish).await
+    }
+
+    /// Consume the proposal already produced by this local observation.
+    /// It must still match the exact selected/pending SQLite pair.
+    pub(crate) async fn publish_local_proposal<F, Reply>(
+        &self, binding: BaseCstProposalBinding, proposal: BaseCstProposal, publish: F,
+    ) -> Result<PendingBasePublication>
+    where
+        F: FnOnce(BaseCstProposalBinding, BaseCstProposal) -> Reply,
+        Reply: Future<Output = Result<SourceDeltaPublication>>,
+    {
         if !self.pending_base_is_current(&binding)? { return Ok(PendingBasePublication::StaleAttempt); }
         let response = publish(binding.clone(), proposal).await?;
         self.finish_pending_base_publication(&binding, response)
@@ -279,6 +277,28 @@ fn matching_git_base(
         return Err("staged Git base selection no longer matches the installed package".into());
     }
     Ok(Some((installed, files)))
+}
+
+pub(super) fn assemble_proposal(
+    binding: &BaseCstProposalBinding, previous: &Files, proposed: &Files, mut novel: BTreeMap<NodeId, Vec<u8>>,
+) -> Result<BaseCstProposal> {
+    let partitions = partition_cst_files(previous, proposed, |id| novel.get(&id).map(Vec::as_slice))?;
+    let files = partitions.into_iter().map(|partition| {
+        let added = partition.added.into_iter().map(|id| {
+            let bytes = novel.remove(&id).expect("partition only contains once-assigned novel records");
+            CstAddition::from_canonical(id, bytes)
+        }).collect::<std::result::Result<_, _>>()?;
+        Ok(CstDelta {
+            file: partition.file, old_file_root: partition.old_file_root,
+            new_file_root: partition.new_file_root, added,
+        })
+    }).collect::<std::result::Result<_, &'static str>>()?;
+    let source_index = novel.into_iter().map(|(id, bytes)| SourceIndexAddition::from_canonical(id, bytes))
+        .collect::<std::result::Result<_, _>>()?;
+    Ok(BaseCstProposal {
+        version: BASE_CST_DELTA_VERSION, base: binding.selected.root, root: binding.proposed,
+        attempt: binding.attempt, files, source_index,
+    })
 }
 
 fn trace_and_index(

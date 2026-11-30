@@ -32,9 +32,9 @@ pub async fn stage_local_build_source(
             return Ok(None);
         }
     }
-    let staged = source.stage(target)?;
+    let mut staged = source.stage_local_proposal(target)?;
     if let Some(attempt) = staged.pending {
-        if publish_staged_source(source, store, target, &staged, attempt).await?.is_none() {
+        if publish_staged_source(source, store, target, &mut staged, attempt).await?.is_none() {
             return Ok(None);
         }
     }
@@ -45,11 +45,11 @@ pub async fn stage_local_build_source(
 
 async fn publish_staged_source(
     source: &mut SqliteSourceState, store: &Arc<SourceStore>, target: &str,
-    staged: &crate::source_state::SourceStage, attempt: crate::source_state::SourceAttempt,
+    staged: &mut crate::source_state::SourceStage, attempt: crate::source_state::SourceAttempt,
 ) -> Result<Option<wosy_daemon::SourcePublicationMode>> {
     use crate::source_state::PendingBasePublication;
     use wosy_daemon::SourcePublicationMode::{Full, Incremental, Existing};
-    if !staged.requires_complete_upload {
+    if let Some((binding, proposal)) = staged.proposal.take() {
         let one = NonZeroUsize::MIN;
         let worker = SourceStorageWorker::new(Arc::clone(store), tokio::runtime::Handle::current(), one, one, one)?;
         let limits = BaseCstAdmissionLimits {
@@ -57,7 +57,7 @@ async fn publish_staged_source(
             expanded_record_bytes: usize::MAX, cst_occurrences: usize::MAX, cst_depth: usize::MAX,
             authored_bytes: usize::MAX,
         };
-        match source.publish_pending_base(target, attempt, |binding, proposal| {
+        match source.publish_local_proposal(binding, proposal, |binding, proposal| {
             worker.publish_process_bound_base_source(binding, proposal, limits)
         }).await? {
             PendingBasePublication::Applied(receipt) => return Ok(Some(if receipt.already_present { Existing } else { Incremental })),

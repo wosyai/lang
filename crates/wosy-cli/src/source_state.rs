@@ -111,6 +111,7 @@ pub struct SourceStage {
     /// No current-grammar predecessor can anchor a sparse update. The
     /// existing full upload of `ReplaySource::Pending` must be acknowledged.
     pub requires_complete_upload: bool,
+    pub(crate) proposal: Option<(wosy_protocol::BaseCstProposalBinding, wosy_protocol::BaseCstProposal)>,
 }
 
 #[derive(Clone, Copy)]
@@ -130,6 +131,7 @@ struct Observation {
     usage_to_record: Option<ClientSourceUsage>,
     storage_reads: usize,
     requires_complete_upload: bool,
+    proposal_files: Option<(Files, Files)>,
 }
 
 impl SqliteSourceState {
@@ -244,10 +246,18 @@ impl SqliteSourceState {
     /// Neither an existing confirmed root nor an earlier pending upload can
     /// be silently replaced by a concurrent observer.
     pub fn stage(&mut self, target: &str) -> Result<SourceStage> {
+        self.stage_observation(target, false)
+    }
+
+    pub(crate) fn stage_local_proposal(&mut self, target: &str) -> Result<SourceStage> {
+        self.stage_observation(target, true)
+    }
+
+    fn stage_observation(&mut self, target: &str, make_proposal: bool) -> Result<SourceStage> {
         let before = self.selection(target)?;
         if before.pending.is_some() { return Err("an exact source upload is already pending".into()); }
         let observation = match before.selected {
-            Some(root) => self.observe_again(target, root)?,
+            Some(root) => self.observe_again(target, root, make_proposal)?,
             None => self.observe_complete(target, 0)?,
         };
         self.record(target, before, observation)
@@ -258,14 +268,14 @@ impl SqliteSourceState {
         let usage_to_record = Some(source.usage());
         Ok(Observation {
             source: source.into_prepared(), usage_to_record, storage_reads,
-            requires_complete_upload: true,
+            requires_complete_upload: true, proposal_files: None,
         })
     }
 
     fn record(&mut self, target: &str, prior: SourceSelection, observation: Observation) -> Result<SourceStage> {
         let Observation {
             source: PreparedSources { root, delta, parsed, reused }, usage_to_record, storage_reads,
-            requires_complete_upload,
+            requires_complete_upload, proposal_files,
         } = observation;
         let pending = if prior.selected != Some(root) {
             let generation = prior.generation.checked_add(1).ok_or("local source generation exhausted")?;
@@ -284,8 +294,8 @@ impl SqliteSourceState {
                 "INSERT INTO cst.nodes (digest, payload) VALUES (?1, ?2) ON CONFLICT(digest) DO NOTHING",
             )?;
             let mut equal = tx.prepare("SELECT payload = ?2 FROM cst.nodes WHERE digest = ?1")?;
-            for (id, bytes) in delta.nodes {
-                if insert_exact(&mut insert, &mut equal, id, &bytes, "stored CST bytes differ from admitted source")? {
+            for (&id, bytes) in &delta.nodes {
+                if insert_exact(&mut insert, &mut equal, id, bytes, "stored CST bytes differ from admitted source")? {
                     new_nodes += 1;
                     new_bytes += bytes.len();
                 }
@@ -305,9 +315,22 @@ impl SqliteSourceState {
             insert_exact(&mut insert, &mut equal, root, &usage_receipt(root, usage)?,
                 "stored source observation receipt differs from admitted source")?;
         }
+        let proposal = if let Some((previous, proposed)) = proposal_files {
+            let attempt = pending.ok_or("canonical local edit has no pending attempt")?;
+            let project = self.project.to_str().ok_or("workspace path is not UTF-8")?;
+            let binding = wosy_protocol::BaseCstProposalBinding {
+                selected: wosy_protocol::BuildSourceSelection {
+                    root: prior.selected.ok_or("canonical local edit has no predecessor")?,
+                    project: project.into(), target: target.into(),
+                },
+                proposed: root, attempt: attempt.generation(),
+            };
+            let proposal = delta::assemble_proposal(&binding, &previous, &proposed, delta.nodes)?;
+            Some((binding, proposal))
+        } else { None };
         tx.commit()?;
         Ok(SourceStage { root, parsed, reused, new_nodes, new_bytes, storage_reads, pending,
-            requires_complete_upload })
+            requires_complete_upload, proposal })
     }
 
     /// Bind only SQLite's acknowledged target selection to this canonical
@@ -429,7 +452,7 @@ impl SqliteSourceState {
         Ok((config, parts.files.to_vec(), parts.kind_encoding()))
     }
 
-    fn observe_again(&self, target: &str, root: NodeId) -> Result<Observation> {
+    fn observe_again(&self, target: &str, root: NodeId, make_proposal: bool) -> Result<Observation> {
         let mut read = StoredNodes::new(&self.db)?;
         let mut metadata = ClientSourceUsage { nodes: 0, encoded_bytes: 0 };
         let (config, entries, encoding) = Self::read_source_header(
@@ -451,7 +474,7 @@ impl SqliteSourceState {
         let budget = load_usage(&self.db, root)?;
         if let Some(usage) = budget { usage.admit(self.limits)?; }
         let files = read.file_index(&config, entries)?;
-        let (mut source, _) = prepare_with_files(&self.project, Some(target), Some(&files))?;
+        let (mut source, current) = prepare_with_files(&self.project, Some(target), Some(&files))?;
         // An unchanged observation only compares the selected root. An
         // attempt to use or publish canonical bytes must still visit the
         // complete hash-checked closure, regardless of this budget receipt.
@@ -463,8 +486,9 @@ impl SqliteSourceState {
             // storing a receipt rather than assuming the earlier limits.
             Some(read.closure(root, self.limits)?.1)
         } else { None };
+        let proposal_files = (make_proposal && source.root != root).then_some((files, current));
         Ok(Observation {
-            source, usage_to_record, storage_reads: read.count, requires_complete_upload: false,
+            source, usage_to_record, storage_reads: read.count, requires_complete_upload: false, proposal_files,
         })
     }
 }
