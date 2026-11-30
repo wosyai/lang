@@ -16788,31 +16788,66 @@ fn module_array_rebind_uses(initializer: &ModuleInitializationTopology, source: 
         let owner = initializer.structure.module_address_declaration(place)?;
         (&owner.source == source).then_some((owner, place))
     };
-    let raw_released_owner = |release| {
-        if !is_core(release, CoreOperationId::Free) {
-            return None;
-        }
-        let OccurrenceNode::Expression(cast) = initializer.structure.edges.get(&(
-            OccurrenceParent::Expression(release), OccurrenceEdge::CallArgument(0),
-        ))? else { return None; };
-        if !is_core(*cast, CoreOperationId::PointerCast)
-            || !initializer_call_has_raw_argument(initializer, *cast)
-            || !initializer_call_has_raw_argument(initializer, release)
+    let raw_cast_owner = |cast| {
+        if !is_core(cast, CoreOperationId::PointerCast)
+            || !initializer_call_has_raw_argument(initializer, cast)
         {
             return None;
         }
-        owner_place(*cast)
+        owner_place(cast)
+    };
+    let raw_released_owner = |release, saved: &HashMap<ByteSpan, OccurrenceOrdinal>| {
+        if !is_core(release, CoreOperationId::Free)
+            || !initializer_call_has_raw_argument(initializer, release)
+        { return None; }
+        let OccurrenceNode::Expression(argument) = initializer.structure.edges.get(&(
+            OccurrenceParent::Expression(release), OccurrenceEdge::CallArgument(0),
+        ))? else { return None; };
+        if let Some(direct) = raw_cast_owner(*argument) { return Some(direct); }
+        let InitializationName::Storage(local @ InitializationStorage::Lexical(binding)) =
+            *initializer.identities.names.get(argument)? else { return None; };
+        let cast = *saved.get(&binding.declaration_span)?;
+        let (owner, raw) = raw_cast_owner(cast)?;
+        if initializer.identities.names.iter().any(|(point, name)| point != argument
+            && *name == InitializationName::Storage(local))
+            || initializer.identities.roots.values().any(|storage| *storage == local)
+            || initializer.identities.destinations.values().any(|destination|
+                *destination == InitializationDestination::Existing(local))
+        { return None; }
+        let capture = initializer.occurrences[cast.0].span;
+        let release = initializer.occurrences[release.0].span;
+        if initializer.structure.module_array_uses.get(owner).is_some_and(|uses|
+            uses.iter().any(|(point, role)| {
+                let use_span = initializer.occurrences[point.0].span;
+                *role != ModuleStorageRole::Project && capture.end <= use_span.start && use_span.end <= release.start
+            }))
+        {
+            return None;
+        }
+        Some((owner, raw))
     };
     let mut accepted = HashSet::new();
     for block in &initializer.structure.blocks {
         let mut released = HashMap::new();
-        let mut previous = None;
+        let mut saved = HashMap::new();
+        let mut previous_raw = None;
         for item in &block.items {
             let BlockItemKind::Evaluation { expression } = &item.kind else {
-                previous = None;
+                if let BlockItemKind::Binding(binding) = &item.kind {
+                    if let ([receiver], BindingInitialization::Outputs(outputs)) =
+                        (binding.receivers(), &binding.initialization)
+                    {
+                        if matches!(receiver.ty, ScalarType::RawPointer(_))
+                            && outputs.secondary.is_empty() && raw_cast_owner(outputs.primary).is_some()
+                        {
+                            saved.insert(receiver.span, outputs.primary);
+                        }
+                    }
+                }
+                previous_raw = None;
                 continue;
             };
-            let prior = previous.replace(*expression);
+            let prior = std::mem::replace(&mut previous_raw, raw_released_owner(*expression, &saved));
             let Some((owner, place)) = owner_place(*expression) else { continue; };
             if is_core(*expression, CoreOperationId::Free)
                 && initializer.checked_call_signatures.get(expression).is_some_and(|signature|
@@ -16820,7 +16855,7 @@ fn module_array_rebind_uses(initializer: &ModuleInitializationTopology, source: 
             {
                 released.insert(owner, (place, None));
             } else if is_core(*expression, CoreOperationId::Invalidate) {
-                if let Some((raw_owner, raw)) = prior.and_then(raw_released_owner) {
+                if let Some((raw_owner, raw)) = prior {
                     if raw_owner == owner {
                         released.insert(owner, (place, Some(raw)));
                     }
