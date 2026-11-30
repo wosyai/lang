@@ -4523,6 +4523,32 @@ impl<'a> ReferenceFlowBuilder<'a> {
         if let Some(candidate) = candidate { self.proof_points.indexed_carrier_installs.insert(install, candidate); }
     }
 
+    fn record_indexed_root_replacement(
+        &mut self, point: CfgPointId, destination_place: OccurrenceOrdinal, rhs: CfgPointId,
+        source_value: OccurrenceOrdinal,
+    ) {
+        if !self.capture_call_points || !self.capture_projected_owners { return; }
+        let CfgPointKind::Assign { target, rhs_point, .. } = &self.cfg.points[point.0].kind else { return; };
+        let CfgPointKind::Read { binding: source } = &self.cfg.points[rhs.0].kind else { return; };
+        let [transfer] = self.cfg.points[rhs.0].successors.as_slice() else { return; };
+        let CfgPointKind::Move { owner, place, ty } = &self.cfg.points[transfer.0].kind else { return; };
+        let Some(destination_type @ ScalarType::RuntimeArray { element, .. }) = self.binding_types.get(&target.binding)
+            else { return; };
+        if source == &target.binding || *rhs_point != rhs || owner != source
+            || place.binding != *source || !place.projections.is_empty() || !target.projections.is_empty()
+            || !matches!(element.as_ref(), ScalarType::Struct(_))
+            || !aggregate::same_runtime_array_type(ty, destination_type)
+            || self.proof_points.evaluations.get(&source_value) != Some(&rhs)
+        {
+            return;
+        }
+        self.proof_points.indexed_root_replacements.insert(point, super::control::IndexedRootReplacement {
+            destination: target.binding.clone(), destination_place, source: source.clone(),
+            source_value, transfer: *transfer,
+            element: element.as_ref().clone(),
+        });
+    }
+
     fn record_indexed_owner_install(&mut self, point: CfgPointId, destination: OccurrenceOrdinal, rhs: CfgPointId, written: OccurrenceOrdinal) {
         if !self.capture_call_points || !self.capture_projected_owners { return; }
         let installed = (|| {
@@ -8151,6 +8177,14 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 FrozenInstall { rhs: rhs_point, install: self.cursor.expect("assignment install point") }
             };
             let FrozenInstall { rhs: rhs_point, install } = emitted;
+            if capture.is_none() && assignment.targets.len() == 1 && assignment.values.len() == 1
+                && position == 0 && block.terminated_items.get(item_index) == Some(&true)
+                && matches!(target.place, ScalarPlace::Name { .. })
+            {
+                if let Some(value) = primary_array_producer {
+                    self.record_indexed_root_replacement(install, slot.destination, rhs_point, value);
+                }
+            }
             if capture.is_none() && assignment.targets.len() == 1 && assignment.values.len() == 1
                 && position == 0 && block.terminated_items.get(item_index) == Some(&true)
                 && matches!(target.place, ScalarPlace::Field { .. })

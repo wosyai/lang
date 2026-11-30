@@ -92,6 +92,7 @@ pub(crate) struct CallablePointFacts {
     pub(super) indexed_owner_installs: HashMap<super::CfgPointId, IndexedOwnerInstall>,
     pub(super) indexed_populated_roots: HashSet<super::ReferenceBindingId>,
     pub(super) indexed_owner_moves: BTreeMap<super::ReferenceBindingId, IndexedOwnerMove>,
+    pub(super) indexed_root_replacements: BTreeMap<super::CfgPointId, IndexedRootReplacement>,
     pub(super) indexed_carrier_roots: BTreeMap<(super::ReferenceBindingId, ScalarStructFieldId), super::ReferenceBindingId>,
     // Assignment candidates from typed moves, not a claim that every
     // predecessor holds this root. The closed flow checks each nomination.
@@ -354,6 +355,16 @@ pub(super) struct IndexedOwnerMove {
     pub(super) value: super::CfgPointId,
     pub(super) moved: super::CfgPointId,
     pub(super) rhs: OccurrenceOrdinal,
+    pub(super) element: ScalarType,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct IndexedRootReplacement {
+    pub(super) destination: super::ReferenceBindingId,
+    pub(super) destination_place: OccurrenceOrdinal,
+    pub(super) source: super::ReferenceBindingId,
+    pub(super) source_value: OccurrenceOrdinal,
+    pub(super) transfer: super::CfgPointId,
     pub(super) element: ScalarType,
 }
 

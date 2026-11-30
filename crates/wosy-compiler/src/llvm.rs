@@ -3087,7 +3087,8 @@ fn store_runtime_allocation<'ctx, 'module>(
     let private_callable = construction == RuntimeArrayConstructionKind::GeneratedCallable;
     let generated = private_callable || construction == RuntimeArrayConstructionKind::Generated;
     let declaration = (receiver.name_span.start, receiver.name_span.end);
-    let mutable = state.mutable_runtime_allocations.contains(&declaration);
+    let mutable = state.mutable_runtime_allocations.contains(&declaration)
+        && !projected_owner::replacement_tracks_root(state, receiver.name_span);
     if widened && mutable {
         return Err("widened array backing must remain in its original local binding".into());
     }
@@ -5916,6 +5917,9 @@ fn emit_project_assignment<'ctx, 'module>(
         return Ok(value);
     }
     if projected_owner::install_indexed_owner(context, state, assignment, ProjectCallScope { module, modules })? {
+        return Ok(EmitValue::Unit);
+    }
+    if projected_owner::replace_indexed_root(context, state, assignment)? {
         return Ok(EmitValue::Unit);
     }
     if let Some((element, field_source)) = projected_owner::replacement_element(state, assignment)? {

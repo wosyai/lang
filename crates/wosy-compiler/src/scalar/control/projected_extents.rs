@@ -28,6 +28,7 @@ pub(in crate::scalar) enum ProjectedOwnerTransition<'a> {
         owner: &'a ReferenceBindingId, source: &'a ReferenceBindingId,
         element: &'a ScalarType, transfer: CfgPointId, rhs: OccurrenceOrdinal,
     },
+    RootReplacement { receipt: &'a super::IndexedRootReplacement, rhs: CfgPointId },
     FieldFromLiteral {
         owner: &'a ReferenceBindingId, field: &'a ScalarStructFieldId,
         rhs: OccurrenceOrdinal, source: &'a ReferenceBindingId, transfer: CfgPointId,
@@ -75,6 +76,15 @@ pub(crate) struct EmittableProjectedReplacement {
     pub(crate) retire_previous: bool,
     pub(crate) indexed_retirement: Option<(ReferenceBindingId, BTreeMap<(IndexedOwnerRow, ScalarStructFieldId), IndexedChildPresence>)>,
 
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct EmittableRootReplacement {
+    pub(crate) owner: ReferenceBindingId,
+    pub(crate) source: ReferenceBindingId,
+    pub(crate) rhs: usize,
+    pub(crate) element: ScalarType,
+    pub(crate) retired: BTreeMap<(IndexedOwnerRow, ScalarStructFieldId), IndexedChildPresence>,
 }
 
 #[derive(Clone, Debug)]
@@ -294,6 +304,7 @@ pub(crate) struct ClosedProjectedOwner {
     pub(crate) optional_subtrees: HashMap<usize, BTreeMap<IndexedChildKey, ReferenceBindingId>>,
     pub(crate) indexed_carrier_roots: BTreeMap<(ReferenceBindingId, ScalarStructFieldId), ReferenceBindingId>,
     pub(crate) replacements: HashMap<usize, EmittableProjectedReplacement>,
+    pub(crate) root_replacements: HashMap<usize, EmittableRootReplacement>,
     pub(crate) accesses: HashMap<usize, EmittableProjectedAccess>,
     pub(crate) borrows: HashMap<usize, EmittableProjectedBorrow>,
     pub(crate) elements: BTreeMap<ScalarStructFieldId, ScalarType>,
@@ -2419,6 +2430,10 @@ impl<'a> ProjectedExtents<'a> {
         for (destination, receipt) in &self.facts.indexed_owner_moves {
             successor.entry(&receipt.source).and_modify(|entry| *entry = None).or_insert(Some(destination));
         }
+        for receipt in self.facts.indexed_root_replacements.values() {
+            successor.entry(&receipt.source).and_modify(|entry| *entry = None)
+                .or_insert(Some(&receipt.destination));
+        }
         for (&point, receipt) in &self.facts.indexed_owner_installs {
             if receipt.carrier.as_ref().is_some_and(|(_, field)| !lanes.contains_key(field))
                 || !neutral.insert(point) || !assign.insert(point) || !transfers.insert(receipt.transfer)
@@ -2726,6 +2741,7 @@ impl<'a> ProjectedExtents<'a> {
                 }
                 T::FieldFromLiteral { source, transfer, .. }
                 | T::FieldReplacement { source, transfer, source_field: None, .. } => (*source, *transfer),
+                T::RootReplacement { receipt, .. } => (&receipt.source, receipt.transfer),
                 T::FieldReplacement { source, transfer, field, source_field: Some(source_field), .. } => {
                     let K::Move { owner, place, ty: ScalarType::RuntimeArray { element, .. }, .. } =
                         &self.cfg.points.get(transfer.0)?.kind else { return None; };
@@ -2791,7 +2807,7 @@ impl<'a> ProjectedExtents<'a> {
                             field: (*field).clone(), source: (*source).clone(), rhs: rhs.0,
                         })
                     }
-                    T::FieldReplacement { .. } => return None,
+                    T::FieldReplacement { .. } | T::RootReplacement { .. } => return None,
                 };
                 if events.first().is_some_and(|prior: &EmittableProjectedBindingEvent| prior.owner != *owner
                     || std::mem::discriminant(&prior.kind) != std::mem::discriminant(&kind))
@@ -2803,8 +2819,21 @@ impl<'a> ProjectedExtents<'a> {
             if !installs.insert(bind) { return None; }
         }
         let mut planned_assign_events = 0;
+        let mut root_replacements = HashMap::new();
         for (&point, transitions) in &transitions {
             for transition in transitions {
+                if let T::RootReplacement { receipt, .. } = transition {
+                    let (root, retired) = carrier_flow.replacement.remove(&point)?;
+                    if root != receipt.destination || !assign.insert(point) || !transfers.insert(receipt.transfer)
+                        || root_replacements.insert(receipt.destination_place.0, EmittableRootReplacement {
+                            owner: receipt.destination.clone(), source: receipt.source.clone(),
+                            rhs: receipt.source_value.0, element: receipt.element.clone(), retired,
+                        }).is_some()
+                    { return None; }
+                    owners.insert(&receipt.destination);
+                    planned_assign_events += 1;
+                    continue;
+                }
                 let T::FieldReplacement { owner, field, destination, source, source_field, source_occurrence, transfer, .. } = transition else { continue; };
                 if !assign.insert(point) || !transfers.insert(*transfer)
                     || (source_field.is_some() && !exact_detaches.insert(*transfer))
@@ -2888,7 +2917,7 @@ impl<'a> ProjectedExtents<'a> {
             indexed_carrier_roots: carrier_flow.terminal, indexed_releases, indexed_root_releases,
             indexed_root_release_points: root_release_at.into_keys().collect(), conditional_root_releases, conditional_children, branch_children, initially_absent_children, absent_child_joins,
             indexed_release_points: index_release_at.into_keys().collect(), indexed_borrows: indexed_loans.borrows,
-            indexed_accesses: indexed_loans.reads, replacements, accesses, borrows,
+            indexed_accesses: indexed_loans.reads, replacements, root_replacements, accesses, borrows,
             elements: lanes.clone(), releases, returning, returning_tree, inline_tree_abi: None, forwarded_tree: None, forwarded_checked: BTreeSet::new(), forwarded_other_checked: BTreeSet::new(), checked_indexed_alternatives, received_trees: BTreeMap::new(), formal_trees: BTreeMap::new(), tree_handoffs: BTreeMap::new(), tree_handoff_inputs: BTreeSet::new(), conditional_handoff_inputs: BTreeMap::new(), received_block_releases: BTreeMap::new(), indexed_branch_releases, recover_standard_origin, indexed_plain_releases, detached_releases, vacant_releases })
     }
 
@@ -3019,6 +3048,8 @@ impl<'a> ProjectedExtents<'a> {
                 T::Construction { .. } | T::Standard { .. } => continue,
                 T::IndexedMove { source, transfer, .. } =>
                     ((*source, None), None, *transfer, Vacancy::IndexedMove),
+                T::RootReplacement { receipt, .. } =>
+                    ((&receipt.source, None), None, receipt.transfer, Vacancy::IndexedMove),
                 T::FieldFromLiteral { owner, field, source, transfer, .. } => {
                     let carried = self.facts.indexed_carrier_roots.get(&((*owner).clone(), (*field).clone()));
                     if carried.is_some_and(|root| root != self.indexed_root(source)) { return None; }
@@ -3208,6 +3239,36 @@ impl<'a> ProjectedExtents<'a> {
                         // owner after another complete array move.
                         for detached in live.vacant.values_mut() {
                             if *detached == Some(*source) { *detached = Some(*owner); }
+                        }
+                    }
+                    T::RootReplacement { receipt, .. } => {
+                        let owner = &receipt.destination;
+                        let source = &receipt.source;
+                        if !live.pending.remove(&(receipt.transfer, None))
+                            || !live.owners.contains(&(owner, None))
+                            || live.loans.contains_key(&(owner, None))
+                            || live.aliases.contains_key(owner) || live.aliases.contains_key(source)
+                            || self.indexed_root(owner) != owner || self.indexed_root(source) != source
+                            || live.indexed_loans.iter().any(|issue|
+                                root_of(&live.aliases, &indexed_loans.borrows[&indexed_loans.issuances[issue]].owner) == owner)
+                        { return None; }
+                        let mut prior = drain(owner, &mut live.children, &mut live.nested, &mut live.nested_owners)?.into_iter();
+                        let (_, old_children) = prior.next()?;
+                        if prior.any(|(_, rows)| rows.values().any(|items|
+                            items.values().any(|presence| *presence != IndexedChildPresence::Live)))
+                        { return None; }
+                        let mut retired = BTreeMap::new();
+                        for (field, rows) in old_children {
+                            for (row, presence) in rows { retired.insert((row.clone(), field.clone()), presence); }
+                        }
+                        let incoming = live.children.remove(source)?;
+                        // The lexical destination keeps its lookup key. The
+                        // incoming child obligations belong to the new backing.
+                        if live.children.insert(owner, incoming).is_some()
+                            || carrier_flow.replacement.insert(point.id, (owner.clone(), retired)).is_some()
+                        { return None; }
+                        if let Some(children) = live.nested.remove(source) {
+                            if live.nested.insert(owner, children).is_some() { return None; }
                         }
                     }
                     T::FieldFromLiteral { owner, field, source, transfer, .. } => {
@@ -3825,7 +3886,8 @@ impl<'a> ProjectedExtents<'a> {
             // A replacement owns both the new value and the obligation to
             // retire the exact old field. No later read of the first backing
             // is needed to discover its origin.
-            if let ProjectedOwnerTransition::FieldReplacement { rhs, .. } = transition {
+            if let ProjectedOwnerTransition::FieldReplacement { rhs, .. }
+                | ProjectedOwnerTransition::RootReplacement { rhs, .. } = transition {
                 pending.push(Probe::Before(rhs, owner, fields));
             }
             let identity = match &transition {
@@ -3905,6 +3967,15 @@ impl<'a> ProjectedExtents<'a> {
             }
             K::Assign { target, rhs_point, .. } if &target.binding == owner => {
                 if below(target, fields)?.is_none() { return Some(None); }
+                if fields.is_empty() && target.projections.is_empty() {
+                    let receipt = self.facts.indexed_root_replacements.get(&point)?;
+                    let (destination, rhs) = self.installed.get(&point).copied().flatten()?;
+                    if &receipt.destination != owner || destination != receipt.destination_place || rhs != *rhs_point
+                        || self.facts.evaluations.get(&receipt.source_value) != Some(&rhs)
+                        || point_of_exact_move(self.cfg, rhs) != Some(receipt.transfer)
+                    { return None; }
+                    return Some(Some(Transition::RootReplacement { receipt, rhs }));
+                }
                 let &[ReferencePlaceProjection::Field(super::super::ScalarFieldReference::Resolved(ref field))] =
                     target.projections.as_slice() else { return None; };
                 let (source, source_field) = match &self.cfg.points.get(rhs_point.0)?.kind {

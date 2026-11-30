@@ -1721,3 +1721,99 @@ exit = 1
 stdout = "expected/empty"
 stderr = "expected/empty"
 exact = true
+
+[[assert]]
+source = "project/src/owning_array_replace_direct.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/owning_array_replace_direct.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/owning_array_replace_direct_repeat.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/owning_array_replace_direct_repeat.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/owning_array_replace_direct_moved.w"
+command = ["wosy", "build", "host"]
+exit = 1
+stderr_contains = ["B0003", "checked runtime array indexing requires the extent of the dereferenced backing"]
+
+[[assert]]
+source = "project/src/owning_array_replace_direct_moved.w"
+command = ["wosy", "build", "wasi"]
+exit = 1
+stderr_contains = ["B0003", "checked runtime array indexing requires the extent of the dereferenced backing"]
+
+[[assert]]
+source = "project/src/owning_array_replace_direct_live_loan.w"
+command = ["wosy", "build", "host"]
+exit = 1
+stderr_contains = ["B0003", "checked runtime array indexing requires the extent of the dereferenced backing"]
+
+[[assert]]
+source = "project/src/owning_array_replace_direct_live_loan.w"
+command = ["wosy", "build", "wasi"]
+exit = 1
+stderr_contains = ["B0003", "checked runtime array indexing requires the extent of the dereferenced backing"]
+
+[[assert]]
+source = "project/src/owning_array_replace_direct_bound.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/owning_array_replace_direct_bound.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true

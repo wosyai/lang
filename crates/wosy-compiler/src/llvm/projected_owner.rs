@@ -251,6 +251,7 @@ pub(super) struct ProjectedOwnerEmitter<'ctx> {
     indexed_borrows: BTreeSet<usize>,
     indexed_installs: BTreeSet<usize>,
     replacements: BTreeSet<usize>,
+    root_replacements: BTreeSet<usize>,
     accesses: BTreeSet<usize>,
     borrows: BTreeSet<usize>,
     indexed_return_base: Option<PointerValue<'ctx>>,
@@ -273,7 +274,7 @@ impl<'ctx> ProjectedOwnerEmitter<'ctx> {
         }).collect();
         Self { plan, branch_child_slots: BTreeMap::new(), live_roots: BTreeMap::new(), literal_members, generated: BTreeMap::new(), children: BTreeMap::new(), vacant: BTreeSet::new(), fields: BTreeMap::new(), bindings: BTreeSet::new(),
             indexed_releases: BTreeSet::new(), indexed_root_releases: BTreeSet::new(), indexed_accesses: BTreeSet::new(), indexed_borrows: BTreeSet::new(), indexed_installs: BTreeSet::new(), replacements: BTreeSet::new(), accesses: BTreeSet::new(), borrows: BTreeSet::new(), indexed_return_base: None, indexed_return_arms: BTreeSet::new(), indexed_null_arms: BTreeSet::new(),
-            pending_trees: BTreeMap::new(), received_trees: BTreeSet::new(), tree_formals: BTreeSet::new(),
+            root_replacements: BTreeSet::new(), pending_trees: BTreeMap::new(), received_trees: BTreeSet::new(), tree_formals: BTreeSet::new(),
             handoff_sidecars: BTreeMap::new(), handed_off_trees: BTreeSet::new(), released: false, returned: false }
     }
 
@@ -296,6 +297,7 @@ impl<'ctx> ProjectedOwnerEmitter<'ctx> {
             || self.indexed_accesses.len() != self.plan.indexed_accesses.len()
             || self.indexed_borrows.len() != self.plan.indexed_borrows.len()
             || self.replacements.len() != self.plan.replacements.len()
+            || self.root_replacements.len() != self.plan.root_replacements.len()
             || self.accesses.len() != self.plan.accesses.len() || self.borrows.len() != self.plan.borrows.len()
         {
             return Err("incomplete closed projected owner lowering".into());
@@ -440,6 +442,12 @@ pub(super) fn standard_construction(
         return Err("ordinary projected allocation differs from its prepared count".into());
     }
     Ok(Some(recover))
+}
+
+pub(super) fn replacement_tracks_root(state: &EmitState<'_, '_>, declaration: wosy_syntax::ByteSpan) -> bool {
+    state.projected_owner.as_ref().is_some_and(|frame| {
+        frame.plan.root_replacements.values().any(|replacement| replacement.owner.declaration_span == declaration)
+    })
 }
 
 fn authentic_standard_construction(
@@ -834,6 +842,50 @@ pub(super) fn replace<'ctx>(
         release_pair(context, state, old)?;
     }
     slot.publish(context, state, next)?;
+    state.projected_owner = Some(frame);
+    Ok(true)
+}
+
+pub(super) fn replace_indexed_root<'ctx>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, '_>, assignment: &crate::scalar::ScalarAssignment,
+) -> Result<bool, String> {
+    let (Some(nodes), Some(frame)) = (state.body_call_nodes, state.projected_owner.as_ref())
+        else { return Ok(false); };
+    let ([target], [rhs]) = (assignment.targets.as_slice(), assignment.values.as_slice())
+        else { return Ok(false); };
+    let Some(ordinal) = nodes.place_ordinal(&target.place) else { return Ok(false); };
+    let Some(replacement) = frame.plan.root_replacements.get(&ordinal).cloned() else { return Ok(false); };
+    if nodes.expression_ordinal(rhs) != Some(replacement.rhs)
+        || nodes.lexical_expression_binding(rhs) != Some(&replacement.source)
+        || !matches!(nodes.direct_destination(&target.place),
+            Some(crate::scalar::control::DirectDestinationIdentity::Existing(owner)) if owner == &replacement.owner)
+    { return Err("indexed root replacement differs from its prepared assignment".into()); }
+    let crate::ScalarPlace::Name { name, .. } = &target.place
+        else { return Err("indexed root replacement lost its lexical destination".into()); };
+    let (_, ty) = state.storage.get(name).cloned()
+        .ok_or("indexed root replacement lost its typed storage")?;
+    let mut frame = state.projected_owner.take().expect("prepared indexed root replacement");
+    if !frame.root_replacements.insert(ordinal)
+        || frame.live_roots.contains_key(&replacement.owner) || frame.live_roots.contains_key(&replacement.source)
+    { return Err("indexed root replacement lost its exclusive root transition".into()); }
+    let next = take_generated(state, &mut frame, &replacement.source, &replacement.element)?;
+    let old = take_generated(state, &mut frame, &replacement.owner, &replacement.element)?;
+    let children = frame.children.remove(&replacement.owner).ok_or("indexed root replacement lost its previous children")?;
+    if replacement.retired.iter().any(|(key, presence)| *presence != IndexedChildPresence::Released
+        && !children.contains_key(key))
+    { return Err("indexed root replacement lost a live child".into()); }
+    for (key, child) in children {
+        let presence = replacement.retired.get(&key).ok_or("indexed root replacement found an unplanned child")?;
+        retire_indexed_child_tree(context, state, &mut frame.children, &frame.plan, child, *presence, false, None)?;
+    }
+    release_pair(context, state, old)?;
+    let incoming = frame.children.remove(&replacement.source).ok_or("indexed root replacement lost its incoming children")?;
+    if frame.children.insert(replacement.owner.clone(), incoming).is_some() {
+        return Err("indexed root replacement would overwrite a live child inventory".into());
+    }
+    state.storage.insert(name.clone(), (next.backing, ty));
+    install_runtime_array_binding_owner(state, name, true, true, None);
+    frame.generated.insert(replacement.owner, NamedPair { name: name.clone(), pair: next });
     state.projected_owner = Some(frame);
     Ok(true)
 }
