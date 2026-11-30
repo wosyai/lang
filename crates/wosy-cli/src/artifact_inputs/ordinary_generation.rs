@@ -126,15 +126,24 @@ impl OrdinaryCompilerCut {
     }
 
     pub fn retained(
-        self, prior: &wosy_project::SelectedArtifactGeneration,
+        &self, prior: &wosy_project::SelectedArtifactGeneration,
     ) -> std::io::Result<Option<VerifiedCompilerPartition>> {
-        if !self.compiler_runtime_matches() { return Ok(None); }
+        if prior.manifest().comptime.is_some() || !self.compiler_runtime_matches() { return Ok(None); }
         let Some(bytes) = prior.retained_compiler_partition(&self.key)? else { return Ok(None); };
         if !self.compiler_runtime_matches() { return Ok(None); }
         let digest = prior.manifest().identity.llvm_input_identity.clone();
-        let mut verified = VerifiedCompilerPartition::issued(self.source, &self.profile, digest, Some(self.key));
+        let mut verified = VerifiedCompilerPartition::issued(self.source.clone(), &self.profile, digest, Some(self.key));
         verified.retained = Some(bytes);
         Ok(Some(verified))
+    }
+
+    pub fn retained_history(
+        &self, store: &Path,
+    ) -> std::io::Result<Option<(VerifiedCompilerPartition, wosy_project::SelectedArtifactGeneration)>> {
+        let Some(prior) = wosy_project::SelectedArtifactGeneration::open_compiler_history(store, &self.key)? else {
+            return Ok(None);
+        };
+        Ok(self.retained(&prior)?.map(|verified| (verified, prior)))
     }
 
     fn for_comparison(&self, source: &AcknowledgedSourceGeneration, profile: &str) -> Option<blake3::Hash> {

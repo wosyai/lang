@@ -1359,7 +1359,8 @@ fn ordinary_retained_ir_tracks_actual_compiler_runtime_without_skipping_opaque_b
 
     let scratch = project();
     let root = &scratch.0;
-    fs::write(root.join("main.w"), "%%start\nu32() unused = fn { 7 };\n%%end\n").unwrap();
+    let authored = "%%start\nu32() unused = fn { 7 };\n%%end\n";
+    fs::write(root.join("main.w"), authored).unwrap();
     fs::write(root.join("wosy.toml"), MANIFEST
         .replace(r#""fixture-must-not-build""#, r#""python3", "native_fixture.py", "build""#)
         .replace(r#""fixture-must-not-run""#, r#""python3", "native_fixture.py", "run""#)).unwrap();
@@ -1400,7 +1401,16 @@ else:
     assert!(now_warm.contains("reused compiler LLVM"), "{now_warm}");
     execute("run", true);
     let reverted = execute("build", false);
-    assert!(reverted.contains("incremental compiler LLVM compared"), "{reverted}");
-    assert!(!reverted.contains("reused compiler LLVM"), "{reverted}");
-    assert_eq!(fs::read_to_string(root.join("ordinary-builder-order")).unwrap(), "builder executed\n".repeat(5));
+    assert!(reverted.contains("reused compiler LLVM"), "{reverted}");
+    assert!(!reverted.contains("incremental compiler LLVM compared"), "{reverted}");
+    fs::write(root.join("main.w"), authored.replace("7", "9")).unwrap();
+    let edit = execute("build", false);
+    assert!(edit.contains("incremental compiler LLVM compared"), "{edit}");
+    assert!(!edit.contains("reused compiler LLVM"), "{edit}");
+    fs::write(root.join("main.w"), authored).unwrap();
+    let source_rollback = execute("build", false);
+    assert!(source_rollback.contains("reused compiler LLVM"), "{source_rollback}");
+    assert!(!source_rollback.contains("incremental compiler LLVM compared"), "{source_rollback}");
+    execute("run", false);
+    assert_eq!(fs::read_to_string(root.join("ordinary-builder-order")).unwrap(), "builder executed\n".repeat(7));
 }

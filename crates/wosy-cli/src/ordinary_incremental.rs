@@ -79,21 +79,39 @@ pub(super) fn try_retained_partition(
     config: &ProjectConfiguration, config_identity: &str, artifact: &ArtifactConfig,
     artifact_profile: &ArtifactProfile,
 ) -> Result<bool, String> {
-    let candidate = (|| -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
-        let Some(previous) = select_for_run(&paths.output.join("artifact-manifest.json"))? else { return Ok(None); };
-        let manifest = previous.manifest();
-        if manifest.comptime.is_some() { return Ok(None); }
-        let configuration_changed = manifest.identity.configuration_identity != config_identity;
-        let Some(mut selected) = selected_source(root, target, profile, None, configuration_changed)? else { return Ok(None); };
-        let Some(cut) = selected.cut.take() else { return Ok(None); };
-        let Some(certified) = cut.retained(&previous)? else { return Ok(None); };
+    let manifest_path = paths.output.join("artifact-manifest.json");
+    let Ok(Some(previous)) = select_for_run(&manifest_path) else { return Ok(false); };
+    let previous_manifest = previous.manifest();
+    if previous_manifest.comptime.is_some() { return Ok(false); }
+    let configuration_changed = previous_manifest.identity.configuration_identity != config_identity;
+    let mut attempted = None;
+    for refresh in [false, true] {
+        if !refresh && configuration_changed { continue; }
+        let Ok(Some(mut selected)) = selected_source(root, target, profile, None, refresh) else { continue; };
+        let Some(cut) = selected.cut.take() else { continue; };
+        let current = (selected.acknowledged.selection().root, selected.acknowledged.generation());
+        if attempted == Some(current) { break; }
+        attempted = Some(current);
+        let historical;
+        let (certified, manifest) = match cut.retained(&previous).ok().flatten() {
+            Some(certified) => (certified, previous_manifest),
+            None => {
+                let Ok(Some((certified, prior))) = cut.retained_history(&sibling_store(&paths.output)) else { continue; };
+                historical = prior;
+                (certified, historical.manifest())
+            }
+        };
         selected.verified = Some(certified);
         let pending = pending_builder_inputs(config, config_identity.into(), target, profile, artifact,
             artifact_profile, manifest.source_observations.clone(), manifest.identity.llvm_input_identity.clone(), &paths.output)?;
-        Ok(Some((pending, selected)))
-    })();
-    let Ok(Some((pending, selected))) = candidate else { return Ok(false); };
-    publish_generation(root, target, profile, paths, pending, None, Some(selected), true, None)
+        if publish_generation(root, target, profile, paths, pending, None, Some(selected), true, None)? {
+            return Ok(true);
+        }
+        // A live source edit can make the still-acknowledged cut stale.
+        // Re-observe the workspace before considering a historical cut;
+        // history never supplies source authority or a runnable binary.
+    }
+    Ok(false)
 }
 
 pub(super) fn try_selected_comptime(
