@@ -29,7 +29,7 @@ jobs:
           source="$GITHUB_WORKSPACE/exact-source"
           printf '%s  %s\n' \
             'acc2af4336c00525e2d6002d81c67ea41d497cd81871c96b7ada633c3d57af72' "$sealed/source.patch" \
-            'a46fee4f3c480e7b3d06002b2464bc9f40b54f0502074a5fdfc630a30bee1f77' "$sealed/verify-installed.sh" |
+            '7a08396d3b074bb735408c47d4a3d22e4f0011f194705399bbf69d2432fde4e7' "$sealed/verify-installed.sh" |
             shasum -a 256 -c -
           cd "$source"
           test "$(git rev-parse HEAD)" = 7dc91bd4cd637c8a3798239d9e2481ccf47d56a4

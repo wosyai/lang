@@ -77,12 +77,19 @@ mkdir "$temp/default_project"
     "$wosy" init
     "$wosy" build
     "$wosy" run
-    cat wosy.toml src/main.w | shasum -a 256 > "$temp/default.before"
-    if "$wosy" dep add ./never_contacted --path . > "$temp/default.refusal" 2>&1; then exit 33; fi
-    grep -Fq 'Git dependency sync and loading are currently supported only on Linux' "$temp/default.refusal"
-    cat wosy.toml src/main.w | shasum -a 256 > "$temp/default.after"
-    cmp "$temp/default.before" "$temp/default.after"
-    test ! -e wosy.lock && test ! -e deps
+    printf 'installed default init/build/run PASS\n'
+    shasum -a 256 wosy.toml wosy.lock wosy.meta.json src/main.w > "$temp/default.before"
+    if "$wosy" dep add ./never_contacted --path . > "$temp/default.refusal" 2>&1; then
+        cat "$temp/default.refusal"
+        exit 33
+    fi
+    if ! grep -Fq 'Git dependency sync and loading are currently supported only on Linux' "$temp/default.refusal"; then
+        cat "$temp/default.refusal"
+        exit 35
+    fi
+    shasum -a 256 wosy.toml wosy.lock wosy.meta.json src/main.w > "$temp/default.after"
+    diff -u "$temp/default.before" "$temp/default.after"
+    test ! -e deps
 )
 printf 'installed default init/build/run and existing Git refusal PASS\n'
 
