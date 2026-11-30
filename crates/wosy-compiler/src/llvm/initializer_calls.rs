@@ -240,14 +240,32 @@ impl<'ctx, 'module> EmitState<'ctx, 'module> {
             })
     }
 
-    pub(super) fn forget_module_unit_owner(&mut self, owner: &str) {
+    pub(super) fn forget_module_callable_owner(&mut self, owner: &str) {
         let Some(nodes) = self.initializer_nodes else { return; };
-        for (alias, targets) in &mut self.module_unit_selections {
+        for (alias, targets) in &mut self.module_callable_selections {
             if &alias.source != nodes.source() { continue; }
             for available in targets.values_mut() {
                 available.remove(owner);
             }
         }
+    }
+
+    pub(super) fn require_selected_module_owners(
+        &self,
+        alias: &SourceSpan,
+        arguments: &[ScalarExpression],
+    ) -> Result<(), String> {
+        let targets = self.module_callable_selections.get(alias)
+            .ok_or("module callable alias lacks available selected targets")?;
+        for (target, available) in targets {
+            if !self.initializer_nodes.is_some_and(|nodes| nodes.source() == &target.source)
+                && self.symbols().module_replacement_owners.contains_key(target)
+            {
+                return Err("qualified module callable effect requires its declaring module ownership state".into());
+            }
+            self.require_module_replacement_owners_with(target, arguments, Some(available))?;
+        }
+        Ok(())
     }
 
     pub(super) fn module_array_constructor_symbol(&self, declaration: &SourceSpan) -> Result<&'module str, String> {
