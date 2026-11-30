@@ -6940,7 +6940,7 @@ fn emits_project_binding_store_and_function_load() {
         .to_text();
     let main = text.split("define i32 @main").nth(1).expect("main");
     let read = text
-        .split("define i32 @wosy_fn__7061636b616765__7372632f6d61696e2e77__7231__72656164")
+        .split("define i32 @wosy_fn__7061636b616765__7372632f6d61696e2e77__72656164")
         .nth(1)
         .expect("read");
     assert!(main.contains("store i32 41"));
@@ -7294,7 +7294,7 @@ fn emits_ordered_top_level_assignment_and_global_function_load() {
                 .find("store i32 1")
                 .expect("project assignment store")
     );
-    assert!(project_text.contains("load i32, ptr @wosy_fn__7061636b616765__7372632f6d61696e2e77__7231__676c6f62616c5f76616c7565"));
+    assert!(project_text.contains("load i32, ptr @wosy_global__7061636b616765__7372632f6d61696e2e77__76616c7565"));
 }
 
 #[test]
@@ -7345,6 +7345,88 @@ fn encodes_colliding_source_paths_as_distinct_verified_symbols() {
     assert_ne!(first_name, second_name);
     assert!(text.contains(&format!("define i32 @{first_name}")));
     assert!(text.contains(&format!("define i32 @{second_name}")));
+}
+
+#[test]
+fn project_llvm_symbols_use_semantic_coordinates_across_comment_edits() {
+    let run = |root_version: &str, child_version: &str, root_note: &str, child_note: &str, value: i32| {
+        let main = SourceIdentity::new("working copy".into(), "app".into(), "src/main.w".into(), root_version.into());
+        let left = SourceIdentity::new("working copy".into(), "left".into(), "src/library.w".into(), child_version.into());
+        let right = SourceIdentity::new("working copy".into(), "right".into(), "src/library.w".into(), "right-1".into());
+        let parse = |source: &SourceIdentity, text: String| {
+            let parsed = parse_source(source.clone(), text, &["INTENT".into()]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            assert_eq!(&parsed.result.source, source, "diagnostics keep the exact authored revision");
+            derive_scalar_declarations_from_cst(parsed.result.canonical_cst())
+        };
+        let root = parse(&main, format!(
+            "%%start\n# INTENT: {root_note}\na = namespace left \"src/library.w\";\nb = namespace right \"src/library.w\";\ni32() read = fn {{ a.read() + b.read() }};\n%%end"
+        ));
+        let lhs = parse(&left, format!(
+            "%%start\n# INTENT: {child_note}\ni32 value = {value};\ni32() global_value = fn {{ 6 }};\ni32() read = fn {{ value + global_value() }};\n%%end"
+        ));
+        let rhs = parse(&right, "%%start\ni32() read = fn { 19 };\n%%end".into());
+        let binds = root.namespaces().map(|ns|
+            ScalarNamespaceBinding {
+                binding: ns.binding.clone(),
+                target: if ns.binding == "a" { left.clone() } else { right.clone() },
+                span: ns.span,
+            }
+        ).collect();
+        let prepared = prepare_scalar_project(
+            vec![(root, binds), (lhs, Vec::new()), (rhs, Vec::new())],
+            vec![main.clone(), left.clone(), right.clone()],
+            ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+        ).ok().expect("valid namespace project");
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        let ir = emit_scalar_build_project_llvm(&build).unwrap().to_text();
+        let left_read = project_function_name(&left, "read");
+        let right_read = project_function_name(&right, "read");
+        assert_ne!(left_read, right_read);
+        for name in [left_read, right_read] {
+            assert!(ir.contains(&format!("call i32 @{name}(")), "{ir}");
+        }
+        let function = project_function_name(&left, "global_value");
+        let global = project_global_name(&left, "value");
+        assert_ne!(function, global);
+        assert!(ir.contains(&format!("call i32 @{function}(")), "{ir}");
+        assert!(ir.contains(&format!("store i32 {value}, ptr @{global}")), "{ir}");
+        ir
+    };
+    let baseline = run("root-1", "child-1", "first note", "first note", 41);
+    let root_changed = run("root-2", "child-1", "longer root note", "first note", 41);
+    let child_changed = run("root-1", "child-2", "first note", "longer child note", 41);
+    let new_comments = run("root-2", "child-2", "longer root note", "longer child note", 41);
+    assert_eq!(baseline.as_bytes(), root_changed.as_bytes());
+    assert_eq!(baseline.as_bytes(), child_changed.as_bytes());
+    assert_eq!(baseline.as_bytes(), new_comments.as_bytes());
+    let semantic = run("root-2", "child-3", "longer root note", "longer child note", 42);
+    assert_ne!(baseline.as_bytes(), semantic.as_bytes());
+}
+
+#[test]
+fn llvm_symbol_categories_keep_authored_revision_only_for_analysis_lookup() {
+    let first = SourceIdentity::new("checkout-a".into(), "package".into(), "module.w".into(), "rev1".into());
+    let second = SourceIdentity::new("checkout-b".into(), "package".into(), "module.w".into(), "rev2".into());
+    assert_ne!(first, second);
+    assert!(super::validate_llvm_module_coordinates([&first, &second].into_iter()).is_err(),
+        "two simultaneous authored owners for one stable coordinate must not reach LLVM");
+    assert_eq!(project_function_name(&first, "render"), project_function_name(&second, "render"));
+    let ty = ScalarType::I32;
+    let first_import = super::llvm_extern_identity(&first, "host", "window", "width", &ty);
+    let second_import = super::llvm_extern_identity(&second, "host", "window", "width", &ty);
+    assert_eq!(first_import.internal_name, second_import.internal_name);
+    assert_ne!(super::project_extern_lookup_key(&first, "host", "window", "width"),
+        super::project_extern_lookup_key(&second, "host", "window", "width"));
+
+    let nominal = |source: &SourceIdentity, index| ScalarType::Struct(crate::scalar::ScalarStructId {
+        source: source.clone(), index,
+    });
+    assert_eq!(super::generic_specialization_name("render", &[nominal(&first, 2)]),
+        super::generic_specialization_name("render", &[nominal(&second, 2)]));
+    assert_ne!(super::generic_specialization_name("render", &[nominal(&first, 2)]),
+        super::generic_specialization_name("render", &[nominal(&first, 3)]));
 }
 
 #[test]

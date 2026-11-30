@@ -1,10 +1,10 @@
 ; ModuleID = 'src/main.w'
 source_filename = "src/main.w"
 
-declare i32 @wosy_extern__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__5f77617369__776173695f736e617073686f745f7072657669657731__5f66645f72656164(i32, i32, i32, i32) #2
-declare i32 @wosy_extern__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__5f77617369__776173695f736e617073686f745f7072657669657731__66645f7772697465(i32, i32, i32, i32) #3
-declare i32 @wosy_extern__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__5f77617369__776173695f736e617073686f745f7072657669657731__5f706f6c6c5f6f6e656f6666(i32, i32, i32, i32) #4
-declare void @wosy_extern__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__5f77617369__776173695f736e617073686f745f7072657669657731__5f70726f635f65786974(i32) #5
+declare i32 @wosy_extern__737464__7372632f776173692f70726576696577312e77__5f77617369__776173695f736e617073686f745f7072657669657731__5f66645f72656164(i32, i32, i32, i32) #2
+declare i32 @wosy_extern__737464__7372632f776173692f70726576696577312e77__5f77617369__776173695f736e617073686f745f7072657669657731__66645f7772697465(i32, i32, i32, i32) #3
+declare i32 @wosy_extern__737464__7372632f776173692f70726576696577312e77__5f77617369__776173695f736e617073686f745f7072657669657731__5f706f6c6c5f6f6e656f6666(i32, i32, i32, i32) #4
+declare void @wosy_extern__737464__7372632f776173692f70726576696577312e77__5f77617369__776173695f736e617073686f745f7072657669657731__5f70726f635f65786974(i32) #5
 
 attributes #2 = { "wasm-import-module"="wasi_snapshot_preview1" "wasm-import-name"="fd_read" }
 attributes #3 = { "wasm-import-module"="wasi_snapshot_preview1" "wasm-import-name"="fd_write" }
@@ -14,7 +14,7 @@ attributes #5 = { "wasm-import-module"="wasi_snapshot_preview1" "wasm-import-nam
 @wosy_utf8_literal_0 = private constant [1 x i8] c"\0A"
 @wosy_utf8_literal_1 = private constant [1 x i8] c"\0A"
 
-define void @wosy_fn__706f696e7465722d636173742d636865636b6564__7372632f6d61696e2e77__30613230343433643362333434356136663938666232656564353261383231383861373633306235653561316362333635373438353966343261316164333861__72756e() {
+define void @wosy_fn__706f696e7465722d636173742d636865636b6564__7372632f6d61696e2e77__72756e() {
 entry:
   %utf8_literal29 = alloca [16 x i8], align 8
   %aggregate_destination25 = alloca [16 x i8], align 8
@@ -60,13 +60,13 @@ deref_null_continue8:                             ; preds = %deref_null_continue
   %place = load i8, ptr %deref9, align 1
   store i8 %place, ptr %first, align 1
   %first10 = load i8, ptr %first, align 1
-  %aggregate_original_base = call ptr @wosy_generic__776f73795f6f7665726c6f61645f5f373736663733373935663636366535663566333733333337333433363334356635663337333333373332333633333332363633363332333636363336363633373334333733333337333433373332333633313337333033323635333733373566356633333330333633343333333733333338333333343333333433333337333633343336333233333332333633343336333233333331333333363336333333333337333633353333333233363332333333353336333133333333333633333336333333333335333633363333333033333333333333363333333633363331333633363333333833333332333633353333333033333338333333373333333933363331333333383333333933333333333633343333333033333338333633343333333533363335333333393333333333363334333633333333333833333337333333333333333933363334333333353333333233363331333333303333333733363331356635663336333633363636333733323336363433363331333733345f5f3337__(i8 %first10, ptr %aggregate_destination)
-  %aggregate_input_call = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %aggregate_destination, ptr %aggregate_original_base)
+  %aggregate_original_base = call ptr @wosy_generic__776f73795f6f7665726c6f61645f5f37373666373337393566363636653566356633373333333733343336333435663566333733333337333233363333333236363336333233363636333636363337333433373333333733343337333233363331333733303332363533373337356635663336333633363636333733323336363433363331333733345f5f3337__(i8 %first10, ptr %aggregate_destination)
+  %aggregate_input_call = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__7072696e74(ptr %aggregate_destination, ptr %aggregate_original_base)
   %data = getelementptr inbounds i8, ptr %utf8_literal, i8 0
   store i32 ptrtoint (ptr @wosy_utf8_literal_0 to i32), ptr %data, align 4
   %length = getelementptr inbounds i8, ptr %utf8_literal, i8 8
   store i64 1, ptr %length, align 4
-  %aggregate_input_call11 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %utf8_literal, ptr null)
+  %aggregate_input_call11 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__7072696e74(ptr %utf8_literal, ptr null)
   store i8 67, ptr %assignment_value12, align 1
   %assignment_value13 = load i8, ptr %assignment_value12, align 1
   %writer14 = load i32, ptr %writer, align 4
@@ -93,20 +93,20 @@ deref_null_continue22:                            ; preds = %deref_null_continue
   %place24 = load i8, ptr %deref23, align 1
   store i8 %place24, ptr %second, align 1
   %second26 = load i8, ptr %second, align 1
-  %aggregate_original_base27 = call ptr @wosy_generic__776f73795f6f7665726c6f61645f5f373736663733373935663636366535663566333733333337333433363334356635663337333333373332333633333332363633363332333636363336363633373334333733333337333433373332333633313337333033323635333733373566356633333330333633343333333733333338333333343333333433333337333633343336333233333332333633343336333233333331333333363336333333333337333633353333333233363332333333353336333133333333333633333336333333333335333633363333333033333333333333363333333633363331333633363333333833333332333633353333333033333338333333373333333933363331333333383333333933333333333633343333333033333338333633343333333533363335333333393333333333363334333633333333333833333337333333333333333933363334333333353333333233363331333333303333333733363331356635663336333633363636333733323336363433363331333733345f5f3337__(i8 %second26, ptr %aggregate_destination25)
-  %aggregate_input_call28 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %aggregate_destination25, ptr %aggregate_original_base27)
+  %aggregate_original_base27 = call ptr @wosy_generic__776f73795f6f7665726c6f61645f5f37373666373337393566363636653566356633373333333733343336333435663566333733333337333233363333333236363336333233363636333636363337333433373333333733343337333233363331333733303332363533373337356635663336333633363636333733323336363433363331333733345f5f3337__(i8 %second26, ptr %aggregate_destination25)
+  %aggregate_input_call28 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__7072696e74(ptr %aggregate_destination25, ptr %aggregate_original_base27)
   %data30 = getelementptr inbounds i8, ptr %utf8_literal29, i8 0
   store i32 ptrtoint (ptr @wosy_utf8_literal_1 to i32), ptr %data30, align 4
   %length31 = getelementptr inbounds i8, ptr %utf8_literal29, i8 8
   store i64 1, ptr %length31, align 4
-  %aggregate_input_call32 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %utf8_literal29, ptr null)
+  %aggregate_input_call32 = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__7072696e74(ptr %utf8_literal29, ptr null)
   %storage33 = load i32, ptr %storage, align 4
   %free_pointer = inttoptr i32 %storage33 to ptr
   call void @__wosy_core_free(ptr %free_pointer)
   ret void
 }
 
-define internal { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__7072696e74(ptr %text, ptr %0) #0 {
+define internal { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__7072696e74(ptr %text, ptr %0) #0 {
 entry:
   %assignment_value48 = alloca i1, align 1
   %assignment_value42 = alloca i64, align 8
@@ -177,7 +177,7 @@ short_circuit.merge:                              ; preds = %short_circuit.rhs, 
 if.then:                                          ; preds = %short_circuit.merge
   %address = ptrtoint ptr %iovec to i32
   %address16 = ptrtoint ptr %byte_count to i32
-  %call = call i32 @wosy_fn__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__66645f77726974655f6f6e6365(i32 1, i32 %address, i32 %address16)
+  %call = call i32 @wosy_fn__737464__7372632f776173692f70726576696577312e77__66645f77726974655f6f6e6365(i32 1, i32 %address, i32 %address16)
   store i32 %call, ptr %assignment_value, align 4
   %assignment_value17 = load i32, ptr %assignment_value, align 4
   store i32 %assignment_value17, ptr %result, align 4
@@ -247,7 +247,7 @@ aggregate.formal.end:                             ; preds = %aggregate.formal.re
   ret { i64, i1 } %output52
 }
 
-define { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__657072696e74(ptr %text) #0 {
+define { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__657072696e74(ptr %text) #0 {
 entry:
   %assignment_value48 = alloca i1, align 1
   %assignment_value42 = alloca i64, align 8
@@ -318,7 +318,7 @@ short_circuit.merge:                              ; preds = %short_circuit.rhs, 
 if.then:                                          ; preds = %short_circuit.merge
   %address = ptrtoint ptr %iovec to i32
   %address16 = ptrtoint ptr %byte_count to i32
-  %call = call i32 @wosy_fn__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__66645f77726974655f6f6e6365(i32 2, i32 %address, i32 %address16)
+  %call = call i32 @wosy_fn__737464__7372632f776173692f70726576696577312e77__66645f77726974655f6f6e6365(i32 2, i32 %address, i32 %address16)
   store i32 %call, ptr %assignment_value, align 4
   %assignment_value17 = load i32, ptr %assignment_value, align 4
   store i32 %assignment_value17, ptr %result, align 4
@@ -380,7 +380,7 @@ if.merge27:                                       ; preds = %if.else26, %if.then
   br label %if.merge
 }
 
-define { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__726561645f696e746f(i32 %destination, i64 %capacity) {
+define { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__726561645f696e746f(i32 %destination, i64 %capacity) {
 entry:
   %destination1 = alloca i32, align 4
   store i32 %destination, ptr %destination1, align 4
@@ -388,29 +388,29 @@ entry:
   store i64 %capacity, ptr %capacity2, align 4
   %destination3 = load i32, ptr %destination1, align 4
   %capacity4 = load i64, ptr %capacity2, align 4
-  %call = call { i64, i1 } @wosy_fn__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__726561645f696e746f(i32 %destination3, i64 %capacity4)
+  %call = call { i64, i1 } @wosy_fn__737464__7372632f776173692f70726576696577312e77__726561645f696e746f(i32 %destination3, i64 %capacity4)
   ret { i64, i1 } %call
 }
 
-define void @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__65786974(i32 %code) {
+define void @wosy_fn__737464__7372632f626f6f7473747261702e77__65786974(i32 %code) {
 entry:
   %code1 = alloca i32, align 4
   store i32 %code, ptr %code1, align 4
   %code2 = load i32, ptr %code1, align 4
-  call void @wosy_fn__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__65786974(i32 %code2)
+  call void @wosy_fn__737464__7372632f776173692f70726576696577312e77__65786974(i32 %code2)
   ret void
 }
 
-define void @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__736c6565705f6e73(i64 %nanoseconds) {
+define void @wosy_fn__737464__7372632f626f6f7473747261702e77__736c6565705f6e73(i64 %nanoseconds) {
 entry:
   %nanoseconds1 = alloca i64, align 8
   store i64 %nanoseconds, ptr %nanoseconds1, align 4
   %nanoseconds2 = load i64, ptr %nanoseconds1, align 4
-  call void @wosy_fn__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__736c6565705f6e73(i64 %nanoseconds2)
+  call void @wosy_fn__737464__7372632f776173692f70726576696577312e77__736c6565705f6e73(i64 %nanoseconds2)
   ret void
 }
 
-define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f656f665f737461747573(i1 %saw_input, i32 %status) {
+define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f726561645f6c696e655f656f665f737461747573(i1 %saw_input, i32 %status) {
 entry:
   %saw_input1 = alloca i1, align 1
   store i1 %saw_input, ptr %saw_input1, align 1
@@ -441,7 +441,7 @@ if.merge:                                         ; preds = %if.else, %if.then
   ret i32 %if
 }
 
-define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f63617061636974795f737461747573(i64 %length, i64 %maximum, i32 %status) {
+define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f726561645f6c696e655f63617061636974795f737461747573(i64 %length, i64 %maximum, i32 %status) {
 entry:
   %length1 = alloca i64, align 8
   store i64 %length, ptr %length1, align 4
@@ -466,7 +466,7 @@ if.merge:                                         ; preds = %if.else, %if.then
   ret i32 %if
 }
 
-define { ptr, i64, i8, i8, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f757466385f73746570(ptr %bytes, i64 %index, i32 %result, i64 %remaining, i8 %next_minimum, i8 %next_maximum) {
+define { ptr, i64, i8, i8, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f726561645f6c696e655f757466385f73746570(ptr %bytes, i64 %index, i32 %result, i64 %remaining, i8 %next_minimum, i8 %next_maximum) {
 entry:
   %assignment_value111 = alloca i32, align 4
   %assignment_value104 = alloca i8, align 1
@@ -733,7 +733,7 @@ if.merge110:                                      ; preds = %if.then109, %if.mer
   br label %if.merge
 }
 
-define { ptr, i64, i8, i8, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f757466385f72616e6765(ptr %bytes, i64 %low, i64 %high, i64 %remaining, i8 %minimum, i8 %maximum, i32 %status) {
+define { ptr, i64, i8, i8, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f726561645f6c696e655f757466385f72616e6765(ptr %bytes, i64 %low, i64 %high, i64 %remaining, i8 %minimum, i8 %maximum, i32 %status) {
 entry:
   %assignment_value82 = alloca i32, align 4
   %assignment_value79 = alloca i8, align 1
@@ -804,7 +804,7 @@ if.then14:                                        ; preds = %if.then
   %remaining19 = load i64, ptr %remaining4, align 4
   %minimum20 = load i8, ptr %minimum5, align 1
   %maximum21 = load i8, ptr %maximum6, align 1
-  %call = call { ptr, i64, i8, i8, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f757466385f73746570(ptr %bytes16, i64 %low17, i32 %status18, i64 %remaining19, i8 %minimum20, i8 %maximum21)
+  %call = call { ptr, i64, i8, i8, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f726561645f6c696e655f757466385f73746570(ptr %bytes16, i64 %low17, i32 %status18, i64 %remaining19, i8 %minimum20, i8 %maximum21)
   %output = extractvalue { ptr, i64, i8, i8, i32 } %call, 0
   store ptr %output, ptr %assignment_value, align 8
   %assignment_value22 = load ptr, ptr %assignment_value, align 8
@@ -842,7 +842,7 @@ if.else:                                          ; preds = %if.then
   %minimum42 = load i8, ptr %minimum5, align 1
   %maximum43 = load i8, ptr %maximum6, align 1
   %status44 = load i32, ptr %status7, align 4
-  %call45 = call { ptr, i64, i8, i8, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f757466385f72616e6765(ptr %bytes38, i64 %low39, i64 %middle40, i64 %remaining41, i8 %minimum42, i8 %maximum43, i32 %status44)
+  %call45 = call { ptr, i64, i8, i8, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f726561645f6c696e655f757466385f72616e6765(ptr %bytes38, i64 %low39, i64 %middle40, i64 %remaining41, i8 %minimum42, i8 %maximum43, i32 %status44)
   %output46 = extractvalue { ptr, i64, i8, i8, i32 } %call45, 0
   store ptr %output46, ptr %assignment_value47, align 8
   %assignment_value48 = load ptr, ptr %assignment_value47, align 8
@@ -870,7 +870,7 @@ if.else:                                          ; preds = %if.then
   %minimum65 = load i8, ptr %minimum5, align 1
   %maximum66 = load i8, ptr %maximum6, align 1
   %status67 = load i32, ptr %status7, align 4
-  %call68 = call { ptr, i64, i8, i8, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f757466385f72616e6765(ptr %bytes61, i64 %middle62, i64 %high63, i64 %remaining64, i8 %minimum65, i8 %maximum66, i32 %status67)
+  %call68 = call { ptr, i64, i8, i8, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f726561645f6c696e655f757466385f72616e6765(ptr %bytes61, i64 %middle62, i64 %high63, i64 %remaining64, i8 %minimum65, i8 %maximum66, i32 %status67)
   %output69 = extractvalue { ptr, i64, i8, i8, i32 } %call68, 0
   store ptr %output69, ptr %assignment_value70, align 8
   %assignment_value71 = load ptr, ptr %assignment_value70, align 8
@@ -897,7 +897,7 @@ if.merge15:                                       ; preds = %if.else, %if.then14
   br label %if.merge
 }
 
-define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f646973636172645f73746570(i32 %view) {
+define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f726561645f6c696e655f646973636172645f73746570(i32 %view) {
 entry:
   %assignment_value7 = alloca i1, align 1
   %assignment_value = alloca i64, align 8
@@ -924,7 +924,7 @@ deref_null_continue:                              ; preds = %entry
   %deref = inttoptr i32 %view3 to ptr
   %address = ptrtoint ptr %deref to i32
   %one4 = load i64, ptr %one, align 4
-  %call = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__726561645f696e746f(i32 %address, i64 %one4)
+  %call = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__726561645f696e746f(i32 %address, i64 %one4)
   %output = extractvalue { i64, i1 } %call, 0
   store i64 %output, ptr %assignment_value, align 4
   %assignment_value5 = load i64, ptr %assignment_value, align 4
@@ -983,7 +983,7 @@ if.merge23:                                       ; preds = %if.else22, %if.then
   br label %if.merge14
 }
 
-define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f646973636172645f636f6e74696e7565(i32 %view, i32 %outcome) {
+define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f726561645f6c696e655f646973636172645f636f6e74696e7565(i32 %view, i32 %outcome) {
 entry:
   %view1 = alloca i32, align 4
   store i32 %view, ptr %view1, align 4
@@ -999,7 +999,7 @@ self_tail.header:                                 ; preds = %self_tail.then, %en
 self_tail.then:                                   ; preds = %self_tail.header
   %view4 = load i32, ptr %view1, align 4
   %view5 = load i32, ptr %view1, align 4
-  %call = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f646973636172645f73746570(i32 %view5)
+  %call = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f726561645f6c696e655f646973636172645f73746570(i32 %view5)
   store i32 %view4, ptr %view1, align 4
   store i32 %call, ptr %outcome2, align 4
   br label %self_tail.header
@@ -1009,7 +1009,7 @@ self_tail.else:                                   ; preds = %self_tail.header
   ret i32 %outcome6
 }
 
-define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f7a65726f5f6361706163697479(i8 %first) #0 {
+define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f726561645f6c696e655f7a65726f5f6361706163697479(i8 %first) #0 {
 entry:
   %assignment_value60 = alloca i32, align 4
   %outcome = alloca i32, align 4
@@ -1066,7 +1066,7 @@ deref_null_continue:                              ; preds = %if.then
   %deref = inttoptr i32 %view5 to ptr
   %address6 = ptrtoint ptr %deref to i32
   %one7 = load i64, ptr %one, align 4
-  %call = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__726561645f696e746f(i32 %address6, i64 %one7)
+  %call = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__726561645f696e746f(i32 %address6, i64 %one7)
   %output = extractvalue { i64, i1 } %call, 0
   store i64 %output, ptr %assignment_value, align 4
   %assignment_value8 = load i64, ptr %assignment_value, align 4
@@ -1155,11 +1155,11 @@ if.merge43:                                       ; preds = %if.then42, %short_c
 
 if.then49:                                        ; preds = %if.merge
   %view51 = load i32, ptr %view, align 4
-  %call52 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f646973636172645f73746570(i32 %view51)
+  %call52 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f726561645f6c696e655f646973636172645f73746570(i32 %view51)
   store i32 %call52, ptr %first_outcome, align 4
   %view53 = load i32, ptr %view, align 4
   %first_outcome54 = load i32, ptr %first_outcome, align 4
-  %call55 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f646973636172645f636f6e74696e7565(i32 %view53, i32 %first_outcome54)
+  %call55 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f726561645f6c696e655f646973636172645f636f6e74696e7565(i32 %view53, i32 %first_outcome54)
   store i32 %call55, ptr %outcome, align 4
   %outcome56 = load i32, ptr %outcome, align 4
   %eq57 = icmp eq i32 %outcome56, 2
@@ -1179,7 +1179,7 @@ if.merge59:                                       ; preds = %if.then58, %if.then
   br label %if.merge50
 }
 
-define { ptr, i64, i1, i1, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f616c6c6f63617465645f73746570(ptr %bytes, i32 %view, i64 %max_bytes, i64 %length, i1 %pending_cr, i1 %reading, i32 %status) {
+define { ptr, i64, i1, i1, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f726561645f6c696e655f616c6c6f63617465645f73746570(ptr %bytes, i32 %view, i64 %max_bytes, i64 %length, i1 %pending_cr, i1 %reading, i32 %status) {
 entry:
   %assignment_value99 = alloca i1, align 1
   %assignment_value93 = alloca i64, align 8
@@ -1236,7 +1236,7 @@ deref_null_continue:                              ; preds = %entry
   %deref = inttoptr i32 %view9 to ptr
   %address = ptrtoint ptr %deref to i32
   %one10 = load i64, ptr %one, align 4
-  %call = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__726561645f696e746f(i32 %address, i64 %one10)
+  %call = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__726561645f696e746f(i32 %address, i64 %one10)
   %output = extractvalue { i64, i1 } %call, 0
   store i64 %output, ptr %assignment_value, align 4
   %assignment_value11 = load i64, ptr %assignment_value, align 4
@@ -1316,7 +1316,7 @@ if.then43:                                        ; preds = %if.else36
   %length45 = load i64, ptr %length4, align 4
   %max_bytes46 = load i64, ptr %max_bytes3, align 4
   %status47 = load i32, ptr %status7, align 4
-  %call48 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f63617061636974795f737461747573(i64 %length45, i64 %max_bytes46, i32 %status47)
+  %call48 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f726561645f6c696e655f63617061636974795f737461747573(i64 %length45, i64 %max_bytes46, i32 %status47)
   store i32 %call48, ptr %assignment_value49, align 4
   %assignment_value50 = load i32, ptr %assignment_value49, align 4
   store i32 %assignment_value50, ptr %status7, align 4
@@ -1359,7 +1359,7 @@ if.then71:                                        ; preds = %if.merge44
   %length73 = load i64, ptr %length4, align 4
   %max_bytes74 = load i64, ptr %max_bytes3, align 4
   %status75 = load i32, ptr %status7, align 4
-  %call76 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f63617061636974795f737461747573(i64 %length73, i64 %max_bytes74, i32 %status75)
+  %call76 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f726561645f6c696e655f63617061636974795f737461747573(i64 %length73, i64 %max_bytes74, i32 %status75)
   store i32 %call76, ptr %assignment_value77, align 4
   %assignment_value78 = load i32, ptr %assignment_value77, align 4
   store i32 %assignment_value78, ptr %status7, align 4
@@ -1410,7 +1410,7 @@ if.merge98:                                       ; preds = %if.then97, %if.merg
   ret { ptr, i64, i1, i1, i32 } %output110
 }
 
-define { ptr, i64, i1, i1, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f616c6c6f63617465645f72616e6765(ptr %bytes, i32 %view, i64 %max_bytes, i64 %budget, i64 %length, i1 %pending_cr, i1 %reading, i32 %status) {
+define { ptr, i64, i1, i1, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f726561645f6c696e655f616c6c6f63617465645f72616e6765(ptr %bytes, i32 %view, i64 %max_bytes, i64 %budget, i64 %length, i1 %pending_cr, i1 %reading, i32 %status) {
 entry:
   %assignment_value88 = alloca i32, align 4
   %assignment_value85 = alloca i1, align 1
@@ -1489,7 +1489,7 @@ if.then14:                                        ; preds = %if.then
   %pending_cr20 = load i1, ptr %pending_cr6, align 1
   %reading21 = load i1, ptr %reading7, align 1
   %status22 = load i32, ptr %status8, align 4
-  %call = call { ptr, i64, i1, i1, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f616c6c6f63617465645f73746570(ptr %bytes16, i32 %view17, i64 %max_bytes18, i64 %length19, i1 %pending_cr20, i1 %reading21, i32 %status22)
+  %call = call { ptr, i64, i1, i1, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f726561645f6c696e655f616c6c6f63617465645f73746570(ptr %bytes16, i32 %view17, i64 %max_bytes18, i64 %length19, i1 %pending_cr20, i1 %reading21, i32 %status22)
   %output = extractvalue { ptr, i64, i1, i1, i32 } %call, 0
   store ptr %output, ptr %assignment_value, align 8
   %assignment_value23 = load ptr, ptr %assignment_value, align 8
@@ -1526,7 +1526,7 @@ if.else:                                          ; preds = %if.then
   %pending_cr43 = load i1, ptr %pending_cr6, align 1
   %reading44 = load i1, ptr %reading7, align 1
   %status45 = load i32, ptr %status8, align 4
-  %call46 = call { ptr, i64, i1, i1, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f616c6c6f63617465645f72616e6765(ptr %bytes38, i32 %view39, i64 %max_bytes40, i64 %left41, i64 %length42, i1 %pending_cr43, i1 %reading44, i32 %status45)
+  %call46 = call { ptr, i64, i1, i1, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f726561645f6c696e655f616c6c6f63617465645f72616e6765(ptr %bytes38, i32 %view39, i64 %max_bytes40, i64 %left41, i64 %length42, i1 %pending_cr43, i1 %reading44, i32 %status45)
   %output47 = extractvalue { ptr, i64, i1, i1, i32 } %call46, 0
   store ptr %output47, ptr %assignment_value48, align 8
   %assignment_value49 = load ptr, ptr %assignment_value48, align 8
@@ -1564,7 +1564,7 @@ if.then63:                                        ; preds = %if.else
   %pending_cr71 = load i1, ptr %pending_cr6, align 1
   %reading72 = load i1, ptr %reading7, align 1
   %status73 = load i32, ptr %status8, align 4
-  %call74 = call { ptr, i64, i1, i1, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f616c6c6f63617465645f72616e6765(ptr %bytes65, i32 %view66, i64 %max_bytes67, i64 %sub, i64 %length70, i1 %pending_cr71, i1 %reading72, i32 %status73)
+  %call74 = call { ptr, i64, i1, i1, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f726561645f6c696e655f616c6c6f63617465645f72616e6765(ptr %bytes65, i32 %view66, i64 %max_bytes67, i64 %sub, i64 %length70, i1 %pending_cr71, i1 %reading72, i32 %status73)
   %output75 = extractvalue { ptr, i64, i1, i1, i32 } %call74, 0
   store ptr %output75, ptr %assignment_value76, align 8
   %assignment_value77 = load ptr, ptr %assignment_value76, align 8
@@ -1591,7 +1591,7 @@ if.merge64:                                       ; preds = %if.then63, %if.else
   br label %if.merge15
 }
 
-define { i32, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f616c6c6f6361746564(i64 %max_bytes, i8 %first, i1 %pending_cr) #0 {
+define { i32, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f726561645f6c696e655f616c6c6f6361746564(i64 %max_bytes, i8 %first, i1 %pending_cr) #0 {
 entry:
   %text = alloca [16 x i8], align 8
   %struct_literal = alloca [16 x i8], align 8
@@ -1694,7 +1694,7 @@ if.merge:                                         ; preds = %if.then, %allocatio
   %pending_cr23 = load i1, ptr %pending_cr3, align 1
   %reading24 = load i1, ptr %reading, align 1
   %status25 = load i32, ptr %status, align 4
-  %call = call { ptr, i64, i1, i1, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f616c6c6f63617465645f72616e6765(ptr %bytes16, i32 %view17, i64 %max_bytes18, i64 %add21, i64 %length22, i1 %pending_cr23, i1 %reading24, i32 %status25)
+  %call = call { ptr, i64, i1, i1, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f726561645f6c696e655f616c6c6f63617465645f72616e6765(ptr %bytes16, i32 %view17, i64 %max_bytes18, i64 %add21, i64 %length22, i1 %pending_cr23, i1 %reading24, i32 %status25)
   %output = extractvalue { ptr, i64, i1, i1, i32 } %call, 0
   store ptr %output, ptr %assignment_value26, align 8
   %assignment_value27 = load ptr, ptr %assignment_value26, align 8
@@ -1721,11 +1721,11 @@ if.merge:                                         ; preds = %if.then, %allocatio
 
 if.then41:                                        ; preds = %if.merge
   %view43 = load i32, ptr %view, align 4
-  %call44 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f646973636172645f73746570(i32 %view43)
+  %call44 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f726561645f6c696e655f646973636172645f73746570(i32 %view43)
   store i32 %call44, ptr %first_outcome, align 4
   %view45 = load i32, ptr %view, align 4
   %first_outcome46 = load i32, ptr %first_outcome, align 4
-  %call47 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f646973636172645f636f6e74696e7565(i32 %view45, i32 %first_outcome46)
+  %call47 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f726561645f6c696e655f646973636172645f636f6e74696e7565(i32 %view45, i32 %first_outcome46)
   store i32 %call47, ptr %outcome, align 4
   %outcome48 = load i32, ptr %outcome, align 4
   %eq49 = icmp eq i32 %outcome48, 2
@@ -1757,7 +1757,7 @@ if.then57:                                        ; preds = %short_circuit.merge
   %length59 = load i64, ptr %length, align 4
   %max_bytes60 = load i64, ptr %max_bytes1, align 4
   %status61 = load i32, ptr %status, align 4
-  %call62 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f63617061636974795f737461747573(i64 %length59, i64 %max_bytes60, i32 %status61)
+  %call62 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f726561645f6c696e655f63617061636974795f737461747573(i64 %length59, i64 %max_bytes60, i32 %status61)
   store i32 %call62, ptr %assignment_value63, align 4
   %assignment_value64 = load i32, ptr %assignment_value63, align 4
   store i32 %assignment_value64, ptr %status, align 4
@@ -1801,7 +1801,7 @@ if.then81:                                        ; preds = %if.merge58
   %minimum88 = load i8, ptr %minimum, align 1
   %maximum89 = load i8, ptr %maximum, align 1
   %status90 = load i32, ptr %status, align 4
-  %call91 = call { ptr, i64, i8, i8, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f757466385f72616e6765(ptr %bytes84, i64 %zero85, i64 %length86, i64 %remaining87, i8 %minimum88, i8 %maximum89, i32 %status90)
+  %call91 = call { ptr, i64, i8, i8, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f726561645f6c696e655f757466385f72616e6765(ptr %bytes84, i64 %zero85, i64 %length86, i64 %remaining87, i8 %minimum88, i8 %maximum89, i32 %status90)
   %output92 = extractvalue { ptr, i64, i8, i8, i32 } %call91, 0
   store ptr %output92, ptr %assignment_value93, align 8
   %assignment_value94 = load ptr, ptr %assignment_value93, align 8
@@ -1925,7 +1925,7 @@ allocation_continue143:                           ; preds = %return_result_copy_
   br label %return_result_merge_2
 }
 
-define { i32, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__726561645f6c696e65(i64 %max_bytes, ptr %0) #0 {
+define { i32, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__726561645f6c696e65(i64 %max_bytes, ptr %0) #0 {
 entry:
   %status77 = alloca i32, align 4
   %text = alloca i32, align 4
@@ -1971,7 +1971,7 @@ if.else:                                          ; preds = %entry
   %array_element6 = getelementptr inbounds [1 x i8], ptr %scratch, i32 0, i32 0
   %address = ptrtoint ptr %array_element6 to i32
   %one7 = load i64, ptr %one, align 4
-  %call = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__726561645f696e746f(i32 %address, i64 %one7)
+  %call = call { i64, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__726561645f696e746f(i32 %address, i64 %one7)
   %output = extractvalue { i64, i1 } %call, 0
   store i64 %output, ptr %assignment_value, align 4
   %assignment_value8 = load i64, ptr %assignment_value, align 4
@@ -2072,7 +2072,7 @@ allocation_continue:                              ; preds = %return_result_copy_
 
 if.then37:                                        ; preds = %if.else25
   %first40 = load i8, ptr %first, align 1
-  %call41 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f7a65726f5f6361706163697479(i8 %first40)
+  %call41 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f726561645f6c696e655f7a65726f5f6361706163697479(i8 %first40)
   store i32 %call41, ptr %status, align 4
   %status42 = load i32, ptr %status, align 4
   %eq43 = icmp eq i32 %status42, 0
@@ -2083,7 +2083,7 @@ if.else38:                                        ; preds = %if.else25
   %first71 = load i8, ptr %first, align 1
   %first72 = load i8, ptr %first, align 1
   %eq73 = icmp eq i8 %first72, 13
-  %call74 = call { i32, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f726561645f6c696e655f616c6c6f6361746564(i64 %max_bytes70, i8 %first71, i1 %eq73)
+  %call74 = call { i32, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f726561645f6c696e655f616c6c6f6361746564(i64 %max_bytes70, i8 %first71, i1 %eq73)
   %output75 = extractvalue { i32, i32 } %call74, 0
   store i32 %output75, ptr %text, align 4
   %output76 = extractvalue { i32, i32 } %call74, 1
@@ -2150,7 +2150,7 @@ allocation_continue61:                            ; preds = %return_result_copy_
   br label %return_result_merge_5
 }
 
-define i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f64696769745f76616c7565(i8 %byte) {
+define i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f64696769745f76616c7565(i8 %byte) {
 entry:
   %assignment_value33 = alloca i8, align 1
   %assignment_value19 = alloca i8, align 1
@@ -2238,7 +2238,7 @@ if.merge29:                                       ; preds = %if.then28, %short_c
   ret i8 %value35
 }
 
-define i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f756e64657273636f7265(i8 %byte) {
+define i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f69735f756e64657273636f7265(i8 %byte) {
 entry:
   %byte1 = alloca i8, align 1
   store i8 %byte, ptr %byte1, align 1
@@ -2247,7 +2247,7 @@ entry:
   ret i1 %eq
 }
 
-define i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f7369676e(i8 %byte) {
+define i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f69735f7369676e(i8 %byte) {
 entry:
   %byte1 = alloca i8, align 1
   store i8 %byte, ptr %byte1, align 1
@@ -2256,7 +2256,7 @@ entry:
   ret i1 %eq
 }
 
-define i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f706c7573(i8 %byte) {
+define i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f69735f706c7573(i8 %byte) {
 entry:
   %byte1 = alloca i8, align 1
   store i8 %byte, ptr %byte1, align 1
@@ -2265,7 +2265,7 @@ entry:
   ret i1 %eq
 }
 
-define i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f7a65726f(i8 %byte) {
+define i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f69735f7a65726f(i8 %byte) {
 entry:
   %byte1 = alloca i8, align 1
   store i8 %byte, ptr %byte1, align 1
@@ -2274,7 +2274,7 @@ entry:
   ret i1 %eq
 }
 
-define i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f78(i8 %byte) {
+define i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f69735f78(i8 %byte) {
 entry:
   %byte1 = alloca i8, align 1
   store i8 %byte, ptr %byte1, align 1
@@ -2292,7 +2292,7 @@ short_circuit.merge:                              ; preds = %short_circuit.rhs, 
   ret i1 %short_circuit
 }
 
-define i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f62(i8 %byte) {
+define i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f69735f62(i8 %byte) {
 entry:
   %byte1 = alloca i8, align 1
   store i8 %byte, ptr %byte1, align 1
@@ -2310,7 +2310,7 @@ short_circuit.merge:                              ; preds = %short_circuit.rhs, 
   ret i1 %short_circuit
 }
 
-define i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f6f(i8 %byte) {
+define i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f69735f6f(i8 %byte) {
 entry:
   %byte1 = alloca i8, align 1
   store i8 %byte, ptr %byte1, align 1
@@ -2328,7 +2328,7 @@ short_circuit.merge:                              ; preds = %short_circuit.rhs, 
   ret i1 %short_circuit
 }
 
-define i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616469785f66726f6d5f707265666978(i8 %first, i8 %second) {
+define i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f72616469785f66726f6d5f707265666978(i8 %first, i8 %second) {
 entry:
   %assignment_value26 = alloca i8, align 1
   %assignment_value16 = alloca i8, align 1
@@ -2341,14 +2341,14 @@ entry:
   store i8 %second, ptr %second2, align 1
   store i8 10, ptr %radix, align 1
   %first3 = load i8, ptr %first1, align 1
-  %call = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f7a65726f(i8 %first3)
+  %call = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f69735f7a65726f(i8 %first3)
   store i1 %call, ptr %leading, align 1
   %leading4 = load i1, ptr %leading, align 1
   br i1 %leading4, label %short_circuit.rhs, label %short_circuit.merge
 
 short_circuit.rhs:                                ; preds = %entry
   %second5 = load i8, ptr %second2, align 1
-  %call6 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f78(i8 %second5)
+  %call6 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f69735f78(i8 %second5)
   br label %short_circuit.merge
 
 short_circuit.merge:                              ; preds = %short_circuit.rhs, %entry
@@ -2367,7 +2367,7 @@ if.merge:                                         ; preds = %if.then, %short_cir
 
 short_circuit.rhs9:                               ; preds = %if.merge
   %second11 = load i8, ptr %second2, align 1
-  %call12 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f62(i8 %second11)
+  %call12 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f69735f62(i8 %second11)
   br label %short_circuit.merge10
 
 short_circuit.merge10:                            ; preds = %short_circuit.rhs9, %if.merge
@@ -2386,7 +2386,7 @@ if.merge15:                                       ; preds = %if.then14, %short_c
 
 short_circuit.rhs19:                              ; preds = %if.merge15
   %second21 = load i8, ptr %second2, align 1
-  %call22 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f6f(i8 %second21)
+  %call22 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f69735f6f(i8 %second21)
   br label %short_circuit.merge20
 
 short_circuit.merge20:                            ; preds = %short_circuit.rhs19, %if.merge15
@@ -2404,7 +2404,7 @@ if.merge25:                                       ; preds = %if.then24, %short_c
   ret i8 %radix28
 }
 
-define { i128, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616e67655f696e7465676572(i32 %data, i64 %start, i64 %lo, i64 %hi, i128 %radix, i128 %limit, i128 %remainder, i128 %result, i1 %valid, i1 %saw_digit, i1 %last_underscore) {
+define { i128, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f72616e67655f696e7465676572(i32 %data, i64 %start, i64 %lo, i64 %hi, i128 %radix, i128 %limit, i128 %remainder, i128 %result, i1 %valid, i1 %saw_digit, i1 %last_underscore) {
 entry:
   %assignment_value145 = alloca i1, align 1
   %assignment_value142 = alloca i1, align 1
@@ -2509,10 +2509,10 @@ if.then19:                                        ; preds = %if.then
   %assignment_value25 = load i8, ptr %assignment_value, align 1
   store i8 %assignment_value25, ptr %byte, align 1
   %byte26 = load i8, ptr %byte, align 1
-  %call = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f756e64657273636f7265(i8 %byte26)
+  %call = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f69735f756e64657273636f7265(i8 %byte26)
   store i1 %call, ptr %underscore, align 1
   %byte27 = load i8, ptr %byte, align 1
-  %call28 = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f64696769745f76616c7565(i8 %byte27)
+  %call28 = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f64696769745f76616c7565(i8 %byte27)
   store i8 %call28, ptr %digit, align 1
   %digit29 = load i8, ptr %digit, align 1
   %int_extend30 = zext i8 %digit29 to i128
@@ -2541,7 +2541,7 @@ if.else:                                          ; preds = %if.then
   %valid105 = load i1, ptr %valid9, align 1
   %saw_digit106 = load i1, ptr %saw_digit10, align 1
   %last_underscore107 = load i1, ptr %last_underscore11, align 1
-  %call108 = call { i128, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616e67655f696e7465676572(i32 %data97, i64 %start98, i64 %lo99, i64 %mid100, i128 %radix101, i128 %limit102, i128 %remainder103, i128 %result104, i1 %valid105, i1 %saw_digit106, i1 %last_underscore107)
+  %call108 = call { i128, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f72616e67655f696e7465676572(i32 %data97, i64 %start98, i64 %lo99, i64 %mid100, i128 %radix101, i128 %limit102, i128 %remainder103, i128 %result104, i1 %valid105, i1 %saw_digit106, i1 %last_underscore107)
   %output = extractvalue { i128, i1, i1, i1 } %call108, 0
   store i128 %output, ptr %assignment_value109, align 4
   %assignment_value110 = load i128, ptr %assignment_value109, align 4
@@ -2688,7 +2688,7 @@ if.then121:                                       ; preds = %if.else
   %valid131 = load i1, ptr %valid9, align 1
   %saw_digit132 = load i1, ptr %saw_digit10, align 1
   %last_underscore133 = load i1, ptr %last_underscore11, align 1
-  %call134 = call { i128, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616e67655f696e7465676572(i32 %data123, i64 %start124, i64 %mid125, i64 %hi126, i128 %radix127, i128 %limit128, i128 %remainder129, i128 %result130, i1 %valid131, i1 %saw_digit132, i1 %last_underscore133)
+  %call134 = call { i128, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f72616e67655f696e7465676572(i32 %data123, i64 %start124, i64 %mid125, i64 %hi126, i128 %radix127, i128 %limit128, i128 %remainder129, i128 %result130, i1 %valid131, i1 %saw_digit132, i1 %last_underscore133)
   %output135 = extractvalue { i128, i1, i1, i1 } %call134, 0
   store i128 %output135, ptr %assignment_value136, align 4
   %assignment_value137 = load i128, ptr %assignment_value136, align 4
@@ -2711,7 +2711,7 @@ if.merge122:                                      ; preds = %if.then121, %if.els
   br label %if.merge20
 }
 
-define { i128, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f616363756d756c6174655f75313238(i32 %data, i64 %start, i64 %end, i8 %radix) {
+define { i128, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f616363756d756c6174655f75313238(i32 %data, i64 %start, i64 %end, i8 %radix) {
 entry:
   %assignment_value38 = alloca i1, align 1
   %assignment_value33 = alloca i1, align 1
@@ -2764,7 +2764,7 @@ entry:
   %valid19 = load i1, ptr %valid, align 1
   %saw_digit20 = load i1, ptr %saw_digit, align 1
   %last_underscore21 = load i1, ptr %last_underscore, align 1
-  %call = call { i128, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616e67655f696e7465676572(i32 %data11, i64 %start12, i64 %start13, i64 %end14, i128 %radix_wide15, i128 %limit16, i128 %remainder17, i128 %result18, i1 %valid19, i1 %saw_digit20, i1 %last_underscore21)
+  %call = call { i128, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f72616e67655f696e7465676572(i32 %data11, i64 %start12, i64 %start13, i64 %end14, i128 %radix_wide15, i128 %limit16, i128 %remainder17, i128 %result18, i1 %valid19, i1 %saw_digit20, i1 %last_underscore21)
   %output = extractvalue { i128, i1, i1, i1 } %call, 0
   store i128 %output, ptr %assignment_value, align 4
   %assignment_value22 = load i128, ptr %assignment_value, align 4
@@ -2809,7 +2809,7 @@ if.merge37:                                       ; preds = %if.then36, %if.merg
   ret { i128, i1 } %output43
 }
 
-define { i128, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f616363756d756c6174655f693132385f6e6567(i32 %data, i64 %start, i64 %end, i8 %radix) {
+define { i128, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f616363756d756c6174655f693132385f6e6567(i32 %data, i64 %start, i64 %end, i8 %radix) {
 entry:
   %assignment_value38 = alloca i1, align 1
   %assignment_value33 = alloca i1, align 1
@@ -2862,7 +2862,7 @@ entry:
   %valid19 = load i1, ptr %valid, align 1
   %saw_digit20 = load i1, ptr %saw_digit, align 1
   %last_underscore21 = load i1, ptr %last_underscore, align 1
-  %call = call { i128, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616e67655f696e7465676572(i32 %data11, i64 %start12, i64 %start13, i64 %end14, i128 %radix_wide15, i128 %limit16, i128 %remainder17, i128 %result18, i1 %valid19, i1 %saw_digit20, i1 %last_underscore21)
+  %call = call { i128, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f72616e67655f696e7465676572(i32 %data11, i64 %start12, i64 %start13, i64 %end14, i128 %radix_wide15, i128 %limit16, i128 %remainder17, i128 %result18, i1 %valid19, i1 %saw_digit20, i1 %last_underscore21)
   %output = extractvalue { i128, i1, i1, i1 } %call, 0
   store i128 %output, ptr %assignment_value, align 4
   %assignment_value22 = load i128, ptr %assignment_value, align 4
@@ -2907,7 +2907,7 @@ if.merge37:                                       ; preds = %if.then36, %if.merg
   ret { i128, i1 } %output43
 }
 
-define i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f636865636b5f7538(i128 %value) {
+define i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f636865636b5f7538(i128 %value) {
 entry:
   %limit = alloca i128, align 8
   %bound = alloca i8, align 1
@@ -2923,7 +2923,7 @@ entry:
   ret i1 %le
 }
 
-define i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f636865636b5f753136(i128 %value) {
+define i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f636865636b5f753136(i128 %value) {
 entry:
   %limit = alloca i128, align 8
   %bound = alloca i16, align 2
@@ -2939,7 +2939,7 @@ entry:
   ret i1 %le
 }
 
-define i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f636865636b5f753332(i128 %value) {
+define i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f636865636b5f753332(i128 %value) {
 entry:
   %limit = alloca i128, align 8
   %bound = alloca i32, align 4
@@ -2955,7 +2955,7 @@ entry:
   ret i1 %le
 }
 
-define i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f636865636b5f753634(i128 %value) {
+define i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f636865636b5f753634(i128 %value) {
 entry:
   %limit = alloca i128, align 8
   %bound = alloca i64, align 8
@@ -2971,7 +2971,7 @@ entry:
   ret i1 %le
 }
 
-define i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f636865636b5f75313238(i128 %value) {
+define i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f636865636b5f75313238(i128 %value) {
 entry:
   %zero = alloca i128, align 8
   %value1 = alloca i128, align 8
@@ -2983,7 +2983,7 @@ entry:
   ret i1 %ge
 }
 
-define i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f636865636b5f6938(i128 %magnitude, i1 %negative) {
+define i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f636865636b5f6938(i128 %magnitude, i1 %negative) {
 entry:
   %assignment_value19 = alloca i1, align 1
   %assignment_value = alloca i1, align 1
@@ -3050,7 +3050,7 @@ if.merge18:                                       ; preds = %if.then17, %short_c
   ret i1 %fits21
 }
 
-define i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f636865636b5f693136(i128 %magnitude, i1 %negative) {
+define i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f636865636b5f693136(i128 %magnitude, i1 %negative) {
 entry:
   %assignment_value19 = alloca i1, align 1
   %assignment_value = alloca i1, align 1
@@ -3117,7 +3117,7 @@ if.merge18:                                       ; preds = %if.then17, %short_c
   ret i1 %fits21
 }
 
-define i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f636865636b5f693332(i128 %magnitude, i1 %negative) {
+define i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f636865636b5f693332(i128 %magnitude, i1 %negative) {
 entry:
   %assignment_value19 = alloca i1, align 1
   %assignment_value = alloca i1, align 1
@@ -3184,7 +3184,7 @@ if.merge18:                                       ; preds = %if.then17, %short_c
   ret i1 %fits21
 }
 
-define i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f636865636b5f693634(i128 %magnitude, i1 %negative) {
+define i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f636865636b5f693634(i128 %magnitude, i1 %negative) {
 entry:
   %assignment_value19 = alloca i1, align 1
   %assignment_value = alloca i1, align 1
@@ -3251,7 +3251,7 @@ if.merge18:                                       ; preds = %if.then17, %short_c
   ret i1 %fits21
 }
 
-define i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f636865636b5f69313238(i128 %magnitude, i1 %negative) {
+define i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f636865636b5f69313238(i128 %magnitude, i1 %negative) {
 entry:
   %assignment_value16 = alloca i1, align 1
   %assignment_value = alloca i1, align 1
@@ -3310,7 +3310,7 @@ if.merge15:                                       ; preds = %if.then14, %short_c
   ret i1 %fits18
 }
 
-define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f7538(ptr %text) #0 {
+define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f7538(ptr %text) #0 {
 entry:
   %assignment_value65 = alloca i32, align 4
   %assignment_value63 = alloca i8, align 1
@@ -3419,7 +3419,7 @@ if.then17:                                        ; preds = %if.else
   store i8 %assignment_value32, ptr %second, align 1
   %first33 = load i8, ptr %first, align 1
   %second34 = load i8, ptr %second, align 1
-  %call = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616469785f66726f6d5f707265666978(i8 %first33, i8 %second34)
+  %call = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f72616469785f66726f6d5f707265666978(i8 %first33, i8 %second34)
   store i8 %call, ptr %detected, align 1
   %detected35 = load i8, ptr %detected, align 1
   store i8 %detected35, ptr %assignment_value36, align 1
@@ -3436,13 +3436,13 @@ if.merge18:                                       ; preds = %if.merge40, %if.els
   %length47 = getelementptr inbounds i8, ptr %text1, i8 8
   %place48 = load i64, ptr %length47, align 4
   %radix49 = load i8, ptr %radix, align 1
-  %call50 = call { i128, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f616363756d756c6174655f75313238(i32 %place45, i64 %start46, i64 %place48, i8 %radix49)
+  %call50 = call { i128, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f616363756d756c6174655f75313238(i32 %place45, i64 %start46, i64 %place48, i8 %radix49)
   %output = extractvalue { i128, i1 } %call50, 0
   store i128 %output, ptr %magnitude, align 4
   %output51 = extractvalue { i128, i1 } %call50, 1
   store i1 %output51, ptr %valid, align 1
   %magnitude52 = load i128, ptr %magnitude, align 4
-  %call53 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f636865636b5f7538(i128 %magnitude52)
+  %call53 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f636865636b5f7538(i128 %magnitude52)
   store i1 %call53, ptr %fits, align 1
   %valid54 = load i1, ptr %valid, align 1
   br i1 %valid54, label %short_circuit.rhs55, label %short_circuit.merge56
@@ -3504,7 +3504,7 @@ allocation_continue:                              ; preds = %return_result_copy_
   br label %return_result_merge_2
 }
 
-define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f753136(ptr %text) #0 {
+define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f753136(ptr %text) #0 {
 entry:
   %assignment_value65 = alloca i32, align 4
   %assignment_value63 = alloca i16, align 2
@@ -3613,7 +3613,7 @@ if.then17:                                        ; preds = %if.else
   store i8 %assignment_value32, ptr %second, align 1
   %first33 = load i8, ptr %first, align 1
   %second34 = load i8, ptr %second, align 1
-  %call = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616469785f66726f6d5f707265666978(i8 %first33, i8 %second34)
+  %call = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f72616469785f66726f6d5f707265666978(i8 %first33, i8 %second34)
   store i8 %call, ptr %detected, align 1
   %detected35 = load i8, ptr %detected, align 1
   store i8 %detected35, ptr %assignment_value36, align 1
@@ -3630,13 +3630,13 @@ if.merge18:                                       ; preds = %if.merge40, %if.els
   %length47 = getelementptr inbounds i8, ptr %text1, i8 8
   %place48 = load i64, ptr %length47, align 4
   %radix49 = load i8, ptr %radix, align 1
-  %call50 = call { i128, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f616363756d756c6174655f75313238(i32 %place45, i64 %start46, i64 %place48, i8 %radix49)
+  %call50 = call { i128, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f616363756d756c6174655f75313238(i32 %place45, i64 %start46, i64 %place48, i8 %radix49)
   %output = extractvalue { i128, i1 } %call50, 0
   store i128 %output, ptr %magnitude, align 4
   %output51 = extractvalue { i128, i1 } %call50, 1
   store i1 %output51, ptr %valid, align 1
   %magnitude52 = load i128, ptr %magnitude, align 4
-  %call53 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f636865636b5f753136(i128 %magnitude52)
+  %call53 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f636865636b5f753136(i128 %magnitude52)
   store i1 %call53, ptr %fits, align 1
   %valid54 = load i1, ptr %valid, align 1
   br i1 %valid54, label %short_circuit.rhs55, label %short_circuit.merge56
@@ -3698,7 +3698,7 @@ allocation_continue:                              ; preds = %return_result_copy_
   br label %return_result_merge_2
 }
 
-define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f753332(ptr %text) #0 {
+define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f753332(ptr %text) #0 {
 entry:
   %assignment_value65 = alloca i32, align 4
   %assignment_value63 = alloca i32, align 4
@@ -3807,7 +3807,7 @@ if.then17:                                        ; preds = %if.else
   store i8 %assignment_value32, ptr %second, align 1
   %first33 = load i8, ptr %first, align 1
   %second34 = load i8, ptr %second, align 1
-  %call = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616469785f66726f6d5f707265666978(i8 %first33, i8 %second34)
+  %call = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f72616469785f66726f6d5f707265666978(i8 %first33, i8 %second34)
   store i8 %call, ptr %detected, align 1
   %detected35 = load i8, ptr %detected, align 1
   store i8 %detected35, ptr %assignment_value36, align 1
@@ -3824,13 +3824,13 @@ if.merge18:                                       ; preds = %if.merge40, %if.els
   %length47 = getelementptr inbounds i8, ptr %text1, i8 8
   %place48 = load i64, ptr %length47, align 4
   %radix49 = load i8, ptr %radix, align 1
-  %call50 = call { i128, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f616363756d756c6174655f75313238(i32 %place45, i64 %start46, i64 %place48, i8 %radix49)
+  %call50 = call { i128, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f616363756d756c6174655f75313238(i32 %place45, i64 %start46, i64 %place48, i8 %radix49)
   %output = extractvalue { i128, i1 } %call50, 0
   store i128 %output, ptr %magnitude, align 4
   %output51 = extractvalue { i128, i1 } %call50, 1
   store i1 %output51, ptr %valid, align 1
   %magnitude52 = load i128, ptr %magnitude, align 4
-  %call53 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f636865636b5f753332(i128 %magnitude52)
+  %call53 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f636865636b5f753332(i128 %magnitude52)
   store i1 %call53, ptr %fits, align 1
   %valid54 = load i1, ptr %valid, align 1
   br i1 %valid54, label %short_circuit.rhs55, label %short_circuit.merge56
@@ -3892,7 +3892,7 @@ allocation_continue:                              ; preds = %return_result_copy_
   br label %return_result_merge_2
 }
 
-define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f753634(ptr %text) #0 {
+define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f753634(ptr %text) #0 {
 entry:
   %assignment_value66 = alloca i32, align 4
   %assignment_value64 = alloca i64, align 8
@@ -4002,7 +4002,7 @@ if.then18:                                        ; preds = %if.else
   store i8 %assignment_value33, ptr %second, align 1
   %first34 = load i8, ptr %first, align 1
   %second35 = load i8, ptr %second, align 1
-  %call = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616469785f66726f6d5f707265666978(i8 %first34, i8 %second35)
+  %call = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f72616469785f66726f6d5f707265666978(i8 %first34, i8 %second35)
   store i8 %call, ptr %detected, align 1
   %detected36 = load i8, ptr %detected, align 1
   store i8 %detected36, ptr %assignment_value37, align 1
@@ -4019,13 +4019,13 @@ if.merge19:                                       ; preds = %if.merge41, %if.els
   %length48 = getelementptr inbounds i8, ptr %text1, i8 8
   %place49 = load i64, ptr %length48, align 4
   %radix50 = load i8, ptr %radix, align 1
-  %call51 = call { i128, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f616363756d756c6174655f75313238(i32 %place46, i64 %start47, i64 %place49, i8 %radix50)
+  %call51 = call { i128, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f616363756d756c6174655f75313238(i32 %place46, i64 %start47, i64 %place49, i8 %radix50)
   %output = extractvalue { i128, i1 } %call51, 0
   store i128 %output, ptr %magnitude, align 4
   %output52 = extractvalue { i128, i1 } %call51, 1
   store i1 %output52, ptr %valid, align 1
   %magnitude53 = load i128, ptr %magnitude, align 4
-  %call54 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f636865636b5f753634(i128 %magnitude53)
+  %call54 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f636865636b5f753634(i128 %magnitude53)
   store i1 %call54, ptr %fits, align 1
   %valid55 = load i1, ptr %valid, align 1
   br i1 %valid55, label %short_circuit.rhs56, label %short_circuit.merge57
@@ -4087,7 +4087,7 @@ allocation_continue:                              ; preds = %return_result_copy_
   br label %return_result_merge_2
 }
 
-define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f75313238(ptr %text) #0 {
+define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f75313238(ptr %text) #0 {
 entry:
   %assignment_value64 = alloca i32, align 4
   %assignment_value62 = alloca i128, align 8
@@ -4196,7 +4196,7 @@ if.then17:                                        ; preds = %if.else
   store i8 %assignment_value32, ptr %second, align 1
   %first33 = load i8, ptr %first, align 1
   %second34 = load i8, ptr %second, align 1
-  %call = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616469785f66726f6d5f707265666978(i8 %first33, i8 %second34)
+  %call = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f72616469785f66726f6d5f707265666978(i8 %first33, i8 %second34)
   store i8 %call, ptr %detected, align 1
   %detected35 = load i8, ptr %detected, align 1
   store i8 %detected35, ptr %assignment_value36, align 1
@@ -4213,13 +4213,13 @@ if.merge18:                                       ; preds = %if.merge40, %if.els
   %length47 = getelementptr inbounds i8, ptr %text1, i8 8
   %place48 = load i64, ptr %length47, align 4
   %radix49 = load i8, ptr %radix, align 1
-  %call50 = call { i128, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f616363756d756c6174655f75313238(i32 %place45, i64 %start46, i64 %place48, i8 %radix49)
+  %call50 = call { i128, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f616363756d756c6174655f75313238(i32 %place45, i64 %start46, i64 %place48, i8 %radix49)
   %output = extractvalue { i128, i1 } %call50, 0
   store i128 %output, ptr %magnitude, align 4
   %output51 = extractvalue { i128, i1 } %call50, 1
   store i1 %output51, ptr %valid, align 1
   %magnitude52 = load i128, ptr %magnitude, align 4
-  %call53 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f636865636b5f75313238(i128 %magnitude52)
+  %call53 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f636865636b5f75313238(i128 %magnitude52)
   store i1 %call53, ptr %fits, align 1
   %valid54 = load i1, ptr %valid, align 1
   br i1 %valid54, label %short_circuit.rhs55, label %short_circuit.merge56
@@ -4280,7 +4280,7 @@ allocation_continue:                              ; preds = %return_result_copy_
   br label %return_result_merge_2
 }
 
-define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f6938(ptr %text) #0 {
+define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f6938(ptr %text) #0 {
 entry:
   %assignment_value108 = alloca i32, align 4
   %assignment_value106 = alloca i8, align 1
@@ -4374,7 +4374,7 @@ if.else:                                          ; preds = %short_circuit.merge
   %assignment_value15 = load i8, ptr %assignment_value14, align 1
   store i8 %assignment_value15, ptr %first, align 1
   %first16 = load i8, ptr %first, align 1
-  %call = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f7369676e(i8 %first16)
+  %call = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f69735f7369676e(i8 %first16)
   br i1 %call, label %if.then17, label %if.merge18
 
 if.merge:                                         ; preds = %if.merge92, %if.then
@@ -4446,7 +4446,7 @@ if.then29:                                        ; preds = %if.merge18
   store i8 %assignment_value60, ptr %prefix_second, align 1
   %prefix_first61 = load i8, ptr %prefix_first, align 1
   %prefix_second62 = load i8, ptr %prefix_second, align 1
-  %call63 = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616469785f66726f6d5f707265666978(i8 %prefix_first61, i8 %prefix_second62)
+  %call63 = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f72616469785f66726f6d5f707265666978(i8 %prefix_first61, i8 %prefix_second62)
   store i8 %call63, ptr %detected, align 1
   %detected64 = load i8, ptr %detected, align 1
   store i8 %detected64, ptr %assignment_value65, align 1
@@ -4463,14 +4463,14 @@ if.merge30:                                       ; preds = %if.merge69, %if.mer
   %length78 = getelementptr inbounds i8, ptr %text1, i8 8
   %place79 = load i64, ptr %length78, align 4
   %radix80 = load i8, ptr %radix, align 1
-  %call81 = call { i128, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f616363756d756c6174655f693132385f6e6567(i32 %place76, i64 %start77, i64 %place79, i8 %radix80)
+  %call81 = call { i128, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f616363756d756c6174655f693132385f6e6567(i32 %place76, i64 %start77, i64 %place79, i8 %radix80)
   %output = extractvalue { i128, i1 } %call81, 0
   store i128 %output, ptr %magnitude, align 4
   %output82 = extractvalue { i128, i1 } %call81, 1
   store i1 %output82, ptr %valid, align 1
   %magnitude83 = load i128, ptr %magnitude, align 4
   %negative84 = load i1, ptr %negative, align 1
-  %call85 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f636865636b5f6938(i128 %magnitude83, i1 %negative84)
+  %call85 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f636865636b5f6938(i128 %magnitude83, i1 %negative84)
   store i1 %call85, ptr %fits, align 1
   %valid86 = load i1, ptr %valid, align 1
   br i1 %valid86, label %short_circuit.rhs87, label %short_circuit.merge88
@@ -4553,7 +4553,7 @@ allocation_continue:                              ; preds = %return_result_copy_
   br label %return_result_merge_2
 }
 
-define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f693136(ptr %text) #0 {
+define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f693136(ptr %text) #0 {
 entry:
   %assignment_value108 = alloca i32, align 4
   %assignment_value106 = alloca i16, align 2
@@ -4647,7 +4647,7 @@ if.else:                                          ; preds = %short_circuit.merge
   %assignment_value15 = load i8, ptr %assignment_value14, align 1
   store i8 %assignment_value15, ptr %first, align 1
   %first16 = load i8, ptr %first, align 1
-  %call = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f7369676e(i8 %first16)
+  %call = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f69735f7369676e(i8 %first16)
   br i1 %call, label %if.then17, label %if.merge18
 
 if.merge:                                         ; preds = %if.merge92, %if.then
@@ -4719,7 +4719,7 @@ if.then29:                                        ; preds = %if.merge18
   store i8 %assignment_value60, ptr %prefix_second, align 1
   %prefix_first61 = load i8, ptr %prefix_first, align 1
   %prefix_second62 = load i8, ptr %prefix_second, align 1
-  %call63 = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616469785f66726f6d5f707265666978(i8 %prefix_first61, i8 %prefix_second62)
+  %call63 = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f72616469785f66726f6d5f707265666978(i8 %prefix_first61, i8 %prefix_second62)
   store i8 %call63, ptr %detected, align 1
   %detected64 = load i8, ptr %detected, align 1
   store i8 %detected64, ptr %assignment_value65, align 1
@@ -4736,14 +4736,14 @@ if.merge30:                                       ; preds = %if.merge69, %if.mer
   %length78 = getelementptr inbounds i8, ptr %text1, i8 8
   %place79 = load i64, ptr %length78, align 4
   %radix80 = load i8, ptr %radix, align 1
-  %call81 = call { i128, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f616363756d756c6174655f693132385f6e6567(i32 %place76, i64 %start77, i64 %place79, i8 %radix80)
+  %call81 = call { i128, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f616363756d756c6174655f693132385f6e6567(i32 %place76, i64 %start77, i64 %place79, i8 %radix80)
   %output = extractvalue { i128, i1 } %call81, 0
   store i128 %output, ptr %magnitude, align 4
   %output82 = extractvalue { i128, i1 } %call81, 1
   store i1 %output82, ptr %valid, align 1
   %magnitude83 = load i128, ptr %magnitude, align 4
   %negative84 = load i1, ptr %negative, align 1
-  %call85 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f636865636b5f693136(i128 %magnitude83, i1 %negative84)
+  %call85 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f636865636b5f693136(i128 %magnitude83, i1 %negative84)
   store i1 %call85, ptr %fits, align 1
   %valid86 = load i1, ptr %valid, align 1
   br i1 %valid86, label %short_circuit.rhs87, label %short_circuit.merge88
@@ -4826,7 +4826,7 @@ allocation_continue:                              ; preds = %return_result_copy_
   br label %return_result_merge_2
 }
 
-define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f693332(ptr %text) #0 {
+define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f693332(ptr %text) #0 {
 entry:
   %assignment_value108 = alloca i32, align 4
   %assignment_value106 = alloca i32, align 4
@@ -4920,7 +4920,7 @@ if.else:                                          ; preds = %short_circuit.merge
   %assignment_value15 = load i8, ptr %assignment_value14, align 1
   store i8 %assignment_value15, ptr %first, align 1
   %first16 = load i8, ptr %first, align 1
-  %call = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f7369676e(i8 %first16)
+  %call = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f69735f7369676e(i8 %first16)
   br i1 %call, label %if.then17, label %if.merge18
 
 if.merge:                                         ; preds = %if.merge92, %if.then
@@ -4992,7 +4992,7 @@ if.then29:                                        ; preds = %if.merge18
   store i8 %assignment_value60, ptr %prefix_second, align 1
   %prefix_first61 = load i8, ptr %prefix_first, align 1
   %prefix_second62 = load i8, ptr %prefix_second, align 1
-  %call63 = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616469785f66726f6d5f707265666978(i8 %prefix_first61, i8 %prefix_second62)
+  %call63 = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f72616469785f66726f6d5f707265666978(i8 %prefix_first61, i8 %prefix_second62)
   store i8 %call63, ptr %detected, align 1
   %detected64 = load i8, ptr %detected, align 1
   store i8 %detected64, ptr %assignment_value65, align 1
@@ -5009,14 +5009,14 @@ if.merge30:                                       ; preds = %if.merge69, %if.mer
   %length78 = getelementptr inbounds i8, ptr %text1, i8 8
   %place79 = load i64, ptr %length78, align 4
   %radix80 = load i8, ptr %radix, align 1
-  %call81 = call { i128, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f616363756d756c6174655f693132385f6e6567(i32 %place76, i64 %start77, i64 %place79, i8 %radix80)
+  %call81 = call { i128, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f616363756d756c6174655f693132385f6e6567(i32 %place76, i64 %start77, i64 %place79, i8 %radix80)
   %output = extractvalue { i128, i1 } %call81, 0
   store i128 %output, ptr %magnitude, align 4
   %output82 = extractvalue { i128, i1 } %call81, 1
   store i1 %output82, ptr %valid, align 1
   %magnitude83 = load i128, ptr %magnitude, align 4
   %negative84 = load i1, ptr %negative, align 1
-  %call85 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f636865636b5f693332(i128 %magnitude83, i1 %negative84)
+  %call85 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f636865636b5f693332(i128 %magnitude83, i1 %negative84)
   store i1 %call85, ptr %fits, align 1
   %valid86 = load i1, ptr %valid, align 1
   br i1 %valid86, label %short_circuit.rhs87, label %short_circuit.merge88
@@ -5099,7 +5099,7 @@ allocation_continue:                              ; preds = %return_result_copy_
   br label %return_result_merge_2
 }
 
-define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f693634(ptr %text) #0 {
+define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f693634(ptr %text) #0 {
 entry:
   %assignment_value108 = alloca i32, align 4
   %assignment_value106 = alloca i64, align 8
@@ -5193,7 +5193,7 @@ if.else:                                          ; preds = %short_circuit.merge
   %assignment_value15 = load i8, ptr %assignment_value14, align 1
   store i8 %assignment_value15, ptr %first, align 1
   %first16 = load i8, ptr %first, align 1
-  %call = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f7369676e(i8 %first16)
+  %call = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f69735f7369676e(i8 %first16)
   br i1 %call, label %if.then17, label %if.merge18
 
 if.merge:                                         ; preds = %if.merge92, %if.then
@@ -5265,7 +5265,7 @@ if.then29:                                        ; preds = %if.merge18
   store i8 %assignment_value60, ptr %prefix_second, align 1
   %prefix_first61 = load i8, ptr %prefix_first, align 1
   %prefix_second62 = load i8, ptr %prefix_second, align 1
-  %call63 = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616469785f66726f6d5f707265666978(i8 %prefix_first61, i8 %prefix_second62)
+  %call63 = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f72616469785f66726f6d5f707265666978(i8 %prefix_first61, i8 %prefix_second62)
   store i8 %call63, ptr %detected, align 1
   %detected64 = load i8, ptr %detected, align 1
   store i8 %detected64, ptr %assignment_value65, align 1
@@ -5282,14 +5282,14 @@ if.merge30:                                       ; preds = %if.merge69, %if.mer
   %length78 = getelementptr inbounds i8, ptr %text1, i8 8
   %place79 = load i64, ptr %length78, align 4
   %radix80 = load i8, ptr %radix, align 1
-  %call81 = call { i128, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f616363756d756c6174655f693132385f6e6567(i32 %place76, i64 %start77, i64 %place79, i8 %radix80)
+  %call81 = call { i128, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f616363756d756c6174655f693132385f6e6567(i32 %place76, i64 %start77, i64 %place79, i8 %radix80)
   %output = extractvalue { i128, i1 } %call81, 0
   store i128 %output, ptr %magnitude, align 4
   %output82 = extractvalue { i128, i1 } %call81, 1
   store i1 %output82, ptr %valid, align 1
   %magnitude83 = load i128, ptr %magnitude, align 4
   %negative84 = load i1, ptr %negative, align 1
-  %call85 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f636865636b5f693634(i128 %magnitude83, i1 %negative84)
+  %call85 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f636865636b5f693634(i128 %magnitude83, i1 %negative84)
   store i1 %call85, ptr %fits, align 1
   %valid86 = load i1, ptr %valid, align 1
   br i1 %valid86, label %short_circuit.rhs87, label %short_circuit.merge88
@@ -5372,7 +5372,7 @@ allocation_continue:                              ; preds = %return_result_copy_
   br label %return_result_merge_2
 }
 
-define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69313238(ptr %text) #0 {
+define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f69313238(ptr %text) #0 {
 entry:
   %assignment_value123 = alloca i32, align 4
   %assignment_value121 = alloca i128, align 8
@@ -5475,7 +5475,7 @@ if.else:                                          ; preds = %short_circuit.merge
   %assignment_value15 = load i8, ptr %assignment_value14, align 1
   store i8 %assignment_value15, ptr %first, align 1
   %first16 = load i8, ptr %first, align 1
-  %call = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f7369676e(i8 %first16)
+  %call = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f69735f7369676e(i8 %first16)
   br i1 %call, label %if.then17, label %if.merge18
 
 if.merge:                                         ; preds = %if.merge92, %if.then
@@ -5547,7 +5547,7 @@ if.then29:                                        ; preds = %if.merge18
   store i8 %assignment_value60, ptr %prefix_second, align 1
   %prefix_first61 = load i8, ptr %prefix_first, align 1
   %prefix_second62 = load i8, ptr %prefix_second, align 1
-  %call63 = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616469785f66726f6d5f707265666978(i8 %prefix_first61, i8 %prefix_second62)
+  %call63 = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f72616469785f66726f6d5f707265666978(i8 %prefix_first61, i8 %prefix_second62)
   store i8 %call63, ptr %detected, align 1
   %detected64 = load i8, ptr %detected, align 1
   store i8 %detected64, ptr %assignment_value65, align 1
@@ -5564,14 +5564,14 @@ if.merge30:                                       ; preds = %if.merge69, %if.mer
   %length78 = getelementptr inbounds i8, ptr %text1, i8 8
   %place79 = load i64, ptr %length78, align 4
   %radix80 = load i8, ptr %radix, align 1
-  %call81 = call { i128, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f616363756d756c6174655f693132385f6e6567(i32 %place76, i64 %start77, i64 %place79, i8 %radix80)
+  %call81 = call { i128, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f616363756d756c6174655f693132385f6e6567(i32 %place76, i64 %start77, i64 %place79, i8 %radix80)
   %output = extractvalue { i128, i1 } %call81, 0
   store i128 %output, ptr %magnitude, align 4
   %output82 = extractvalue { i128, i1 } %call81, 1
   store i1 %output82, ptr %valid, align 1
   %magnitude83 = load i128, ptr %magnitude, align 4
   %negative84 = load i1, ptr %negative, align 1
-  %call85 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f636865636b5f69313238(i128 %magnitude83, i1 %negative84)
+  %call85 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f636865636b5f69313238(i128 %magnitude83, i1 %negative84)
   store i1 %call85, ptr %fits, align 1
   %valid86 = load i1, ptr %valid, align 1
   br i1 %valid86, label %short_circuit.rhs87, label %short_circuit.merge88
@@ -5676,7 +5676,7 @@ allocation_continue:                              ; preds = %return_result_copy_
   br label %return_result_merge_2
 }
 
-define i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f666c6f61745f62797465(i32 %data, i64 %index) {
+define i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f666c6f61745f62797465(i32 %data, i64 %index) {
 entry:
   %assignment_value = alloca i8, align 1
   %byte = alloca i8, align 1
@@ -5707,7 +5707,7 @@ entry:
   ret i8 %byte8
 }
 
-define i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f646f74(i8 %byte) {
+define i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f69735f646f74(i8 %byte) {
 entry:
   %byte1 = alloca i8, align 1
   store i8 %byte, ptr %byte1, align 1
@@ -5716,7 +5716,7 @@ entry:
   ret i1 %eq
 }
 
-define i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f65(i8 %byte) {
+define i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f69735f65(i8 %byte) {
 entry:
   %byte1 = alloca i8, align 1
   store i8 %byte, ptr %byte1, align 1
@@ -5734,7 +5734,7 @@ short_circuit.merge:                              ; preds = %short_circuit.rhs, 
   ret i1 %short_circuit
 }
 
-define i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f64696769743130(i8 %byte) {
+define i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f69735f64696769743130(i8 %byte) {
 entry:
   %byte1 = alloca i8, align 1
   store i8 %byte, ptr %byte1, align 1
@@ -5752,7 +5752,7 @@ short_circuit.merge:                              ; preds = %short_circuit.rhs, 
   ret i1 %short_circuit
 }
 
-define { i64, double, i32, i1, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616e67655f666c6f61745f696e7465676572(i32 %data, i64 %pos, i64 %end, double %mant, i32 %extra_scale, i1 %valid, i1 %saw_int, i1 %last_underscore, i1 %int_done) {
+define { i64, double, i32, i1, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f72616e67655f666c6f61745f696e7465676572(i32 %data, i64 %pos, i64 %end, double %mant, i32 %extra_scale, i1 %valid, i1 %saw_int, i1 %last_underscore, i1 %int_done) {
 entry:
   %assignment_value161 = alloca i1, align 1
   %assignment_value159 = alloca i64, align 8
@@ -5882,7 +5882,7 @@ if.then21:                                        ; preds = %if.then
   %saw_int32 = load i1, ptr %saw_int7, align 1
   %last_underscore33 = load i1, ptr %last_underscore8, align 1
   %int_done34 = load i1, ptr %int_done9, align 1
-  %call = call { i64, double, i32, i1, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616e67655f666c6f61745f696e7465676572(i32 %data26, i64 %pos27, i64 %mid28, double %mant29, i32 %extra_scale30, i1 %valid31, i1 %saw_int32, i1 %last_underscore33, i1 %int_done34)
+  %call = call { i64, double, i32, i1, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f72616e67655f666c6f61745f696e7465676572(i32 %data26, i64 %pos27, i64 %mid28, double %mant29, i32 %extra_scale30, i1 %valid31, i1 %saw_int32, i1 %last_underscore33, i1 %int_done34)
   %output = extractvalue { i64, double, i32, i1, i1, i1, i1 } %call, 0
   store i64 %output, ptr %assignment_value, align 4
   %assignment_value35 = load i64, ptr %assignment_value, align 4
@@ -5917,13 +5917,13 @@ if.then21:                                        ; preds = %if.then
 if.else:                                          ; preds = %if.then
   %data93 = load i32, ptr %data1, align 4
   %pos94 = load i64, ptr %pos2, align 4
-  %call95 = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f666c6f61745f62797465(i32 %data93, i64 %pos94)
+  %call95 = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f666c6f61745f62797465(i32 %data93, i64 %pos94)
   store i8 %call95, ptr %byte, align 1
   %byte96 = load i8, ptr %byte, align 1
-  %call97 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f64696769743130(i8 %byte96)
+  %call97 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f69735f64696769743130(i8 %byte96)
   store i1 %call97, ptr %digit, align 1
   %byte98 = load i8, ptr %byte, align 1
-  %call99 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f756e64657273636f7265(i8 %byte98)
+  %call99 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f69735f756e64657273636f7265(i8 %byte98)
   store i1 %call99, ptr %underscore, align 1
   %digit100 = load i1, ptr %digit, align 1
   br i1 %digit100, label %if.then101, label %if.else102
@@ -5950,7 +5950,7 @@ if.then60:                                        ; preds = %short_circuit.merge
   %saw_int68 = load i1, ptr %saw_int7, align 1
   %last_underscore69 = load i1, ptr %last_underscore8, align 1
   %int_done70 = load i1, ptr %int_done9, align 1
-  %call71 = call { i64, double, i32, i1, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616e67655f666c6f61745f696e7465676572(i32 %data62, i64 %pos63, i64 %end64, double %mant65, i32 %extra_scale66, i1 %valid67, i1 %saw_int68, i1 %last_underscore69, i1 %int_done70)
+  %call71 = call { i64, double, i32, i1, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f72616e67655f666c6f61745f696e7465676572(i32 %data62, i64 %pos63, i64 %end64, double %mant65, i32 %extra_scale66, i1 %valid67, i1 %saw_int68, i1 %last_underscore69, i1 %int_done70)
   %output72 = extractvalue { i64, double, i32, i1, i1, i1, i1 } %call71, 0
   store i64 %output72, ptr %assignment_value73, align 4
   %assignment_value74 = load i64, ptr %assignment_value73, align 4
@@ -6088,7 +6088,7 @@ if.merge151:                                      ; preds = %if.then150, %if.mer
   br label %if.merge142
 }
 
-define { i64, double, i32, i32, i1, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616e67655f666c6f61745f6672616374696f6e(i32 %data, i64 %pos, i64 %end, double %mant, i32 %extra_scale, i32 %frac_count, i1 %valid, i1 %frac_started, i1 %frac_trail, i1 %frac_done) {
+define { i64, double, i32, i32, i1, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f72616e67655f666c6f61745f6672616374696f6e(i32 %data, i64 %pos, i64 %end, double %mant, i32 %extra_scale, i32 %frac_count, i1 %valid, i1 %frac_started, i1 %frac_trail, i1 %frac_done) {
 entry:
   %assignment_value180 = alloca i1, align 1
   %assignment_value178 = alloca i64, align 8
@@ -6228,7 +6228,7 @@ if.then22:                                        ; preds = %if.then
   %frac_started34 = load i1, ptr %frac_started8, align 1
   %frac_trail35 = load i1, ptr %frac_trail9, align 1
   %frac_done36 = load i1, ptr %frac_done10, align 1
-  %call = call { i64, double, i32, i32, i1, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616e67655f666c6f61745f6672616374696f6e(i32 %data27, i64 %pos28, i64 %mid29, double %mant30, i32 %extra_scale31, i32 %frac_count32, i1 %valid33, i1 %frac_started34, i1 %frac_trail35, i1 %frac_done36)
+  %call = call { i64, double, i32, i32, i1, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f72616e67655f666c6f61745f6672616374696f6e(i32 %data27, i64 %pos28, i64 %mid29, double %mant30, i32 %extra_scale31, i32 %frac_count32, i1 %valid33, i1 %frac_started34, i1 %frac_trail35, i1 %frac_done36)
   %output = extractvalue { i64, double, i32, i32, i1, i1, i1, i1 } %call, 0
   store i64 %output, ptr %assignment_value, align 4
   %assignment_value37 = load i64, ptr %assignment_value, align 4
@@ -6267,13 +6267,13 @@ if.then22:                                        ; preds = %if.then
 if.else:                                          ; preds = %if.then
   %data102 = load i32, ptr %data1, align 4
   %pos103 = load i64, ptr %pos2, align 4
-  %call104 = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f666c6f61745f62797465(i32 %data102, i64 %pos103)
+  %call104 = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f666c6f61745f62797465(i32 %data102, i64 %pos103)
   store i8 %call104, ptr %byte, align 1
   %byte105 = load i8, ptr %byte, align 1
-  %call106 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f64696769743130(i8 %byte105)
+  %call106 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f69735f64696769743130(i8 %byte105)
   store i1 %call106, ptr %digit, align 1
   %byte107 = load i8, ptr %byte, align 1
-  %call108 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f756e64657273636f7265(i8 %byte107)
+  %call108 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f69735f756e64657273636f7265(i8 %byte107)
   store i1 %call108, ptr %underscore, align 1
   %digit109 = load i1, ptr %digit, align 1
   br i1 %digit109, label %if.then110, label %if.else111
@@ -6301,7 +6301,7 @@ if.then65:                                        ; preds = %short_circuit.merge
   %frac_started74 = load i1, ptr %frac_started8, align 1
   %frac_trail75 = load i1, ptr %frac_trail9, align 1
   %frac_done76 = load i1, ptr %frac_done10, align 1
-  %call77 = call { i64, double, i32, i32, i1, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616e67655f666c6f61745f6672616374696f6e(i32 %data67, i64 %pos68, i64 %end69, double %mant70, i32 %extra_scale71, i32 %frac_count72, i1 %valid73, i1 %frac_started74, i1 %frac_trail75, i1 %frac_done76)
+  %call77 = call { i64, double, i32, i32, i1, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f72616e67655f666c6f61745f6672616374696f6e(i32 %data67, i64 %pos68, i64 %end69, double %mant70, i32 %extra_scale71, i32 %frac_count72, i1 %valid73, i1 %frac_started74, i1 %frac_trail75, i1 %frac_done76)
   %output78 = extractvalue { i64, double, i32, i32, i1, i1, i1, i1 } %call77, 0
   store i64 %output78, ptr %assignment_value79, align 4
   %assignment_value80 = load i64, ptr %assignment_value79, align 4
@@ -6458,7 +6458,7 @@ if.merge170:                                      ; preds = %if.then169, %if.mer
   br label %if.merge161
 }
 
-define { i64, i32, i1, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616e67655f666c6f61745f6578706f6e656e74(i32 %data, i64 %pos, i64 %end, i32 %exp_value, i1 %valid, i1 %exp_started, i1 %exp_trail, i1 %exp_done) {
+define { i64, i32, i1, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f72616e67655f666c6f61745f6578706f6e656e74(i32 %data, i64 %pos, i64 %end, i32 %exp_value, i1 %valid, i1 %exp_started, i1 %exp_trail, i1 %exp_done) {
 entry:
   %assignment_value141 = alloca i1, align 1
   %assignment_value139 = alloca i64, align 8
@@ -6576,7 +6576,7 @@ if.then20:                                        ; preds = %if.then
   %exp_started30 = load i1, ptr %exp_started6, align 1
   %exp_trail31 = load i1, ptr %exp_trail7, align 1
   %exp_done32 = load i1, ptr %exp_done8, align 1
-  %call = call { i64, i32, i1, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616e67655f666c6f61745f6578706f6e656e74(i32 %data25, i64 %pos26, i64 %mid27, i32 %exp_value28, i1 %valid29, i1 %exp_started30, i1 %exp_trail31, i1 %exp_done32)
+  %call = call { i64, i32, i1, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f72616e67655f666c6f61745f6578706f6e656e74(i32 %data25, i64 %pos26, i64 %mid27, i32 %exp_value28, i1 %valid29, i1 %exp_started30, i1 %exp_trail31, i1 %exp_done32)
   %output = extractvalue { i64, i32, i1, i1, i1, i1 } %call, 0
   store i64 %output, ptr %assignment_value, align 4
   %assignment_value33 = load i64, ptr %assignment_value, align 4
@@ -6607,13 +6607,13 @@ if.then20:                                        ; preds = %if.then
 if.else:                                          ; preds = %if.then
   %data84 = load i32, ptr %data1, align 4
   %pos85 = load i64, ptr %pos2, align 4
-  %call86 = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f666c6f61745f62797465(i32 %data84, i64 %pos85)
+  %call86 = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f666c6f61745f62797465(i32 %data84, i64 %pos85)
   store i8 %call86, ptr %byte, align 1
   %byte87 = load i8, ptr %byte, align 1
-  %call88 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f64696769743130(i8 %byte87)
+  %call88 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f69735f64696769743130(i8 %byte87)
   store i1 %call88, ptr %digit, align 1
   %byte89 = load i8, ptr %byte, align 1
-  %call90 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f756e64657273636f7265(i8 %byte89)
+  %call90 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f69735f756e64657273636f7265(i8 %byte89)
   store i1 %call90, ptr %underscore, align 1
   %digit91 = load i1, ptr %digit, align 1
   br i1 %digit91, label %if.then92, label %if.else93
@@ -6639,7 +6639,7 @@ if.then55:                                        ; preds = %short_circuit.merge
   %exp_started62 = load i1, ptr %exp_started6, align 1
   %exp_trail63 = load i1, ptr %exp_trail7, align 1
   %exp_done64 = load i1, ptr %exp_done8, align 1
-  %call65 = call { i64, i32, i1, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616e67655f666c6f61745f6578706f6e656e74(i32 %data57, i64 %pos58, i64 %end59, i32 %exp_value60, i1 %valid61, i1 %exp_started62, i1 %exp_trail63, i1 %exp_done64)
+  %call65 = call { i64, i32, i1, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f72616e67655f666c6f61745f6578706f6e656e74(i32 %data57, i64 %pos58, i64 %end59, i32 %exp_value60, i1 %valid61, i1 %exp_started62, i1 %exp_trail63, i1 %exp_done64)
   %output66 = extractvalue { i64, i32, i1, i1, i1, i1 } %call65, 0
   store i64 %output66, ptr %assignment_value67, align 4
   %assignment_value68 = load i64, ptr %assignment_value67, align 4
@@ -6758,7 +6758,7 @@ if.merge131:                                      ; preds = %if.then130, %if.mer
   br label %if.merge122
 }
 
-define double @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f7363616c655f666c6f61745f7570(double %scaled, i32 %steps) {
+define double @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f7363616c655f666c6f61745f7570(double %scaled, i32 %steps) {
 entry:
   %assignment_value19 = alloca double, align 8
   %assignment_value13 = alloca double, align 8
@@ -6798,7 +6798,7 @@ if.else:                                          ; preds = %if.then
   store i32 %div, ptr %half, align 4
   %scaled11 = load double, ptr %scaled1, align 8
   %half12 = load i32, ptr %half, align 4
-  %call = call double @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f7363616c655f666c6f61745f7570(double %scaled11, i32 %half12)
+  %call = call double @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f7363616c655f666c6f61745f7570(double %scaled11, i32 %half12)
   store double %call, ptr %assignment_value13, align 8
   %assignment_value14 = load double, ptr %assignment_value13, align 8
   store double %assignment_value14, ptr %scaled1, align 8
@@ -6806,7 +6806,7 @@ if.else:                                          ; preds = %if.then
   %steps16 = load i32, ptr %steps2, align 4
   %half17 = load i32, ptr %half, align 4
   %sub = sub i32 %steps16, %half17
-  %call18 = call double @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f7363616c655f666c6f61745f7570(double %scaled15, i32 %sub)
+  %call18 = call double @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f7363616c655f666c6f61745f7570(double %scaled15, i32 %sub)
   store double %call18, ptr %assignment_value19, align 8
   %assignment_value20 = load double, ptr %assignment_value19, align 8
   store double %assignment_value20, ptr %scaled1, align 8
@@ -6816,7 +6816,7 @@ if.merge6:                                        ; preds = %if.else, %if.then5
   br label %if.merge
 }
 
-define double @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f7363616c655f666c6f61745f646f776e(double %scaled, i32 %steps) {
+define double @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f7363616c655f666c6f61745f646f776e(double %scaled, i32 %steps) {
 entry:
   %assignment_value20 = alloca double, align 8
   %assignment_value14 = alloca double, align 8
@@ -6856,7 +6856,7 @@ if.else:                                          ; preds = %if.then
   store i32 %div11, ptr %half, align 4
   %scaled12 = load double, ptr %scaled1, align 8
   %half13 = load i32, ptr %half, align 4
-  %call = call double @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f7363616c655f666c6f61745f646f776e(double %scaled12, i32 %half13)
+  %call = call double @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f7363616c655f666c6f61745f646f776e(double %scaled12, i32 %half13)
   store double %call, ptr %assignment_value14, align 8
   %assignment_value15 = load double, ptr %assignment_value14, align 8
   store double %assignment_value15, ptr %scaled1, align 8
@@ -6864,7 +6864,7 @@ if.else:                                          ; preds = %if.then
   %steps17 = load i32, ptr %steps2, align 4
   %half18 = load i32, ptr %half, align 4
   %sub = sub i32 %steps17, %half18
-  %call19 = call double @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f7363616c655f666c6f61745f646f776e(double %scaled16, i32 %sub)
+  %call19 = call double @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f7363616c655f666c6f61745f646f776e(double %scaled16, i32 %sub)
   store double %call19, ptr %assignment_value20, align 8
   %assignment_value21 = load double, ptr %assignment_value20, align 8
   store double %assignment_value21, ptr %scaled1, align 8
@@ -6874,7 +6874,7 @@ if.merge6:                                        ; preds = %if.else, %if.then5
   br label %if.merge
 }
 
-define { double, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f666c6f61745f663634(i32 %data, i64 %start, i64 %end) {
+define { double, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f666c6f61745f663634(i32 %data, i64 %start, i64 %end) {
 entry:
   %assignment_value298 = alloca i1, align 1
   %assignment_value288 = alloca i1, align 1
@@ -6983,7 +6983,7 @@ entry:
   %saw_int15 = load i1, ptr %saw_int, align 1
   %last_underscore16 = load i1, ptr %last_underscore, align 1
   %int_done17 = load i1, ptr %int_done, align 1
-  %call = call { i64, double, i32, i1, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616e67655f666c6f61745f696e7465676572(i32 %data9, i64 %pos10, i64 %end11, double %mant12, i32 %extra_scale13, i1 %valid14, i1 %saw_int15, i1 %last_underscore16, i1 %int_done17)
+  %call = call { i64, double, i32, i1, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f72616e67655f666c6f61745f696e7465676572(i32 %data9, i64 %pos10, i64 %end11, double %mant12, i32 %extra_scale13, i1 %valid14, i1 %saw_int15, i1 %last_underscore16, i1 %int_done17)
   %output = extractvalue { i64, double, i32, i1, i1, i1, i1 } %call, 0
   store i64 %output, ptr %assignment_value, align 4
   %assignment_value18 = load i64, ptr %assignment_value, align 4
@@ -7055,10 +7055,10 @@ short_circuit.merge:                              ; preds = %short_circuit.rhs, 
 if.then50:                                        ; preds = %short_circuit.merge
   %data52 = load i32, ptr %data1, align 4
   %pos53 = load i64, ptr %pos, align 4
-  %call54 = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f666c6f61745f62797465(i32 %data52, i64 %pos53)
+  %call54 = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f666c6f61745f62797465(i32 %data52, i64 %pos53)
   store i8 %call54, ptr %byte, align 1
   %byte55 = load i8, ptr %byte, align 1
-  %call56 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f646f74(i8 %byte55)
+  %call56 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f69735f646f74(i8 %byte55)
   br i1 %call56, label %if.then57, label %if.merge58
 
 if.merge51:                                       ; preds = %if.merge58, %short_circuit.merge
@@ -7102,7 +7102,7 @@ if.then70:                                        ; preds = %short_circuit.merge
   %frac_started79 = load i1, ptr %frac_started, align 1
   %frac_trail80 = load i1, ptr %frac_trail, align 1
   %frac_done81 = load i1, ptr %frac_done, align 1
-  %call82 = call { i64, double, i32, i32, i1, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616e67655f666c6f61745f6672616374696f6e(i32 %data72, i64 %pos73, i64 %end74, double %mant75, i32 %extra_scale76, i32 %frac_count77, i1 %valid78, i1 %frac_started79, i1 %frac_trail80, i1 %frac_done81)
+  %call82 = call { i64, double, i32, i32, i1, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f72616e67655f666c6f61745f6672616374696f6e(i32 %data72, i64 %pos73, i64 %end74, double %mant75, i32 %extra_scale76, i32 %frac_count77, i1 %valid78, i1 %frac_started79, i1 %frac_trail80, i1 %frac_done81)
   %output83 = extractvalue { i64, double, i32, i32, i1, i1, i1, i1 } %call82, 0
   store i64 %output83, ptr %assignment_value84, align 4
   %assignment_value85 = load i64, ptr %assignment_value84, align 4
@@ -7165,10 +7165,10 @@ short_circuit.merge114:                           ; preds = %short_circuit.rhs11
 if.then119:                                       ; preds = %short_circuit.merge114
   %data121 = load i32, ptr %data1, align 4
   %pos122 = load i64, ptr %pos, align 4
-  %call123 = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f666c6f61745f62797465(i32 %data121, i64 %pos122)
+  %call123 = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f666c6f61745f62797465(i32 %data121, i64 %pos122)
   store i8 %call123, ptr %byte124, align 1
   %byte125 = load i8, ptr %byte124, align 1
-  %call126 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f65(i8 %byte125)
+  %call126 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f69735f65(i8 %byte125)
   br i1 %call126, label %if.then127, label %if.merge128
 
 if.merge120:                                      ; preds = %if.merge128, %short_circuit.merge114
@@ -7213,10 +7213,10 @@ if.merge142:                                      ; preds = %if.merge207, %short
 if.then146:                                       ; preds = %if.then141
   %data148 = load i32, ptr %data1, align 4
   %pos149 = load i64, ptr %pos, align 4
-  %call150 = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f666c6f61745f62797465(i32 %data148, i64 %pos149)
+  %call150 = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f666c6f61745f62797465(i32 %data148, i64 %pos149)
   store i8 %call150, ptr %byte151, align 1
   %byte152 = load i8, ptr %byte151, align 1
-  %call153 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f7369676e(i8 %byte152)
+  %call153 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f69735f7369676e(i8 %byte152)
   br i1 %call153, label %if.then154, label %if.else
 
 if.merge147:                                      ; preds = %if.merge155, %if.then141
@@ -7231,7 +7231,7 @@ if.merge147:                                      ; preds = %if.merge155, %if.th
   %exp_started177 = load i1, ptr %exp_started, align 1
   %exp_trail178 = load i1, ptr %exp_trail, align 1
   %exp_done179 = load i1, ptr %exp_done, align 1
-  %call180 = call { i64, i32, i1, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f72616e67655f666c6f61745f6578706f6e656e74(i32 %data172, i64 %pos173, i64 %end174, i32 %exp_value175, i1 %valid176, i1 %exp_started177, i1 %exp_trail178, i1 %exp_done179)
+  %call180 = call { i64, i32, i1, i1, i1, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f72616e67655f666c6f61745f6578706f6e656e74(i32 %data172, i64 %pos173, i64 %end174, i32 %exp_value175, i1 %valid176, i1 %exp_started177, i1 %exp_trail178, i1 %exp_done179)
   %output181 = extractvalue { i64, i32, i1, i1, i1, i1 } %call180, 0
   store i64 %output181, ptr %assignment_value182, align 4
   %assignment_value183 = load i64, ptr %assignment_value182, align 4
@@ -7274,7 +7274,7 @@ if.then154:                                       ; preds = %if.then146
 
 if.else:                                          ; preds = %if.then146
   %byte163 = load i8, ptr %byte151, align 1
-  %call164 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f706c7573(i8 %byte163)
+  %call164 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f69735f706c7573(i8 %byte163)
   br i1 %call164, label %if.then165, label %if.merge166
 
 if.merge155:                                      ; preds = %if.merge166, %if.then154
@@ -7409,7 +7409,7 @@ if.merge257:                                      ; preds = %if.then256, %if.els
 if.then266:                                       ; preds = %if.merge257
   %scaled269 = load double, ptr %scaled, align 8
   %steps270 = load i32, ptr %steps, align 4
-  %call271 = call double @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f7363616c655f666c6f61745f7570(double %scaled269, i32 %steps270)
+  %call271 = call double @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f7363616c655f666c6f61745f7570(double %scaled269, i32 %steps270)
   store double %call271, ptr %assignment_value272, align 8
   %assignment_value273 = load double, ptr %assignment_value272, align 8
   store double %assignment_value273, ptr %scaled, align 8
@@ -7418,7 +7418,7 @@ if.then266:                                       ; preds = %if.merge257
 if.else267:                                       ; preds = %if.merge257
   %scaled274 = load double, ptr %scaled, align 8
   %steps275 = load i32, ptr %steps, align 4
-  %call276 = call double @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f7363616c655f666c6f61745f646f776e(double %scaled274, i32 %steps275)
+  %call276 = call double @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f7363616c655f666c6f61745f646f776e(double %scaled274, i32 %steps275)
   store double %call276, ptr %assignment_value277, align 8
   %assignment_value278 = load double, ptr %assignment_value277, align 8
   store double %assignment_value278, ptr %scaled, align 8
@@ -7471,7 +7471,7 @@ if.merge297:                                      ; preds = %if.then296, %short_
   ret { double, i1 } %output303
 }
 
-define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f663332(ptr %text) #0 {
+define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f663332(ptr %text) #0 {
 entry:
   %assignment_value54 = alloca i32, align 4
   %out = alloca float, align 4
@@ -7529,16 +7529,16 @@ if.else:                                          ; preds = %short_circuit.merge
   %data6 = getelementptr inbounds i8, ptr %text1, i8 0
   %place7 = load i32, ptr %data6, align 4
   %zero8 = load i64, ptr %zero, align 4
-  %call = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f666c6f61745f62797465(i32 %place7, i64 %zero8)
+  %call = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f666c6f61745f62797465(i32 %place7, i64 %zero8)
   store i8 %call, ptr %first, align 1
   %first9 = load i8, ptr %first, align 1
-  %call10 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f706c7573(i8 %first9)
+  %call10 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f69735f706c7573(i8 %first9)
   store i1 %call10, ptr %rejected, align 1
   %zero11 = load i64, ptr %zero, align 4
   store i64 %zero11, ptr %pos, align 4
   store i1 false, ptr %negative, align 1
   %first12 = load i8, ptr %first, align 1
-  %call13 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f7369676e(i8 %first12)
+  %call13 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f69735f7369676e(i8 %first12)
   br i1 %call13, label %if.then14, label %if.merge15
 
 if.merge:                                         ; preds = %if.merge23, %if.then
@@ -7567,7 +7567,7 @@ if.then22:                                        ; preds = %if.merge15
   %pos26 = load i64, ptr %pos, align 4
   %length27 = getelementptr inbounds i8, ptr %text1, i8 8
   %place28 = load i64, ptr %length27, align 4
-  %call29 = call { double, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f666c6f61745f663634(i32 %place25, i64 %pos26, i64 %place28)
+  %call29 = call { double, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f666c6f61745f663634(i32 %place25, i64 %pos26, i64 %place28)
   %output = extractvalue { double, i1 } %call29, 0
   store double %output, ptr %magnitude, align 8
   %output30 = extractvalue { double, i1 } %call29, 1
@@ -7655,7 +7655,7 @@ allocation_continue:                              ; preds = %return_result_copy_
   br label %return_result_merge_2
 }
 
-define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f663634(ptr %text) #0 {
+define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f663634(ptr %text) #0 {
 entry:
   %assignment_value45 = alloca i32, align 4
   %out = alloca double, align 8
@@ -7709,16 +7709,16 @@ if.else:                                          ; preds = %short_circuit.merge
   %data6 = getelementptr inbounds i8, ptr %text1, i8 0
   %place7 = load i32, ptr %data6, align 4
   %zero8 = load i64, ptr %zero, align 4
-  %call = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f666c6f61745f62797465(i32 %place7, i64 %zero8)
+  %call = call i8 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f666c6f61745f62797465(i32 %place7, i64 %zero8)
   store i8 %call, ptr %first, align 1
   %first9 = load i8, ptr %first, align 1
-  %call10 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f706c7573(i8 %first9)
+  %call10 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f69735f706c7573(i8 %first9)
   store i1 %call10, ptr %rejected, align 1
   %zero11 = load i64, ptr %zero, align 4
   store i64 %zero11, ptr %pos, align 4
   store i1 false, ptr %negative, align 1
   %first12 = load i8, ptr %first, align 1
-  %call13 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69735f7369676e(i8 %first12)
+  %call13 = call i1 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f69735f7369676e(i8 %first12)
   br i1 %call13, label %if.then14, label %if.merge15
 
 if.merge:                                         ; preds = %if.merge23, %if.then
@@ -7747,7 +7747,7 @@ if.then22:                                        ; preds = %if.merge15
   %pos26 = load i64, ptr %pos, align 4
   %length27 = getelementptr inbounds i8, ptr %text1, i8 8
   %place28 = load i64, ptr %length27, align 4
-  %call29 = call { double, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f666c6f61745f663634(i32 %place25, i64 %pos26, i64 %place28)
+  %call29 = call { double, i1 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f666c6f61745f663634(i32 %place25, i64 %pos26, i64 %place28)
   %output = extractvalue { double, i1 } %call29, 0
   store double %output, ptr %magnitude, align 8
   %output30 = extractvalue { double, i1 } %call29, 1
@@ -7813,7 +7813,7 @@ allocation_continue:                              ; preds = %return_result_copy_
   br label %return_result_merge_2
 }
 
-define internal ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f626f6f6c(i1 %value, ptr %0) #0 {
+define internal ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f626f6f6c(i1 %value, ptr %0) #0 {
 entry:
   %text = alloca [16 x i8], align 8
   %struct_literal = alloca [16 x i8], align 8
@@ -7905,7 +7905,7 @@ if.merge:                                         ; preds = %if.then, %allocatio
   ret ptr %allocation
 }
 
-define internal ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f63686172(i32 %value, ptr %0) #0 {
+define internal ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f63686172(i32 %value, ptr %0) #0 {
 entry:
   %text = alloca [16 x i8], align 8
   %struct_literal = alloca [16 x i8], align 8
@@ -8171,7 +8171,7 @@ if.merge92:                                       ; preds = %if.then91, %if.merg
   ret ptr %allocation
 }
 
-define i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6469676974735f6938(ptr %scratch, i64 %index, i8 %remaining, i1 %negative, i64 %capacity) {
+define i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f6469676974735f6938(ptr %scratch, i64 %index, i8 %remaining, i1 %negative, i64 %capacity) {
 entry:
   %assignment_value46 = alloca i8, align 1
   %assignment_value42 = alloca i64, align 8
@@ -8247,7 +8247,7 @@ if.merge10:                                       ; preds = %if.then9, %if.then
   %scratch22 = load ptr, ptr %scratch1, align 8
   %index23 = load i64, ptr %index2, align 4
   %capacity24 = load i64, ptr %capacity5, align 4
-  call void @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f636f6d706163745f6279746573(ptr %scratch22, i64 0, i64 %index23, i64 %capacity24)
+  call void @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f636f6d706163745f6279746573(ptr %scratch22, i64 0, i64 %index23, i64 %capacity24)
   %length25 = load i64, ptr %length, align 4
   br label %if.merge
 
@@ -8291,11 +8291,11 @@ if.merge30:                                       ; preds = %if.then29, %if.else
   %div = sdiv i8 %remaining53, %ten54
   %negative55 = load i1, ptr %negative4, align 1
   %capacity56 = load i64, ptr %capacity5, align 4
-  %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6469676974735f6938(ptr %scratch51, i64 %index52, i8 %div, i1 %negative55, i64 %capacity56)
+  %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f6469676974735f6938(ptr %scratch51, i64 %index52, i8 %div, i1 %negative55, i64 %capacity56)
   br label %if.merge
 }
 
-define i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6469676974735f693136(ptr %scratch, i64 %index, i16 %remaining, i1 %negative, i64 %capacity) {
+define i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f6469676974735f693136(ptr %scratch, i64 %index, i16 %remaining, i1 %negative, i64 %capacity) {
 entry:
   %assignment_value45 = alloca i8, align 1
   %assignment_value41 = alloca i64, align 8
@@ -8370,7 +8370,7 @@ if.merge10:                                       ; preds = %if.then9, %if.then
   %scratch22 = load ptr, ptr %scratch1, align 8
   %index23 = load i64, ptr %index2, align 4
   %capacity24 = load i64, ptr %capacity5, align 4
-  call void @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f636f6d706163745f6279746573(ptr %scratch22, i64 0, i64 %index23, i64 %capacity24)
+  call void @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f636f6d706163745f6279746573(ptr %scratch22, i64 0, i64 %index23, i64 %capacity24)
   %length25 = load i64, ptr %length, align 4
   br label %if.merge
 
@@ -8411,11 +8411,11 @@ if.merge30:                                       ; preds = %if.then29, %if.else
   %div = sdiv i16 %remaining52, %ten53
   %negative54 = load i1, ptr %negative4, align 1
   %capacity55 = load i64, ptr %capacity5, align 4
-  %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6469676974735f693136(ptr %scratch50, i64 %index51, i16 %div, i1 %negative54, i64 %capacity55)
+  %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f6469676974735f693136(ptr %scratch50, i64 %index51, i16 %div, i1 %negative54, i64 %capacity55)
   br label %if.merge
 }
 
-define i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6469676974735f693332(ptr %scratch, i64 %index, i32 %remaining, i1 %negative, i64 %capacity) {
+define i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f6469676974735f693332(ptr %scratch, i64 %index, i32 %remaining, i1 %negative, i64 %capacity) {
 entry:
   %assignment_value45 = alloca i8, align 1
   %assignment_value41 = alloca i64, align 8
@@ -8490,7 +8490,7 @@ if.merge10:                                       ; preds = %if.then9, %if.then
   %scratch22 = load ptr, ptr %scratch1, align 8
   %index23 = load i64, ptr %index2, align 4
   %capacity24 = load i64, ptr %capacity5, align 4
-  call void @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f636f6d706163745f6279746573(ptr %scratch22, i64 0, i64 %index23, i64 %capacity24)
+  call void @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f636f6d706163745f6279746573(ptr %scratch22, i64 0, i64 %index23, i64 %capacity24)
   %length25 = load i64, ptr %length, align 4
   br label %if.merge
 
@@ -8531,11 +8531,11 @@ if.merge30:                                       ; preds = %if.then29, %if.else
   %div = sdiv i32 %remaining52, %ten53
   %negative54 = load i1, ptr %negative4, align 1
   %capacity55 = load i64, ptr %capacity5, align 4
-  %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6469676974735f693332(ptr %scratch50, i64 %index51, i32 %div, i1 %negative54, i64 %capacity55)
+  %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f6469676974735f693332(ptr %scratch50, i64 %index51, i32 %div, i1 %negative54, i64 %capacity55)
   br label %if.merge
 }
 
-define i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6469676974735f693634(ptr %scratch, i64 %index, i64 %remaining, i1 %negative, i64 %capacity) {
+define i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f6469676974735f693634(ptr %scratch, i64 %index, i64 %remaining, i1 %negative, i64 %capacity) {
 entry:
   %assignment_value45 = alloca i8, align 1
   %assignment_value41 = alloca i64, align 8
@@ -8610,7 +8610,7 @@ if.merge10:                                       ; preds = %if.then9, %if.then
   %scratch22 = load ptr, ptr %scratch1, align 8
   %index23 = load i64, ptr %index2, align 4
   %capacity24 = load i64, ptr %capacity5, align 4
-  call void @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f636f6d706163745f6279746573(ptr %scratch22, i64 0, i64 %index23, i64 %capacity24)
+  call void @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f636f6d706163745f6279746573(ptr %scratch22, i64 0, i64 %index23, i64 %capacity24)
   %length25 = load i64, ptr %length, align 4
   br label %if.merge
 
@@ -8651,11 +8651,11 @@ if.merge30:                                       ; preds = %if.then29, %if.else
   %div = sdiv i64 %remaining52, %ten53
   %negative54 = load i1, ptr %negative4, align 1
   %capacity55 = load i64, ptr %capacity5, align 4
-  %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6469676974735f693634(ptr %scratch50, i64 %index51, i64 %div, i1 %negative54, i64 %capacity55)
+  %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f6469676974735f693634(ptr %scratch50, i64 %index51, i64 %div, i1 %negative54, i64 %capacity55)
   br label %if.merge
 }
 
-define i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6469676974735f7538(ptr %scratch, i64 %index, i8 %remaining, i64 %capacity) {
+define i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f6469676974735f7538(ptr %scratch, i64 %index, i8 %remaining, i64 %capacity) {
 entry:
   %assignment_value21 = alloca i8, align 1
   %assignment_value = alloca i64, align 8
@@ -8687,7 +8687,7 @@ if.then:                                          ; preds = %entry
   %scratch9 = load ptr, ptr %scratch1, align 8
   %index10 = load i64, ptr %index2, align 4
   %capacity11 = load i64, ptr %capacity4, align 4
-  call void @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f636f6d706163745f6279746573(ptr %scratch9, i64 0, i64 %index10, i64 %capacity11)
+  call void @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f636f6d706163745f6279746573(ptr %scratch9, i64 0, i64 %index10, i64 %capacity11)
   %length12 = load i64, ptr %length, align 4
   br label %if.merge
 
@@ -8720,7 +8720,7 @@ if.else:                                          ; preds = %entry
   %ten28 = load i8, ptr %ten, align 1
   %div = udiv i8 %remaining27, %ten28
   %capacity29 = load i64, ptr %capacity4, align 4
-  %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6469676974735f7538(ptr %scratch25, i64 %index26, i8 %div, i64 %capacity29)
+  %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f6469676974735f7538(ptr %scratch25, i64 %index26, i8 %div, i64 %capacity29)
   br label %if.merge
 
 if.merge:                                         ; preds = %if.else, %if.then
@@ -8728,7 +8728,7 @@ if.merge:                                         ; preds = %if.else, %if.then
   ret i64 %if
 }
 
-define i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6469676974735f753136(ptr %scratch, i64 %index, i16 %remaining, i64 %capacity) {
+define i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f6469676974735f753136(ptr %scratch, i64 %index, i16 %remaining, i64 %capacity) {
 entry:
   %assignment_value22 = alloca i8, align 1
   %assignment_value = alloca i64, align 8
@@ -8761,7 +8761,7 @@ if.then:                                          ; preds = %entry
   %scratch9 = load ptr, ptr %scratch1, align 8
   %index10 = load i64, ptr %index2, align 4
   %capacity11 = load i64, ptr %capacity4, align 4
-  call void @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f636f6d706163745f6279746573(ptr %scratch9, i64 0, i64 %index10, i64 %capacity11)
+  call void @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f636f6d706163745f6279746573(ptr %scratch9, i64 0, i64 %index10, i64 %capacity11)
   %length12 = load i64, ptr %length, align 4
   br label %if.merge
 
@@ -8797,7 +8797,7 @@ if.else:                                          ; preds = %entry
   %ten29 = load i16, ptr %ten, align 2
   %div = udiv i16 %remaining28, %ten29
   %capacity30 = load i64, ptr %capacity4, align 4
-  %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6469676974735f753136(ptr %scratch26, i64 %index27, i16 %div, i64 %capacity30)
+  %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f6469676974735f753136(ptr %scratch26, i64 %index27, i16 %div, i64 %capacity30)
   br label %if.merge
 
 if.merge:                                         ; preds = %if.else, %if.then
@@ -8805,7 +8805,7 @@ if.merge:                                         ; preds = %if.else, %if.then
   ret i64 %if
 }
 
-define i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6469676974735f753332(ptr %scratch, i64 %index, i32 %remaining, i64 %capacity) {
+define i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f6469676974735f753332(ptr %scratch, i64 %index, i32 %remaining, i64 %capacity) {
 entry:
   %assignment_value22 = alloca i8, align 1
   %assignment_value = alloca i64, align 8
@@ -8838,7 +8838,7 @@ if.then:                                          ; preds = %entry
   %scratch9 = load ptr, ptr %scratch1, align 8
   %index10 = load i64, ptr %index2, align 4
   %capacity11 = load i64, ptr %capacity4, align 4
-  call void @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f636f6d706163745f6279746573(ptr %scratch9, i64 0, i64 %index10, i64 %capacity11)
+  call void @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f636f6d706163745f6279746573(ptr %scratch9, i64 0, i64 %index10, i64 %capacity11)
   %length12 = load i64, ptr %length, align 4
   br label %if.merge
 
@@ -8874,7 +8874,7 @@ if.else:                                          ; preds = %entry
   %ten29 = load i32, ptr %ten, align 4
   %div = udiv i32 %remaining28, %ten29
   %capacity30 = load i64, ptr %capacity4, align 4
-  %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6469676974735f753332(ptr %scratch26, i64 %index27, i32 %div, i64 %capacity30)
+  %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f6469676974735f753332(ptr %scratch26, i64 %index27, i32 %div, i64 %capacity30)
   br label %if.merge
 
 if.merge:                                         ; preds = %if.else, %if.then
@@ -8882,7 +8882,7 @@ if.merge:                                         ; preds = %if.else, %if.then
   ret i64 %if
 }
 
-define i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6469676974735f753634(ptr %scratch, i64 %index, i64 %remaining, i64 %capacity) {
+define i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f6469676974735f753634(ptr %scratch, i64 %index, i64 %remaining, i64 %capacity) {
 entry:
   %assignment_value22 = alloca i8, align 1
   %assignment_value = alloca i64, align 8
@@ -8915,7 +8915,7 @@ if.then:                                          ; preds = %entry
   %scratch9 = load ptr, ptr %scratch1, align 8
   %index10 = load i64, ptr %index2, align 4
   %capacity11 = load i64, ptr %capacity4, align 4
-  call void @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f636f6d706163745f6279746573(ptr %scratch9, i64 0, i64 %index10, i64 %capacity11)
+  call void @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f636f6d706163745f6279746573(ptr %scratch9, i64 0, i64 %index10, i64 %capacity11)
   %length12 = load i64, ptr %length, align 4
   br label %if.merge
 
@@ -8951,7 +8951,7 @@ if.else:                                          ; preds = %entry
   %ten29 = load i64, ptr %ten, align 4
   %div = udiv i64 %remaining28, %ten29
   %capacity30 = load i64, ptr %capacity4, align 4
-  %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6469676974735f753634(ptr %scratch26, i64 %index27, i64 %div, i64 %capacity30)
+  %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f6469676974735f753634(ptr %scratch26, i64 %index27, i64 %div, i64 %capacity30)
   br label %if.merge
 
 if.merge:                                         ; preds = %if.else, %if.then
@@ -8959,7 +8959,7 @@ if.merge:                                         ; preds = %if.else, %if.then
   ret i64 %if
 }
 
-define void @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f636f6d706163745f6279746573(ptr %scratch, i64 %target, i64 %source, i64 %capacity) {
+define void @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f636f6d706163745f6279746573(ptr %scratch, i64 %target, i64 %source, i64 %capacity) {
 entry:
   %one = alloca i64, align 8
   %assignment_value = alloca i8, align 1
@@ -8996,14 +8996,14 @@ if.then:                                          ; preds = %entry
   %one17 = load i64, ptr %one, align 4
   %add18 = add i64 %source16, %one17
   %capacity19 = load i64, ptr %capacity4, align 4
-  call void @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f636f6d706163745f6279746573(ptr %scratch13, i64 %add, i64 %add18, i64 %capacity19)
+  call void @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f636f6d706163745f6279746573(ptr %scratch13, i64 %add, i64 %add18, i64 %capacity19)
   br label %if.merge
 
 if.merge:                                         ; preds = %if.then, %entry
   ret void
 }
 
-define internal ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6938(i8 %value, ptr %0) #0 {
+define internal ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f6938(i8 %value, ptr %0) #0 {
 entry:
   %text = alloca [16 x i8], align 8
   %struct_literal = alloca [16 x i8], align 8
@@ -9067,7 +9067,7 @@ if.merge:                                         ; preds = %if.then, %allocatio
   %remaining16 = load i8, ptr %remaining, align 1
   %negative17 = load i1, ptr %negative, align 1
   %capacity18 = load i64, ptr %capacity, align 4
-  %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6469676974735f6938(ptr %allocation, i64 %index15, i8 %remaining16, i1 %negative17, i64 %capacity18)
+  %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f6469676974735f6938(ptr %allocation, i64 %index15, i8 %remaining16, i1 %negative17, i64 %capacity18)
   store i64 %call, ptr %length, align 4
   store i32 0, ptr %data, align 4
   %array_element19 = getelementptr inbounds i8, ptr %allocation, i64 0
@@ -9086,7 +9086,7 @@ if.merge:                                         ; preds = %if.then, %allocatio
   ret ptr %allocation
 }
 
-define internal ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f693136(i16 %value, ptr %0) #0 {
+define internal ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f693136(i16 %value, ptr %0) #0 {
 entry:
   %text = alloca [16 x i8], align 8
   %struct_literal = alloca [16 x i8], align 8
@@ -9150,7 +9150,7 @@ if.merge:                                         ; preds = %if.then, %allocatio
   %remaining16 = load i16, ptr %remaining, align 2
   %negative17 = load i1, ptr %negative, align 1
   %capacity18 = load i64, ptr %capacity, align 4
-  %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6469676974735f693136(ptr %allocation, i64 %index15, i16 %remaining16, i1 %negative17, i64 %capacity18)
+  %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f6469676974735f693136(ptr %allocation, i64 %index15, i16 %remaining16, i1 %negative17, i64 %capacity18)
   store i64 %call, ptr %length, align 4
   store i32 0, ptr %data, align 4
   %array_element19 = getelementptr inbounds i8, ptr %allocation, i64 0
@@ -9169,7 +9169,7 @@ if.merge:                                         ; preds = %if.then, %allocatio
   ret ptr %allocation
 }
 
-define internal ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f693332(i32 %value, ptr %0) #0 {
+define internal ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f693332(i32 %value, ptr %0) #0 {
 entry:
   %text = alloca [16 x i8], align 8
   %struct_literal = alloca [16 x i8], align 8
@@ -9233,7 +9233,7 @@ if.merge:                                         ; preds = %if.then, %allocatio
   %remaining16 = load i32, ptr %remaining, align 4
   %negative17 = load i1, ptr %negative, align 1
   %capacity18 = load i64, ptr %capacity, align 4
-  %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6469676974735f693332(ptr %allocation, i64 %index15, i32 %remaining16, i1 %negative17, i64 %capacity18)
+  %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f6469676974735f693332(ptr %allocation, i64 %index15, i32 %remaining16, i1 %negative17, i64 %capacity18)
   store i64 %call, ptr %length, align 4
   store i32 0, ptr %data, align 4
   %array_element19 = getelementptr inbounds i8, ptr %allocation, i64 0
@@ -9252,7 +9252,7 @@ if.merge:                                         ; preds = %if.then, %allocatio
   ret ptr %allocation
 }
 
-define internal ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f693634(i64 %value, ptr %0) #0 {
+define internal ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f693634(i64 %value, ptr %0) #0 {
 entry:
   %text = alloca [16 x i8], align 8
   %struct_literal = alloca [16 x i8], align 8
@@ -9316,7 +9316,7 @@ if.merge:                                         ; preds = %if.then, %allocatio
   %remaining16 = load i64, ptr %remaining, align 4
   %negative17 = load i1, ptr %negative, align 1
   %capacity18 = load i64, ptr %capacity, align 4
-  %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6469676974735f693634(ptr %allocation, i64 %index15, i64 %remaining16, i1 %negative17, i64 %capacity18)
+  %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f6469676974735f693634(ptr %allocation, i64 %index15, i64 %remaining16, i1 %negative17, i64 %capacity18)
   store i64 %call, ptr %length, align 4
   store i32 0, ptr %data, align 4
   %array_element19 = getelementptr inbounds i8, ptr %allocation, i64 0
@@ -9335,7 +9335,7 @@ if.merge:                                         ; preds = %if.then, %allocatio
   ret ptr %allocation
 }
 
-define internal ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f69313238(i128 %value, ptr %0) #0 {
+define internal ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f69313238(i128 %value, ptr %0) #0 {
 entry:
   %text = alloca [16 x i8], align 8
   %struct_literal = alloca [16 x i8], align 8
@@ -9387,7 +9387,7 @@ if.merge:                                         ; preds = %if.else, %if.then
   %magnitude10 = load i128, ptr %magnitude, align 4
   %negative11 = load i1, ptr %negative, align 1
   %capacity12 = load i64, ptr %capacity, align 4
-  %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f776964655f646563696d616c(ptr %allocation, i128 %magnitude10, i1 %negative11, i64 %capacity12)
+  %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f776964655f646563696d616c(ptr %allocation, i128 %magnitude10, i1 %negative11, i64 %capacity12)
   store i64 %call, ptr %length, align 4
   store i32 0, ptr %data, align 4
   %array_element = getelementptr inbounds i8, ptr %allocation, i64 0
@@ -9406,7 +9406,7 @@ if.merge:                                         ; preds = %if.else, %if.then
   ret ptr %allocation
 }
 
-define internal ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f7538(i8 %value, ptr %0) #0 {
+define internal ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f7538(i8 %value, ptr %0) #0 {
 entry:
   %text = alloca [16 x i8], align 8
   %struct_literal = alloca [16 x i8], align 8
@@ -9464,7 +9464,7 @@ if.merge:                                         ; preds = %if.then, %allocatio
   %index13 = load i64, ptr %index, align 4
   %remaining14 = load i8, ptr %remaining, align 1
   %capacity15 = load i64, ptr %capacity, align 4
-  %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6469676974735f7538(ptr %allocation, i64 %index13, i8 %remaining14, i64 %capacity15)
+  %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f6469676974735f7538(ptr %allocation, i64 %index13, i8 %remaining14, i64 %capacity15)
   store i64 %call, ptr %length, align 4
   store i32 0, ptr %data, align 4
   %array_element16 = getelementptr inbounds i8, ptr %allocation, i64 0
@@ -9483,7 +9483,7 @@ if.merge:                                         ; preds = %if.then, %allocatio
   ret ptr %allocation
 }
 
-define internal ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f753136(i16 %value, ptr %0) #0 {
+define internal ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f753136(i16 %value, ptr %0) #0 {
 entry:
   %text = alloca [16 x i8], align 8
   %struct_literal = alloca [16 x i8], align 8
@@ -9541,7 +9541,7 @@ if.merge:                                         ; preds = %if.then, %allocatio
   %index13 = load i64, ptr %index, align 4
   %remaining14 = load i16, ptr %remaining, align 2
   %capacity15 = load i64, ptr %capacity, align 4
-  %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6469676974735f753136(ptr %allocation, i64 %index13, i16 %remaining14, i64 %capacity15)
+  %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f6469676974735f753136(ptr %allocation, i64 %index13, i16 %remaining14, i64 %capacity15)
   store i64 %call, ptr %length, align 4
   store i32 0, ptr %data, align 4
   %array_element16 = getelementptr inbounds i8, ptr %allocation, i64 0
@@ -9560,7 +9560,7 @@ if.merge:                                         ; preds = %if.then, %allocatio
   ret ptr %allocation
 }
 
-define internal ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f753332(i32 %value, ptr %0) #0 {
+define internal ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f753332(i32 %value, ptr %0) #0 {
 entry:
   %text = alloca [16 x i8], align 8
   %struct_literal = alloca [16 x i8], align 8
@@ -9618,7 +9618,7 @@ if.merge:                                         ; preds = %if.then, %allocatio
   %index13 = load i64, ptr %index, align 4
   %remaining14 = load i32, ptr %remaining, align 4
   %capacity15 = load i64, ptr %capacity, align 4
-  %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6469676974735f753332(ptr %allocation, i64 %index13, i32 %remaining14, i64 %capacity15)
+  %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f6469676974735f753332(ptr %allocation, i64 %index13, i32 %remaining14, i64 %capacity15)
   store i64 %call, ptr %length, align 4
   store i32 0, ptr %data, align 4
   %array_element16 = getelementptr inbounds i8, ptr %allocation, i64 0
@@ -9637,7 +9637,7 @@ if.merge:                                         ; preds = %if.then, %allocatio
   ret ptr %allocation
 }
 
-define internal ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f753634(i64 %value, ptr %0) #0 {
+define internal ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f753634(i64 %value, ptr %0) #0 {
 entry:
   %text = alloca [16 x i8], align 8
   %struct_literal = alloca [16 x i8], align 8
@@ -9695,7 +9695,7 @@ if.merge:                                         ; preds = %if.then, %allocatio
   %index13 = load i64, ptr %index, align 4
   %remaining14 = load i64, ptr %remaining, align 4
   %capacity15 = load i64, ptr %capacity, align 4
-  %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6469676974735f753634(ptr %allocation, i64 %index13, i64 %remaining14, i64 %capacity15)
+  %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f6469676974735f753634(ptr %allocation, i64 %index13, i64 %remaining14, i64 %capacity15)
   store i64 %call, ptr %length, align 4
   store i32 0, ptr %data, align 4
   %array_element16 = getelementptr inbounds i8, ptr %allocation, i64 0
@@ -9714,7 +9714,7 @@ if.merge:                                         ; preds = %if.then, %allocatio
   ret ptr %allocation
 }
 
-define { i128, i8 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f73756274726163745f75313238(i128 %remaining, i128 %scale, i8 %digit) {
+define { i128, i8 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f73756274726163745f75313238(i128 %remaining, i128 %scale, i8 %digit) {
 entry:
   %next_digit = alloca i8, align 1
   %rest = alloca i128, align 8
@@ -9739,7 +9739,7 @@ if.then:                                          ; preds = %entry
   %digit9 = load i8, ptr %digit3, align 1
   %one_digit10 = load i8, ptr %one_digit, align 1
   %add = add i8 %digit9, %one_digit10
-  %call = call { i128, i8 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f73756274726163745f75313238(i128 %sub, i128 %scale8, i8 %add)
+  %call = call { i128, i8 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f73756274726163745f75313238(i128 %sub, i128 %scale8, i8 %add)
   %output = extractvalue { i128, i8 } %call, 0
   store i128 %output, ptr %rest, align 4
   %output11 = extractvalue { i128, i8 } %call, 1
@@ -9762,7 +9762,7 @@ if.merge:                                         ; preds = %if.else, %if.then
   ret { i128, i8 } %if
 }
 
-define i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f646563696d616c5f6368756e6b73(ptr %scratch, i64 %index, i64 %remaining, i64 %upper, i64 %width, i8 %leading, i1 %has_upper, i1 %negative, i64 %capacity) {
+define i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f646563696d616c5f6368756e6b73(ptr %scratch, i64 %index, i64 %remaining, i64 %upper, i64 %width, i8 %leading, i1 %has_upper, i1 %negative, i64 %capacity) {
 entry:
   %length = alloca i64, align 8
   %assignment_value94 = alloca i8, align 1
@@ -9878,7 +9878,7 @@ if.merge35:                                       ; preds = %if.then34, %if.then
   %has_upper47 = load i1, ptr %has_upper7, align 1
   %negative48 = load i1, ptr %negative8, align 1
   %capacity49 = load i64, ptr %capacity9, align 4
-  %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f646563696d616c5f6368756e6b73(ptr %scratch41, i64 %index42, i64 %quotient43, i64 %upper44, i64 %width45, i8 %leading46, i1 %has_upper47, i1 %negative48, i64 %capacity49)
+  %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f646563696d616c5f6368756e6b73(ptr %scratch41, i64 %index42, i64 %quotient43, i64 %upper44, i64 %width45, i8 %leading46, i1 %has_upper47, i1 %negative48, i64 %capacity49)
   br label %if.merge
 
 if.then51:                                        ; preds = %if.else
@@ -9913,7 +9913,7 @@ if.merge58:                                       ; preds = %if.else57, %if.then
   %leading65 = load i8, ptr %leading6, align 1
   %negative66 = load i1, ptr %negative8, align 1
   %capacity67 = load i64, ptr %capacity9, align 4
-  %call68 = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f646563696d616c5f6368756e6b73(ptr %scratch60, i64 %index61, i64 %upper62, i64 %zero63, i64 %padded64, i8 %leading65, i1 false, i1 %negative66, i64 %capacity67)
+  %call68 = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f646563696d616c5f6368756e6b73(ptr %scratch60, i64 %index61, i64 %upper62, i64 %zero63, i64 %padded64, i8 %leading65, i1 false, i1 %negative66, i64 %capacity67)
   br label %if.merge53
 
 if.then71:                                        ; preds = %if.else52
@@ -9962,12 +9962,12 @@ if.merge88:                                       ; preds = %if.then87, %if.merg
   %zero103 = load i64, ptr %zero, align 4
   %index104 = load i64, ptr %index2, align 4
   %capacity105 = load i64, ptr %capacity9, align 4
-  call void @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f636f6d706163745f6279746573(ptr %scratch102, i64 %zero103, i64 %index104, i64 %capacity105)
+  call void @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f636f6d706163745f6279746573(ptr %scratch102, i64 %zero103, i64 %index104, i64 %capacity105)
   %length106 = load i64, ptr %length, align 4
   br label %if.merge53
 }
 
-define i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f776964655f646563696d616c(ptr %scratch, i128 %value, i1 %negative, i64 %capacity) {
+define i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f776964655f646563696d616c(ptr %scratch, i128 %value, i1 %negative, i64 %capacity) {
 entry:
   %assignment_value31 = alloca i64, align 8
   %assignment_value27 = alloca i64, align 8
@@ -10022,7 +10022,7 @@ if.then:                                          ; preds = %entry
   %quotient15 = load i128, ptr %quotient, align 4
   %chunk_base16 = load i128, ptr %chunk_base, align 4
   %leading17 = load i8, ptr %leading, align 1
-  %call = call { i128, i8 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f73756274726163745f75313238(i128 %quotient15, i128 %chunk_base16, i8 %leading17)
+  %call = call { i128, i8 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f73756274726163745f75313238(i128 %quotient15, i128 %chunk_base16, i8 %leading17)
   %output = extractvalue { i128, i8 } %call, 0
   store i128 %output, ptr %assignment_value18, align 4
   %assignment_value19 = load i128, ptr %assignment_value18, align 4
@@ -10059,11 +10059,11 @@ if.merge:                                         ; preds = %if.else, %if.then
   %has_upper39 = load i1, ptr %has_upper, align 1
   %negative40 = load i1, ptr %negative3, align 1
   %capacity41 = load i64, ptr %capacity4, align 4
-  %call42 = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f646563696d616c5f6368756e6b73(ptr %scratch33, i64 %capacity34, i64 %remaining35, i64 %upper36, i64 %width37, i8 %leading38, i1 %has_upper39, i1 %negative40, i64 %capacity41)
+  %call42 = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f646563696d616c5f6368756e6b73(ptr %scratch33, i64 %capacity34, i64 %remaining35, i64 %upper36, i64 %width37, i8 %leading38, i1 %has_upper39, i1 %negative40, i64 %capacity41)
   ret i64 %call42
 }
 
-define internal ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f75313238(i128 %value, ptr %0) #0 {
+define internal ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f75313238(i128 %value, ptr %0) #0 {
 entry:
   %text = alloca [16 x i8], align 8
   %struct_literal = alloca [16 x i8], align 8
@@ -10085,7 +10085,7 @@ allocation_continue:                              ; preds = %entry
   store i64 39, ptr %capacity, align 4
   %value2 = load i128, ptr %value1, align 4
   %capacity3 = load i64, ptr %capacity, align 4
-  %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f776964655f646563696d616c(ptr %allocation, i128 %value2, i1 false, i64 %capacity3)
+  %call = call i64 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f776964655f646563696d616c(ptr %allocation, i128 %value2, i1 false, i64 %capacity3)
   store i64 %call, ptr %length, align 4
   store i32 0, ptr %data, align 4
   %array_element = getelementptr inbounds i8, ptr %allocation, i64 0
@@ -10104,7 +10104,7 @@ allocation_continue:                              ; preds = %entry
   ret ptr %allocation
 }
 
-define { double, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6e6f726d616c697a655f666c6f61745f646f776e(double %scaled, i32 %exponent, i64 %budget) {
+define { double, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f6e6f726d616c697a655f666c6f61745f646f776e(double %scaled, i32 %exponent, i64 %budget) {
 entry:
   %right_exponent = alloca i32, align 4
   %right = alloca double, align 8
@@ -10179,7 +10179,7 @@ if.else15:                                        ; preds = %if.else
   %scaled26 = load double, ptr %scaled1, align 8
   %exponent27 = load i32, ptr %exponent2, align 4
   %half28 = load i64, ptr %half, align 4
-  %call = call { double, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6e6f726d616c697a655f666c6f61745f646f776e(double %scaled26, i32 %exponent27, i64 %half28)
+  %call = call { double, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f6e6f726d616c697a655f666c6f61745f646f776e(double %scaled26, i32 %exponent27, i64 %half28)
   %output29 = extractvalue { double, i32 } %call, 0
   store double %output29, ptr %left, align 8
   %output30 = extractvalue { double, i32 } %call, 1
@@ -10199,7 +10199,7 @@ if.then34:                                        ; preds = %if.else15
   %budget39 = load i64, ptr %budget3, align 4
   %half40 = load i64, ptr %half, align 4
   %sub = sub i64 %budget39, %half40
-  %call41 = call { double, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6e6f726d616c697a655f666c6f61745f646f776e(double %left37, i32 %left_exponent38, i64 %sub)
+  %call41 = call { double, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f6e6f726d616c697a655f666c6f61745f646f776e(double %left37, i32 %left_exponent38, i64 %sub)
   %output42 = extractvalue { double, i32 } %call41, 0
   store double %output42, ptr %right, align 8
   %output43 = extractvalue { double, i32 } %call41, 1
@@ -10222,7 +10222,7 @@ if.merge36:                                       ; preds = %if.else35, %if.then
   br label %if.merge16
 }
 
-define { double, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6e6f726d616c697a655f666c6f61745f7570(double %scaled, i32 %exponent, i64 %budget) {
+define { double, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f6e6f726d616c697a655f666c6f61745f7570(double %scaled, i32 %exponent, i64 %budget) {
 entry:
   %right_exponent = alloca i32, align 4
   %right = alloca double, align 8
@@ -10299,7 +10299,7 @@ if.else15:                                        ; preds = %if.else
   %scaled25 = load double, ptr %scaled1, align 8
   %exponent26 = load i32, ptr %exponent2, align 4
   %half27 = load i64, ptr %half, align 4
-  %call = call { double, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6e6f726d616c697a655f666c6f61745f7570(double %scaled25, i32 %exponent26, i64 %half27)
+  %call = call { double, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f6e6f726d616c697a655f666c6f61745f7570(double %scaled25, i32 %exponent26, i64 %half27)
   %output28 = extractvalue { double, i32 } %call, 0
   store double %output28, ptr %left, align 8
   %output29 = extractvalue { double, i32 } %call, 1
@@ -10319,7 +10319,7 @@ if.then33:                                        ; preds = %if.else15
   %budget38 = load i64, ptr %budget3, align 4
   %half39 = load i64, ptr %half, align 4
   %sub40 = sub i64 %budget38, %half39
-  %call41 = call { double, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6e6f726d616c697a655f666c6f61745f7570(double %left36, i32 %left_exponent37, i64 %sub40)
+  %call41 = call { double, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f6e6f726d616c697a655f666c6f61745f7570(double %left36, i32 %left_exponent37, i64 %sub40)
   %output42 = extractvalue { double, i32 } %call41, 0
   store double %output42, ptr %right, align 8
   %output43 = extractvalue { double, i32 } %call41, 1
@@ -10342,7 +10342,7 @@ if.merge35:                                       ; preds = %if.else34, %if.then
   br label %if.merge16
 }
 
-define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f63617272795f663332(ptr %scratch, i64 %round_position, i64 %digit_start, i32 %exponent, i1 %rounding) {
+define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f63617272795f663332(ptr %scratch, i64 %round_position, i64 %digit_start, i32 %exponent, i1 %rounding) {
 entry:
   %assignment_value107 = alloca i32, align 4
   %assignment_value99 = alloca i8, align 1
@@ -10544,7 +10544,7 @@ if.merge74:                                       ; preds = %if.then73, %if.merg
   %digit_start86 = load i64, ptr %digit_start3, align 4
   %exponent87 = load i32, ptr %exponent4, align 4
   %rounding88 = load i1, ptr %rounding5, align 1
-  %call = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f63617272795f663332(ptr %scratch84, i64 %round_position85, i64 %digit_start86, i32 %exponent87, i1 %rounding88)
+  %call = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f63617272795f663332(ptr %scratch84, i64 %round_position85, i64 %digit_start86, i32 %exponent87, i1 %rounding88)
   br label %if.merge
 
 if.then96:                                        ; preds = %if.else
@@ -10570,7 +10570,7 @@ if.merge97:                                       ; preds = %if.then96, %if.else
   br label %if.merge
 }
 
-define { i64, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6469676974735f663332(ptr %scratch, i64 %digit_start, i64 %emit, i64 %produced, double %scaled, i32 %exponent) {
+define { i64, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f6469676974735f663332(ptr %scratch, i64 %digit_start, i64 %emit, i64 %produced, double %scaled, i32 %exponent) {
 entry:
   %assignment_value69 = alloca i32, align 4
   %five_value = alloca double, align 8
@@ -10692,7 +10692,7 @@ if.merge24:                                       ; preds = %if.then23, %if.then
   %add50 = add i64 %produced48, %one49
   %scaled51 = load double, ptr %scaled5, align 8
   %exponent52 = load i32, ptr %exponent6, align 4
-  %call = call { i64, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6469676974735f663332(ptr %scratch45, i64 %digit_start46, i64 %emit47, i64 %add50, double %scaled51, i32 %exponent52)
+  %call = call { i64, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f6469676974735f663332(ptr %scratch45, i64 %digit_start46, i64 %emit47, i64 %add50, double %scaled51, i32 %exponent52)
   %output = extractvalue { i64, i32 } %call, 0
   store i64 %output, ptr %result_emit, align 4
   %output53 = extractvalue { i64, i32 } %call, 1
@@ -10710,7 +10710,7 @@ if.then60:                                        ; preds = %if.else
   %sub65 = sub i64 %emit63, %one64
   %digit_start66 = load i64, ptr %digit_start2, align 4
   %exponent67 = load i32, ptr %exponent6, align 4
-  %call68 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f63617272795f663332(ptr %scratch62, i64 %sub65, i64 %digit_start66, i32 %exponent67, i1 true)
+  %call68 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f63617272795f663332(ptr %scratch62, i64 %sub65, i64 %digit_start66, i32 %exponent67, i1 true)
   store i32 %call68, ptr %assignment_value69, align 4
   %assignment_value70 = load i32, ptr %assignment_value69, align 4
   store i32 %assignment_value70, ptr %exponent6, align 4
@@ -10724,7 +10724,7 @@ if.merge61:                                       ; preds = %if.then60, %if.else
   br label %if.merge
 }
 
-define internal ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f663332(float %value, ptr %0) #0 {
+define internal ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f663332(float %value, ptr %0) #0 {
 entry:
   %text = alloca [16 x i8], align 8
   %struct_literal = alloca [16 x i8], align 8
@@ -10861,7 +10861,7 @@ if.else:                                          ; preds = %if.merge13
   %magnitude50 = load double, ptr %magnitude, align 8
   %zero_count51 = load i32, ptr %zero_count, align 4
   %budget52 = load i64, ptr %budget, align 4
-  %call = call { double, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6e6f726d616c697a655f666c6f61745f646f776e(double %magnitude50, i32 %zero_count51, i64 %budget52)
+  %call = call { double, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f6e6f726d616c697a655f666c6f61745f646f776e(double %magnitude50, i32 %zero_count51, i64 %budget52)
   %output = extractvalue { double, i32 } %call, 0
   store double %output, ptr %down, align 8
   %output53 = extractvalue { double, i32 } %call, 1
@@ -10869,7 +10869,7 @@ if.else:                                          ; preds = %if.merge13
   %down54 = load double, ptr %down, align 8
   %down_exponent55 = load i32, ptr %down_exponent, align 4
   %budget56 = load i64, ptr %budget, align 4
-  %call57 = call { double, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6e6f726d616c697a655f666c6f61745f7570(double %down54, i32 %down_exponent55, i64 %budget56)
+  %call57 = call { double, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f6e6f726d616c697a655f666c6f61745f7570(double %down54, i32 %down_exponent55, i64 %budget56)
   %output58 = extractvalue { double, i32 } %call57, 0
   store double %output58, ptr %scaled, align 8
   %output59 = extractvalue { double, i32 } %call57, 1
@@ -10879,7 +10879,7 @@ if.else:                                          ; preds = %if.merge13
   %zero62 = load i64, ptr %zero, align 4
   %scaled63 = load double, ptr %scaled, align 8
   %normalized_exponent64 = load i32, ptr %normalized_exponent, align 4
-  %call65 = call { i64, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6469676974735f663332(ptr %allocation, i64 %emit60, i64 %emit61, i64 %zero62, double %scaled63, i32 %normalized_exponent64)
+  %call65 = call { i64, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f6469676974735f663332(ptr %allocation, i64 %emit60, i64 %emit61, i64 %zero62, double %scaled63, i32 %normalized_exponent64)
   %output66 = extractvalue { i64, i32 } %call65, 0
   store i64 %output66, ptr %digit_emit, align 4
   %output67 = extractvalue { i64, i32 } %call65, 1
@@ -11093,7 +11093,7 @@ if.merge150:                                      ; preds = %if.then149, %if.mer
   br label %if.merge23
 }
 
-define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f63617272795f663634(ptr %scratch, i64 %round_position, i64 %digit_start, i32 %exponent, i1 %rounding) {
+define i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f63617272795f663634(ptr %scratch, i64 %round_position, i64 %digit_start, i32 %exponent, i1 %rounding) {
 entry:
   %assignment_value107 = alloca i32, align 4
   %assignment_value99 = alloca i8, align 1
@@ -11295,7 +11295,7 @@ if.merge74:                                       ; preds = %if.then73, %if.merg
   %digit_start86 = load i64, ptr %digit_start3, align 4
   %exponent87 = load i32, ptr %exponent4, align 4
   %rounding88 = load i1, ptr %rounding5, align 1
-  %call = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f63617272795f663634(ptr %scratch84, i64 %round_position85, i64 %digit_start86, i32 %exponent87, i1 %rounding88)
+  %call = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f63617272795f663634(ptr %scratch84, i64 %round_position85, i64 %digit_start86, i32 %exponent87, i1 %rounding88)
   br label %if.merge
 
 if.then96:                                        ; preds = %if.else
@@ -11321,7 +11321,7 @@ if.merge97:                                       ; preds = %if.then96, %if.else
   br label %if.merge
 }
 
-define { i64, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6469676974735f663634(ptr %scratch, i64 %digit_start, i64 %emit, i64 %produced, double %scaled, i32 %exponent) {
+define { i64, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f6469676974735f663634(ptr %scratch, i64 %digit_start, i64 %emit, i64 %produced, double %scaled, i32 %exponent) {
 entry:
   %assignment_value69 = alloca i32, align 4
   %five_value = alloca double, align 8
@@ -11443,7 +11443,7 @@ if.merge24:                                       ; preds = %if.then23, %if.then
   %add50 = add i64 %produced48, %one49
   %scaled51 = load double, ptr %scaled5, align 8
   %exponent52 = load i32, ptr %exponent6, align 4
-  %call = call { i64, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6469676974735f663634(ptr %scratch45, i64 %digit_start46, i64 %emit47, i64 %add50, double %scaled51, i32 %exponent52)
+  %call = call { i64, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f6469676974735f663634(ptr %scratch45, i64 %digit_start46, i64 %emit47, i64 %add50, double %scaled51, i32 %exponent52)
   %output = extractvalue { i64, i32 } %call, 0
   store i64 %output, ptr %result_emit, align 4
   %output53 = extractvalue { i64, i32 } %call, 1
@@ -11461,7 +11461,7 @@ if.then60:                                        ; preds = %if.else
   %sub65 = sub i64 %emit63, %one64
   %digit_start66 = load i64, ptr %digit_start2, align 4
   %exponent67 = load i32, ptr %exponent6, align 4
-  %call68 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f63617272795f663634(ptr %scratch62, i64 %sub65, i64 %digit_start66, i32 %exponent67, i1 true)
+  %call68 = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f63617272795f663634(ptr %scratch62, i64 %sub65, i64 %digit_start66, i32 %exponent67, i1 true)
   store i32 %call68, ptr %assignment_value69, align 4
   %assignment_value70 = load i32, ptr %assignment_value69, align 4
   store i32 %assignment_value70, ptr %exponent6, align 4
@@ -11475,7 +11475,7 @@ if.merge61:                                       ; preds = %if.then60, %if.else
   br label %if.merge
 }
 
-define internal ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f663634(double %value, ptr %0) #0 {
+define internal ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f663634(double %value, ptr %0) #0 {
 entry:
   %text = alloca [16 x i8], align 8
   %struct_literal = alloca [16 x i8], align 8
@@ -11608,7 +11608,7 @@ if.else:                                          ; preds = %if.merge12
   %magnitude49 = load double, ptr %magnitude, align 8
   %zero_count50 = load i32, ptr %zero_count, align 4
   %budget51 = load i64, ptr %budget, align 4
-  %call = call { double, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6e6f726d616c697a655f666c6f61745f646f776e(double %magnitude49, i32 %zero_count50, i64 %budget51)
+  %call = call { double, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f6e6f726d616c697a655f666c6f61745f646f776e(double %magnitude49, i32 %zero_count50, i64 %budget51)
   %output = extractvalue { double, i32 } %call, 0
   store double %output, ptr %down, align 8
   %output52 = extractvalue { double, i32 } %call, 1
@@ -11616,7 +11616,7 @@ if.else:                                          ; preds = %if.merge12
   %down53 = load double, ptr %down, align 8
   %down_exponent54 = load i32, ptr %down_exponent, align 4
   %budget55 = load i64, ptr %budget, align 4
-  %call56 = call { double, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6e6f726d616c697a655f666c6f61745f7570(double %down53, i32 %down_exponent54, i64 %budget55)
+  %call56 = call { double, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f6e6f726d616c697a655f666c6f61745f7570(double %down53, i32 %down_exponent54, i64 %budget55)
   %output57 = extractvalue { double, i32 } %call56, 0
   store double %output57, ptr %scaled, align 8
   %output58 = extractvalue { double, i32 } %call56, 1
@@ -11626,7 +11626,7 @@ if.else:                                          ; preds = %if.merge12
   %zero61 = load i64, ptr %zero, align 4
   %scaled62 = load double, ptr %scaled, align 8
   %normalized_exponent63 = load i32, ptr %normalized_exponent, align 4
-  %call64 = call { i64, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6469676974735f663634(ptr %allocation, i64 %emit59, i64 %emit60, i64 %zero61, double %scaled62, i32 %normalized_exponent63)
+  %call64 = call { i64, i32 } @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f6469676974735f663634(ptr %allocation, i64 %emit59, i64 %emit60, i64 %zero61, double %scaled62, i32 %normalized_exponent63)
   %output65 = extractvalue { i64, i32 } %call64, 0
   store i64 %output65, ptr %digit_emit, align 4
   %output66 = extractvalue { i64, i32 } %call64, 1
@@ -11844,7 +11844,7 @@ if.merge149:                                      ; preds = %if.then148, %if.mer
 
 
 
-define { i64, i1 } @wosy_fn__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__5f66645f726561645f6f6e6365(i32 %destination, i64 %capacity) #0 {
+define { i64, i1 } @wosy_fn__737464__7372632f776173692f70726576696577312e77__5f66645f726561645f6f6e6365(i32 %destination, i64 %capacity) #0 {
 entry:
   %assignment_value14 = alloca i1, align 1
   %assignment_value12 = alloca i64, align 8
@@ -11874,7 +11874,7 @@ entry:
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %_byte_count, ptr align 1 %struct_literal5, i32 4, i1 false)
   %address = ptrtoint ptr %_iovec to i32
   %address6 = ptrtoint ptr %_byte_count to i32
-  %call = call i32 @wosy_extern__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__5f77617369__776173695f736e617073686f745f7072657669657731__5f66645f72656164(i32 0, i32 %address, i32 1, i32 %address6)
+  %call = call i32 @wosy_extern__737464__7372632f776173692f70726576696577312e77__5f77617369__776173695f736e617073686f745f7072657669657731__5f66645f72656164(i32 0, i32 %address, i32 1, i32 %address6)
   store i32 %call, ptr %_result, align 4
   store i64 0, ptr %reported, align 4
   store i1 false, ptr %complete, align 1
@@ -11911,7 +11911,7 @@ if.merge:                                         ; preds = %if.else, %if.then
   ret { i64, i1 } %output18
 }
 
-define i32 @wosy_fn__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__66645f77726974655f6f6e6365(i32 %descriptor, i32 %iovec_address, i32 %byte_count_address) {
+define i32 @wosy_fn__737464__7372632f776173692f70726576696577312e77__66645f77726974655f6f6e6365(i32 %descriptor, i32 %iovec_address, i32 %byte_count_address) {
 entry:
   %result = alloca i32, align 4
   %descriptor1 = alloca i32, align 4
@@ -11923,13 +11923,13 @@ entry:
   %descriptor4 = load i32, ptr %descriptor1, align 4
   %iovec_address5 = load i32, ptr %iovec_address2, align 4
   %byte_count_address6 = load i32, ptr %byte_count_address3, align 4
-  %call = call i32 @wosy_extern__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__5f77617369__776173695f736e617073686f745f7072657669657731__66645f7772697465(i32 %descriptor4, i32 %iovec_address5, i32 1, i32 %byte_count_address6)
+  %call = call i32 @wosy_extern__737464__7372632f776173692f70726576696577312e77__5f77617369__776173695f736e617073686f745f7072657669657731__66645f7772697465(i32 %descriptor4, i32 %iovec_address5, i32 1, i32 %byte_count_address6)
   store i32 %call, ptr %result, align 4
   %result7 = load i32, ptr %result, align 4
   ret i32 %result7
 }
 
-define { i64, i1 } @wosy_fn__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__726561645f696e746f(i32 %destination, i64 %capacity) {
+define { i64, i1 } @wosy_fn__737464__7372632f776173692f70726576696577312e77__726561645f696e746f(i32 %destination, i64 %capacity) {
 entry:
   %assignment_value26 = alloca i1, align 1
   %assignment_value24 = alloca i64, align 8
@@ -11985,7 +11985,7 @@ if.merge:                                         ; preds = %if.merge15, %if.the
 if.then13:                                        ; preds = %if.else
   %destination16 = load i32, ptr %destination1, align 4
   %capacity17 = load i64, ptr %capacity2, align 4
-  %call = call { i64, i1 } @wosy_fn__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__5f66645f726561645f6f6e6365(i32 %destination16, i64 %capacity17)
+  %call = call { i64, i1 } @wosy_fn__737464__7372632f776173692f70726576696577312e77__5f66645f726561645f6f6e6365(i32 %destination16, i64 %capacity17)
   %output = extractvalue { i64, i1 } %call, 0
   store i64 %output, ptr %assignment_value18, align 4
   %assignment_value19 = load i64, ptr %assignment_value18, align 4
@@ -12010,7 +12010,7 @@ if.merge15:                                       ; preds = %if.else14, %if.then
   br label %if.merge
 }
 
-define void @wosy_fn__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__65786974(i32 %code) {
+define void @wosy_fn__737464__7372632f776173692f70726576696577312e77__65786974(i32 %code) {
 entry:
   %slot = alloca i32, align 4
   %code1 = alloca i32, align 4
@@ -12020,11 +12020,11 @@ entry:
   %int_trunc = trunc i64 %int_extend to i32
   store i32 %int_trunc, ptr %slot, align 4
   %slot3 = load i32, ptr %slot, align 4
-  call void @wosy_extern__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__5f77617369__776173695f736e617073686f745f7072657669657731__5f70726f635f65786974(i32 %slot3)
+  call void @wosy_extern__737464__7372632f776173692f70726576696577312e77__5f77617369__776173695f736e617073686f745f7072657669657731__5f70726f635f65786974(i32 %slot3)
   ret void
 }
 
-define void @wosy_fn__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__736c6565705f6e73(i64 %nanoseconds) #0 {
+define void @wosy_fn__737464__7372632f776173692f70726576696577312e77__736c6565705f6e73(i64 %nanoseconds) #0 {
 entry:
   %fired = alloca [4 x i8], align 4
   %struct_literal20 = alloca [4 x i8], align 4
@@ -12121,235 +12121,235 @@ entry:
   %address = ptrtoint ptr %sub to i32
   %address21 = ptrtoint ptr %event to i32
   %address22 = ptrtoint ptr %fired to i32
-  %call = call i32 @wosy_extern__737464__7372632f776173692f70726576696577312e77__33646430646165626662636338353638356539383066353032626235623166376635316565646131613130313432626637646534396536666635373831373138__5f77617369__776173695f736e617073686f745f7072657669657731__5f706f6c6c5f6f6e656f6666(i32 %address, i32 %address21, i32 1, i32 %address22)
+  %call = call i32 @wosy_extern__737464__7372632f776173692f70726576696577312e77__5f77617369__776173695f736e617073686f745f7072657669657731__5f706f6c6c5f6f6e656f6666(i32 %address, i32 %address21, i32 1, i32 %address22)
   ret void
 }
 
-define internal ptr @wosy_generic__776f73795f6f7665726c6f61645f5f373736663733373935663636366535663566333733333337333433363334356635663337333333373332333633333332363633363332333636363336363633373334333733333337333433373332333633313337333033323635333733373566356633333330333633343333333733333338333333343333333433333337333633343336333233333332333633343336333233333331333333363336333333333337333633353333333233363332333333353336333133333333333633333336333333333335333633363333333033333333333333363333333633363331333633363333333833333332333633353333333033333338333333373333333933363331333333383333333933333333333633343333333033333338333633343333333533363335333333393333333333363334333633333333333833333337333333333333333933363334333333353333333233363331333333303333333733363331356635663336333633363636333733323336363433363331333733345f5f3330__(i1 %value, ptr %0) {
+define internal ptr @wosy_generic__776f73795f6f7665726c6f61645f5f37373666373337393566363636653566356633373333333733343336333435663566333733333337333233363333333236363336333233363636333636363337333433373333333733343337333233363331333733303332363533373337356635663336333633363636333733323336363433363331333733345f5f3330__(i1 %value, ptr %0) {
 entry:
   %value1 = alloca i1, align 1
   store i1 %value, ptr %value1, align 1
   %value2 = load i1, ptr %value1, align 1
-  %aggregate_original_base = call ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f626f6f6c(i1 %value2, ptr %0)
+  %aggregate_original_base = call ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f626f6f6c(i1 %value2, ptr %0)
   ret ptr %aggregate_original_base
 }
 
-define internal ptr @wosy_generic__776f73795f6f7665726c6f61645f5f373736663733373935663636366535663566333733333337333433363334356635663337333333373332333633333332363633363332333636363336363633373334333733333337333433373332333633313337333033323635333733373566356633333330333633343333333733333338333333343333333433333337333633343336333233333332333633343336333233333331333333363336333333333337333633353333333233363332333333353336333133333333333633333336333333333335333633363333333033333333333333363333333633363331333633363333333833333332333633353333333033333338333333373333333933363331333333383333333933333333333633343333333033333338333633343333333533363335333333393333333333363334333633333333333833333337333333333333333933363334333333353333333233363331333333303333333733363331356635663336333633363636333733323336363433363331333733345f5f3331__(i32 %value, ptr %0) {
+define internal ptr @wosy_generic__776f73795f6f7665726c6f61645f5f37373666373337393566363636653566356633373333333733343336333435663566333733333337333233363333333236363336333233363636333636363337333433373333333733343337333233363331333733303332363533373337356635663336333633363636333733323336363433363331333733345f5f3331__(i32 %value, ptr %0) {
 entry:
   %value1 = alloca i32, align 4
   store i32 %value, ptr %value1, align 4
   %value2 = load i32, ptr %value1, align 4
-  %aggregate_original_base = call ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f63686172(i32 %value2, ptr %0)
+  %aggregate_original_base = call ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f63686172(i32 %value2, ptr %0)
   ret ptr %aggregate_original_base
 }
 
-define internal ptr @wosy_generic__776f73795f6f7665726c6f61645f5f373736663733373935663636366535663566333733333337333433363334356635663337333333373332333633333332363633363332333636363336363633373334333733333337333433373332333633313337333033323635333733373566356633333330333633343333333733333338333333343333333433333337333633343336333233333332333633343336333233333331333333363336333333333337333633353333333233363332333333353336333133333333333633333336333333333335333633363333333033333333333333363333333633363331333633363333333833333332333633353333333033333338333333373333333933363331333333383333333933333333333633343333333033333338333633343333333533363335333333393333333333363334333633333333333833333337333333333333333933363334333333353333333233363331333333303333333733363331356635663336333633363636333733323336363433363331333733345f5f33313330__(i64 %value, ptr %0) {
+define internal ptr @wosy_generic__776f73795f6f7665726c6f61645f5f37373666373337393566363636653566356633373333333733343336333435663566333733333337333233363333333236363336333233363636333636363337333433373333333733343337333233363331333733303332363533373337356635663336333633363636333733323336363433363331333733345f5f33313330__(i64 %value, ptr %0) {
 entry:
   %value1 = alloca i64, align 8
   store i64 %value, ptr %value1, align 4
   %value2 = load i64, ptr %value1, align 4
-  %aggregate_original_base = call ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f753634(i64 %value2, ptr %0)
+  %aggregate_original_base = call ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f753634(i64 %value2, ptr %0)
   ret ptr %aggregate_original_base
 }
 
-define internal ptr @wosy_generic__776f73795f6f7665726c6f61645f5f373736663733373935663636366535663566333733333337333433363334356635663337333333373332333633333332363633363332333636363336363633373334333733333337333433373332333633313337333033323635333733373566356633333330333633343333333733333338333333343333333433333337333633343336333233333332333633343336333233333331333333363336333333333337333633353333333233363332333333353336333133333333333633333336333333333335333633363333333033333333333333363333333633363331333633363333333833333332333633353333333033333338333333373333333933363331333333383333333933333333333633343333333033333338333633343333333533363335333333393333333333363334333633333333333833333337333333333333333933363334333333353333333233363331333333303333333733363331356635663336333633363636333733323336363433363331333733345f5f33313331__(i128 %value, ptr %0) {
+define internal ptr @wosy_generic__776f73795f6f7665726c6f61645f5f37373666373337393566363636653566356633373333333733343336333435663566333733333337333233363333333236363336333233363636333636363337333433373333333733343337333233363331333733303332363533373337356635663336333633363636333733323336363433363331333733345f5f33313331__(i128 %value, ptr %0) {
 entry:
   %value1 = alloca i128, align 8
   store i128 %value, ptr %value1, align 4
   %value2 = load i128, ptr %value1, align 4
-  %aggregate_original_base = call ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f75313238(i128 %value2, ptr %0)
+  %aggregate_original_base = call ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f75313238(i128 %value2, ptr %0)
   ret ptr %aggregate_original_base
 }
 
-define internal ptr @wosy_generic__776f73795f6f7665726c6f61645f5f373736663733373935663636366535663566333733333337333433363334356635663337333333373332333633333332363633363332333636363336363633373334333733333337333433373332333633313337333033323635333733373566356633333330333633343333333733333338333333343333333433333337333633343336333233333332333633343336333233333331333333363336333333333337333633353333333233363332333333353336333133333333333633333336333333333335333633363333333033333333333333363333333633363331333633363333333833333332333633353333333033333338333333373333333933363331333333383333333933333333333633343333333033333338333633343333333533363335333333393333333333363334333633333333333833333337333333333333333933363334333333353333333233363331333333303333333733363331356635663336333633363636333733323336363433363331333733345f5f33313332__(float %value, ptr %0) {
+define internal ptr @wosy_generic__776f73795f6f7665726c6f61645f5f37373666373337393566363636653566356633373333333733343336333435663566333733333337333233363333333236363336333233363636333636363337333433373333333733343337333233363331333733303332363533373337356635663336333633363636333733323336363433363331333733345f5f33313332__(float %value, ptr %0) {
 entry:
   %value1 = alloca float, align 4
   store float %value, ptr %value1, align 4
   %value2 = load float, ptr %value1, align 4
-  %aggregate_original_base = call ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f663332(float %value2, ptr %0)
+  %aggregate_original_base = call ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f663332(float %value2, ptr %0)
   ret ptr %aggregate_original_base
 }
 
-define internal ptr @wosy_generic__776f73795f6f7665726c6f61645f5f373736663733373935663636366535663566333733333337333433363334356635663337333333373332333633333332363633363332333636363336363633373334333733333337333433373332333633313337333033323635333733373566356633333330333633343333333733333338333333343333333433333337333633343336333233333332333633343336333233333331333333363336333333333337333633353333333233363332333333353336333133333333333633333336333333333335333633363333333033333333333333363333333633363331333633363333333833333332333633353333333033333338333333373333333933363331333333383333333933333333333633343333333033333338333633343333333533363335333333393333333333363334333633333333333833333337333333333333333933363334333333353333333233363331333333303333333733363331356635663336333633363636333733323336363433363331333733345f5f33313333__(double %value, ptr %0) {
+define internal ptr @wosy_generic__776f73795f6f7665726c6f61645f5f37373666373337393566363636653566356633373333333733343336333435663566333733333337333233363333333236363336333233363636333636363337333433373333333733343337333233363331333733303332363533373337356635663336333633363636333733323336363433363331333733345f5f33313333__(double %value, ptr %0) {
 entry:
   %value1 = alloca double, align 8
   store double %value, ptr %value1, align 8
   %value2 = load double, ptr %value1, align 8
-  %aggregate_original_base = call ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f663634(double %value2, ptr %0)
+  %aggregate_original_base = call ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f663634(double %value2, ptr %0)
   ret ptr %aggregate_original_base
 }
 
-define internal ptr @wosy_generic__776f73795f6f7665726c6f61645f5f373736663733373935663636366535663566333733333337333433363334356635663337333333373332333633333332363633363332333636363336363633373334333733333337333433373332333633313337333033323635333733373566356633333330333633343333333733333338333333343333333433333337333633343336333233333332333633343336333233333331333333363336333333333337333633353333333233363332333333353336333133333333333633333336333333333335333633363333333033333333333333363333333633363331333633363333333833333332333633353333333033333338333333373333333933363331333333383333333933333333333633343333333033333338333633343333333533363335333333393333333333363334333633333333333833333337333333333333333933363334333333353333333233363331333333303333333733363331356635663336333633363636333733323336363433363331333733345f5f3332__(i8 %value, ptr %0) {
+define internal ptr @wosy_generic__776f73795f6f7665726c6f61645f5f37373666373337393566363636653566356633373333333733343336333435663566333733333337333233363333333236363336333233363636333636363337333433373333333733343337333233363331333733303332363533373337356635663336333633363636333733323336363433363331333733345f5f3332__(i8 %value, ptr %0) {
 entry:
   %value1 = alloca i8, align 1
   store i8 %value, ptr %value1, align 1
   %value2 = load i8, ptr %value1, align 1
-  %aggregate_original_base = call ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f6938(i8 %value2, ptr %0)
+  %aggregate_original_base = call ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f6938(i8 %value2, ptr %0)
   ret ptr %aggregate_original_base
 }
 
-define internal ptr @wosy_generic__776f73795f6f7665726c6f61645f5f373736663733373935663636366535663566333733333337333433363334356635663337333333373332333633333332363633363332333636363336363633373334333733333337333433373332333633313337333033323635333733373566356633333330333633343333333733333338333333343333333433333337333633343336333233333332333633343336333233333331333333363336333333333337333633353333333233363332333333353336333133333333333633333336333333333335333633363333333033333333333333363333333633363331333633363333333833333332333633353333333033333338333333373333333933363331333333383333333933333333333633343333333033333338333633343333333533363335333333393333333333363334333633333333333833333337333333333333333933363334333333353333333233363331333333303333333733363331356635663336333633363636333733323336363433363331333733345f5f3333__(i16 %value, ptr %0) {
+define internal ptr @wosy_generic__776f73795f6f7665726c6f61645f5f37373666373337393566363636653566356633373333333733343336333435663566333733333337333233363333333236363336333233363636333636363337333433373333333733343337333233363331333733303332363533373337356635663336333633363636333733323336363433363331333733345f5f3333__(i16 %value, ptr %0) {
 entry:
   %value1 = alloca i16, align 2
   store i16 %value, ptr %value1, align 2
   %value2 = load i16, ptr %value1, align 2
-  %aggregate_original_base = call ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f693136(i16 %value2, ptr %0)
+  %aggregate_original_base = call ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f693136(i16 %value2, ptr %0)
   ret ptr %aggregate_original_base
 }
 
-define internal ptr @wosy_generic__776f73795f6f7665726c6f61645f5f373736663733373935663636366535663566333733333337333433363334356635663337333333373332333633333332363633363332333636363336363633373334333733333337333433373332333633313337333033323635333733373566356633333330333633343333333733333338333333343333333433333337333633343336333233333332333633343336333233333331333333363336333333333337333633353333333233363332333333353336333133333333333633333336333333333335333633363333333033333333333333363333333633363331333633363333333833333332333633353333333033333338333333373333333933363331333333383333333933333333333633343333333033333338333633343333333533363335333333393333333333363334333633333333333833333337333333333333333933363334333333353333333233363331333333303333333733363331356635663336333633363636333733323336363433363331333733345f5f3334__(i32 %value, ptr %0) {
+define internal ptr @wosy_generic__776f73795f6f7665726c6f61645f5f37373666373337393566363636653566356633373333333733343336333435663566333733333337333233363333333236363336333233363636333636363337333433373333333733343337333233363331333733303332363533373337356635663336333633363636333733323336363433363331333733345f5f3334__(i32 %value, ptr %0) {
 entry:
   %value1 = alloca i32, align 4
   store i32 %value, ptr %value1, align 4
   %value2 = load i32, ptr %value1, align 4
-  %aggregate_original_base = call ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f693332(i32 %value2, ptr %0)
+  %aggregate_original_base = call ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f693332(i32 %value2, ptr %0)
   ret ptr %aggregate_original_base
 }
 
-define internal ptr @wosy_generic__776f73795f6f7665726c6f61645f5f373736663733373935663636366535663566333733333337333433363334356635663337333333373332333633333332363633363332333636363336363633373334333733333337333433373332333633313337333033323635333733373566356633333330333633343333333733333338333333343333333433333337333633343336333233333332333633343336333233333331333333363336333333333337333633353333333233363332333333353336333133333333333633333336333333333335333633363333333033333333333333363333333633363331333633363333333833333332333633353333333033333338333333373333333933363331333333383333333933333333333633343333333033333338333633343333333533363335333333393333333333363334333633333333333833333337333333333333333933363334333333353333333233363331333333303333333733363331356635663336333633363636333733323336363433363331333733345f5f3335__(i64 %value, ptr %0) {
+define internal ptr @wosy_generic__776f73795f6f7665726c6f61645f5f37373666373337393566363636653566356633373333333733343336333435663566333733333337333233363333333236363336333233363636333636363337333433373333333733343337333233363331333733303332363533373337356635663336333633363636333733323336363433363331333733345f5f3335__(i64 %value, ptr %0) {
 entry:
   %value1 = alloca i64, align 8
   store i64 %value, ptr %value1, align 4
   %value2 = load i64, ptr %value1, align 4
-  %aggregate_original_base = call ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f693634(i64 %value2, ptr %0)
+  %aggregate_original_base = call ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f693634(i64 %value2, ptr %0)
   ret ptr %aggregate_original_base
 }
 
-define internal ptr @wosy_generic__776f73795f6f7665726c6f61645f5f373736663733373935663636366535663566333733333337333433363334356635663337333333373332333633333332363633363332333636363336363633373334333733333337333433373332333633313337333033323635333733373566356633333330333633343333333733333338333333343333333433333337333633343336333233333332333633343336333233333331333333363336333333333337333633353333333233363332333333353336333133333333333633333336333333333335333633363333333033333333333333363333333633363331333633363333333833333332333633353333333033333338333333373333333933363331333333383333333933333333333633343333333033333338333633343333333533363335333333393333333333363334333633333333333833333337333333333333333933363334333333353333333233363331333333303333333733363331356635663336333633363636333733323336363433363331333733345f5f3336__(i128 %value, ptr %0) {
+define internal ptr @wosy_generic__776f73795f6f7665726c6f61645f5f37373666373337393566363636653566356633373333333733343336333435663566333733333337333233363333333236363336333233363636333636363337333433373333333733343337333233363331333733303332363533373337356635663336333633363636333733323336363433363331333733345f5f3336__(i128 %value, ptr %0) {
 entry:
   %value1 = alloca i128, align 8
   store i128 %value, ptr %value1, align 4
   %value2 = load i128, ptr %value1, align 4
-  %aggregate_original_base = call ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f69313238(i128 %value2, ptr %0)
+  %aggregate_original_base = call ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f69313238(i128 %value2, ptr %0)
   ret ptr %aggregate_original_base
 }
 
-define internal ptr @wosy_generic__776f73795f6f7665726c6f61645f5f373736663733373935663636366535663566333733333337333433363334356635663337333333373332333633333332363633363332333636363336363633373334333733333337333433373332333633313337333033323635333733373566356633333330333633343333333733333338333333343333333433333337333633343336333233333332333633343336333233333331333333363336333333333337333633353333333233363332333333353336333133333333333633333336333333333335333633363333333033333333333333363333333633363331333633363333333833333332333633353333333033333338333333373333333933363331333333383333333933333333333633343333333033333338333633343333333533363335333333393333333333363334333633333333333833333337333333333333333933363334333333353333333233363331333333303333333733363331356635663336333633363636333733323336363433363331333733345f5f3337__(i8 %value, ptr %0) {
+define internal ptr @wosy_generic__776f73795f6f7665726c6f61645f5f37373666373337393566363636653566356633373333333733343336333435663566333733333337333233363333333236363336333233363636333636363337333433373333333733343337333233363331333733303332363533373337356635663336333633363636333733323336363433363331333733345f5f3337__(i8 %value, ptr %0) {
 entry:
   %value1 = alloca i8, align 1
   store i8 %value, ptr %value1, align 1
   %value2 = load i8, ptr %value1, align 1
-  %aggregate_original_base = call ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f7538(i8 %value2, ptr %0)
+  %aggregate_original_base = call ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f7538(i8 %value2, ptr %0)
   ret ptr %aggregate_original_base
 }
 
-define internal ptr @wosy_generic__776f73795f6f7665726c6f61645f5f373736663733373935663636366535663566333733333337333433363334356635663337333333373332333633333332363633363332333636363336363633373334333733333337333433373332333633313337333033323635333733373566356633333330333633343333333733333338333333343333333433333337333633343336333233333332333633343336333233333331333333363336333333333337333633353333333233363332333333353336333133333333333633333336333333333335333633363333333033333333333333363333333633363331333633363333333833333332333633353333333033333338333333373333333933363331333333383333333933333333333633343333333033333338333633343333333533363335333333393333333333363334333633333333333833333337333333333333333933363334333333353333333233363331333333303333333733363331356635663336333633363636333733323336363433363331333733345f5f3338__(i16 %value, ptr %0) {
+define internal ptr @wosy_generic__776f73795f6f7665726c6f61645f5f37373666373337393566363636653566356633373333333733343336333435663566333733333337333233363333333236363336333233363636333636363337333433373333333733343337333233363331333733303332363533373337356635663336333633363636333733323336363433363331333733345f5f3338__(i16 %value, ptr %0) {
 entry:
   %value1 = alloca i16, align 2
   store i16 %value, ptr %value1, align 2
   %value2 = load i16, ptr %value1, align 2
-  %aggregate_original_base = call ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f753136(i16 %value2, ptr %0)
+  %aggregate_original_base = call ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f753136(i16 %value2, ptr %0)
   ret ptr %aggregate_original_base
 }
 
-define internal ptr @wosy_generic__776f73795f6f7665726c6f61645f5f373736663733373935663636366535663566333733333337333433363334356635663337333333373332333633333332363633363332333636363336363633373334333733333337333433373332333633313337333033323635333733373566356633333330333633343333333733333338333333343333333433333337333633343336333233333332333633343336333233333331333333363336333333333337333633353333333233363332333333353336333133333333333633333336333333333335333633363333333033333333333333363333333633363331333633363333333833333332333633353333333033333338333333373333333933363331333333383333333933333333333633343333333033333338333633343333333533363335333333393333333333363334333633333333333833333337333333333333333933363334333333353333333233363331333333303333333733363331356635663336333633363636333733323336363433363331333733345f5f3339__(i32 %value, ptr %0) {
+define internal ptr @wosy_generic__776f73795f6f7665726c6f61645f5f37373666373337393566363636653566356633373333333733343336333435663566333733333337333233363333333236363336333233363636333636363337333433373333333733343337333233363331333733303332363533373337356635663336333633363636333733323336363433363331333733345f5f3339__(i32 %value, ptr %0) {
 entry:
   %value1 = alloca i32, align 4
   store i32 %value, ptr %value1, align 4
   %value2 = load i32, ptr %value1, align 4
-  %aggregate_original_base = call ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f666f726d61745f753332(i32 %value2, ptr %0)
+  %aggregate_original_base = call ptr @wosy_fn__737464__7372632f626f6f7473747261702e77__5f666f726d61745f753332(i32 %value2, ptr %0)
   ret ptr %aggregate_original_base
 }
 
-define i32 @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f3330__(ptr %text) #0 {
+define i32 @wosy_generic__776f73795f6f7665726c6f61645f5f373736663733373935663636366535663566333733333337333433363334356635663337333333373332333633333332363633363332333636363336363633373334333733333337333433373332333633313337333033323635333733373566356633373330333633313337333233373333333633355f5f3330__(ptr %text) #0 {
 entry:
   %text1 = alloca [16 x i8], align 8
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %text1, ptr align 1 %text, i32 16, i1 false)
-  %call = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f7538(ptr %text1)
+  %call = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f7538(ptr %text1)
   ret i32 %call
 }
 
-define i32 @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f3331__(ptr %text) #0 {
+define i32 @wosy_generic__776f73795f6f7665726c6f61645f5f373736663733373935663636366535663566333733333337333433363334356635663337333333373332333633333332363633363332333636363336363633373334333733333337333433373332333633313337333033323635333733373566356633373330333633313337333233373333333633355f5f3331__(ptr %text) #0 {
 entry:
   %text1 = alloca [16 x i8], align 8
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %text1, ptr align 1 %text, i32 16, i1 false)
-  %call = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f753136(ptr %text1)
+  %call = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f753136(ptr %text1)
   ret i32 %call
 }
 
-define i32 @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f33313330__(ptr %text) #0 {
+define i32 @wosy_generic__776f73795f6f7665726c6f61645f5f373736663733373935663636366535663566333733333337333433363334356635663337333333373332333633333332363633363332333636363336363633373334333733333337333433373332333633313337333033323635333733373566356633373330333633313337333233373333333633355f5f33313330__(ptr %text) #0 {
 entry:
   %text1 = alloca [16 x i8], align 8
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %text1, ptr align 1 %text, i32 16, i1 false)
-  %call = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f663332(ptr %text1)
+  %call = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f663332(ptr %text1)
   ret i32 %call
 }
 
-define i32 @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f33313331__(ptr %text) #0 {
+define i32 @wosy_generic__776f73795f6f7665726c6f61645f5f373736663733373935663636366535663566333733333337333433363334356635663337333333373332333633333332363633363332333636363336363633373334333733333337333433373332333633313337333033323635333733373566356633373330333633313337333233373333333633355f5f33313331__(ptr %text) #0 {
 entry:
   %text1 = alloca [16 x i8], align 8
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %text1, ptr align 1 %text, i32 16, i1 false)
-  %call = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f663634(ptr %text1)
+  %call = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f663634(ptr %text1)
   ret i32 %call
 }
 
-define i32 @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f3332__(ptr %text) #0 {
+define i32 @wosy_generic__776f73795f6f7665726c6f61645f5f373736663733373935663636366535663566333733333337333433363334356635663337333333373332333633333332363633363332333636363336363633373334333733333337333433373332333633313337333033323635333733373566356633373330333633313337333233373333333633355f5f3332__(ptr %text) #0 {
 entry:
   %text1 = alloca [16 x i8], align 8
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %text1, ptr align 1 %text, i32 16, i1 false)
-  %call = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f753332(ptr %text1)
+  %call = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f753332(ptr %text1)
   ret i32 %call
 }
 
-define i32 @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f3333__(ptr %text) #0 {
+define i32 @wosy_generic__776f73795f6f7665726c6f61645f5f373736663733373935663636366535663566333733333337333433363334356635663337333333373332333633333332363633363332333636363336363633373334333733333337333433373332333633313337333033323635333733373566356633373330333633313337333233373333333633355f5f3333__(ptr %text) #0 {
 entry:
   %text1 = alloca [16 x i8], align 8
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %text1, ptr align 1 %text, i32 16, i1 false)
-  %call = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f753634(ptr %text1)
+  %call = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f753634(ptr %text1)
   ret i32 %call
 }
 
-define i32 @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f3334__(ptr %text) #0 {
+define i32 @wosy_generic__776f73795f6f7665726c6f61645f5f373736663733373935663636366535663566333733333337333433363334356635663337333333373332333633333332363633363332333636363336363633373334333733333337333433373332333633313337333033323635333733373566356633373330333633313337333233373333333633355f5f3334__(ptr %text) #0 {
 entry:
   %text1 = alloca [16 x i8], align 8
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %text1, ptr align 1 %text, i32 16, i1 false)
-  %call = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f75313238(ptr %text1)
+  %call = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f75313238(ptr %text1)
   ret i32 %call
 }
 
-define i32 @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f3335__(ptr %text) #0 {
+define i32 @wosy_generic__776f73795f6f7665726c6f61645f5f373736663733373935663636366535663566333733333337333433363334356635663337333333373332333633333332363633363332333636363336363633373334333733333337333433373332333633313337333033323635333733373566356633373330333633313337333233373333333633355f5f3335__(ptr %text) #0 {
 entry:
   %text1 = alloca [16 x i8], align 8
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %text1, ptr align 1 %text, i32 16, i1 false)
-  %call = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f6938(ptr %text1)
+  %call = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f6938(ptr %text1)
   ret i32 %call
 }
 
-define i32 @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f3336__(ptr %text) #0 {
+define i32 @wosy_generic__776f73795f6f7665726c6f61645f5f373736663733373935663636366535663566333733333337333433363334356635663337333333373332333633333332363633363332333636363336363633373334333733333337333433373332333633313337333033323635333733373566356633373330333633313337333233373333333633355f5f3336__(ptr %text) #0 {
 entry:
   %text1 = alloca [16 x i8], align 8
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %text1, ptr align 1 %text, i32 16, i1 false)
-  %call = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f693136(ptr %text1)
+  %call = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f693136(ptr %text1)
   ret i32 %call
 }
 
-define i32 @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f3337__(ptr %text) #0 {
+define i32 @wosy_generic__776f73795f6f7665726c6f61645f5f373736663733373935663636366535663566333733333337333433363334356635663337333333373332333633333332363633363332333636363336363633373334333733333337333433373332333633313337333033323635333733373566356633373330333633313337333233373333333633355f5f3337__(ptr %text) #0 {
 entry:
   %text1 = alloca [16 x i8], align 8
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %text1, ptr align 1 %text, i32 16, i1 false)
-  %call = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f693332(ptr %text1)
+  %call = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f693332(ptr %text1)
   ret i32 %call
 }
 
-define i32 @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f3338__(ptr %text) #0 {
+define i32 @wosy_generic__776f73795f6f7665726c6f61645f5f373736663733373935663636366535663566333733333337333433363334356635663337333333373332333633333332363633363332333636363336363633373334333733333337333433373332333633313337333033323635333733373566356633373330333633313337333233373333333633355f5f3338__(ptr %text) #0 {
 entry:
   %text1 = alloca [16 x i8], align 8
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %text1, ptr align 1 %text, i32 16, i1 false)
-  %call = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f693634(ptr %text1)
+  %call = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f693634(ptr %text1)
   ret i32 %call
 }
 
-define i32 @wosy_generic__776f73795f6f7665726c6f61645f5f3737366637333739356636363665356635663337333333373334333633343566356633373333333733323336333333323636333633323336363633363636333733343337333333373334333733323336333133373330333236353337333735663566333333303336333433333337333333383333333433333334333333373336333433363332333333323336333433363332333333313333333633363333333333373336333533333332333633323333333533363331333333333336333333363333333333353336333633333330333333333333333633333336333633313336333633333338333333323336333533333330333333383333333733333339333633313333333833333339333333333336333433333330333333383336333433333335333633353333333933333333333633343336333333333338333333373333333333333339333633343333333533333332333633313333333033333337333633313566356633373330333633313337333233373333333633355f5f3339__(ptr %text) #0 {
+define i32 @wosy_generic__776f73795f6f7665726c6f61645f5f373736663733373935663636366535663566333733333337333433363334356635663337333333373332333633333332363633363332333636363336363633373334333733333337333433373332333633313337333033323635333733373566356633373330333633313337333233373333333633355f5f3339__(ptr %text) #0 {
 entry:
   %text1 = alloca [16 x i8], align 8
   call void @llvm.memmove.p0.p0.i32(ptr align 1 %text1, ptr align 1 %text, i32 16, i1 false)
-  %call = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__30643738343437646232646231366337653262356133636335663033363661663832653038373961383933643038643565393364633837333964353261303761__5f70617273655f69313238(ptr %text1)
+  %call = call i32 @wosy_fn__737464__7372632f626f6f7473747261702e77__5f70617273655f69313238(ptr %text1)
   ret i32 %call
 }
 
 define i32 @main() {
 entry:
-  call void @wosy_fn__706f696e7465722d636173742d636865636b6564__7372632f6d61696e2e77__30613230343433643362333434356136663938666232656564353261383231383861373633306235653561316362333635373438353966343261316164333861__72756e()
+  call void @wosy_fn__706f696e7465722d636173742d636865636b6564__7372632f6d61696e2e77__72756e()
   ret i32 0
 }
 

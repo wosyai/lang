@@ -119,7 +119,8 @@ pub(super) async fn run_memo(
     assert_eq!(b.root, pending.root());
     let (hot_b, hot_b_ms) = memo_projection(&worker, &b, "dev", limits).await?;
     assert_eq!((hot_b.grammar_verified_files, hot_b.grammar_reparsed_files), (total, 0));
-    assert_ne!(hot_b.digest, cold_a.digest);
+    assert_ne!(b.root, a.root, "annotation edit has distinct authored provenance");
+    assert_eq!(hot_b.digest, cold_a.digest, "annotation edit preserves emitted LLVM");
     let (native_b, _) = memo_projection(&worker, &b, "native", limits).await?;
     assert_eq!((native_b.grammar_verified_files, native_b.grammar_reparsed_files), (total, 0));
     drop(worker);

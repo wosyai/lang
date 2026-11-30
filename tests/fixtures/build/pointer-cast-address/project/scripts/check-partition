@@ -2,7 +2,7 @@
 """Golden-partition gate for the pointer-cast-address fixture.
 
 Project IR symbol names are stable: they encode only
-`[package, path, revision, name]` (never the absolute temporary build
+`[package, path, name]` (never the absolute temporary build
 directory), and the module header carries the entry `source.path`. The
 partition is therefore byte-identical on every harness run, so the golden
 in `expected/partition_address.ll` pins the full IR with an exact compare.
@@ -60,7 +60,7 @@ def main():
         body = ""
     else:
         body = bodies[0]
-    if "676c6f62616c5f6279746573" not in body:
+    if not re.search(r"@wosy_global__" + PACKAGE + r"__[0-9a-f]+__6279746573(?![0-9a-f])", body):
         failures.append("missing address formation from the bytes global")
     if "ptr %base" not in body:
         failures.append("missing pass-through store into the cast address")

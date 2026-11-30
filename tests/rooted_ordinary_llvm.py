@@ -157,7 +157,7 @@ with tempfile.TemporaryDirectory() as temporary:
             revision = json.loads(rooted)["executable"]
             assert len(bytes.fromhex(revision)) == 32
             symbol = "wosy_fn__" + "__".join(part.encode().hex() for part in (
-                "app", "src/main.w", revision, "answer",
+                "app", "src/main.w", "answer",
             ))
             harness = output / "native-answer.c"
             harness.write_text(f"extern int __real_main(void);\nextern int {symbol}(void);\n"
@@ -200,7 +200,7 @@ with tempfile.TemporaryDirectory() as temporary:
     assert not (project / ".wosy/artifacts").exists()
     before = {profile: require_parity(root_a, profile) for profile in profiles}
     stable_a = {profile: executable_view(root_a, profile) for profile in profiles}
-    assert all(stable_a[profile]["digest"] != before[profile][0]["digest"] for profile in profiles)
+    assert all(stable_a[profile]["digest"] == before[profile][0]["digest"] for profile in profiles)
     for profile, view in stable_a.items():
         link_executable_projection(profile, view, 42)
 
@@ -225,7 +225,7 @@ with tempfile.TemporaryDirectory() as temporary:
     after = {profile: require_parity(root_b, profile) for profile in profiles}
     assert memo["wasi_digest"] == after["dev"][0]["digest"]
     assert memo["native_digest"] == after["native"][0]["digest"]
-    assert all(after[profile][0]["digest"] != before[profile][0]["digest"] for profile in profiles)
+    assert all(after[profile][0]["digest"] == before[profile][0]["digest"] for profile in profiles)
     for profile in profiles:
         stable_b = executable_view(root_b, profile)
         assert stable_b["digest"] == stable_a[profile]["digest"] and stable_b["llvm"] == stable_a[profile]["llvm"]
@@ -271,7 +271,7 @@ with tempfile.TemporaryDirectory() as temporary:
         path = project / ".wosy/artifacts/app" / profile / "main/partition.ll"
         assert path.read_bytes() == after[profile][0]["llvm"].encode()
     print(json.dumps({"native_and_wasi_exact": True, "ordinary_wasi_export": True,
-                      "annotation_only_changes_current_ordinary_llvm": True,
+                      "annotation_only_preserves_current_ordinary_llvm": True,
                       "annotation_stable_internal_linked_projection": True,
                       "executable_edit_changes_internal_projection": True,
                       "retained_accepted_source_without_live_entry": True, "errors_emit_no_bytes": True,

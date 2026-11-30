@@ -102,8 +102,30 @@ pub(super) fn try_retained_partition(
             }
         };
         selected.verified = Some(certified);
-        let pending = pending_builder_inputs(config, config_identity.into(), target, profile, artifact,
-            artifact_profile, manifest.source_observations.clone(), manifest.identity.llvm_input_identity.clone(), &paths.output)?;
+        let pending = if refresh {
+            let Ok(Some(pending)) = selected.state.prepare_retained_ordinary_inputs(&selected.acknowledged,
+                profile, &manifest.identity.llvm_input_identity, &paths.output, Duration::from_secs(120))
+            else { continue; };
+            if pending.manifest.identity.configuration_identity != config_identity
+                || pending.manifest.identity.artifact_identity != format!("{target}:{profile}:{}", artifact.artifact)
+            {
+                continue;
+            }
+            if pending.manifest.source_observations != manifest.source_observations {
+                fn source_name(observed: &SourceObservation) -> (&str, &str, &Path) {
+                    (&observed.source.project, &observed.source.package, observed.source.path.as_path())
+                }
+                let before: std::collections::HashMap<_, _> = manifest.source_observations.iter()
+                    .map(|item| (source_name(item), &item.content_revision)).collect();
+                let changed = pending.manifest.source_observations.iter()
+                    .filter(|fresh| before.get(&source_name(fresh)) != Some(&&fresh.content_revision));
+                if !persist_retained_cst(root, &selected.acknowledged, changed)? { continue; }
+            }
+            pending
+        } else {
+            pending_builder_inputs(config, config_identity.into(), target, profile, artifact,
+                artifact_profile, manifest.source_observations.clone(), manifest.identity.llvm_input_identity.clone(), &paths.output)?
+        };
         if publish_generation(root, target, profile, paths, pending, None, Some(selected), true, None)? {
             return Ok(true);
         }
@@ -112,6 +134,34 @@ pub(super) fn try_retained_partition(
         // history never supplies source authority or a runnable binary.
     }
     Ok(false)
+}
+
+/// A refreshed annotation cut still publishes every changed exact authored
+/// per-revision snapshot, without reparsing or substituting the old CST.
+fn persist_retained_cst<'a>(
+    root: &Path, source: &AcknowledgedSourceGeneration,
+    changed: impl Iterator<Item = &'a SourceObservation>,
+) -> Result<bool, String> {
+    let Some(custody) = SourceStoreCustody::try_acquire(root).map_err(|error| error.to_string())?
+        else { return Ok(false); };
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().map_err(|error| error.to_string())?;
+    runtime.block_on(async {
+        let store = custody.open_store().map_err(|error| error.to_string())?;
+        let outcome = (|| {
+            let Some(view) = store.snapshot(source.selection().root).map_err(|error| error.to_string())?
+                else { return Ok(false); };
+            for observation in changed {
+                let authored = view.authored(&wosy_protocol::FileKey::from(&observation.source))
+                    .map_err(|error| error.to_string())?.cst;
+                let exact = compiler_source_identity(&observation.source, &observation.content_revision);
+                if authored.source != exact { return Ok(false); }
+                persist_cst(root, &authored.source.revision, &authored.snapshot_json_serializable())?;
+            }
+            Ok(true)
+        })();
+        store.close().await.map_err(|error| error.to_string())?;
+        outcome
+    })
 }
 
 pub(super) fn try_selected_comptime(

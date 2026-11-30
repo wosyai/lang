@@ -1145,6 +1145,26 @@ impl SqliteSourceState {
         prepare_comptime_builder_inputs(source, current.builder, plan.target(), plan.profile(), output, observation, ready, deadline, tool_elapsed)
     }
 
+    /// Rebind a retained compiler result to the current full authored cut.
+    /// The caller owns the separate exact executable projection receipt.
+    pub fn prepare_retained_ordinary_inputs(
+        &mut self, source: &AcknowledgedSourceGeneration, profile: &str,
+        partition: &str, output: &Path, timeout: Duration,
+    ) -> Result<Option<PendingBuilderInputs>> {
+        let deadline = diagnostic_deadline(timeout)?;
+        let selected = source.selection();
+        let Ok(live) = self.capture_live(&selected.target, profile, deadline, usize::MAX, true)? else {
+            return Ok(None);
+        };
+        if live.captured.selection() != selected || live.captured.source.generation() != source.generation() {
+            return Ok(None);
+        }
+        let Some(observed) = live.builder else { return Ok(None); };
+        let (_, artifact, config, _) = observed.configuration.artifact_profile(&selected.target, profile)?;
+        Ok(Some(pending_builder_inputs(&observed.configuration, observed.configuration_identity,
+            &selected.target, profile, artifact, config, observed.source, partition.to_owned(), output)?))
+    }
+
     /// Reobserve exact ordinary inputs while the caller holds its artifact
     /// writer reservation. This does not exclude non-participating editors.
     pub fn revalidate_ordinary_build_inputs(

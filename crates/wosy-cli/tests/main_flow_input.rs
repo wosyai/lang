@@ -1359,7 +1359,7 @@ fn ordinary_retained_ir_tracks_actual_compiler_runtime_without_skipping_opaque_b
 
     let scratch = project();
     let root = &scratch.0;
-    let authored = "%%start\nu32() unused = fn { 7 };\n%%end\n";
+    let authored = "%%start\n# WHY: Original café ☕\nu32() unused = fn { 7 };\n%%end\n";
     fs::write(root.join("main.w"), authored).unwrap();
     fs::write(root.join("wosy.toml"), MANIFEST
         .replace(r#""fixture-must-not-build""#, r#""python3", "native_fixture.py", "build""#)
@@ -1412,5 +1412,26 @@ else:
     assert!(source_rollback.contains("reused compiler LLVM"), "{source_rollback}");
     assert!(!source_rollback.contains("incremental compiler LLVM compared"), "{source_rollback}");
     execute("run", false);
-    assert_eq!(fs::read_to_string(root.join("ordinary-builder-order")).unwrap(), "builder executed\n".repeat(7));
+    let annotation = "changed annotation text in an exact separately authored revision 🚀";
+    let annotated = authored.replace("Original café ☕", annotation);
+    fs::write(root.join("main.w"), &annotated).unwrap();
+    let fresh_revision = blake3::hash(annotated.as_bytes()).to_hex().to_string();
+    let cst = root.join(".wosy/cst").join(format!("{fresh_revision}.json"));
+    assert!(!cst.exists());
+    let annotation_only = execute("build", false);
+    assert!(annotation_only.contains("reused compiler LLVM"), "{annotation_only}");
+    assert!(!annotation_only.contains("incremental compiler LLVM compared"), "{annotation_only}");
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(&cst).unwrap()).unwrap();
+    assert_eq!(saved["source"]["revision"].as_str(), Some(fresh_revision.as_str()));
+    assert_eq!(saved["root"]["text"].as_str(), Some(annotated.as_str()));
+    execute("run", false);
+    let pointer = root.join(".wosy/artifacts/app/dev/main/incremental/artifact-manifest.json");
+    let selected = fs::read(&pointer).unwrap();
+    fs::write(root.join("main.w"), annotated.replace("# WHY:", "# UNCONFIGURED:")).unwrap();
+    let refused = Command::new(env!("CARGO_BIN_EXE_wosy")).current_dir(root).env_remove("LD_PRELOAD")
+        .env("WOSY_INCREMENTAL", "1").args(["build", "app"]).output().unwrap();
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("invalid or unconfigured typed comment"));
+    assert_eq!(fs::read(pointer).unwrap(), selected);
+    assert_eq!(fs::read_to_string(root.join("ordinary-builder-order")).unwrap(), "builder executed\n".repeat(8));
 }

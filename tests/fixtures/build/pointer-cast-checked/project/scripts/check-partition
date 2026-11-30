@@ -2,7 +2,7 @@
 """Golden-partition gate for the pointer-cast-checked fixture.
 
 Project IR symbol names are stable: they encode only
-`[package, path, revision, name]` (never the absolute temporary build
+`[package, path, name]` (never the absolute temporary build
 directory), and the module header carries the entry `source.path`. The
 partition is therefore byte-identical on every harness run, so the golden
 in `expected/partition_checked.ll` pins the full IR with an exact compare.

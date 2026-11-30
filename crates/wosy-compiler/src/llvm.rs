@@ -1076,6 +1076,10 @@ fn emit_project_llvm<'a>(
                 .ok_or_else(|| format!("missing module {}", source.path))
         })
         .collect::<Result<Vec<_>, _>>()?;
+    // Authored identities (including the revision) still select diagnostics,
+    // namespace edges and prepared rows. The selected graph itself must have
+    // only one module for each stable LLVM coordinate.
+    validate_llvm_module_coordinates(ordered_modules.iter().map(|(_, module)| &module.source))?;
     let modules = ordered_modules
         .iter()
         .map(|&(_, module)| module)
@@ -4981,20 +4985,27 @@ use return_memory::{
     record_named_branch_return_owners,
     transfer_automatic_return_result,
 };
-fn project_function_name(source: &wosy_syntax::SourceIdentity, name: &str) -> String {
-    let mut symbol = String::from("wosy_fn");
-    for component in [
-        source.package.as_str(),
-        source.path.as_str(),
-        source.revision.as_str(),
-        name,
-    ] {
-        symbol.push_str("__");
-        for byte in component.as_bytes() {
-            write!(symbol, "{byte:02x}").expect("writing to a String cannot fail");
+/// Package names are routes in one selected graph, not checkout paths.
+fn llvm_module_coordinate(source: &wosy_syntax::SourceIdentity) -> (&str, &str) {
+    (&source.package, &source.path)
+}
+
+fn validate_llvm_module_coordinates<'a>(
+    sources: impl Iterator<Item = &'a wosy_syntax::SourceIdentity>,
+) -> Result<(), String> {
+    let mut coordinates = std::collections::HashSet::with_capacity(sources.size_hint().0);
+    for source in sources {
+        let (package, path) = llvm_module_coordinate(source);
+        if !coordinates.insert((package, path)) {
+            return Err(format!("ambiguous selected LLVM module {package}:{path}"));
         }
     }
-    symbol
+    Ok(())
+}
+
+fn project_function_name(source: &wosy_syntax::SourceIdentity, name: &str) -> String {
+    let (package, path) = llvm_module_coordinate(source);
+    encoded_llvm_name("wosy_fn", [package, path, name])
 }
 
 fn llvm_extern_identity(
@@ -5004,12 +5015,12 @@ fn llvm_extern_identity(
     import_name: &str,
     signature: &ScalarType,
 ) -> LlvmExternIdentity {
+    let (package, path) = llvm_module_coordinate(source);
     let internal_name = encoded_llvm_name(
         "wosy_extern",
         [
-            source.package.as_str(),
-            source.path.as_str(),
-            source.revision.as_str(),
+            package,
+            path,
             binding,
             import_module,
             import_name,
@@ -5449,20 +5460,21 @@ fn generic_type_name(ty: &ScalarType) -> String {
         ScalarType::Qualified {
             receiver, member, ..
         } => format!("qualified({receiver}.{member})"),
-        ScalarType::Struct(id) => format!(
-            "struct({}:{}:{}:{})",
-            id.source.package, id.source.path, id.source.revision, id.index
-        ),
-        ScalarType::Enum(id) => format!(
-            "enum({}:{}:{}:{})",
-            id.source.package, id.source.path, id.source.revision, id.index
-        ),
+        ScalarType::Struct(id) => llvm_nominal_type_name("struct", &id.source, id.index),
+        ScalarType::Enum(id) => llvm_nominal_type_name("enum", &id.source, id.index),
         ScalarType::Error => "error".into(),
     }
 }
 
+fn llvm_nominal_type_name(kind: &str, source: &wosy_syntax::SourceIdentity, index: usize) -> String {
+    let (package, path) = llvm_module_coordinate(source);
+    let ordinal = index.to_string();
+    encoded_llvm_name(kind, [package, path, ordinal.as_str()])
+}
+
 fn project_global_name(source: &wosy_syntax::SourceIdentity, name: &str) -> String {
-    project_function_name(source, &format!("global_{name}"))
+    let (package, path) = llvm_module_coordinate(source);
+    encoded_llvm_name("wosy_global", [package, path, name])
 }
 
 fn project_runtime_array_name(source: &wosy_syntax::SourceIdentity, name: &str) -> String {

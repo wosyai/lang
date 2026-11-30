@@ -110,13 +110,13 @@ impl OrdinaryCompilerCut {
         store: &wosy_daemon::SourceStore, source: &AcknowledgedSourceGeneration, profile: &str,
     ) -> Result<Option<Self>, Box<dyn std::error::Error + Send + Sync>> {
         let Some(view) = store.snapshot(source.selection().root)? else { return Ok(None); };
-        let Some(inputs) = view.ordinary_authored_llvm_inputs(profile)? else { return Ok(None); };
+        let Some(inputs) = view.ordinary_executable_llvm_inputs(profile)? else { return Ok(None); };
         let image = wosy_protocol::compiler_image_digest(fs::File::open("/proc/self/exe")?)?;
         // The child confirms the exact LLVM bytes already emitted by the
         // client. The receipt retains that client result; it cannot assign
         // the client's mapped-runtime identity to arbitrary child-only IR.
         let Some(runtime) = wosy_daemon::current_compiler_runtime_fingerprint() else { return Ok(None); };
-        let mut key = blake3::Hasher::new_derive_key("Wosy ordinary authored no-comptime compiler result v4");
+        let mut key = blake3::Hasher::new_derive_key("Wosy ordinary executable no-comptime compiler result v5");
         key.update(&image.0).update(&runtime.0).update(&inputs.0);
         Ok(Some(Self { source: source.clone(), profile: profile.to_owned(), key: key.finalize(), runtime }))
     }
