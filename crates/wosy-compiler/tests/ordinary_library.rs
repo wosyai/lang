@@ -5820,6 +5820,11 @@ u64(u64,u64) observe = fn(count,selector) {
         "*!u64 moved = if (selector == 0) { *!u64 local = result; local } else { result };");
     let exclusive_nested_join = exclusive_index_joined.replace("else { result };",
         "else { if (selector == 1) { result } else { result } };");
+    let exclusive_disjoint_join = exclusive_index_joined
+        .replace("else { result };", "else { &!original[1] };")
+        .replace("original[1] = 91;", "");
+    let exclusive_disjoint_discard = exclusive_disjoint_join
+        .replace("_choose(&!original[0],count,selector)", "_choose(&!original[0],count,0)");
     let exclusive_field_join = exclusive_index_joined
         .replace("struct Leaf", "struct Slots { u64[2] data; u64 sentinel; }\nstruct Leaf")
         .replace("u64[2] original = [71,83];", "Slots original = { .data = [71,83]; .sentinel = 0; };")
@@ -5846,6 +5851,8 @@ u64(u64,u64) observe = fn(count,selector) {
             ("-exclusive-index", &exclusive_index), ("-exclusive-index-moved", &exclusive_index_moved),
             ("-exclusive-index-joined", &exclusive_index_joined),
             ("-exclusive-nested-join", &exclusive_nested_join), ("-exclusive-field-join", &exclusive_field_join),
+            ("-exclusive-disjoint-join", &exclusive_disjoint_join),
+            ("-exclusive-disjoint-discard", &exclusive_disjoint_discard),
             ("-exclusive-join-relay", &exclusive_join_relay),
             ("-relays-multi-exclusive-null", &exclusive_multiple)] {
             let prepared = prepare(text).unwrap_or_else(|failure| panic!("{target_layout:?}/{suffix}: {:?}", failure.diagnostics));
@@ -5874,6 +5881,9 @@ u64(u64,u64) observe = fn(count,selector) {
             let observer = function_with_suffix(&module, "observe");
             let observed = module.get_function(&observer).unwrap().print_to_string().to_string();
             assert!(observed.contains("checked_projected_present") && !observed.contains("checked_return_owner_"));
+            if suffix.starts_with("-exclusive-disjoint") {
+                assert_eq!(observed.matches("call void @__wosy_core_free").count(), 1, "{observed}");
+            }
             if let Some(dir) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
                 let layout = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
                 let ir = ir.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);

@@ -7719,6 +7719,7 @@ fn exact_receiver_alias_rows<'a>(caller: &Body<'a>) -> CheckedReceiverAliasRows<
 pub(super) struct ExclusiveCheckedJoin {
     pub(super) call: CfgPointId,
     pub(super) terminals: [CfgPointId; 2],
+    pub(super) local: [Option<ReferenceOriginId>; 2],
 }
 
 fn exclusive_join_branch(
@@ -7744,6 +7745,7 @@ fn validate_checked_receiver_uses<'a, 'b>(
     let mut moved_holders = HashSet::new();
     let mut alias_binds = HashSet::new();
     let mut joined_moves = BTreeMap::<CfgPointId, [bool; 2]>::new();
+    let mut joined_locals = BTreeSet::new();
     let mut reached_forwarded_join = false;
     let is_exclusive_holder = |actual: &ReferenceBindingId, moved: &HashSet<&ReferenceBindingId>|
         mode == ScalarReferenceMutability::Mutable && (actual == binding || moved.contains(actual));
@@ -7751,14 +7753,24 @@ fn validate_checked_receiver_uses<'a, 'b>(
         if point.id == call || point.id == bind { continue; }
         let Some(actual_origins) = point.possible_origins.as_ref().filter(|actual| !actual.is_disjoint(origins))
             else { continue; };
-        if !actual_origins.is_subset(origins) || enclosing.is_some_and(|span|
+        if enclosing.is_some_and(|span|
             point.source_span.range.start < span.start || point.source_span.range.end > span.end
             || matches!(point.kind, CfgPointKind::ReturnOutput { .. } | CfgPointKind::Return)) { return None; }
         if let Some(moves) = joined_moves.remove(&point.id) {
-            // Each branch must move the same set of original addresses.
-            // Keep the call's backing obligation with its existing owner.
-            if moves != [true, true] || actual_origins != originals { return None; }
+            let proof = caller.facts?.exclusive_join_moves.get(&point.id)?;
+            // A direct caller loan contributes an address, with no ownership
+            // receipt. Keep the call's backing obligation with its owner.
+            for (moved, local) in moves.into_iter().zip(proof.local) {
+                if let Some(local) = local {
+                    if moved || !actual_origins.contains(&local) { return None; }
+                    joined_locals.insert(local);
+                } else if !moved { return None; }
+            }
+            if !originals.is_subset(actual_origins)
+                || !actual_origins.iter().all(|id| originals.contains(id) || joined_locals.contains(id))
+            { return None; }
             if forwarded_join.is_some_and(|(join, _, _)| join == point.id) {
+                if actual_origins != originals { return None; }
                 reached_forwarded_join = true;
                 continue;
             }
@@ -7777,6 +7789,9 @@ fn validate_checked_receiver_uses<'a, 'b>(
             { return None; }
             moved_holders.insert(alias);
             continue;
+        }
+        if !actual_origins.iter().all(|id| origins.contains(id) || joined_locals.contains(id)) {
+            return None;
         }
         if reached_forwarded_join
             && forwarded_join.is_some_and(|(_, output, end)| point.id == output || point.id == end)
@@ -7875,7 +7890,7 @@ fn validate_checked_receiver_uses<'a, 'b>(
             continue;
         }
         if let Some(exit) = move_destination {
-            if exit.scope != point.scope || actual_origins != originals { return None; }
+            if exit.scope != point.scope || !originals.is_subset(actual_origins) { return None; }
             let (join, branch) = exclusive_join_branch(caller, exit, point.id, call)?;
             joined_moves.entry(join).or_default()[branch] = true;
             continue;

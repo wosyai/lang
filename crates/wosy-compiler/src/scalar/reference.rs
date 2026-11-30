@@ -1508,12 +1508,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 self.proof_points.checked_join_values.push((join, terminals));
                 if let [Some(left), Some(right)] = terminals {
                     let ty = &self.call_sites.structure.checked_types.expressions[&expression];
-                    if let Some(call) = self.exclusive_join_source(left, ty) {
-                        if self.exclusive_join_source(right, ty) == Some(call) {
-                            self.aggregate_result.exclusive_join_moves.insert(join,
-                                aggregate::ExclusiveCheckedJoin { call, terminals: [left, right] });
-                        }
-                    }
+                    self.record_exclusive_checked_join(join, [left, right], ty);
                 }
                 terminals.iter().all(Option::is_some)
             } else {
@@ -1612,6 +1607,32 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 && place.binding == *binding && place.projections.is_empty() && moved_ty == ty)
         { return None; }
         self.projected_result_exclusive_holders.as_ref()?.get(binding).copied()
+    }
+
+    fn record_exclusive_checked_join(&mut self, join: CfgPointId, terminals: [CfgPointId; 2], ty: &ScalarType) {
+        if !matches!(ty, ScalarType::CheckedReference { inner, mutability: ScalarReferenceMutability::Mutable }
+            if aggregate::ordinary_value(inner))
+        { return; }
+        let calls = terminals.map(|terminal| self.exclusive_join_source(terminal, ty));
+        let Some(call) = calls[0].or(calls[1]) else { return; };
+        let span = self.cfg.points[join.0].source_span.range;
+        let mut local = [None, None];
+        for (index, terminal) in terminals.into_iter().enumerate() {
+            if calls[index] == Some(call) { continue; }
+            if calls[index].is_some() { return; }
+            let point = &self.cfg.points[terminal.0];
+            let CfgPointKind::Borrow { loan, .. } = &point.kind else { return; };
+            let owner = &loan.origin_place.binding;
+            if loan.mode != ScalarReferenceMutability::Mutable || loan.parent.is_some()
+                || owner.block_span.start > span.start || owner.block_span.end < span.end
+            { return; }
+            let Some(id) = point.possible_origins.as_ref().and_then(|origins|
+                origins.first().copied().filter(|_| origins.len() == 1))
+            else { return; };
+            local[index] = Some(id);
+        }
+        self.aggregate_result.exclusive_join_moves.insert(join,
+            aggregate::ExclusiveCheckedJoin { call, terminals, local });
     }
 
     fn record_conditional_array_return(
