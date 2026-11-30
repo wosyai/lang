@@ -130,6 +130,37 @@ impl PreparedWasip1ComptimeContinuation {
     pub fn initialization_order(&self) -> &[SourceIdentity] { &self.order }
     pub fn initializer_span(&self) -> ByteSpan { wosy_syntax::byte_span(&self.occurrence.initializer) }
     pub fn occurrence_span(&self) -> ByteSpan { wosy_syntax::byte_span(&self.occurrence.site) }
+
+    /// Derive the ordinary LLVM artifact using the exact authored input
+    /// already held by this selection, with the validated typed result at
+    /// its one original occurrence. The caller still owns terminal and
+    /// source-generation authority; this neither runs tools nor publishes.
+    pub fn resume_stdout(
+        &self, stdout: &[u8], max_stdout: usize, exports: Option<&std::collections::BTreeMap<String, String>>,
+    ) -> Result<LlvmPartition, ClosedComptimeRejection> {
+        let value = self.evaluator.output.parse_stdout(stdout, max_stdout)
+            .map_err(|error| ClosedComptimeRejection::Emitter(error.to_string()))?;
+        let root = self.sources.first().ok_or(ClosedComptimeRejection::InvalidParse)?.0.result().source.clone();
+        let declarations = self.sources.iter().enumerate().map(|(index, (fresh, namespaces))| {
+            let embedding = (index == 0).then_some(EmbeddedComptimeExpression {
+                site: &self.occurrence.site, expression: &self.occurrence.initializer, value: &value,
+            });
+            (derive_scalar_declarations_with_embedding(fresh.result().canonical_cst(), embedding), namespaces.clone())
+        }).collect();
+        let prepared = prepare_scalar_project(declarations, self.order.clone(), ScalarPreparationInputs {
+            target_layout: ScalarTargetLayout::WASM32,
+        }).map_err(|error| ClosedComptimeRejection::OrdinaryDiagnostics(error.into_ordered_diagnostics()))?;
+        let checked = analyze_scalar_build(&prepared);
+        if !checked.diagnostics().is_empty() {
+            return Err(ClosedComptimeRejection::OrdinaryDiagnostics(checked.diagnostics().to_vec()));
+        }
+        let emitted = match exports {
+            Some(exports) => crate::emit_scalar_build_wasm_root_exports_artifact_llvm(&checked, &root, exports),
+            None if prepared.project().modules.len() == 1 => emit_scalar_build_single_module_artifact_llvm(&checked),
+            None => emit_scalar_build_project_artifact_llvm(&checked),
+        };
+        emitted.map_err(ClosedComptimeRejection::Emitter)
+    }
 }
 
 /// Keep the exact selected CST handles used by the ordinary evaluator.
@@ -385,12 +416,48 @@ fn closed_evaluator_body(body: &ScalarBlock) -> Option<ClosedBodyFacts> {
 #[derive(Debug)]
 struct ShapePlan {
     nodes: Vec<Shape>,
+    nominal: Vec<Option<ScalarStructId>>,
     root: usize,
 }
 
 impl ShapePlan {
     fn scalar(shape: Shape) -> Self {
-        Self { nodes: vec![shape], root: 0 }
+        Self { nodes: vec![shape], nominal: vec![None], root: 0 }
+    }
+}
+
+impl ShapePlan {
+    fn write_descriptor(&self, out: &mut impl Write) -> io::Result<()> {
+        fn length(out: &mut impl Write, value: usize) -> io::Result<()> {
+            out.write_all(&(value as u64).to_le_bytes())
+        }
+        out.write_all(b"Wosy compiler resolved comptime stdout shape v1\0")?;
+        length(out, self.nodes.len())?;
+        length(out, self.root)?;
+        for (shape, nominal) in self.nodes.iter().zip(&self.nominal) {
+            serde_json::to_writer(&mut *out, nominal)?;
+            match shape {
+                Shape::Bool => out.write_all(b"b")?,
+                Shape::I32 => out.write_all(b"i")?,
+                Shape::U32 => out.write_all(b"u")?,
+                Shape::Utf8 => out.write_all(b"t")?,
+                Shape::Array { count, element } => {
+                    out.write_all(b"a")?;
+                    length(out, *count)?;
+                    length(out, *element)?;
+                }
+                Shape::Struct(fields) => {
+                    out.write_all(b"s")?;
+                    length(out, fields.len())?;
+                    for (name, child) in fields {
+                        length(out, name.len())?;
+                        out.write_all(name.as_bytes())?;
+                        length(out, *child)?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -405,6 +472,7 @@ fn shape_for<'a>(
     }
     enum Visit { Active, Complete(usize) }
     let mut nodes = Vec::new();
+    let mut nominal = Vec::new();
     let mut results = Vec::new();
     let mut memo = HashMap::new();
     let structs: HashMap<_, _> = project.modules.iter().flat_map(|module| &module.structs)
@@ -468,11 +536,12 @@ fn shape_for<'a>(
         };
         let index = nodes.len();
         if let Some(id) = complete { memo.insert(id, Visit::Complete(index)); }
+        nominal.push(complete.cloned());
         nodes.push(shape);
         results.push(index);
     }
     let [root] = results.as_slice() else { return None; };
-    Some(ShapePlan { nodes, root: *root })
+    Some(ShapePlan { nodes, nominal, root: *root })
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -507,6 +576,14 @@ impl PreparedComptimeStdout {
         self.literal.as_ref().ok_or_else(|| io::Error::new(
             io::ErrorKind::Unsupported, "comptime stdout needs an evaluator for this computed body",
         ))?.write_line(out, max_bytes)
+    }
+
+    /// Canonical resolved result schema from this compiler-issued plan.
+    /// This is flat and replayable for deeply nested or shared aggregates;
+    /// nominal source identity is not substituted by equal field spelling.
+    /// The caller can stream it into a digest without copying decoded values.
+    pub fn write_resolved_shape(&self, out: &mut impl Write) -> io::Result<()> {
+        self.shape.write_descriptor(out)
     }
 
     /// Materialize one parsed compiler value, not authority to apply it.
@@ -833,6 +910,7 @@ mod continuation_tests {
         let shape = ShapePlan {
             nodes: vec![Shape::U32, Shape::Struct(vec![(Arc::clone(&name), 0)]),
                 Shape::Array { count: 2, element: 1 }],
+            nominal: vec![None, None, None],
             root: 2,
         };
         let wire = b"[[3],[4]]\n";
@@ -943,25 +1021,9 @@ mod continuation_tests {
         let exit = Command::new("wasmtime").args(["run", "-C", "cache=n"]).arg(&module).output().unwrap();
         assert!(exit.status.success(), "{}", String::from_utf8_lossy(&exit.stderr));
         assert_eq!(exit.stdout, wire.as_bytes());
-        eprintln!("actual guest passed; start held readback and ordinary compilation");
-        let value = owner.evaluator().output().parse_stdout(&exit.stdout, wire.len()).expect("typed guest readback");
-        eprintln!("typed guest readback passed; start ordinary compilation");
-        let declarations = owner.sources.into_iter().enumerate().map(|(index, (fresh, namespaces))| {
-            let embedding = (index == 0).then_some(EmbeddedComptimeExpression {
-                site: &owner.occurrence.site, expression: &owner.occurrence.initializer, value: &value,
-            });
-            let declaration = derive_scalar_declarations_with_embedding(fresh.result().canonical_cst(), embedding);
-            (declaration, namespaces)
-        }).collect();
-        eprintln!("ordinary retained-source extraction completed");
-        let prepared = prepare_scalar_project(declarations, owner.order, ScalarPreparationInputs {
-            target_layout: ScalarTargetLayout::WASM32,
-        }).unwrap_or_else(|error| panic!("{:?}", error.into_ordered_diagnostics()));
-        eprintln!("ordinary contextual preparation completed");
-        let build = analyze_scalar_build(&prepared);
-        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
-        eprintln!("ordinary reference analysis completed");
-        let resumed = emit_scalar_build_single_module_artifact_llvm(&build).expect("ordinary artifact").to_text();
+        eprintln!("actual guest passed; start held typed readback and ordinary compilation");
+        let resumed = owner.resume_stdout(&exit.stdout, wire.len(), None)
+            .unwrap_or_else(|error| panic!("retained ordinary continuation: {error:?}")).to_text();
         assert!(resumed.contains("store i32 7") && !resumed.contains("@fd_write"));
         let ordinary_ir = temp.0.join("ordinary.ll");
         let ordinary_object = temp.0.join("ordinary.o");

@@ -549,7 +549,7 @@ fn prepare_from_observation(
     if let Some(selection) = wasip1 {
         let authored_cst = files[&FileKey::from(&graph.nodes[0].source)].authored;
         let inputs = Wasip1InputsBasis::assemble(
-            project, cfg, manifest, ctx.package, root, authored_cst, graph, wasm_fresh.expect("fresh WASI graph"),
+            project, cfg, manifest, ctx.package, root, authored_cst, inputs, graph, wasm_fresh.expect("fresh WASI graph"),
             wasm_profile.expect("selected WASI profile"), selection,
         )?;
         return Ok((PreparedSources { root, delta, parsed, reused }, files, None, Some(ComptimeAttachment::Wasip1(inputs))));

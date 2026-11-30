@@ -92,6 +92,18 @@ pub fn verify_observed_artifact_scalar(
 impl ComptimeKey {
     pub fn identity(self) -> NodeId { self.identity }
 
+    /// Canonical terminal encoding of a value, under one exact resolved
+    /// compiler shape and specialization. Unlike nested serde syntax this
+    /// is independent of aggregate nesting depth. Callers must obtain both
+    /// digests from the same expected compiler plan and accepted terminal.
+    pub fn identify_typed_stdout(
+        self, resolved_shape: NodeId, canonical_stdout: NodeId,
+    ) -> Result<ComptimeResult, ComptimeIdentityError> {
+        let identity = identify("Wosy comptime typed stdout result v1",
+            &(self.identity, resolved_shape, canonical_stdout))?;
+        Ok(ComptimeResult { key: self, identity })
+    }
+
     pub fn identify_result(self, resolved_type: NodeId, value: &ComptimeValue) -> Result<ComptimeResult, ComptimeIdentityError> {
         let identity = identify("Wosy comptime result v1", &(self.identity, resolved_type, value))?;
         Ok(ComptimeResult { key: self, identity })

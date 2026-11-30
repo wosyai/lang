@@ -31,6 +31,134 @@ impl StagedWasip1ToolPair {
     pub fn runner(&self) -> ClosedComptimeInvocation<'_> { self.provision.runner_invocation() }
 }
 
+/// An observed, client-owned aggregate continuation, not an accepted
+/// artifact or permission to skip future evaluations. The caller retains
+/// the same acknowledged generation for any subsequent publication.
+pub struct CompletedWasip1TypedBuild {
+    pub source: crate::source_state::AcknowledgedSourceGeneration,
+    pub result: wosy_protocol::ComptimeResultRoot,
+    pub ir: wosy_compiler::LlvmPartition,
+    pub observation: wosy_project::ArtifactComptimeObservation,
+}
+
+impl StagedWasip1ToolPair {
+    /// Drive the existing configured tool pair, and only then resume the
+    /// held ordinary compiler graph with the exact typed record. Currently
+    /// uses the same local tool permissions as other selected continuations.
+    /// An opaque configured builder/runner never qualifies for a cache hit.
+    pub fn execute_typed_build(
+        &self, client: &crate::source_state::SqliteSourceState,
+        source: &crate::source_state::AcknowledgedSourceGeneration,
+        deadline: Option<std::time::Instant>, module_bytes: u64,
+    ) -> Result<Option<CompletedWasip1TypedBuild>, Box<dyn std::error::Error + Send + Sync>> {
+        use crate::source_preparation::ComptimeInputsFreshness;
+        use wosy_project::packages::{execute_observed_comptime_set, ComptimeExecutionAttempt, LocalComptimeInputScope};
+        use wosy_protocol::{ComptimeInputs, ComptimeResultRoot, ComptimeWatchIdentity, NodeId};
+
+        let preparation = self.provision.preparation();
+        let chosen = source.selection();
+        let watched = preparation.watches();
+        if chosen.root != preparation.source_root() || Path::new(&chosen.project) != preparation.project()
+            || chosen.target != watched.target
+        {
+            return Err("typed comptime source belongs to another selection".into());
+        }
+        let still_selected = || client.capture_acknowledged_source(&chosen.target).map(|selection| {
+            selection.is_some_and(|actual| actual.selection() == chosen && actual.generation() == source.generation())
+        });
+        let expired = || deadline.is_some_and(|d| std::time::Instant::now() >= d);
+        let read_deadline = deadline.map(tokio::time::Instant::from_std);
+        let fresh = || -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(!expired() && still_selected()?
+                && preparation.observe_current(read_deadline)? == ComptimeInputsFreshness::Unchanged)
+        };
+        if expired() || !still_selected()?
+            || !preparation.observe_source_current(read_deadline)?
+        { return Ok(None); }
+        // The owned pair already re-observes every watch and manifest
+        // before and after tool execution. Only the authored input needs
+        // a separate initial cut and a final full cut after LLVM emission.
+        let cancelled = || !still_selected().unwrap_or(false);
+        let ir = self.provision.evaluator_ir();
+        let attempt = ComptimeExecutionAttempt {
+            root: chosen.root.0, authored_cst: preparation.authored_cst().0,
+            generation: source.generation(), seal: PreparedComptimeExecutionSeal::fresh(),
+        };
+        let scope = LocalComptimeInputScope {
+            target: &watched.target, profile: &watched.profile, site: &watched.id,
+            watch_limits: preparation.watch_limits(),
+        };
+        let executed = execute_observed_comptime_set(
+            preparation.project(), scope, preparation.configuration_inputs().0, attempt,
+            &watched.files, &[ComptimeEvaluatorStage {
+                scratch: self.provision.execution_scratch(),
+                inputs: StagedComptimePairInputs {
+                    ir_bytes: ir.bytes, ir: ir.blake3, max_module_bytes: module_bytes,
+                    max_stdout: preparation.max_stdout(),
+                },
+            }], deadline, &cancelled,
+        )?;
+        if expired() || !still_selected()? { return Ok(None); }
+        let [evaluated] = executed.pairs() else {
+            return Err("typed comptime tool pair has no exact completed terminal".into());
+        };
+        let stdout = evaluated.runner().stdout();
+        let partition = preparation.resume_bound_stdout(stdout)?;
+        let mut shape = blake3::Hasher::new();
+        preparation.continuation().evaluator().output().write_resolved_shape(&mut shape)?;
+        fn hash(domain: &str, value: &impl serde::Serialize) -> Result<NodeId, serde_json::Error> {
+            let mut digest = blake3::Hasher::new_derive_key(domain);
+            serde_json::to_writer(&mut digest, value)?;
+            Ok(NodeId(*digest.finalize().as_bytes()))
+        }
+        let mut watches = Vec::with_capacity(watched.files.len());
+        for watch in &watched.files {
+            let tag = match watch.root {
+                wosy_project::packages::WatchRoot::OwningPackage => 0u8,
+                wosy_project::packages::WatchRoot::ConsumingProject => 1,
+            };
+            watches.push(ComptimeWatchIdentity {
+                input: hash("Wosy resolved comptime watch v1", &(tag, &watch.path))?,
+                content: NodeId::parse_hex(&watch.revision.0)?,
+            });
+        }
+        static IMAGE: std::sync::OnceLock<NodeId> = std::sync::OnceLock::new();
+        let compiler_image = if let Some(image) = IMAGE.get() { *image } else {
+            let image = wosy_protocol::compiler_image_digest(std::fs::File::open("/proc/self/exe")?)?;
+            *IMAGE.get_or_init(|| image)
+        };
+        let tools = preparation.declared_tools();
+        let (_, builder) = tools.builder();
+        let key = ComptimeInputs {
+            fragment_ir: NodeId(*evaluated.ir().as_bytes()),
+            function: hash("Wosy authored comptime function v1", &(preparation.authored_cst(), &watched.id))?,
+            specialization: hash("Wosy concrete comptime specialization v1", &Vec::<wosy_protocol::ComptimeScalarValue>::new())?,
+            concrete_values: Vec::new(), target: watched.target.clone(), profile: watched.profile.clone(), compiler_image,
+            builder: hash("Wosy declared comptime builder v1", &tools.builder())?,
+            runner: hash("Wosy declared comptime runner v1", &tools.runner())?,
+            toolchain: hash("Wosy declared comptime toolchain v1", &builder.toolchain_identity)?,
+            params: hash("Wosy empty comptime parameters v1", &())?,
+            permissions: hash("Wosy empty comptime permissions v1", &())?,
+            watches,
+        }.key()?;
+        let terminal = NodeId(*blake3::hash(stdout).as_bytes());
+        let typed = key.identify_typed_stdout(NodeId(*shape.finalize().as_bytes()), terminal)?;
+        let result = ComptimeResultRoot::identify(chosen.root, &watched.target, &watched.profile, [typed])?;
+        if !fresh()? { return Ok(None); }
+        let observation = wosy_project::ArtifactComptimeObservation {
+            source_root: chosen.root.0, result_root: result.identity().0,
+            configuration_inputs: preparation.configuration_inputs().0,
+            site: watched.id.clone(), watches: watched.files.clone(), additional_sites: Vec::new(),
+            observed_evaluators: vec![wosy_project::ObservedArtifactEvaluator {
+                key: key.identity().0, result: typed.identity().0,
+                fragment_ir: *evaluated.ir().as_bytes(), module: *evaluated.module().as_bytes(),
+                terminal: terminal.0, typed_scalar: None,
+            }],
+        };
+        Ok(Some(CompletedWasip1TypedBuild { source: source.clone(), result, ir: partition, observation }))
+    }
+}
+
 
 fn require_no_parameters(has_parameters: bool) -> io::Result<()> {
     if has_parameters {

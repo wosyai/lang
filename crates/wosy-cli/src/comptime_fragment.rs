@@ -36,7 +36,7 @@ mod stdout;
 pub use stdout::{
     prepare_project_comptime_stdout, prepare_project_comptime_stdout_evaluator,
     prepare_project_comptime_wasip1_stdout_evaluator, ComptimeReadbackError,
-    ProjectComptimeStdout, ProjectComptimeStdoutEvaluator,
+    ProjectComptimeStdout, ProjectComptimeStdoutEvaluator, TypedComptimeStdoutEvidence,
 };
 
 #[derive(Debug)]

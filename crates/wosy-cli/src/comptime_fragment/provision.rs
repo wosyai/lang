@@ -93,6 +93,8 @@ impl ProvisionedWasip1Comptime {
 
 impl ProvisionedWasip1Comptime {
     // The held directory already owns cleanup of the reserved manifest slot.
+    pub(super) fn execution_scratch(&self) -> &ComptimeScratch { self.files.scratch() }
+
     pub(super) fn create_private_manifest(&self) -> io::Result<std::fs::File> {
         self.files.create_manifest()
     }

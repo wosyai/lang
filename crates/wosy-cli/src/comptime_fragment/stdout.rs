@@ -5,7 +5,7 @@ use super::{
     ClosedComptimePaths, ClosedComptimePlanError, StagedEvaluatorIr,
 };
 use crate::project_sources::{self, Error as SourceError};
-use std::{collections::BTreeMap, fmt, io::{self, Write}, path::{Path, PathBuf}, process::ExitStatus};
+use std::{collections::BTreeMap, fmt, io::{self, Write}, path::{Path, PathBuf}, process::ExitStatus, sync::OnceLock};
 use wosy_compiler::{
     parse_source_with_snapshot, prepare_comptime_stdout, prepare_comptime_stdout_evaluator,
     prepare_comptime_wasip1_stdout_evaluator,
@@ -38,6 +38,23 @@ pub struct ProjectComptimeStdoutEvaluator {
     evaluator: PreparedComptimeStdoutEvaluator,
     project: PathBuf,
     tools: SelectedComptimeTools,
+    resolved_shape: OnceLock<wosy_protocol::NodeId>,
+}
+
+/// Actual canonical terminal bytes and ordinary compiler-authenticated
+/// result shape. Observation only; not a key, publication or tool-skip.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TypedComptimeStdoutEvidence {
+    pub resolved_shape: wosy_protocol::NodeId,
+    pub terminal: wosy_protocol::NodeId,
+}
+
+impl TypedComptimeStdoutEvidence {
+    pub fn bind_result(self, key: wosy_protocol::ComptimeKey)
+        -> Result<wosy_protocol::ComptimeResult, wosy_protocol::ComptimeIdentityError>
+    {
+        key.identify_typed_stdout(self.resolved_shape, self.terminal)
+    }
 }
 
 pub fn prepare_project_comptime_stdout_evaluator(
@@ -46,7 +63,7 @@ pub fn prepare_project_comptime_stdout_evaluator(
     let (evaluator, project, tools) = observe_project(root, target, profile, None, |sources, order| {
         prepare_comptime_stdout_evaluator(sources, order, id, layout)
     })?;
-    Ok(ProjectComptimeStdoutEvaluator { evaluator, project, tools })
+    Ok(ProjectComptimeStdoutEvaluator { evaluator, project, tools, resolved_shape: OnceLock::new() })
 }
 
 /// Prepare an explicitly requested WASI preview1 stdout stage. The
@@ -60,7 +77,7 @@ pub fn prepare_project_comptime_wasip1_stdout_evaluator(
     let (evaluator, project, tools) = observe_project(root, target, profile, Some(max_authored_source_bytes), |sources, order| {
         prepare_comptime_wasip1_stdout_evaluator(sources, order, id, max_authored_source_bytes, max_stdout)
     })?;
-    Ok(ProjectComptimeStdoutEvaluator { evaluator, project, tools })
+    Ok(ProjectComptimeStdoutEvaluator { evaluator, project, tools, resolved_shape: OnceLock::new() })
 }
 
 impl ProjectComptimeStdoutEvaluator {
@@ -82,6 +99,20 @@ impl ProjectComptimeStdoutEvaluator {
 
     pub fn read_stdout(&self, status: ExitStatus, stdout: &[u8], max_bytes: usize) -> Result<ScalarExpression, ComptimeReadbackError> {
         after_success(status, || self.evaluator.output().parse_stdout(stdout, max_bytes))
+    }
+
+    pub fn read_stdout_with_evidence(
+        &self, status: ExitStatus, stdout: &[u8], max_bytes: usize,
+    ) -> Result<(ScalarExpression, TypedComptimeStdoutEvidence), ComptimeReadbackError> {
+        let decoded = self.read_stdout(status, stdout, max_bytes)?;
+        let resolved_shape = *self.resolved_shape.get_or_init(|| {
+            let mut digest = blake3::Hasher::new();
+            self.evaluator.output().write_resolved_shape(&mut digest)
+                .expect("the in-memory digest writer cannot fail");
+            wosy_protocol::NodeId(*digest.finalize().as_bytes())
+        });
+        let terminal = wosy_protocol::NodeId(*blake3::hash(stdout).as_bytes());
+        Ok((decoded, TypedComptimeStdoutEvidence { resolved_shape, terminal }))
     }
 }
 
