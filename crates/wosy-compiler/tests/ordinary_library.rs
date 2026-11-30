@@ -5116,6 +5116,7 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %index) {{
 
 fn authored_inline_checked_table() -> String {
     include_str!("fixtures/projected-owner-inline-tree.w")
+        .replace("\r\n", "\n")
         .replace("Branch[](u64)", "*u64(u64)")
         .replace("        root\n", "        &root[0].tips[0].payload[0]\n")
         .replace("    Branch[] incoming = selected(count);\n    *(u64[]) first = &incoming[0].tips[0].payload;\n    *(u64[]) second = &incoming[0].tips[1].payload;\n    (*first)[0] + (*second)[0]",
@@ -5806,6 +5807,14 @@ u64(u64,u64) observe = fn(count,selector) {
         .replace("else { *result }", "else { *result = 37; *result }");
     let exclusive_direct = exclusive(&text).replace("*result = 37; *result",
         "*result = 37; u64 seen = *result; seen + 100 * original");
+    let exclusive_index = exclusive_direct
+        .replace("u64 original = 71;", "u64[2] original = [71,83];")
+        .replace("&!original,count", "&!original[0],count")
+        .replace("    *result = 37;", "    original[1] = 91; *result = 37;")
+        .replace("100 * original", "100 * original[0] + 10000 * original[1]");
+    let exclusive_index_moved = exclusive_index
+        .replace("    original[1] = 91;", "    *!u64 moved = result; original[1] = 91;")
+        .replace("*result = 37; u64 seen = *result", "*moved = 37; u64 seen = *moved");
     let exclusive_multiple = exclusive(&peer_multi_null).replace(
         "if (result == null) { 0 } else { *result = 37; *result }",
         "u64 seen = if (result == null) { 0 } else { *result = 37; *result }; seen + 100 * original + 10000 * second");
@@ -5815,7 +5824,9 @@ u64(u64,u64) observe = fn(count,selector) {
             vec![source.clone()], ScalarPreparationInputs { target_layout }, Some(wosy_stdlib_source::CheckedAccessComponent::linked()));
         for (suffix, text) in [("", &text), ("-null", &null), ("-relays", &peer), ("-relays-null", &peer_null),
             ("-relays-multi", &peer_multi), ("-relays-multi-null", &peer_multi_null),
-            ("-relays-multi-discard-null", &discard), ("-exclusive", &exclusive_direct), ("-relays-multi-exclusive-null", &exclusive_multiple)] {
+            ("-relays-multi-discard-null", &discard), ("-exclusive", &exclusive_direct),
+            ("-exclusive-index", &exclusive_index), ("-exclusive-index-moved", &exclusive_index_moved),
+            ("-relays-multi-exclusive-null", &exclusive_multiple)] {
             let prepared = prepare(text).unwrap_or_else(|failure| panic!("{target_layout:?}/{suffix}: {:?}", failure.diagnostics));
             let build = analyze_scalar_build(&prepared);
             assert!(build.diagnostics().is_empty(), "{target_layout:?}/{suffix}: {:?}", build.diagnostics());
@@ -5863,6 +5874,12 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %selector) {{
         assert!(build.diagnostics().iter().any(|diagnostic| diagnostic.labels.iter().any(|label|
             &live_shared[label.span.range.start as usize..label.span.range.end as usize] == "&*result")),
             "{target_layout:?} lost the live shared child of the exclusive selected result: {:?}", build.diagnostics());
+        let overlapping_index = exclusive_index_moved.replace("original[1] = 91", "original[0] = 91");
+        let prepared = prepare(&overlapping_index).unwrap_or_else(|failure| panic!("typed overlapping index: {:?}", failure.diagnostics));
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().iter().any(|diagnostic| diagnostic.labels.iter().any(|label|
+            &overlapping_index[label.span.range.start as usize..label.span.range.end as usize] == "&!original[0]")),
+            "{target_layout:?} lost the exclusive element loan after moving the mixed result: {:?}", build.diagnostics());
         let escaped = peer_multi.replace("_first", "first_relay");
         let prepared = prepare(&escaped).unwrap_or_else(|failure| panic!("public relay must reach typed flow: {:?}", failure.diagnostics));
         let build = analyze_scalar_build(&prepared);
