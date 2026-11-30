@@ -5838,6 +5838,10 @@ u64(u64,u64) observe = fn(count,selector) {
     let exclusive_independent_nullable = nullable_inline_checked_table(&exclusive_independent_join)
         .replace("*moved = 37; u64 seen = *moved",
             "u64 seen = if (moved == null) { 0 } else { *moved = 37; *moved }");
+    let exclusive_independent_discard = exclusive_independent_join
+        .replace("*!u64 moved = if", "if")
+        .replace("*moved = 37; u64 seen = *moved;", "")
+        .replace("seen + 100 * original[0]", "100 * original[0]");
     let exclusive_field_join = exclusive_index_joined
         .replace("struct Leaf", "struct Slots { u64[2] data; u64 sentinel; }\nstruct Leaf")
         .replace("u64[2] original = [71,83];", "Slots original = { .data = [71,83]; .sentinel = 0; };")
@@ -5871,6 +5875,7 @@ u64(u64,u64) observe = fn(count,selector) {
             ("-exclusive-independent-join", &exclusive_independent_join),
             ("-exclusive-independent-nested", &exclusive_independent_nested),
             ("-exclusive-independent-nullable", &exclusive_independent_nullable),
+            ("-exclusive-independent-discard", &exclusive_independent_discard),
             ("-exclusive-join-relay", &exclusive_join_relay),
             ("-relays-multi-exclusive-null", &exclusive_multiple)] {
             let prepared = prepare(text).unwrap_or_else(|failure| panic!("{target_layout:?}/{suffix}: {:?}", failure.diagnostics));
@@ -5947,8 +5952,9 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %selector) {{
             "{target_layout:?} lost the shared child of the joined reference: {:?}", build.diagnostics());
         let different = exclusive_index_joined.replace("else { result };", "else { &!original[1] };");
         let partial = different.replace("original[1] = 91;", "if (selector == 0) { *result = 91; };");
+        let use_after_discard = exclusive_independent_discard.replace("100 * original[0]", "*result + 100 * original[0]");
         for (case, text, loan) in [("different backing", &different, "&!original[1]"),
-            ("partial move", &partial, "result")] {
+            ("partial move", &partial, "result"), ("use after discard", &use_after_discard, "result")] {
             let prepared = prepare(text).unwrap_or_else(|failure| panic!("{case}: {:?}", failure.diagnostics));
             let build = analyze_scalar_build(&prepared);
             assert!(build.diagnostics().iter().any(|diagnostic| diagnostic.labels.iter().any(|label|

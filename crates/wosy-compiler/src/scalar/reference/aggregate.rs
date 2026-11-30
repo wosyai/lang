@@ -7720,6 +7720,7 @@ pub(super) struct ExclusiveCheckedJoin {
     pub(super) call: CfgPointId,
     pub(super) terminals: [CfgPointId; 2],
     pub(super) local: [Option<ReferenceOriginId>; 2],
+    pub(super) discarded: bool,
 }
 
 fn exclusive_join_branch(
@@ -7777,6 +7778,11 @@ fn validate_checked_receiver_uses<'a, 'b>(
             if !originals.is_subset(actual_origins)
                 || !actual_origins.iter().all(|id| originals.contains(id) || joined_alternatives.contains(id))
             { return None; }
+            if proof.discarded {
+                // Only the address is discarded. Each initialized backing
+                // remains owned by its caller's original lexical receiver.
+                continue;
+            }
             if forwarded_join.is_some_and(|(join, _, _)| join == point.id) {
                 if actual_origins != originals { return None; }
                 reached_forwarded_join = true;

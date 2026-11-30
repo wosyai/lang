@@ -1638,7 +1638,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             local[index] = Some(id);
         }
         self.aggregate_result.exclusive_join_moves.insert(join,
-            aggregate::ExclusiveCheckedJoin { call, terminals, local });
+            aggregate::ExclusiveCheckedJoin { call, terminals, local, discarded: false });
     }
 
     fn record_conditional_array_return(
@@ -8359,6 +8359,11 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         }
                     }
                     let value_point = self.cursor.expect("evaluated output expression");
+                    if matches!(kind, BlockItemKind::Evaluation { .. }) {
+                        if let Some(join) = self.aggregate_result.exclusive_join_moves.get_mut(&value_point) {
+                            join.discarded = true;
+                        }
+                    }
                     let widened_arm = self.aggregate_result.widened_join_arms.get(&ordinal.0)
                         .is_some_and(|declaration| matches!(expression, ScalarExpression::Name { span, .. }
                             if matches!(self.prepared_name_identity(ordinal, *span),
