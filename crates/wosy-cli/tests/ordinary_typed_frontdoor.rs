@@ -292,3 +292,72 @@ sys.exit(subprocess.run(["wasmtime", "run", "-C", "cache=n", record["executable"
     assert_eq!(fs::read_to_string(root.0.join("evaluator-builds")).unwrap(), "build\n".repeat(6));
     assert!(!cli(&root.0, "run", false).status.success());
 }
+
+#[test]
+#[ignore = "uses real local CLI and existing external WASI tools"]
+fn ordinary_frontdoor_rebuilds_invalid_retained_provenance() {
+    use std::{time::{SystemTime, UNIX_EPOCH}};
+    struct Scratch(PathBuf);
+    impl Drop for Scratch { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let root = Scratch(std::env::temp_dir().join(format!("wosy-receipt-recovery-{}-{now}", std::process::id())));
+    fs::create_dir(&root.0).unwrap();
+    fs::create_dir(root.0.join("src")).unwrap();
+    fs::write(root.0.join("wosy.toml"), MANIFEST).unwrap();
+    fs::write(root.0.join("evaluator.py"), include_str!("fixtures/ordinary_wasip1_pair.py")).unwrap();
+    fs::write(root.0.join("final.py"), include_str!("fixtures/ordinary_typed_final.py")).unwrap();
+    fs::write(root.0.join("audit-compiler-reuse"), "count").unwrap();
+    fs::write(root.0.join("src/main.w"), fixture_source(72, 7)).unwrap();
+    let store = root.0.join(".wosy/artifacts/app/dev/main/incremental");
+    let pointer = store.join("artifact-manifest.json");
+    let recover = || {
+        let built = cli(&root.0, "build", true);
+        assert!(built.status.success(), "{built:?}");
+        let generation = wosy_project::SelectedArtifactGeneration::open(&store).unwrap().unwrap();
+        assert!(generation.manifest().identity.compiler_identity.contains(":typed-terminal-receipt-v1:"));
+        generation.verify_committed_builder_output().unwrap();
+        let ran = cli(&root.0, "run", true);
+        assert!(ran.status.success(), "{ran:?}");
+        assert_eq!(ran.stdout, b"7\n");
+        generation.manifest_path().to_owned()
+    };
+    let mut prior = recover();
+    for damage in ["truncated-pointer", "truncated-retained-copy", "observer-digest", "missing-observer"] {
+        let mut data = fs::read(&pointer).unwrap();
+        match damage {
+            "truncated-pointer" => {
+                data.truncate(data.len() / 2);
+                fs::write(&pointer, &data).unwrap();
+            }
+            "truncated-retained-copy" => {
+                data.truncate(data.len() / 2);
+                fs::write(&prior, &data).unwrap();
+            }
+            "observer-digest" | "missing-observer" => {
+                // Both copies can be readable and equal, but are still not
+                // an internally consistent receipt for this generation.
+                let mut json: serde_json::Value = serde_json::from_slice(&data).unwrap();
+                let observers = json["comptime"]["observed_evaluators"].as_array_mut().unwrap();
+                if damage == "observer-digest" {
+                    let terminal = &mut observers[0]["terminal"][0];
+                    *terminal = serde_json::json!(terminal.as_u64().unwrap() ^ 1);
+                } else {
+                    observers.clear();
+                }
+                let corrupt = serde_json::to_vec_pretty(&json).unwrap();
+                fs::write(&pointer, &corrupt).unwrap();
+                fs::write(&prior, &corrupt).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let refused = cli(&root.0, "run", true);
+        assert!(!refused.status.success(), "{damage}: {refused:?}");
+        assert!(refused.stdout.is_empty(), "runner saw {damage} before provenance validation");
+        let next = recover();
+        assert_ne!(next, prior);
+        prior = next;
+        eprintln!("retained provenance {damage}: rejected, rebuilt, resumed");
+    }
+    assert_eq!(fs::read_to_string(root.0.join("evaluator-builds")).unwrap(), "build\n".repeat(5));
+    assert!(!cli(&root.0, "run", false).status.success());
+}

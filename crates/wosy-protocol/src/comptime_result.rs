@@ -138,6 +138,22 @@ impl ComptimeResultRoot {
         Ok((root, comparable))
     }
 
+    /// Check internal consistency of a persisted, already-authenticated
+    /// publication. This does not grant authority to execute or reuse tools.
+    pub fn matches_observed_artifact(
+        observation: &wosy_project::ArtifactComptimeObservation, target: &str, profile: &str,
+    ) -> Result<bool, ComptimeIdentityError> {
+        let mut members: Vec<_> = observation.observed_evaluators.iter()
+            .map(|item| (NodeId(item.key), NodeId(item.result))).collect();
+        members.sort_unstable();
+        if members.is_empty() || members.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            return Ok(false);
+        }
+        let root = identify("Wosy comptime result root v1",
+            &(NodeId(observation.source_root), target, profile, members))?;
+        Ok(root.0 == observation.result_root)
+    }
+
     pub fn identity(self) -> NodeId { self.0 }
 }
 

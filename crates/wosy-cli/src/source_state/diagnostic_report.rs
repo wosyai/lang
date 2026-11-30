@@ -5,7 +5,7 @@ use super::{
     RequiredSourceReplay, Result, SourceReplay, SqliteSourceState, StoredNodes,
 };
 use crate::{
-    artifact_inputs::{expected_artifact_compiler_identity, pending_builder_inputs, BuilderInputPaths, ObservedBuilderBasis, PendingBuilderInputs},
+    artifact_inputs::{checked_typed_artifact_compiler_identity, expected_artifact_compiler_identity, revalidated_artifact_compiler_identity, pending_builder_inputs, BuilderInputPaths, ObservedBuilderBasis, PendingBuilderInputs},
     project_sources::LiveSourceReader, source_preparation::verify_live_source,
 };
 use codespan_reporting::term::termcolor::WriteColor;
@@ -669,7 +669,7 @@ fn matches_ordinary_builder(
             let _ = observation;
             return Ok(false);
         }
-        recomputed.manifest.identity.compiler_identity = expected_artifact_compiler_identity(Some(observation));
+        recomputed.manifest.identity.compiler_identity = revalidated_artifact_compiler_identity(&ordinary.manifest, target, profile)?;
         recomputed.manifest.comptime = Some(observation.clone());
     }
     // The execution-owned generation verifies this observation against
@@ -917,7 +917,7 @@ impl SqliteSourceState {
             return Ok(None);
         }
         observation.result_root = result_root.identity().0;
-        inputs.manifest.identity.compiler_identity = expected_artifact_compiler_identity(Some(&observation));
+        inputs.manifest.identity.compiler_identity = checked_typed_artifact_compiler_identity(&observation, &digest, target, profile)?;
         inputs.manifest.comptime = Some(observation);
         let verified = crate::artifact_inputs::VerifiedCompilerPartition::issued(source.clone(), profile, digest, None);
         Ok(Some(SelectedPairOrdinaryInputs { source, result_root, inputs, partition, runtime,

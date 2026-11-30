@@ -200,6 +200,58 @@ pub fn expected_artifact_compiler_identity(comptime: Option<&wosy_project::Artif
     identity
 }
 
+const TYPED_RECEIPT_MARKER: &str = ":typed-terminal-receipt-v1:";
+
+/// Commit exact evaluator evidence and its ordinary LLVM partition without
+/// another file or a new manifest schema. This is a consistency commitment,
+/// not a signature or an input-closure guarantee for an opaque builder.
+pub fn checked_typed_artifact_compiler_identity(
+    observation: &wosy_project::ArtifactComptimeObservation, partition: &str,
+    target: &str, profile: &str,
+) -> Result<String, String> {
+    if observation.observed_evaluators.len() != observation.additional_sites.len() + 1
+        || observation.observed_evaluators.iter().any(|item| item.typed_scalar.is_some())
+        || !wosy_protocol::ComptimeResultRoot::matches_observed_artifact(observation, target, profile)
+            .map_err(|error| error.to_string())?
+    {
+        return Err("retained typed evaluator result roster is incomplete or inconsistent".into());
+    }
+    let mut sites = std::collections::BTreeSet::new();
+    if std::iter::once(observation.site.as_str())
+        .chain(observation.additional_sites.iter().map(|site| site.site.as_str()))
+        .any(|name| name.is_empty() || !sites.insert(name))
+    {
+        return Err("retained typed evaluator result roster repeats a site".into());
+    }
+    let mut digest = blake3::Hasher::new_derive_key("Wosy persisted typed ordinary evaluator evidence v1");
+    serde_json::to_writer(&mut digest, &(target, profile, partition, observation))
+        .map_err(|error| error.to_string())?;
+    Ok(format!("{}{TYPED_RECEIPT_MARKER}{}", expected_artifact_compiler_identity(Some(observation)), digest.finalize().to_hex()))
+}
+
+pub fn revalidated_artifact_compiler_identity(
+    manifest: &ArtifactManifest, target: &str, profile: &str,
+) -> Result<String, String> {
+    if manifest.identity.compiler_identity.contains(TYPED_RECEIPT_MARKER) {
+        let observation = manifest.comptime.as_ref().ok_or("retained typed evaluator observation is missing")?;
+        let expected = checked_typed_artifact_compiler_identity(observation, &manifest.identity.llvm_input_identity, target, profile)?;
+        if expected != manifest.identity.compiler_identity {
+            return Err("retained typed evaluator commitment does not match its generation".into());
+        }
+        return Ok(expected);
+    }
+    // Generations published by the earlier typed frontdoor did not commit
+    // all observer fields, but their existing roster can still be checked.
+    if let Some(observation) = &manifest.comptime {
+        if !observation.observed_evaluators.is_empty()
+            && observation.observed_evaluators.iter().all(|item| item.typed_scalar.is_none())
+        {
+            checked_typed_artifact_compiler_identity(observation, &manifest.identity.llvm_input_identity, target, profile)?;
+        }
+    }
+    Ok(expected_artifact_compiler_identity(manifest.comptime.as_ref()))
+}
+
 pub fn compiler_identity() -> String {
     wosy_compiler::COMPILER_IDENTITY.to_owned()
 }
