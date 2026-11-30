@@ -559,10 +559,17 @@ pub(super) fn place_pointer<'ctx, 'module>(
             let root_extent = if matches!(&base_type, ScalarType::RuntimeArray { .. }) {
                 capture_root_module_runtime_extent(context, state, place, base, base_pointer)?
             } else { None };
+            let module_extent = if root_extent.is_none()
+                && matches!(&base_type, ScalarType::RuntimeArray { .. })
+            {
+                capture_module_index_extent(context, state, base, base_pointer)?
+            } else { None };
             let runtime_extent = if borrowed_extent.is_some() {
                 borrowed_extent
             } else if root_extent.is_some() {
                 root_extent
+            } else if module_extent.is_some() {
+                module_extent
             } else if guarded_extent.is_none()
                 && (state.require_release_checked_access || !state.local_runtime_extents.is_empty())
                 && matches!(&base_type, ScalarType::RuntimeArray { .. })
@@ -638,7 +645,7 @@ pub(super) fn place_pointer<'ctx, 'module>(
             });
             let portable_local = matches!(local_extent, Some((_, LocalRuntimeExtent::PortableConstruction { .. }, true)));
             let portable_wasm_offset = state.target_layout == ScalarTargetLayout::WASM32
-                && (portable_local || portable_formal || portable_reborrow
+                && (portable_local || portable_formal || portable_reborrow || module_extent.is_some()
                     || (indexed_owning_formal && state.aggregate.as_ref().is_some_and(|aggregate|
                         aggregate.plan().grouped_owning_extent.is_some()))
                     || runtime_offset.is_some_and(|receipt|
@@ -661,7 +668,9 @@ pub(super) fn place_pointer<'ctx, 'module>(
                     }
                 }
                 if let Some(extent) = runtime_extent {
-                    if checked_lexical_descriptor || indexed_owning_formal {
+                    if checked_lexical_descriptor || indexed_owning_formal
+                        || (module_extent.is_some() && !state.require_release_checked_access)
+                    {
                         check_array_extent(context, state, index, extent, Some((
                             "ordinary_array_index_out_of_bounds", "ordinary_array_index_panic", "ordinary_array_index_continue",
                         )))?;
@@ -700,6 +709,25 @@ pub(super) fn place_pointer<'ctx, 'module>(
             fixed_array_element_pointer(context, state, &base_type, base_pointer, index, checked)
         }
     }
+}
+
+fn capture_module_index_extent<'ctx>(
+    context: &'ctx Context, state: &EmitState<'ctx, '_>, base: &crate::ScalarPlace,
+    backing: PointerValue<'ctx>,
+) -> Result<Option<inkwell::values::IntValue<'ctx>>, String> {
+    let crate::ScalarPlace::Name { name, .. } = base else { return Ok(None); };
+    let Some((slot, ScalarType::RuntimeArray { .. })) = state.globals.get(name) else {
+        return Ok(None);
+    };
+    let Some(count) = state.globals.runtime_extent(*slot) else { return Ok(None); };
+    // Snapshot the count from the same module slot before evaluating the
+    // selector. An initializer that has not yet installed the backing has
+    // count zero, so the ordinary bounds helper rejects every index.
+    if !loaded_from_slot(backing, slot.as_pointer_value()) {
+        return Ok(None);
+    }
+    state.builder.build_load(context.i64_type(), count.as_pointer_value(), "module_index_extent")
+        .map(|count| Some(count.into_int_value())).map_err(builder_error)
 }
 
 fn capture_root_module_runtime_extent<'ctx>(

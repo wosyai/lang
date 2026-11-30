@@ -583,3 +583,27 @@ source = "project/src/module_extent_after_release.w"
 command = ["wosy", "build", "wasi"]
 exit = 1
 stderr_contains = ["core.array_len requires a live module runtime array with a paired extent"]
+
+[[assert]]
+source = "project/src/module_runtime_extent_bound.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_runtime_extent_bound.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true

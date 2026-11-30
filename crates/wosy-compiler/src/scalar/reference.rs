@@ -16665,11 +16665,19 @@ impl ProjectCallSiteResults {
         let mut record = |structure: &OccurrenceStructure, calls: Vec<OccurrenceOrdinal>| {
             let extent_places: HashSet<_> = calls.into_iter()
                 .filter_map(|call| structure.direct_extent_place(call)).collect();
+            let indexed_bases: HashSet<_> = structure.edges.iter().filter_map(|(&(parent, edge), node)| {
+                let (OccurrenceParent::Place(projection), OccurrenceEdge::PlaceBase, OccurrenceNode::Place(base)) =
+                    (parent, edge, node) else { return None; };
+                structure.edges.contains_key(&(OccurrenceParent::Place(projection), OccurrenceEdge::PlaceIndex))
+                    .then_some(*base)
+            }).collect();
             for (declaration, uses) in &structure.module_array_uses {
                 for &(place, role) in uses {
                     if role == ModuleStorageRole::Address && extent_places.contains(&place) {
                         observed.insert(declaration.clone());
-                    } else if role != ModuleStorageRole::Project {
+                    } else if role != ModuleStorageRole::Project
+                        && !(role == ModuleStorageRole::Replace && indexed_bases.contains(&place))
+                    {
                         exposed.insert(declaration.clone());
                     }
                 }
