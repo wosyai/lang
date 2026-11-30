@@ -855,6 +855,50 @@ fn check_ranked_actual_callback_keeps_typed_argument_and_selected_declaration() 
 }
 
 #[test]
+fn check_ranked_initializer_ignores_no_independent_closed_relay_obligations() {
+    let app=r#"%%start
+        i32(i32) scan=fn(i){
+            if(i<12){
+                core.require(i>=0&&i<12,{.stdout="";.stderr="rank";.code=71;.files=[];});
+                scan(i+1)
+            }else{i}
+        };
+        i32() sample=fn{scan(0)};
+        i32 observed=sample();
+        core.require(observed==12,{.stdout="";.stderr="startup";.code=72;.files=[];});
+        unit(i32) separate=fn(value){
+            core.require(value<8,{.stdout="";.stderr="separate";.code=73;.files=[];});
+        };
+        unit((unit(i32)),i32) relay=fn(op,value){op(value);};
+        unit() unrelated=fn{relay(separate,7);}; unrelated();
+    %%end"#;
+    for layout in ["native","wasm-wasip1"] {
+        let fixture=Fixture::new();
+        fixture.package("",layout,"dev","",app);
+        assert_terminal(&fixture.run(&["--main-flow-only","--all-errors"]),0,b"",b"");
+        assert_terminal(&fixture.run(&["--declared-package"]),0,b"",b"");
+        assert_terminal(&fixture.run(&["--declared-package","--all-errors"]),0,b"",b"");
+
+        let false_independent=app.replace("relay(separate,7)","relay(separate,8)");
+        fixture.package("",layout,"dev","",&false_independent);
+        assert_terminal(&fixture.run(&["--main-flow-only","--all-errors"]),73,b"",b"separate");
+        assert_terminal(&fixture.run(&["--declared-package"]),73,b"",b"separate");
+        assert_terminal(&fixture.run(&["--declared-package","--all-errors"]),73,b"",b"separate");
+
+        if layout=="wasm-wasip1" {
+            let manifest=format!("{DEV_EXPORTS}browser_entry = \"separate\"\n");
+            fixture.package("",layout,"dev",&manifest,app);
+            assert_terminal(&fixture.run(&["--main-flow-only","--all-errors"]),0,b"",b"");
+            assert_terminal(&fixture.run(&["--declared-package","--all-errors"]),73,b"",b"separate");
+        }
+
+        let escaped=app.replace("%%end","unit(i32) alias=separate; alias(8); %%end");
+        fixture.package("",layout,"dev","",&escaped);
+        assert!(!fixture.run(&["--declared-package","--all-errors"]).status.success());
+    }
+}
+
+#[test]
 fn check_ranked_returning_callback_selects_each_callers_typed_return() {
     let source=r#"%%start
         i32(i32) ranked=fn(value){

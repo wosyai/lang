@@ -480,6 +480,63 @@ impl PreparedAuthoredIncoming {
         &self.callback_parents
     }
 
+    /// Classify exact Unit relay invocations outside a ranked component.
+    /// This adds no concrete roots or callback observations; it only
+    /// prevents a separately closed relay from masquerading as unknown
+    /// package-wide dispatch.
+    pub(super) fn closed_unrelated_relay_invocations(
+        &self, project:&ScalarProject, calls:&ProjectCallSiteResults,
+        component:&HashSet<PreparedCallable>,
+        independently_entered:impl Fn(PreparedCallable)->bool,
+    ) -> Option<HashSet<(PreparedCallable,OccurrenceOrdinal)>> {
+        let mut inbound=HashMap::<PreparedCallable,HashSet<(PreparedCallable,OccurrenceOrdinal)>>::new();
+        let mut adjacent=HashMap::<PreparedCallable,Vec<PreparedCallable>>::new();
+        let mut terminals=HashSet::new();
+        use super::super::reference::PreparedCallbackRelay;
+        for (&(caller,site),route) in &self.callback_routes {
+            if component.contains(&caller) || component.contains(&route.callback)
+                || route.relays.iter().any(|body|component.contains(body)) {continue;}
+            let mut edge=(caller,site);
+            for (index,&relay) in route.relays.iter().enumerate() {
+                inbound.entry(relay).or_default().insert(edge);
+                let body=calls.function_body(relay.0,relay.1,None)?;
+                match body.checker_callback_relay? {
+                    PreparedCallbackRelay::Invoke(site) if index+1==route.relays.len()=>{
+                        terminals.insert((relay,site));
+                    }
+                    PreparedCallbackRelay::Forward(site) if index+1<route.relays.len()=>{
+                        let next=route.relays[index+1];
+                        adjacent.entry(relay).or_default().push(next);
+                        adjacent.entry(next).or_default().push(relay);
+                        edge=(relay,site);
+                    }
+                    _=>return None,
+                }
+            }
+        }
+        if inbound.is_empty() {return Some(HashSet::new());}
+        let census=SourceCallCensus::build(project,calls,inbound.keys().copied())?;
+        let mut rejected=HashSet::new();
+        for (relay,origins) in &inbound {
+            let uses=census.uses.get(relay)?;
+            if independently_entered(*relay) || !uses.escapes.is_empty()
+                || uses.sites.is_empty() || uses.sites.iter().any(|usage| {
+                    let (SourceOwner::Function {declaration,arms}, Some(site))=(&usage.owner,usage.site)
+                        else {return true;};
+                    usage.kind!=SourceUseKind::Direct || !arms.is_empty() || !origins.contains(&(*declaration,site))
+                })
+            {rejected.insert(*relay);}
+        }
+        let mut pending=rejected.iter().copied().collect::<Vec<_>>();
+        while let Some(relay)=pending.pop() {
+            if let Some(neighbors)=adjacent.get(&relay) {
+                pending.extend(neighbors.iter().copied().filter(|next|rejected.insert(*next)));
+            }
+        }
+        terminals.retain(|(relay,_)|!rejected.contains(relay));
+        Some(terminals)
+    }
+
     pub(super) fn may_escape(&self,target:PreparedCallable)->bool {
         self.escapes.contains(&target)
     }

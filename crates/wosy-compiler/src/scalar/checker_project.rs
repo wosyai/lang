@@ -2349,6 +2349,18 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                 frame.passive_generation=generation+1;
                 completed_passive.clear();
             }
+            // The generic storage projector does not model a callable
+            // operand. Before it runs, offer a real nullary Unit initializer
+            // to the exact read-only relay evaluator on the current row.
+            if COLLECT && actual.initializer_proof_site(topology,source,*expression,failures.as_deref()).is_none() {
+                if let Some(effects)=failures.as_deref_mut() {
+                    if let Some(result)=try_concrete_ranked_initializer(topology,actual,source,*expression,
+                        &ScalarType::Unit,storage,effects,visits)? {
+                        if !matches!(result,ActualCallResult::Unit) {return Err(ProjectCheck::Unsupported);}
+                        continue;
+                    }
+                }
+            }
             if COLLECT && try_observed_projected_storage_call(actual, topology, source, *expression,
                 visits, projected_storage, storage, completed_arrays, ordinals, failures)? {
                 projected_storage.settle(|declaration, index, observed| {
@@ -3300,18 +3312,20 @@ fn concrete_ranked_scalar_graph(project:&ScalarProject,calls:&ProjectCallSiteRes
     // A returning relay may feed a later assertion even when this
     // activation's own callback never executes an assertion or recurs.
     // Selection uses the checked route, not an artificial extra rank.
-    if !has_ranked_requirement && !has_returning_callback {return None;}
+    let has_unit_relay=!callbacks.is_empty() &&
+        calls.function_body(target.0,target.1,None)?.checker_returns_unit();
+    if !has_ranked_requirement && !has_returning_callback && !has_unit_relay {return None;}
     Some(RankedConcreteSourceGraph {bodies:checked,callbacks})
 }
 
 #[cfg(feature = "internal-checker")]
-fn try_concrete_ranked_scalar_initializer(
+fn try_concrete_ranked_initializer(
     topology:&ModuleInitializationTopology, actual:&mut CheckedCalls<'_,impl ActualIntegerObserver>,
     source:&SourceIdentity, occurrence:OccurrenceOrdinal, expected:&ScalarType,
     initialized:&HashMap<ByteSpan,InitializerValue<'_>>, effects:&mut OrderedFailures,
     visits:&[InitializationVisit],
 ) -> Result<Option<ActualCallResult>,ProjectCheck> {
-    if *expected != ScalarType::I32 || !actual.permits_authored_startup_scalars()
+    if !matches!(expected,ScalarType::I32|ScalarType::Unit) || !actual.permits_authored_startup_scalars()
         || !effects.contextual_proofs.entries.is_empty() || effects.mixed_startup.is_some()
     { return Ok(None); }
     if effects.startup_search.as_ref().is_some_and(|s| {
@@ -3320,7 +3334,9 @@ fn try_concrete_ranked_scalar_initializer(
     let Some(ModuleInitializationCallTarget::Direct {declaration,concrete:ConcreteCallSelection::Declaration})
         = topology.call_targets.get(&occurrence) else {return Ok(None);};
     let Some(signature)=topology.checked_call_signatures.get(&occurrence) else {return Ok(None);};
-    if &declaration.source!=source || !signature.parameters.is_empty() {return Ok(None);}
+    if &declaration.source!=source || !signature.parameters.is_empty()
+        || !matches!(signature.outputs.outputs.as_slice(),[output] if &output.ty==expected)
+    {return Ok(None);}
     let (target,_,_,_)=actual.validated_direct_body(&topology.structure,occurrence,source,declaration.range)?;
     if visits.get(target.0)!=Some(&InitializationVisit::Started) {return Ok(None);}
     let apply = || -> Option<_> {
@@ -3339,12 +3355,16 @@ fn try_concrete_ranked_scalar_initializer(
         let reached=std::cell::Cell::new(false);
         let (value,_,_,selected)=stateful_provider::run(actual.project,actual.calls,target,Vec::new(),
             &mut row,false,&mut dispatch,&HashMap::new(),visits,false,&reached,|_,_,_|None,|_,_,_|None)?;
-        let Some(ObservedExactValue::Integer(ScalarType::I32,value))=value else {return None;};
+        let result=match (expected,value) {
+            (ScalarType::I32,Some(ObservedExactValue::Integer(ScalarType::I32,value)))=>ActualCallResult::Integer(value),
+            (ScalarType::Unit,None)=>ActualCallResult::Unit,
+            _=>return None,
+        };
         if selected.is_some() || dispatch.take_stop().is_some() {return None;}
         let batch=dispatch.take_concrete_startup()?;
-        Some((value,batch,reached.get()))
+        Some((result,batch,reached.get()))
     };
-    let Some((value,batch,reached))=apply() else {return Ok(None);};
+    let Some((result,batch,reached))=apply() else {return Ok(None);};
     let call=wosy_syntax::SourceSpan::new(source.clone(),topology.occurrences.get(occurrence.0)
         .ok_or(ProjectCheck::MissingRootOccurrences)?.span);
     for (position,(target,site)) in batch.refuted.into_iter().enumerate() {
@@ -3366,7 +3386,7 @@ fn try_concrete_ranked_scalar_initializer(
     }
     for target in batch.reached {actual.note_reached(target);}
     actual.had_obligations |= reached;
-    Ok(Some(ActualCallResult::Integer(value)))
+    Ok(Some(result))
 }
 
 fn run_scalar_initializer_call(
@@ -3387,7 +3407,7 @@ fn run_scalar_initializer_call(
     #[cfg(feature = "internal-checker")]
     if pair_receivers.is_none() && proof_site.is_none() {
         if let Some(effects)=failures.as_deref_mut() {
-            if let Some(result)=try_concrete_ranked_scalar_initializer(topology,actual,source,occurrence,expected,storage,effects,visits)? {
+            if let Some(result)=try_concrete_ranked_initializer(topology,actual,source,occurrence,expected,storage,effects,visits)? {
                 return Ok(result);
             }
         }
@@ -13620,6 +13640,14 @@ fn plan_closed_authored_roots(
                 candidates.extend(route.relays);
                 adjacent.entry(caller).or_default().push(route.callback);
                 adjacent.entry(route.callback).or_default().push(caller);
+            }
+            if !candidates.is_empty() && calls.has_callable_value_uses {
+                if let Some(closed)=owner.authored_incoming().and_then(|uses|
+                    uses.closed_unrelated_relay_invocations(project,calls,&candidates,
+                        |target|owner.may_enter_independently(target)))
+                {
+                    invoked.extend(closed);
+                }
             }
             if let Some(census)=source_call_census::SourceCallCensus::build_ranked_relays(project,calls,
                 candidates.iter().copied(),&invoked)
