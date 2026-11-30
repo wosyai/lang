@@ -1564,8 +1564,11 @@ pub(super) fn ranked_scalar_failure_depths<'a>(
             let finish=&guard.bound;
             // Authenticate the translation from the same entry formal.
             // The strict branch guarantees a typed non-wrapping step.
-            let (left,operator,right)=st.prepared_range_binary.get(&argument)?;
-            let (actual_formal,step_at)=if *operator==BinaryOperator::Add {
+            let (left,operator,right)=st.prepared_range_binary.get(&argument)
+                .or_else(||st.prepared_machine_integer_binary.get(&argument))?;
+            // For +@ as for ordinary +, the independent whole-row
+            // proof below requires that no accepted edge can wrap.
+            let (actual_formal,step_at)=if matches!(operator,BinaryOperator::Add|BinaryOperator::WrappingAdd) {
                 if frame.formal(*left)==Some(0) {(*left,*right)}
                 else if frame.formal(*right)==Some(0) {(*right,*left)}
                 else {return None;}

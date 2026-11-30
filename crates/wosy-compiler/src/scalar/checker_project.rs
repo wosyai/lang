@@ -1192,16 +1192,17 @@ fn check_package_symbolic_roots<const COLLECT: bool, const ENTRY_EVIDENCE: bool,
             }
         }
     }
-    #[allow(unused_mut)]
     #[cfg(feature = "internal-checker")]
-    if COLLECT && !Proof::ENABLED {
+    let ranked_roots=if COLLECT && !Proof::ENABLED {
         let frontier=independent_ranked_frontier(prepared,ordered_roots.iter().flat_map(|(&module,items)|
             items.iter().map(move |&item|(module,item))));
         ordered_roots.retain(|&module,items|{
             items.retain(|&item|!frontier.covered.contains(&(module,item)));
             !items.is_empty()
         });
-    }
+        frontier.roots
+    } else {HashSet::new()};
+    #[allow(unused_mut)]
     let mut certified_launches = HashSet::new();
     #[cfg(feature = "internal-checker")]
     if COLLECT && ENTRY_EVIDENCE && !Proof::ENABLED && !ordered_roots.is_empty()
@@ -1245,6 +1246,8 @@ fn check_package_symbolic_roots<const COLLECT: bool, const ENTRY_EVIDENCE: bool,
                 prepared, module, ordinal, &reached, selected, &ordinary_local_callers, &certified_launches, failures.as_deref_mut(), Some(visits.as_slice()), proof,
                 #[cfg(feature = "internal-checker")]
                 stable_source.as_ref().and_then(|snapshot|snapshot.for_module(ordinal)),
+                #[cfg(feature = "internal-checker")]
+                &ranked_roots,
             )?;
         }
     }
@@ -1255,6 +1258,8 @@ fn check_package_symbolic_roots<const COLLECT: bool, const ENTRY_EVIDENCE: bool,
                 prepared, module, ordinal, &reached, selected, &ordinary_local_callers, &certified_launches, failures.as_deref_mut(), None, proof,
                 #[cfg(feature = "internal-checker")]
                 None,
+                #[cfg(feature = "internal-checker")]
+                &ranked_roots,
             )?;
         }
     }
@@ -1490,6 +1495,7 @@ fn check_unused_module<const COLLECT: bool, const ENTRY_EVIDENCE: bool, Proof: S
     completed_visits: Option<&[InitializationVisit]>,
     proof: &mut Proof,
     #[cfg(feature = "internal-checker")] stable_source: Option<&independent_guard::CompletedSourceRow<'_>>,
+    #[cfg(feature = "internal-checker")] ranked_roots:&HashSet<PreparedCallable>,
 ) -> Result<bool, ProjectCheck> {
     #[cfg(not(feature = "internal-checker"))]
     let _ = (ordinary_local_callers, certified_launches);
@@ -1687,9 +1693,7 @@ fn check_unused_module<const COLLECT: bool, const ENTRY_EVIDENCE: bool, Proof: S
             }
         }
         #[cfg(feature = "internal-checker")]
-        if COLLECT && !Proof::ENABLED && !prepared.has_opaque_artifact_dispatch()
-            && prepared.may_enter_independently((ordinal,item))
-        {
+        if COLLECT && !Proof::ENABLED && ranked_roots.contains(&(ordinal,item)) {
             if let Some(plan)=range_envelopes::ranked_scalar_failure_depths(project,calls,(ordinal,item)) {
                 let effects=failures.as_deref_mut().ok_or(ProjectCheck::Unsupported)?;
                 active|=emit_independent_ranked_scalar(project,calls,(ordinal,item),&plan,None,effects)?.0;
@@ -13553,27 +13557,40 @@ fn independent_ranked_frontier(
     let mut frontier=IndependentRankedFrontier::default();
     if owner.has_opaque_artifact_dispatch() {return frontier;}
     let (project,calls)=owner.parts();
-    for target in candidates {
-        if !owner.may_enter_independently(target) {continue;}
-        if let Some(plan)=range_envelopes::ranked_scalar_failure_depths(project,calls,target) {
+    let selected=candidates.into_iter().collect::<HashSet<_>>();
+    if selected.is_empty() {return frontier;}
+    let census=SourceCallCensus::build(project,calls,selected.iter().copied()).filter(|c|c.foreign_or_indirect==0);
+    let exact_origin=|usage:&source_call_census::SourceUse| match &usage.owner {
+        SourceOwner::Function {declaration,arms} if arms.is_empty() && usage.kind==SourceUseKind::Direct=>
+            usage.site.map(|site|(*declaration,site)),
+        _=>None,
+    };
+    for target in selected {
+        let exported=owner.may_enter_independently(target);
+        let source_uses=census.as_ref().and_then(|c|c.uses.get(&target)).filter(|uses|
+            uses.escapes.is_empty() && uses.sites.iter().all(|usage|
+                exact_origin(usage).is_some_and(|(caller,_)|caller==target)));
+        // Authenticate the ingress before walking descendants. Traversing
+        // from every reverse-census member would rescan a long relay chain
+        // at every depth without adding another actual root.
+        if !exported && source_uses.is_none() {continue;}
+        let Some(plan)=range_envelopes::ranked_scalar_failure_depths(project,calls,target) else {continue;};
+        let root_only=source_uses.is_some_and(|uses|uses.sites.iter().all(|usage|
+            exact_origin(usage).is_some_and(|(caller,site)|plan.edges.contains(&(caller,site,target)))));
+        if exported || root_only {
             frontier.roots.insert(target);
             frontier.edges.extend(plan.edges);
         }
     }
-    let reached=frontier.edges.iter().filter_map(|&(_,_,target)|
-        (!owner.may_enter_independently(target)).then_some(target)).collect::<HashSet<_>>();
-    if !reached.is_empty() {
-        if let Some(census)=SourceCallCensus::build(project,calls,reached.iter().copied()).filter(|c|c.foreign_or_indirect==0) {
-            let edges=&frontier.edges;
-            frontier.covered.extend(reached.into_iter().filter(|&target|{
-                census.uses.get(&target).is_some_and(|uses|!uses.sites.is_empty() && uses.escapes.is_empty() &&
-                    uses.sites.iter().all(|usage|usage.kind==SourceUseKind::Direct && match &usage.owner {
-                        SourceOwner::Function {declaration,arms} if arms.is_empty()=>
-                            usage.site.is_some_and(|site|edges.contains(&(*declaration,site,target))),
-                        _=>false,
-                    }))
-            }));
-        }
+    if let Some(census)=census {
+        let (edges,roots)=(&frontier.edges,&frontier.roots);
+        frontier.covered.extend(edges.iter().filter_map(|&(_,_,target)| {
+            (!owner.may_enter_independently(target) && !roots.contains(&target)
+                && census.uses.get(&target).is_some_and(|uses|!uses.sites.is_empty() && uses.escapes.is_empty()
+                    && uses.sites.iter().all(|usage|exact_origin(usage)
+                        .is_some_and(|(owner,site)|edges.contains(&(owner,site,target))))))
+                .then_some(target)
+        }));
     }
     frontier
 }
@@ -14973,7 +14990,7 @@ fn run_startup_authored_path_with_binary(
             if proof_free_scalars.is_some_and(|required| required.iter().any(|target| !initialization.reached.contains(target))) {
                 return Err(ProjectCheck::Unsupported);
             }
-            collect_unreached_authored_paths(owner, count, &initialization, callable_roots,
+            collect_unreached_authored_paths(owner, count, &initialization, callable_roots, proof_free_scalars.is_some(),
                 &mut search, &mut effects)?
         },
         Err(ProjectCheck::StartupAuthoredLimitReached) if search.remaining() == 0 => (StartupAuthoredCompletion::LimitReached, true),
@@ -15028,7 +15045,7 @@ fn emit_independent_ranked_scalar(
 #[cfg(feature = "internal-checker")]
 fn collect_unreached_authored_paths(
     owner: &PreparedCheckerProject, count: usize,
-    initialization: &CheckedInitialization<'_>, callable_roots: &[PreparedCallable],
+    initialization: &CheckedInitialization<'_>, callable_roots: &[PreparedCallable], proof_free_ranks:bool,
     search: &mut failure_search::StartUpSearch, effects: &mut OrderedFailures,
 ) -> Result<(StartupAuthoredCompletion, bool), ProjectCheck> {
     let (project, calls) = owner.parts();
@@ -15039,6 +15056,9 @@ fn collect_unreached_authored_paths(
     use super::checker_flow::CallableHistoryCompletion;
     let mut stable_startup=None;
     let mut arbitrary=HashMap::new();
+    let ranked_roots=if proof_free_ranks {
+        independent_ranked_frontier(owner,callable_roots.iter().copied()).roots
+    } else {HashSet::new()};
     for &(ordinal, item) in callable_roots {
         if initialization.reached.contains(&(ordinal, item)) && !owner.may_enter_independently((ordinal, item)) { continue; }
         let expected = if ordinal < count { InitializationVisit::Completed } else { InitializationVisit::Unseen };
@@ -15071,7 +15091,7 @@ fn collect_unreached_authored_paths(
         let graph = ClosedAuthoredHistories { project, calls, visits: symbolic_visits, work: &work,
             observed: &nested_active, record: &record, callbacks:owner.callable_value_graph() };
         let body = calls.function_body(ordinal, item, None).ok_or(ProjectCheck::Unsupported)?;
-        if independent_entry && !owner.has_opaque_artifact_dispatch() {
+        if ranked_roots.contains(&(ordinal,item)) {
             if let Some(plan)=range_envelopes::ranked_scalar_failure_depths(project,calls,(ordinal,item)) {
                 let mut pair=selected.borrow_mut();
                 let (search,effects)=&mut *pair;
@@ -15350,7 +15370,7 @@ fn run_private_contextual_startup(
         check_unused_module::<true, false, _>(
             prepared, &project.modules[ordinal], ordinal, &symbolic_reached, targets,
             &HashSet::new(), &HashSet::new(), Some(&mut effects), None, &mut (),
-            None,
+            None,&HashSet::new(),
         )?;
         if effects.records.len() != prior { return Err(ProjectCheck::Unsupported); }
     }
@@ -15365,7 +15385,7 @@ fn run_private_contextual_startup(
             if refuted || callable_roots.is_empty() {
                 StartupAuthoredCompletion::Exhausted
             } else {
-                collect_unreached_authored_paths(prepared, startup_count, &initialization, &callable_roots,
+                collect_unreached_authored_paths(prepared, startup_count, &initialization, &callable_roots, false,
                     &mut search, &mut effects)?.0
             }
         }

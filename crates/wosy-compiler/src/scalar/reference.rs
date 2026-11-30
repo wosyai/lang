@@ -6524,7 +6524,7 @@ pub(super) struct OccurrenceStructure {
     #[cfg(feature = "internal-checker")]
     pub(super) prepared_range_binary: HashMap<OccurrenceOrdinal, (OccurrenceOrdinal, BinaryOperator, OccurrenceOrdinal)>,
     #[cfg(feature = "internal-checker")]
-    pub(super) prepared_integer_bitwise: HashMap<OccurrenceOrdinal, (OccurrenceOrdinal, BinaryOperator, OccurrenceOrdinal)>,
+    pub(super) prepared_machine_integer_binary: HashMap<OccurrenceOrdinal, (OccurrenceOrdinal, BinaryOperator, OccurrenceOrdinal)>,
     #[cfg(feature = "internal-checker")]
     pub(super) prepared_range_literals: HashMap<OccurrenceOrdinal, BigInt>,
     #[cfg(feature = "internal-checker")]
@@ -6661,7 +6661,8 @@ impl OccurrenceStructure {
         self.prepared_range_binary.get(&at).filter(|(_,op,_)|
             matches!(op,BinaryOperator::Add|BinaryOperator::Subtract|BinaryOperator::Multiply
                 |BinaryOperator::Divide|BinaryOperator::Remainder))
-            .or_else(|| self.prepared_integer_bitwise.get(&at))
+            .or_else(|| self.prepared_machine_integer_binary.get(&at).filter(|(_,op,_)|
+                *op!=BinaryOperator::WrappingAdd))
     }
 
     #[cfg(feature = "internal-checker")]
@@ -6776,7 +6777,7 @@ impl OccurrenceStructure {
             #[cfg(feature = "internal-checker")]
             prepared_range_binary: HashMap::new(),
             #[cfg(feature = "internal-checker")]
-            prepared_integer_bitwise: HashMap::new(),
+            prepared_machine_integer_binary: HashMap::new(),
             #[cfg(feature = "internal-checker")]
             prepared_range_literals: HashMap::new(),
             #[cfg(feature = "internal-checker")]
@@ -9819,8 +9820,9 @@ impl StructuralWalker<'_, '_> {
                         {
                             self.structure.observed_f64_binary.insert(ordinal,(left,operator.clone(),right));
                         } else if is_integer_type(lhs) && lhs==rhs && lhs==output
-                            && matches!(operator,BinaryOperator::BitAnd|BinaryOperator::BitXor|BinaryOperator::BitOr|BinaryOperator::ShiftLeft|BinaryOperator::ShiftRight) {
-                            self.structure.prepared_integer_bitwise.insert(ordinal,(left,operator.clone(),right));
+                            && matches!(operator,BinaryOperator::WrappingAdd|BinaryOperator::BitAnd|BinaryOperator::BitXor
+                                |BinaryOperator::BitOr|BinaryOperator::ShiftLeft|BinaryOperator::ShiftRight) {
+                            self.structure.prepared_machine_integer_binary.insert(ordinal,(left,operator.clone(),right));
                         } else if lhs==rhs && matches!(lhs,ScalarType::Enum(_)) && *output==ScalarType::Bool
                             && matches!(operator,BinaryOperator::Equal|BinaryOperator::NotEqual) {
                             self.structure.observed_enum_comparisons.insert(ordinal,(left,operator.clone(),right));

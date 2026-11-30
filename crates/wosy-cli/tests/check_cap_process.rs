@@ -1072,6 +1072,109 @@ fn check_ranked_initializer_and_independent_entry_keep_the_same_typed_nonunit_st
 }
 
 #[test]
+fn check_source_only_ranked_scalar_root_is_arbitrary_without_a_host_export() {
+    let app = r#"%%start
+        library = namespace app "library.w";
+        i32 observed=library.seed();
+        core.require(observed==12,{.stdout="";.stderr="startup";.code=72;.files=[];});
+        i32(i32) detached=fn(input){if(input>=-1){library.run(input)}else{input}};
+    %%end"#;
+    let library = r#"%%start
+        i32(i32) _walk=fn(i){
+            if(i<12){
+                core.require(i>=0&&i<12,{.stdout="";.stderr="deep";.code=71;.files=[];});
+                _walk(i+1)
+            }else{i}
+        };
+        i32(i32) run=fn(i){_walk(i)};
+        i32() seed=fn{run(0)};
+    %%end"#;
+    for layout in ["native","wasm-wasip1"] {
+        let fixture=Fixture::new();
+        for operator in ["+"," +@ "] {
+          let worker=library.replace("i+1",&format!("i{operator}2"));
+          for (lower,code,stderr) in [(-1,71,&b"deep"[..]),(0,0,&b""[..])] {
+            let source=app.replace("input>=-1",&format!("input>={lower}"));
+            fixture.package("",layout,"dev","",&source);
+            fs::write(fixture.0.join("src/library.w"),&worker).unwrap();
+            assert_terminal(&fixture.run(&["--main-flow-only","--all-errors"]),0,b"",b"");
+            assert_terminal(&fixture.run(&["--declared-package"]),code,b"",stderr);
+            assert_terminal(&fixture.run(&["--declared-package","--all-errors"]),code,b"",stderr);
+          }
+          // Once the same wrapper has a real source caller, analyze the
+          // supplied entry, not an invented second arbitrary origin.
+          let used=app.replace("%%end",r#"
+            i32() attached=fn{detached(0)};
+            i32 actual=attached();
+            core.require(actual==12,{.stdout="";.stderr="actual";.code=73;.files=[];});
+          %%end"#);
+          fixture.package("",layout,"dev","",&used);
+          fs::write(fixture.0.join("src/library.w"),&worker).unwrap();
+          for scope in ["--main-flow-only","--declared-package"] {
+              assert_terminal(&fixture.run(&[scope]),0,b"",b"");
+              assert_terminal(&fixture.run(&[scope,"--all-errors"]),0,b"",b"");
+          }
+          let real_counterexample=used.replace("detached(0)","detached(-1)")
+              .replace("actual==12","actual==13");
+          fs::write(fixture.0.join("src/main.w"),real_counterexample).unwrap();
+          for scope in ["--main-flow-only","--declared-package"] {
+              assert_terminal(&fixture.run(&[scope]),71,b"",b"deep");
+              assert_terminal(&fixture.run(&[scope,"--all-errors"]),71,b"",b"deep");
+          }
+        }
+    }
+}
+
+#[test]
+fn check_ranked_explicit_wrapping_add_uses_only_proven_nonwrapping_edges() {
+    let app=r#"%%start
+        library = namespace app "library.w";
+        i32 observed=library.seed();
+        core.require(observed==14,{.stdout="";.stderr="result";.code=72;.files=[];});
+    %%end"#;
+    let library=r#"%%start
+        i32(i32) _walk=fn(i){
+            if(i<12){
+                core.require(i>=0&&i<12,{.stdout="";.stderr="rank";.code=71;.files=[];});
+                _walk(i+@7)
+            }else{i}
+        };
+        i32() seed=fn{_walk(0)};
+        i32(i32) run=fn(i){_walk(i)};
+    %%end"#;
+    for layout in ["native","wasm-wasip1"] {
+        let fixture=Fixture::new();
+        let closed=library.replace("i32(i32) run=fn(i){_walk(i)};","");
+        let file=fixture.0.join("src/library.w");
+        fixture.package("",layout,"dev","",app);
+        fs::write(&file,&closed).unwrap();
+        for scope in ["--main-flow-only","--declared-package"] {
+            assert_terminal(&fixture.run(&[scope]),0,b"",b"");
+            assert_terminal(&fixture.run(&[scope,"--all-errors"]),0,b"",b"");
+        }
+        let unsafe_rank=closed.replace("if(i<12)","if(i>=0&&i<2147483647)")
+            .replace("i>=0&&i<12","i>=0&&i<2147483647").replace("_walk(0)","_walk(2147483646)");
+        fs::write(&file,unsafe_rank).unwrap();
+        let refused=fixture.run(&["--main-flow-only"]);
+        match refused.status.code() {
+            Some(2)=>assert!(refused.stdout.is_empty()),
+            Some(72)=>assert_terminal(&refused,72,b"",b"result"),
+            _=>panic!("an actual wrap was admitted as an increasing step: {refused:?}"),
+        }
+        if layout=="wasm-wasip1" {
+            let manifest=format!("{DEV_EXPORTS}entry = \"exposed\"\n");
+            let host=app.replace("%%end",
+                "i32(i32) exposed=fn(input){if(input>=-8){library.run(input)}else{14}}; %%end");
+            fixture.package("",layout,"dev",&manifest,&host);
+            fs::write(&file,library).unwrap();
+            assert_terminal(&fixture.run(&["--main-flow-only","--all-errors"]),0,b"",b"");
+            assert_terminal(&fixture.run(&["--declared-package"]),71,b"",b"rank");
+            assert_terminal(&fixture.run(&["--declared-package","--all-errors"]),71,b"",b"rankrank");
+        }
+    }
+}
+
+#[test]
 fn check_ranked_returning_callback_selects_each_callers_typed_return() {
     let source=r#"%%start
         i32(i32) ranked=fn(value){

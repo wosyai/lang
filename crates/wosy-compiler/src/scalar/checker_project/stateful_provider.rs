@@ -303,7 +303,9 @@ pub(super) fn structural_advancing_range(body:&FunctionCallSites,target:Prepared
         };
         let (begin,old)= (0..ids.len()).find_map(|slot| {
             let arg=argument(slot)?;
-            let (left,BinaryOperator::Add,right)=st.prepared_range_binary.get(&arg)? else { return None; };
+            let (left,BinaryOperator::Add|BinaryOperator::WrappingAdd,right)=st.prepared_range_binary.get(&arg)
+                .or_else(||st.prepared_machine_integer_binary.get(&arg))?
+                else {return None;};
             let (old,step)=if formal(*left)==Some(slot) {(*left,*right)}
                 else if formal(*right)==Some(slot) {(*right,*left)}
                 else {return None;};
@@ -563,10 +565,10 @@ impl RangeRank {
         let adjustment=i128::from(self.inclusive);
         let distance=finish-begin+adjustment;
         let successor=next_finish-next+adjustment;
-        // Add was evaluated by the checked typed operator. At this
-        // actual occurrence the successor must increase the original
-        // formal and strictly reduce the current guard distance. An
-        // overshooting final step is fine; a wrapping one is not.
+        // The actual typed operation already supplied the successor.
+        // A positive typed step that wrapped would decrease the formal;
+        // this corridor admits only the non-wrapping actual edges.
+        // Overshooting the final mathematical guard is still fine.
         (distance>0 && successor<distance && finish==next_finish && next>begin).then_some(())
     }
 }
@@ -827,7 +829,7 @@ fn foreign_integer(
                     };
                     if !matches!(&value, ExactValue::Integer(t,_) if t == ty) { return None; }
                     values.push(value);
-                } else if let Some((l,op,r)) = st.prepared_range_binary.get(&at).or_else(|| st.prepared_integer_bitwise.get(&at)) {
+                } else if let Some((l,op,r)) = st.prepared_range_binary.get(&at).or_else(|| st.prepared_machine_integer_binary.get(&at)) {
                     pending.extend([Step::Binary(op.clone(),ty.clone()), Step::Read(*r), Step::Read(*l)]);
                 } else if let Some(child) = st.observed_integer_negations.get(&at) {
                     pending.extend([Step::Negate(ty.clone()), Step::Read(*child)]);
@@ -1230,7 +1232,7 @@ pub(super) fn run<'a>(
                 } else if let Some(cut)=body.short_circuits.get(&at) {
                     if *ty!=ScalarType::Bool || cut.evaluate_right_when==cut.bypass { return None; }
                     tasks.extend([Task::Short(cut.left,cut.evaluate_right_when,cut.right),Task::Eval(cut.left)]);
-                } else if let Some((l,op,r))=st.prepared_range_binary.get(&at).or_else(|| st.prepared_integer_bitwise.get(&at)).or_else(|| st.observed_enum_comparisons.get(&at)) {
+                } else if let Some((l,op,r))=st.prepared_range_binary.get(&at).or_else(|| st.prepared_machine_integer_binary.get(&at)).or_else(|| st.observed_enum_comparisons.get(&at)) {
                     tasks.extend([Task::Binary(op.clone()),Task::Eval(*r),Task::Eval(*l)]);
                 } else if let Some((l,op,r))=st.projected_f32_comparisons.get(&at)
                     .or_else(|| st.projected_f32_math.get(&at)).or_else(|| st.observed_f64_binary.get(&at))
