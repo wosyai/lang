@@ -3275,6 +3275,7 @@ struct RankedConcreteSourceGraph {
 #[cfg(feature = "internal-checker")]
 fn concrete_ranked_scalar_graph(project:&ScalarProject,calls:&ProjectCallSiteResults,
     target:PreparedCallable) -> Option<RankedConcreteSourceGraph> {
+    let owner=&project.modules.get(target.0)?.source;
     let mut pending=vec![target];
     let mut checked=HashSet::new();
     let mut has_ranked_requirement=false;
@@ -3283,7 +3284,9 @@ fn concrete_ranked_scalar_graph(project:&ScalarProject,calls:&ProjectCallSiteRes
     while let Some(current)=pending.pop() {
         if !checked.insert(current) {continue;}
         let body=calls.function_body(current.0,current.1,None)?;
-        if current.0!=target.0 || !body.arms.is_empty() || !body.assignments.is_empty()
+        let source=&project.modules.get(current.0)?.source;
+        if source.project!=owner.project || source.package!=owner.package
+            || !body.arms.is_empty() || !body.assignments.is_empty()
             || !body.callable_escapes.is_empty() || !body.allocation_length_call_targets.is_empty()
             || body.structure.blocks.iter().any(|block| block.unsafe_context)
         {return None;}
@@ -3369,19 +3372,23 @@ fn try_concrete_ranked_initializer(
         .ok_or(ProjectCheck::MissingRootOccurrences)?.span);
     for (position,(target,site)) in batch.refuted.into_iter().enumerate() {
         let body=actual.calls.function_body(target.0,target.1,None).ok_or(ProjectCheck::MissingRootOccurrences)?;
+        let owner=&actual.project.modules.get(target.0).ok_or(ProjectCheck::MissingRoot)?.source;
+        if owner.project!=source.project || owner.package!=source.package {
+            return Err(ProjectCheck::Unsupported);
+        }
         let directive=body.structure.checker_directives.get(&site).ok_or(ProjectCheck::MissingRootOccurrences)?;
         let span=body.occurrences.get(site.0).ok_or(ProjectCheck::MissingRootOccurrences)?.span;
         let stop=if let Some(search)=&effects.startup_search {
             use failure_search::Admission;
             let mut search=search.borrow_mut();
-            match search.admit_concrete_initializer(&call,position,wosy_syntax::SourceSpan::new(source.clone(),span))
+            match search.admit_concrete_initializer(&call,position,wosy_syntax::SourceSpan::new(owner.clone(),span))
                 .ok_or(ProjectCheck::Unsupported)? {
                 Admission::Duplicate => continue,
                 Admission::Selected => false,
                 Admission::SelectedAndStop => search.cannot_continue(),
             }
         } else {false};
-        effects.push(source,directive,span,IntegerInputs::closed(),Vec::new(),Vec::new());
+        effects.push(owner,directive,span,IntegerInputs::closed(),Vec::new(),Vec::new());
         if stop {return Err(ProjectCheck::StartupAuthoredLimitReached);}
     }
     for target in batch.reached {actual.note_reached(target);}
@@ -13584,8 +13591,8 @@ fn plan_closed_authored_roots(
     // guarantee that any conditional child executes. Keep a viable
     // independent symbolic route whenever available.
     let mut ranked_startup_candidates=HashSet::new();
-    if allow_startup_scalars && !owner.has_opaque_artifact_dispatch() && startup_count == 1
-        && project.modules.len() == 1 && !ordered.is_empty()
+    if allow_startup_scalars && !owner.has_opaque_artifact_dispatch()
+        && startup_count==project.modules.len() && !ordered.is_empty()
     {
         let region=calls.initialization_region(root_module).ok_or(ProjectCheck::MissingRootOccurrences)?;
         if let ModuleInitializationDetail::Occurrences(topology)=&region.detail {

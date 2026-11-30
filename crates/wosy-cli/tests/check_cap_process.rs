@@ -899,6 +899,52 @@ fn check_ranked_initializer_ignores_no_independent_closed_relay_obligations() {
 }
 
 #[test]
+fn check_ranked_call_crosses_a_completed_source_namespace_not_a_host_boundary() {
+    let app=r#"%%start
+        library = namespace app "library.w";
+        i32() sample=fn{library.run(0)};
+        i32 observed=sample();
+        core.require(observed==12,{.stdout="";.stderr="app";.code=72;.files=[];});
+    %%end"#;
+    let library=r#"%%start
+        i32(i32) _walk=fn(i){
+            if(i<12){
+                core.require(i>=0&&i<12,{.stdout="";.stderr="library";.code=71;.files=[];});
+                _walk(i+1)
+            }else{i}
+        };
+        i32(i32) run=fn(i){_walk(i)};
+    %%end"#;
+    for layout in ["native","wasm-wasip1"] {
+        let fixture=Fixture::new();
+        fixture.package("",layout,"dev","",app);
+        let file=fixture.0.join("src/library.w");
+        fs::write(&file,library).unwrap();
+        for scope in ["--main-flow-only","--declared-package"] {
+            for mode in [vec![scope],vec![scope,"--all-errors"]] {
+                assert_terminal(&fixture.run(&mode),0,b"",b"");
+            }
+        }
+        let bad=library.replace("i>=0&&i<12","i>=0&&i<11");
+        fs::write(&file,bad).unwrap();
+        for scope in ["--main-flow-only","--declared-package"] {
+            for mode in [vec![scope],vec![scope,"--all-errors"]] {
+                assert_terminal(&fixture.run(&mode),71,b"",b"library");
+            }
+        }
+
+        let independent=library.replace("%%end",r#"
+            unit(i32) unused=fn(v){
+                core.require(v<0,{.stdout="";.stderr="unused";.code=73;.files=[];});
+            };
+        %%end"#);
+        fs::write(&file,independent).unwrap();
+        assert_terminal(&fixture.run(&["--main-flow-only","--all-errors"]),0,b"",b"");
+        assert_terminal(&fixture.run(&["--declared-package","--all-errors"]),73,b"",b"unused");
+    }
+}
+
+#[test]
 fn check_ranked_returning_callback_selects_each_callers_typed_return() {
     let source=r#"%%start
         i32(i32) ranked=fn(value){
