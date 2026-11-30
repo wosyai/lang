@@ -1385,6 +1385,235 @@ impl<'a> PreparedEnvelopes<'a> {
     }
 }
 
+/// Close requirements on a storage-free independent scalar ingress.
+/// None leaves the root with the ordinary symbolic search.
+pub(super) fn close_independent_ranked_scalar<'a>(
+    project:&'a ScalarProject,calls:&'a ProjectCallSiteResults,root:PreparedCallable,
+) -> Option<bool> {
+    let mut analysis=PreparedEnvelopes::new(project,calls);
+    let mut target=root;
+    let mut row=initial_requirement_inputs(calls.function_body(root.0,root.1,None)?)?;
+    let mut incoming=None;
+    let mut visited=HashSet::new();
+    loop {
+        if !visited.insert(target) {return None;}
+        let frame=analysis.frame_without_formal_mutation(target)?;
+        let body=frame.body;
+        let st=&body.structure;
+        let [formal]=frame.ids else {return None;};
+        let [slot]=body.boundary.parameters.as_slice() else {return None;};
+        let [result]=body.boundary.results.as_slice() else {return None;};
+        let ty=&slot.ty;
+        if !is_integer_type(ty) || result.ty!=*ty || !body.checker_closed_calling_frame()
+            || !body.callable_escapes.is_empty() || !body.allocation_length_call_targets.is_empty()
+            || !st.module_storage_uses.is_empty() || st.blocks.iter().any(|b|b.unsafe_context)
+        {return None;}
+        let mut ordinary=body.call_occurrences.iter()
+            .filter(|at|!st.checker_directives.contains_key(&at.ordinal));
+        let at=ordinary.next()?.ordinal;
+        if ordinary.next().is_some() {return None;}
+        let signature=body.checked_call_signatures.get(&at)?;
+        let child=super::authenticate_prepared_direct_edge(project,calls,target.0,body,at,signature)?;
+        if child==target {
+            let edge:IncomingRangeEdge=incoming?;
+            let [Some(values)]=row.as_mut_slice() else {return None;};
+            let finish=super::stateful_provider::unary_strict_literal_rank_finish(body,target)?;
+            // Include the original entry and every possible advancing
+            // step; the verifier checks the actual typed backedge.
+            values.high=values.high.clone().max(finish);
+            let (_,sites)=analysis.prove_inductive_activation(&edge,&row)?;
+            return (!sites.is_empty()).then_some(true);
+        }
+        if !st.checker_directives.is_empty() {return None;}
+        let outer=frame.output(st.root)?;
+        let selected=if outer==at {true} else {
+            let ConditionalRegion::Value{condition,then_block,else_block,..}=body.conditionals.get(&outer)? else {return None;};
+            let CheckerPredicate::Integer(guard)=st.checker_branches.get(condition)? else {return None;};
+            if &guard.binding!=formal || &guard.ty!=ty {return None;}
+            let yes=frame.output(*then_block)?;
+            let no=frame.output(*else_block)?;
+            (yes==at && frame.formal(no)==Some(0)) || (no==at && frame.formal(yes)==Some(0))
+        };
+        let OccurrenceNode::Expression(argument)=*st.edges.get(&(
+            OccurrenceParent::Expression(at),OccurrenceEdge::CallArgument(0)))? else {return None;};
+        if !selected || frame.formal(argument)!=Some(0) {return None;}
+        let [edge]:[IncomingRangeEdge;1]=analysis.direct_edge_envelopes(target,child,&row)?.try_into().ok()?;
+        let Some(next)=edge.inputs.clone() else {return Some(false);};
+        incoming=Some(edge);
+        row=next;
+        target=child;
+    }
+}
+
+/// The failing activations at these depths have exactly the same
+/// original prefix and repeat the same typed branch and call. Depth
+/// denotes a structural path, not a concrete entry value.
+pub(super) struct RankedScalarFailureDepths {
+    pub(super) terminal:PreparedCallable,
+    pub(super) requirement:OccurrenceOrdinal,
+    pub(super) prefix:Rc<super::failure_search::IndependentRankedPrefix>,
+    pub(super) depths:IntegerSet,
+    pub(super) observed:bool,
+    pub(super) edges:Vec<(PreparedCallable,OccurrenceOrdinal,PreparedCallable)>,
+}
+
+pub(super) fn ranked_scalar_failure_depths<'a>(
+    project:&'a ScalarProject,calls:&'a ProjectCallSiteResults,root:PreparedCallable,
+) -> Option<RankedScalarFailureDepths> {
+    use super::failure_search::PathStep;
+    use crate::scalar::reference::CheckerOrdinaryBoolean;
+    use crate::scalar::symbolic_integer::IntegerIntersection;
+
+    fn intersect(left:IntegerSet,right:IntegerSet)->IntegerSet {
+        match left.intersection(&right) {
+            IntegerIntersection::Unchanged=>left,
+            IntegerIntersection::Changed(value)=>value,
+            IntegerIntersection::Empty=>IntegerSet::default(),
+        }
+    }
+
+    fn comparison(ty:&ScalarType,formal:&ReferenceBindingId,p:&super::super::checker_flow::IntegerPredicate)
+        -> Option<IntegerSet> {
+        if &p.ty!=ty || &p.binding!=formal {return None;}
+        IntegerSet::from_type(ty)?.keep(&p.operator,&p.bound)
+    }
+
+    fn pure_predicate(ty:&ScalarType,formal:&ReferenceBindingId,root:&CheckerOrdinaryBoolean) -> Option<IntegerSet> {
+        enum Task<'a> { Visit(&'a CheckerOrdinaryBoolean), And, Or, Not }
+        let mut tasks=vec![Task::Visit(root)];
+        let mut values=Vec::new();
+        while let Some(task)=tasks.pop() {
+            let value=match task {
+                Task::Visit(CheckerOrdinaryBoolean::Constant(value))=>
+                    if *value {IntegerSet::from_type(ty)?} else {IntegerSet::default()},
+                Task::Visit(CheckerOrdinaryBoolean::Integer(p))=>comparison(ty,formal,p)?,
+                Task::Visit(CheckerOrdinaryBoolean::And(pair))=>{
+                    tasks.extend([Task::And,Task::Visit(&pair[1]),Task::Visit(&pair[0])]);continue;
+                }
+                Task::Visit(CheckerOrdinaryBoolean::Or(pair))=>{
+                    tasks.extend([Task::Or,Task::Visit(&pair[1]),Task::Visit(&pair[0])]);continue;
+                }
+                Task::Visit(CheckerOrdinaryBoolean::Not(inner))=>{
+                    tasks.extend([Task::Not,Task::Visit(inner)]);continue;
+                }
+                Task::Visit(_)=>return None,
+                Task::And=>{let right=values.pop()?;intersect(values.pop()?,right)},
+                Task::Or=>{let right=values.pop()?;values.pop()?.join(right)},
+                Task::Not=>values.pop()?.complement_in_type(ty)?,
+            };
+            values.push(value);
+        }
+        (values.len()==1).then(||values.pop()).flatten()
+    }
+
+    let mut analysis=PreparedEnvelopes::new(project,calls);
+    let mut target=root;
+    let mut row=initial_requirement_inputs(calls.function_body(root.0,root.1,None)?)?;
+    let mut visited=HashSet::new();
+    let mut prefix=Vec::new();
+    let mut edges=Vec::new();
+    loop {
+        if !visited.insert(target) {return None;}
+        let source=&project.modules.get(target.0)?.source;
+        let frame=analysis.frame_without_formal_mutation(target)?;
+        let body=frame.body;
+        let st=&body.structure;
+        let [formal]=frame.ids else {return None;};
+        let [slot]=body.boundary.parameters.as_slice() else {return None;};
+        let [result]=body.boundary.results.as_slice() else {return None;};
+        let ty=&slot.ty;
+        if !is_integer_type(ty) || result.ty!=*ty || !body.checker_closed_calling_frame()
+            || !body.callable_escapes.is_empty() || !body.allocation_length_call_targets.is_empty()
+            || !st.module_storage_uses.is_empty() || st.blocks.iter().any(|b|b.unsafe_context)
+        {return None;}
+        let mut ordinary=body.call_occurrences.iter().filter(|at|!st.checker_directives.contains_key(&at.ordinal));
+        let at=ordinary.next()?.ordinal;
+        if ordinary.next().is_some() {return None;}
+        let span=|at:OccurrenceOrdinal| Some(wosy_syntax::SourceSpan::new(source.clone(),body.occurrences.get(at.0)?.span));
+        let site=span(at)?;
+        let signature=body.checked_call_signatures.get(&at)?;
+        let child=super::authenticate_prepared_direct_edge(project,calls,target.0,body,at,signature)?;
+        edges.push((target,at,child));
+        let outer=frame.output(st.root)?;
+        let OccurrenceNode::Expression(argument)=*st.edges.get(&(
+            OccurrenceParent::Expression(at),OccurrenceEdge::CallArgument(0)))? else {return None;};
+
+        if child==target {
+            let ConditionalRegion::Value{condition,then_block,else_block,..}=body.conditionals.get(&outer)? else {return None;};
+            let CheckerPredicate::Integer(guard)=st.checker_branches.get(condition)? else {return None;};
+            if &guard.binding!=formal || &guard.ty!=ty {return None;}
+            let (recur,exit,taken)=match guard.operator {
+                BinaryOperator::Less=>(*then_block,*else_block,true),
+                BinaryOperator::GreaterEqual=>(*else_block,*then_block,false),
+                _=>return None,
+            };
+            if frame.formal(frame.output(exit)?)!=Some(0) {return None;}
+            let [require,tail]=st.blocks.get(recur.0)?.items.as_slice() else {return None;};
+            let BlockItemKind::Evaluation{expression:requirement}=require.kind else {return None;};
+            let BlockItemKind::FinalOutput(output)=&tail.kind else {return None;};
+            if output.output!=0 || output.expression!=at || st.checker_directives.len()!=1 {return None;}
+            let finish=super::stateful_provider::unary_strict_literal_rank_finish(body,target)?;
+            if finish!=guard.bound {return None;}
+            let directive=st.checker_directives.get(&requirement)?;
+            if directive.operation!=CheckerOperation::Require || !directive.output.state_files.is_empty()
+                || !matches!(directive.output.code_value,CheckerCode::Literal(_)) || directive.output.has_module_values
+            {return None;}
+            let passing=match directive.predicate.as_ref() {
+                Some(CheckerPredicate::Boolean(value))=>
+                    if *value {IntegerSet::from_type(ty)?} else {IntegerSet::default()},
+                Some(CheckerPredicate::Integer(p))=>comparison(ty,formal,p)?,
+                None=>pure_predicate(ty,formal,st.checker_ordinary_booleans.get(&requirement)?)?,
+                _=>return None,
+            };
+            let [Some(entry)]=row.as_slice() else {return None;};
+            let failed=passing.complement_in_type(ty)?
+                .keep_relation(IntegerRelation::from_operator(&BinaryOperator::Less)?,&finish);
+            let zero=BigInt::from(0);
+            let mut depths=IntegerSet::default();
+            for (lo,hi) in failed.intervals() {
+                let first=(lo-&entry.high).max(zero.clone());
+                let last=hi-&entry.low;
+                if let Some(range)=IntegerSet::closed_interval(first,last) {
+                    depths=depths.join(range);
+                }
+            }
+            let prefix=Rc::new(super::failure_search::IndependentRankedPrefix::new(
+                prefix,span(*condition)?,taken,site));
+            return Some(RankedScalarFailureDepths {terminal:target,requirement,prefix,
+                depths,observed:entry.low<finish,edges});
+        }
+        if !st.checker_directives.is_empty() || frame.formal(argument)!=Some(0) {return None;}
+        if outer!=at {
+            let ConditionalRegion::Value{condition,then_block,else_block,..}=body.conditionals.get(&outer)? else {return None;};
+            let CheckerPredicate::Integer(guard)=st.checker_branches.get(condition)? else {return None;};
+            // A monotone unary cut keeps the selected row contiguous.
+            if &guard.binding!=formal || &guard.ty!=ty || !matches!(guard.operator,
+                BinaryOperator::Less|BinaryOperator::LessEqual|BinaryOperator::Greater|BinaryOperator::GreaterEqual)
+            {return None;}
+            let yes=frame.output(*then_block)?;
+            let no=frame.output(*else_block)?;
+            let accepted=if yes==at && frame.formal(no)==Some(0) {true}
+                else if no==at && frame.formal(yes)==Some(0) {false} else {return None;};
+            // Use the exact prepared comparison here, not a superset
+            // envelope from a fallback evaluator: the latter is enough
+            // for a proof, but not enough to select a failure path.
+            let relation=IntegerRelation::from_operator(&guard.operator)?;
+            let relation=if accepted {relation}else{relation.complement()};
+            let [Some(origin)]=row.as_mut_slice() else {return None;};
+            let selected=IntegerSet::closed_interval(origin.low.clone(),origin.high.clone())?
+                .keep_relation(relation,&guard.bound);
+            let mut intervals=selected.intervals();
+            let (lower,upper)=intervals.next()?;
+            if intervals.next().is_some() {return None;}
+            origin.low=lower.clone();
+            origin.high=upper.clone();
+            prefix.push(PathStep::Branch{condition:span(*condition)?,accepted});
+        }
+        prefix.push(PathStep::Call(site));
+        target=child;
+    }
+}
+
 pub(super) fn occurrence_parents(body:&FunctionCallSites) -> Option<HashMap<OccurrenceParent,(OccurrenceParent,OccurrenceEdge)>> {
     let mut parents = HashMap::new();
     for (&(parent,edge), &child) in &body.structure.edges {

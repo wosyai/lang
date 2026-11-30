@@ -9,6 +9,9 @@ pub(in super::super) enum PathStep {
     Startup(SourceIdentity),
     CallableRoot(SourceSpan),
     ObservedPrefix(Rc<super::ordered_float_prefix::ObservedTrace>),
+    /// Encodes an exact open recursive prefix without replaying the
+    /// same branch and call each time another depth is selected.
+    IndependentlyRankedPrefix { prefix:Rc<IndependentRankedPrefix>, depth:BigInt },
     Namespace { binding: SourceSpan, target: SourceIdentity },
     Call(SourceSpan),
     Return(SourceSpan),
@@ -18,6 +21,31 @@ pub(in super::super) enum PathStep {
     ConcreteInitializerRefutation { call:SourceSpan, position:usize },
     MatchArm(SourceSpan),
     Branch { condition: SourceSpan, accepted: bool },
+}
+
+#[derive(Debug,Eq,PartialEq)]
+pub(in super::super) struct IndependentRankedPrefix {
+    ingress:Vec<PathStep>,
+    branch:SourceSpan,
+    taken:bool,
+    backedge:SourceSpan,
+    fingerprint:u64,
+}
+
+impl IndependentRankedPrefix {
+    pub(super) fn new(ingress:Vec<PathStep>,branch:SourceSpan,taken:bool,backedge:SourceSpan)->Self {
+        use std::hash::{DefaultHasher,Hash,Hasher};
+        let mut hash=DefaultHasher::new();
+        ingress.hash(&mut hash);
+        branch.hash(&mut hash);
+        taken.hash(&mut hash);
+        backedge.hash(&mut hash);
+        Self {ingress,branch,taken,backedge,fingerprint:hash.finish()}
+    }
+}
+
+impl std::hash::Hash for IndependentRankedPrefix {
+    fn hash<H:std::hash::Hasher>(&self,hash:&mut H) {hash.write_u64(self.fingerprint);}
 }
 
 #[derive(Debug, Eq, Hash, PartialEq)]
@@ -210,6 +238,23 @@ impl StartUpSearch {
             });
         }
         self.select(FailurePath { steps, directive })
+    }
+
+    pub(super) fn admit_independent_ranked_callable(
+        &mut self, declaration:SourceSpan, plan:&super::range_envelopes::RankedScalarFailureDepths,
+        depth:BigInt, directive:SourceSpan,
+    ) -> Option<Admission> {
+        if !plan.depths.covers_closed(&depth,&depth) {return None;}
+        let same_owner=|site:&SourceSpan| site.source.project==declaration.source.project
+            && site.source.package==declaration.source.package;
+        if !same_owner(&directive) || plan.prefix.branch.source!=directive.source
+            || plan.prefix.backedge.source!=directive.source
+        {return None;}
+        super::super::checker_flow::charge_call_work(&mut self.work,2)?;
+        let steps=vec![PathStep::CallableRoot(declaration),PathStep::IndependentlyRankedPrefix {
+            prefix:Rc::clone(&plan.prefix),depth,
+        }];
+        self.select(FailurePath {steps,directive})
     }
 
     pub(super) fn admit_observed_callable(

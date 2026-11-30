@@ -280,6 +280,12 @@ pub(super) fn advancing_range_plan(body:&FunctionCallSites,target:PreparedCallab
     structural_advancing_range(body,target)
 }
 
+pub(super) fn unary_strict_literal_rank_finish(body:&FunctionCallSites,target:PreparedCallable) -> Option<BigInt> {
+    let range=structural_advancing_range(body,target)?;
+    let RangeBound::Literal(finish)=range.finish else {return None;};
+    (range.begin==0 && !range.inclusive).then(||BigInt::from(finish))
+}
+
 pub(super) fn structural_advancing_range(body:&FunctionCallSites,target:PreparedCallable) -> Option<RangeRank> {
     let st=&body.structure;
     let ids=body.boundary.checker_parameter_bindings.as_deref()?;

@@ -945,6 +945,67 @@ fn check_ranked_call_crosses_a_completed_source_namespace_not_a_host_boundary() 
 }
 
 #[test]
+fn check_ranked_qualified_initializer_keeps_the_original_deep_source_authority() {
+    let app=r#"%%start
+        middle = namespace app "middle.w";
+        i32 observed=middle.seed();
+        core.require(observed==12,{.stdout="";.stderr="app";.code=72;.files=[];});
+    %%end"#;
+    let middle=r#"%%start
+        deep = namespace app "deep.w";
+        i32() seed=fn{deep.run(0)};
+        i32(i32) passthrough=fn(input){deep.run(input)};
+    %%end"#;
+    let deep=r#"%%start
+        i32(i32) _walk=fn(i){
+            if(i<12){
+                core.require(i>=0&&i<12,{.stdout="";.stderr="deep";.code=71;.files=[];});
+                _walk(i+1)
+            }else{i}
+        };
+        i32(i32) run=fn(i){_walk(i)};
+    %%end"#;
+    for layout in ["native","wasm-wasip1"] {
+        let fixture=Fixture::new();
+        fixture.package("",layout,"dev","",app);
+        let file=fixture.0.join("src/deep.w");
+        let middle_file=fixture.0.join("src/middle.w");
+        let closed_middle=middle.replace("i32(i32) passthrough=fn(input){deep.run(input)};","");
+        fs::write(&middle_file,&closed_middle).unwrap();
+        fs::write(&file,deep).unwrap();
+        for scope in ["--main-flow-only","--declared-package"] {
+            assert_terminal(&fixture.run(&[scope]),0,b"",b"");
+            assert_terminal(&fixture.run(&[scope,"--all-errors"]),0,b"",b"");
+        }
+        fs::write(&file,deep.replace("i>=0&&i<12","i>=0&&i<11")).unwrap();
+        for scope in ["--main-flow-only","--declared-package"] {
+            assert_terminal(&fixture.run(&[scope]),71,b"",b"deep");
+            assert_terminal(&fixture.run(&[scope,"--all-errors"]),71,b"",b"deep");
+        }
+        if layout=="wasm-wasip1" {
+            // The host can enter with values not supplied by seed().
+            let extended=app.replace("%%end","i32(i32) exposed=fn(input){middle.passthrough(input)}; %%end");
+            let manifest=format!("{DEV_EXPORTS}entry = \"exposed\"\n");
+            fixture.package("",layout,"dev",&manifest,&extended);
+            fs::write(&middle_file,middle).unwrap();
+            fs::write(&file,deep).unwrap();
+            assert_terminal(&fixture.run(&["--main-flow-only","--all-errors"]),0,b"",b"");
+            assert_terminal(&fixture.run(&["--declared-package"]),71,b"",b"deep");
+            for (floor,code,stderr) in [(-1,71,&b"deep"[..]),(0,0,&b""[..])] {
+                let guarded=extended.replace("middle.passthrough(input)",&format!(
+                    "if(input>={floor}){{middle.passthrough(input)}}else{{input}}"));
+                fixture.package("",layout,"dev",&manifest,&guarded);
+                fs::write(&middle_file,middle).unwrap();
+                fs::write(&file,deep).unwrap();
+                assert_terminal(&fixture.run(&["--main-flow-only","--all-errors"]),0,b"",b"");
+                assert_terminal(&fixture.run(&["--declared-package"]),code,b"",stderr);
+                assert_terminal(&fixture.run(&["--declared-package","--all-errors"]),code,b"",stderr);
+            }
+        }
+    }
+}
+
+#[test]
 fn check_ranked_returning_callback_selects_each_callers_typed_return() {
     let source=r#"%%start
         i32(i32) ranked=fn(value){

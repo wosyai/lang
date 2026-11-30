@@ -1193,6 +1193,15 @@ fn check_package_symbolic_roots<const COLLECT: bool, const ENTRY_EVIDENCE: bool,
         }
     }
     #[allow(unused_mut)]
+    #[cfg(feature = "internal-checker")]
+    if COLLECT && !Proof::ENABLED {
+        let frontier=independent_ranked_frontier(prepared,ordered_roots.iter().flat_map(|(&module,items)|
+            items.iter().map(move |&item|(module,item))));
+        ordered_roots.retain(|&module,items|{
+            items.retain(|&item|!frontier.covered.contains(&(module,item)));
+            !items.is_empty()
+        });
+    }
     let mut certified_launches = HashSet::new();
     #[cfg(feature = "internal-checker")]
     if COLLECT && ENTRY_EVIDENCE && !Proof::ENABLED && !ordered_roots.is_empty()
@@ -1278,7 +1287,7 @@ fn ordered_symbolic_callers(
                     seeds.push((module, item));
                 }
             }
-            record_ordered_symbolic_callable_edges(body, (module, item), project, root, &mut callers);
+            record_ordered_symbolic_callable_edges(body, (module, item), project, calls, root, &mut callers);
         }
     }
     Ok(callers)
@@ -1288,13 +1297,25 @@ fn record_ordered_symbolic_callable_edges(
     body: &FunctionCallSites,
     caller: PreparedCallable,
     project: &ScalarProject,
+    #[cfg_attr(not(feature = "internal-checker"),allow(unused_variables))]
+    calls: &ProjectCallSiteResults,
     root: &SourceIdentity,
     callers: &mut HashMap<PreparedCallable, Vec<PreparedCallable>>,
 ) {
     for (occurrence, &target) in &body.structure.checker_direct_targets {
         if target.0 != caller.0 {
             let Some(signature) = body.checked_call_signatures.get(occurrence) else { continue; };
-            if !matches!(signature.outputs.outputs.as_slice(), [output] if output.ty == ScalarType::Unit) {
+            let [output]=signature.outputs.outputs.as_slice() else {continue;};
+            if output.ty != ScalarType::Unit {
+                // Discover authored scalar callers even when their current
+                // symbolic execution shape is not modeled. Dropping this
+                // edge can turn a concrete initializer receipt for the
+                // callee into a false package-wide success.
+                #[cfg(feature = "internal-checker")]
+                if !is_integer_type(&output.ty)
+                    || authenticate_prepared_direct_edge(project,calls,caller.0,body,*occurrence,signature)!=Some(target)
+                {continue;}
+                #[cfg(not(feature = "internal-checker"))]
                 continue;
             }
             let Some(owner) = project.modules.get(target.0) else { continue; };
@@ -1308,7 +1329,7 @@ fn record_ordered_symbolic_callable_edges(
         }
     }
     for arm in &body.arms {
-        record_ordered_symbolic_callable_edges(arm, caller, project, root, callers);
+        record_ordered_symbolic_callable_edges(arm, caller, project, calls, root, callers);
     }
 }
 
@@ -1656,6 +1677,23 @@ fn check_unused_module<const COLLECT: bool, const ENTRY_EVIDENCE: bool, Proof: S
                     active |= observed;
                     continue;
                 }
+            }
+        }
+        #[cfg(feature = "internal-checker")]
+        if COLLECT && !Proof::ENABLED && prepared.may_enter_independently((ordinal,item)) {
+            if let Some(observed)=range_envelopes::close_independent_ranked_scalar(project,calls,(ordinal,item)) {
+                active |= observed;
+                continue;
+            }
+        }
+        #[cfg(feature = "internal-checker")]
+        if COLLECT && !Proof::ENABLED && !prepared.has_opaque_artifact_dispatch()
+            && prepared.may_enter_independently((ordinal,item))
+        {
+            if let Some(plan)=range_envelopes::ranked_scalar_failure_depths(project,calls,(ordinal,item)) {
+                let effects=failures.as_deref_mut().ok_or(ProjectCheck::Unsupported)?;
+                active|=emit_independent_ranked_scalar(project,calls,(ordinal,item),&plan,None,effects)?.0;
+                continue;
             }
         }
         if COLLECT && Proof::ENABLED {
@@ -3337,11 +3375,16 @@ fn try_concrete_ranked_initializer(
     let Some(ModuleInitializationCallTarget::Direct {declaration,concrete:ConcreteCallSelection::Declaration})
         = topology.call_targets.get(&occurrence) else {return Ok(None);};
     let Some(signature)=topology.checked_call_signatures.get(&occurrence) else {return Ok(None);};
-    if &declaration.source!=source || !signature.parameters.is_empty()
+    if !signature.parameters.is_empty()
         || !matches!(signature.outputs.outputs.as_slice(),[output] if &output.ty==expected)
     {return Ok(None);}
-    let (target,_,_,_)=actual.validated_direct_body(&topology.structure,occurrence,source,declaration.range)?;
-    if visits.get(target.0)!=Some(&InitializationVisit::Started) {return Ok(None);}
+    let (target,_,_,_)=actual.validated_direct_body(&topology.structure,occurrence,
+        &declaration.source,declaration.range)?;
+    if &declaration.source==source {
+        if visits.get(target.0)!=Some(&InitializationVisit::Started) {return Ok(None);}
+    } else if !completed_namespace_owner(source,&declaration.source,target.0,Some(visits)) {
+        return Ok(None);
+    }
     let apply = || -> Option<_> {
         concrete_ranked_scalar_graph(actual.project,actual.calls,target)?;
         let mut row=super::checker_flow::ProjectedStorage::default();
@@ -13495,6 +13538,47 @@ fn observe_independent_current_state(
 }
 
 #[cfg(feature = "internal-checker")]
+#[derive(Default)]
+struct IndependentRankedFrontier {
+    roots:HashSet<PreparedCallable>,
+    covered:HashSet<PreparedCallable>,
+    edges:HashSet<(PreparedCallable,OccurrenceOrdinal,PreparedCallable)>,
+}
+
+#[cfg(feature = "internal-checker")]
+fn independent_ranked_frontier(
+    owner:&PreparedCheckerProject, candidates:impl IntoIterator<Item=PreparedCallable>,
+) -> IndependentRankedFrontier {
+    use source_call_census::{SourceCallCensus,SourceOwner,SourceUseKind};
+    let mut frontier=IndependentRankedFrontier::default();
+    if owner.has_opaque_artifact_dispatch() {return frontier;}
+    let (project,calls)=owner.parts();
+    for target in candidates {
+        if !owner.may_enter_independently(target) {continue;}
+        if let Some(plan)=range_envelopes::ranked_scalar_failure_depths(project,calls,target) {
+            frontier.roots.insert(target);
+            frontier.edges.extend(plan.edges);
+        }
+    }
+    let reached=frontier.edges.iter().filter_map(|&(_,_,target)|
+        (!owner.may_enter_independently(target)).then_some(target)).collect::<HashSet<_>>();
+    if !reached.is_empty() {
+        if let Some(census)=SourceCallCensus::build(project,calls,reached.iter().copied()).filter(|c|c.foreign_or_indirect==0) {
+            let edges=&frontier.edges;
+            frontier.covered.extend(reached.into_iter().filter(|&target|{
+                census.uses.get(&target).is_some_and(|uses|!uses.sites.is_empty() && uses.escapes.is_empty() &&
+                    uses.sites.iter().all(|usage|usage.kind==SourceUseKind::Direct && match &usage.owner {
+                        SourceOwner::Function {declaration,arms} if arms.is_empty()=>
+                            usage.site.is_some_and(|site|edges.contains(&(*declaration,site,target))),
+                        _=>false,
+                    }))
+            }));
+        }
+    }
+    frontier
+}
+
+#[cfg(feature = "internal-checker")]
 fn prove_typed_local_roots(
     owner: &PreparedCheckerProject,
     pending: &mut HashMap<usize, Vec<usize>>,
@@ -13570,6 +13654,10 @@ fn plan_closed_authored_roots(
     // A startup-only scalar may use its concrete invocation only after a
     // package-wide typed census excludes independent entries and escapes.
     let root_module = *ordinals.get(root).ok_or(ProjectCheck::Unsupported)?;
+    let independent=if allow_startup_scalars {
+        independent_ranked_frontier(owner,ordered.iter().copied())
+    } else { IndependentRankedFrontier::default() };
+    ordered.retain(|target|!independent.covered.contains(target));
     let mut singleton = HashSet::new();
     if allow_startup_scalars && project.initialization_order.len() == project.modules.len() {
         let mut candidates = Vec::new();
@@ -13596,8 +13684,10 @@ fn plan_closed_authored_roots(
     {
         let region=calls.initialization_region(root_module).ok_or(ProjectCheck::MissingRootOccurrences)?;
         if let ModuleInitializationDetail::Occurrences(topology)=&region.detail {
-            let by_span=project.modules[root_module].items.iter().enumerate().filter_map(|(item,decl)|
-                match decl {ScalarItem::Function(f)=>Some((f.name_span,(root_module,item))),_=>None})
+            let by_span=project.modules.iter().enumerate()
+                .filter(|(_,owner)|owner.source.project==root.project && owner.source.package==root.package)
+                .flat_map(|(module,owner)|owner.items.iter().enumerate().filter_map(move |(item,decl)|
+                    match decl {ScalarItem::Function(f)=>Some(((&owner.source,f.name_span),(module,item))),_=>None}))
                 .collect::<HashMap<_,_>>();
             let startup_block=topology.structure.blocks.get(topology.structure.root.0)
                 .ok_or(ProjectCheck::MissingRootOccurrences)?;
@@ -13615,11 +13705,10 @@ fn plan_closed_authored_roots(
                 let site=outputs.primary;
                 let Some(ModuleInitializationCallTarget::Direct {declaration,concrete:ConcreteCallSelection::Declaration})
                     =topology.call_targets.get(&site) else {continue;};
-                if &declaration.source!=root ||
-                    !topology.checked_call_signatures.get(&site).is_some_and(|s| s.parameters.is_empty() &&
+                if !topology.checked_call_signatures.get(&site).is_some_and(|s| s.parameters.is_empty() &&
                         matches!(s.outputs.outputs.as_slice(),[out] if out.ty==ScalarType::I32))
                 {continue;}
-                let Some(&launch)=by_span.get(&declaration.range) else {continue;};
+                let Some(&launch)=by_span.get(&(&declaration.source,declaration.range)) else {continue;};
                 eligible_launches.entry(launch).or_default().insert(site);
             }
             // Discover the union first: two real launch declarations may
@@ -13675,6 +13764,14 @@ fn plan_closed_authored_roots(
                         rejected.insert(target);
                     }
                     for usage in &uses.sites {
+                        if usage.kind==SourceUseKind::Direct &&
+                            matches!(&usage.owner, SourceOwner::Function {declaration,arms} if arms.is_empty() &&
+                                usage.site.is_some_and(|site|independent.edges.contains(&(*declaration,site,target))))
+                        {
+                            // This actual source origin has its own arbitrary
+                            // entry proof and never uses startup state.
+                            continue;
+                        }
                         let exact=usage.site.is_some() && usage.kind==SourceUseKind::Direct;
                         let authorized=match &usage.owner {
                             SourceOwner::Initialization(module) => *module==root_module &&
@@ -13714,6 +13811,10 @@ fn plan_closed_authored_roots(
         let body = calls.function_body(module, item, None).ok_or(ProjectCheck::Unsupported)?;
         if singleton.contains(&(module,item)) {
             mandatory_startup_scalars.push((module,item));
+            continue;
+        }
+        if independent.roots.contains(&(module,item)) {
+            callable_roots.push((module,item));
             continue;
         }
         let symbolic_initialized = module < startup_count && !owner.may_enter_independently((module,item));
@@ -14893,6 +14994,38 @@ fn run_startup_authored_path_with_binary(
 }
 
 #[cfg(feature = "internal-checker")]
+fn emit_independent_ranked_scalar(
+    project:&ScalarProject,calls:&ProjectCallSiteResults,root:PreparedCallable,
+    plan:&range_envelopes::RankedScalarFailureDepths, mut search:Option<&mut failure_search::StartUpSearch>,
+    effects:&mut OrderedFailures,
+) -> Result<(bool,bool),ProjectCheck> {
+    let (root_module,root_item)=root;
+    let owner=project.modules.get(root_module).ok_or(ProjectCheck::Unsupported)?;
+    let Some(ScalarItem::Function(function))=owner.items.get(root_item) else {return Err(ProjectCheck::Unsupported);};
+    let declaration=wosy_syntax::SourceSpan::new(owner.source.clone(),function.name_span);
+    let terminal=&project.modules.get(plan.terminal.0).ok_or(ProjectCheck::Unsupported)?.source;
+    let body=calls.function_body(plan.terminal.0,plan.terminal.1,None).ok_or(ProjectCheck::Unsupported)?;
+    let directive=body.structure.checker_directives.get(&plan.requirement).ok_or(ProjectCheck::Unsupported)?;
+    let span=body.occurrences.get(plan.requirement.0).ok_or(ProjectCheck::Unsupported)?.span;
+    for (low,high) in plan.depths.intervals() {
+        let mut depth=low.clone();
+        while &depth<=high {
+            let admission=search.as_deref_mut().map(|search|
+                search.admit_independent_ranked_callable(declaration.clone(),plan,depth.clone(),
+                    wosy_syntax::SourceSpan::new(terminal.clone(),span)).ok_or(ProjectCheck::Unsupported)
+            ).transpose()?;
+            use failure_search::Admission;
+            if !matches!(admission,Some(Admission::Duplicate)) {
+                effects.push(terminal,directive,span,IntegerInputs::closed(),Vec::new(),Vec::new());
+            }
+            if matches!(admission,Some(Admission::SelectedAndStop)) {return Ok((true,true));}
+            depth+=1u8;
+        }
+    }
+    Ok((plan.observed,false))
+}
+
+#[cfg(feature = "internal-checker")]
 fn collect_unreached_authored_paths(
     owner: &PreparedCheckerProject, count: usize,
     initialization: &CheckedInitialization<'_>, callable_roots: &[PreparedCallable],
@@ -14938,6 +15071,16 @@ fn collect_unreached_authored_paths(
         let graph = ClosedAuthoredHistories { project, calls, visits: symbolic_visits, work: &work,
             observed: &nested_active, record: &record, callbacks:owner.callable_value_graph() };
         let body = calls.function_body(ordinal, item, None).ok_or(ProjectCheck::Unsupported)?;
+        if independent_entry && !owner.has_opaque_artifact_dispatch() {
+            if let Some(plan)=range_envelopes::ranked_scalar_failure_depths(project,calls,(ordinal,item)) {
+                let mut pair=selected.borrow_mut();
+                let (search,effects)=&mut *pair;
+                let (observed,stop)=emit_independent_ranked_scalar(project,calls,(ordinal,item),&plan,Some(&mut **search),&mut **effects)?;
+                active|=observed;
+                if stop {completion=StartupAuthoredCompletion::LimitReached;break;}
+                continue;
+            }
+        }
         if let Some(plan)=finite_float_pairs::Plan::new(project,calls,body) {
             match plan.search(|failure,steps| record((ordinal,item),failure,&[],steps))
                 .ok_or(ProjectCheck::Unsupported)? {
@@ -24799,6 +24942,44 @@ i32(i32) transform=fn(x) { x };
                 assert_eq!(solver.incoming_entry_requirement(&good[0]).is_some(),permitted);
                 assert!(solver.incoming_entry_requirement(&bad[0]).is_none());
                 assert!(solver.close_guarded_formals(publish).is_none());
+            }
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    fn independent_ranked_scalar_envelope_keeps_qualified_formals_and_signed_guard() {
+        let app = source("src/main.w", "independent-ranked-envelope");
+        let lib = source("src/lib.w", "independent-ranked-envelope");
+        let library = r#"%%start
+            i32(i32) _walk=fn(i){
+                if(i<12){
+                    core.require(i>=0&&i<12,{.stdout="";.stderr="deep";.code=71;.files=[];});
+                    _walk(i+1)
+                }else{i}
+            };
+            i32(i32) run=fn(i){_walk(i)};
+        %%end"#;
+        for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            for (tail, expected) in [
+                ("if(input>=0){lib.run(input)}else{input}", Some(true)),
+                ("if(input>=-1){lib.run(input)}else{input}", None),
+                ("lib.run(input)", None),
+            ] {
+                let name = "lib = namespace app \"lib.w\";";
+                let text = format!("%%start {name} i32(i32) exposed=fn(input){{{tail}}}; %%end");
+                let start = text.find(name).unwrap();
+                let owner = prepare_checker_project(vec![
+                    (declarations(&app,&text),vec![ScalarNamespaceBinding {
+                        binding:"lib".into(),target:lib.clone(),span:ByteSpan::new(start as u32,(start+name.len()) as u32),
+                    }]),
+                    (declarations(&lib,library),Vec::new()),
+                ],vec![app.clone(),lib.clone()],ScalarPreparationInputs {target_layout}).unwrap();
+                let (project,calls)=owner.parts();
+                let module=project.modules.iter().position(|m|m.source==app).unwrap();
+                let item=project.modules[module].items.iter().position(|decl|
+                    matches!(decl,ScalarItem::Function(f) if f.name=="exposed")).unwrap();
+                assert_eq!(range_envelopes::close_independent_ranked_scalar(project,calls,(module,item)),expected, "{tail}");
             }
         }
     }
