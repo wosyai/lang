@@ -90,6 +90,7 @@ type GlobalStorage<'ctx> = (GlobalValue<'ctx>, ScalarType);
 struct GlobalNames<'ctx, 'module>(
     BTreeMap<&'module str, &'module GlobalStorage<'ctx>>,
     HashMap<PointerValue<'ctx>, GlobalValue<'ctx>>,
+    HashMap<PointerValue<'ctx>, usize>,
 );
 
 impl<'ctx, 'module> GlobalNames<'ctx, 'module> {
@@ -996,6 +997,7 @@ fn emit_single_module_llvm<'a>(
     let mut globals = BTreeMap::new();
     let extent_declarations = generic_input.module_extent_declarations();
     let mut module_runtime_extents = HashMap::new();
+    let mut module_call_extents = HashMap::new();
     for item in items {
         if let ScalarItem::Binding(binding) = item {
             for (name, ty) in binding_receivers(binding).iter() {
@@ -1010,11 +1012,14 @@ fn emit_single_module_llvm<'a>(
                 }
                 global.set_linkage(Linkage::Internal);
                 global.set_initializer(&llvm_ty.const_zero());
-                if binding.is_allocation && extent_declarations.contains(&wosy_syntax::SourceSpan::new(
+                if let Some(argument) = extent_declarations.get(&wosy_syntax::SourceSpan::new(
                     source.clone(), binding.name_span,
                 )) {
                     let count = declare_module_runtime_extent(&context, &module, &format!("{name}.runtime_extent"));
                     module_runtime_extents.insert(global.as_pointer_value(), count);
+                    if let Some(argument) = argument {
+                        module_call_extents.insert(global.as_pointer_value(), *argument);
+                    }
                 }
                 globals.insert(name.clone(), (global, ty.clone()));
             }
@@ -1228,6 +1233,7 @@ fn emit_single_module_llvm<'a>(
                 .map(|(name, global)| (name.as_str(), global))
                 .collect(),
             module_runtime_extents,
+            module_call_extents,
         ),
         unit_values: unit_values(items),
         members: BTreeMap::new(),
@@ -1463,6 +1469,7 @@ fn emit_project_llvm<'a>(
     let mut root_array_accessors = HashMap::new();
     let extent_declarations = generic_input.module_extent_declarations();
     let mut module_runtime_extents = HashMap::new();
+    let mut module_call_extents = HashMap::new();
     enum Declaration<'a> {
         Ordinary(usize),
         Extern(LlvmExternIdentity, String, &'a ScalarType),
@@ -1488,11 +1495,12 @@ fn emit_project_llvm<'a>(
                     }
                     global.set_linkage(Linkage::Internal);
                     global.set_initializer(&llvm_ty.const_zero());
-                    if binding.is_allocation {
+                    if matches!(ty, ScalarType::RuntimeArray { .. }) {
                         let declaration = wosy_syntax::SourceSpan::new(source_module.source.clone(), binding.name_span);
                         let signed = root_source == Some(&source_module.source)
                             && root_array_uses.is_some_and(|uses| uses.owners.contains_key(&binding.name_span));
-                        let observed = extent_declarations.contains(&declaration);
+                        let extent = extent_declarations.get(&declaration);
+                        let observed = extent.is_some();
                         if signed || observed {
                             let count_name = if signed {
                                 format!("__wosy_private_runtime_extent_{}", binding.name_span.start)
@@ -1505,6 +1513,9 @@ fn emit_project_llvm<'a>(
                             }
                             if observed {
                                 module_runtime_extents.insert(global.as_pointer_value(), count);
+                            }
+                            if let Some(Some(argument)) = extent {
+                                module_call_extents.insert(global.as_pointer_value(), *argument);
                             }
                         }
                     }
@@ -1944,7 +1955,7 @@ fn emit_project_llvm<'a>(
     }
     let scopes = modules
         .iter()
-        .map(|module| project_module_names(module, &globals, &module_runtime_extents))
+        .map(|module| project_module_names(module, &globals, &module_runtime_extents, &module_call_extents))
         .collect();
 
     let mut module_positions = HashMap::with_capacity(modules.len());
@@ -3894,7 +3905,13 @@ fn emit_main<'ctx, 'module>(
                     })?;
                     continue;
                 }
-                let value = emit_binding_value(context, &mut state, binding)?;
+                let value = if let Some(value) = expression::emit_module_array_initializer(
+                    context, &mut state, binding, None,
+                )? {
+                    value
+                } else {
+                    emit_binding_value(context, &mut state, binding)?
+                };
                 for (position, (name, ty)) in binding_receivers(binding).iter().enumerate() {
                     if *ty == ScalarType::Unit {
                         continue;
@@ -4437,7 +4454,13 @@ fn initialize_project_module<'ctx, 'module>(
                     continue;
                 }
                 aggregate_transfer::prepare_ordinary_initializer_binding(state, binding, &module.source)?;
-                let value = emit_project_binding_value(context, state, binding, module, modules)?;
+                let value = if let Some(value) = expression::emit_module_array_initializer(
+                    context, state, binding, Some(ProjectCallScope { module, modules }),
+                )? {
+                    value
+                } else {
+                    emit_project_binding_value(context, state, binding, module, modules)?
+                };
                 for (position, (name, ty)) in binding_receivers(binding).iter().enumerate() {
                     if *ty == ScalarType::Unit {
                         continue;
@@ -6840,7 +6863,7 @@ enum GenericInitializerInput<'a> {
 }
 
 impl GenericInitializerInput<'_> {
-    fn module_extent_declarations(self) -> std::collections::HashSet<wosy_syntax::SourceSpan> {
+    fn module_extent_declarations(self) -> HashMap<wosy_syntax::SourceSpan, Option<usize>> {
         match self {
             Self::PreparedRows(prepared) => prepared.module_extent_declarations(),
             _ => Default::default(),
@@ -7427,6 +7450,7 @@ fn project_module_names<'ctx, 'module>(
     module: &'module ScalarModule,
     globals: &'module BTreeMap<String, GlobalStorage<'ctx>>,
     runtime_extents: &HashMap<PointerValue<'ctx>, GlobalValue<'ctx>>,
+    call_extents: &HashMap<PointerValue<'ctx>, usize>,
 ) -> ModuleNames<'ctx, 'module> {
     let mut names = ModuleNames {
         globals: GlobalNames::default(),
@@ -7468,6 +7492,9 @@ fn project_module_names<'ctx, 'module>(
                 let backing = global.0.as_pointer_value();
                 if let Some(&extent) = runtime_extents.get(&backing) {
                     names.globals.1.insert(backing, extent);
+                }
+                if let Some(&argument) = call_extents.get(&backing) {
+                    names.globals.2.insert(backing, argument);
                 }
             }
         }

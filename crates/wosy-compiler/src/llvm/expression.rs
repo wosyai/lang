@@ -787,6 +787,39 @@ fn initializer_core_name(operation: CoreOperationId) -> &'static str {
     }
 }
 
+pub(super) fn emit_module_array_initializer<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    binding: &crate::ScalarBinding,
+    project: Option<ProjectCallScope<'_>>,
+) -> Result<Option<EmitValue<'ctx>>, String> {
+    let Some((global, _)) = state.globals.get(&binding.name) else { return Ok(None); };
+    let Some(&extent_argument) = state.globals.2.get(&global.as_pointer_value()) else {
+        return Ok(None);
+    };
+    let count = state.globals.runtime_extent(*global).ok_or("missing module call extent slot")?;
+    let ScalarExpression::Call { arguments, .. } = &binding.value else {
+        return Err("module array initializer lost its checked call".into());
+    };
+    let selected = state.prepared_call(&binding.value)?;
+    let target = selected.as_ref().and_then(PreparedCall::symbol)
+        .ok_or("module array initializer lost its prepared target")?;
+    let Some(ScalarType::Callable { parameters, .. }) = state.signatures.get(target) else {
+        return Err(state.missing_prepared_signature(target));
+    };
+    let values = emit_contextual_arguments(context, state, arguments, parameters, project)?;
+    let Some(EmitValue::Basic(BasicValueEnum::IntValue(extent))) = values.get(extent_argument) else {
+        return Err("module array initializer lost its evaluated extent argument".into());
+    };
+    let extent = *extent;
+    let result = emit_call_values(context, state, target, values)?;
+    if !matches!(result, EmitValue::Basic(BasicValueEnum::PointerValue(_))) {
+        return Err("module array initializer lost its ordinary owning result".into());
+    }
+    state.builder.build_store(count.as_pointer_value(), extent).map_err(builder_error)?;
+    Ok(Some(result))
+}
+
 fn emit_prepared_call<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,

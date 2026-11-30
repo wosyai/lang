@@ -16704,7 +16704,8 @@ impl ProjectCallSiteResults {
 }
 
 impl ProjectCallSiteResults {
-    pub(super) fn module_extent_declarations(&self, project: &super::ScalarProject) -> HashSet<SourceSpan> {
+    pub(super) fn module_extent_declarations(&self, prepared: &super::PreparedScalarProject) -> HashMap<SourceSpan, Option<usize>> {
+        let project = prepared.project();
         let mut observed = HashSet::new();
         let mut exposed = HashSet::new();
         let mut connected: HashMap<SourceSpan, Vec<SourceSpan>> = HashMap::new();
@@ -16731,7 +16732,7 @@ impl ProjectCallSiteResults {
             }
         };
         for (source, module) in project.modules.iter().map(|module| &module.source).zip(&self.modules) {
-            let Ok(module) = module else { return HashSet::new(); };
+            let Ok(module) = module else { return HashMap::new(); };
             if let ModuleInitializationDetail::Occurrences(initializer) = &module.initialization.detail {
                 let mut move_uses = HashSet::new();
                 for (&(block, _), group) in &initializer.assignments {
@@ -16758,16 +16759,19 @@ impl ProjectCallSiteResults {
                 ).collect(), &HashSet::new());
             }
         }
-        let allocations: HashSet<_> = project.modules.iter().flat_map(|module| module.items.iter().filter_map(|item| {
+        let producers: HashMap<_, _> = project.modules.iter().enumerate().flat_map(|(module_index, module)| module.items.iter().filter_map(move |item| {
             let ScalarItem::Binding(binding) = item else { return None; };
             let [receiver] = binding.receivers.as_slice() else { return None; };
-            if !binding.is_allocation || receiver.allocation_length.is_none()
-                || !matches!(&receiver.ty, ScalarType::RuntimeArray { .. })
-            { return None; }
-            Some(SourceSpan::new(module.source.clone(), receiver.name_span))
+            if !matches!(&receiver.ty, ScalarType::RuntimeArray { .. }) { return None; }
+            let argument = if binding.is_allocation && receiver.allocation_length.is_some() {
+                None
+            } else {
+                Some(self.module_initializer_call_extent(prepared, module_index, binding)?)
+            };
+            Some((SourceSpan::new(module.source.clone(), receiver.name_span), argument))
         })).collect();
         let mut visited = HashSet::new();
-        let mut paired = HashSet::new();
+        let mut paired = HashMap::new();
         for root in observed {
             if !visited.insert(root.clone()) { continue; }
             let mut component = vec![root];
@@ -16778,11 +16782,47 @@ impl ProjectCallSiteResults {
                 }
                 position += 1;
             }
-            if component.iter().all(|decl| allocations.contains(decl) && !exposed.contains(decl)) {
-                paired.extend(component);
+            if component.iter().all(|decl| producers.contains_key(decl) && !exposed.contains(decl)) {
+                paired.extend(component.into_iter().map(|decl| {
+                    let argument = producers[&decl];
+                    (decl, argument)
+                }));
             }
         }
         paired
+    }
+
+    fn module_initializer_call_extent(
+        &self, prepared: &super::PreparedScalarProject, caller: usize, binding: &ScalarBinding,
+    ) -> Option<usize> {
+        let ScalarExpression::Call { span, .. } = &binding.value else { return None; };
+        let ModuleInitializationDetail::Occurrences(initializer) =
+            &self.initialization_region(caller)?.detail else { return None; };
+        let mut calls = initializer.call_targets.iter().filter(|(point, _)|
+            initializer.occurrences[point.0].span == *span);
+        let (_, ModuleInitializationCallTarget::Direct { declaration, concrete: ConcreteCallSelection::Declaration }) =
+            calls.next()? else { return None; };
+        if calls.next().is_some() { return None; }
+        let (module_index, module) = prepared.project().modules.iter().enumerate()
+            .find(|(_, module)| module.source == declaration.source)?;
+        let (item, function) = module.items.iter().enumerate().find_map(|(item, row)| {
+            let ScalarItem::Function(function) = row else { return None; };
+            (function.name_span == declaration.range).then_some((item, function))
+        })?;
+        if function.body.unsafe_context || !function.generic_parameters.is_empty()
+            || !function.overload_arms.is_empty() { return None; }
+        let [ScalarBlockItem::LocalBinding(allocation), ScalarBlockItem::Expression(returned @ ScalarExpression::Name { .. })] =
+            function.body.items.as_slice() else { return None; };
+        if !allocation.is_allocation || function.body.final_expressions().count() != 1 { return None; }
+        let [allocated] = allocation.receivers.as_slice() else { return None; };
+        if !aggregate::same_runtime_array_type(&allocated.ty, &binding.declared_type) { return None; }
+        let length = allocated.allocation_length.as_ref()?;
+        let nodes = prepared.bind_callable_body_call_nodes(module_index, item, None, &function.body).ok()?;
+        if nodes.lexical_expression_declaration(returned) != Some(allocated.name_span)
+            || nodes.checked_expression_type(length) != Some(&ScalarType::U64)
+        { return None; }
+        let formal = nodes.lexical_expression_declaration(length)?;
+        function.parameter_spans.iter().position(|&span| span == formal)
     }
 
     pub(super) fn has_closed_shared_scalar_reader(&self, module: usize, declaration: ByteSpan) -> bool {
