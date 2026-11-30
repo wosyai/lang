@@ -1207,6 +1207,43 @@ fn check_declared_wasm_dispatch_keeps_exact_source_entries_without_a_builder() {
 
 
 #[test]
+fn check_ranked_source_component_does_not_borrow_exported_entry_facts() {
+    let app=r#"%%start
+        unit(i32) exported=fn(value){
+            core.require(value<4,{.stdout="";.stderr="export";.code=73;.files=[];});
+        };
+        i32(i32) scan=fn(i){
+            if(i<12){
+                core.require(i>=0&&i<11,{.stdout="";.stderr="rank";.code=71;.files=[];});
+                scan(i+1)
+            }else{i}
+        };
+        i32() sample=fn{scan(0)};
+        i32 observed=sample();
+    %%end"#;
+    let fixture=Fixture::new();
+    let closed=format!("{DEV_EXPORTS}browser_entry = \"exported\"\n");
+    fixture.package("","wasm-wasip1","dev",&closed,app);
+    assert_terminal(&fixture.run(&["--main-flow-only","--all-errors"]),71,b"",b"rank");
+    assert_terminal(&fixture.run(&["--declared-package"]),71,b"",b"rank");
+    assert_terminal(&fixture.run(&["--declared-package","--max-errors","2"]),71,b"",b"rankexport");
+    assert_terminal(&fixture.run(&["--declared-package","--all-errors"]),71,b"",b"rankexport");
+
+    let valid=app.replace("i>=0&&i<11","i>=0&&i<12");
+    fixture.package("","wasm-wasip1","dev",&closed,&valid);
+    assert_terminal(&fixture.run(&["--declared-package","--all-errors"]),73,b"",b"export");
+
+    // Naming the reached producer itself as an outside root must not
+    // make its arbitrary inputs inherit the initialized seed.
+    let producer_export=format!("{DEV_EXPORTS}browser_entry = \"scan\"\n");
+    fixture.package("","wasm-wasip1","dev",&producer_export,&valid);
+    assert_terminal(&fixture.run(&["--main-flow-only","--all-errors"]),0,b"",b"");
+    assert!(!fixture.run(&["--declared-package","--all-errors"]).status.success());
+    fixture.package("","wasm-wasip1","dev",&format!("{OPAQUE_CHECK_BUILDER}{closed}"),&valid);
+    assert!(!fixture.run(&["--declared-package","--all-errors"]).status.success());
+}
+
+#[test]
 fn check_reproves_an_immediate_private_guard_after_opaque_code() {
     let app = |before: &str, inside: &str, bound: i32| format!(r#"%%start
         host = extern wasm "host" {{ unsafe unit() action; }};

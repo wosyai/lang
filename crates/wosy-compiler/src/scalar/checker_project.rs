@@ -7299,6 +7299,13 @@ mod prepared {
             matches!(self.artifact_entries,ArtifactEntries::SelectedDispatch { .. })
         }
 
+        /// Only compiler-owned declarations enumerate their callable
+        /// entry roots. This says nothing about the host's state effects.
+        #[cfg(feature = "internal-checker")]
+        pub(super) fn has_opaque_artifact_dispatch(&self) -> bool {
+            matches!(self.artifact_entries,ArtifactEntries::SelectedDispatch {opaque_builder:true,..})
+        }
+
         pub(super) fn may_enter_independently(&self, target: PreparedCallable) -> bool {
             if self.artifact_entries.may_enter_independently(&self.project,target) { return true; }
             #[cfg(feature = "internal-checker")]
@@ -13516,7 +13523,7 @@ fn plan_closed_authored_roots(
     // guarantee that any conditional child executes. Keep a viable
     // independent symbolic route whenever available.
     let mut ranked_startup_candidates=HashSet::new();
-    if allow_startup_scalars && !owner.has_outside_dispatch() && startup_count == 1
+    if allow_startup_scalars && !owner.has_opaque_artifact_dispatch() && startup_count == 1
         && project.modules.len() == 1 && !ordered.is_empty()
     {
         let region=calls.initialization_region(root_module).ok_or(ProjectCheck::MissingRootOccurrences)?;
