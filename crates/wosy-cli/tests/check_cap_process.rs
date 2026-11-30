@@ -771,6 +771,13 @@ fn check_exact_ranked_scalar_initializer_reports_both_reached_requirements() {
                 core.require(input>=0,{.stdout="";.stderr="detached";.code=73;.files=[];});
             };"#;
         let with_dormant = invalid.replace("%%end",&format!("{detached}\n%%end"));
+        let conditional = with_dormant.replace("i32() sample=fn{scan(0,0)};",
+            "i32() sample=fn{if(false){detached(1);};scan(0,0)};");
+        assert_ne!(conditional,with_dormant);
+        fixture.package("",layout,"dev","",&conditional);
+        assert_terminal(&fixture.run(&["--main-flow-only","--max-errors","3"]),71,b"",b"teneleven");
+        assert_terminal(&fixture.run(&["--declared-package","--max-errors","3"]),71,b"",b"tenelevendetached");
+        assert_terminal(&fixture.run(&["--declared-package","--all-errors"]),71,b"",b"tenelevendetached");
         fixture.package("",layout,"dev","",&with_dormant);
         for mode in [vec!["--all-errors"],vec!["--max-errors","3"]] {
             let mut main=vec!["--main-flow-only"]; main.extend(mode.iter().copied());

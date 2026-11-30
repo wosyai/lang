@@ -13512,9 +13512,10 @@ fn plan_closed_authored_roots(
             }
         }
     }
-    // The bounded planner must not demand an unrelated symbolic Unit
-    // history for a proved-complete source ingress graph. This plan is a
-    // requirement to observe the real initializer, never a proof of reach.
+    // Source ingress authenticates possible initializer calls, not a
+    // guarantee that any conditional child executes. Keep a viable
+    // independent symbolic route whenever available.
+    let mut ranked_startup_candidates=HashSet::new();
     if allow_startup_scalars && !owner.has_outside_dispatch() && startup_count == 1
         && project.modules.len() == 1 && !ordered.is_empty()
     {
@@ -13523,7 +13524,6 @@ fn plan_closed_authored_roots(
             let by_span=project.modules[root_module].items.iter().enumerate().filter_map(|(item,decl)|
                 match decl {ScalarItem::Function(f)=>Some((f.name_span,(root_module,item))),_=>None})
                 .collect::<HashMap<_,_>>();
-            let mut admitted=HashSet::new();
             for (&site,selected) in &topology.call_targets {
                 let ModuleInitializationCallTarget::Direct {declaration,concrete:ConcreteCallSelection::Declaration}=selected
                     else {continue;};
@@ -13545,17 +13545,7 @@ fn plan_closed_authored_roots(
                                 SourceOwner::Function {declaration,arms}=>!arms.is_empty() || !graph.contains(declaration),
                             }))
                 }) {continue;}
-                admitted.extend(graph);
-            }
-            if !admitted.is_empty() {
-                // Returning success must actually cover every planned body;
-                // later unknown, skipped, or unobserved calls remain unsupported.
-                ordered.retain(|target| {
-                    if admitted.contains(target) {
-                        mandatory_startup_scalars.push(*target);
-                        false
-                    } else {true}
-                });
+                ranked_startup_candidates.extend(graph);
             }
         }
     }
@@ -13583,6 +13573,12 @@ fn plan_closed_authored_roots(
             // A source-only candidate may have a sealed stable value after
             // actual initialization. This route proves nothing at planning.
         } else if !body.checker_returns_unit() || plan_finite_projected_history(project, calls, (module, item), &mut planned_histories, &mut history_work, owner.callable_value_graph()).is_none() {
+            if ranked_startup_candidates.contains(&(module,item)) {
+                // No supported alternate symbolic plan exists. Do not
+                // grant success unless the concrete call actually arrived.
+                mandatory_startup_scalars.push((module,item));
+                continue;
+            }
             return Err(ProjectCheck::Unsupported);
         }
         callable_roots.push((module, item));
