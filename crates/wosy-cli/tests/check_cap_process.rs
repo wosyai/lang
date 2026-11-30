@@ -1189,6 +1189,68 @@ fn check_ranked_explicit_wrapping_add_uses_only_proven_nonwrapping_edges() {
 }
 
 #[test]
+fn check_ranked_unsigned_fixed_widths_are_not_target_pointer_widths() {
+    let app=r#"%%start
+        library = namespace app "library.w";
+        u32 observed=library.seed();
+        core.require(observed==15,{.stdout="";.stderr="typed result";.code=72;.files=[];});
+    %%end"#;
+    let library=r#"%%start
+        u32(u32) _walk=fn(i){
+            if(i<12){
+                core.require(i>=1&&i<12,{.stdout="";.stderr="typed rank";.code=71;.files=[];});
+                _walk(i+@7)
+            }else{i}
+        };
+        u32() seed=fn{_walk(1)};
+    %%end"#;
+    for layout in ["native","wasm-wasip1"] {
+        let fixture=Fixture::new();
+        for (ty,maximum) in [("u32",u32::MAX as u128),("u64",u64::MAX as u128),("u128",u128::MAX)] {
+            let root=app.replace("u32",ty);
+            let lib=library.replace("u32",ty);
+            let file=fixture.0.join("src/library.w");
+            fixture.package("",layout,"dev","",&root);
+            fs::write(&file,&lib).unwrap();
+            for scope in ["--main-flow-only","--declared-package"] {
+                assert_terminal(&fixture.run(&[scope]),0,b"",b"");
+                assert_terminal(&fixture.run(&[scope,"--all-errors"]),0,b"",b"");
+            }
+            fs::write(&file,lib.replace("_walk(1)","_walk(0)")).unwrap();
+            fs::write(fixture.0.join("src/main.w"),root.replace("observed==15","observed==14")).unwrap();
+            for scope in ["--main-flow-only","--declared-package"] {
+                assert_terminal(&fixture.run(&[scope]),71,b"",b"typed rank");
+                assert_terminal(&fixture.run(&[scope,"--all-errors"]),71,b"",b"typed rank");
+            }
+            // The same downstream ranked body was previously reached
+            // from seed(1). An uncalled source wrapper may still supply
+            // zero; only the declared-package check sees that context.
+            let detached_provider=lib.replace("%%end",&format!("{ty}({ty}) run=fn(i){{_walk(i)}}; %%end"));
+            for (guard,code,stderr) in [("input<=1",71,&b"typed rank"[..]),("input>=1",0,&b""[..])] {
+                let detached=root.replace("%%end",&format!(
+                    "{ty}({ty}) detached=fn(input){{if({guard}){{library.run(input)}}else{{15}}}}; %%end"));
+                fs::write(fixture.0.join("src/main.w"),detached).unwrap();
+                fs::write(&file,&detached_provider).unwrap();
+                assert_terminal(&fixture.run(&["--main-flow-only","--all-errors"]),0,b"",b"");
+                assert_terminal(&fixture.run(&["--declared-package"]),code,b"",stderr);
+                assert_terminal(&fixture.run(&["--declared-package","--all-errors"]),code,b"",stderr);
+            }
+            let wrapped=lib.replace("if(i<12)",&format!("if(i>100&&i<{maximum})"))
+                .replace("i>=1&&i<12",&format!("i>100&&i<{maximum}"))
+                .replace("_walk(1)",&format!("_walk({})",maximum-1));
+            fs::write(&file,wrapped).unwrap();
+            for (claim,code,stderr) in [(5,0,&b""[..]),(6,72,&b"typed result"[..])] {
+                fs::write(fixture.0.join("src/main.w"),root.replace("observed==15",&format!("observed=={claim}"))).unwrap();
+                for scope in ["--main-flow-only","--declared-package"] {
+                    assert_terminal(&fixture.run(&[scope]),code,b"",stderr);
+                    assert_terminal(&fixture.run(&[scope,"--all-errors"]),code,b"",stderr);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn check_ranked_returning_callback_selects_each_callers_typed_return() {
     let source=r#"%%start
         i32(i32) ranked=fn(value){

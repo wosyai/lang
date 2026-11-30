@@ -136,7 +136,7 @@ fn direct_symbol<'a>(project:&'a ScalarProject,calls:&'a ProjectCallSiteResults,
     if !function.generic_parameters.is_empty() || !body.arms.is_empty() || !body.callable_escapes.is_empty()
         || body.contextual_formal().is_some() || !body.allocation_length_calls.is_empty()
         || (has_callable_obligations(body) && !(supports_observed_requirements(body,|_,_|true)
-            || (matches!(body.boundary.results.as_slice(), [result] if result.ty==ScalarType::I32)
+            || (matches!(body.boundary.results.as_slice(), [result] if is_integer_type(&result.ty))
                 && has_supported_observed_requirements(body,|_,_|true))))
     { return None; }
     let [return_slot]=body.boundary.results.as_slice() else { return None; };
@@ -177,7 +177,7 @@ fn requirement_condition(body:&FunctionCallSites,at:OccurrenceOrdinal) -> Option
             if *ty!=ScalarType::Bool { return None; }
             pending.extend([cut.right,cut.left]);
         } else if let Some((left,_,right))=st.prepared_range_binary.get(&at) {
-            if !matches!(ty,ScalarType::Bool|ScalarType::I32) { return None; }
+            if *ty!=ScalarType::Bool && !is_integer_type(ty) { return None; }
             pending.extend([*right,*left]);
         } else if let Some((left,_,right))=st.projected_f32_comparisons.get(&at).or_else(||st.projected_f32_math.get(&at)) {
             if !matches!(ty,ScalarType::Bool|ScalarType::F32) { return None; }
@@ -189,12 +189,12 @@ fn requirement_condition(body:&FunctionCallSites,at:OccurrenceOrdinal) -> Option
             if *ty!=ScalarType::Bool { return None; }
             pending.push(*leaf);
         } else if let Some(identity)=body.prepared_plain_name(at) {
-            if !matches!(ty,ScalarType::Bool|ScalarType::I32|ScalarType::F32) { return None; }
+            if !matches!(ty,ScalarType::Bool|ScalarType::F32) && !is_integer_type(ty) { return None; }
             module_state |= matches!(identity,PlainNameIdentity::ModuleValue(_));
         } else if st.projected_f32_literals.contains_key(&at) {
             if *ty!=ScalarType::F32 { return None; }
         } else if st.prepared_range_literals.contains_key(&at) || st.observed_bool_literals.contains_key(&at) {
-            if !matches!(ty,ScalarType::Bool|ScalarType::I32) { return None; }
+            if *ty!=ScalarType::Bool && !is_integer_type(ty) { return None; }
         } else if let Some(OccurrenceNode::Place(place))=st.edges.get(&(OccurrenceParent::Expression(at),OccurrenceEdge::ExpressionPlace)) {
             if !matches!(ty,ScalarType::I32|ScalarType::F32) { return None; }
             observed_f32_array::typed_place(body,*place,ty)?;
@@ -268,7 +268,7 @@ pub(super) struct SelectedRequirement {
 }
 
 #[derive(Clone,Copy,PartialEq,Eq)]
-enum RangeBound { Formal(usize), Literal(i128), Module(OccurrenceOrdinal) }
+enum RangeBound { Formal(usize), Literal(OccurrenceOrdinal), Module(OccurrenceOrdinal), Machine }
 
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(super) struct RangeRank { begin:usize, finish:RangeBound, inclusive:bool }
@@ -282,8 +282,13 @@ pub(super) fn advancing_range_plan(body:&FunctionCallSites,target:PreparedCallab
 
 pub(super) fn unary_strict_literal_rank_finish(body:&FunctionCallSites,target:PreparedCallable) -> Option<BigInt> {
     let range=structural_advancing_range(body,target)?;
-    let RangeBound::Literal(finish)=range.finish else {return None;};
-    (range.begin==0 && !range.inclusive).then(||BigInt::from(finish))
+    if range.begin!=0 || range.inclusive {return None;}
+    match range.finish {
+        RangeBound::Literal(site)=>body.structure.prepared_range_literals.get(&site).cloned(),
+        RangeBound::Machine=>super::super::typecheck::integer_bounds(&body.boundary.parameters.first()?.ty)
+            .map(|(_,maximum)|maximum),
+        _=>None,
+    }
 }
 
 pub(super) fn structural_advancing_range(body:&FunctionCallSites,target:PreparedCallable) -> Option<RangeRank> {
@@ -311,7 +316,7 @@ pub(super) fn structural_advancing_range(body:&FunctionCallSites,target:Prepared
                 else {return None;};
             let ty=&body.boundary.parameters.get(slot)?.ty;
             let delta=st.prepared_range_literals.get(&step)?;
-            (matches!(ty,ScalarType::I32|ScalarType::U64)
+            (is_integer_type(ty)
                 && delta>&BigInt::ZERO
                 && [arg,old,step].into_iter().all(|site|st.checked_types.expressions.get(&site)==Some(ty)))
                 .then_some((slot,old))
@@ -339,7 +344,8 @@ pub(super) fn structural_advancing_range(body:&FunctionCallSites,target:Prepared
             } else if matches!(body.prepared_plain_name(*right),Some(PlainNameIdentity::ModuleValue(_))) {
                 RangeBound::Module(*right)
             } else {
-                RangeBound::Literal(i128::try_from(st.prepared_range_literals.get(right)?).ok()?)
+                st.prepared_range_literals.get(right)?;
+                RangeBound::Literal(*right)
             };
             Some((finish,inclusive))
         };
@@ -360,15 +366,10 @@ pub(super) fn structural_advancing_range(body:&FunctionCallSites,target:Prepared
             }
             cursor=parent;
         }
-        let type_limit=match body.boundary.parameters[begin].ty {
-            ScalarType::I32=>i128::from(i32::MAX),
-            ScalarType::U64=>i128::from(u64::MAX),
-            _=>return None,
-        };
         // Other guards (for example a geometric point reaching a
         // floating-path endpoint) need not restate the machine bound.
         // Runtime transfer still checks exact non-wrapping advancement.
-        let machine=RangeRank {begin,finish:RangeBound::Literal(type_limit),inclusive:false};
+        let machine=RangeRank {begin,finish:RangeBound::Machine,inclusive:false};
         let verified=verified.unwrap_or(machine);
         if let Some(prior)=common {
             if prior.begin!=begin { return None; }
@@ -538,38 +539,30 @@ impl FieldPopulationRank {
 impl RangeRank {
     fn decreases(self, slots:&HashMap<ReferenceBindingId,ExactValue>,ids:&[ReferenceBindingId],
         args:&[ExactValue],body:&FunctionCallSites,storage:&ProjectedStorage) -> Option<()> {
-        let mathematical=|value:&ExactValue| {
-            let ExactValue::Integer(ty,value)=value else { return None; };
-            match ty {
-                ScalarType::I32=>Some(i128::from(i32::try_from(value).ok()?)),
-                ScalarType::U64=>Some(i128::from(u64::try_from(value).ok()?)),
-                _=>None,
+        let ty=&body.boundary.parameters.get(self.begin)?.ty;
+        fn integer<'value>(value:&'value ExactValue,expected:&ScalarType) -> Option<&'value BigInt> {
+            let ExactValue::Integer(actual,value)=value else {return None;};
+            (actual==expected).then_some(value)
+        }
+        let begin=integer(slots.get(ids.get(self.begin)?)?,ty)?;
+        let next=integer(args.get(self.begin)?,ty)?;
+        // The original typed operation supplied the successor. Global
+        // well-foundedness is strict order in its finite type; no
+        // signed host-width distance or clone is needed.
+        if next<=begin {return None;}
+        let inside=|bound:&BigInt| begin<bound || (self.inclusive && begin==bound);
+        match self.finish {
+            RangeBound::Machine=>Some(()),
+            RangeBound::Formal(slot)=>{
+                let bound=integer(slots.get(ids.get(slot)?)?,ty)?;
+                (bound==integer(args.get(slot)?,ty)? && inside(bound)).then_some(())
             }
-        };
-        let begin=mathematical(slots.get(ids.get(self.begin)?)?)?;
-        let next=mathematical(args.get(self.begin)?)?;
-        let (finish,next_finish)=match self.finish {
-            RangeBound::Formal(slot)=>(mathematical(slots.get(ids.get(slot)?)?)?,mathematical(args.get(slot)?)?),
-            RangeBound::Literal(value)=>(value,value),
+            RangeBound::Literal(site)=>inside(body.structure.prepared_range_literals.get(&site)?).then_some(()),
             RangeBound::Module(site)=>{
                 let PlainNameIdentity::ModuleValue(source)=body.prepared_plain_name(site)? else {return None;};
-                let current=mathematical(&storage.observed_atom(source)?)?;
-                (current,current)
+                inside(integer(&storage.observed_atom(source)?,ty)?).then_some(())
             }
-        };
-        // For either typed axis the enclosing true guard bounds a
-        // mathematical distance for the current edge. A module bound may
-        // change between activations; global termination does not rely on
-        // its stability, only on strictly increasing the typed argument
-        // without wrapping across every recursive edge.
-        let adjustment=i128::from(self.inclusive);
-        let distance=finish-begin+adjustment;
-        let successor=next_finish-next+adjustment;
-        // The actual typed operation already supplied the successor.
-        // A positive typed step that wrapped would decrease the formal;
-        // this corridor admits only the non-wrapping actual edges.
-        // Overshooting the final mathematical guard is still fine.
-        (distance>0 && successor<distance && finish==next_finish && next>begin).then_some(())
+        }
     }
 }
 

@@ -3370,7 +3370,7 @@ fn try_concrete_ranked_initializer(
     initialized:&HashMap<ByteSpan,InitializerValue<'_>>, effects:&mut OrderedFailures,
     visits:&[InitializationVisit],
 ) -> Result<Option<ActualCallResult>,ProjectCheck> {
-    if !matches!(expected,ScalarType::I32|ScalarType::Unit) || !actual.permits_authored_startup_scalars()
+    if (*expected!=ScalarType::Unit && !is_integer_type(expected)) || !actual.permits_authored_startup_scalars()
         || !effects.contextual_proofs.entries.is_empty() || effects.mixed_startup.is_some()
     { return Ok(None); }
     if effects.startup_search.as_ref().is_some_and(|s| {
@@ -3406,7 +3406,8 @@ fn try_concrete_ranked_initializer(
         let (value,_,_,selected)=stateful_provider::run(actual.project,actual.calls,target,Vec::new(),
             &mut row,false,&mut dispatch,&HashMap::new(),visits,false,&reached,|_,_,_|None,|_,_,_|None)?;
         let result=match (expected,value) {
-            (ScalarType::I32,Some(ObservedExactValue::Integer(ScalarType::I32,value)))=>ActualCallResult::Integer(value),
+            (expected,Some(ObservedExactValue::Integer(actual,value)))
+                if expected==&actual && is_integer_type(expected)=>ActualCallResult::Integer(value),
             (ScalarType::Unit,None)=>ActualCallResult::Unit,
             _=>return None,
         };
@@ -13717,13 +13718,13 @@ fn plan_closed_authored_roots(
                 let BlockItemKind::Binding(binding)=&item.kind else {continue;};
                 let BindingInitialization::Outputs(outputs)=&binding.initialization else {continue;};
                 let [receiver]=binding.receivers() else {continue;};
-                if receiver.ty!=ScalarType::I32 || receiver.contextual_storage.is_some() ||
+                if !is_integer_type(&receiver.ty) || receiver.contextual_storage.is_some() ||
                     !outputs.secondary.is_empty() {continue;}
                 let site=outputs.primary;
                 let Some(ModuleInitializationCallTarget::Direct {declaration,concrete:ConcreteCallSelection::Declaration})
                     =topology.call_targets.get(&site) else {continue;};
                 if !topology.checked_call_signatures.get(&site).is_some_and(|s| s.parameters.is_empty() &&
-                        matches!(s.outputs.outputs.as_slice(),[out] if out.ty==ScalarType::I32))
+                        matches!(s.outputs.outputs.as_slice(),[out] if out.ty==receiver.ty))
                 {continue;}
                 let Some(&launch)=by_span.get(&(&declaration.source,declaration.range)) else {continue;};
                 eligible_launches.entry(launch).or_default().insert(site);
