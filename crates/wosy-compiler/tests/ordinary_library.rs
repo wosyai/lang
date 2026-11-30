@@ -5772,6 +5772,11 @@ u64(u64) observe = fn(count) {
     if (out != null) { *out = 37; }; n
 };
 %%end"#;
+    let nested = program.replace("struct Holder { *!u64 value;", "struct Inner { *!u64 value; }\nstruct Holder { Inner inner;")
+        .replace(".value = if", ".inner = { .value = if")
+        .replace("else { input }; .sibling", "else { input }; }; .sibling")
+        .replace("holder.value", "holder.inner.value");
+    let whole = include_str!("fixtures/borrowed-nested-struct-return.w");
     let allocated = include_str!("fixtures/projected-owner-nullable-relay.w")
         .replace("*!u64(*!u64,u64) _relay", "struct Holder { *!u64 value; *!u64 sibling; }\n*!u64(*!u64,u64) _relay")
         .replace("else { _choose(input,count,0) }",
@@ -5780,12 +5785,18 @@ u64(u64) observe = fn(count) {
     for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         let prepare = |text: &str| prepare_scalar_project_with_access(vec![(declarations(&source, text), Vec::new())],
             vec![source.clone()], ScalarPreparationInputs { target_layout }, Some(wosy_stdlib_source::CheckedAccessComponent::linked())).unwrap();
-        for text in [program, &allocated] {
+        for text in [program, &nested, &allocated, whole] {
             let prepared = prepare(text);
             let build = analyze_scalar_build(&prepared);
             assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
             emit_scalar_build_project_llvm(&build).unwrap();
         }
+        let twice = whole.replace("if (flag == 0) { whole.child.value }",
+            "*!u64 taken = whole.child.value; *taken = 41; if (flag == 0) { whole.child.value }");
+        let prepared = prepare(&twice);
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().iter().any(|diagnostic| diagnostic.labels.iter().any(|label|
+            &twice[label.span.range.start as usize..label.span.range.end as usize] == "whole.child.value")));
         for text in [program.replace(".sibling = null", ".sibling = input"),
             program.replace("    holder.value", "    *input = 19; holder.value")] {
             let prepared = prepare(&text);

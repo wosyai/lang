@@ -453,7 +453,7 @@ pub(super) struct ReferenceFlowBuilder<'a> {
     independent_checked_query: bool,
     checked_scalar_storage: BTreeSet<ReferenceBindingId>,
     checked_result_origins: BTreeSet<ReferenceOriginId>,
-    literal_checked_fields: HashMap<CfgPointId, Vec<(ScalarStructFieldId, ByteSpan, CfgPointId)>>,
+    literal_checked_fields: HashMap<CfgPointId, Vec<(Vec<ScalarStructFieldId>, ByteSpan, CfgPointId)>>,
     projected_root_result_candidates: HashSet<OccurrenceOrdinal>,
     private_mutable_projected_result: bool,
     projected_result_exclusive_holders: Option<HashMap<ReferenceBindingId, ProjectedResultSource>>,
@@ -3106,7 +3106,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         if let Some(point) = self.cursor.filter(|point| Some(*point) != before) {
                             checked_inputs.push(point);
                             if let Some(field_id) = member {
-                                checked_fields.push((field_id.clone(), field.name_span, point));
+                                checked_fields.push((vec![field_id.clone()], field.name_span, point));
                             }
                         }
                     }
@@ -3119,6 +3119,14 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         }
                     }
                     let member_value = self.cursor.filter(|point| Some(*point) != before);
+                    if let (Some(outer), Some(child)) = (member, member_value) {
+                        if let Some(nested) = self.literal_checked_fields.remove(&child) {
+                            for (mut path, span, rhs) in nested {
+                                path.insert(0, outer.clone());
+                                checked_fields.push((path, span, rhs));
+                            }
+                        }
+                    }
                     self.move_value(&field.value, scope, ordinal)?;
                     if self.capture_call_points && matches!(exact_type, Some(ScalarType::RuntimeArray { .. })) {
                         if let (Some(member), Some(value)) = (member, member_value) {
@@ -5635,32 +5643,48 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     }
                     self.raw_indexed_move_type(place)?
                 };
-                let policy = copy_policy(&ty, self.structs, self.enums, &self.generic_parameters)
-                    .map_err(|_| {
-                    self.missing_context(
-                        *span,
-                        ReferenceAnalysisErrorReason::MissingResolvedBinding,
-                    )
-                })?;
-                match policy {
-                    CopyPolicy::Copy => return Ok(()),
-                    CopyPolicy::Move => {
-                        return Err(self.missing_context(
+                let mut base = place;
+                while let ScalarPlace::Field { base: parent, field: ScalarFieldReference::Resolved(_), .. } = base {
+                    base = parent.as_ref();
+                }
+                if let ScalarPlace::Name { name, .. } = base {
+                    let slot = self.place_ordinal(OccurrenceParent::Expression(ordinal), OccurrenceEdge::ExpressionPlace);
+                    let root = self.place_root(place, slot);
+                    let binding = match self.prepared_read_root(&root)? {
+                        Some(PreparedPlaceRoot::Lexical(binding)) => binding,
+                        Some(PreparedPlaceRoot::NonLexical) => return Ok(()),
+                        None => self.names.get(name).ok_or_else(|| self.missing_context(*span,
+                            ReferenceAnalysisErrorReason::MissingResolvedBinding))?,
+                    };
+                    (binding, place.clone(), ty, *span)
+                } else {
+                    let policy = copy_policy(&ty, self.structs, self.enums, &self.generic_parameters)
+                        .map_err(|_| {
+                        self.missing_context(
                             *span,
-                            ReferenceAnalysisErrorReason::MoveFromArrayElement,
-                        ));
-                    }
-                    CopyPolicy::Deferred => {
-                        self.point(
-                            CfgPointKind::DeferredArrayElement {
-                                place: place.clone(),
-                                ty,
-                            },
-                            *span,
-                            scope,
-                            BTreeSet::new(),
-                        );
-                        return Ok(());
+                            ReferenceAnalysisErrorReason::MissingResolvedBinding,
+                        )
+                    })?;
+                    match policy {
+                        CopyPolicy::Copy => return Ok(()),
+                        CopyPolicy::Move => {
+                            return Err(self.missing_context(
+                                *span,
+                                ReferenceAnalysisErrorReason::MoveFromArrayElement,
+                            ));
+                        }
+                        CopyPolicy::Deferred => {
+                            self.point(
+                                CfgPointKind::DeferredArrayElement {
+                                    place: place.clone(),
+                                    ty,
+                                },
+                                *span,
+                                scope,
+                                BTreeSet::new(),
+                            );
+                            return Ok(());
+                        }
                     }
                 }
             }
@@ -7441,9 +7465,20 @@ impl<'a> ReferenceFlowBuilder<'a> {
         }
         // The aggregate itself has no single reference origin. Install each
         // evaluated field at its resolved subplace after the binding exists.
+        if let (Some(call), Some(fields)) = (initializer, calls.borrowed_struct_calls.get(&primary_ordinal)) {
+            if let CfgPointKind::Call { output: 0, argument_points, .. } = &self.cfg.points[call.0].kind {
+                let origins = fields.iter().map(|(path, parameter)|
+                    Some((path.clone(), receiver.span, *argument_points.get(*parameter)?))).collect::<Option<Vec<_>>>();
+                if let Some(origins) = origins { self.literal_checked_fields.insert(call, origins); }
+            }
+        }
         if let Some(fields) = initializer.and_then(|literal| self.literal_checked_fields.remove(&literal)) {
-            for (field, span, rhs_point) in fields {
-                let place = synthetic_member_place(&receiver.name, receiver.span, &field, span);
+            for (path, span, rhs_point) in fields {
+                let place = path.into_iter().fold(
+                    ScalarPlace::Name { name: receiver.name.clone(), span: receiver.span },
+                    |base, field| ScalarPlace::Field {
+                        base: Box::new(base), field: ScalarFieldReference::Resolved(field), span,
+                    });
                 let target = self.reference_place(&place, id.clone(), None);
                 self.uncomputed_point(CfgPointKind::Assign {
                     target, rhs_point, previous_origins: BTreeSet::new(), previous_loans: Vec::new(),
@@ -16254,6 +16289,58 @@ enum MemberFacts {
     Prepared(HashMap<OccurrenceOrdinal, PreparedMemberIdentity>),
 }
 
+// Typed subplace paths whose references a constructor takes directly from
+// its parameters. The caller installs the origins of the evaluated arguments.
+type BorrowedStructFields = std::sync::Arc<[(Vec<ScalarStructFieldId>, usize)]>;
+
+fn borrowed_struct_fields(function: &ScalarFunction, sites: &FunctionCallSites) -> Option<BorrowedStructFields> {
+    let [RootOutputType { output: 0, ty: ScalarType::Struct(_) }] = sites.boundary.root_outputs.as_slice() else { return None; };
+    if function.body.unsafe_context || !function.generic_parameters.is_empty() { return None; }
+    let PlainNameFacts::Prepared(names) = &sites.plain_names else { return None; };
+    let root = sites.structure.blocks.get(sites.structure.root.0)?;
+    let result = root.final_outputs().next()?.expression;
+    let (literal, ordinal) = match function.body.items.as_slice() {
+        [ScalarBlockItem::Expression(value)] => (value, result),
+        [ScalarBlockItem::LocalBinding(binding), ScalarBlockItem::Expression(ScalarExpression::Name { .. })] => {
+            let PlainNameIdentity::Lexical(returned) = names.get(&result)? else { return None; };
+            if returned.declaration_span != binding.name_span || binding.is_allocation || binding.fallible_assignment.is_some()
+                || binding.receivers.len() != 1 { return None; }
+            let span = expression_span(&binding.value);
+            let mut matches = sites.occurrences.iter().enumerate().filter(|(_, row)| row.role == OccurrenceRole::Expression && row.span == span);
+            let (index, _) = matches.next()?;
+            if matches.next().is_some() { return None; }
+            (&binding.value, OccurrenceOrdinal(index))
+        }
+        _ => return None,
+    };
+    let mut pending = vec![(literal, ordinal, Vec::new())];
+    let mut result = Vec::new();
+    while let Some((value, ordinal, path)) = pending.pop() {
+        match (value, sites.structure.checked_types.expressions.get(&ordinal)?) {
+            (ScalarExpression::StructLiteral { fields, .. }, ScalarType::Struct(id)) => {
+                for (position, field) in fields.iter().enumerate() {
+                    let OccurrenceNode::Expression(child) = sites.structure.edges.get(&(OccurrenceParent::Expression(ordinal),
+                        OccurrenceEdge::AggregateField(position)))? else { return None; };
+                    let member = sites.structure.literal_fields.get(child)?;
+                    if &member.structure != id { return None; }
+                    let mut field_path = path.clone();
+                    field_path.push(member.clone());
+                    pending.push((&field.value, *child, field_path));
+                }
+            }
+            (ScalarExpression::Name { .. }, ty @ ScalarType::CheckedReference { .. }) => {
+                let PlainNameIdentity::Lexical(binding) = names.get(&ordinal)? else { return None; };
+                let formal = sites.boundary.parameters.iter().find(|p| p.span == binding.declaration_span && &p.ty == ty)?;
+                result.push((path, formal.ordinal));
+            }
+            (ScalarExpression::Name { .. } | ScalarExpression::Integer { .. } | ScalarExpression::Boolean { .. }
+                | ScalarExpression::Char { .. } | ScalarExpression::Float { .. }, ty) if aggregate::ordinary_value(ty) => {}
+            _ => return None,
+        }
+    }
+    (!result.is_empty()).then(|| result.into())
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct FunctionCallSites {
     pub(super) boundary: CallableBoundary,
@@ -16265,6 +16352,7 @@ pub(super) struct FunctionCallSites {
     pub(super) local_shared_call_families: HashMap<OccurrenceOrdinal, bool>,
     local_checked_result_families: BTreeMap<usize, std::sync::Arc<[ReferenceOrigin]>>,
     indexed_checked_result_targets: BTreeMap<usize, ReferenceBindingId>,
+    borrowed_struct_calls: HashMap<OccurrenceOrdinal, BorrowedStructFields>,
     exclusive_scalar_writers: HashSet<OccurrenceOrdinal>,
     declared_unsafe_calls: BTreeSet<usize>,
     pub(super) callable_escapes: HashSet<SourceSpan>,
@@ -16801,9 +16889,33 @@ fn resolve_project_call_sites_impl(
             writers.insert(&module.source, std::mem::take(&mut calls.exclusive_writer_declarations));
         }
     }
+    let mut constructors = HashMap::new();
+    for (module, calls) in modules.iter().zip(&result.modules) {
+        if result.duplicate_sources.contains(&module.source) { continue; }
+        let Ok(calls) = calls else { continue; };
+        for (&item, sites) in &calls.functions {
+            let ScalarItem::Function(function) = &module.items[item] else { continue; };
+            if let Some(fields) = borrowed_struct_fields(function, sites) {
+                constructors.insert((&module.source, function.name_span), fields);
+            }
+        }
+    }
     for (module, calls) in modules.iter().zip(&mut result.modules) {
         if let Ok(calls) = calls {
             for function in calls.functions.values_mut() {
+                if !constructors.is_empty() {
+                    let mut pending = vec![&mut *function];
+                    while let Some(body) = pending.pop() {
+                        for call in &body.call_occurrences {
+                            if let ResolvedCallTarget::ModuleCallable { source, declaration_span, concrete: ConcreteCallSelection::Declaration } = &body.sites[call.site].target {
+                                if let Some(fields) = constructors.get(&(source, *declaration_span)) {
+                                    body.borrowed_struct_calls.insert(call.ordinal, fields.clone());
+                                }
+                            }
+                        }
+                        pending.extend(&mut body.arms);
+                    }
+                }
                 function.attach_imported_reference_effects(&module.source, &readers, &writers);
             }
         }
@@ -19104,6 +19216,7 @@ fn resolve_function_call_sites(
         local_shared_call_families: HashMap::new(),
         local_checked_result_families: BTreeMap::new(),
         indexed_checked_result_targets: BTreeMap::new(),
+        borrowed_struct_calls: HashMap::new(),
         declared_unsafe_calls: {
             let mut unsafe_calls = callable.declared_unsafe_calls;
             unsafe_calls.extend(resolver.allocation_length_unsafe_calls);
