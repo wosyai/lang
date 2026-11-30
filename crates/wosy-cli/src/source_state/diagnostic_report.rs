@@ -845,15 +845,17 @@ impl SqliteSourceState {
         if unique.len() != sites.len() { return Ok(None); }
 
         let mut pairs = Vec::with_capacity(sites.len());
-        for id in &sites {
-            let Ok((selected_basis, inputs)) = prepare_wasip1_comptime_inputs(&self.project, Wasip1ComptimeInputSelection {
-                target, profile, id, max_authored_source_bytes: usize::MAX, max_stdout_bytes: usize::MAX,
-                watch_limits: budget.watch_limits,
-            }) else { return Ok(None); };
-            if selected_basis.root != source.selection().root || inputs.source_root() != source.selection().root {
-                return Ok(None);
-            }
-            pairs.push(inputs);
+        let Ok((selected_basis, first)) = prepare_wasip1_comptime_inputs(&self.project, Wasip1ComptimeInputSelection {
+            target, profile, id: &sites[0], max_authored_source_bytes: usize::MAX, max_stdout_bytes: usize::MAX,
+            watch_limits: budget.watch_limits,
+        }) else { return Ok(None); };
+        if selected_basis.root != source.selection().root || first.source_root() != source.selection().root {
+            return Ok(None);
+        }
+        pairs.push(first);
+        for id in &sites[1..] {
+            let Ok(peer) = pairs[0].prepare_peer(id) else { return Ok(None); };
+            pairs.push(peer);
         }
         *admitted = true;
         let pairs: Vec<_> = pairs.into_iter().map(|inputs| {

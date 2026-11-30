@@ -112,8 +112,8 @@ pub fn prepare_comptime_wasip1_stdout_evaluator(
 /// Neither a result receipt nor permission to execute or substitute a value.
 pub struct PreparedWasip1ComptimeContinuation {
     evaluator: PreparedComptimeStdoutEvaluator,
-    sources: Vec<(FreshParseResult, Vec<ScalarNamespaceBinding>)>,
-    order: Vec<SourceIdentity>,
+    sources: std::rc::Rc<[(FreshParseResult, Vec<ScalarNamespaceBinding>)]>,
+    order: std::rc::Rc<[SourceIdentity]>,
     occurrence: OrdinaryOccurrence,
 }
 
@@ -123,6 +123,14 @@ struct OrdinaryOccurrence {
 }
 
 impl PreparedWasip1ComptimeContinuation {
+    /// Select a separate evaluator from the same exact immutable authored graph.
+    pub fn prepare_peer(&self, id: &str, max_authored_source_bytes: usize, max_stdout: usize)
+        -> Result<Self, ClosedComptimeRejection>
+    {
+        assemble_wasip1_continuation(self.sources.clone(), self.order.clone(),
+            id, max_authored_source_bytes, max_stdout)
+    }
+
     pub fn evaluator(&self) -> &PreparedComptimeStdoutEvaluator { &self.evaluator }
     pub fn authored_sources(&self) -> impl ExactSizeIterator<Item = &SourceIdentity> {
         self.sources.iter().map(|(fresh, _)| &fresh.result().source)
@@ -154,10 +162,12 @@ impl PreparedWasip1ComptimeContinuation {
         let mut bound = Vec::with_capacity(terminals.len());
         let mut seen = std::collections::BTreeSet::new();
         for (owner, stdout, max_stdout) in terminals {
-            if owner.order != basis.order || owner.sources.len() != basis.sources.len()
-                || !owner.sources.iter().zip(&basis.sources).all(|((a, an), (b, bn))| {
+            if !std::rc::Rc::ptr_eq(&owner.sources, &basis.sources) && (
+                owner.order != basis.order || owner.sources.len() != basis.sources.len()
+                || !owner.sources.iter().zip(basis.sources.iter()).all(|((a, an), (b, bn))| {
                     a.result().source == b.result().source && a.result().text == b.result().text && an == bn
-                })
+                }))
+
             {
                 return Err(Error::Emitter("typed terminals belong to different authored source graphs".into()));
             }
@@ -183,7 +193,7 @@ impl PreparedWasip1ComptimeContinuation {
             };
             (declarations, namespaces.clone())
         }).collect();
-        let prepared = prepare_scalar_project(declarations, basis.order.clone(), ScalarPreparationInputs {
+        let prepared = prepare_scalar_project(declarations, basis.order.to_vec(), ScalarPreparationInputs {
             target_layout: ScalarTargetLayout::WASM32,
         }).map_err(|error| ClosedComptimeRejection::OrdinaryDiagnostics(error.into_ordered_diagnostics()))?;
         let checked = analyze_scalar_build(&prepared);
@@ -208,9 +218,19 @@ pub fn prepare_wasip1_comptime_continuation(
     max_authored_source_bytes: usize,
     max_stdout: usize,
 ) -> Result<PreparedWasip1ComptimeContinuation, ClosedComptimeRejection> {
+    assemble_wasip1_continuation(sources.into(), order.into(), id, max_authored_source_bytes, max_stdout)
+}
+
+fn assemble_wasip1_continuation(
+    sources: std::rc::Rc<[(FreshParseResult, Vec<ScalarNamespaceBinding>)]>,
+    order: std::rc::Rc<[SourceIdentity]>,
+    id: &str,
+    max_authored_source_bytes: usize,
+    max_stdout: usize,
+) -> Result<PreparedWasip1ComptimeContinuation, ClosedComptimeRejection> {
     let borrowed = sources.iter().map(|(source, namespaces)| (source, namespaces.clone())).collect();
     let layout = ScalarTargetLayout::WASM32;
-    let (output, llvm, occurrence) = prepare(borrowed, order.clone(), id, layout,
+    let (output, llvm, occurrence) = prepare(borrowed, order.to_vec(), id, layout,
         Delivery::Wasip1 { max_authored_source_bytes, max_stdout }, true)?;
     let evaluator = PreparedComptimeStdoutEvaluator {
         layout, output, llvm: llvm.expect("WASI continuation emits the evaluator"),
@@ -891,13 +911,13 @@ mod continuation_tests {
 
         fn resume(self) -> Result<LlvmPartition, Vec<Diagnostic>> {
             let Self { owner, value } = self;
-            let declarations = owner.sources.into_iter().enumerate().map(|(index, (fresh, namespaces))| {
+            let declarations = owner.sources.iter().enumerate().map(|(index, (fresh, namespaces))| {
                 let embedding = (index == 0).then_some(EmbeddedComptimeExpression {
                     site: &owner.occurrence.site, expression: &owner.occurrence.initializer, value: &value,
                 });
-                (derive_scalar_declarations_with_embedding(fresh.result().canonical_cst(), embedding), namespaces)
+                (derive_scalar_declarations_with_embedding(fresh.result().canonical_cst(), embedding), namespaces.clone())
             }).collect();
-            analyze(declarations, owner.order)
+            analyze(declarations, owner.order.to_vec())
         }
     }
 

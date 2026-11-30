@@ -2,7 +2,7 @@
 use super::{prepare_from_observation, verify_live_source, ComptimeAttachment, Files, LiveSourceReader,
     ObservationError, PreparedComptimeWatches, PreparedSources};
 use crate::comptime_fragment::write_comptime_partition_ir;
-use std::{collections::BTreeMap, io, path::{Path, PathBuf}};
+use std::{collections::BTreeMap, io, path::{Path, PathBuf}, rc::Rc};
 use tokio::time::Instant;
 use wosy_compiler::{prepare_wasip1_comptime_continuation, PreparedWasip1ComptimeContinuation, ScalarNamespaceBinding};
 use wosy_project::{packages::{observe_comptime_watches, ComptimeWatchLimits}, ParsedProjectManifest, ProjectConfiguration,
@@ -32,10 +32,19 @@ pub enum ComptimeInputsFreshness {
 /// authorizes a result, an execution, persistent data, or a cache hit.
 pub struct PreparedWasip1ComptimeInputs {
     basis: Wasip1InputsBasis,
-    files: Files,
+    files: Rc<Files>,
 }
 
 pub(super) struct Wasip1InputsBasis {
+    common: Rc<Wasip1SourceBasis>,
+    max_stdout: usize,
+    watches: PreparedComptimeWatches,
+    continuation: PreparedWasip1ComptimeContinuation,
+    max_authored_source_bytes: usize,
+    watch_limits: ComptimeWatchLimits,
+}
+
+struct Wasip1SourceBasis {
     project: PathBuf,
     configuration: ProjectConfiguration,
     manifest: ParsedProjectManifest,
@@ -43,12 +52,7 @@ pub(super) struct Wasip1InputsBasis {
     root: NodeId,
     authored_cst: NodeId,
     config_inputs: NodeId,
-    max_stdout: usize,
-    watches: PreparedComptimeWatches,
     profile: ObservedClosedComptimeProfile,
-    continuation: PreparedWasip1ComptimeContinuation,
-    max_authored_source_bytes: usize,
-    watch_limits: ComptimeWatchLimits,
 }
 
 pub fn prepare_wasip1_comptime_inputs(
@@ -62,7 +66,7 @@ pub fn prepare_wasip1_comptime_inputs(
                     unreachable!("a WASI continuation starts with fresh authored source"),
             })?;
     let Some(ComptimeAttachment::Wasip1(basis)) = attachment else { unreachable!("selected WASI basis") };
-    Ok((prepared, PreparedWasip1ComptimeInputs { basis, files }))
+    Ok((prepared, PreparedWasip1ComptimeInputs { basis, files: Rc::new(files) }))
 }
 
 impl Wasip1InputsBasis {
@@ -84,29 +88,48 @@ impl Wasip1InputsBasis {
         let continuation = prepare_wasip1_comptime_continuation(ordered.into_iter().zip(namespaces).collect(), order,
             selection.id, selection.max_authored_source_bytes, selection.max_stdout_bytes)
             .map_err(|error| format!("WASI comptime continuation: {error:?}"))?;
-        let files = observe_comptime_watches(&project, &package, &configuration, &manifest,
-            &package, selection.id, selection.watch_limits)?;
-        let tools = profile.tools();
+        let common = Rc::new(Wasip1SourceBasis {
+            project, configuration, manifest, package, root, authored_cst, config_inputs, profile,
+        });
+        Self::for_site(common, continuation, selection.max_stdout_bytes, selection.max_authored_source_bytes,
+            selection.id, selection.watch_limits)
+    }
+
+    fn for_site(common: Rc<Wasip1SourceBasis>, continuation: PreparedWasip1ComptimeContinuation,
+        max_stdout: usize, max_authored_source_bytes: usize, id: &str, watch_limits: ComptimeWatchLimits,
+    ) -> Result<Self, String> {
+        let files = observe_comptime_watches(&common.project, &common.package, &common.configuration,
+            &common.manifest, &common.package, id, watch_limits)?;
+        let tools = common.profile.tools();
         let watches = PreparedComptimeWatches { target: tools.target().to_owned(),
-            profile: tools.profile().to_owned(), id: selection.id.to_owned(),
+            profile: tools.profile().to_owned(), id: id.to_owned(),
             site: continuation.evaluator().output().site().clone(), files };
-        Ok(Self { project, configuration, manifest, package, root, authored_cst, config_inputs,
-            max_stdout: selection.max_stdout_bytes, watches, profile, continuation, max_authored_source_bytes: selection.max_authored_source_bytes, watch_limits: selection.watch_limits })
+        Ok(Self { common, max_stdout, watches, continuation, max_authored_source_bytes, watch_limits })
     }
 }
 
 impl PreparedWasip1ComptimeInputs {
     #[cfg(target_os = "linux")]
-    pub(crate) fn project(&self) -> &Path { &self.basis.project }
-    pub fn source_root(&self) -> NodeId { self.basis.root }
-    pub fn authored_cst(&self) -> NodeId { self.basis.authored_cst }
-    pub fn watches(&self) -> &PreparedComptimeWatches { &self.basis.watches }
-    pub fn declared_tools(&self) -> &SelectedComptimeTools { self.basis.profile.tools() }
+    pub(crate) fn prepare_peer(&self, id: &str) -> Result<Self, String> {
+        let basis = &self.basis;
+        let continuation = basis.continuation.prepare_peer(id, basis.max_authored_source_bytes, basis.max_stdout)
+            .map_err(|error| format!("WASI comptime continuation: {error:?}"))?;
+        let basis = Wasip1InputsBasis::for_site(basis.common.clone(), continuation,
+            basis.max_stdout, basis.max_authored_source_bytes, id, basis.watch_limits)?;
+        Ok(Self { basis, files: self.files.clone() })
+    }
+
     #[cfg(target_os = "linux")]
-    pub(crate) fn has_declared_parameters(&self) -> bool { !self.basis.profile.parameters().is_empty() }
+    pub(crate) fn project(&self) -> &Path { &self.basis.common.project }
+    pub fn source_root(&self) -> NodeId { self.basis.common.root }
+    pub fn authored_cst(&self) -> NodeId { self.basis.common.authored_cst }
+    pub fn watches(&self) -> &PreparedComptimeWatches { &self.basis.watches }
+    pub fn declared_tools(&self) -> &SelectedComptimeTools { self.basis.common.profile.tools() }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn has_declared_parameters(&self) -> bool { !self.basis.common.profile.parameters().is_empty() }
     pub fn continuation(&self) -> &PreparedWasip1ComptimeContinuation { &self.basis.continuation }
     #[cfg(target_os = "linux")]
-    pub(crate) fn configuration_inputs(&self) -> NodeId { self.basis.config_inputs }
+    pub(crate) fn configuration_inputs(&self) -> NodeId { self.basis.common.config_inputs }
     #[cfg(target_os = "linux")]
     pub(crate) fn max_stdout(&self) -> usize { self.basis.max_stdout }
     #[cfg(target_os = "linux")]
@@ -121,7 +144,7 @@ impl PreparedWasip1ComptimeInputs {
     {
         let basis = &self.basis;
         let reader = LiveSourceReader::new(basis.max_authored_source_bytes, deadline);
-        Ok(verify_live_source(&basis.project, &basis.watches.target, &self.files, basis.root, reader, false)?.is_some())
+        Ok(verify_live_source(&basis.common.project, &basis.watches.target, &self.files, basis.common.root, reader, false)?.is_some())
     }
 
     /// Verify the same ordinary source/configuration without parsing it
@@ -141,8 +164,8 @@ impl PreparedWasip1ComptimeInputs {
         -> Result<bool, Box<dyn std::error::Error + Send + Sync>>
     {
         let basis = &self.basis;
-        let now = observe_comptime_watches(&basis.project, &basis.package, &basis.configuration, &basis.manifest,
-            &basis.package, &basis.watches.id, basis.watch_limits)?;
+        let now = observe_comptime_watches(&basis.common.project, &basis.common.package, &basis.common.configuration, &basis.common.manifest,
+            &basis.common.package, &basis.watches.id, basis.watch_limits)?;
         if deadline.into().is_some_and(|deadline| Instant::now() >= deadline) {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "comptime live observation deadline elapsed").into());
         }
