@@ -112,15 +112,6 @@ impl PreparedWasip1ComptimeInputs {
     #[cfg(target_os = "linux")]
     pub(crate) fn watch_limits(&self) -> ComptimeWatchLimits { self.basis.watch_limits }
 
-    #[cfg(target_os = "linux")]
-    pub(crate) fn resume_bound_stdout(
-        &self, stdout: &[u8],
-    ) -> Result<wosy_compiler::LlvmPartition, Box<dyn std::error::Error + Send + Sync>> {
-        let basis = &self.basis;
-        let (_, _, profile, _) = basis.configuration.artifact_profile(&basis.watches.target, &basis.watches.profile)?;
-        basis.continuation.resume_stdout(stdout, basis.max_stdout, profile.exports.as_ref())
-            .map_err(|error| format!("bound aggregate comptime continuation rejected: {error:?}").into())
-    }
     pub fn write_evaluator_ir(&self, out: &mut impl io::Write, cap: usize) -> io::Result<crate::comptime_fragment::StagedEvaluatorIr> {
         write_comptime_partition_ir(self.basis.continuation.evaluator().llvm(), out, cap)
     }

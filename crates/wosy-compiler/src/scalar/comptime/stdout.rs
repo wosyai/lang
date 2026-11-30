@@ -8,7 +8,7 @@ use super::{
     FUNCTION,
 };
 use super::super::{
-    derive_scalar_declarations_from_cst, derive_scalar_declarations_with_embedding,
+    derive_scalar_declarations_from_cst, derive_scalar_declarations_with_embedding, derive_scalar_declarations_with_embeddings,
     typecheck::is_null_expression, EmbeddedComptimeExpression, ScalarNamespaceBinding, ScalarProject,
     ScalarStruct, ScalarStructFieldId, ScalarStructId, ScalarStructLiteralField,
 };
@@ -138,16 +138,52 @@ impl PreparedWasip1ComptimeContinuation {
     pub fn resume_stdout(
         &self, stdout: &[u8], max_stdout: usize, exports: Option<&std::collections::BTreeMap<String, String>>,
     ) -> Result<LlvmPartition, ClosedComptimeRejection> {
-        let value = self.evaluator.output.parse_stdout(stdout, max_stdout)
-            .map_err(|error| ClosedComptimeRejection::Emitter(error.to_string()))?;
-        let root = self.sources.first().ok_or(ClosedComptimeRejection::InvalidParse)?.0.result().source.clone();
-        let declarations = self.sources.iter().enumerate().map(|(index, (fresh, namespaces))| {
-            let embedding = (index == 0).then_some(EmbeddedComptimeExpression {
-                site: &self.occurrence.site, expression: &self.occurrence.initializer, value: &value,
-            });
-            (derive_scalar_declarations_with_embedding(fresh.result().canonical_cst(), embedding), namespaces.clone())
+        Self::resume_stdout_batch(&[(self, stdout, max_stdout)], exports)
+    }
+
+    /// Join independently selected typed terminals against one exact authored
+    /// source graph. Other selected values are not supplied to any evaluator.
+    pub fn resume_stdout_batch(
+        terminals: &[(&Self, &[u8], usize)],
+        exports: Option<&std::collections::BTreeMap<String, String>>,
+    ) -> Result<LlvmPartition, ClosedComptimeRejection> {
+        use ClosedComptimeRejection as Error;
+        let Some((basis, _, _)) = terminals.first() else { return Err(Error::InvalidParse); };
+        let (entry, _) = basis.sources.first().ok_or(Error::InvalidParse)?;
+        let root = entry.result().source.clone();
+        let mut bound = Vec::with_capacity(terminals.len());
+        let mut seen = std::collections::BTreeSet::new();
+        for (owner, stdout, max_stdout) in terminals {
+            if owner.order != basis.order || owner.sources.len() != basis.sources.len()
+                || !owner.sources.iter().zip(&basis.sources).all(|((a, an), (b, bn))| {
+                    a.result().source == b.result().source && a.result().text == b.result().text && an == bn
+                })
+            {
+                return Err(Error::Emitter("typed terminals belong to different authored source graphs".into()));
+            }
+            let site = basis.sources[0].0.result().root.descendants().find(|node| {
+                node.kind() == SyntaxKind::ComptimeExpr && wosy_syntax::byte_span(node) == owner.occurrence_span()
+            }).ok_or(Error::SiteNotFound)?;
+            if !seen.insert(site.text_range().start()) {
+                return Err(Error::Emitter("duplicate typed terminal for one occurrence".into()));
+            }
+            let initializer = root_receiver_and_initializer(&site).ok_or(Error::InvalidParse)?.initializer;
+            let value = owner.evaluator.output.parse_stdout(stdout, *max_stdout)
+                .map_err(|error| Error::Emitter(error.to_string()))?;
+            bound.push((site, initializer, value));
+        }
+        let embeddings: Vec<_> = bound.iter().map(|(site, expression, value)| {
+            EmbeddedComptimeExpression { site, expression, value }
         }).collect();
-        let prepared = prepare_scalar_project(declarations, self.order.clone(), ScalarPreparationInputs {
+        let declarations = basis.sources.iter().enumerate().map(|(index, (fresh, namespaces))| {
+            let declarations = if index == 0 {
+                derive_scalar_declarations_with_embeddings(fresh.result().canonical_cst(), &embeddings)
+            } else {
+                derive_scalar_declarations_from_cst(fresh.result().canonical_cst())
+            };
+            (declarations, namespaces.clone())
+        }).collect();
+        let prepared = prepare_scalar_project(declarations, basis.order.clone(), ScalarPreparationInputs {
             target_layout: ScalarTargetLayout::WASM32,
         }).map_err(|error| ClosedComptimeRejection::OrdinaryDiagnostics(error.into_ordered_diagnostics()))?;
         let checked = analyze_scalar_build(&prepared);
@@ -265,9 +301,18 @@ fn prepare(
     let modules = sources.into_iter().enumerate().map(|(index, (fresh, namespaces))| {
         let source = fresh.result().canonical_cst();
         let mut declarations = if index == 0 {
-            derive_scalar_declarations_with_embedding(source, Some(EmbeddedComptimeExpression {
-                site: &node, expression: &initializer, value: &value,
-            }))
+            let siblings: Vec<_> = if retain_occurrence {
+                parsed.root.descendants().filter_map(|candidate| {
+                    let other = ComptimeCst::from_node(&candidate)?;
+                    if candidate == node { return None; }
+                    let anchor = root_receiver_and_initializer(&candidate)?;
+                    Some((candidate, anchor.initializer, ScalarExpression::Block(derive_block(&other.block))))
+                }).collect()
+            } else { Vec::new() };
+            let mut embeddings = Vec::with_capacity(siblings.len() + 1);
+            embeddings.push(EmbeddedComptimeExpression { site: &node, expression: &initializer, value: &value });
+            embeddings.extend(siblings.iter().map(|(site, expression, value)| EmbeddedComptimeExpression { site, expression, value }));
+            derive_scalar_declarations_with_embeddings(source, &embeddings)
         } else {
             derive_scalar_declarations_from_cst(source)
         };

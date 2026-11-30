@@ -155,7 +155,7 @@ pub(super) fn try_selected_comptime(
                 state.prepare_selected_exports_ordinary_inputs(&owner, &store_path, &paths.output, budget, || false)?
             }
             SelectedComptimePreparation::Refused(_) =>
-                state.prepare_selected_single_typed_ordinary_inputs(target, profile, &store_path,
+                state.prepare_selected_typed_ordinary_inputs(target, profile, &store_path,
                     &paths.output, budget, &mut admitted)?,
         };
         Ok::<_, BoxError>(result.map(|result| (state, result)))

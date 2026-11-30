@@ -9,8 +9,8 @@ action, *args = sys.argv[1:]
 if action == "build":
     partition, output, pending, _runtime = map(Path, args)
     record = json.loads(pending.read_text())
-    assert record["comptime"]["site"] == "solve"
-    assert len(record["comptime"]["observed_evaluators"]) == 1
+    assert record["comptime"]["site"] in {"solve", "first"}
+    assert len(record["comptime"]["observed_evaluators"]) in {1, 2}
     assert any(record["comptime"]["observed_evaluators"][0]["terminal"])
     probe, = re.findall(r"^declare i32 @(wosy_extern__\w+)\(i32\)", partition.read_text(), re.M)
     entry = output / "observer.ll"
@@ -18,7 +18,10 @@ if action == "build":
 @observed = internal global i32 0
 declare i32 @main()
 define i32 @{probe}(i32 %value) {{
- store i32 %value, ptr @observed
+ %prior = load i32, ptr @observed
+ %shifted = mul i32 %prior, 100
+ %encoded = add i32 %shifted, %value
+ store i32 %encoded, ptr @observed
  ret i32 %value
 }}
 define i32 @observe_fixture() {{

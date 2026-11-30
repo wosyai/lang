@@ -801,7 +801,7 @@ impl SqliteSourceState {
     /// builder inputs. The real compiler result and all declared inputs are
     /// checked again on the current source before returning. Not an artifact
     /// cache or permission to select a different builder.
-    pub fn prepare_selected_single_typed_ordinary_inputs(
+    pub fn prepare_selected_typed_ordinary_inputs(
         &mut self, target: &str, profile: &str, private_parent: &Path, output: &Path, budget: SelectedPairToolBudget,
         admitted: &mut bool,
     ) -> Result<Option<SelectedPairOrdinaryInputs>> {
@@ -831,23 +831,44 @@ impl SqliteSourceState {
             entry.as_path().to_string_lossy().into_owned(), expected.content_revision.0.clone(),
         ), String::from_utf8(current)?, &context.comment_categories);
         if !parsed.result().is_valid() { return Ok(None); }
-        let mut sites = parsed.result().root.descendants().filter_map(|node| ComptimeCst::from_node(&node));
-        let Some(site) = sites.next() else { return Ok(None); };
-        if sites.next().is_some() { return Ok(None); }
-        let id = site.id.text().to_owned();
-        let Ok((selected_basis, inputs)) = prepare_wasip1_comptime_inputs(&self.project, Wasip1ComptimeInputSelection {
-            target, profile, id: &id, max_authored_source_bytes: usize::MAX, max_stdout_bytes: usize::MAX,
-            watch_limits: budget.watch_limits,
-        }) else { return Ok(None); };
-        if selected_basis.root != source.selection().root || inputs.source_root() != source.selection().root {
-            return Ok(None);
-        }
+        let sites: Vec<_> = parsed.result().root.descendants().filter_map(|node| ComptimeCst::from_node(&node))
+            .map(|site| site.id.text().to_owned()).collect();
+        if sites.is_empty() { return Ok(None); }
+        let unique: std::collections::BTreeSet<_> = sites.iter().collect();
+        if unique.len() != sites.len() { return Ok(None); }
 
+        let mut pairs = Vec::with_capacity(sites.len());
+        for id in &sites {
+            let Ok((selected_basis, inputs)) = prepare_wasip1_comptime_inputs(&self.project, Wasip1ComptimeInputSelection {
+                target, profile, id, max_authored_source_bytes: usize::MAX, max_stdout_bytes: usize::MAX,
+                watch_limits: budget.watch_limits,
+            }) else { return Ok(None); };
+            if selected_basis.root != source.selection().root || inputs.source_root() != source.selection().root {
+                return Ok(None);
+            }
+            pairs.push(inputs);
+        }
         *admitted = true;
-        let pair = inputs.provision(private_parent, budget.evaluator_ir_bytes)?.stage_tool_pair()?;
+        let pairs: Vec<_> = pairs.into_iter().map(|inputs| {
+            inputs.provision(private_parent, budget.evaluator_ir_bytes)?.stage_tool_pair()
+        }).collect::<std::io::Result<_>>()?;
         let started = Instant::now();
-        let Some(completed) = pair.execute_typed_build(self, &source, deadline.map(Instant::into_std), budget.evaluator_module_bytes)?
-            else { return Ok(None); };
+        let mut completed = Vec::with_capacity(pairs.len());
+        for pair in &pairs {
+            let Some(terminal) = pair.execute_typed_terminal(self, &source, deadline.map(Instant::into_std), budget.evaluator_module_bytes)?
+                else { return Ok(None); };
+            completed.push(terminal);
+        }
+        let observations_are_current = || -> Result<bool> {
+            use crate::source_preparation::ComptimeInputsFreshness;
+            for pair in &pairs {
+                if pair.provision().preparation().observe_current(deadline)? != ComptimeInputsFreshness::Unchanged {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        };
+        if !observations_are_current()? { return Ok(None); }
         let tool_elapsed = started.elapsed();
         let Ok(current) = self.capture_live(target, profile, deadline, usize::MAX, true)? else { return Ok(None); };
         if current.captured.selection() != source.selection() || current.captured.source.generation() != source.generation()
@@ -857,15 +878,42 @@ impl SqliteSourceState {
         let (_, artifact, config, _) = observed.configuration.artifact_profile(target, profile)?;
         let runtime = wosy_compiler::core_runtime(&config.backend, &config.output)?;
         let started = Instant::now();
+        let terminals: Vec<_> = pairs.iter().zip(&completed).map(|(pair, terminal)| {
+            let basis = pair.provision().preparation();
+            (basis.continuation(), terminal.stdout(), basis.max_stdout())
+        }).collect();
+        let compiled = wosy_compiler::PreparedWasip1ComptimeContinuation::resume_stdout_batch(
+            &terminals, config.exports.as_ref()).map_err(|error| format!("bound typed ordinary continuation: {error:?}"))?;
         let mut partition = Vec::new();
-        completed.ir.write_text(&mut partition)?;
+        compiled.write_text(&mut partition)?;
+        if !observations_are_current()? || !current.captured.is_current(self)? { return Ok(None); }
         let digest = blake3::hash(&partition).to_hex().to_string();
         let mut inputs = pending_builder_inputs(&observed.configuration, observed.configuration_identity,
             target, profile, artifact, config, observed.source, digest.clone(), output)?;
-        inputs.manifest.identity.compiler_identity = expected_artifact_compiler_identity(Some(&completed.observation));
-        inputs.manifest.comptime = Some(completed.observation);
+        let result_root = wosy_protocol::ComptimeResultRoot::identify(source.selection().root, target, profile,
+            completed.iter().map(|terminal| terminal.result))?;
+        let mut observations = completed.into_iter().map(|terminal| terminal.observation);
+        let mut observation = observations.next().expect("one or more distinct typed sites");
+        if observations.any(|other| {
+            if other.configuration_inputs != observation.configuration_inputs
+                || other.source_root != observation.source_root
+                || other.observed_evaluators.iter().any(|candidate| observation.observed_evaluators.iter().any(|item| item.key == candidate.key))
+            {
+                return true;
+            }
+            observation.additional_sites.push(wosy_project::ArtifactComptimeSiteObservation {
+                site: other.site, watches: other.watches,
+            });
+            observation.observed_evaluators.extend(other.observed_evaluators);
+            false
+        }) {
+            return Ok(None);
+        }
+        observation.result_root = result_root.identity().0;
+        inputs.manifest.identity.compiler_identity = expected_artifact_compiler_identity(Some(&observation));
+        inputs.manifest.comptime = Some(observation);
         let verified = crate::artifact_inputs::VerifiedCompilerPartition::issued(source.clone(), profile, digest, None);
-        Ok(Some(SelectedPairOrdinaryInputs { source, result_root: completed.result, inputs, partition, runtime,
+        Ok(Some(SelectedPairOrdinaryInputs { source, result_root, inputs, partition, runtime,
             compiler_partition_receipt: SelectedComptimePartitionReceipt { verified, reused: false, tool_elapsed, llvm_elapsed: started.elapsed() },
         }))
     }

@@ -36,9 +36,13 @@ impl StagedWasip1ToolPair {
 /// the same acknowledged generation for any subsequent publication.
 pub struct CompletedWasip1TypedBuild {
     pub source: crate::source_state::AcknowledgedSourceGeneration,
-    pub result: wosy_protocol::ComptimeResultRoot,
-    pub ir: wosy_compiler::LlvmPartition,
+    pub result: wosy_protocol::ComptimeResult,
+    execution: wosy_project::packages::OwnedLocalComptimeExecution,
     pub observation: wosy_project::ArtifactComptimeObservation,
+}
+
+impl CompletedWasip1TypedBuild {
+    pub fn stdout(&self) -> &[u8] { self.execution.pairs()[0].runner().stdout() }
 }
 
 impl StagedWasip1ToolPair {
@@ -46,7 +50,7 @@ impl StagedWasip1ToolPair {
     /// held ordinary compiler graph with the exact typed record. Currently
     /// uses the same local tool permissions as other selected continuations.
     /// An opaque configured builder/runner never qualifies for a cache hit.
-    pub fn execute_typed_build(
+    pub fn execute_typed_terminal(
         &self, client: &crate::source_state::SqliteSourceState,
         source: &crate::source_state::AcknowledgedSourceGeneration,
         deadline: Option<std::time::Instant>, module_bytes: u64,
@@ -103,7 +107,7 @@ impl StagedWasip1ToolPair {
             return Err("typed comptime tool pair has no exact completed terminal".into());
         };
         let stdout = evaluated.runner().stdout();
-        let partition = preparation.resume_bound_stdout(stdout)?;
+        preparation.continuation().evaluator().output().parse_stdout(stdout, preparation.max_stdout())?;
         let mut shape = blake3::Hasher::new();
         preparation.continuation().evaluator().output().write_resolved_shape(&mut shape)?;
         fn hash(domain: &str, value: &impl serde::Serialize) -> Result<NodeId, serde_json::Error> {
@@ -155,7 +159,7 @@ impl StagedWasip1ToolPair {
                 terminal: terminal.0, typed_scalar: None,
             }],
         };
-        Ok(Some(CompletedWasip1TypedBuild { source: source.clone(), result, ir: partition, observation }))
+        Ok(Some(CompletedWasip1TypedBuild { source: source.clone(), result: typed, execution: executed, observation }))
     }
 }
 
