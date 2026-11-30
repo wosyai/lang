@@ -319,3 +319,123 @@ exit = 1
 stdout = "expected/empty"
 stderr = "expected/empty"
 exact = true
+
+[[assert]]
+source = "project/src/independent_nested_absence.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/independent_nested_absence.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/overlap_after_borrow.w"
+command = ["wosy", "build", "host"]
+exit = 1
+stderr_contains = ["B0003", "origin of conflicting place or loan", "src/main.w"]
+
+[[assert]]
+source = "project/src/overlap_after_borrow.w"
+command = ["wosy", "build", "wasi"]
+exit = 1
+stderr_contains = ["B0003", "origin of conflicting place or loan", "src/main.w"]
+
+[[assert]]
+source = "project/src/disjoint_after_borrow.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/disjoint_after_borrow.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/live_release.w"
+command = ["wosy", "build", "host"]
+exit = 1
+stderr_contains = ["B0003", "origin of conflicting place or loan", "src/main.w"]
+
+[[assert]]
+source = "project/src/live_release.w"
+command = ["wosy", "build", "wasi"]
+exit = 1
+stderr_contains = ["B0003", "origin of conflicting place or loan", "src/main.w"]
+
+[[assert]]
+source = "project/src/repeated_release.w"
+command = ["wosy", "build", "host"]
+exit = 1
+stderr_contains = ["B0003", "missing checked-reference origin", "src/main.w"]
+
+[[assert]]
+source = "project/src/repeated_release.w"
+command = ["wosy", "build", "wasi"]
+exit = 1
+stderr_contains = ["B0003", "missing checked-reference origin", "src/main.w"]
+
+[[assert]]
+source = "project/src/release_after_last_use.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/release_after_last_use.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/index_after_release.w"
+command = ["wosy", "build", "host"]
+exit = 1
+stderr_contains = ["B0003", "read or move of unavailable place", "src/main.w"]
+
+[[assert]]
+source = "project/src/index_after_release.w"
+command = ["wosy", "build", "wasi"]
+exit = 1
+stderr_contains = ["B0003", "read or move of unavailable place", "src/main.w"]
