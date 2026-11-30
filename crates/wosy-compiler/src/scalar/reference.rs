@@ -16673,11 +16673,11 @@ impl ProjectCallSiteResults {
             }).collect();
             for (declaration, uses) in &structure.module_array_uses {
                 for &(place, role) in uses {
-                    if role == ModuleStorageRole::Address && extent_places.contains(&place) {
+                    let indexed = matches!(role, ModuleStorageRole::Project | ModuleStorageRole::Replace)
+                        && indexed_bases.contains(&place);
+                    if indexed || (role == ModuleStorageRole::Address && extent_places.contains(&place)) {
                         observed.insert(declaration.clone());
-                    } else if role != ModuleStorageRole::Project
-                        && !(role == ModuleStorageRole::Replace && indexed_bases.contains(&place))
-                    {
+                    } else if role != ModuleStorageRole::Project {
                         exposed.insert(declaration.clone());
                     }
                 }
