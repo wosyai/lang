@@ -5829,6 +5829,15 @@ u64(u64,u64) observe = fn(count,selector) {
         "*!u64 again = moved; *again = 37; u64 seen = *again");
     let exclusive_disjoint_reborrow = exclusive_disjoint_join.replace("*moved = 37; u64 seen = *moved",
         "*u64 view = &*moved; u64 prior = *view; *moved = 37; u64 seen = *moved + prior");
+    let exclusive_independent_join = exclusive_disjoint_join
+        .replace("_choose(&!original[0],count,selector);",
+            "_choose(&!original[0],count,0); *!u64 other = _choose(&!original[1],count,0);")
+        .replace("else { &!original[1] };", "else { other };");
+    let exclusive_independent_nested = exclusive_independent_join.replace("else { other };",
+        "else { if (selector == 1) { other } else { result } };");
+    let exclusive_independent_nullable = nullable_inline_checked_table(&exclusive_independent_join)
+        .replace("*moved = 37; u64 seen = *moved",
+            "u64 seen = if (moved == null) { 0 } else { *moved = 37; *moved }");
     let exclusive_field_join = exclusive_index_joined
         .replace("struct Leaf", "struct Slots { u64[2] data; u64 sentinel; }\nstruct Leaf")
         .replace("u64[2] original = [71,83];", "Slots original = { .data = [71,83]; .sentinel = 0; };")
@@ -5859,6 +5868,9 @@ u64(u64,u64) observe = fn(count,selector) {
             ("-exclusive-disjoint-discard", &exclusive_disjoint_discard),
             ("-exclusive-disjoint-move", &exclusive_disjoint_move),
             ("-exclusive-disjoint-reborrow", &exclusive_disjoint_reborrow),
+            ("-exclusive-independent-join", &exclusive_independent_join),
+            ("-exclusive-independent-nested", &exclusive_independent_nested),
+            ("-exclusive-independent-nullable", &exclusive_independent_nullable),
             ("-exclusive-join-relay", &exclusive_join_relay),
             ("-relays-multi-exclusive-null", &exclusive_multiple)] {
             let prepared = prepare(text).unwrap_or_else(|failure| panic!("{target_layout:?}/{suffix}: {:?}", failure.diagnostics));
@@ -5889,6 +5901,9 @@ u64(u64,u64) observe = fn(count,selector) {
             assert!(observed.contains("checked_projected_present") && !observed.contains("checked_return_owner_"));
             if suffix.starts_with("-exclusive-disjoint") {
                 assert_eq!(observed.matches("call void @__wosy_core_free").count(), 1, "{observed}");
+            }
+            if suffix.starts_with("-exclusive-independent") {
+                assert_eq!(observed.matches("call void @__wosy_core_free").count(), 2, "{observed}");
             }
             if let Some(dir) = std::env::var_os("WOSY_DEV4_CHECKED_PROJECTED_RETURN_DIR") {
                 let layout = if target_layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };

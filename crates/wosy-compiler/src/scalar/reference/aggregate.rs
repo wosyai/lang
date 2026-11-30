@@ -7723,12 +7723,12 @@ pub(super) struct ExclusiveCheckedJoin {
 }
 
 fn exclusive_join_branch(
-    caller: &Body<'_>, exit: &ReferenceFlowPoint, terminal: CfgPointId, call: CfgPointId,
+    caller: &Body<'_>, exit: &ReferenceFlowPoint, terminal: CfgPointId,
 ) -> Option<(CfgPointId, usize)> {
     if !matches!(exit.kind, CfgPointKind::ScopeExit) { return None; }
     let [join] = exit.successors.as_slice() else { return None; };
     let proof = caller.facts?.exclusive_join_moves.get(join)?;
-    if proof.call != call || !matches!(caller.cfg.points.get(join.0)?.kind, CfgPointKind::Join) { return None; }
+    if !matches!(caller.cfg.points.get(join.0)?.kind, CfgPointKind::Join) { return None; }
     Some((*join, proof.terminals.iter().position(|&point| point == terminal)?))
 }
 
@@ -7745,7 +7745,7 @@ fn validate_checked_receiver_uses<'a, 'b>(
     let mut moved_holders = HashSet::new();
     let mut alias_binds = HashSet::new();
     let mut joined_moves = BTreeMap::<CfgPointId, [bool; 2]>::new();
-    let mut joined_locals = BTreeSet::new();
+    let mut joined_alternatives = BTreeSet::new();
     let mut shared_descendants = BTreeSet::new();
     let mut reached_forwarded_join = false;
     let is_exclusive_holder = |actual: &ReferenceBindingId, moved: &HashSet<&ReferenceBindingId>|
@@ -7761,14 +7761,21 @@ fn validate_checked_receiver_uses<'a, 'b>(
             let proof = caller.facts?.exclusive_join_moves.get(&point.id)?;
             // A direct caller loan contributes an address, with no ownership
             // receipt. Keep the call's backing obligation with its owner.
-            for (moved, local) in moves.into_iter().zip(proof.local) {
+            for ((moved, local), terminal) in moves.into_iter().zip(proof.local).zip(proof.terminals) {
                 if let Some(local) = local {
                     if moved || !actual_origins.contains(&local) { return None; }
-                    joined_locals.insert(local);
-                } else if !moved { return None; }
+                    joined_alternatives.insert(local);
+                } else if !moved {
+                    // The other branch moves a different, independently
+                    // checked result. That call is responsible for its own
+                    // backing obligation.
+                    let other = caller.cfg.points.get(terminal.0)?.possible_origins.as_ref()?;
+                    if !other.is_disjoint(origins) || !other.is_subset(actual_origins) { return None; }
+                    joined_alternatives.extend(other.iter().copied());
+                }
             }
             if !originals.is_subset(actual_origins)
-                || !actual_origins.iter().all(|id| originals.contains(id) || joined_locals.contains(id))
+                || !actual_origins.iter().all(|id| originals.contains(id) || joined_alternatives.contains(id))
             { return None; }
             if forwarded_join.is_some_and(|(join, _, _)| join == point.id) {
                 if actual_origins != originals { return None; }
@@ -7778,7 +7785,7 @@ fn validate_checked_receiver_uses<'a, 'b>(
             let [destination] = point.successors.as_slice() else { return None; };
             let destination = caller.cfg.points.get(destination.0)?;
             if destination.scope != point.scope { return None; }
-            if let Some((join, branch)) = exclusive_join_branch(caller, destination, point.id, call) {
+            if let Some((join, branch)) = exclusive_join_branch(caller, destination, point.id) {
                 joined_moves.entry(join).or_default()[branch] = true;
                 continue;
             }
@@ -7792,7 +7799,7 @@ fn validate_checked_receiver_uses<'a, 'b>(
             continue;
         }
         if !matches!(point.kind, CfgPointKind::ReborrowThrough { .. })
-            && !actual_origins.iter().all(|id| origins.contains(id) || joined_locals.contains(id) || shared_descendants.contains(id))
+            && !actual_origins.iter().all(|id| origins.contains(id) || joined_alternatives.contains(id) || shared_descendants.contains(id))
         {
             return None;
         }
@@ -7823,7 +7830,7 @@ fn validate_checked_receiver_uses<'a, 'b>(
                 if child_loan.mode != ScalarReferenceMutability::Shared || parent.mode != ScalarReferenceMutability::Mutable
                     || child_loan.origin_place.binding != parent.origin_place.binding
                     || !parents.iter().any(|id| {
-                        if !originals.contains(id) && !joined_locals.contains(id) { return false; }
+                        if !originals.contains(id) && !joined_alternatives.contains(id) { return false; }
                         let Some(parent_fact) = caller.cfg.facts.get(id.0) else { return false; };
                         let parent_matches = matches!(parent_fact,
                             ReferenceOrigin::Fresh { loan, .. } | ReferenceOrigin::BorrowedFrom { loan, .. } if loan == parent);
@@ -7891,7 +7898,7 @@ fn validate_checked_receiver_uses<'a, 'b>(
             if !is_exclusive_holder(actual, &moved_holders) || place.binding != *actual || owner != actual
                 || !place.projections.is_empty() || next.scope != point.scope
                 || !matches!(ty, ScalarType::CheckedReference { inner, mutability: ScalarReferenceMutability::Mutable } if ordinary_value(inner))
-                || !actual_origins.iter().all(|id| originals.contains(id) || joined_locals.contains(id))
+                || !actual_origins.iter().all(|id| originals.contains(id) || joined_alternatives.contains(id))
             { return None; }
             let [destination] = next.successors.as_slice() else { return None; };
             Some(caller.cfg.points.get(destination.0)?)
@@ -7913,7 +7920,7 @@ fn validate_checked_receiver_uses<'a, 'b>(
         }
         if let Some(exit) = move_destination {
             if exit.scope != point.scope || !originals.is_subset(actual_origins) { return None; }
-            let (join, branch) = exclusive_join_branch(caller, exit, point.id, call)?;
+            let (join, branch) = exclusive_join_branch(caller, exit, point.id)?;
             joined_moves.entry(join).or_default()[branch] = true;
             continue;
         }

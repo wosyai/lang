@@ -1625,8 +1625,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
         let span = self.cfg.points[join.0].source_span.range;
         let mut local = [None, None];
         for (index, terminal) in terminals.into_iter().enumerate() {
-            if calls[index] == Some(call) { continue; }
-            if calls[index].is_some() { return; }
+            if calls[index].is_some() { continue; }
             let point = &self.cfg.points[terminal.0];
             let CfgPointKind::Borrow { loan, .. } = &point.kind else { return; };
             let owner = &loan.origin_place.binding;
@@ -7913,7 +7912,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                     if aggregate::ordinary_value(inner) && **inner == output_types[position])
                             {
                                 if let Some(&origin) = self.projected_result_exclusive_holders.as_ref().and_then(|rows| rows.get(binding)) {
-                                    self.proof_points.projected_result_scalar_writes.insert(self.cursor.expect("typed result scalar store"), origin.call);
+                                    self.proof_points.projected_result_scalar_writes.insert(self.cursor.expect("typed result scalar store"), origin);
                                 }
                             }
                         }
@@ -10701,9 +10700,9 @@ fn write_projected_reference(
 fn exact_projected_exclusive_write_holder<'a>(
     point: &ReferenceFlowPoint, original: &'a [ReferenceFlowPoint], facts: &[ReferenceOrigin],
     state: &ReferenceEdgeState, families: &[(CfgPointId, std::sync::Arc<[ReferenceOrigin]>)],
-    named: Option<CfgPointId>, contracts: &HashMap<CfgPointId, CallOriginTransfer<'_>>,
+    source: Option<ProjectedResultSource>, contracts: &HashMap<CfgPointId, CallOriginTransfer<'_>>,
 ) -> Option<&'a ReferenceBindingId> {
-    if families.is_empty() && named.is_none() { return None; }
+    if families.is_empty() && source.is_none() { return None; }
     let CfgPointKind::AssignThrough { pointer_point, place: ScalarPlace::Dereference { .. }, .. } = &point.kind else {
         return None;
     };
@@ -10712,8 +10711,22 @@ fn exact_projected_exclusive_write_holder<'a>(
     if read.successors.as_slice() != [point.id] || read.scope != point.scope { return None; }
     let origins = state.point_values.get(*pointer_point)?;
     if origins.is_empty() || state.bindings.get(binding) != Some(origins) { return None; }
+    // The evaluated value already carries the actual call results or the
+    // reaching branch's checked address. A lexical move preserves that value.
+    if let Some(source) = source.filter(|source|
+        matches!(contracts.get(&source.call), Some(CallOriginTransfer::Explicit(_)))
+            || families.binary_search_by_key(&source.call, |&(point, _)| point).is_ok())
+    {
+        if origins.is_subset(state.point_values.get(source.value)?)
+            && origins.iter().all(|id| matches!(facts.get(id.0),
+                Some(ReferenceOrigin::Null { .. })
+                | Some(ReferenceOrigin::Fresh { loan: ReferenceLoanId { mode: ScalarReferenceMutability::Mutable, .. }, .. })
+                | Some(ReferenceOrigin::BorrowedFrom { loan: ReferenceLoanId { mode: ScalarReferenceMutability::Mutable, .. }, .. })))
+        {
+            return Some(binding);
+        }
+    }
     let mut selected = None;
-    let mut borrowed = BTreeSet::new();
     for &id in origins {
         let loan = match facts.get(id.0)? {
             ReferenceOrigin::Null { .. } => continue,
@@ -10723,35 +10736,15 @@ fn exact_projected_exclusive_write_holder<'a>(
         };
         match loan.origin_place.binding.kind {
             ReferenceBindingKind::CallOutput { point, output: 0 }
-                if loan.parent.is_none() && (named.is_none() || named == Some(point)) =>
+                if loan.parent.is_none() =>
             {
                 if selected.replace(point).is_some_and(|prior| prior != point) { return None; }
             }
-            _ => { borrowed.insert(id); }
+            _ => return None,
         }
     }
     let call = selected?;
-    if borrowed.is_empty() {
-        return (families.binary_search_by_key(&call, |&(point, _)| point).is_ok()
-            || (named == Some(call) && matches!(contracts.get(&call), Some(CallOriginTransfer::Explicit(_)))))
-            .then_some(binding);
-    }
-    // A mixed returned mutable address carries an exact original from this
-    // invocation or one of its own actual loan arguments. Do not exempt a
-    // holder whose origin was supplied by another call, an unproved
-    // contract, or a reborrow created after the call.
-    if named != Some(call) { return None; }
-    let CallOriginTransfer::Explicit(contract) = contracts.get(&call)? else { return None; };
-    let CfgPointKind::Call { argument_points, output: 0, .. } = &original.get(call.0)?.kind else { return None; };
-    for alternative in contract.iter() {
-        let ReferenceOrigin::BorrowedFrom { parameter, loan } = alternative else { continue; };
-        if loan.mode != ScalarReferenceMutability::Mutable || loan.parent.is_some()
-            || !loan.origin_place.projections.is_empty()
-        { return None; }
-        let actual = state.point_values.get(*argument_points.get(*parameter)?)?;
-        borrowed.retain(|id| !actual.contains(id));
-    }
-    borrowed.is_empty().then_some(binding)
+    families.binary_search_by_key(&call, |&(point, _)| point).is_ok().then_some(binding)
 }
 
 fn assignment_pointer_candidates(
@@ -11304,7 +11297,7 @@ struct ReferenceTransferCfg<'a> {
     checked_shared_copy_installs: &'a [CfgPointId],
     resolved_checked_call_outputs: &'a [CfgPointId],
     inline_checked_origins: &'a [(CfgPointId, std::sync::Arc<[ReferenceOrigin]>)],
-    projected_result_scalar_writes: Option<&'a BTreeMap<CfgPointId, CfgPointId>>,
+    projected_result_scalar_writes: Option<&'a BTreeMap<CfgPointId, ProjectedResultSource>>,
     projected_result_shared_reborrows: Option<&'a BTreeMap<CfgPointId, ProjectedResultSource>>,
     checked_pointee_reads: &'a [CfgPointId],
     joined_reborrow_descendants: &'a [CfgPointId],
@@ -13043,23 +13036,10 @@ fn transfer_reference_facts(
     for parent in cfg.named_reborrow_parents {
         last_use[parent.pointer.0] = last_use[parent.pointer.0].max(parent.borrow.0);
     }
-    // These typed scalar stores authenticate a mixed mutable result against
-    // the actual evaluated loan argument. Keep just that input value until
-    // its last proof use, not every argument or every return operand.
+    // Keep the evaluated address until the last write that checks its origin.
     if let Some(stores) = cfg.projected_result_scalar_writes {
-        for (&store, &call) in stores {
-            let Some(CallOriginTransfer::Explicit(contract)) = contracts.get(&call) else { continue; };
-            let Some(CfgPointKind::Call { argument_points, output: 0, .. }) =
-                original_points.get(call.0).map(|point| &point.kind)
-            else { continue; };
-            for alternative in contract.iter() {
-                let ReferenceOrigin::BorrowedFrom { parameter, loan } = alternative else { continue; };
-                if loan.mode == ScalarReferenceMutability::Mutable {
-                    if let Some(argument) = argument_points.get(*parameter) {
-                        last_use[argument.0] = last_use[argument.0].max(store.0);
-                    }
-                }
-            }
+        for (&store, source) in stores {
+            last_use[source.value.0] = last_use[source.value.0].max(store.0);
         }
     }
     let indexed_holder = |binding: &ReferenceBindingId| {
