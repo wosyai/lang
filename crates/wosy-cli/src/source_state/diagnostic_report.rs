@@ -802,15 +802,22 @@ impl SqliteSourceState {
     /// checked again on the current source before returning. Not an artifact
     /// cache or permission to select a different builder.
     pub fn prepare_selected_typed_ordinary_inputs(
-        &mut self, target: &str, profile: &str, private_parent: &Path, output: &Path, budget: SelectedPairToolBudget,
+        &mut self, expected: &AcknowledgedSourceGeneration, target: &str, profile: &str, private_parent: &Path, output: &Path, budget: SelectedPairToolBudget,
         admitted: &mut bool,
     ) -> Result<Option<SelectedPairOrdinaryInputs>> {
         use crate::source_preparation::{prepare_wasip1_comptime_inputs, Wasip1ComptimeInputSelection};
         use wosy_project::{ProjectConfiguration, ContentRevision};
         use wosy_syntax::ComptimeCst;
         let deadline = budget.timeout.map(|value| diagnostic_deadline(value)).transpose()?;
-        let Ok(initial) = self.capture_live(target, profile, deadline, usize::MAX, true)? else { return Ok(None); };
+        let Ok(initial) = self.capture_live(target, profile, deadline, usize::MAX, true)? else {
+            *admitted = true;
+            return Err("acknowledged typed build source changed before preparation".into());
+        };
         let source = initial.captured.source;
+        if source.selection() != expected.selection() || source.generation() != expected.generation() {
+            *admitted = true;
+            return Err("selected typed build was superseded before evaluator preparation".into());
+        }
         let Some(observed) = initial.builder else { return Ok(None); };
         let (selected, _, selected_profile, _) = observed.configuration.artifact_profile(target, profile)?;
         if selected_profile.backend != "llvm" || selected_profile.output != "wasm-wasip1" {

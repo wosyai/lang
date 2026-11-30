@@ -179,3 +179,116 @@ observation.probe(fb.value);
     assert_eq!(fs::read_to_string(root.0.join("evaluator-builds")).unwrap(), "build\nbuild\nbuild\nbuild\n");
     assert!(String::from_utf8_lossy(&cli(&root.0, "run", true).stderr).contains("comptime inputs are stale"));
 }
+
+#[test]
+#[ignore = "uses real local CLI processes and existing external WASI tools"]
+fn ordinary_frontdoor_preserves_contending_and_cancelled_typed_generations() {
+    use std::{process::Stdio, thread, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
+    struct Scratch(PathBuf);
+    impl Drop for Scratch { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let root = Scratch(std::env::temp_dir().join(format!("wosy-typed-queue-{}-{now}", std::process::id())));
+    fs::create_dir(&root.0).unwrap();
+    fs::create_dir(root.0.join("src")).unwrap();
+    let manifest = MANIFEST.replace(r#"["python3", "evaluator.py", "run"]"#,
+        r#"["python3", "held_runner.py"]"#);
+    fs::write(root.0.join("wosy.toml"), manifest).unwrap();
+    fs::write(root.0.join("evaluator.py"), include_str!("fixtures/ordinary_wasip1_pair.py")).unwrap();
+    fs::write(root.0.join("final.py"), include_str!("fixtures/ordinary_typed_final.py")).unwrap();
+    fs::write(root.0.join("audit-compiler-reuse"), "count").unwrap();
+    fs::write(root.0.join("held_runner.py"), r#"
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+if os.environ.get("WOSY_QUEUE_FIXTURE_LEADER") == "1":
+    Path("leader-in-evaluator").write_text("ready")
+    deadline = time.monotonic() + 15
+    while not Path("release-leader").exists():
+        if time.monotonic() >= deadline:
+            sys.exit(70)
+        time.sleep(.005)
+record = json.loads(Path(sys.argv[1]).read_text())
+sys.exit(subprocess.run(["wasmtime", "run", "-C", "cache=n", record["executable"]]).returncode)
+"#).unwrap();
+    let src = root.0.join("src/main.w");
+    let pointer = root.0.join(".wosy/artifacts/app/dev/main/incremental/artifact-manifest.json");
+    fs::write(&src, fixture_source(72, 7)).unwrap();
+    fs::create_dir(root.0.join(".wosy")).unwrap();
+    let coordinator = fs::File::open(root.0.join(".wosy")).unwrap();
+    coordinator.lock().unwrap();
+    let busy = cli(&root.0, "build", true);
+    assert!(!busy.status.success());
+    assert!(String::from_utf8_lossy(&busy.stderr).contains("source store is busy; retry Build"), "{busy:?}");
+    assert!(!pointer.exists());
+    assert!(!root.0.join("evaluator-builds").exists());
+    drop(coordinator);
+
+    let build = |leader: bool| {
+        Command::new(env!("CARGO_BIN_EXE_wosy")).args(["build", "app", "--profile", "dev"])
+            .current_dir(&root.0).env("WOSY_INCREMENTAL", "1")
+            .env("WOSY_QUEUE_FIXTURE_LEADER", if leader { "1" } else { "0" })
+            .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
+    };
+    let wait_for_leader = || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !root.0.join("leader-in-evaluator").exists() {
+            assert!(Instant::now() < deadline, "leader did not enter evaluator");
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let run_case = |edit: bool| {
+        fs::write(&src, fixture_source(72, 7)).unwrap();
+        let leader = build(true);
+        wait_for_leader();
+        if edit { fs::write(&src, fixture_source(96, 13)).unwrap(); }
+        let mut follower = build(false);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while follower.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "contender could not finish while previous evaluator was held");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let b = follower.wait_with_output().unwrap();
+        assert!(b.status.success(), "{b:?}");
+        let successor = fs::read(&pointer).unwrap();
+        fs::write(root.0.join("release-leader"), "go").unwrap();
+        let a = leader.wait_with_output().unwrap();
+        assert_eq!(a.status.success(), !edit, "{a:?}");
+        let latest = fs::read(&pointer).unwrap();
+        if edit {
+            assert_eq!(latest, successor, "superseded evaluator replaced the current generation");
+        } else {
+            let observed = |bytes: &[u8]| serde_json::from_slice::<wosy_project::ArtifactManifest>(bytes)
+                .unwrap().comptime.unwrap().result_root;
+            assert_eq!(observed(&latest), observed(&successor), "same source/terminal root diverged under contention");
+        }
+        let ran = cli(&root.0, "run", true);
+        assert!(ran.status.success(), "{ran:?}");
+        assert_eq!(String::from_utf8(ran.stdout).unwrap().trim(), if edit { "13" } else { "7" });
+        fs::remove_file(root.0.join("leader-in-evaluator")).unwrap();
+        fs::remove_file(root.0.join("release-leader")).unwrap();
+    };
+    run_case(false);
+    run_case(true);
+    // A killed request cannot update the published pointer. The explicit
+    // fixture release lets its external child exit without a leaked wait.
+    let published_before_interrupt = fs::read(&pointer).unwrap();
+    fs::write(&src, fixture_source(72, 11)).unwrap();
+    let mut interrupted = build(true);
+    wait_for_leader();
+    interrupted.kill().unwrap();
+    fs::write(root.0.join("release-leader"), "go").unwrap();
+    assert!(!interrupted.wait_with_output().unwrap().status.success());
+    assert_eq!(fs::read(&pointer).unwrap(), published_before_interrupt);
+    assert!(!cli(&root.0, "run", true).status.success());
+    fs::write(&src, fixture_source(96, 17)).unwrap();
+    let resumed = build(false).wait_with_output().unwrap();
+    assert!(resumed.status.success(), "{resumed:?}");
+    let selected = cli(&root.0, "run", true);
+    assert!(selected.status.success(), "{selected:?}");
+    assert_eq!(selected.stdout, b"17\n");
+    assert_eq!(fs::read_to_string(root.0.join("evaluator-builds")).unwrap(), "build\n".repeat(6));
+    assert!(!cli(&root.0, "run", false).status.success());
+}

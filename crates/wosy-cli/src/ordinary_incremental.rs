@@ -100,27 +100,41 @@ pub(super) fn try_selected_comptime(
     root: &Path, target: &str, profile: &str, paths: &BuilderInputPaths,
     config_identity: &str, artifact_identity_name: &str,
 ) -> Result<bool, String> {
-    use wosy_cli::source_state::SelectedPairToolBudget;
+    use wosy_cli::source_state::{SelectedPairOrdinaryInputs, SelectedPairToolBudget};
     use wosy_daemon::{SelectedComptimePreparation, SourceStorageWorker};
     type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
     if wosy_project::SelectedComptimeTools::load(root, target, profile)?.is_none() {
         return Ok(false);
     }
+    enum Preparation {
+        Finished(SqliteSourceState, SelectedPairOrdinaryInputs),
+        Typed(SqliteSourceState, wosy_cli::source_state::AcknowledgedSourceGeneration),
+    }
+    // Another selected route may run unsandboxed configured tools while
+    // owning the source store. Never wait synchronously for that owner:
+    // one of its tools could itself be this request. Contention must also
+    // not silently switch a selected Build to the legacy compiler.
+    let custody = SourceStoreCustody::try_acquire(root).map_err(|error| error.to_string())?
+        .ok_or("selected comptime source store is busy; retry Build")?;
     let opened = (|| -> Result<_, BoxError> {
-        let Some(custody) = SourceStoreCustody::try_acquire(root)? else { return Ok(None); };
         let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
         let store_path = custody.store_path();
         let store = runtime.block_on(async { custody.open_store() }).map(Arc::new)?;
-        Ok(Some((custody, runtime, store_path, store)))
+        Ok((custody, runtime, store_path, store))
     })();
     let (custody, runtime, store_path, store) = match opened {
-        Ok(Some(opened)) => opened,
-        Ok(None) => return Ok(false),
+        Ok(opened) => opened,
         Err(error) => {
             eprintln!("incremental comptime preparation unavailable; trying ordinary Build: {error}");
             return Ok(false);
         }
+    };
+    let budget = || SelectedPairToolBudget {
+        watch_limits: wosy_project::packages::ComptimeWatchLimits {
+            entries: usize::MAX, files: usize::MAX, content_bytes: u64::MAX,
+        },
+        evaluator_ir_bytes: usize::MAX, evaluator_module_bytes: u64::MAX, timeout: None,
     };
     let mut admitted = false;
     let attempt = runtime.block_on(async {
@@ -135,30 +149,29 @@ pub(super) fn try_selected_comptime(
             expanded_record_bytes: usize::MAX, cst_occurrences: usize::MAX, cst_depth: usize::MAX,
             authored_bytes: usize::MAX,
         };
-        let budget = SelectedPairToolBudget {
-            watch_limits: wosy_project::packages::ComptimeWatchLimits {
-                entries: usize::MAX, files: usize::MAX, content_bytes: u64::MAX,
-            },
-            evaluator_ir_bytes: usize::MAX, evaluator_module_bytes: u64::MAX, timeout: None,
-        };
         let result = match session.prepare_selected_wasip1_comptime(profile.to_owned(), limits, usize::MAX).await? {
             SelectedComptimePreparation::Pair(owner) => {
                 admitted = true;
-                state.prepare_selected_pair_ordinary_inputs(&owner, &store_path, &paths.output, budget, || false)?
+                state.prepare_selected_pair_ordinary_inputs(&owner, &store_path, &paths.output, budget(), || false)?
             }
             SelectedComptimePreparation::Ordered(owner) => {
                 admitted = true;
-                state.prepare_selected_ordered_ordinary_inputs(&owner, &store_path, &paths.output, budget, || false)?
+                state.prepare_selected_ordered_ordinary_inputs(&owner, &store_path, &paths.output, budget(), || false)?
             }
             SelectedComptimePreparation::Exports(owner) => {
                 admitted = true;
-                state.prepare_selected_exports_ordinary_inputs(&owner, &store_path, &paths.output, budget, || false)?
+                state.prepare_selected_exports_ordinary_inputs(&owner, &store_path, &paths.output, budget(), || false)?
             }
-            SelectedComptimePreparation::Refused(_) =>
-                state.prepare_selected_typed_ordinary_inputs(target, profile, &store_path,
-                    &paths.output, budget, &mut admitted)?,
+            // The independently typed fallback owns an acknowledged
+            // client selection, not the embedded source-store worker.
+            // Release worker and project source-store custody before any
+            // open external tool is executed in that fallback.
+            SelectedComptimePreparation::Refused(_) => {
+                let Some(exact) = state.capture_acknowledged_source(target)? else { return Ok(None); };
+                return Ok(Some(Preparation::Typed(state, exact)));
+            }
         };
-        Ok::<_, BoxError>(result.map(|result| (state, result)))
+        Ok::<_, BoxError>(result.map(|result| Preparation::Finished(state, result)))
     });
     let close = match Arc::into_inner(store) {
         Some(store) => runtime.block_on(store.close()).map_err(|error| error.to_string()),
@@ -174,6 +187,18 @@ pub(super) fn try_selected_comptime(
             return Ok(false);
         }
     }
+    let attempt = match attempt {
+        Ok(Some(Preparation::Typed(mut state, exact))) => {
+            match state.prepare_selected_typed_ordinary_inputs(&exact, target, profile, &store_path,
+                &paths.output, budget(), &mut admitted) {
+                Ok(result) => Ok(result.map(|result| (state, result))),
+                Err(error) => Err(error),
+            }
+        }
+        Ok(Some(Preparation::Finished(state, inputs))) => Ok(Some((state, inputs))),
+        Ok(None) => Ok(None),
+        Err(error) => Err(error),
+    };
     let (state, result) = match attempt {
         Ok(Some(result)) => result,
         // A decision to enter the tool-bearing route is one-way. A
