@@ -870,7 +870,7 @@ pub(super) fn replace_indexed_root<'ctx>(
     { return Err("indexed root replacement lost its exclusive root transition".into()); }
     let next = take_generated(state, &mut frame, &replacement.source, &replacement.element)?;
     let old = take_generated(state, &mut frame, &replacement.owner, &replacement.element)?;
-    let children = frame.children.remove(&replacement.owner).ok_or("indexed root replacement lost its previous children")?;
+    let children = frame.children.remove(&replacement.owner).unwrap_or_default();
     if replacement.retired.iter().any(|(key, presence)| *presence != IndexedChildPresence::Released
         && !children.contains_key(key))
     { return Err("indexed root replacement lost a live child".into()); }

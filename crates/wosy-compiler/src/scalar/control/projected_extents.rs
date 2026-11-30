@@ -2741,7 +2741,12 @@ impl<'a> ProjectedExtents<'a> {
                 }
                 T::FieldFromLiteral { source, transfer, .. }
                 | T::FieldReplacement { source, transfer, source_field: None, .. } => (*source, *transfer),
-                T::RootReplacement { receipt, .. } => (&receipt.source, receipt.transfer),
+                T::RootReplacement { receipt, .. } => {
+                    if plain_types.insert(&receipt.destination, &receipt.element).is_some_and(|prior| prior != &receipt.element) {
+                        return None;
+                    }
+                    (&receipt.source, receipt.transfer)
+                }
                 T::FieldReplacement { source, transfer, field, source_field: Some(source_field), .. } => {
                     let K::Move { owner, place, ty: ScalarType::RuntimeArray { element, .. }, .. } =
                         &self.cfg.points.get(transfer.0)?.kind else { return None; };
@@ -3252,14 +3257,18 @@ impl<'a> ProjectedExtents<'a> {
                             || live.indexed_loans.iter().any(|issue|
                                 root_of(&live.aliases, &indexed_loans.borrows[&indexed_loans.issuances[issue]].owner) == owner)
                         { return None; }
-                        let mut prior = drain(owner, &mut live.children, &mut live.nested, &mut live.nested_owners)?.into_iter();
-                        let (_, old_children) = prior.next()?;
-                        if prior.any(|(_, rows)| rows.values().any(|items|
-                            items.values().any(|presence| *presence != IndexedChildPresence::Live)))
-                        { return None; }
                         let mut retired = BTreeMap::new();
-                        for (field, rows) in old_children {
-                            for (row, presence) in rows { retired.insert((row.clone(), field.clone()), presence); }
+                        if live.children.contains_key(owner) {
+                            let mut prior = drain(owner, &mut live.children, &mut live.nested, &mut live.nested_owners)?.into_iter();
+                            let (_, old_children) = prior.next()?;
+                            if prior.any(|(_, rows)| rows.values().any(|items|
+                                items.values().any(|presence| *presence != IndexedChildPresence::Live)))
+                            { return None; }
+                            for (field, rows) in old_children {
+                                for (row, presence) in rows { retired.insert((row.clone(), field.clone()), presence); }
+                            }
+                        } else if live.nested.contains_key(owner) || live.nested_owners.contains(owner) {
+                            return None;
                         }
                         let incoming = live.children.remove(source)?;
                         // The lexical destination keeps its lookup key. The
