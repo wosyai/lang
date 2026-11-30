@@ -1283,6 +1283,55 @@ impl<'a> ReferenceFlowBuilder<'a> {
         Ok(())
     }
 
+    fn record_checked_null_branch(&mut self, condition: &ScalarExpression, ordinal: OccurrenceOrdinal, branch: CfgPointId)
+        -> Result<(), ReferenceAnalysisError>
+    {
+        if self.checked.is_empty() { return Ok(()); }
+        // Each polarity records which outer edge implies the corresponding
+        // truth value here. A true conjunction and a false disjunction prove
+        // both operands. Side effects could replace a previously tested holder.
+        let mut pending = vec![(condition, ordinal, Some(true), Some(false))];
+        let mut guards = Vec::new();
+        while let Some((value, ordinal, yes, no)) = pending.pop() {
+            let parent = OccurrenceParent::Expression(ordinal);
+            match value {
+                ScalarExpression::Binary { operator, left, right, .. } => {
+                    let lhs = self.expression_ordinal(parent, OccurrenceEdge::BinaryLeft);
+                    let rhs = self.expression_ordinal(parent, OccurrenceEdge::BinaryRight);
+                    let polarity = match operator {
+                        BinaryOperator::And => (yes, None),
+                        BinaryOperator::Or => (None, no),
+                        BinaryOperator::Equal | BinaryOperator::NotEqual => {
+                            let edge = if *operator == BinaryOperator::NotEqual { yes } else { no };
+                            if let Some(edge) = edge {
+                                for (holder, at, null, other) in [(left, lhs, right, rhs), (right, rhs, left, lhs)] {
+                                    let (ScalarExpression::Name { span, .. }, ScalarExpression::Name { span: null_span, .. }) =
+                                        (holder.as_ref(), null.as_ref()) else { continue; };
+                                    if let Some(PlainNameIdentity::Lexical(binding)) = self.prepared_name_identity(at, *span)? {
+                                        if matches!(self.binding_types.get(binding), Some(ScalarType::CheckedReference { .. }))
+                                            && matches!(self.prepared_name_identity(other, *null_span)?, Some(PlainNameIdentity::Null))
+                                        { guards.push((binding.clone(), edge)); }
+                                    }
+                                }
+                            }
+                            (None, None)
+                        }
+                        _ => (None, None),
+                    };
+                    pending.push((left, lhs, polarity.0, polarity.1));
+                    pending.push((right, rhs, polarity.0, polarity.1));
+                }
+                ScalarExpression::Unary { operator: UnaryOperator::LogicalNot, operand, .. } =>
+                    pending.push((operand, self.expression_ordinal(parent, OccurrenceEdge::UnaryOperand), no, yes)),
+                ScalarExpression::Name { .. } | ScalarExpression::Integer { .. } | ScalarExpression::Boolean { .. }
+                | ScalarExpression::Char { .. } | ScalarExpression::Float { .. } => {}
+                _ => return Ok(()),
+            }
+        }
+        if !guards.is_empty() { self.proof_points.checked_null_branches.insert(branch, guards); }
+        Ok(())
+    }
+
     fn guarded_fallible_binding(
         &self,
         condition: &ScalarExpression,
@@ -1386,6 +1435,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             scope,
             BTreeSet::new(),
         );
+        self.record_checked_null_branch(condition, condition_ordinal, branch)?;
         let incoming_names = self.names.clone();
         let incoming_origins = else_branch.map(|_| self.origins.clone());
         let incoming_checked = self.checked.clone();
@@ -11348,6 +11398,7 @@ struct ReferenceTransferCfg<'a> {
     widened_rebind_points: Option<&'a HashSet<CfgPointId>>,
     fallible_allocation_bindings: Option<&'a HashMap<ReferenceBindingId, super::control::GuardedAllocationBinding>>,
     fallible_aliases: Option<&'a HashMap<ReferenceBindingId, ReferenceBindingId>>,
+    checked_null_branches: Option<&'a BTreeMap<CfgPointId, Vec<(ReferenceBindingId, bool)>>>,
     guarded_allocation_edges: Option<&'a BTreeMap<CfgPointId, super::control::GuardedAllocationEdge>>,
     guarded_indexed_stores: Option<&'a HashSet<CfgPointId>>,
     guarded_runtime_moves: Option<&'a BTreeMap<CfgPointId, GuardedRuntimeMove>>,
@@ -11399,6 +11450,7 @@ impl<'a> ReferenceTransferCfg<'a> {
             array_length_owners: proof.map(|proof| &proof.array_length_owners).filter(|owners| !owners.is_empty()),
             fallible_allocation_bindings: proof.and_then(|proof| proof.fallible_allocation_bindings.as_ref()),
             fallible_aliases: proof.map(|proof| &proof.fallible_aliases).filter(|aliases| !aliases.is_empty()),
+            checked_null_branches: proof.map(|proof| &proof.checked_null_branches),
             guarded_allocation_edges: proof.map(|proof| &proof.guarded_allocation_edges),
             guarded_indexed_stores: proof.map(|proof| &proof.guarded_indexed_stores),
             guarded_runtime_moves: proof.map(|proof| &proof.guarded_runtime_moves).filter(|moves| !moves.is_empty()),
@@ -13165,6 +13217,7 @@ fn transfer_reference_facts(
                         && ((*first == edge.present && edge.absent.is_none_or(|absent| *second == absent))
                             || (*second == edge.present && edge.absent.is_none_or(|absent| *first == absent)))));
         let enrolled_move_owner = guarded_allocation_edge.is_some_and(|edge| guarded_move_owners.contains(&edge.binding));
+        let null_guards = cfg.checked_null_branches.and_then(|guards| guards.get(&id));
         let states = incoming.take(id);
         let incoming_count = states.as_slice().len();
         let mut local_access_conflicts = None;
@@ -15229,6 +15282,17 @@ fn transfer_reference_facts(
                 }
             }
             let prune_for_successor = |next: &mut ReferenceEdgeState, successor| {
+                if let (Some(guards), [yes, no]) = (null_guards, original_points[id.0].successors.as_slice()) {
+                    for (binding, present_on_true) in guards {
+                        if yes == no || successor != if *present_on_true { *yes } else { *no } { continue; }
+                        if let Some(origins) = next.bindings.get_mut(binding) {
+                            if !origins.is_empty() {
+                                origins.retain(|origin| !matches!(cfg.facts[origin.0], ReferenceOrigin::Null { .. }));
+                                if origins.is_empty() { return false; }
+                            }
+                        }
+                    }
+                }
                 if let Some(edge) = guarded_allocation_edge {
                     next.refine_allocation_edge(edge, successor, enrolled_move_owner);
                 }
@@ -15237,6 +15301,7 @@ fn transfer_reference_facts(
                         flow.expire_before(successor, last_use);
                     }
                 }
+                true
             };
             let single_successor = point.successors.len() == 1;
             let mut state = Some(state);
@@ -15249,8 +15314,7 @@ fn transfer_reference_facts(
                     if successor.0 <= id.0 {
                         next.point_values.clear_from(*successor);
                     }
-                    prune_for_successor(&mut next, *successor);
-                    if fallback.as_ref().is_none_or(|(visited, _, _)| !visited[successor.0].contains(&next))
+                    if prune_for_successor(&mut next, *successor) && fallback.as_ref().is_none_or(|(visited, _, _)| !visited[successor.0].contains(&next))
                         && !slot.contains(&next) {
                         slot.push(next);
                     }
@@ -15273,8 +15337,7 @@ fn transfer_reference_facts(
                         if successor.0 <= id.0 {
                             next.point_values.clear_from(*successor);
                         }
-                        prune_for_successor(&mut next, *successor);
-                        if fallback.as_ref().is_none_or(|(visited, _, _)| !visited[successor.0].contains(&next))
+                        if prune_for_successor(&mut next, *successor) && fallback.as_ref().is_none_or(|(visited, _, _)| !visited[successor.0].contains(&next))
                             && !slot.contains(&next) {
                             slot.push(next);
                         }
@@ -20587,6 +20650,7 @@ fn derive_function_specialized_copy_policies<'a>(
                     array_length_owners: Some(&template_result.proof_points.array_length_owners).filter(|owners| !owners.is_empty()),
                     fallible_allocation_bindings: template_result.proof_points.fallible_allocation_bindings.as_ref(),
                     fallible_aliases: Some(&template_result.proof_points.fallible_aliases).filter(|aliases| !aliases.is_empty()),
+                    checked_null_branches: Some(&template_result.proof_points.checked_null_branches),
                     guarded_allocation_edges: Some(&template_result.proof_points.guarded_allocation_edges),
                     guarded_indexed_stores: Some(&template_result.proof_points.guarded_indexed_stores),
                     guarded_runtime_moves: Some(&template_result.proof_points.guarded_runtime_moves).filter(|moves| !moves.is_empty()),

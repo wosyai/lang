@@ -5759,6 +5759,42 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %selector) {{
 }
 
 #[test]
+fn nullable_local_write_requires_the_guard_of_its_current_holder() {
+    let source = source("guarded-exclusive-local", "src/main.w");
+    let program = include_str!("fixtures/guarded-exclusive-local.w");
+    let guard = "if (out != null) { *out = 31; };";
+    let reversed = program.replace(guard, "if (null == out) { a = 17; } else { *out = 31; };");
+    let conjunction = program.replace("out != null", "out != null && flag == 1");
+    let disjunction = program.replace(guard, "if (flag == 0 || null == out) { a = 17; } else { *out = 31; };");
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepare = |text: &str| prepare_scalar_project_with_access(vec![(declarations(&source, text), Vec::new())],
+            vec![source.clone()], ScalarPreparationInputs { target_layout }, Some(wosy_stdlib_source::CheckedAccessComponent::linked())).unwrap();
+        for text in [program, &reversed, &conjunction, &disjunction] {
+            let prepared = prepare(text);
+            let build = analyze_scalar_build(&prepared);
+            assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+            emit_scalar_build_project_llvm(&build).unwrap();
+        }
+        for (replacement, token) in [
+            ("if (out != null || flag == 0) { *out = 31; };", "out"),
+            ("if (out != null) { *!u64 next = out; *next = 31; *out = 42; };", "out"),
+            ("*out = 31;", "out"),
+            ("u64 b = 22; *!u64 other = &!b; if (other != null) { *out = 31; };", "out"),
+            ("if (out != null) { out = null; *out = 31; };", "out"),
+            ("if (out != null) { a = 99; *out = 31; };", "a"),
+            ("if (out != null) { *out = 22; }; *out = 31;", "out"),
+        ] {
+            let text = program.replace(guard, replacement);
+            let prepared = prepare(&text);
+            let build = analyze_scalar_build(&prepared);
+            assert!(build.diagnostics().iter().any(|diagnostic| diagnostic.labels.iter().any(|label|
+                text[label.span.range.start as usize..label.span.range.end as usize].trim_start_matches('*') == token)),
+                "{target_layout:?}, {replacement}: {:?}", build.diagnostics());
+        }
+    }
+}
+
+#[test]
 fn checked_field_initializer_preserves_exclusive_provenance() {
     let source = source("checked-field-initializer", "src/main.w");
     let program = r#"%%start
