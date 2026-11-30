@@ -5825,6 +5825,8 @@ u64(u64,u64) observe = fn(count,selector) {
         .replace("original[1] = 91;", "");
     let exclusive_disjoint_discard = exclusive_disjoint_join
         .replace("_choose(&!original[0],count,selector)", "_choose(&!original[0],count,0)");
+    let exclusive_disjoint_move = exclusive_disjoint_join.replace("*moved = 37; u64 seen = *moved",
+        "*!u64 again = moved; *again = 37; u64 seen = *again");
     let exclusive_field_join = exclusive_index_joined
         .replace("struct Leaf", "struct Slots { u64[2] data; u64 sentinel; }\nstruct Leaf")
         .replace("u64[2] original = [71,83];", "Slots original = { .data = [71,83]; .sentinel = 0; };")
@@ -5853,6 +5855,7 @@ u64(u64,u64) observe = fn(count,selector) {
             ("-exclusive-nested-join", &exclusive_nested_join), ("-exclusive-field-join", &exclusive_field_join),
             ("-exclusive-disjoint-join", &exclusive_disjoint_join),
             ("-exclusive-disjoint-discard", &exclusive_disjoint_discard),
+            ("-exclusive-disjoint-move", &exclusive_disjoint_move),
             ("-exclusive-join-relay", &exclusive_join_relay),
             ("-relays-multi-exclusive-null", &exclusive_multiple)] {
             let prepared = prepare(text).unwrap_or_else(|failure| panic!("{target_layout:?}/{suffix}: {:?}", failure.diagnostics));

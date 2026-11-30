@@ -7869,7 +7869,7 @@ fn validate_checked_receiver_uses<'a, 'b>(
             if !is_exclusive_holder(actual, &moved_holders) || place.binding != *actual || owner != actual
                 || !place.projections.is_empty() || next.scope != point.scope
                 || !matches!(ty, ScalarType::CheckedReference { inner, mutability: ScalarReferenceMutability::Mutable } if ordinary_value(inner))
-                || !actual_origins.is_subset(originals)
+                || !actual_origins.iter().all(|id| originals.contains(id) || joined_locals.contains(id))
             { return None; }
             let [destination] = next.successors.as_slice() else { return None; };
             Some(caller.cfg.points.get(destination.0)?)
