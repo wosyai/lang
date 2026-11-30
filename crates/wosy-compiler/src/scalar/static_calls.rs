@@ -399,6 +399,10 @@ impl PreparedScalarProject {
         &self.root_array_uses
     }
 
+    pub(crate) fn module_extent_declarations(&self) -> std::collections::HashSet<wosy_syntax::SourceSpan> {
+        self.calls.module_extent_declarations(&self.project)
+    }
+
     pub(crate) fn generated_callables(&self) -> impl Iterator<Item = (
         super::anonymous_callable::PreparedInlineOwner, &super::anonymous_callable::PreparedGeneratedCallable
     )> {

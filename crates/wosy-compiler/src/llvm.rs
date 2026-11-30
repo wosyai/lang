@@ -86,12 +86,27 @@ enum EmitValue<'ctx> {
 }
 
 type GlobalStorage<'ctx> = (GlobalValue<'ctx>, ScalarType);
-struct GlobalNames<'ctx, 'module>(BTreeMap<&'module str, &'module GlobalStorage<'ctx>>);
+#[derive(Default)]
+struct GlobalNames<'ctx, 'module>(
+    BTreeMap<&'module str, &'module GlobalStorage<'ctx>>,
+    HashMap<PointerValue<'ctx>, GlobalValue<'ctx>>,
+);
 
 impl<'ctx, 'module> GlobalNames<'ctx, 'module> {
     fn get(&self, name: &str) -> Option<&'module GlobalStorage<'ctx>> {
         self.0.get(name).copied()
     }
+
+    fn runtime_extent(&self, backing: GlobalValue<'ctx>) -> Option<GlobalValue<'ctx>> {
+        self.1.get(&backing.as_pointer_value()).copied()
+    }
+}
+
+fn declare_module_runtime_extent<'ctx>(context: &'ctx Context, module: &Module<'ctx>, name: &str) -> GlobalValue<'ctx> {
+    let count = module.add_global(context.i64_type(), None, name);
+    count.set_initializer(&context.i64_type().const_zero());
+    count.set_linkage(Linkage::Internal);
+    count
 }
 
 struct ModuleNames<'ctx, 'module> {
@@ -975,6 +990,8 @@ fn emit_single_module_llvm<'a>(
     let structs = structs.iter().collect::<Vec<_>>();
     let inline_results = InlineResultShapes::new(&structs);
     let mut globals = BTreeMap::new();
+    let extent_declarations = generic_input.module_extent_declarations();
+    let mut module_runtime_extents = HashMap::new();
     for item in items {
         if let ScalarItem::Binding(binding) = item {
             for (name, ty) in binding_receivers(binding).iter() {
@@ -989,6 +1006,12 @@ fn emit_single_module_llvm<'a>(
                 }
                 global.set_linkage(Linkage::Internal);
                 global.set_initializer(&llvm_ty.const_zero());
+                if binding.is_allocation && extent_declarations.contains(&wosy_syntax::SourceSpan::new(
+                    source.clone(), binding.name_span,
+                )) {
+                    let count = declare_module_runtime_extent(&context, &module, &format!("{name}.runtime_extent"));
+                    module_runtime_extents.insert(global.as_pointer_value(), count);
+                }
                 globals.insert(name.clone(), (global, ty.clone()));
             }
         }
@@ -1200,6 +1223,7 @@ fn emit_single_module_llvm<'a>(
                 .iter()
                 .map(|(name, global)| (name.as_str(), global))
                 .collect(),
+            module_runtime_extents,
         ),
         unit_values: unit_values(items),
         members: BTreeMap::new(),
@@ -1433,6 +1457,8 @@ fn emit_project_llvm<'a>(
     let root_source = project.initialization_order.first();
     let mut root_array_storage = HashMap::new();
     let mut root_array_accessors = HashMap::new();
+    let extent_declarations = generic_input.module_extent_declarations();
+    let mut module_runtime_extents = HashMap::new();
     enum Declaration<'a> {
         Ordinary(usize),
         Extern(LlvmExternIdentity, String, &'a ScalarType),
@@ -1458,19 +1484,27 @@ fn emit_project_llvm<'a>(
                     }
                     global.set_linkage(Linkage::Internal);
                     global.set_initializer(&llvm_ty.const_zero());
-                    globals.insert(name, (global, ty.clone()));
-                    if root_source == Some(&source_module.source)
-                        && root_array_uses.is_some_and(|uses| uses.owners.contains_key(&binding.name_span))
-                    {
-                        let qualified = wosy_syntax::SourceSpan::new(source_module.source.clone(), binding.name_span);
-                        let name = format!("__wosy_private_runtime_extent_{}", binding.name_span.start);
-                        let count = module.add_global(context.i64_type(), None, &name);
-                        count.set_initializer(&context.i64_type().const_zero());
-                        count.set_linkage(Linkage::Internal);
-                        root_array_storage.insert(qualified.clone(), RootRuntimeArrayStorage {
-                            backing: global, count,
-                        });
+                    if binding.is_allocation {
+                        let declaration = wosy_syntax::SourceSpan::new(source_module.source.clone(), binding.name_span);
+                        let signed = root_source == Some(&source_module.source)
+                            && root_array_uses.is_some_and(|uses| uses.owners.contains_key(&binding.name_span));
+                        let observed = extent_declarations.contains(&declaration);
+                        if signed || observed {
+                            let count_name = if signed {
+                                format!("__wosy_private_runtime_extent_{}", binding.name_span.start)
+                            } else {
+                                format!("{name}.runtime_extent")
+                            };
+                            let count = declare_module_runtime_extent(&context, &module, &count_name);
+                            if signed {
+                                root_array_storage.insert(declaration, RootRuntimeArrayStorage { backing: global, count });
+                            }
+                            if observed {
+                                module_runtime_extents.insert(global.as_pointer_value(), count);
+                            }
+                        }
                     }
+                    globals.insert(name, (global, ty.clone()));
                 }
             }
             if let ScalarItem::Function(function) = item {
@@ -1906,7 +1940,7 @@ fn emit_project_llvm<'a>(
     }
     let scopes = modules
         .iter()
-        .map(|module| project_module_names(module, &globals))
+        .map(|module| project_module_names(module, &globals, &module_runtime_extents))
         .collect();
 
     let mut module_positions = HashMap::with_capacity(modules.len());
@@ -4201,7 +4235,7 @@ fn emit_project_main<'ctx, 'module>(
         .ok_or_else(|| "missing main".to_owned())?;
     let entry = context.append_basic_block(main, "entry");
     builder.position_at_end(entry);
-    let empty_globals = GlobalNames(BTreeMap::new());
+    let empty_globals = GlobalNames::default();
     let empty_unit_values = BTreeSet::new();
     let mut state = EmitState {
         projected_owner: None,
@@ -4303,8 +4337,8 @@ fn initialize_runtime_array_global<'ctx, 'module>(
     let paired = source.and_then(|source| state.project_names?.root_array_storage.get(
         &wosy_syntax::SourceSpan::new(source.clone(), receiver.name_span)))
         .filter(|owner| owner.backing == *global);
-    let count = paired.map(|owner| owner.count);
-    let pointer = if count.is_some() {
+    let count = paired.map(|owner| owner.count).or_else(|| state.globals.runtime_extent(*global));
+    let pointer = if paired.is_some() {
         ownership::emit_runtime_array_allocation_with_domain(context, state, element, length, true)?
     } else {
         emit_runtime_array_allocation(context, state, element, length)?
@@ -6770,6 +6804,13 @@ enum GenericInitializerInput<'a> {
 }
 
 impl GenericInitializerInput<'_> {
+    fn module_extent_declarations(self) -> std::collections::HashSet<wosy_syntax::SourceSpan> {
+        match self {
+            Self::PreparedRows(prepared) => prepared.module_extent_declarations(),
+            _ => Default::default(),
+        }
+    }
+
     fn requires_release_checked_access(&self) -> bool {
         matches!(self, Self::PreparedRows(prepared) if prepared.requires_release_checked_access())
     }
@@ -7349,9 +7390,10 @@ fn unit_values(items: &[ScalarItem]) -> BTreeSet<&str> {
 fn project_module_names<'ctx, 'module>(
     module: &'module ScalarModule,
     globals: &'module BTreeMap<String, GlobalStorage<'ctx>>,
+    runtime_extents: &HashMap<PointerValue<'ctx>, GlobalValue<'ctx>>,
 ) -> ModuleNames<'ctx, 'module> {
     let mut names = ModuleNames {
-        globals: GlobalNames(BTreeMap::new()),
+        globals: GlobalNames::default(),
         unit_values: BTreeSet::new(),
         members: BTreeMap::new(),
         namespaces: BTreeMap::new(),
@@ -7387,6 +7429,10 @@ fn project_module_names<'ctx, 'module>(
         {
             if let Some(global) = globals.get(&project_global_name(&module.source, name)) {
                 names.globals.0.insert(name, global);
+                let backing = global.0.as_pointer_value();
+                if let Some(&extent) = runtime_extents.get(&backing) {
+                    names.globals.1.insert(backing, extent);
+                }
             }
         }
     }

@@ -856,7 +856,7 @@ pub(super) fn emit_array_len<'ctx>(
     project: Option<ProjectCallScope<'_>>,
 ) -> Result<EmitValue<'ctx>, String> {
     super::aggregate_transfer::check_replacement_extent_observation(state, expression)?;
-    let [ScalarExpression::CheckedAddress { place, .. }] = arguments else {
+    let [argument @ ScalarExpression::CheckedAddress { place, .. }] = arguments else {
         return Err("core.array_len lacks a prepared named array address".into());
     };
     if let crate::ScalarPlace::Dereference { pointer, .. } = place {
@@ -871,6 +871,43 @@ pub(super) fn emit_array_len<'ctx>(
             _ => return Err("core.array_len lacks a checked array referent extent".into()),
         };
         return Ok(EmitValue::Basic(length.into()));
+    }
+    let declaration = if let Some(nodes) = state.body_call_nodes {
+        nodes.module_address_declaration(place)
+    } else {
+        state.initializer_nodes.and_then(|nodes| nodes.module_address_declaration(argument))
+    };
+    let module_storage = if declaration.is_none() {
+        None
+    } else {
+        match place {
+            crate::ScalarPlace::Name { name, .. } => state.globals.get(name)
+                .filter(|(global, _)| state.storage.get(name)
+                    .is_none_or(|(slot, _)| *slot == global.as_pointer_value()))
+                .map(|storage| (state.globals, storage)),
+            _ => None,
+        }
+    };
+    if let Some((globals, (backing, ty))) = module_storage {
+        match ty {
+            ScalarType::Array { length, .. } =>
+                return Ok(EmitValue::Basic(context.i64_type().const_int(*length, false).into())),
+            ScalarType::RuntimeArray { .. } => {
+                let count = globals.runtime_extent(*backing)
+                    .ok_or("core.array_len requires a live module runtime array with a paired extent")?;
+                let pointer = state.builder.build_load(context.ptr_type(AddressSpace::default()),
+                    backing.as_pointer_value(), "module_array_backing")
+                    .map_err(builder_error)?.into_pointer_value();
+                let absent = state.builder.build_is_null(pointer, "module_array_uninitialized")
+                    .map_err(builder_error)?;
+                super::emit_checked_place_guard(context, state, absent,
+                    "module_array_extent_panic", "module_array_extent_continue")?;
+                let length = state.builder.build_load(context.i64_type(), count.as_pointer_value(),
+                    "module_array_extent").map_err(builder_error)?;
+                return Ok(EmitValue::Basic(length));
+            }
+            _ => {}
+        }
     }
     let crate::ScalarPlace::Name { name, .. } = place else {
         return Err("core.array_len lacks a prepared named array address".into());

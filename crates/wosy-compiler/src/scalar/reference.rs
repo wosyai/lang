@@ -2382,10 +2382,10 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     let ordinal =
                         self.expression_ordinal(parent, OccurrenceEdge::CallArgument(position));
                     let array_length = target == ResolvedCallTarget::Core(CoreOperationId::ArrayLen);
-                    let fixed_module_extent = array_length && self.fixed_module_extent_operand(argument, ordinal);
+                    let fixed_module_extent = array_length && self.module_extent_operand(argument, ordinal);
                     if fixed_module_extent {
-                        // The declared count is independent of the global's
-                        // storage. No address escapes and no loan is needed.
+                        // This intrinsic observes metadata without making the
+                        // checked address available to the program.
                         let point = self.point(CfgPointKind::Evaluate(argument.clone()), expression_span(argument),
                             scope, BTreeSet::new());
                         self.proof_points.fixed_module_extent_arguments.insert(point);
@@ -4991,15 +4991,14 @@ impl<'a> ReferenceFlowBuilder<'a> {
         self.prepared_place_root(root.ordinal, *span)
     }
 
-    fn fixed_module_extent_operand(&self, argument: &ScalarExpression, ordinal: OccurrenceOrdinal) -> bool {
+    fn module_extent_operand(&self, argument: &ScalarExpression, ordinal: OccurrenceOrdinal) -> bool {
         if !matches!(argument, ScalarExpression::CheckedAddress {
-            mutability: ScalarReferenceMutability::Shared, place: ScalarPlace::Name { .. }, ..
+            mutability: ScalarReferenceMutability::Shared, ..
         }) { return false; }
         let place = self.place_ordinal(OccurrenceParent::Expression(ordinal), OccurrenceEdge::ExpressionPlace);
-        matches!(self.call_sites.structure.checked_types.places.get(&place), Some(ScalarType::Array { .. }))
-            && matches!(&self.call_sites.named_place_roots, NamedPlaceRootFacts::Prepared(roots)
-                if matches!(roots.get(&place), Some(NamedPlaceRootIdentity::ModuleValue(identity))
-                    if identity.source == self.source))
+        matches!(self.call_sites.structure.checked_types.places.get(&place),
+            Some(ScalarType::Array { .. } | ScalarType::RuntimeArray { .. }))
+            && self.call_sites.structure.module_address_declaration(place).is_some()
     }
 
     fn prepared_place_root(
@@ -16221,6 +16220,7 @@ pub(super) struct OccurrenceStructure {
     copy_struct_literals: HashSet<OccurrenceOrdinal>,
     pub(super) value_fields: HashMap<OccurrenceOrdinal, ScalarStructFieldId>,
     pub(super) module_storage_uses: HashMap<SourceSpan, Vec<(OccurrenceOrdinal, ModuleStorageRole)>>,
+    module_array_uses: HashMap<SourceSpan, Vec<(OccurrenceOrdinal, ModuleStorageRole)>>,
     pub(super) module_storage_installs: BTreeMap<usize, ModuleStorageInstall>,
     pub(super) initializer_static_utf8: HashSet<OccurrenceOrdinal>,
     pub(super) initializer_immediate: HashMap<OccurrenceOrdinal, OccurrenceOrdinal>,
@@ -16229,6 +16229,24 @@ pub(super) struct OccurrenceStructure {
     pub(super) synthetic_expressions: HashMap<OccurrenceOrdinal, SyntheticOccurrence>,
     pub(super) conditional_output_projections:
         HashMap<OccurrenceOrdinal, ConditionalOutputProjection>,
+}
+
+impl OccurrenceStructure {
+    pub(super) fn module_address_declaration(&self, place: OccurrenceOrdinal) -> Option<&SourceSpan> {
+        self.module_array_uses.iter().find_map(|(declaration, uses)| {
+            uses.contains(&(place, ModuleStorageRole::Address)).then_some(declaration)
+        })
+    }
+
+    fn direct_extent_place(&self, call: OccurrenceOrdinal) -> Option<OccurrenceOrdinal> {
+        let OccurrenceNode::Expression(argument) = self.edges.get(&(
+            OccurrenceParent::Expression(call), OccurrenceEdge::CallArgument(0),
+        ))? else { return None; };
+        let OccurrenceNode::Place(place) = self.edges.get(&(
+            OccurrenceParent::Expression(*argument), OccurrenceEdge::ExpressionPlace,
+        ))? else { return None; };
+        Some(*place)
+    }
 }
 
 impl FunctionCallSites {
@@ -16276,6 +16294,7 @@ impl OccurrenceStructure {
             copy_struct_literals: HashSet::new(),
             value_fields: HashMap::new(),
             module_storage_uses: HashMap::new(),
+            module_array_uses: HashMap::new(),
             module_storage_installs: BTreeMap::new(),
             initializer_static_utf8: HashSet::new(),
             initializer_immediate: HashMap::new(),
@@ -16640,6 +16659,49 @@ impl ProjectCallSiteResults {
 }
 
 impl ProjectCallSiteResults {
+    pub(super) fn module_extent_declarations(&self, project: &super::ScalarProject) -> HashSet<SourceSpan> {
+        let mut observed = HashSet::new();
+        let mut exposed = HashSet::new();
+        let mut record = |structure: &OccurrenceStructure, calls: Vec<OccurrenceOrdinal>| {
+            let extent_places: HashSet<_> = calls.into_iter()
+                .filter_map(|call| structure.direct_extent_place(call)).collect();
+            for (declaration, uses) in &structure.module_array_uses {
+                for &(place, role) in uses {
+                    if role == ModuleStorageRole::Address && extent_places.contains(&place) {
+                        observed.insert(declaration.clone());
+                    } else if role != ModuleStorageRole::Project {
+                        exposed.insert(declaration.clone());
+                    }
+                }
+            }
+        };
+        for module in &self.modules {
+            let Ok(module) = module else { return HashSet::new(); };
+            if let ModuleInitializationDetail::Occurrences(initializer) = &module.initialization.detail {
+                record(&initializer.structure, initializer.call_targets.iter().filter_map(|(&call, target)|
+                    matches!(target, ModuleInitializationCallTarget::Core(CoreOperationId::ArrayLen)).then_some(call)
+                ).collect());
+            }
+            let mut bodies: Vec<_> = module.functions.values().collect();
+            while let Some(body) = bodies.pop() {
+                bodies.extend(&body.arms);
+                record(&body.structure, body.call_occurrences.iter().filter_map(|call|
+                    matches!(body.sites[call.site].target, ResolvedCallTarget::Core(CoreOperationId::ArrayLen))
+                        .then_some(call.ordinal)
+                ).collect());
+            }
+        }
+        project.modules.iter().flat_map(|module| module.items.iter().filter_map(|item| {
+            let ScalarItem::Binding(binding) = item else { return None; };
+            let [receiver] = binding.receivers.as_slice() else { return None; };
+            if !binding.is_allocation || receiver.allocation_length.is_none()
+                || !matches!(&receiver.ty, ScalarType::RuntimeArray { .. })
+            { return None; }
+            let identity = SourceSpan::new(module.source.clone(), receiver.name_span);
+            (observed.contains(&identity) && !exposed.contains(&identity)).then_some(identity)
+        })).collect()
+    }
+
     pub(super) fn has_closed_shared_scalar_reader(&self, module: usize, declaration: ByteSpan) -> bool {
         self.modules.get(module).and_then(|row| row.as_ref().ok())
             .is_some_and(|calls| calls.shared_scalar_read_effects.get(&declaration)
@@ -17299,10 +17361,15 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
         ordinal: OccurrenceOrdinal,
         role: ModuleStorageRole,
     ) {
-        let Some((span, ScalarType::Struct(_))) = declarations.binding(source, name) else {
+        let Some((span, ty)) = declarations.binding(source, name) else {
             return;
         };
-        structure.module_storage_uses.entry(SourceSpan::new(source.clone(), span))
+        let uses = match ty {
+            ScalarType::Struct(_) => &mut structure.module_storage_uses,
+            ScalarType::Array { .. } | ScalarType::RuntimeArray { .. } => &mut structure.module_array_uses,
+            _ => return,
+        };
+        uses.entry(SourceSpan::new(source.clone(), span))
             .or_default().push((ordinal, role));
     }
 
