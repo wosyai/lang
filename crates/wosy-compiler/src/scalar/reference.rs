@@ -16784,6 +16784,18 @@ fn module_array_rebind_uses(initializer: &ModuleInitializationTopology, source: 
                 if let Some((withdrawal, raw)) = released.remove(owner) {
                     accepted.extend([withdrawal, place]);
                     accepted.extend(raw);
+                } else if let Some(OccurrenceNode::Expression(cast)) = initializer.structure.edges.get(&(
+                    OccurrenceParent::Expression(*expression), OccurrenceEdge::CallArgument(1),
+                )) {
+                    if is_core(*cast, CoreOperationId::PointerCast)
+                        && initializer_call_has_raw_argument(initializer, *cast)
+                    {
+                        if let Some((original, raw)) = owner_place(*cast) {
+                            if original == owner {
+                                accepted.extend([place, raw]);
+                            }
+                        }
+                    }
                 }
             }
         }

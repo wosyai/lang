@@ -1214,7 +1214,17 @@ fn emit_module_array_effect<'ctx, 'module>(
             state.runtime_array_owners.insert(name.clone(), false);
             (pointer_type.const_null(), context.i64_type().const_zero())
         }
-        (CoreOperationId::Rebind, [raw, length]) if !owned => {
+        (CoreOperationId::Rebind, [raw, length]) => {
+            if owned {
+                let same_backing = matches!(raw, ScalarExpression::Call { arguments, .. }
+                    if matches!(arguments.as_slice(),
+                        [ScalarExpression::RawAddress { place: crate::ScalarPlace::Name { name: original, .. }, .. }]
+                            if original == name))
+                    && matches!(state.prepared_call(raw)?, Some(PreparedCall::Core(CoreOperationId::PointerCast)));
+                if !same_backing {
+                    return Err("module array rebind may not replace an owner before releasing its backing".into());
+                }
+            }
             let raw = take_basic(match project {
                 Some(scope) => emit_project_expression(context, state, raw, scope.module, scope.modules)?,
                 None => emit_expression(context, state, raw)?,
