@@ -834,6 +834,19 @@ pub(super) fn emit_module_array_initializer<'ctx, 'module>(
     let Some(ScalarType::Callable { parameters, .. }) = state.signatures.get(target) else {
         return Err(state.missing_prepared_signature(target));
     };
+    let alias_callee = if let crate::scalar::ModuleArrayExtentSource::Alias { routes, .. } = &origin {
+        let ScalarExpression::Call { receiver: None, name, .. } = &binding.value else {
+            return Err("module array alias call is outside its prepared module".into());
+        };
+        let (storage, _) = state.globals.get(name).ok_or("missing module array callable alias storage")?;
+        if state.globals.4.get(&storage.as_pointer_value()) != routes.first().map(|(target, _)| target) {
+            return Err("module array callable alias changed its prepared storage".into());
+        }
+        Some(state.builder.build_load(context.ptr_type(AddressSpace::default()),
+            storage.as_pointer_value(), "module_array_constructor").map_err(builder_error)?.into_pointer_value())
+    } else {
+        None
+    };
     let values = emit_contextual_arguments(context, state, arguments, parameters, project)?;
     let result = match origin {
         crate::scalar::ModuleArrayExtentSource::Argument(argument) => {
@@ -846,10 +859,23 @@ pub(super) fn emit_module_array_initializer<'ctx, 'module>(
             result
         }
         crate::scalar::ModuleArrayExtentSource::Returned(routes)
-        | crate::scalar::ModuleArrayExtentSource::Alias { routes, .. }
             if routes.first().is_some_and(|(_, site)| state.globals.returned_extent(target) == Some(site)) =>
         {
             emit_call_values_with_extent(context, state, target, values, Some(count.as_pointer_value()))?
+        }
+        crate::scalar::ModuleArrayExtentSource::Alias { routes, .. }
+            if routes.first().is_some_and(|(_, site)| state.globals.returned_extent(target) == Some(site)) =>
+        {
+            let callee = alias_callee.ok_or("missing loaded module array constructor")?;
+            let mut inputs = values.into_iter().map(|value| take_basic(value).map(BasicMetadataValueEnum::from))
+                .collect::<Result<Vec<_>, _>>()?;
+            inputs.push(count.as_pointer_value().into());
+            let call = state.builder.build_indirect_call(state.functions[target].get_type(), callee,
+                &inputs, "module_array_constructor_call").map_err(builder_error)?;
+            let ValueKind::Basic(result) = call.try_as_basic_value() else {
+                return Err("module array callable alias changed its owning result".into());
+            };
+            EmitValue::Basic(result)
         }
         _ => return Err("module array initializer lost its exact extent route".into()),
     };
@@ -857,6 +883,28 @@ pub(super) fn emit_module_array_initializer<'ctx, 'module>(
         return Err("module array initializer lost its ordinary owning result".into());
     }
     Ok(Some(result))
+}
+
+pub(super) fn emit_module_array_alias_assignment<'ctx>(
+    state: &mut EmitState<'ctx, '_>, assignment: &crate::scalar::ScalarAssignment,
+) -> Result<bool, String> {
+    let ([destination], [value]) = (assignment.targets.as_slice(), assignment.values.as_slice()) else {
+        return Ok(false);
+    };
+    let crate::ScalarPlace::Name { name, .. } = &destination.place else { return Ok(false); };
+    if state.storage.get(name).is_some() { return Ok(false); }
+    let Some((slot, _)) = state.globals.get(name) else { return Ok(false); };
+    let Some(initial) = state.globals.4.get(&slot.as_pointer_value()) else { return Ok(false); };
+    let replacement = state.initializer_nodes.and_then(|nodes| nodes.module_callable_value(value))
+        .ok_or("module array callable write lost its prepared target")?;
+    let target = state.module_array_constructor_symbol(replacement)?;
+    let initial = state.module_array_constructor_symbol(initial)?;
+    let function = state.functions.get(target).filter(|function|
+        state.globals.returned_extent(target).is_some() && function.get_type() == state.functions[initial].get_type())
+        .ok_or("module array callable replacement changed its counted result ABI")?;
+    state.builder.build_store(slot.as_pointer_value(), function.as_global_value().as_pointer_value())
+        .map_err(builder_error)?;
+    Ok(true)
 }
 
 fn emit_prepared_call<'ctx, 'module>(

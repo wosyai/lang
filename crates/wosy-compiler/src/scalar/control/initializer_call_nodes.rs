@@ -26,6 +26,7 @@ pub(crate) struct InitializerCallNodes<'a> {
     checked_local_indexes: HashMap<*const ScalarPlace, (*const ScalarPlace, ByteSpan)>,
     checked_immediate_element_addresses: HashMap<*const ScalarExpression, &'a ScalarType>,
     module_addresses: HashMap<*const ScalarExpression, &'a SourceSpan>,
+    module_callable_values: HashMap<*const ScalarExpression, SourceSpan>,
     items: PhantomData<&'a [ScalarItem]>,
 }
 
@@ -103,6 +104,7 @@ impl<'a> InitializerCallNodes<'a> {
             checked_local_indexes: HashMap::new(),
             checked_immediate_element_addresses: HashMap::new(),
             module_addresses: HashMap::new(),
+            module_callable_values: HashMap::new(),
             items: PhantomData,
         };
         let mut bind_call = |ordinal: OccurrenceOrdinal, expression: &'a ScalarExpression| {
@@ -164,6 +166,16 @@ impl<'a> InitializerCallNodes<'a> {
         let mut immediate_shared_reads = HashMap::new();
         let mut named_shared_reads = HashMap::new();
         let mut bind_type = |ordinal, expression: &'a ScalarExpression| {
+            if matches!(expression, ScalarExpression::Name { .. })
+                && matches!(topology.structure.checked_types.expressions.get(&ordinal), Some(ScalarType::Callable { .. }))
+            {
+                if let Some(InitializationName::Storage(InitializationStorage::Module(declaration))) =
+                    topology.identities.names.get(&ordinal)
+                {
+                    nodes.module_callable_values.insert(std::ptr::from_ref(expression),
+                        SourceSpan::new(region.source.clone(), *declaration));
+                }
+            }
             if matches!(expression, ScalarExpression::CheckedAddress { .. }) {
                 if let Some(Node::Place(place)) = topology.structure.edges.get(&(
                     Parent::Expression(ordinal), Edge::ExpressionPlace,
@@ -466,6 +478,10 @@ impl<'a> InitializerCallNodes<'a> {
 
     pub(crate) fn module_address_declaration(&self, expression: &ScalarExpression) -> Option<&'a SourceSpan> {
         self.module_addresses.get(&std::ptr::from_ref(expression)).copied()
+    }
+
+    pub(crate) fn module_callable_value(&self, expression: &ScalarExpression) -> Option<&SourceSpan> {
+        self.module_callable_values.get(&std::ptr::from_ref(expression))
     }
 
     pub(crate) fn checked_local_index(&self, projection: &ScalarPlace, base: &ScalarPlace) -> Option<ByteSpan> {

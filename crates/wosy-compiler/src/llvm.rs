@@ -5776,6 +5776,9 @@ fn emit_assignment<'ctx, 'module>(
     state: &mut EmitState<'ctx, 'module>,
     assignment: &ScalarAssignment,
 ) -> Result<EmitValue<'ctx>, String> {
+    if expression::emit_module_array_alias_assignment(state, assignment)? {
+        return Ok(EmitValue::Unit);
+    }
     if ownership::replace_guarded_runtime_owner(context, state, assignment)? {
         return Ok(EmitValue::Unit);
     }
@@ -5879,6 +5882,9 @@ fn emit_project_assignment<'ctx, 'module>(
     module: &ScalarModule,
     modules: &[&ScalarModule],
 ) -> Result<EmitValue<'ctx>, String> {
+    if expression::emit_module_array_alias_assignment(state, assignment)? {
+        return Ok(EmitValue::Unit);
+    }
     if ownership::replace_guarded_runtime_owner(context, state, assignment)? {
         return Ok(EmitValue::Unit);
     }
