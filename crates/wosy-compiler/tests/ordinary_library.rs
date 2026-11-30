@@ -5826,6 +5826,13 @@ u64(u64,u64) observe = fn(count,selector) {
         .replace("original[", "original.data[")
         .replace("original.data[1] = 91;", "original.data[1] = 91; original.sentinel = 1;")
         .replace("10000 * original.data[1]", "10000 * original.data[1] + original.sentinel");
+    let exclusive_join_relay = exclusive_index_joined.replace("_choose(&!original[0],count,selector)",
+        "_joined_relay(&!original[0],count,selector)").replace("%%end", r#"
+*!u64(*!u64,u64,u64) _joined_relay = fn(input,count,selector) {
+    *!u64 result = _choose(input,count,selector);
+    if (selector == 0) { *!u64 local = result; local } else { result }
+};
+%%end"#);
     let exclusive_multiple = exclusive(&peer_multi_null).replace(
         "if (result == null) { 0 } else { *result = 37; *result }",
         "u64 seen = if (result == null) { 0 } else { *result = 37; *result }; seen + 100 * original + 10000 * second");
@@ -5839,6 +5846,7 @@ u64(u64,u64) observe = fn(count,selector) {
             ("-exclusive-index", &exclusive_index), ("-exclusive-index-moved", &exclusive_index_moved),
             ("-exclusive-index-joined", &exclusive_index_joined),
             ("-exclusive-nested-join", &exclusive_nested_join), ("-exclusive-field-join", &exclusive_field_join),
+            ("-exclusive-join-relay", &exclusive_join_relay),
             ("-relays-multi-exclusive-null", &exclusive_multiple)] {
             let prepared = prepare(text).unwrap_or_else(|failure| panic!("{target_layout:?}/{suffix}: {:?}", failure.diagnostics));
             let build = analyze_scalar_build(&prepared);

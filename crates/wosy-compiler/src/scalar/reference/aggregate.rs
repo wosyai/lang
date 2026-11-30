@@ -7356,11 +7356,11 @@ fn exact_checked_projected_receiver_uses_with_caller_loans<'a>(
         }
         points.sort_unstable();
         points.dedup();
-        validate_checked_receiver_uses(caller, points.into_iter().map(|id| &caller.cfg.points[id.0]), origins, originals, binding, call, *bind, enclosing, aliases, mode)?
+        validate_checked_receiver_uses(caller, points.into_iter().map(|id| &caller.cfg.points[id.0]), origins, originals, binding, call, *bind, enclosing, aliases, mode, None)?
     } else {
         validate_checked_receiver_uses(caller, caller.cfg.points.iter()
             .filter(|point| borrowed.is_empty()
-                || point.possible_origins.as_ref().is_some_and(|possible| !possible.is_disjoint(&search))), origins, originals, binding, call, *bind, enclosing, aliases, mode)?
+                || point.possible_origins.as_ref().is_some_and(|possible| !possible.is_disjoint(&search))), origins, originals, binding, call, *bind, enclosing, aliases, mode, None)?
     };
     Some((((block, item), optional), observed))
 }
@@ -7550,7 +7550,6 @@ fn lexical_checked_forward_terminal_with_caller_loans(
     let next = successor(at)?;
     if slot.expression == occurrence { return terminal(next, call); }
 
-    let PlainNameIdentity::Lexical(returned) = caller.sites.prepared_plain_name(slot.expression)? else { return None; };
     let CfgPointKind::Bind { binding: initial } = &next.kind else { return None; };
     if initial.block_span != root.span || initial.kind != ReferenceBindingKind::Declared || next.scope != at.scope {
         return None;
@@ -7560,8 +7559,33 @@ fn lexical_checked_forward_terminal_with_caller_loans(
     declarations.next()?;
     if declarations.next().is_some() { return None; }
 
+    if mode == ScalarReferenceMutability::Mutable {
+        let points = &caller.cfg.points;
+        if let [.., output, exit, end] = points.as_slice() {
+            if let CfgPointKind::ReturnOutput { output: 0, value_point, checked: true } = output.kind {
+                if caller.facts.and_then(|facts| facts.exclusive_join_moves.get(&value_point))
+                    .is_some_and(|proof| proof.call == call)
+                    && points.get(value_point.0)?.successors.as_slice() == [output.id]
+                    && output.possible_origins.as_ref() == Some(origins)
+                    && matches!(exit.kind, CfgPointKind::ScopeExit)
+                    && output.successors.as_slice() == [exit.id] && exit.successors.as_slice() == [end.id]
+                    && matches!(end.kind, CfgPointKind::Return) && end.successors.is_empty()
+                {
+                    let search = projected_origin_uses(caller, call, origins, borrowed);
+                    let aliases = std::cell::OnceCell::new();
+                    validate_checked_receiver_uses(caller, points.iter().filter(|point|
+                        point.possible_origins.as_ref().is_some_and(|possible| !possible.is_disjoint(&search))),
+                        origins, origins, initial, call, next.id, None, Some(&aliases), mode,
+                        Some((value_point, output.id, end.id)))?;
+                    return Some(());
+                }
+            }
+        }
+    }
+
     // The forwarding call initializes the caller's sidecar exactly once;
     // these author-declared names move/copy only the checked address.
+    let PlainNameIdentity::Lexical(returned) = caller.sites.prepared_plain_name(slot.expression)? else { return None; };
     let aliases = std::cell::OnceCell::new();
     let mut bound = next;
     loop {
@@ -7712,6 +7736,7 @@ fn validate_checked_receiver_uses<'a, 'b>(
     origins: &BTreeSet<ReferenceOriginId>, originals: &BTreeSet<ReferenceOriginId>, binding: &ReferenceBindingId, call: CfgPointId, bind: CfgPointId,
     enclosing: Option<ByteSpan>, alias_rows: Option<&std::cell::OnceCell<CheckedReceiverAliasRows<'b>>>,
     mode: ScalarReferenceMutability,
+    forwarded_join: Option<(CfgPointId, CfgPointId, CfgPointId)>,
 ) -> Option<BTreeSet<CfgPointId>> {
     let mut uses = BTreeSet::new();
     let mut loaded_outputs = BTreeSet::new();
@@ -7719,6 +7744,7 @@ fn validate_checked_receiver_uses<'a, 'b>(
     let mut moved_holders = HashSet::new();
     let mut alias_binds = HashSet::new();
     let mut joined_moves = BTreeMap::<CfgPointId, [bool; 2]>::new();
+    let mut reached_forwarded_join = false;
     let is_exclusive_holder = |actual: &ReferenceBindingId, moved: &HashSet<&ReferenceBindingId>|
         mode == ScalarReferenceMutability::Mutable && (actual == binding || moved.contains(actual));
     for point in points {
@@ -7732,6 +7758,10 @@ fn validate_checked_receiver_uses<'a, 'b>(
             // Each branch must move the same set of original addresses.
             // Keep the call's backing obligation with its existing owner.
             if moves != [true, true] || actual_origins != originals { return None; }
+            if forwarded_join.is_some_and(|(join, _, _)| join == point.id) {
+                reached_forwarded_join = true;
+                continue;
+            }
             let [destination] = point.successors.as_slice() else { return None; };
             let destination = caller.cfg.points.get(destination.0)?;
             if destination.scope != point.scope { return None; }
@@ -7746,6 +7776,12 @@ fn validate_checked_receiver_uses<'a, 'b>(
                 || !aliases.insert(alias) || !alias_binds.insert(destination.id)
             { return None; }
             moved_holders.insert(alias);
+            continue;
+        }
+        if reached_forwarded_join
+            && forwarded_join.is_some_and(|(_, output, end)| point.id == output || point.id == end)
+        {
+            if actual_origins != originals { return None; }
             continue;
         }
         if let CfgPointKind::Bind { binding: alias } = &point.kind {
@@ -7863,7 +7899,8 @@ fn validate_checked_receiver_uses<'a, 'b>(
         }) if expression_span(left) == point.source_span.range && expression_span(right) == next.source_span.range)
         { return None; }
     }
-    (alias_binds.is_empty() && joined_moves.is_empty()).then_some(uses)
+    (alias_binds.is_empty() && joined_moves.is_empty()
+        && (forwarded_join.is_none() || reached_forwarded_join)).then_some(uses)
 }
 
 #[derive(Clone, Copy)]
