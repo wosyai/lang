@@ -1372,6 +1372,7 @@ pub(super) type OrdinaryArrayReceiver = (
 
 #[derive(Default)]
 pub(super) struct AggregateFlowResult {
+    pub(super) exclusive_join_moves: BTreeMap<CfgPointId, ExclusiveCheckedJoin>,
     selected_mixed: Option<LocalReceiptChoice>,
     pub(super) local_choice_reader_calls: BTreeMap<CfgPointId, (CfgPointId, OccurrenceOrdinal)>,
     pub(super) conditional_input_regions: BTreeMap<CfgPointId, ConditionalInputRegion>,
@@ -7690,6 +7691,22 @@ fn exact_receiver_alias_rows<'a>(caller: &Body<'a>) -> CheckedReceiverAliasRows<
     rows
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ExclusiveCheckedJoin {
+    pub(super) call: CfgPointId,
+    pub(super) terminals: [CfgPointId; 2],
+}
+
+fn exclusive_join_branch(
+    caller: &Body<'_>, exit: &ReferenceFlowPoint, terminal: CfgPointId, call: CfgPointId,
+) -> Option<(CfgPointId, usize)> {
+    if !matches!(exit.kind, CfgPointKind::ScopeExit) { return None; }
+    let [join] = exit.successors.as_slice() else { return None; };
+    let proof = caller.facts?.exclusive_join_moves.get(join)?;
+    if proof.call != call || !matches!(caller.cfg.points.get(join.0)?.kind, CfgPointKind::Join) { return None; }
+    Some((*join, proof.terminals.iter().position(|&point| point == terminal)?))
+}
+
 fn validate_checked_receiver_uses<'a, 'b>(
     caller: &Body<'b>, points: impl Iterator<Item = &'a ReferenceFlowPoint>,
     origins: &BTreeSet<ReferenceOriginId>, originals: &BTreeSet<ReferenceOriginId>, binding: &ReferenceBindingId, call: CfgPointId, bind: CfgPointId,
@@ -7701,6 +7718,7 @@ fn validate_checked_receiver_uses<'a, 'b>(
     let mut aliases = HashSet::new();
     let mut moved_holders = HashSet::new();
     let mut alias_binds = HashSet::new();
+    let mut joined_moves = BTreeMap::<CfgPointId, [bool; 2]>::new();
     let is_exclusive_holder = |actual: &ReferenceBindingId, moved: &HashSet<&ReferenceBindingId>|
         mode == ScalarReferenceMutability::Mutable && (actual == binding || moved.contains(actual));
     for point in points {
@@ -7710,6 +7728,26 @@ fn validate_checked_receiver_uses<'a, 'b>(
         if !actual_origins.is_subset(origins) || enclosing.is_some_and(|span|
             point.source_span.range.start < span.start || point.source_span.range.end > span.end
             || matches!(point.kind, CfgPointKind::ReturnOutput { .. } | CfgPointKind::Return)) { return None; }
+        if let Some(moves) = joined_moves.remove(&point.id) {
+            // Each branch must move the same set of original addresses.
+            // Keep the call's backing obligation with its existing owner.
+            if moves != [true, true] || actual_origins != originals { return None; }
+            let [destination] = point.successors.as_slice() else { return None; };
+            let destination = caller.cfg.points.get(destination.0)?;
+            if destination.scope != point.scope { return None; }
+            if let Some((join, branch)) = exclusive_join_branch(caller, destination, point.id, call) {
+                joined_moves.entry(join).or_default()[branch] = true;
+                continue;
+            }
+            let CfgPointKind::Bind { binding: alias } = &destination.kind else { return None; };
+            if alias.kind != ReferenceBindingKind::Declared || alias.source != binding.source
+                || alias.function_span != binding.function_span
+                || destination.possible_origins.as_ref() != Some(actual_origins)
+                || !aliases.insert(alias) || !alias_binds.insert(destination.id)
+            { return None; }
+            moved_holders.insert(alias);
+            continue;
+        }
         if let CfgPointKind::Bind { binding: alias } = &point.kind {
             if !alias_binds.remove(&point.id) || !aliases.contains(alias) { return None; }
             continue;
@@ -7800,7 +7838,12 @@ fn validate_checked_receiver_uses<'a, 'b>(
             if move_destination.is_some() { moved_holders.insert(alias); }
             continue;
         }
-        if move_destination.is_some() { return None; }
+        if let Some(exit) = move_destination {
+            if exit.scope != point.scope || actual_origins != originals { return None; }
+            let (join, branch) = exclusive_join_branch(caller, exit, point.id, call)?;
+            joined_moves.entry(join).or_default()[branch] = true;
+            continue;
+        }
         if matches!(&next.kind, CfgPointKind::ReadPlace { pointer_point: Some(pointer), reads_origin: false, .. } if *pointer == point.id)
             || mode == ScalarReferenceMutability::Mutable
                 && (matches!(&next.kind, CfgPointKind::AssignThrough { pointer_point, .. } if *pointer_point == point.id)
@@ -7820,7 +7863,7 @@ fn validate_checked_receiver_uses<'a, 'b>(
         }) if expression_span(left) == point.source_span.range && expression_span(right) == next.source_span.range)
         { return None; }
     }
-    alias_binds.is_empty().then_some(uses)
+    (alias_binds.is_empty() && joined_moves.is_empty()).then_some(uses)
 }
 
 #[derive(Clone, Copy)]

@@ -5815,6 +5815,17 @@ u64(u64,u64) observe = fn(count,selector) {
     let exclusive_index_moved = exclusive_index
         .replace("    original[1] = 91;", "    *!u64 moved = result; original[1] = 91;")
         .replace("*result = 37; u64 seen = *result", "*moved = 37; u64 seen = *moved");
+    let exclusive_index_joined = exclusive_index_moved.replace(
+        "*!u64 moved = result;",
+        "*!u64 moved = if (selector == 0) { *!u64 local = result; local } else { result };");
+    let exclusive_nested_join = exclusive_index_joined.replace("else { result };",
+        "else { if (selector == 1) { result } else { result } };");
+    let exclusive_field_join = exclusive_index_joined
+        .replace("struct Leaf", "struct Slots { u64[2] data; u64 sentinel; }\nstruct Leaf")
+        .replace("u64[2] original = [71,83];", "Slots original = { .data = [71,83]; .sentinel = 0; };")
+        .replace("original[", "original.data[")
+        .replace("original.data[1] = 91;", "original.data[1] = 91; original.sentinel = 1;")
+        .replace("10000 * original.data[1]", "10000 * original.data[1] + original.sentinel");
     let exclusive_multiple = exclusive(&peer_multi_null).replace(
         "if (result == null) { 0 } else { *result = 37; *result }",
         "u64 seen = if (result == null) { 0 } else { *result = 37; *result }; seen + 100 * original + 10000 * second");
@@ -5826,6 +5837,8 @@ u64(u64,u64) observe = fn(count,selector) {
             ("-relays-multi", &peer_multi), ("-relays-multi-null", &peer_multi_null),
             ("-relays-multi-discard-null", &discard), ("-exclusive", &exclusive_direct),
             ("-exclusive-index", &exclusive_index), ("-exclusive-index-moved", &exclusive_index_moved),
+            ("-exclusive-index-joined", &exclusive_index_joined),
+            ("-exclusive-nested-join", &exclusive_nested_join), ("-exclusive-field-join", &exclusive_field_join),
             ("-relays-multi-exclusive-null", &exclusive_multiple)] {
             let prepared = prepare(text).unwrap_or_else(|failure| panic!("{target_layout:?}/{suffix}: {:?}", failure.diagnostics));
             let build = analyze_scalar_build(&prepared);
@@ -5880,6 +5893,22 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %selector) {{
         assert!(build.diagnostics().iter().any(|diagnostic| diagnostic.labels.iter().any(|label|
             &overlapping_index[label.span.range.start as usize..label.span.range.end as usize] == "&!original[0]")),
             "{target_layout:?} lost the exclusive element loan after moving the mixed result: {:?}", build.diagnostics());
+        let overlapping_join = exclusive_index_joined.replace("original[1] = 91", "original[0] = 91");
+        let prepared = prepare(&overlapping_join).unwrap_or_else(|failure| panic!("typed overlapping join: {:?}", failure.diagnostics));
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().iter().any(|diagnostic| diagnostic.labels.iter().any(|label|
+            &overlapping_join[label.span.range.start as usize..label.span.range.end as usize] == "&!original[0]")),
+            "{target_layout:?} lost the exclusive element loan after the join: {:?}", build.diagnostics());
+        let different = exclusive_index_joined.replace("else { result };", "else { &!original[1] };");
+        let partial = different.replace("original[1] = 91;", "if (selector == 0) { *result = 91; };");
+        for (case, text, loan) in [("different backing", &different, "&!original[1]"),
+            ("partial move", &partial, "result")] {
+            let prepared = prepare(text).unwrap_or_else(|failure| panic!("{case}: {:?}", failure.diagnostics));
+            let build = analyze_scalar_build(&prepared);
+            assert!(build.diagnostics().iter().any(|diagnostic| diagnostic.labels.iter().any(|label|
+                text[label.span.range.start as usize..label.span.range.end as usize].trim() == loan)),
+                "{target_layout:?} lost the conflict for {case}: {:?}", build.diagnostics());
+        }
         let escaped = peer_multi.replace("_first", "first_relay");
         let prepared = prepare(&escaped).unwrap_or_else(|failure| panic!("public relay must reach typed flow: {:?}", failure.diagnostics));
         let build = analyze_scalar_build(&prepared);

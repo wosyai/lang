@@ -1506,6 +1506,15 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     terminals = [None, None];
                 }
                 self.proof_points.checked_join_values.push((join, terminals));
+                if let [Some(left), Some(right)] = terminals {
+                    let ty = &self.call_sites.structure.checked_types.expressions[&expression];
+                    if let Some(call) = self.exclusive_join_source(left, ty) {
+                        if self.exclusive_join_source(right, ty) == Some(call) {
+                            self.aggregate_result.exclusive_join_moves.insert(join,
+                                aggregate::ExclusiveCheckedJoin { call, terminals: [left, right] });
+                        }
+                    }
+                }
                 terminals.iter().all(Option::is_some)
             } else {
                 false
@@ -1588,6 +1597,21 @@ impl<'a> ReferenceFlowBuilder<'a> {
         } else {
             ReferenceValue::Other
         })
+    }
+
+    fn exclusive_join_source(&self, terminal: CfgPointId, ty: &ScalarType) -> Option<CfgPointId> {
+        if let Some(join) = self.aggregate_result.exclusive_join_moves.get(&terminal) {
+            return Some(join.call);
+        }
+        let point = self.cfg.points.get(terminal.0)?;
+        let CfgPointKind::Read { binding } = &point.kind else { return None; };
+        let [moved] = point.successors.as_slice() else { return None; };
+        let moved = self.cfg.points.get(moved.0)?;
+        if moved.scope != point.scope || !matches!(&moved.kind,
+            CfgPointKind::Move { owner, place, ty: moved_ty } if owner == binding
+                && place.binding == *binding && place.projections.is_empty() && moved_ty == ty)
+        { return None; }
+        self.projected_result_exclusive_holders.as_ref()?.get(binding).copied()
     }
 
     fn record_conditional_array_return(
@@ -6974,7 +6998,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             && place.projections.is_empty() && ty == &receiver.ty)
                     { return None; }
                     holders.get(source).copied()
-                });
+                })
+                .or_else(|| Some(self.aggregate_result.exclusive_join_moves.get(&initializer?)?.call));
             if let Some(call) = call {
                 self.projected_result_exclusive_holders.get_or_insert_with(HashMap::new).insert(id.clone(), call);
             }
