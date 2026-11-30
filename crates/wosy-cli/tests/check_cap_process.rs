@@ -757,6 +757,17 @@ fn check_exact_ranked_scalar_initializer_reports_both_reached_requirements() {
             assert_terminal(&fixture.run(&[scope,"--max-errors","2"]),71,b"",b"teneleven");
             assert_terminal(&fixture.run(&[scope,"--all-errors"]),71,b"",b"teneleven");
         }
+        // Two authored calls to the same declaration are two contexts,
+        // not a merged receipt or an independent unused function.
+        let repeated = invalid.replace("i32 observed=sample();",
+            "i32 first=sample(); i32 observed=sample();");
+        assert_ne!(repeated,invalid);
+        fixture.package("",layout,"dev","",&repeated);
+        for scope in ["--main-flow-only","--declared-package"] {
+            assert_terminal(&fixture.run(&[scope]),71,b"",b"ten");
+            assert_terminal(&fixture.run(&[scope,"--max-errors","3"]),71,b"",b"teneleventen");
+            assert_terminal(&fixture.run(&[scope,"--all-errors"]),71,b"",b"teneleventeneleven");
+        }
         let early = r#"core.require(false,{.stdout="";.stderr="early";.code=70;.files=[];});"#;
         let with_earlier = invalid.replace("i32 observed=sample();",
             &format!("{early}\ni32 observed=sample();"));

@@ -13524,14 +13524,30 @@ fn plan_closed_authored_roots(
             let by_span=project.modules[root_module].items.iter().enumerate().filter_map(|(item,decl)|
                 match decl {ScalarItem::Function(f)=>Some((f.name_span,(root_module,item))),_=>None})
                 .collect::<HashMap<_,_>>();
-            for (&site,selected) in &topology.call_targets {
-                let ModuleInitializationCallTarget::Direct {declaration,concrete:ConcreteCallSelection::Declaration}=selected
-                    else {continue;};
+            let startup_block=topology.structure.blocks.get(topology.structure.root.0)
+                .ok_or(ProjectCheck::MissingRootOccurrences)?;
+            let mut eligible_launches=HashMap::<PreparedCallable,HashSet<OccurrenceOrdinal>>::new();
+            // Select only direct calls that the actual initializer cursor
+            // can evaluate as a whole binding value. A call under another
+            // expression, an indirect use or an executable item cannot
+            // borrow this lane merely by having the same signature.
+            for item in &startup_block.items {
+                let BlockItemKind::Binding(binding)=&item.kind else {continue;};
+                let BindingInitialization::Outputs(outputs)=&binding.initialization else {continue;};
+                let [receiver]=binding.receivers() else {continue;};
+                if receiver.ty!=ScalarType::I32 || receiver.contextual_storage.is_some() ||
+                    !outputs.secondary.is_empty() {continue;}
+                let site=outputs.primary;
+                let Some(ModuleInitializationCallTarget::Direct {declaration,concrete:ConcreteCallSelection::Declaration})
+                    =topology.call_targets.get(&site) else {continue;};
                 if &declaration.source!=root ||
                     !topology.checked_call_signatures.get(&site).is_some_and(|s| s.parameters.is_empty() &&
                         matches!(s.outputs.outputs.as_slice(),[out] if out.ty==ScalarType::I32))
                 {continue;}
                 let Some(&launch)=by_span.get(&declaration.range) else {continue;};
+                eligible_launches.entry(launch).or_default().insert(site);
+            }
+            for (launch, sites) in eligible_launches {
                 let Some(graph)=concrete_ranked_scalar_graph(project,calls,launch) else {continue;};
                 let Some(census)=source_call_census::SourceCallCensus::build(project,calls,graph.iter().copied())
                     else {continue;};
@@ -13541,7 +13557,8 @@ fn plan_closed_authored_roots(
                         uses.sites.is_empty() || !uses.escapes.is_empty() ||
                         uses.sites.iter().any(|use_site| use_site.site.is_none() || use_site.kind!=SourceUseKind::Direct ||
                             match &use_site.owner {
-                                SourceOwner::Initialization(module)=>*module!=root_module || target!=launch || use_site.site!=Some(site),
+                                SourceOwner::Initialization(module)=>*module!=root_module || target!=launch ||
+                                    !use_site.site.is_some_and(|site|sites.contains(&site)),
                                 SourceOwner::Function {declaration,arms}=>!arms.is_empty() || !graph.contains(declaration),
                             }))
                 }) {continue;}
