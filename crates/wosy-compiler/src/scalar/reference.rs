@@ -17027,7 +17027,7 @@ impl ProjectCallSiteResults {
         escaped: &HashSet<SourceSpan>,
         aliases: &HashMap<SourceSpan, ModuleArrayAliasCandidate>,
     ) -> Option<ModuleArrayExtentSource> {
-        let ScalarExpression::Call { span, .. } = &binding.value else { return None; };
+        let ScalarExpression::Call { span, receiver, .. } = &binding.value else { return None; };
         let ModuleInitializationDetail::Occurrences(initializer) =
             &self.initialization_region(caller)?.detail else { return None; };
         let mut calls = initializer.call_targets.iter().filter(|(point, _)|
@@ -17037,10 +17037,15 @@ impl ProjectCallSiteResults {
         let (declaration, alias) = match selected {
             ModuleInitializationCallTarget::Direct { declaration, concrete: ConcreteCallSelection::Declaration } =>
                 (declaration, None),
-            ModuleInitializationCallTarget::CallableBinding(alias)
-                if alias.source == prepared.project().modules[caller].source
-                    && alias.range.end < binding.span.start && !escaped.contains(alias) =>
-            {
+            ModuleInitializationCallTarget::CallableBinding(alias) if !escaped.contains(alias) => {
+                let caller = &prepared.project().modules[caller];
+                let initialized = match receiver {
+                    None => alias.source == caller.source && alias.range.end < binding.span.start,
+                    Some(qualifier) => caller.namespace_bindings.iter().any(|namespace|
+                        namespace.binding == *qualifier && namespace.target == alias.source
+                            && namespace.span.end < binding.span.start),
+                };
+                if !initialized { return None; }
                 (&aliases.get(alias)?.initial, Some(alias))
             }
             _ => return None,

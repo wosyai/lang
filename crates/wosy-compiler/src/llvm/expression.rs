@@ -834,12 +834,19 @@ pub(super) fn emit_module_array_initializer<'ctx, 'module>(
     let Some(ScalarType::Callable { parameters, .. }) = state.signatures.get(target) else {
         return Err(state.missing_prepared_signature(target));
     };
-    let alias_callee = if let crate::scalar::ModuleArrayExtentSource::Alias { routes, .. } = &origin {
-        let ScalarExpression::Call { receiver: None, name, .. } = &binding.value else {
+    let alias_callee = if let crate::scalar::ModuleArrayExtentSource::Alias { binding: alias, routes } = &origin {
+        let ScalarExpression::Call { receiver, name, .. } = &binding.value else {
             return Err("module array alias call is outside its prepared module".into());
         };
-        let (storage, _) = state.globals.get(name).ok_or("missing module array callable alias storage")?;
-        if state.globals.4.get(&storage.as_pointer_value()) != routes.first().map(|(target, _)| target) {
+        let globals = if receiver.is_some() {
+            let project = state.project_names.ok_or("qualified module array alias lacks project scope")?;
+            let position = *project.positions.get(&alias.source).ok_or("unknown module array alias scope")?;
+            &project.scopes[position].globals
+        } else {
+            state.globals
+        };
+        let (storage, _) = globals.get(name).ok_or("missing module array callable alias storage")?;
+        if globals.4.get(&storage.as_pointer_value()) != routes.first().map(|(target, _)| target) {
             return Err("module array callable alias changed its prepared storage".into());
         }
         Some(state.builder.build_load(context.ptr_type(AddressSpace::default()),
