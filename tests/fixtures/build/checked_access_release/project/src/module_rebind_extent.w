@@ -5,7 +5,8 @@ unsafe {
     *?u8 replacement = core.alloc(5, 1);
     if (replacement == null) { core.system_panic(); };
     core.free(&bytes);
-    core.rebind(&bytes, replacement, 5);
+    u64 new_count = count + 2;
+    core.rebind(&bytes, replacement, new_count);
 };
 if (core.array_len(&bytes) != 5) { core.system_panic(); };
 bytes[4] = 19;

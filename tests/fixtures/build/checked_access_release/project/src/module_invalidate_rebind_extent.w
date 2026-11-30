@@ -6,7 +6,8 @@ unsafe {
     if (replacement == null) { core.system_panic(); };
     core.free(core.pointer_cast<*?u8>(&?bytes));
     core.invalidate(&bytes);
-    core.rebind(&bytes, replacement, 5);
+    u64 new_count = count + 2;
+    core.rebind(&bytes, replacement, new_count);
 };
 if (core.array_len(&bytes) != 5) { core.system_panic(); };
 bytes[4] = 29;

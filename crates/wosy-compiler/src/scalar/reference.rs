@@ -16730,59 +16730,64 @@ fn module_array_assignment(
 }
 
 fn module_array_rebind_uses(initializer: &ModuleInitializationTopology, source: &SourceIdentity) -> HashSet<OccurrenceOrdinal> {
+    let is_core = |call, operation| initializer.call_targets.get(&call) ==
+        Some(&ModuleInitializationCallTarget::Core(operation));
+    let owner_place = |call| {
+        let place = initializer.structure.direct_extent_place(call)?;
+        let owner = initializer.structure.module_address_declaration(place)?;
+        (&owner.source == source).then_some((owner, place))
+    };
+    let raw_released_owner = |release| {
+        if !is_core(release, CoreOperationId::Free) {
+            return None;
+        }
+        let OccurrenceNode::Expression(cast) = initializer.structure.edges.get(&(
+            OccurrenceParent::Expression(release), OccurrenceEdge::CallArgument(0),
+        ))? else { return None; };
+        if !is_core(*cast, CoreOperationId::PointerCast)
+            || !initializer_call_has_raw_argument(initializer, *cast)
+            || !initializer_call_has_raw_argument(initializer, release)
+        {
+            return None;
+        }
+        owner_place(*cast)
+    };
     let mut accepted = HashSet::new();
     for block in &initializer.structure.blocks {
-        for pair in block.items.windows(2) {
-            let [BlockItem { kind: BlockItemKind::Evaluation { expression: release }, .. },
-                BlockItem { kind: BlockItemKind::Evaluation { expression: rebind }, .. }] = pair else { continue; };
-            if initializer.call_targets.get(release) != Some(&ModuleInitializationCallTarget::Core(CoreOperationId::Free))
-                || initializer.call_targets.get(rebind) != Some(&ModuleInitializationCallTarget::Core(CoreOperationId::Rebind))
-                || !initializer.checked_call_signatures.get(release).is_some_and(|signature|
+        let mut released = HashMap::new();
+        let mut previous = None;
+        for item in &block.items {
+            let BlockItemKind::Evaluation { expression } = &item.kind else {
+                previous = None;
+                continue;
+            };
+            let prior = previous.replace(*expression);
+            let Some((owner, place)) = owner_place(*expression) else { continue; };
+            if is_core(*expression, CoreOperationId::Free)
+                && initializer.checked_call_signatures.get(expression).is_some_and(|signature|
                     matches!(signature.parameters.as_slice(), [ScalarType::CheckedReference { .. }]))
             {
-                continue;
-            }
-            let (Some(release), Some(rebind)) = (initializer.structure.direct_extent_place(*release),
-                initializer.structure.direct_extent_place(*rebind)) else { continue; };
-            let owner = initializer.structure.module_address_declaration(release);
-            if owner.is_some_and(|owner| &owner.source == source)
-                && owner == initializer.structure.module_address_declaration(rebind)
-            {
-                accepted.extend([release, rebind]);
-            }
-        }
-        for triple in block.items.windows(3) {
-            let [BlockItem { kind: BlockItemKind::Evaluation { expression: release }, .. },
-                BlockItem { kind: BlockItemKind::Evaluation { expression: invalidate }, .. },
-                BlockItem { kind: BlockItemKind::Evaluation { expression: rebind }, .. }] = triple else { continue; };
-            if initializer.call_targets.get(release) != Some(&ModuleInitializationCallTarget::Core(CoreOperationId::Free))
-                || initializer.call_targets.get(invalidate) != Some(&ModuleInitializationCallTarget::Core(CoreOperationId::Invalidate))
-                || initializer.call_targets.get(rebind) != Some(&ModuleInitializationCallTarget::Core(CoreOperationId::Rebind))
-            { continue; }
-            let Some(OccurrenceNode::Expression(cast)) = initializer.structure.edges.get(&(
-                OccurrenceParent::Expression(*release), OccurrenceEdge::CallArgument(0),
-            )) else { continue; };
-            if initializer.call_targets.get(cast) != Some(&ModuleInitializationCallTarget::Core(CoreOperationId::PointerCast))
-                || !initializer.checked_call_signatures.get(cast).is_some_and(|signature|
-                    matches!(signature.parameters.as_slice(), [ScalarType::RawPointer(_)]))
-                || !initializer.checked_call_signatures.get(release).is_some_and(|signature|
-                    matches!(signature.parameters.as_slice(), [ScalarType::RawPointer(_)]))
-            { continue; }
-            let (Some(raw), Some(invalidate), Some(rebind)) = (
-                initializer.structure.direct_extent_place(*cast),
-                initializer.structure.direct_extent_place(*invalidate),
-                initializer.structure.direct_extent_place(*rebind),
-            ) else { continue; };
-            let owner = initializer.structure.module_address_declaration(raw);
-            if owner.is_some_and(|owner| &owner.source == source)
-                && owner == initializer.structure.module_address_declaration(invalidate)
-                && owner == initializer.structure.module_address_declaration(rebind)
-            {
-                accepted.extend([raw, invalidate, rebind]);
+                released.insert(owner, (place, None));
+            } else if is_core(*expression, CoreOperationId::Invalidate) {
+                if let Some((raw_owner, raw)) = prior.and_then(raw_released_owner) {
+                    if raw_owner == owner {
+                        released.insert(owner, (place, Some(raw)));
+                    }
+                }
+            } else if is_core(*expression, CoreOperationId::Rebind) {
+                if let Some((withdrawal, raw)) = released.remove(owner) {
+                    accepted.extend([withdrawal, place]);
+                    accepted.extend(raw);
+                }
             }
         }
     }
     accepted
+}
+
+fn initializer_call_has_raw_argument(initializer: &ModuleInitializationTopology, call: OccurrenceOrdinal) -> bool {
+    initializer.checked_call_signatures.get(&call).is_some_and(|signature|
+        matches!(signature.parameters.as_slice(), [ScalarType::RawPointer(_)]))
 }
 
 fn module_array_availability_blocks(initializer: &ModuleInitializationTopology) -> HashSet<BlockOrdinal> {
