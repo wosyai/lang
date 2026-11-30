@@ -17342,10 +17342,15 @@ impl ProjectCallSiteResults {
             if function.body.unsafe_context || !function.generic_parameters.is_empty()
                 || !function.overload_arms.is_empty() { return None; }
             let nodes = prepared.bind_callable_body_call_nodes(module_index, item, None, &function.body).ok()?;
-            let return_calls = match function.body.items.as_slice() {
-                [ScalarBlockItem::Expression(expression)] => module_extent_return_calls(expression),
-                _ => None,
-            };
+            let return_calls = function.body.items.split_last().and_then(|(last, prefix)| {
+                let ScalarBlockItem::Expression(expression) = last else { return None; };
+                if !prefix.iter().all(|item| matches!(item, ScalarBlockItem::LocalBinding(binding)
+                    if !binding.is_allocation && binding.receivers.iter().all(|receiver|
+                        aggregate::ordinary_value(&receiver.ty)))) {
+                    return None;
+                }
+                module_extent_return_calls(expression)
+            });
             if let Some(calls) = return_calls {
                 if escaped.contains(&target) || function.body.final_expressions().count() != 1 { return None; }
                 let mut spans = Vec::with_capacity(calls.len());
