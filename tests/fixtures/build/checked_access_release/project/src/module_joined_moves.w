@@ -8,8 +8,12 @@ right[2] = 11;
 alternate[4] = 13;
 bool chosen = true;
 if (chosen) {
-    right, alternate = alternate, right;
-    left = right;
+    if (core.array_len(&right) == 3) {
+        right, alternate = alternate, right;
+        left = right;
+    } else {
+        left = right;
+    };
 } else {
     left = right;
 };
