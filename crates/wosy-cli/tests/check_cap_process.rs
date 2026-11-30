@@ -809,6 +809,41 @@ fn check_exact_ranked_scalar_initializer_reports_both_reached_requirements() {
 }
 
 #[test]
+fn check_ranked_actual_callback_keeps_typed_argument_and_selected_declaration() {
+    let source=r#"%%start
+        unit(i32) checked=fn(value){
+            if(value<12){
+                core.require(value>=0&&value<11,{.stdout="";.stderr="callback";.code=73;.files=[];});
+                checked(value+1);
+            };
+        };
+        unit(i32) sibling=fn(value){
+            core.require(value<10,{.stdout="";.stderr="sibling";.code=74;.files=[];});
+        };
+        unit((unit(i32)),i32) relay=fn(op,value){op(value);};
+        i32() sample=fn{relay(checked,10);7};
+        i32 observed=sample();
+        core.require(observed==7,{.stdout="";.stderr="return";.code=76;.files=[];});
+    %%end"#;
+    for layout in ["native","wasm-wasip1"] {
+        let fixture=Fixture::new();
+        for (text,code,diagnostic) in [
+            (source.replace("value<11","value<12"),0,&b""[..]),
+            (source.to_owned(),73,&b"callback"[..]),
+            (source.replace("relay(checked,10)","relay(sibling,10);relay(checked,10)"),74,&b"siblingcallback"[..]),
+        ] {
+            fixture.package("",layout,"dev","",&text);
+            assert_terminal(&fixture.run(&["--main-flow-only","--all-errors"]),code,b"",diagnostic);
+        }
+        // A real sibling call does not justify closing a dormant callback:
+        // its declaration was not consumed at this initializer occurrence.
+        let valid=source.replace("value<11","value<12");
+        fixture.package("",layout,"dev","",&valid);
+        assert!(!fixture.run(&["--declared-package","--all-errors"]).status.success());
+    }
+}
+
+#[test]
 fn check_nested_actual_callback_route_reuses_shape_not_lexical_values() {
     let app = |startup: &str| format!(r#"%%start
         unit(i32) _private = fn(value) {{

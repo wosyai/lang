@@ -3274,6 +3274,12 @@ fn concrete_ranked_scalar_graph(project:&ScalarProject,calls:&ProjectCallSiteRes
         for call in &body.call_occurrences {
             let site=call.ordinal;
             if body.structure.checker_directives.contains_key(&site) {continue;}
+            if let Some(route)=prepare_body_callable_forwarder(project,calls,current,body,site) {
+                // The relay chain is already checked to forward exactly
+                // the selected value without other reachable operations.
+                pending.push(route.callback);
+                continue;
+            }
             let signature=body.checked_call_signatures.get(&site)?;
             let child=authenticate_prepared_direct_edge(project,calls,current.0,body,site,signature)?;
             pending.push(child);

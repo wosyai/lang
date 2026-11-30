@@ -84,7 +84,7 @@ enum Task {
     Branch(OccurrenceOrdinal,BlockOrdinal,Option<BlockOrdinal>,Output),
     Short(OccurrenceOrdinal,bool,OccurrenceOrdinal),
     RecordEvaluatedRight(OccurrenceOrdinal),
-    Call(OccurrenceOrdinal,usize),
+    Call(OccurrenceOrdinal,usize,Option<super::PreparedCallbackRoute>),
     Finish(Option<SourceSpan>,ScalarType),
 }
 
@@ -1232,9 +1232,14 @@ pub(super) fn run<'a>(
                 } else {
                     let signature=body.checked_call_signatures.get(&at)?;
                     if !matches!(signature.outputs.outputs.as_slice(),[out] if &out.ty==ty) { return None; }
-                    tasks.push(Task::Call(at,signature.parameters.len()));
-                    charge_call_work(&mut work,signature.parameters.len())?;
-                    for (i,ty) in signature.parameters.iter().enumerate().rev() {
+                    let route=if concrete.is_some() && !evaluating_requirement {
+                        super::prepare_body_callable_forwarder(project,calls,frame.target,body,at)
+                    } else { None };
+                    let first=usize::from(route.is_some());
+                    let n=signature.parameters.len().checked_sub(first)?;
+                    tasks.push(Task::Call(at,n,route));
+                    charge_call_work(&mut work,n)?;
+                    for (i,ty) in signature.parameters.iter().enumerate().rev().filter(|(i,_)|*i>=first) {
                         let arg=edge(at,OccurrenceEdge::CallArgument(i))?;
                         if st.checked_types.expressions.get(&arg)?!=ty { return None; }
                         tasks.push(Task::Eval(arg));
@@ -1458,11 +1463,12 @@ pub(super) fn run<'a>(
                 charge_call_work(&mut work,1)?;
                 traces.as_mut()?.last_mut()?.push(ObservedStep::Branch {site:span(site)?,accepted:*accepted});
             }
-            Task::Call(site,n) => {
+            Task::Call(site,n,route) => {
                 let args=values.split_off(values.len().checked_sub(n)?).into_iter().map(scalar).collect::<Option<Vec<_>>>()?;
                 let signature=body.checked_call_signatures.get(&site)?;
                 let [out]=signature.outputs.outputs.as_slice() else { return None; };
-                if !signature.parameters.iter().cloned().eq(args.iter().map(ExactValue::ty)) { return None; }
+                let first=usize::from(route.is_some());
+                if !signature.parameters.get(first..)?.iter().cloned().eq(args.iter().map(ExactValue::ty)) { return None; }
                 if body.resolved_call_site(site)?.target==ResolvedCallTarget::Core(super::super::CoreOperationId::SintToFloat) {
                     let [ExactValue::Integer(ScalarType::I32,value)]=args.as_slice() else { return None; };
                     if out.ty!=ScalarType::F32 { return None; }
@@ -1495,7 +1501,15 @@ pub(super) fn run<'a>(
                     values.push(ResultValue::Scalar(ExactValue::Integer(target, converted)));
                     continue;
                 }
-                let child=authenticate_prepared_direct_edge(project,calls,frame.target.0,body,site,signature)?;
+                let child=if let Some(route)=route {
+                    let batch=concrete.as_mut()?;
+                    if route.relays.iter().any(|relay|active.contains(relay)) {return None;}
+                    charge_call_work(&mut work,route.relays.len())?;
+                    batch.reached.extend(route.relays);
+                    route.callback
+                } else {
+                    authenticate_prepared_direct_edge(project,calls,frame.target.0,body,site,signature)?
+                };
                 if evaluating_requirement && child.0!=frame.target.0 { return None; }
                 if child.0!=frame.target.0 && !completed_namespace_owner(owner,&project.modules.get(child.0)?.source,child.0,Some(visits)) {
                     return None;
