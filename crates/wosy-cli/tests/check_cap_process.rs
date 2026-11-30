@@ -1154,12 +1154,26 @@ fn check_ranked_explicit_wrapping_add_uses_only_proven_nonwrapping_edges() {
         }
         let unsafe_rank=closed.replace("if(i<12)","if(i>=0&&i<2147483647)")
             .replace("i>=0&&i<12","i>=0&&i<2147483647").replace("_walk(0)","_walk(2147483646)");
-        fs::write(&file,unsafe_rank).unwrap();
-        let refused=fixture.run(&["--main-flow-only"]);
-        match refused.status.code() {
-            Some(2)=>assert!(refused.stdout.is_empty()),
-            Some(72)=>assert_terminal(&refused,72,b"",b"result"),
-            _=>panic!("an actual wrap was admitted as an increasing step: {refused:?}"),
+        fs::write(&file,&unsafe_rank).unwrap();
+        for scope in ["--main-flow-only","--declared-package"] {
+            assert_terminal(&fixture.run(&[scope]),72,b"",b"result");
+            assert_terminal(&fixture.run(&[scope,"--all-errors"]),72,b"",b"result");
+        }
+        let actual=app.replace("observed==14","observed==-2147483643");
+        fs::write(fixture.0.join("src/main.w"),actual).unwrap();
+        for scope in ["--main-flow-only","--declared-package"] {
+            assert_terminal(&fixture.run(&[scope]),0,b"",b"");
+            assert_terminal(&fixture.run(&[scope,"--all-errors"]),0,b"",b"");
+        }
+        // A closed successor still executes its own original require.
+        let wrapped_with_output=unsafe_rank.replace("}else{i}",r#"}else{
+            core.require(i>=0,{.stdout="";.stderr="closed wrap";.code=74;.files=[];});
+            i
+        }"#);
+        fs::write(&file,wrapped_with_output).unwrap();
+        for scope in ["--main-flow-only","--declared-package"] {
+            assert_terminal(&fixture.run(&[scope]),74,b"",b"closed wrap");
+            assert_terminal(&fixture.run(&[scope,"--all-errors"]),74,b"",b"closed wrap");
         }
         if layout=="wasm-wasip1" {
             let manifest=format!("{DEV_EXPORTS}entry = \"exposed\"\n");

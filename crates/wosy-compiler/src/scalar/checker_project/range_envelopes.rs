@@ -1393,6 +1393,58 @@ fn independent_ranked_return_leaf(frame:Frame<'_>,at:OccurrenceOrdinal,ty:&Scala
             .is_some_and(|literal|integer_literal_fits_type(literal,ty)))
 }
 
+/// A concrete recursive successor already selects a call-free return
+/// arm. This proves a closed activation, not a decreasing backedge.
+pub(super) fn exact_wrapped_successor_exits<'a>(
+    project:&'a ScalarProject,calls:&'a ProjectCallSiteResults,target:PreparedCallable,
+    recursive_site:OccurrenceOrdinal,ty:&ScalarType,value:&BigInt,
+) -> Option<()> {
+    let mut analysis=PreparedEnvelopes::new(project,calls);
+    let frame=analysis.frame_without_formal_mutation(target)?;
+    let body=frame.body;
+    let st=&body.structure;
+    let [slot]=body.boundary.parameters.as_slice() else {return None;};
+    let [output]=body.boundary.results.as_slice() else {return None;};
+    if &slot.ty!=ty || &output.ty!=ty || !integer_literal_fits_type(value,ty)
+        || !body.checker_closed_calling_frame() || !body.callable_escapes.is_empty()
+        || !body.allocation_length_call_targets.is_empty() || !st.module_storage_uses.is_empty()
+        || st.blocks.iter().any(|block|block.unsafe_context)
+    {return None;}
+    let mut ordinary=body.call_occurrences.iter()
+        .filter(|call|!st.checker_directives.contains_key(&call.ordinal));
+    if ordinary.next()?.ordinal!=recursive_site || ordinary.next().is_some() {return None;}
+    let OccurrenceNode::Expression(argument)=*st.edges.get(&(
+        OccurrenceParent::Expression(recursive_site),OccurrenceEdge::CallArgument(0)))? else {return None;};
+    let (_,BinaryOperator::WrappingAdd,_)=st.prepared_machine_integer_binary.get(&argument)?
+        else {return None;};
+    let result=frame.output(st.root)?;
+    let ConditionalRegion::Value{condition,then_block,else_block,..}=body.conditionals.get(&result)?
+        else {return None;};
+    let block_calls=|block:usize| {
+        let last=st.blocks.get(block)?.items.last()?;
+        let BlockItemKind::FinalOutput(slot)=&last.kind else {return None;};
+        Some(slot.output==0 && slot.expression==recursive_site)
+    };
+    let (reentry_when,exit)=match (block_calls(then_block.0)?,block_calls(else_block.0)?) {
+        (true,false)=>(true,*else_block),
+        (false,true)=>(false,*then_block),
+        _=>return None,
+    };
+    let (end,preceding)=st.blocks.get(exit.0)?.items.split_last()?;
+    let BlockItemKind::FinalOutput(slot)=&end.kind else {return None;};
+    if slot.output!=0 || !independent_ranked_return_leaf(frame,slot.expression,ty)
+        || preceding.iter().any(|item| !matches!(&item.kind,
+            BlockItemKind::Evaluation{expression} if st.checker_directives.contains_key(expression)))
+    {return None;}
+    let row=Rc::new(vec![Some(Envelope::exact(value.clone()))].into());
+    // Reject unknown/overapproximated guards; only a proven impossible
+    // recursive arm on the actual next formal admits this activation.
+    matches!(analysis.evaluate(frame,*condition,Need::Bool(reentry_when),Rc::clone(&row))?.lanes()?,None)
+        .then_some(())?;
+    analysis.evaluate(frame,*condition,Need::Bool(!reentry_when),row)?.lanes()??;
+    Some(())
+}
+
 /// Close requirements on a storage-free independent scalar ingress.
 /// None leaves the root with the ordinary symbolic search.
 pub(super) fn close_independent_ranked_scalar<'a>(

@@ -1612,7 +1612,17 @@ pub(super) fn run<'a>(
                         // from how a predicate reads storage.
                         *dispatch.range_ranks.entry(child).or_insert_with(|| structural_advancing_range(body,child)));
                     if let Some(rank)=advancing {
-                        rank.decreases(&frame.slots,bindings,&args,body,storage)?;
+                        if rank.decreases(&frame.slots,bindings,&args,body,storage).is_none() {
+                            // The machine operator supplied the exact
+                            // successor. A wrapped successor is allowed
+                            // only if that separate activation is proven
+                            // closed before any possible recursive call.
+                            let [ExactValue::Integer(ty,next)]=args.as_slice() else {return None;};
+                            let ExactValue::Integer(old_ty,prior)=frame.slots.get(bindings.first()?)?
+                                else {return None;};
+                            if ty!=old_ty || next>=prior {return None;}
+                            super::range_envelopes::exact_wrapped_successor_exits(project,calls,child,site,ty,next)?;
+                        }
                         None
                     } else if let Some(rank)=dispatch.counter_ranks.entry(child)
                         .or_insert_with(||ModuleCounterRank::plan(body,child,owner)).as_ref()
