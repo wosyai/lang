@@ -16703,6 +16703,43 @@ fn module_extent_return_calls(root: &ScalarExpression) -> Option<Vec<&ScalarExpr
     Some(calls)
 }
 
+fn module_constructor_retains_allocation(
+    sites: &FunctionCallSites, owner: &ReferenceBindingId, returned: OccurrenceOrdinal,
+) -> bool {
+    let PlainNameFacts::Prepared(names) = &sites.plain_names else { return false; };
+    let DirectDestinationFacts::Prepared(destinations) = &sites.direct_destinations else { return false; };
+    let NamedPlaceRootFacts::Prepared(roots) = &sites.named_place_roots else { return false; };
+    if names.iter().any(|(&point, name)| point != returned
+        && matches!(name, PlainNameIdentity::Lexical(binding) if binding == owner))
+        || destinations.values().any(|target|
+            matches!(target, DirectDestinationIdentity::Existing(binding) if binding == owner))
+    {
+        return false;
+    }
+    let owner_places: Vec<_> = roots.iter().filter_map(|(&place, root)|
+        matches!(root, NamedPlaceRootIdentity::Lexical(binding) if binding == owner).then_some(place)).collect();
+    if owner_places.is_empty() { return true; }
+    let parents: HashMap<_, _> = sites.structure.edges.iter().filter_map(|(&site, node)|
+        match node { OccurrenceNode::Place(place) => Some((*place, site)), _ => None }).collect();
+    owner_places.into_iter().all(|root| {
+        let Some(&(OccurrenceParent::Place(mut projection), OccurrenceEdge::PlaceBase)) = parents.get(&root)
+            else { return false; };
+        if !sites.structure.edges.contains_key(&(OccurrenceParent::Place(projection), OccurrenceEdge::PlaceIndex)) {
+            return false;
+        }
+        loop {
+            match parents.get(&projection) {
+                Some(&(OccurrenceParent::Place(parent), OccurrenceEdge::PlaceBase)) => projection = parent,
+                Some((OccurrenceParent::Expression(expression), OccurrenceEdge::ExpressionPlace)) =>
+                    return sites.structure.checked_types.expressions.get(expression).is_some_and(aggregate::ordinary_value),
+                Some((OccurrenceParent::Block(_), OccurrenceEdge::AssignmentDestination { .. })) =>
+                    return sites.structure.checked_types.places.get(&projection).is_some_and(aggregate::ordinary_value),
+                _ => return false,
+            }
+        }
+    })
+}
+
 fn module_array_assignment(
     initializer: &ModuleInitializationTopology,
     group: &AssignmentGroup,
@@ -17092,16 +17129,23 @@ impl ProjectCallSiteResults {
                 routes.push((target, ModuleArrayReturnSite::Forward(spans.into())));
                 continue;
             }
-            let [ScalarBlockItem::LocalBinding(allocation), ScalarBlockItem::Expression(returned @ ScalarExpression::Name { .. })] =
-                function.body.items.as_slice() else { return None; };
-            if !allocation.is_allocation || function.body.final_expressions().count() != 1 { return None; }
-            let [allocated] = allocation.receivers.as_slice() else { return None; };
+            let mut outputs = function.body.final_expressions();
+            let (returned @ ScalarExpression::Name { .. }, _) = outputs.next()? else { return None; };
+            if outputs.next().is_some() { return None; }
+            let owner = nodes.lexical_expression_binding(returned)?;
+            let allocated = function.body.items.iter().find_map(|item| {
+                let ScalarBlockItem::LocalBinding(allocation) = item else { return None; };
+                let [allocated] = allocation.receivers.as_slice() else { return None; };
+                (allocation.is_allocation && allocated.name_span == owner.declaration_span).then_some(allocated)
+            })?;
             if !aggregate::same_runtime_array_type(&allocated.ty, &binding.declared_type) { return None; }
             let length = allocated.allocation_length.as_ref()?;
-            if nodes.lexical_expression_declaration(returned) != Some(allocated.name_span)
-                || nodes.checked_expression_type(length) != Some(&ScalarType::U64)
+            let sites = self.function_body(module_index, item, None)?;
+            if nodes.checked_expression_type(length) != Some(&ScalarType::U64)
+                || !module_constructor_retains_allocation(sites, owner, OccurrenceOrdinal(nodes.expression_ordinal(returned)?))
             { return None; }
-            if let Some(position) = (alias.is_none() && routes.is_empty()).then(|| nodes.lexical_expression_declaration(length)).flatten()
+            if let Some(position) = (alias.is_none() && routes.is_empty() && function.body.items.len() == 2)
+                .then(|| nodes.lexical_expression_declaration(length)).flatten()
                 .and_then(|formal| function.parameter_spans.iter().position(|&span| span == formal))
             {
                 return Some(ModuleArrayExtentSource::Argument(position));
