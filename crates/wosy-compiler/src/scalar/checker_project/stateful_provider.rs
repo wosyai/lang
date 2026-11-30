@@ -303,11 +303,16 @@ pub(super) fn structural_advancing_range(body:&FunctionCallSites,target:Prepared
         };
         let (begin,old)= (0..ids.len()).find_map(|slot| {
             let arg=argument(slot)?;
-            let (old,BinaryOperator::Add,one)=st.prepared_range_binary.get(&arg)? else { return None; };
+            let (left,BinaryOperator::Add,right)=st.prepared_range_binary.get(&arg)? else { return None; };
+            let (old,step)=if formal(*left)==Some(slot) {(*left,*right)}
+                else if formal(*right)==Some(slot) {(*right,*left)}
+                else {return None;};
             let ty=&body.boundary.parameters.get(slot)?.ty;
+            let delta=st.prepared_range_literals.get(&step)?;
             (matches!(ty,ScalarType::I32|ScalarType::U64)
-                && formal(*old)==Some(slot) && st.prepared_range_literals.get(one)?==&BigInt::from(1)
-                && st.checked_types.expressions.get(&arg)?==ty).then_some((slot,*old))
+                && delta>&BigInt::ZERO
+                && [arg,old,step].into_iter().all(|site|st.checked_types.expressions.get(&site)==Some(ty)))
+                .then_some((slot,old))
         })?;
         use crate::scalar::reference::NamedPlaceRootIdentity;
         let advancing_formal=ids.get(begin)?;
@@ -558,7 +563,11 @@ impl RangeRank {
         let adjustment=i128::from(self.inclusive);
         let distance=finish-begin+adjustment;
         let successor=next_finish-next+adjustment;
-        (distance>0 && successor==distance-1 && finish==next_finish && begin+1==next).then_some(())
+        // Add was evaluated by the checked typed operator. At this
+        // actual occurrence the successor must increase the original
+        // formal and strictly reduce the current guard distance. An
+        // overshooting final step is fine; a wrapping one is not.
+        (distance>0 && successor<distance && finish==next_finish && next>begin).then_some(())
     }
 }
 

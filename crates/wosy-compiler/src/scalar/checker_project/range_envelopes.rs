@@ -1385,6 +1385,14 @@ impl<'a> PreparedEnvelopes<'a> {
     }
 }
 
+// The no-call arm contributes no child history. An original exact
+// by-value formal or typed literal can safely finish that arm.
+fn independent_ranked_return_leaf(frame:Frame<'_>,at:OccurrenceOrdinal,ty:&ScalarType)->bool {
+    frame.body.structure.checked_types.expressions.get(&at)==Some(ty)
+        && (frame.formal(at)==Some(0) || frame.body.structure.prepared_range_literals.get(&at)
+            .is_some_and(|literal|integer_literal_fits_type(literal,ty)))
+}
+
 /// Close requirements on a storage-free independent scalar ingress.
 /// None leaves the root with the ordinary symbolic search.
 pub(super) fn close_independent_ranked_scalar<'a>(
@@ -1432,7 +1440,8 @@ pub(super) fn close_independent_ranked_scalar<'a>(
             if &guard.binding!=formal || &guard.ty!=ty {return None;}
             let yes=frame.output(*then_block)?;
             let no=frame.output(*else_block)?;
-            (yes==at && frame.formal(no)==Some(0)) || (no==at && frame.formal(yes)==Some(0))
+            (yes==at && independent_ranked_return_leaf(frame,no,ty))
+                || (no==at && independent_ranked_return_leaf(frame,yes,ty))
         };
         let OccurrenceNode::Expression(argument)=*st.edges.get(&(
             OccurrenceParent::Expression(at),OccurrenceEdge::CallArgument(0)))? else {return None;};
@@ -1552,8 +1561,21 @@ pub(super) fn ranked_scalar_failure_depths<'a>(
             let BlockItemKind::Evaluation{expression:requirement}=require.kind else {return None;};
             let BlockItemKind::FinalOutput(output)=&tail.kind else {return None;};
             if output.output!=0 || output.expression!=at || st.checker_directives.len()!=1 {return None;}
-            let finish=super::stateful_provider::unary_strict_literal_rank_finish(body,target)?;
-            if finish!=guard.bound {return None;}
+            let finish=&guard.bound;
+            // Authenticate the translation from the same entry formal.
+            // The strict branch guarantees a typed non-wrapping step.
+            let (left,operator,right)=st.prepared_range_binary.get(&argument)?;
+            let (actual_formal,step_at)=if *operator==BinaryOperator::Add {
+                if frame.formal(*left)==Some(0) {(*left,*right)}
+                else if frame.formal(*right)==Some(0) {(*right,*left)}
+                else {return None;}
+            } else {return None;};
+            let step=st.prepared_range_literals.get(&step_at)?;
+            let zero=BigInt::from(0);
+            let (_,maximum)=super::super::typecheck::integer_bounds(ty)?;
+            if step<=&zero || finish-1u8+step>maximum
+                || [argument,actual_formal,step_at].into_iter().any(|at|st.checked_types.expressions.get(&at)!=Some(ty))
+            {return None;}
             let directive=st.checker_directives.get(&requirement)?;
             if directive.operation!=CheckerOperation::Require || !directive.output.state_files.is_empty()
                 || !matches!(directive.output.code_value,CheckerCode::Literal(_)) || directive.output.has_module_values
@@ -1567,12 +1589,18 @@ pub(super) fn ranked_scalar_failure_depths<'a>(
             };
             let [Some(entry)]=row.as_slice() else {return None;};
             let failed=passing.complement_in_type(ty)?
-                .keep_relation(IntegerRelation::from_operator(&BinaryOperator::Less)?,&finish);
-            let zero=BigInt::from(0);
+                .keep_relation(IntegerRelation::from_operator(&BinaryOperator::Less)?,finish);
+            // An activation at depth d has the exact translated input
+            // [entry.low + d*step, entry.high + d*step]. Intersect with
+            // each disjoint failed interval using signed floor/ceil.
+            let floor_div=|n:BigInt| {
+                let q=&n/step;
+                if n<zero && &n%step!=zero {q-1u8}else{q}
+            };
             let mut depths=IntegerSet::default();
             for (lo,hi) in failed.intervals() {
-                let first=(lo-&entry.high).max(zero.clone());
-                let last=hi-&entry.low;
+                let first=(-floor_div(&entry.high-lo)).max(zero.clone());
+                let last=floor_div(hi-&entry.low);
                 if let Some(range)=IntegerSet::closed_interval(first,last) {
                     depths=depths.join(range);
                 }
@@ -1580,7 +1608,7 @@ pub(super) fn ranked_scalar_failure_depths<'a>(
             let prefix=Rc::new(super::failure_search::IndependentRankedPrefix::new(
                 prefix,span(*condition)?,taken,site));
             return Some(RankedScalarFailureDepths {terminal:target,requirement,prefix,
-                depths,observed:entry.low<finish,edges});
+                depths,observed:&entry.low<finish,edges});
         }
         if !st.checker_directives.is_empty() || frame.formal(argument)!=Some(0) {return None;}
         if outer!=at {
@@ -1592,8 +1620,8 @@ pub(super) fn ranked_scalar_failure_depths<'a>(
             {return None;}
             let yes=frame.output(*then_block)?;
             let no=frame.output(*else_block)?;
-            let accepted=if yes==at && frame.formal(no)==Some(0) {true}
-                else if no==at && frame.formal(yes)==Some(0) {false} else {return None;};
+            let accepted=if yes==at && independent_ranked_return_leaf(frame,no,ty) {true}
+                else if no==at && independent_ranked_return_leaf(frame,yes,ty) {false} else {return None;};
             // Use the exact prepared comparison here, not a superset
             // envelope from a fallback evaluator: the latter is enough
             // for a proof, but not enough to select a failure path.

@@ -991,15 +991,81 @@ fn check_ranked_qualified_initializer_keeps_the_original_deep_source_authority()
             fs::write(&file,deep).unwrap();
             assert_terminal(&fixture.run(&["--main-flow-only","--all-errors"]),0,b"",b"");
             assert_terminal(&fixture.run(&["--declared-package"]),71,b"",b"deep");
-            for (floor,code,stderr) in [(-1,71,&b"deep"[..]),(0,0,&b""[..])] {
+            for (floor,code,first,all) in [
+                (-2,71,&b"deep"[..],&b"deepdeep"[..]),
+                (-1,71,&b"deep"[..],&b"deep"[..]),
+                (0,0,&b""[..],&b""[..]),
+            ] {
                 let guarded=extended.replace("middle.passthrough(input)",&format!(
                     "if(input>={floor}){{middle.passthrough(input)}}else{{input}}"));
                 fixture.package("",layout,"dev",&manifest,&guarded);
                 fs::write(&middle_file,middle).unwrap();
                 fs::write(&file,deep).unwrap();
                 assert_terminal(&fixture.run(&["--main-flow-only","--all-errors"]),0,b"",b"");
-                assert_terminal(&fixture.run(&["--declared-package"]),code,b"",stderr);
-                assert_terminal(&fixture.run(&["--declared-package","--all-errors"]),code,b"",stderr);
+                assert_terminal(&fixture.run(&["--declared-package"]),code,b"",first);
+                assert_terminal(&fixture.run(&["--declared-package","--max-errors","2"]),code,b"",all);
+                assert_terminal(&fixture.run(&["--declared-package","--all-errors"]),code,b"",all);
+            }
+        }
+    }
+}
+
+#[test]
+fn check_ranked_initializer_and_independent_entry_keep_the_same_typed_nonunit_stride() {
+    let app=r#"%%start
+        middle = namespace app "middle.w";
+        i32 observed=middle.seed();
+        core.require(observed==12,{.stdout="";.stderr="app";.code=72;.files=[];});
+    %%end"#;
+    let middle=r#"%%start
+        deep = namespace app "deep.w";
+        i32() seed=fn{deep.run(0)};
+        i32(i32) passthrough=fn(input){deep.run(input)};
+    %%end"#;
+    let deep=r#"%%start
+        i32(i32) _walk=fn(i){
+            if(i<12){
+                core.require(i>=0&&i<12,{.stdout="";.stderr="deep";.code=71;.files=[];});
+                _walk(i+1)
+            }else{i}
+        };
+        i32(i32) run=fn(i){_walk(i)};
+    %%end"#;
+    for layout in ["native","wasm-wasip1"] {
+        let fixture=Fixture::new();
+        for step in [2,3,7] {
+            let worker=deep.replace("_walk(i+1)",&format!("_walk(i+{step})"));
+            for seed in [0,12] {
+                let result=if seed==12 {seed} else {((12+step-1)/step)*step};
+                let root=app.replace("observed==12",&format!("observed=={result}"));
+                let middle=middle.replace("deep.run(0)",&format!("deep.run({seed})"));
+                let closed=middle.replace("i32(i32) passthrough=fn(input){deep.run(input)};","");
+                fixture.package("",layout,"dev","",&root);
+                fs::write(fixture.0.join("src/middle.w"),&closed).unwrap();
+                fs::write(fixture.0.join("src/deep.w"),&worker).unwrap();
+                for scope in ["--main-flow-only","--declared-package"] {
+                    assert_terminal(&fixture.run(&[scope]),0,b"",b"");
+                    assert_terminal(&fixture.run(&[scope,"--all-errors"]),0,b"",b"");
+                }
+                let wrong=root.replace(&format!("observed=={result}"),&format!("observed=={}",result+1));
+                fs::write(fixture.0.join("src/main.w"),wrong).unwrap();
+                assert_terminal(&fixture.run(&["--main-flow-only"]),72,b"",b"app");
+
+                if layout=="wasm-wasip1" {
+                    let manifest=format!("{DEV_EXPORTS}entry = \"exposed\"\n");
+                    for floor in [0,-8] {
+                        let entry=format!("i32(i32) exposed=fn(input){{if(input>={floor}){{middle.passthrough(input)}}else{{12}}}};");
+                        let exported=root.replace("%%end",&format!("{entry} %%end"));
+                        fixture.package("",layout,"dev",&manifest,&exported);
+                        fs::write(fixture.0.join("src/middle.w"),&middle).unwrap();
+                        assert_terminal(&fixture.run(&["--main-flow-only","--all-errors"]),0,b"",b"");
+                        let (code,first,count)=if floor==0 {(0,&b""[..],0)}
+                            else {(71,&b"deep"[..],(1+7/step) as usize)};
+                        assert_terminal(&fixture.run(&["--declared-package"]),code,b"",first);
+                        assert_terminal(&fixture.run(&["--declared-package","--all-errors"]),code,b"",
+                            &b"deep".repeat(count));
+                    }
+                }
             }
         }
     }

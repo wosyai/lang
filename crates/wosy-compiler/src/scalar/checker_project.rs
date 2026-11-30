@@ -24986,6 +24986,52 @@ i32(i32) transform=fn(x) { x };
 
     #[cfg(feature = "internal-checker")]
     #[test]
+    fn independent_ranked_scalar_depths_are_exact_and_compact() {
+        let app = source("src/main.w", "independent-ranked-envelope");
+        let lib = source("src/lib.w", "independent-ranked-envelope");
+        let library = r#"%%start
+            i32(i32) _walk=fn(i){
+                if(i<12){
+                    core.require(i>=0&&i<12,{.stdout="";.stderr="deep";.code=71;.files=[];});
+                    _walk(i+1)
+                }else{i}
+            };
+            i32(i32) run=fn(i){_walk(i)};
+        %%end"#;
+        for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+          for step in [1,2,3,7] {
+            let original=library.replace("_walk(i+1)",&format!("_walk(i+{step})"));
+            for (tail, high) in [
+                ("if(input>=0){lib.run(input)}else{input}", None),
+                ("if(input>=-1){lib.run(input)}else{input}", Some(0)),
+                ("if(input>=-8){lib.run(input)}else{input}", Some(7/step)),
+                ("lib.run(input)", Some(i32::MAX/step)),
+            ] {
+                let binding = "lib = namespace demo \"lib.w\";";
+                let text = format!("%%start {binding} i32(i32) exposed=fn(input){{{tail}}}; %%end");
+                let start = text.find(binding).unwrap();
+                let owner = prepare_checker_project(vec![
+                    (declarations(&app,&text),vec![ScalarNamespaceBinding {
+                        binding:"lib".into(),target:lib.clone(),span:ByteSpan::new(start as u32,(start+binding.len()) as u32),
+                    }]), (declarations(&lib,&original),Vec::new()),
+                ],vec![app.clone(),lib.clone()],ScalarPreparationInputs {target_layout}).unwrap();
+                let (project,calls)=owner.parts();
+                let module=project.modules.iter().position(|m|m.source==app).unwrap();
+                let item=project.modules[module].items.iter().position(|decl|
+                    matches!(decl,ScalarItem::Function(f) if f.name=="exposed")).unwrap();
+                let plan=range_envelopes::ranked_scalar_failure_depths(project,calls,(module,item))
+                    .unwrap_or_else(||panic!("unrecognized exact source route: {tail}"));
+                assert!(plan.observed);
+                let want=high.map(|hi|(BigInt::from(0),BigInt::from(hi)));
+                let cuts=plan.depths.intervals().map(|(low,high)|(low.clone(),high.clone())).collect::<Vec<_>>();
+                assert_eq!(cuts,want.into_iter().collect::<Vec<_>>(),"{tail}, stride {step}");
+            }
+          }
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
     #[ignore = "requires independently pinned unmodified Orbital Wosy sources"]
     fn pinned_orbital_controls_induction_checks_the_source_activation() {
         let dir = std::path::PathBuf::from(std::env::var_os("WOSY_TEST_PINNED_ORBITAL_SOURCES").unwrap());
