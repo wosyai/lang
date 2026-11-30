@@ -5759,6 +5759,45 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %selector) {{
 }
 
 #[test]
+fn checked_field_initializer_preserves_exclusive_provenance() {
+    let source = source("checked-field-initializer", "src/main.w");
+    let program = r#"%%start
+struct Holder { *!u64 value; *!u64 sibling; }
+*!u64(*!u64,u64) _relay = fn(input,count) {
+    Holder holder = { .value = if (count == 0) { null } else { input }; .sibling = null; };
+    holder.value
+};
+u64(u64) observe = fn(count) {
+    u64 n = 71; *!u64 out = _relay(&!n,count);
+    if (out != null) { *out = 37; }; n
+};
+%%end"#;
+    let allocated = include_str!("fixtures/projected-owner-nullable-relay.w")
+        .replace("*!u64(*!u64,u64) _relay", "struct Holder { *!u64 value; *!u64 sibling; }\n*!u64(*!u64,u64) _relay")
+        .replace("else { _choose(input,count,0) }",
+            "else { Holder h = { .value = _choose(input,count,0); .sibling = null; }; h.value }");
+    assert!(allocated.contains("h.value"));
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepare = |text: &str| prepare_scalar_project_with_access(vec![(declarations(&source, text), Vec::new())],
+            vec![source.clone()], ScalarPreparationInputs { target_layout }, Some(wosy_stdlib_source::CheckedAccessComponent::linked())).unwrap();
+        for text in [program, &allocated] {
+            let prepared = prepare(text);
+            let build = analyze_scalar_build(&prepared);
+            assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+            emit_scalar_build_project_llvm(&build).unwrap();
+        }
+        for text in [program.replace(".sibling = null", ".sibling = input"),
+            program.replace("    holder.value", "    *input = 19; holder.value")] {
+            let prepared = prepare(&text);
+            let build = analyze_scalar_build(&prepared);
+            assert!(build.diagnostics().iter().any(|diagnostic| diagnostic.labels.iter().any(|label|
+                text[label.span.range.start as usize..label.span.range.end as usize].trim() == "input")),
+                "{target_layout:?}: {:?}", build.diagnostics());
+        }
+    }
+}
+
+#[test]
 fn checked_projected_mixed_return_distinguishes_caller_loan_from_fresh_allocation() {
     let text = authored_inline_checked_table()
         .replace("u64(u64,u64) observe = fn(count,selector)", "*u64(*u64,u64,u64) _choose = fn(input,count,selector)")

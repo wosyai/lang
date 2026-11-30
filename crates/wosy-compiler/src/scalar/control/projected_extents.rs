@@ -952,8 +952,29 @@ impl<'a> ProjectedExtents<'a> {
     ) -> Option<BTreeSet<usize>> {
         let mut absent = BTreeSet::new();
         let mut reaches_call = false;
-        self.authenticated_checked_return_leaves(result, |_| {}, |value|
-            self.exact_checked_lexical_forward_input(value, mode), |value, origins| {
+        self.authenticated_checked_return_leaves(result, |_| {}, |value| {
+            if let Some(input) = self.exact_checked_lexical_forward_input(value, mode) { return Some(input); }
+            let CfgPointKind::ReadPlace { candidates, reads_origin: true, pointer_point: None, .. } = &value.kind
+                else { return None; };
+            let [place] = candidates.as_slice() else { return None; };
+            let mut at = value.id;
+            loop {
+                let [prior] = self.predecessors.get(at.0)?.as_slice() else { return None; };
+                let write = self.cfg.points.get(prior.0)?;
+                if *prior >= at || write.scope != value.scope { return None; }
+                let CfgPointKind::Assign { target, rhs_point, .. } = &write.kind else { return None; };
+                if target.binding != place.binding { return None; }
+                if target.projections == place.projections {
+                    return (*rhs_point == call && self.cfg.points.get(call.0)?.possible_origins == value.possible_origins)
+                        .then_some(call);
+                }
+                // Skip only writes to a distinct direct field of the same binding.
+                if !matches!((target.projections.as_slice(), place.projections.as_slice()),
+                    ([crate::scalar::ReferencePlaceProjection::Field(_)], [crate::scalar::ReferencePlaceProjection::Field(_)]))
+                { return None; }
+                at = *prior;
+            }
+        }, |value, origins| {
             let possible = value.possible_origins.as_ref()?;
             if value.id == call {
                 reaches_call = true;
@@ -969,7 +990,7 @@ impl<'a> ProjectedExtents<'a> {
             origins.extend(possible.iter().copied());
             Some(())
         })?;
-        (reaches_call && !absent.is_empty()).then_some(absent)
+        reaches_call.then_some(absent)
     }
 
     // A branch-local checked name transports only the checked address.
@@ -1036,7 +1057,16 @@ impl<'a> ProjectedExtents<'a> {
         let &root = self.facts.evaluations.get(&ordinal)?;
         let produced = self.cfg.points.get(root.0)?;
         let [output] = produced.successors.as_slice() else { return None; };
-        let output = self.cfg.points.get(output.0)?;
+        let mut output = self.cfg.points.get(output.0)?;
+        if let K::Move { owner, place, ty: ScalarType::CheckedReference { mutability: crate::scalar::ScalarReferenceMutability::Mutable, .. } } = &output.kind {
+            let K::ReadPlace { candidates, reads_origin: true, pointer_point: None, .. } = &produced.kind else { return None; };
+            let [read] = candidates.as_slice() else { return None; };
+            if owner != &read.binding || place.binding != read.binding || place.projections != read.projections
+                || self.predecessors.get(output.id.0)?.as_slice() != [root]
+            { return None; }
+            let [next] = output.successors.as_slice() else { return None; };
+            output = self.cfg.points.get(next.0)?;
+        }
         if !matches!(output.kind, K::ReturnOutput { output: 0, value_point, checked: true } if value_point == root)
             || output.possible_origins != produced.possible_origins
         { return None; }

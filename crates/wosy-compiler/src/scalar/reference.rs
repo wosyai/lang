@@ -453,6 +453,7 @@ pub(super) struct ReferenceFlowBuilder<'a> {
     independent_checked_query: bool,
     checked_scalar_storage: BTreeSet<ReferenceBindingId>,
     checked_result_origins: BTreeSet<ReferenceOriginId>,
+    literal_checked_fields: HashMap<CfgPointId, Vec<(ScalarStructFieldId, ByteSpan, CfgPointId)>>,
     projected_root_result_candidates: HashSet<OccurrenceOrdinal>,
     private_mutable_projected_result: bool,
     projected_result_exclusive_holders: Option<HashMap<ReferenceBindingId, ProjectedResultSource>>,
@@ -618,6 +619,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             independent_checked_query: aggregate::checked_scalar_output(&call_sites.boundary.root_outputs),
             checked_scalar_storage: BTreeSet::new(),
             checked_result_origins: BTreeSet::new(),
+            literal_checked_fields: HashMap::new(),
             projected_root_result_candidates: call_sites.projected_root_result_candidates(!function.body.unsafe_context
                 && (function.name.is_empty() || crate::scalar::typecheck::is_module_private_name(&function.name))),
             private_mutable_projected_result: aggregate::private_mutable_projected_return_candidate(function),
@@ -3019,6 +3021,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             ScalarExpression::StructLiteral { fields, .. } => {
                 let mut inputs = Vec::new();
                 let mut checked_inputs = Vec::new();
+                let mut checked_fields = Vec::new();
                 let mut projected_inputs = Vec::new();
                 let structure_id = match calls.structure.checked_types.expressions.get(&ordinal) {
                     Some(ScalarType::Struct(id)) => Some(id),
@@ -3102,6 +3105,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     if matches!(member_type, Some(ScalarType::CheckedReference { .. })) {
                         if let Some(point) = self.cursor.filter(|point| Some(*point) != before) {
                             checked_inputs.push(point);
+                            if let Some(field_id) = member {
+                                checked_fields.push((field_id.clone(), field.name_span, point));
+                            }
                         }
                     }
                     if matches!(member_type, Some(ScalarType::RawPointer(_) | ScalarType::Struct(_))) {
@@ -3132,6 +3138,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     scope,
                     BTreeSet::new(),
                 );
+                if !checked_fields.is_empty() {
+                    self.literal_checked_fields.insert(literal, checked_fields);
+                }
                 if !projected_inputs.is_empty() {
                     self.proof_points.projected_array_inputs.insert(literal, projected_inputs);
                 }
@@ -7429,6 +7438,17 @@ impl<'a> ReferenceFlowBuilder<'a> {
             self.observe_literal_array_bind(
                 position, scope, binding, &binding_region.initialization, initializer,
             );
+        }
+        // The aggregate itself has no single reference origin. Install each
+        // evaluated field at its resolved subplace after the binding exists.
+        if let Some(fields) = initializer.and_then(|literal| self.literal_checked_fields.remove(&literal)) {
+            for (field, span, rhs_point) in fields {
+                let place = synthetic_member_place(&receiver.name, receiver.span, &field, span);
+                let target = self.reference_place(&place, id.clone(), None);
+                self.uncomputed_point(CfgPointKind::Assign {
+                    target, rhs_point, previous_origins: BTreeSet::new(), previous_loans: Vec::new(),
+                }, span, scope);
+            }
         }
         declared.push((receiver.name.clone(), id, old));
         self.additional_receivers(
