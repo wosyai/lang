@@ -25,10 +25,8 @@ pub async fn stage_local_build_source(
     store: &Arc<SourceStore>,
     target: &str,
 ) -> Result<Option<AcknowledgedSourceGeneration>> {
-    if let Some(pending) = source.replay(target, ReplaySource::Pending)? {
-        let attempt = pending.attempt.ok_or("pending source has no attempt")?;
-        store.publish(pending.source.root, &pending.source.delta).await?;
-        if !source.acknowledge(target, attempt)? {
+    if let Some(attempt) = source.selection(target)?.pending {
+        if recover_pending_source(source, store, target, attempt).await?.is_none() {
             return Ok(None);
         }
     }
@@ -47,9 +45,28 @@ async fn publish_staged_source(
     source: &mut SqliteSourceState, store: &Arc<SourceStore>, target: &str,
     staged: &mut crate::source_state::SourceStage, attempt: crate::source_state::SourceAttempt,
 ) -> Result<Option<wosy_daemon::SourcePublicationMode>> {
+    publish_local_cut(source, store, target, attempt, staged.proposal.take()).await
+}
+
+async fn recover_pending_source(
+    source: &mut SqliteSourceState, store: &Arc<SourceStore>, target: &str,
+    attempt: crate::source_state::SourceAttempt,
+) -> Result<Option<wosy_daemon::SourcePublicationMode>> {
+    let proposal = if source.pending_has_current_predecessor(target, attempt)? {
+        let Some(exact) = source.proposal_if_current(target, attempt)? else { return Ok(None); };
+        Some(exact)
+    } else { None };
+    publish_local_cut(source, store, target, attempt, proposal).await
+}
+
+async fn publish_local_cut(
+    source: &SqliteSourceState, store: &Arc<SourceStore>, target: &str,
+    attempt: crate::source_state::SourceAttempt,
+    prepared: Option<(wosy_protocol::BaseCstProposalBinding, wosy_protocol::BaseCstProposal)>,
+) -> Result<Option<wosy_daemon::SourcePublicationMode>> {
     use crate::source_state::PendingBasePublication;
     use wosy_daemon::SourcePublicationMode::{Full, Incremental, Existing};
-    if let Some((binding, proposal)) = staged.proposal.take() {
+    if let Some((binding, proposal)) = prepared {
         let one = NonZeroUsize::MIN;
         let worker = SourceStorageWorker::new(Arc::clone(store), tokio::runtime::Handle::current(), one, one, one)?;
         let limits = BaseCstAdmissionLimits {

@@ -452,6 +452,19 @@ impl SqliteSourceState {
         Ok((config, parts.files.to_vec(), parts.kind_encoding()))
     }
 
+    /// Identify a recoverable current-grammar predecessor without rebuilding
+    /// the retained graph. The proposal builder still checks both exact cuts.
+    pub(crate) fn pending_has_current_predecessor(&self, target: &str, attempt: SourceAttempt) -> Result<bool> {
+        let state = self.selection(target)?;
+        if state.pending != Some(attempt) { return Ok(false); }
+        let Some(base) = state.selected else { return Ok(false); };
+        let mut read = StoredNodes::new(&self.db)?;
+        let (_, _, encoding) = Self::read_source_header(
+            &self.project, target, base, SourceHeaderRead::LocalMetadata, |id| read.record(id),
+        )?;
+        Ok(encoding == CstKindEncoding::Current)
+    }
+
     fn observe_again(&self, target: &str, root: NodeId, make_proposal: bool) -> Result<Observation> {
         let mut read = StoredNodes::new(&self.db)?;
         let mut metadata = ClientSourceUsage { nodes: 0, encoded_bytes: 0 };

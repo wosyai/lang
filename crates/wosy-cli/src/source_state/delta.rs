@@ -59,7 +59,7 @@ impl SqliteSourceState {
         self.proposal_if_current(target, attempt)?.ok_or("base CST proposal is not the current source attempt".into())
     }
 
-    fn proposal_if_current(
+    pub(crate) fn proposal_if_current(
         &mut self, target: &str, attempt: SourceAttempt,
     ) -> Result<Option<(BaseCstProposalBinding, BaseCstProposal)>> {
         let tx = self.db.transaction_with_behavior(TransactionBehavior::Deferred)?;

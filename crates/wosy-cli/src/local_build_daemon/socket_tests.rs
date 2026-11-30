@@ -228,10 +228,16 @@ async fn retained_source_generation_publishes_only_edited_branch_after_reopen() 
     let fresh = Arc::new(SourceStore::open(&scratch.0.join("fresh"), 8 << 20).unwrap());
     assert_eq!(publish_staged_source(&mut local, &fresh, "app", &mut changed, attempt).await.unwrap(), None);
     fs::write(project.join("right.w"), "%%start\ni32 value = 19;\n%%end\n").unwrap();
-    let mut next = local.stage_local_proposal("app").unwrap();
-    let recover = next.pending.unwrap();
-    assert_eq!(publish_staged_source(&mut local, &fresh, "app", &mut next, recover).await.unwrap(), Some(Full));
-    assert!(fresh.snapshot(recover.root()).unwrap().is_some());
+    let next = local.stage("app").unwrap().pending.unwrap();
+    drop(local);
+    let mut local = SqliteSourceState::open(&project, ClientSourceLimits { nodes: 10_000, encoded_bytes: 2 << 20 }).unwrap();
+    assert_eq!(recover_pending_source(&mut local, &retained, "app", next).await.unwrap(), Some(Incremental));
+    assert!(retained.snapshot(next.root()).unwrap().is_some());
+    fs::write(project.join("right.w"), "%%start\ni32 value = 23;\n%%end\n").unwrap();
+    let lost = local.stage("app").unwrap().pending.unwrap();
+    assert_eq!(recover_pending_source(&mut local, &fresh, "app", lost).await.unwrap(), Some(Full));
+    assert!(fresh.snapshot(lost.root()).unwrap().is_some());
+    assert_eq!(recover_pending_source(&mut local, &fresh, "app", next).await.unwrap(), None);
     eprintln!("consecutive generations {} -> {}: parsed {}, retained {} files, issued {} of {} graph records for one exact file",
         first.generation(), attempt.generation(), changed.parsed, changed.reused, added, complete.source.delta.nodes.len());
 }
