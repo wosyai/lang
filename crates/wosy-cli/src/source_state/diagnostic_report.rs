@@ -867,9 +867,13 @@ impl SqliteSourceState {
             completed.push(terminal);
         }
         let observations_are_current = || -> Result<bool> {
-            use crate::source_preparation::ComptimeInputsFreshness;
+            let basis = pairs.first().expect("one or more admitted typed sites").provision().preparation();
+            // Each pair was admitted against the same complete source root.
+            // Re-observe that graph once per final boundary, not per site.
+            // Individual pre/post-tool checks remain in execute_typed_terminal.
+            if !basis.observe_source_current(deadline)? { return Ok(false); }
             for pair in &pairs {
-                if pair.provision().preparation().observe_current(deadline)? != ComptimeInputsFreshness::Unchanged {
+                if !pair.provision().preparation().observe_watches_current(deadline)? {
                     return Ok(false);
                 }
             }

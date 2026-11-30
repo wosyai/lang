@@ -128,16 +128,24 @@ impl PreparedWasip1ComptimeInputs {
     /// again, then compare the complete sorted watch observation. This is
     /// a live read cut, not an atomic filesystem snapshot or execution proof.
     pub fn observe_current(&self, deadline: impl Into<Option<Instant>> + Copy) -> Result<ComptimeInputsFreshness, Box<dyn std::error::Error + Send + Sync>> {
-        let basis = &self.basis;
         if !self.observe_source_current(deadline)? {
             return Ok(ComptimeInputsFreshness::SourceOrConfigurationChanged);
         }
+        Ok(if self.observe_watches_current(deadline)? { ComptimeInputsFreshness::Unchanged }
+            else { ComptimeInputsFreshness::WatchesChanged })
+    }
+
+    /// Call only after validating the equivalent source/configuration cut.
+    /// Each independently selected comptime site keeps its own watch list.
+    pub(crate) fn observe_watches_current(&self, deadline: impl Into<Option<Instant>> + Copy)
+        -> Result<bool, Box<dyn std::error::Error + Send + Sync>>
+    {
+        let basis = &self.basis;
         let now = observe_comptime_watches(&basis.project, &basis.package, &basis.configuration, &basis.manifest,
             &basis.package, &basis.watches.id, basis.watch_limits)?;
         if deadline.into().is_some_and(|deadline| Instant::now() >= deadline) {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "comptime live observation deadline elapsed").into());
         }
-        Ok(if now == basis.watches.files { ComptimeInputsFreshness::Unchanged }
-            else { ComptimeInputsFreshness::WatchesChanged })
+        Ok(now == basis.watches.files)
     }
 }
