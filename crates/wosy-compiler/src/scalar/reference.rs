@@ -16907,6 +16907,7 @@ impl ProjectCallSiteResults {
         let project = prepared.project();
         let aliases = self.module_array_aliases(project);
         let mut observed = HashSet::new();
+        let mut lifecycle_owners = HashSet::new();
         let mut exposed = HashSet::new();
         let mut connected: HashMap<SourceSpan, Vec<SourceSpan>> = HashMap::new();
         let mut escaped = HashSet::new();
@@ -16950,6 +16951,9 @@ impl ProjectCallSiteResults {
                             InitializationMember::Module { declaration: imported, .. } if imported == *declaration))
                 }).cloned());
                 let mut move_uses = module_array_rebind_uses(initializer, source);
+                lifecycle_owners.extend(initializer.structure.module_array_uses.iter()
+                    .filter(|(_, uses)| uses.iter().any(|(point, _)| move_uses.contains(point)))
+                    .map(|(declaration, _)| declaration.clone()));
                 let availability_blocks = module_array_availability_blocks(initializer);
                 for (&(block, _), group) in &initializer.assignments {
                     let needs_permutation = !availability_blocks.contains(&block);
@@ -16991,6 +16995,11 @@ impl ProjectCallSiteResults {
             };
             Some((SourceSpan::new(module.source.clone(), receiver.name_span), argument))
         })).collect();
+        observed.extend(lifecycle_owners);
+        // The counted call ABI also establishes the owning result when the
+        // program never asks for the returned extent explicitly.
+        observed.extend(producers.iter().filter_map(|(declaration, source)|
+            matches!(source, ModuleArrayExtentSource::Alias { .. }).then_some(declaration.clone())));
         let mut visited = HashSet::new();
         let mut paired = HashMap::new();
         for root in observed {
