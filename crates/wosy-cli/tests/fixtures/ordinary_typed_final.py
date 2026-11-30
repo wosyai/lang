@@ -7,6 +7,9 @@ import sys
 
 action, *args = sys.argv[1:]
 if action == "build":
+    if Path("audit-compiler-reuse").exists():
+        with Path("final-builds").open("ab") as log:
+            log.write(b"build\n")
     partition, output, pending, _runtime = map(Path, args)
     record = json.loads(pending.read_text())
     assert record["comptime"]["site"] in {"solve", "first"}

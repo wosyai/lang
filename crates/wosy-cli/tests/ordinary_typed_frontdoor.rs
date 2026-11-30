@@ -361,3 +361,66 @@ fn ordinary_frontdoor_rebuilds_invalid_retained_provenance() {
     assert_eq!(fs::read_to_string(root.0.join("evaluator-builds")).unwrap(), "build\n".repeat(5));
     assert!(!cli(&root.0, "run", false).status.success());
 }
+
+#[test]
+#[ignore = "uses real local CLI and existing external WASI tools"]
+fn ordinary_frontdoor_reuses_typed_compiler_partition_across_exact_rollbacks() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    struct Scratch(PathBuf);
+    impl Drop for Scratch { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let root = Scratch(std::env::temp_dir().join(format!("wosy-typed-rollback-{}-{now}", std::process::id())));
+    fs::create_dir(&root.0).unwrap();
+    fs::create_dir(root.0.join("src")).unwrap();
+    fs::write(root.0.join("wosy.toml"), MANIFEST).unwrap();
+    fs::write(root.0.join("evaluator.py"), include_str!("fixtures/ordinary_wasip1_pair.py")).unwrap();
+    fs::write(root.0.join("final.py"), include_str!("fixtures/ordinary_typed_final.py")).unwrap();
+    fs::write(root.0.join("audit-compiler-reuse"), "count").unwrap();
+    let source = root.0.join("src/main.w");
+    fs::write(&source, fixture_source(72, 7)).unwrap();
+    let store = root.0.join(".wosy/artifacts/app/dev/main/incremental");
+    let check = |expected: u32, reused: bool| {
+        let built = cli(&root.0, "build", true);
+        assert!(built.status.success(), "{built:?}");
+        let diagnostics = String::from_utf8_lossy(&built.stderr);
+        let compiler = if reused { "reused" } else { "compiled" };
+        assert!(diagnostics.contains(&format!("{compiler} compiler LLVM after executing current comptime")), "{diagnostics}");
+        let generation = wosy_project::SelectedArtifactGeneration::open(&store).unwrap().unwrap();
+        generation.verify_committed_builder_output().unwrap();
+        let ran = cli(&root.0, "run", true);
+        assert!(ran.status.success(), "{ran:?}");
+        assert_eq!(ran.stdout, format!("{expected}\n").as_bytes());
+        eprintln!("typed rollback guest={expected} expected LLVM phase={compiler}: {}", diagnostics.trim());
+        generation.manifest_path().parent().unwrap().join("partition.ll")
+    };
+    check(7, false);
+    check(7, true);
+    fs::write(&source, fixture_source(72, 13)).unwrap();
+    assert!(!cli(&root.0, "run", true).status.success());
+    check(13, false);
+    fs::write(&source, fixture_source(72, 7)).unwrap();
+    assert!(!cli(&root.0, "run", true).status.success());
+    check(7, true);
+    let external = root.0.join("ordinary-typed-test-world-result");
+    fs::write(&external, "19").unwrap();
+    check(19, false);
+    check(19, true);
+    fs::remove_file(external).unwrap();
+    let current = check(7, true);
+    // Corrupt every former source of this exact LLVM result so neither the
+    // current pointer nor its exact predecessor can admit it as a hit.
+    let expected = fs::read(&current).unwrap();
+    for entry in fs::read_dir(&store).unwrap() {
+        let path = entry.unwrap().path().join("partition.ll");
+        if fs::read(&path).is_ok_and(|bytes| bytes == expected) {
+            let mut changed = expected.clone();
+            changed[0] ^= 1;
+            fs::write(path, changed).unwrap();
+        }
+    }
+    check(7, false);
+    for file in ["evaluator-builds", "final-builds"] {
+        assert_eq!(fs::read_to_string(root.0.join(file)).unwrap(), "build\n".repeat(8));
+    }
+    assert!(!cli(&root.0, "run", false).status.success());
+}

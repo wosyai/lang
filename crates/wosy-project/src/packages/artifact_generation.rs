@@ -138,9 +138,19 @@ impl SelectedArtifactGeneration {
     /// pointer update, then pass this generation's path to a controlled runner.
     /// The caller still validates source, configuration and runner identity.
     pub fn open(parent_path: &Path) -> io::Result<Option<Self>> {
+        Self::open_pointer(parent_path, Path::new(MANIFEST)).map(|item| item.map(|(selected, _)| selected))
+    }
+
+    /// A historical pointer is only a compiler-input candidate. Run must
+    /// continue to use the current generation and its normal validation.
+    pub fn open_compiler_history(parent_path: &Path, key: &blake3::Hash) -> io::Result<Option<Self>> {
+        Self::open_pointer(parent_path, &compiler_history_name(key)).map(|item| item.map(|(selected, _)| selected))
+    }
+
+    fn open_pointer(parent_path: &Path, name: &Path) -> io::Result<Option<(Self, Vec<u8>)>> {
         let file = open_parent(parent_path)?;
         let parent = GitDirectory::new(file).map_err(io::Error::other)?;
-        let Some(pointer) = parent.source(Path::new(MANIFEST)).map_err(io::Error::other)? else {
+        let Some(pointer) = parent.source(name).map_err(io::Error::other)? else {
             return Ok(None);
         };
         let mut bytes = Vec::new();
@@ -162,32 +172,31 @@ impl SelectedArtifactGeneration {
         }
         let directory = parent.directory(Path::new(name)).map_err(io::Error::other)?
             .ok_or_else(|| io::Error::other("current artifact generation is missing"))?;
-        let Some(generation) = directory.source(Path::new(MANIFEST)).map_err(io::Error::other)? else {
+        let Some(mut generation) = directory.source(Path::new(MANIFEST)).map_err(io::Error::other)? else {
             return Err(io::Error::other("current artifact generation manifest is missing"));
         };
-        let mut generation_bytes = Vec::new();
-        read_manifest_file(generation, &mut generation_bytes, ManifestLink::Retained)?;
-        if bytes != generation_bytes {
-            return Err(io::Error::other("current artifact pointer differs from its generation manifest"));
+        require_manifest_file(&generation, ManifestLink::Retained)?;
+        let differs = || io::Error::other("current artifact pointer differs from its generation manifest");
+        let mut buffer = [0; 8192];
+        for expected in bytes.chunks(buffer.len()) {
+            let actual = &mut buffer[..expected.len()];
+            if let Err(error) = generation.read_exact(actual) {
+                return Err(if error.kind() == io::ErrorKind::UnexpectedEof { differs() } else { error });
+            }
+            if &*actual != expected { return Err(differs()); }
         }
-        Ok(Some(Self {
+        if generation.read(&mut buffer[..1])? != 0 { return Err(differs()); }
+        Ok(Some((Self {
             _directory: directory,
             manifest_path: parent_path.join(name).join(MANIFEST),
-            manifest, manifest_digest: blake3::hash(&generation_bytes),
-        }))
+            manifest, manifest_digest: blake3::hash(&bytes),
+        }, bytes)))
     }
 
     /// Reuse compiler-owned LLVM only if its exact selection key and bytes
     /// match. This method never admits the generated executable to reuse.
     pub fn retained_compiler_partition(&self, key: &blake3::Hash) -> io::Result<Option<Vec<u8>>> {
-        let Some(mut key_file) = self._directory.source(Path::new(COMPILER_PARTITION)).map_err(io::Error::other)? else {
-            return Ok(None);
-        };
-        let meta = key_file.metadata()?;
-        if meta.uid() != owner() || meta.nlink() != 1 || meta.len() != 32 { return Ok(None); }
-        let mut observed_key = [0; 32];
-        key_file.read_exact(&mut observed_key)?;
-        if &observed_key != key.as_bytes() { return Ok(None); }
+        if self.compiler_partition_key()?.as_ref() != Some(key) { return Ok(None); }
         let Some(mut partition) = self._directory.source(Path::new("partition.ll")).map_err(io::Error::other)? else {
             return Ok(None);
         };
@@ -199,6 +208,10 @@ impl SelectedArtifactGeneration {
             return Ok(None);
         }
         Ok(Some(bytes))
+    }
+
+    fn compiler_partition_key(&self) -> io::Result<Option<blake3::Hash>> {
+        read_compiler_partition_key(&self._directory)
     }
 
     /// A stored receipt is evidence only when both the input key and the
@@ -483,6 +496,45 @@ impl StagedArtifactGeneration {
     }
 }
 
+fn read_compiler_partition_key(directory: &GitDirectory) -> io::Result<Option<blake3::Hash>> {
+    let Some(mut file) = directory.source(Path::new(COMPILER_PARTITION)).map_err(io::Error::other)? else {
+        return Ok(None);
+    };
+    let metadata = file.metadata()?;
+    if metadata.uid() != owner() || metadata.nlink() != 1 || metadata.len() != 32 { return Ok(None); }
+    let mut bytes = [0; 32];
+    file.read_exact(&mut bytes)?;
+    Ok(Some(blake3::Hash::from(bytes)))
+}
+
+fn compiler_history_name(key: &blake3::Hash) -> PathBuf {
+    PathBuf::from(format!("compiler-history-{}", key.to_hex()))
+}
+
+impl StagedArtifactGeneration {
+    // Called while the writer reservation is held, before replacing the
+    // current pointer. Only generations witnessed as current enter history.
+    // Cache failure is a miss, not a reason to deny a fresh publication.
+    fn archive_current_compiler_pointer(&self) -> io::Result<()> {
+        let Some((current, bytes)) = SelectedArtifactGeneration::open_pointer(&self.parent_path, Path::new(MANIFEST))?
+            else { return Ok(()); };
+        let Some(key) = current.compiler_partition_key()? else { return Ok(()); };
+        // The successor itself will serve the same key on the hot path.
+        if read_compiler_partition_key(&self.dir)?.as_ref() == Some(&key) {
+            return Ok(());
+        }
+        let pending = self.parent_descriptor.join(self.name.with_extension("history"));
+        let name = self.parent_descriptor.join(compiler_history_name(&key));
+        let created = open_new(&pending)?;
+        let result = (|| {
+            fill_held(created, &bytes)?;
+            fs::rename(&pending, &name)
+        })();
+        if result.is_err() { let _ = fs::remove_file(&pending); }
+        result
+    }
+}
+
 impl PreparedArtifactGeneration {
     /// The caller holds its final selected source/configuration reservation
     /// around this short cut. Return the specific generation manifest, not
@@ -505,6 +557,7 @@ impl PreparedArtifactGeneration {
         publication.pointer.verify_at(&stage.parent, &stage.name.with_extension("manifest"))
             .map_err(|error| io::Error::other(format!("prepared generation pointer changed: {error}")))?;
         self.1.verify_at(&stage.dir, Path::new(OUTPUT))?;
+        let _ = stage.archive_current_compiler_pointer();
         fs::rename(pointer, stage.parent_descriptor.join(MANIFEST))?;
         // No operations that can fail after visibility.
         stage.published = true;
@@ -543,6 +596,12 @@ fn open_parent(path: &Path) -> io::Result<File> {
 enum ManifestLink { Current, Retained }
 
 fn read_manifest_file(mut file: File, bytes: &mut Vec<u8>, link: ManifestLink) -> io::Result<()> {
+    require_manifest_file(&file, link)?;
+    file.read_to_end(bytes)?;
+    Ok(())
+}
+
+fn require_manifest_file(file: &File, link: ManifestLink) -> io::Result<()> {
     let meta = file.metadata()?;
     let valid_links = match link {
         // A concurrent committed selection can unlink the old current
@@ -553,7 +612,6 @@ fn read_manifest_file(mut file: File, bytes: &mut Vec<u8>, link: ManifestLink) -
     if meta.uid() != owner() || !valid_links {
         return Err(io::Error::other("expected a manifest owned only by this artifact store"));
     }
-    file.read_to_end(bytes)?;
     Ok(())
 }
 

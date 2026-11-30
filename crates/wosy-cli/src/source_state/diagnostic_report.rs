@@ -885,21 +885,11 @@ impl SqliteSourceState {
         let (_, artifact, config, _) = observed.configuration.artifact_profile(target, profile)?;
         let runtime = wosy_compiler::core_runtime(&config.backend, &config.output)?;
         let started = Instant::now();
-        let terminals: Vec<_> = pairs.iter().zip(&completed).map(|(pair, terminal)| {
-            let basis = pair.provision().preparation();
-            (basis.continuation(), terminal.stdout(), basis.max_stdout())
-        }).collect();
-        let compiled = wosy_compiler::PreparedWasip1ComptimeContinuation::resume_stdout_batch(
-            &terminals, config.exports.as_ref()).map_err(|error| format!("bound typed ordinary continuation: {error:?}"))?;
-        let mut partition = Vec::new();
-        compiled.write_text(&mut partition)?;
-        if !observations_are_current()? || !current.captured.is_current(self)? { return Ok(None); }
-        let digest = blake3::hash(&partition).to_hex().to_string();
         let mut inputs = pending_builder_inputs(&observed.configuration, observed.configuration_identity,
-            target, profile, artifact, config, observed.source, digest.clone(), output)?;
+            target, profile, artifact, config, observed.source, String::new(), output)?;
         let result_root = wosy_protocol::ComptimeResultRoot::identify(source.selection().root, target, profile,
             completed.iter().map(|terminal| terminal.result))?;
-        let mut observations = completed.into_iter().map(|terminal| terminal.observation);
+        let mut observations = completed.iter().map(|terminal| terminal.observation.clone());
         let mut observation = observations.next().expect("one or more distinct typed sites");
         if observations.any(|other| {
             if other.configuration_inputs != observation.configuration_inputs
@@ -917,12 +907,66 @@ impl SqliteSourceState {
             return Ok(None);
         }
         observation.result_root = result_root.identity().0;
+        // Fresh tools still run and their exact typed result is authenticated
+        // above. Only the compiler's projection is reusable; its key must
+        // not depend on wall time or a transient source-delivery sequence.
+        // The result root already commits the running compiler image
+        // through each evaluator key; don't hash that executable again.
+        let compiler_runtime = wosy_daemon::current_compiler_runtime_fingerprint();
+        let key = compiler_runtime.and_then(|fingerprint| -> Option<blake3::Hash> {
+            let mut hash = blake3::Hasher::new_derive_key("Wosy independent typed ordinary LLVM partition v1");
+            serde_json::to_writer(&mut hash, &(
+                source.selection().project.as_str(), target, profile, fingerprint.0,
+                &inputs.manifest.identity, &inputs.manifest.source_observations,
+                observation.semantic_observation(), config.exports.as_ref(),
+                blake3::hash(runtime.as_bytes()).as_bytes(),
+            )).ok()?;
+            Some(hash.finalize())
+        });
+        let retained = key.and_then(|key| {
+            let store = output.join("incremental");
+            let admit = |selected: wosy_project::SelectedArtifactGeneration| {
+                let previous = selected.manifest();
+                if previous.comptime.as_ref()?.semantic_observation() != observation.semantic_observation() {
+                    return None;
+                }
+                if crate::artifact_inputs::revalidated_artifact_compiler_identity(previous, target, profile).ok()?
+                    != previous.identity.compiler_identity
+                {
+                    return None;
+                }
+                let bytes = selected.retained_compiler_partition(&key).ok().flatten()?;
+                (wosy_daemon::current_compiler_runtime_fingerprint() == compiler_runtime)
+                    .then_some((bytes, previous.identity.llvm_input_identity.clone()))
+            };
+            wosy_project::SelectedArtifactGeneration::open(&store).ok().flatten().and_then(&admit)
+                .or_else(|| wosy_project::SelectedArtifactGeneration::open_compiler_history(&store, &key)
+                    .ok().flatten().and_then(admit))
+        });
+        let reused = retained.is_some();
+        let (partition, digest) = if let Some(partition) = retained {
+            partition
+        } else {
+            let terminals: Vec<_> = pairs.iter().zip(&completed).map(|(pair, terminal)| {
+                let basis = pair.provision().preparation();
+                (basis.continuation(), terminal.stdout(), basis.max_stdout())
+            }).collect();
+            let compiled = wosy_compiler::PreparedWasip1ComptimeContinuation::resume_stdout_batch(
+                &terminals, config.exports.as_ref()).map_err(|error| format!("bound typed ordinary continuation: {error:?}"))?;
+            let mut partition = Vec::new();
+            compiled.write_text(&mut partition)?;
+            let digest = blake3::hash(&partition).to_hex().to_string();
+            (partition, digest)
+        };
+        if !observations_are_current()? || !current.captured.is_current(self)? { return Ok(None); }
+        let key = key.filter(|_| wosy_daemon::current_compiler_runtime_fingerprint() == compiler_runtime);
+        if reused && key.is_none() { return Ok(None); }
         inputs.manifest.identity.compiler_identity = checked_typed_artifact_compiler_identity(&observation, &digest, target, profile)?;
         inputs.manifest.comptime = Some(observation);
-        let verified = crate::artifact_inputs::VerifiedCompilerPartition::issued(source.clone(), profile, digest, None);
+        inputs.manifest.identity.llvm_input_identity.clone_from(&digest);
+        let verified = crate::artifact_inputs::VerifiedCompilerPartition::issued(source.clone(), profile, digest, key);
         Ok(Some(SelectedPairOrdinaryInputs { source, result_root, inputs, partition, runtime,
-            compiler_partition_receipt: SelectedComptimePartitionReceipt { verified, reused: false, tool_elapsed, llvm_elapsed: started.elapsed() },
-        }))
+            compiler_partition_receipt: SelectedComptimePartitionReceipt { verified, reused, tool_elapsed, llvm_elapsed: started.elapsed() } }))
     }
 
     pub fn prepare_selected_pair_ordinary_inputs(
