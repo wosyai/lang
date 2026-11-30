@@ -251,6 +251,9 @@ pub(super) fn emit_expression<'ctx, 'module>(
             if matches!(selected, Some(PreparedCall::Core(CoreOperationId::ArrayLen))) {
                 return super::memory::emit_array_len(context, state, expression, arguments, None);
             }
+            if emit_module_array_effect(context, state, &selected, arguments, None)? {
+                return Ok(EmitValue::Unit);
+            }
             if uses_invalidation_event(state, &selected, *span)? {
                 return emit_core_invalidation(context, state, *span, arguments, None);
             }
@@ -503,6 +506,11 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
             if matches!(selected, Some(PreparedCall::Core(CoreOperationId::ArrayLen))) {
                 return super::memory::emit_array_len(context, state, expression, arguments,
                     Some(ProjectCallScope { module, modules }));
+            }
+            if emit_module_array_effect(context, state, &selected, arguments,
+                Some(ProjectCallScope { module, modules }))?
+            {
+                return Ok(EmitValue::Unit);
             }
             if super::projected_owner::release_indexed_root(context, state, expression)?
                 || super::projected_owner::release_indexed_child(context, state, expression)? {
@@ -1131,6 +1139,56 @@ fn core_effect_owners<'ctx, 'module>(
         }
     }
     Ok(owners.into_values().collect())
+}
+
+fn emit_module_array_effect<'ctx, 'module>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, 'module>,
+    selected: &Option<PreparedCall<'_>>, arguments: &[ScalarExpression],
+    project: Option<ProjectCallScope<'_>>,
+) -> Result<bool, String> {
+    let Some(PreparedCall::Core(operation @ (CoreOperationId::Free | CoreOperationId::Rebind))) = selected
+        else { return Ok(false); };
+    let [address @ ScalarExpression::CheckedAddress { place: crate::ScalarPlace::Name { name, .. }, .. }, tail @ ..] = arguments
+        else { return Ok(false); };
+    if state.initializer_nodes.and_then(|nodes| nodes.module_address_declaration(address)).is_none() {
+        return Ok(false);
+    }
+    let Some((slot, ScalarType::RuntimeArray { .. })) = state.globals.get(name) else { return Ok(false); };
+    let Some(count) = state.globals.runtime_extent(*slot) else { return Ok(false); };
+    let slot = slot.as_pointer_value();
+    if !state.storage.get(name).is_some_and(|(current, _)| *current == slot) {
+        return Err("module array effect requires an initialized owning binding".into());
+    }
+    let pointer_type = context.ptr_type(AddressSpace::default());
+    let owned = state.runtime_array_owners.get(name) == Some(&true);
+    let (backing, length) = match (operation, tail) {
+        (CoreOperationId::Free, []) if owned => {
+            super::ownership::release_runtime_array_owner(context, state, name)?;
+            (pointer_type.const_null(), context.i64_type().const_zero())
+        }
+        (CoreOperationId::Rebind, [raw, length]) if !owned => {
+            let raw = take_basic(match project {
+                Some(scope) => emit_project_expression(context, state, raw, scope.module, scope.modules)?,
+                None => emit_expression(context, state, raw)?,
+            })?.into_int_value();
+            let length = take_basic(match project {
+                Some(scope) => emit_project_typed_expression(context, state, length, &ScalarType::U64, scope.module, scope.modules)?,
+                None => emit_typed_expression(context, state, length, &ScalarType::U64)?,
+            })?.into_int_value();
+            let pointer = state.builder.build_int_to_ptr(raw, pointer_type, "module_array_rebound")
+                .map_err(builder_error)?;
+            let absent = state.builder.build_is_null(pointer, "module_array_rebind_absent")
+                .map_err(builder_error)?;
+            let length = state.builder.build_select(absent, context.i64_type().const_zero(), length,
+                "module_array_rebound_extent").map_err(builder_error)?.into_int_value();
+            state.runtime_array_owners.insert(name.clone(), true);
+            (pointer, length)
+        }
+        _ => return Err("module array release and rebind lost their prepared ownership order".into()),
+    };
+    state.builder.build_store(count.as_pointer_value(), length).map_err(builder_error)?;
+    state.builder.build_store(slot, backing).map_err(builder_error)?;
+    Ok(true)
 }
 
 fn uses_invalidation_event(

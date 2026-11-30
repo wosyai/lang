@@ -16696,6 +16696,32 @@ fn module_array_assignment(
     (!must_preserve_owners || sources == destinations).then_some(moves)
 }
 
+fn module_array_rebind_uses(initializer: &ModuleInitializationTopology, source: &SourceIdentity) -> HashSet<OccurrenceOrdinal> {
+    let mut accepted = HashSet::new();
+    for block in &initializer.structure.blocks {
+        for pair in block.items.windows(2) {
+            let [BlockItem { kind: BlockItemKind::Evaluation { expression: release }, .. },
+                BlockItem { kind: BlockItemKind::Evaluation { expression: rebind }, .. }] = pair else { continue; };
+            if initializer.call_targets.get(release) != Some(&ModuleInitializationCallTarget::Core(CoreOperationId::Free))
+                || initializer.call_targets.get(rebind) != Some(&ModuleInitializationCallTarget::Core(CoreOperationId::Rebind))
+                || !initializer.checked_call_signatures.get(release).is_some_and(|signature|
+                    matches!(signature.parameters.as_slice(), [ScalarType::CheckedReference { .. }]))
+            {
+                continue;
+            }
+            let (Some(release), Some(rebind)) = (initializer.structure.direct_extent_place(*release),
+                initializer.structure.direct_extent_place(*rebind)) else { continue; };
+            let owner = initializer.structure.module_address_declaration(release);
+            if owner.is_some_and(|owner| &owner.source == source)
+                && owner == initializer.structure.module_address_declaration(rebind)
+            {
+                accepted.extend([release, rebind]);
+            }
+        }
+    }
+    accepted
+}
+
 #[cfg(test)]
 impl ProjectCallSiteResults {
     pub(super) fn module(&self, ordinal: usize) -> &ModuleCallSites {
@@ -16734,7 +16760,7 @@ impl ProjectCallSiteResults {
         for (source, module) in project.modules.iter().map(|module| &module.source).zip(&self.modules) {
             let Ok(module) = module else { return HashMap::new(); };
             if let ModuleInitializationDetail::Occurrences(initializer) = &module.initialization.detail {
-                let mut move_uses = HashSet::new();
+                let mut move_uses = module_array_rebind_uses(initializer, source);
                 for (&(block, _), group) in &initializer.assignments {
                     let nested = block != initializer.structure.root;
                     let Some(moves) = module_array_assignment(initializer, group, nested) else { continue; };
