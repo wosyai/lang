@@ -1170,7 +1170,7 @@ fn emit_module_array_effect<'ctx, 'module>(
     selected: &Option<PreparedCall<'_>>, arguments: &[ScalarExpression],
     project: Option<ProjectCallScope<'_>>,
 ) -> Result<bool, String> {
-    let Some(PreparedCall::Core(operation @ (CoreOperationId::Free | CoreOperationId::Rebind))) = selected
+    let Some(PreparedCall::Core(operation @ (CoreOperationId::Free | CoreOperationId::Invalidate | CoreOperationId::Rebind))) = selected
         else { return Ok(false); };
     let [address @ ScalarExpression::CheckedAddress { place: crate::ScalarPlace::Name { name, .. }, .. }, tail @ ..] = arguments
         else { return Ok(false); };
@@ -1188,6 +1188,10 @@ fn emit_module_array_effect<'ctx, 'module>(
     let (backing, length) = match (operation, tail) {
         (CoreOperationId::Free, []) if owned => {
             super::ownership::release_runtime_array_owner(context, state, name)?;
+            (pointer_type.const_null(), context.i64_type().const_zero())
+        }
+        (CoreOperationId::Invalidate, []) if owned => {
+            state.runtime_array_owners.insert(name.clone(), false);
             (pointer_type.const_null(), context.i64_type().const_zero())
         }
         (CoreOperationId::Rebind, [raw, length]) if !owned => {

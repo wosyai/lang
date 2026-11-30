@@ -16751,6 +16751,36 @@ fn module_array_rebind_uses(initializer: &ModuleInitializationTopology, source: 
                 accepted.extend([release, rebind]);
             }
         }
+        for triple in block.items.windows(3) {
+            let [BlockItem { kind: BlockItemKind::Evaluation { expression: release }, .. },
+                BlockItem { kind: BlockItemKind::Evaluation { expression: invalidate }, .. },
+                BlockItem { kind: BlockItemKind::Evaluation { expression: rebind }, .. }] = triple else { continue; };
+            if initializer.call_targets.get(release) != Some(&ModuleInitializationCallTarget::Core(CoreOperationId::Free))
+                || initializer.call_targets.get(invalidate) != Some(&ModuleInitializationCallTarget::Core(CoreOperationId::Invalidate))
+                || initializer.call_targets.get(rebind) != Some(&ModuleInitializationCallTarget::Core(CoreOperationId::Rebind))
+            { continue; }
+            let Some(OccurrenceNode::Expression(cast)) = initializer.structure.edges.get(&(
+                OccurrenceParent::Expression(*release), OccurrenceEdge::CallArgument(0),
+            )) else { continue; };
+            if initializer.call_targets.get(cast) != Some(&ModuleInitializationCallTarget::Core(CoreOperationId::PointerCast))
+                || !initializer.checked_call_signatures.get(cast).is_some_and(|signature|
+                    matches!(signature.parameters.as_slice(), [ScalarType::RawPointer(_)]))
+                || !initializer.checked_call_signatures.get(release).is_some_and(|signature|
+                    matches!(signature.parameters.as_slice(), [ScalarType::RawPointer(_)]))
+            { continue; }
+            let (Some(raw), Some(invalidate), Some(rebind)) = (
+                initializer.structure.direct_extent_place(*cast),
+                initializer.structure.direct_extent_place(*invalidate),
+                initializer.structure.direct_extent_place(*rebind),
+            ) else { continue; };
+            let owner = initializer.structure.module_address_declaration(raw);
+            if owner.is_some_and(|owner| &owner.source == source)
+                && owner == initializer.structure.module_address_declaration(invalidate)
+                && owner == initializer.structure.module_address_declaration(rebind)
+            {
+                accepted.extend([raw, invalidate, rebind]);
+            }
+        }
     }
     accepted
 }
