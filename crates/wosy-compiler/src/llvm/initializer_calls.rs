@@ -206,21 +206,21 @@ impl<'ctx, 'module> EmitState<'ctx, 'module> {
         declaration: &SourceSpan,
         arguments: &[ScalarExpression],
     ) -> Result<(), String> {
+        if !self.initializer_nodes.is_some_and(|nodes| nodes.source() == &declaration.source) {
+            return Ok(());
+        }
         self.require_module_replacement_owners_with(declaration, arguments, None)
     }
 
-    pub(super) fn require_module_replacement_owners_with(
+    fn require_module_replacement_owners_with(
         &self,
         declaration: &SourceSpan,
         arguments: &[ScalarExpression],
         selected: Option<&BTreeSet<String>>,
     ) -> Result<(), String> {
-        if !self.initializer_nodes.is_some_and(|nodes| nodes.source() == &declaration.source) {
-            return Ok(());
-        }
         if self.symbols().module_replacement_owners.get(declaration).is_some_and(|owners| {
             owners.iter().any(|(owner, conditions)| {
-                !self.module_replacement_owner_available(owner)
+                !self.module_replacement_owner_available_in(&declaration.source, owner)
                     && !selected.is_some_and(|owners| owners.contains(owner))
                     && !conditions.iter().any(|&(index, required)| matches!(
                         arguments.get(index), Some(ScalarExpression::Boolean { value, .. })
@@ -234,9 +234,25 @@ impl<'ctx, 'module> EmitState<'ctx, 'module> {
     }
 
     pub(super) fn module_replacement_owner_available(&self, owner: &str) -> bool {
-        self.runtime_array_owners.get(owner) == Some(&true)
-            && self.globals.get(owner).is_some_and(|(global, _)| {
-                self.storage.get(owner).is_some_and(|(slot, _)| *slot == global.as_pointer_value())
+        self.module_replacement_slot_available(self.globals, owner, owner)
+    }
+
+    fn module_replacement_owner_available_in(&self, source: &SourceIdentity, owner: &str) -> bool {
+        if self.initializer_nodes.is_some_and(|nodes| nodes.source() == source) {
+            return self.module_replacement_owner_available(owner);
+        }
+        self.project_names.is_some_and(|project| {
+            project.positions.get(source).is_some_and(|&position| {
+                let key = project_runtime_array_name(source, owner);
+                self.module_replacement_slot_available(&project.scopes[position].globals, owner, &key)
+            })
+        })
+    }
+
+    fn module_replacement_slot_available(&self, globals: &GlobalNames<'_, '_>, name: &str, key: &str) -> bool {
+        self.runtime_array_owners.get(key) == Some(&true)
+            && globals.get(name).is_some_and(|(global, _)| {
+                self.storage.get(key).is_some_and(|(slot, _)| *slot == global.as_pointer_value())
             })
     }
 
@@ -258,11 +274,6 @@ impl<'ctx, 'module> EmitState<'ctx, 'module> {
         let targets = self.module_callable_selections.get(alias)
             .ok_or("module callable alias lacks available selected targets")?;
         for (target, available) in targets {
-            if !self.initializer_nodes.is_some_and(|nodes| nodes.source() == &target.source)
-                && self.symbols().module_replacement_owners.contains_key(target)
-            {
-                return Err("qualified module callable effect requires its declaring module ownership state".into());
-            }
             self.require_module_replacement_owners_with(target, arguments, Some(available))?;
         }
         Ok(())

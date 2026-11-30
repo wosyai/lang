@@ -1601,3 +1601,63 @@ exit = 1
 stdout = "expected/empty"
 stderr = "expected/empty"
 exact = true
+
+[[assert]]
+source = "project/src/qualified_module_effect_right.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/qualified_module_effect_right.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/qualified_module_effect_moved.w"
+command = ["wosy", "build", "host"]
+exit = 1
+stderr_contains = ["module array backing is unavailable after a move or release"]
+
+[[assert]]
+source = "project/src/qualified_module_effect_moved.w"
+command = ["wosy", "build", "wasi"]
+exit = 1
+stderr_contains = ["module array backing is unavailable after a move or release"]
+
+[[assert]]
+source = "project/src/qualified_module_effect_single.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/qualified_module_effect_single.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
