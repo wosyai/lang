@@ -2382,7 +2382,14 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     let ordinal =
                         self.expression_ordinal(parent, OccurrenceEdge::CallArgument(position));
                     let array_length = target == ResolvedCallTarget::Core(CoreOperationId::ArrayLen);
-                    if array_length {
+                    let fixed_module_extent = array_length && self.fixed_module_extent_operand(argument, ordinal);
+                    if fixed_module_extent {
+                        // The declared count is independent of the global's
+                        // storage. No address escapes and no loan is needed.
+                        let point = self.point(CfgPointKind::Evaluate(argument.clone()), expression_span(argument),
+                            scope, BTreeSet::new());
+                        self.proof_points.fixed_module_extent_arguments.insert(point);
+                    } else if array_length {
                         self.expression_with_read_mode(argument, scope, ordinal, ExpressionReadMode::ArrayLengthArgument)?;
                     } else if guarded_release.is_some() {
                         self.expression_with_read_mode(argument, scope, ordinal, ExpressionReadMode::GuardedWholeReleaseArgument)?;
@@ -2421,7 +2428,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         }
                     }
                     argument_points.push(self.cursor.expect("evaluated call argument"));
-                    if array_length {
+                    if array_length && !fixed_module_extent {
                         let Some(CfgPointKind::Borrow { place, .. }) =
                             self.cursor.map(|id| &self.cfg.points[id.0].kind)
                         else {
@@ -4982,6 +4989,17 @@ impl<'a> ReferenceFlowBuilder<'a> {
             return Ok(None);
         };
         self.prepared_place_root(root.ordinal, *span)
+    }
+
+    fn fixed_module_extent_operand(&self, argument: &ScalarExpression, ordinal: OccurrenceOrdinal) -> bool {
+        if !matches!(argument, ScalarExpression::CheckedAddress {
+            mutability: ScalarReferenceMutability::Shared, place: ScalarPlace::Name { .. }, ..
+        }) { return false; }
+        let place = self.place_ordinal(OccurrenceParent::Expression(ordinal), OccurrenceEdge::ExpressionPlace);
+        matches!(self.call_sites.structure.checked_types.places.get(&place), Some(ScalarType::Array { .. }))
+            && matches!(&self.call_sites.named_place_roots, NamedPlaceRootFacts::Prepared(roots)
+                if matches!(roots.get(&place), Some(NamedPlaceRootIdentity::ModuleValue(identity))
+                    if identity.source == self.source))
     }
 
     fn prepared_place_root(
@@ -11414,6 +11432,7 @@ struct ReferenceTransferCfg<'a> {
     checked_join_values: &'a [(CfgPointId, [Option<CfgPointId>; 2])],
     checked_block_values: &'a [(CfgPointId, CfgPointId)],
     array_length_owners: Option<&'a HashSet<ReferenceBindingId>>,
+    fixed_module_extent_arguments: Option<&'a HashSet<CfgPointId>>,
     pending_returned_extent: Option<CfgPointId>,
     widened_rebind_points: Option<&'a HashSet<CfgPointId>>,
     fallible_allocation_bindings: Option<&'a HashMap<ReferenceBindingId, super::control::GuardedAllocationBinding>>,
@@ -11468,6 +11487,8 @@ impl<'a> ReferenceTransferCfg<'a> {
             pending_returned_extent: proof.and_then(|proof| proof.pending_returned_extent),
             widened_rebind_points: proof.and_then(|proof| proof.widened_rebind_points.as_ref()),
             array_length_owners: proof.map(|proof| &proof.array_length_owners).filter(|owners| !owners.is_empty()),
+            fixed_module_extent_arguments: proof.map(|proof| &proof.fixed_module_extent_arguments)
+                .filter(|arguments| !arguments.is_empty()),
             fallible_allocation_bindings: proof.and_then(|proof| proof.fallible_allocation_bindings.as_ref()),
             fallible_aliases: proof.map(|proof| &proof.fallible_aliases).filter(|aliases| !aliases.is_empty()),
             checked_null_branches: proof.map(|proof| &proof.checked_null_branches),
@@ -15049,7 +15070,9 @@ fn transfer_reference_facts(
                         // The address is the already-authored shared Borrow, not a
                         // reconstructed name. Observing metadata requires the
                         // original whole backing to remain live on this edge.
-                        let live = matches!(argument_points.as_slice(), [argument]
+                        let fixed_module_extent = matches!(argument_points.as_slice(), [argument]
+                            if cfg.fixed_module_extent_arguments.is_some_and(|fixed| fixed.contains(argument)));
+                        let live = fixed_module_extent || matches!(argument_points.as_slice(), [argument]
                             if matches!(&original_points[argument.0].kind, CfgPointKind::Borrow { place, .. }
                                 if !state.released.contains(&place.binding)
                                     && !state.invalidated.contains(&place.binding)
@@ -20704,6 +20727,8 @@ fn derive_function_specialized_copy_policies<'a>(
                     pending_returned_extent: template_result.proof_points.pending_returned_extent,
                     widened_rebind_points: template_result.proof_points.widened_rebind_points.as_ref(),
                     array_length_owners: Some(&template_result.proof_points.array_length_owners).filter(|owners| !owners.is_empty()),
+                    fixed_module_extent_arguments: Some(&template_result.proof_points.fixed_module_extent_arguments)
+                        .filter(|arguments| !arguments.is_empty()),
                     fallible_allocation_bindings: template_result.proof_points.fallible_allocation_bindings.as_ref(),
                     fallible_aliases: Some(&template_result.proof_points.fallible_aliases).filter(|aliases| !aliases.is_empty()),
                     checked_null_branches: Some(&template_result.proof_points.checked_null_branches),
