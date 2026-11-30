@@ -16660,7 +16660,13 @@ struct ModuleArrayMove {
 pub(crate) enum ModuleArrayExtentSource {
     Allocation,
     Argument(usize),
-    Returned { callee: SourceSpan, allocation: ByteSpan },
+    Returned(std::sync::Arc<[(SourceSpan, ModuleArrayReturnSite)]>),
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum ModuleArrayReturnSite {
+    Allocation(ByteSpan),
+    Forward(ByteSpan),
 }
 
 fn module_array_assignment(
@@ -16870,33 +16876,46 @@ impl ProjectCallSiteResults {
         let (_, ModuleInitializationCallTarget::Direct { declaration, concrete: ConcreteCallSelection::Declaration }) =
             calls.next()? else { return None; };
         if calls.next().is_some() { return None; }
-        let (module_index, module) = prepared.project().modules.iter().enumerate()
-            .find(|(_, module)| module.source == declaration.source)?;
-        let (item, function) = module.items.iter().enumerate().find_map(|(item, row)| {
-            let ScalarItem::Function(function) = row else { return None; };
-            (function.name_span == declaration.range).then_some((item, function))
-        })?;
-        if function.body.unsafe_context || !function.generic_parameters.is_empty()
-            || !function.overload_arms.is_empty() { return None; }
-        let [ScalarBlockItem::LocalBinding(allocation), ScalarBlockItem::Expression(returned @ ScalarExpression::Name { .. })] =
-            function.body.items.as_slice() else { return None; };
-        if !allocation.is_allocation || function.body.final_expressions().count() != 1 { return None; }
-        let [allocated] = allocation.receivers.as_slice() else { return None; };
-        if !aggregate::same_runtime_array_type(&allocated.ty, &binding.declared_type) { return None; }
-        let length = allocated.allocation_length.as_ref()?;
-        let nodes = prepared.bind_callable_body_call_nodes(module_index, item, None, &function.body).ok()?;
-        if nodes.lexical_expression_declaration(returned) != Some(allocated.name_span)
-            || nodes.checked_expression_type(length) != Some(&ScalarType::U64)
-        { return None; }
-        if let Some(position) = nodes.lexical_expression_declaration(length)
-            .and_then(|formal| function.parameter_spans.iter().position(|&span| span == formal))
-        {
-            return Some(ModuleArrayExtentSource::Argument(position));
+        let mut target = declaration.clone();
+        let mut visited = HashSet::new();
+        let mut routes = Vec::new();
+        loop {
+            if !visited.insert(target.clone()) { return None; }
+            let (module_index, module) = prepared.project().modules.iter().enumerate()
+                .find(|(_, module)| module.source == target.source)?;
+            let (item, function) = module.items.iter().enumerate().find_map(|(item, row)| {
+                let ScalarItem::Function(function) = row else { return None; };
+                (function.name_span == target.range).then_some((item, function))
+            })?;
+            if function.body.unsafe_context || !function.generic_parameters.is_empty()
+                || !function.overload_arms.is_empty() { return None; }
+            let nodes = prepared.bind_callable_body_call_nodes(module_index, item, None, &function.body).ok()?;
+            if let [ScalarBlockItem::Expression(call @ ScalarExpression::Call { span, .. })] = function.body.items.as_slice() {
+                if escaped.contains(&target) || function.body.final_expressions().count() != 1 { return None; }
+                let ResolvedCallTarget::ModuleCallable { source, declaration_span, concrete: ConcreteCallSelection::Declaration } =
+                    nodes.target(call).ok()? else { return None; };
+                routes.push((target, ModuleArrayReturnSite::Forward(*span)));
+                target = SourceSpan::new(source.clone(), *declaration_span);
+                continue;
+            }
+            let [ScalarBlockItem::LocalBinding(allocation), ScalarBlockItem::Expression(returned @ ScalarExpression::Name { .. })] =
+                function.body.items.as_slice() else { return None; };
+            if !allocation.is_allocation || function.body.final_expressions().count() != 1 { return None; }
+            let [allocated] = allocation.receivers.as_slice() else { return None; };
+            if !aggregate::same_runtime_array_type(&allocated.ty, &binding.declared_type) { return None; }
+            let length = allocated.allocation_length.as_ref()?;
+            if nodes.lexical_expression_declaration(returned) != Some(allocated.name_span)
+                || nodes.checked_expression_type(length) != Some(&ScalarType::U64)
+            { return None; }
+            if let Some(position) = routes.is_empty().then(|| nodes.lexical_expression_declaration(length)).flatten()
+                .and_then(|formal| function.parameter_spans.iter().position(|&span| span == formal))
+            {
+                return Some(ModuleArrayExtentSource::Argument(position));
+            }
+            if escaped.contains(&target) { return None; }
+            routes.push((target, ModuleArrayReturnSite::Allocation(allocated.name_span)));
+            return Some(ModuleArrayExtentSource::Returned(routes.into()));
         }
-        (!escaped.contains(declaration)).then(|| ModuleArrayExtentSource::Returned {
-            callee: declaration.clone(),
-            allocation: allocated.name_span,
-        })
     }
 
     pub(super) fn has_closed_shared_scalar_reader(&self, module: usize, declaration: ByteSpan) -> bool {

@@ -91,7 +91,7 @@ struct GlobalNames<'ctx, 'module>(
     BTreeMap<&'module str, &'module GlobalStorage<'ctx>>,
     HashMap<PointerValue<'ctx>, GlobalValue<'ctx>>,
     HashMap<PointerValue<'ctx>, crate::scalar::ModuleArrayExtentSource>,
-    Option<&'module HashMap<String, wosy_syntax::ByteSpan>>,
+    Option<&'module HashMap<String, crate::scalar::ModuleArrayReturnSite>>,
 );
 
 impl<'ctx, 'module> GlobalNames<'ctx, 'module> {
@@ -107,18 +107,18 @@ impl<'ctx, 'module> GlobalNames<'ctx, 'module> {
         self.1.get(&slot).copied()
     }
 
-    fn returned_extent(&self, symbol: &str) -> Option<wosy_syntax::ByteSpan> {
+    fn returned_extent(&self, symbol: &str) -> Option<crate::scalar::ModuleArrayReturnSite> {
         self.3?.get(symbol).copied()
     }
 }
 
 fn module_return_extents(
     prepared: &HashMap<wosy_syntax::SourceSpan, crate::scalar::ModuleArrayExtentSource>,
-) -> HashMap<&wosy_syntax::SourceSpan, wosy_syntax::ByteSpan> {
-    prepared.values().filter_map(|origin| match origin {
-        crate::scalar::ModuleArrayExtentSource::Returned { callee, allocation } => Some((callee, *allocation)),
-        _ => None,
-    }).collect()
+) -> HashMap<&wosy_syntax::SourceSpan, crate::scalar::ModuleArrayReturnSite> {
+    prepared.values().flat_map(|origin| match origin {
+        crate::scalar::ModuleArrayExtentSource::Returned(routes) => routes.as_ref(),
+        _ => &[],
+    }).map(|(callee, site)| (callee, *site)).collect()
 }
 
 fn with_module_return_extent<'ctx>(
@@ -144,7 +144,9 @@ fn publish_module_return_extent<'ctx>(
         return Ok(());
     };
     let Ok(symbol) = function.get_name().to_str() else { return Ok(()); };
-    if state.globals.returned_extent(symbol) != Some(declaration) { return Ok(()); }
+    if state.globals.returned_extent(symbol) != Some(crate::scalar::ModuleArrayReturnSite::Allocation(declaration)) {
+        return Ok(());
+    }
     let Some(BasicValueEnum::PointerValue(destination)) = function.get_last_param() else {
         return Err("module array constructor lost its returned extent destination".into());
     };
@@ -7529,7 +7531,7 @@ fn project_module_names<'ctx, 'module>(
     globals: &'module BTreeMap<String, GlobalStorage<'ctx>>,
     runtime_extents: &HashMap<PointerValue<'ctx>, GlobalValue<'ctx>>,
     call_extents: &HashMap<PointerValue<'ctx>, crate::scalar::ModuleArrayExtentSource>,
-    returned_extents: &'module HashMap<String, wosy_syntax::ByteSpan>,
+    returned_extents: &'module HashMap<String, crate::scalar::ModuleArrayReturnSite>,
 ) -> ModuleNames<'ctx, 'module> {
     let mut names = ModuleNames {
         globals: GlobalNames::default(),
