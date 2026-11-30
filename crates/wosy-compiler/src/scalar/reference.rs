@@ -16722,6 +16722,36 @@ fn module_array_rebind_uses(initializer: &ModuleInitializationTopology, source: 
     accepted
 }
 
+fn module_array_availability_joins(initializer: &ModuleInitializationTopology) -> HashSet<BlockOrdinal> {
+    let summarize = |block: BlockOrdinal| -> Option<HashMap<ByteSpan, bool>> {
+        let mut availability = HashMap::new();
+        for item in &initializer.structure.blocks.get(block.0)?.items {
+            let BlockItemKind::Assignment { group } = &item.kind else { continue; };
+            let assignment = initializer.assignments.get(&(group.block, group.item))?;
+            let moves = module_array_assignment(initializer, assignment, false)?;
+            let sources: HashSet<_> = moves.iter().map(|movement| movement.source.1).collect();
+            let destinations: HashSet<_> = moves.iter().map(|movement| movement.destination.1).collect();
+            // A permutation requires live inputs and preserves their availability.
+            availability.extend(sources.difference(&destinations).map(|&source| (source, false)));
+            availability.extend(destinations.difference(&sources).map(|&destination| (destination, true)));
+        }
+        Some(availability)
+    };
+    let mut joined = HashSet::new();
+    let root = initializer.structure.root;
+    for item in &initializer.structure.blocks[root.0].items {
+        let BlockItemKind::Evaluation { expression } = &item.kind else { continue; };
+        let Some(ConditionalRegion::Value { then_block, else_block, .. }) = initializer.conditionals.get(expression)
+            else { continue; };
+        if summarize(*then_block).zip(summarize(*else_block))
+            .is_some_and(|(left, right)| !left.is_empty() && left == right)
+        {
+            joined.extend([*then_block, *else_block]);
+        }
+    }
+    joined
+}
+
 #[cfg(test)]
 impl ProjectCallSiteResults {
     pub(super) fn module(&self, ordinal: usize) -> &ModuleCallSites {
@@ -16761,9 +16791,10 @@ impl ProjectCallSiteResults {
             let Ok(module) = module else { return HashMap::new(); };
             if let ModuleInitializationDetail::Occurrences(initializer) = &module.initialization.detail {
                 let mut move_uses = module_array_rebind_uses(initializer, source);
+                let availability_joins = module_array_availability_joins(initializer);
                 for (&(block, _), group) in &initializer.assignments {
-                    let nested = block != initializer.structure.root;
-                    let Some(moves) = module_array_assignment(initializer, group, nested) else { continue; };
+                    let needs_permutation = block != initializer.structure.root && !availability_joins.contains(&block);
+                    let Some(moves) = module_array_assignment(initializer, group, needs_permutation) else { continue; };
                     for ModuleArrayMove { source: (source_use, source_binding), destination: (destination_use, destination_binding) } in moves {
                         move_uses.extend([source_use, destination_use]);
                         let from = SourceSpan::new(source.clone(), source_binding);

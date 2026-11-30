@@ -3576,6 +3576,16 @@ where
     emit_if_value_with_route(context, state, condition, then_branch, else_branch, expression, false, emit)
 }
 
+fn module_owners_at_join<'module>(state: &EmitState<'_, 'module>) -> Vec<(&'module str, bool)> {
+    if state.initializer_nodes.is_none() || state.globals.1.is_empty() {
+        return Vec::new();
+    }
+    state.globals.0.iter().filter_map(|(&name, (slot, _))| {
+        state.globals.runtime_extent(*slot)?;
+        Some((name, *state.runtime_array_owners.get(name)?))
+    }).collect()
+}
+
 fn emit_if_value_with_route<'ctx, 'module, F>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
@@ -3609,8 +3619,10 @@ where
     let incoming_owners = state.return_owner_flags.clone();
     state.return_owner_flags = incoming_owners.clone();
     let incoming_projected = super::projected_owner::branch_owners(state);
+    let incoming_module_owners = module_owners_at_join(state);
     let then_value = emit(state, then_branch)?;
     let then_projected = super::projected_owner::branch_owners(state);
+    let then_module_owners = module_owners_at_join(state);
     let then_owners = state.return_owner_flags.clone();
     state
         .builder
@@ -3622,8 +3634,14 @@ where
         state, expression, then_branch, Some(else_branch), crate::scalar::ArrayWriterSide::Else,
     )?;
     state.return_owner_flags = incoming_owners.clone();
+    for (name, owned) in incoming_module_owners {
+        state.runtime_array_owners.insert(name.to_owned(), owned);
+    }
     super::projected_owner::enter_other_arm(state, incoming_projected);
     let else_value = emit(state, else_branch)?;
+    if then_module_owners != module_owners_at_join(state) {
+        return Err("module array ownership availability differs between conditional arms".into());
+    }
     super::projected_owner::join_arms(state, expression, then_projected)?;
     let else_owners = state.return_owner_flags.clone();
     state

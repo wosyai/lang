@@ -726,6 +726,7 @@ fn capture_module_index_extent<'ctx>(
     if !loaded_from_slot(backing, slot.as_pointer_value()) {
         return Ok(None);
     }
+    check_module_array_available(state, name, slot.as_pointer_value())?;
     state.builder.build_load(context.i64_type(), count.as_pointer_value(), "module_index_extent")
         .map(|count| Some(count.into_int_value())).map_err(builder_error)
 }
@@ -924,6 +925,9 @@ pub(super) fn emit_array_len<'ctx>(
             ScalarType::Array { length, .. } =>
                 return Ok(EmitValue::Basic(context.i64_type().const_int(*length, false).into())),
             ScalarType::RuntimeArray { .. } => {
+                if let crate::ScalarPlace::Name { name, .. } = place {
+                    check_module_array_available(state, name, backing.as_pointer_value())?;
+                }
                 let count = globals.runtime_extent(*backing)
                     .ok_or("core.array_len requires a live module runtime array with a paired extent")?;
                 let pointer = state.builder.build_load(context.ptr_type(AddressSpace::default()),
@@ -959,6 +963,18 @@ pub(super) fn emit_array_len<'ctx>(
         _ => return Err("core.array_len requires an array".into()),
     };
     Ok(EmitValue::Basic(length.into()))
+}
+
+fn check_module_array_available<'ctx>(
+    state: &EmitState<'ctx, '_>, name: &str, backing: PointerValue<'ctx>,
+) -> Result<(), String> {
+    if state.initializer_nodes.is_some()
+        && state.storage.get(name).is_some_and(|(slot, _)| *slot == backing)
+        && state.runtime_array_owners.get(name) == Some(&false)
+    {
+        return Err("module array backing is unavailable after a move or release".into());
+    }
+    Ok(())
 }
 
 // Evidence produced only on a checked runtime construction's continuation.
