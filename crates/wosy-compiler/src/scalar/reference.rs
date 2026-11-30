@@ -618,7 +618,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
             independent_checked_query: aggregate::checked_scalar_output(&call_sites.boundary.root_outputs),
             checked_scalar_storage: BTreeSet::new(),
             checked_result_origins: BTreeSet::new(),
-            projected_root_result_candidates: call_sites.projected_root_result_candidates(aggregate::private_mutable_projected_return_candidate(function)),
+            projected_root_result_candidates: call_sites.projected_root_result_candidates(!function.body.unsafe_context
+                && (function.name.is_empty() || crate::scalar::typecheck::is_module_private_name(&function.name))),
             private_mutable_projected_result: aggregate::private_mutable_projected_return_candidate(function),
             projected_result_exclusive_holders: None,
             short_circuit_presence: None,
