@@ -944,6 +944,34 @@ impl<'a> ProjectedExtents<'a> {
         (!by_occurrence.is_empty()).then_some((by_occurrence, absent, output, borrowed))
     }
 
+    /// A mixed call may carry a loan from its caller. Its origins have
+    /// already been validated at the call site. Authenticate the edges
+    /// to that exact call and each authored null alternative separately.
+    pub(in crate::scalar) fn nullable_caller_loan_relay(
+        &self, result: OccurrenceOrdinal, call: CfgPointId, mode: crate::scalar::ScalarReferenceMutability,
+    ) -> Option<BTreeSet<usize>> {
+        let mut absent = BTreeSet::new();
+        let mut reaches_call = false;
+        self.authenticated_checked_return_leaves(result, |_| {}, |value|
+            self.exact_checked_lexical_forward_input(value, mode), |value, origins| {
+            let possible = value.possible_origins.as_ref()?;
+            if value.id == call {
+                reaches_call = true;
+            } else {
+                let ordinal = self.facts.indexed_result_nulls.get(&value.id)?;
+                let &origin = possible.first()?;
+                if possible.len() != 1 || self.facts.evaluations.get(ordinal) != Some(&value.id)
+                    || !matches!(self.cfg.facts.get(origin.0), Some(crate::scalar::ReferenceOrigin::Null { span })
+                        if *span == value.source_span.range)
+                { return None; }
+                absent.insert(ordinal.0);
+            }
+            origins.extend(possible.iter().copied());
+            Some(())
+        })?;
+        (reaches_call && !absent.is_empty()).then_some(absent)
+    }
+
     // A branch-local checked name transports only the checked address.
     // Use the authored initializer and its exact predecessor edges: a
     // type-compatible name or an assigned/reborrowed value is not a relay.

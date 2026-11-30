@@ -3786,6 +3786,7 @@ impl ClosedAggregates {
         let mut forward_uses = None;
         let mut receivers = Vec::new();
         let mut named_relays = BTreeMap::new();
+        let mut relay_absence = BTreeMap::new();
         let mut caller_loan_relays = BTreeMap::<BodyKey, (ScalarReferenceMutability, BTreeSet<usize>)>::new();
         let mut named_sources = BTreeMap::new();
         let composed_sources: BTreeSet<_> = self.bodies.iter().filter_map(|(&body, plan)|
@@ -4086,8 +4087,9 @@ impl ClosedAggregates {
                                 closed_checked_projected_forward(&caller, occurrence, target, declarations, mode, Some(project))
                                     .ok_or("unsealed named forwarding of a returned inline allocation")?;
                             } else {
-                                let reexports = exact_caller_loan_forward(&caller, occurrence, point, mode, project, &actual_borrows)
+                                let (reexports, absent) = exact_caller_loan_forward(&caller, occurrence, point, mode, project, &actual_borrows, references, user)
                                     .ok_or("forwarding changed the caller-owned portion of its exact checked result")?;
+                                relay_absence.insert(user, absent);
                                 if caller_loan_relays.insert(user, (mode, reexports.clone())).is_some_and(|(prior_mode, prior)| prior_mode != mode || prior != reexports) {
                                     return Err("forwarding of a mixed allocation would switch its caller loan".into());
                                 }
@@ -4151,6 +4153,7 @@ impl ClosedAggregates {
                 return Err("called relay already has another checked backing protocol".into());
             }
             plan.checked_backing_wrapper = Some(ordinal);
+            plan.checked_backing_return_absence = relay_absence.remove(&body).unwrap_or_default();
             plan.checked_backing_caller_loan_mode = caller_loan_relays.get(&body).map(|(mode, _)| *mode);
         }
         for (body, ordinal, use_, root, mode) in receivers {
@@ -7497,9 +7500,20 @@ fn lexical_checked_forward_terminal(
 fn exact_caller_loan_forward(
     caller: &Body<'_>, occurrence: OccurrenceOrdinal, call: CfgPointId,
     mode: ScalarReferenceMutability, project: &ScalarProject, borrowed: &BTreeSet<usize>,
-) -> Option<BTreeSet<usize>> {
+    references: &ProjectReferenceResults, body: BodyKey,
+) -> Option<(BTreeSet<usize>, BTreeSet<usize>)> {
     let (origins, optional) = checked_projected_call_origins_with_caller_loans(caller, call, mode, borrowed)?;
-    lexical_checked_forward_terminal_with_caller_loans(caller, occurrence, call, mode, optional, Some(project), borrowed)?;
+    let absent = if lexical_checked_forward_terminal_with_caller_loans(caller, occurrence, call, mode, optional, Some(project), borrowed).is_some() {
+        BTreeSet::new()
+    } else {
+        if !wholly_checked_receiver_body(caller) || !caller.sites.structure.module_storage_uses.is_empty() { return None; }
+        let root = caller.sites.structure.blocks.get(caller.sites.structure.root.0)?;
+        let mut slots = root.final_outputs();
+        let result = slots.next().filter(|slot| slot.output == 0)?;
+        if slots.next().is_some() { return None; }
+        references.projected_array_extents(body.0, body.1, body.2)?
+            .nullable_caller_loan_relay(result.expression, call, mode)?
+    };
     let mut forwards = BTreeSet::new();
     for &origin in origins {
         match caller.cfg.facts.get(origin.0)? {
@@ -7516,7 +7530,7 @@ fn exact_caller_loan_forward(
             _ => return None,
         }
     }
-    (!forwards.is_empty()).then_some(forwards)
+    (!forwards.is_empty()).then_some((forwards, absent))
 }
 
 fn lexical_checked_forward_terminal_with_caller_loans(

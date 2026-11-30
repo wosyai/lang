@@ -5859,6 +5859,15 @@ u64(u64,u64) observe = fn(count,selector) {
     if (selector == 0) { *!u64 local = result; local } else { result }
 };
 %%end"#);
+    let absent_relay = exclusive_independent_absent.replace("_choose(&!original", "_relay(&!original")
+        .replace("%%end", r#"
+*!u64(*!u64,u64,u64) _relay = fn(input,count,selector) {
+    if (count == 0) { null } else { _choose(input,count,selector) }
+};
+%%end"#);
+    let absent_relay_discard = absent_relay.replace("*!u64 moved = if", "if")
+        .replace("u64 seen = if (moved == null) { 0 } else { *moved = 37; *moved };", "")
+        .replace("seen + 100 * original[0]", "100 * original[0]");
     let exclusive_multiple = exclusive(&peer_multi_null).replace(
         "if (result == null) { 0 } else { *result = 37; *result }",
         "u64 seen = if (result == null) { 0 } else { *result = 37; *result }; seen + 100 * original + 10000 * second");
@@ -5880,6 +5889,8 @@ u64(u64,u64) observe = fn(count,selector) {
             ("-exclusive-independent-nested", &exclusive_independent_nested),
             ("-exclusive-independent-nullable", &exclusive_independent_nullable),
             ("-exclusive-independent-absent", &exclusive_independent_absent),
+            ("-exclusive-independent-absent-relay", &absent_relay),
+            ("-exclusive-independent-absent-relay-discard", &absent_relay_discard),
             ("-exclusive-independent-discard", &exclusive_independent_discard),
             ("-exclusive-join-relay", &exclusive_join_relay),
             ("-relays-multi-exclusive-null", &exclusive_multiple)] {
@@ -5896,7 +5907,7 @@ u64(u64,u64) observe = fn(count,selector) {
             let multiple = suffix.contains("-multi");
             assert_eq!(wrapper.count_params(), if multiple { 5 } else { 4 }, "one physical companion, no legacy dynamic owner slot");
             assert_eq!(wrapper.print_to_string().to_string().lines().filter(|line| line.contains("store ptr null, ptr %0")).count(),
-                if multiple || suffix == "-exclusive-independent-absent" { 2 } else { 1 });
+                if multiple || suffix.starts_with("-exclusive-independent-absent") { 2 } else { 1 });
             if suffix.starts_with("-relays") {
                 for name in ["_first", "_second"] {
                     let relay = module.get_function(&function_with_suffix(&module, name)).unwrap();
@@ -5960,7 +5971,8 @@ define i64 @wosy_checked_projected_observe(i64 %count, i64 %selector) {{
         let use_after_discard = exclusive_independent_discard.replace("100 * original[0]", "*result + 100 * original[0]");
         let use_after_nullable_join = exclusive_independent_absent
             .replace("seen + 100 * original[0]", "*other + seen + 100 * original[0]");
-        for (case, text, loan) in [("use after nullable join", &use_after_nullable_join, "other"), ("different backing", &different, "&!original[1]"),
+        let use_after_relay_discard = absent_relay_discard.replace("100 * original[0]", "*other + 100 * original[0]");
+        for (case, text, loan) in [("use after nullable relay discard", &use_after_relay_discard, "other"), ("use after nullable join", &use_after_nullable_join, "other"), ("different backing", &different, "&!original[1]"),
             ("partial move", &partial, "result"), ("use after discard", &use_after_discard, "result")] {
             let prepared = prepare(text).unwrap_or_else(|failure| panic!("{case}: {:?}", failure.diagnostics));
             let build = analyze_scalar_build(&prepared);
