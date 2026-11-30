@@ -191,6 +191,10 @@ impl PreparedCall<'_> {
 }
 
 impl<'ctx, 'module> EmitState<'ctx, 'module> {
+    pub(super) fn module_array_constructor_symbol(&self, declaration: &SourceSpan) -> Result<&'module str, String> {
+        self.symbols().function_entry(declaration).map(|(_, symbol)| symbol.as_str())
+    }
+
     pub(super) fn has_prepared_calls(&self) -> bool {
         self.prepared_render && (self.initializer_nodes.is_some() || self.body_call_nodes.is_some())
     }

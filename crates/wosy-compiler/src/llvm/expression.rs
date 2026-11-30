@@ -802,6 +802,13 @@ pub(super) fn emit_module_array_initializer<'ctx, 'module>(
     project: Option<ProjectCallScope<'_>>,
 ) -> Result<Option<EmitValue<'ctx>>, String> {
     let Some((global, _)) = state.globals.get(&binding.name) else { return Ok(None); };
+    if let Some(declaration) = state.globals.4.get(&global.as_pointer_value()) {
+        let target = state.module_array_constructor_symbol(declaration)?;
+        let function = state.functions.get(target)
+            .filter(|_| state.globals.returned_extent(target).is_some())
+            .ok_or("module array alias lost its counted constructor")?;
+        return Ok(Some(EmitValue::Basic(function.as_global_value().as_pointer_value().into())));
+    }
     let Some(origin) = state.globals.2.get(&global.as_pointer_value()).cloned() else {
         return Ok(None);
     };
@@ -810,8 +817,20 @@ pub(super) fn emit_module_array_initializer<'ctx, 'module>(
         return Err("module array initializer lost its checked call".into());
     };
     let selected = state.prepared_call(&binding.value)?;
-    let target = selected.as_ref().and_then(PreparedCall::symbol)
-        .ok_or("module array initializer lost its prepared target")?;
+    let target = match &origin {
+        crate::scalar::ModuleArrayExtentSource::Alias { binding: alias, routes } => {
+            let nodes = state.initializer_nodes.ok_or("module array alias lacks prepared initialization")?;
+            if !matches!(nodes.target(&binding.value)?, crate::scalar::control::ModuleInitializationCallTarget::CallableBinding(declaration)
+                if declaration == alias)
+            {
+                return Err("module array alias changed its prepared declaration".into());
+            }
+            let (constructor, _) = routes.first().ok_or("module array alias lost its constructor")?;
+            state.module_array_constructor_symbol(constructor)?
+        }
+        _ => selected.as_ref().and_then(PreparedCall::symbol)
+            .ok_or("module array initializer lost its prepared target")?,
+    };
     let Some(ScalarType::Callable { parameters, .. }) = state.signatures.get(target) else {
         return Err(state.missing_prepared_signature(target));
     };
@@ -827,6 +846,7 @@ pub(super) fn emit_module_array_initializer<'ctx, 'module>(
             result
         }
         crate::scalar::ModuleArrayExtentSource::Returned(routes)
+        | crate::scalar::ModuleArrayExtentSource::Alias { routes, .. }
             if routes.first().is_some_and(|(_, site)| state.globals.returned_extent(target) == Some(site)) =>
         {
             emit_call_values_with_extent(context, state, target, values, Some(count.as_pointer_value()))?

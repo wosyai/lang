@@ -92,6 +92,7 @@ struct GlobalNames<'ctx, 'module>(
     HashMap<PointerValue<'ctx>, GlobalValue<'ctx>>,
     HashMap<PointerValue<'ctx>, crate::scalar::ModuleArrayExtentSource>,
     Option<&'module HashMap<String, crate::scalar::ModuleArrayReturnSite>>,
+    HashMap<PointerValue<'ctx>, wosy_syntax::SourceSpan>,
 );
 
 impl<'ctx, 'module> GlobalNames<'ctx, 'module> {
@@ -116,9 +117,20 @@ fn module_return_extents(
     prepared: &HashMap<wosy_syntax::SourceSpan, crate::scalar::ModuleArrayExtentSource>,
 ) -> HashMap<&wosy_syntax::SourceSpan, crate::scalar::ModuleArrayReturnSite> {
     prepared.values().flat_map(|origin| match origin {
-        crate::scalar::ModuleArrayExtentSource::Returned(routes) => routes.as_ref(),
+        crate::scalar::ModuleArrayExtentSource::Returned(routes)
+        | crate::scalar::ModuleArrayExtentSource::Alias { routes, .. } => routes.as_ref(),
         _ => &[],
     }).map(|(callee, site)| (callee, site.clone())).collect()
+}
+
+fn module_array_aliases(
+    prepared: &HashMap<wosy_syntax::SourceSpan, crate::scalar::ModuleArrayExtentSource>,
+) -> HashMap<&wosy_syntax::SourceSpan, &wosy_syntax::SourceSpan> {
+    prepared.values().filter_map(|origin| match origin {
+        crate::scalar::ModuleArrayExtentSource::Alias { binding, routes } =>
+            Some((binding, &routes.first()?.0)),
+        _ => None,
+    }).collect()
 }
 
 fn with_module_return_extent<'ctx>(
@@ -1051,6 +1063,8 @@ fn emit_single_module_llvm<'a>(
     let inline_results = InlineResultShapes::new(&structs);
     let mut globals = BTreeMap::new();
     let extent_declarations = generic_input.module_extent_declarations();
+    let aliases = module_array_aliases(&extent_declarations);
+    let mut module_aliases = HashMap::new();
     let returned_extent_declarations = module_return_extents(&extent_declarations);
     let mut returned_extents = HashMap::new();
     let mut module_runtime_extents = HashMap::new();
@@ -1061,14 +1075,21 @@ fn emit_single_module_llvm<'a>(
                 if *ty == ScalarType::Unit {
                     continue;
                 }
-                let (llvm_ty, alignment) =
-                    storage_type_and_alignment(&context, ty, &layouts, target_layout)?;
+                let alias = aliases.get(&wosy_syntax::SourceSpan::new(source.clone(), binding.name_span));
+                let (llvm_ty, alignment) = if alias.is_some() {
+                    (context.ptr_type(AddressSpace::default()).into(), None)
+                } else {
+                    storage_type_and_alignment(&context, ty, &layouts, target_layout)?
+                };
                 let global = module.add_global(llvm_ty, None, name);
                 if let Some(alignment) = storage_alignment(alignment)? {
                     global.set_alignment(alignment);
                 }
                 global.set_linkage(Linkage::Internal);
                 global.set_initializer(&llvm_ty.const_zero());
+                if let Some(target) = alias {
+                    module_aliases.insert(global.as_pointer_value(), (**target).clone());
+                }
                 if let Some(argument) = extent_declarations.get(&wosy_syntax::SourceSpan::new(
                     source.clone(), binding.name_span,
                 )) {
@@ -1303,6 +1324,7 @@ fn emit_single_module_llvm<'a>(
             module_runtime_extents,
             module_call_extents,
             Some(&returned_extents),
+            module_aliases,
         ),
         unit_values: unit_values(items),
         members: BTreeMap::new(),
@@ -1537,6 +1559,8 @@ fn emit_project_llvm<'a>(
     let mut root_array_storage = HashMap::new();
     let mut root_array_accessors = HashMap::new();
     let extent_declarations = generic_input.module_extent_declarations();
+    let aliases = module_array_aliases(&extent_declarations);
+    let mut module_aliases = HashMap::new();
     let returned_extent_declarations = module_return_extents(&extent_declarations);
     let mut returned_extents = HashMap::new();
     let mut module_runtime_extents = HashMap::new();
@@ -1558,14 +1582,21 @@ fn emit_project_llvm<'a>(
                         continue;
                     }
                     let name = project_global_name(&source_module.source, name);
-                    let (llvm_ty, alignment) =
-                        storage_type_and_alignment(&context, ty, &layouts, target_layout)?;
+                    let alias = aliases.get(&wosy_syntax::SourceSpan::new(source_module.source.clone(), binding.name_span));
+                    let (llvm_ty, alignment) = if alias.is_some() {
+                        (context.ptr_type(AddressSpace::default()).into(), None)
+                    } else {
+                        storage_type_and_alignment(&context, ty, &layouts, target_layout)?
+                    };
                     let global = module.add_global(llvm_ty, None, &name);
                     if let Some(alignment) = storage_alignment(alignment)? {
                         global.set_alignment(alignment);
                     }
                     global.set_linkage(Linkage::Internal);
                     global.set_initializer(&llvm_ty.const_zero());
+                    if let Some(target) = alias {
+                        module_aliases.insert(global.as_pointer_value(), (**target).clone());
+                    }
                     if matches!(ty, ScalarType::RuntimeArray { .. }) {
                         let declaration = wosy_syntax::SourceSpan::new(source_module.source.clone(), binding.name_span);
                         let signed = root_source == Some(&source_module.source)
@@ -2037,7 +2068,7 @@ fn emit_project_llvm<'a>(
     }
     let scopes = modules
         .iter()
-        .map(|module| project_module_names(module, &globals, &module_runtime_extents, &module_call_extents, &returned_extents))
+        .map(|module| project_module_names(module, &globals, &module_runtime_extents, &module_call_extents, &returned_extents, &module_aliases))
         .collect();
 
     let mut module_positions = HashMap::with_capacity(modules.len());
@@ -3465,6 +3496,12 @@ fn transition_runtime_array_binding_initialization(
     value: &ScalarExpression,
 ) -> Result<(), String> {
     if !matches!(ty, ScalarType::RuntimeArray { .. }) {
+        return Ok(());
+    }
+    if state.globals.get(name).is_some_and(|(global, _)|
+        matches!(state.globals.2.get(&global.as_pointer_value()), Some(crate::scalar::ModuleArrayExtentSource::Alias { .. })))
+    {
+        install_runtime_array_binding_owner(state, name, true, false, None);
         return Ok(());
     }
     let provenance = runtime_array_assignment_provenance(state, value)?;
@@ -7537,6 +7574,7 @@ fn project_module_names<'ctx, 'module>(
     runtime_extents: &HashMap<PointerValue<'ctx>, GlobalValue<'ctx>>,
     call_extents: &HashMap<PointerValue<'ctx>, crate::scalar::ModuleArrayExtentSource>,
     returned_extents: &'module HashMap<String, crate::scalar::ModuleArrayReturnSite>,
+    aliases: &HashMap<PointerValue<'ctx>, wosy_syntax::SourceSpan>,
 ) -> ModuleNames<'ctx, 'module> {
     let mut names = ModuleNames {
         globals: GlobalNames::default(),
@@ -7582,6 +7620,9 @@ fn project_module_names<'ctx, 'module>(
                 }
                 if let Some(argument) = call_extents.get(&backing) {
                     names.globals.2.insert(backing, argument.clone());
+                }
+                if let Some(target) = aliases.get(&backing) {
+                    names.globals.4.insert(backing, target.clone());
                 }
             }
         }
