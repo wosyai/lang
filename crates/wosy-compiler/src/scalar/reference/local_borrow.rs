@@ -1176,6 +1176,7 @@ pub(super) mod tests {
             local_checked_result_families: Default::default(),
             indexed_checked_result_targets: Default::default(),
             borrowed_struct_calls: Default::default(),
+            boolean_relay_inversions: Default::default(),
             exclusive_scalar_writers: HashSet::new(),
             declared_unsafe_calls: BTreeSet::new(), callable_escapes: HashSet::new(),
             overload_reservation_sites: vec![], self_tail_candidates: vec![], allocation_length_calls: vec![],

@@ -5767,14 +5767,32 @@ fn nullable_local_write_requires_the_guard_of_its_current_holder() {
     let ended = program.replace("*out = 31;", "*u64 view = &*out; u64 prior = *view; *out = prior + 14;");
     let conjunction = program.replace("out != null", "out != null && flag == 1");
     let disjunction = program.replace(guard, "if (flag == 0 || null == out) { a = 17; } else { *out = 31; };");
+    let helper = program.replace("u64(u64) observe", "bool(bool) _invert = fn(value) { !value };\nu64(u64) observe");
+    let relayed = helper.replace("out != null", "_invert(out == null)");
+    let nested = helper.replace("out != null", "_invert(_invert(out != null))");
+    let tail = helper.replace("if (out != null) { *out = 31; };\n    a",
+        "if (_invert(out != null)) { a } else { *out = 31; a }");
     for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         let prepare = |text: &str| prepare_scalar_project_with_access(vec![(declarations(&source, text), Vec::new())],
             vec![source.clone()], ScalarPreparationInputs { target_layout }, Some(wosy_stdlib_source::CheckedAccessComponent::linked())).unwrap();
-        for text in [program, &reversed, &conjunction, &disjunction, &ended] {
+        let joined = include_str!("fixtures/guarded-exclusive-relay-joins.w");
+        for text in [program, &reversed, &conjunction, &disjunction, &ended, &relayed, &nested, &tail, joined] {
             let prepared = prepare(text);
             let build = analyze_scalar_build(&prepared);
             assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
             emit_scalar_build_project_llvm(&build).unwrap();
+        }
+        for invalid in [
+            helper.replace("out != null", "_invert(out != null)"),
+            helper.replace("out != null", "_invert(flag == 0)"),
+            relayed.replace("*out = 31;", "*u64 view = &*out; *out = 31; u64 prior = *view; if (prior == 0) { core.system_panic(); };"),
+            relayed.replace("!value", "value || !value"),
+        ] {
+            let prepared = prepare(&invalid);
+            let build = analyze_scalar_build(&prepared);
+            assert!(build.diagnostics().iter().any(|diagnostic| diagnostic.code == "B0003"
+                && diagnostic.labels.iter().any(|label| invalid[label.span.range.start as usize..label.span.range.end as usize]
+                    .trim_start_matches('*') == "out")), "{target_layout:?}: {:?}", build.diagnostics());
         }
         for (replacement, token) in [
             ("if (out != null) { *u64 view = &*out; *out = 31; u64 seen = *view; if (seen == 0) { core.system_panic(); }; };", "out"),

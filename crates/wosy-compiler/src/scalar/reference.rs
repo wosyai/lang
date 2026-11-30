@@ -1321,6 +1321,12 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     pending.push((left, lhs, polarity.0, polarity.1));
                     pending.push((right, rhs, polarity.0, polarity.1));
                 }
+                ScalarExpression::Call { arguments, .. } => {
+                    let Some(&inverted) = self.call_sites.boolean_relay_inversions.get(&ordinal) else { return Ok(()); };
+                    let [argument] = arguments.as_slice() else { return Ok(()); };
+                    let (yes, no) = if inverted { (no, yes) } else { (yes, no) };
+                    pending.push((argument, self.expression_ordinal(parent, OccurrenceEdge::CallArgument(0)), yes, no));
+                }
                 ScalarExpression::Unary { operator: UnaryOperator::LogicalNot, operand, .. } =>
                     pending.push((operand, self.expression_ordinal(parent, OccurrenceEdge::UnaryOperand), no, yes)),
                 ScalarExpression::Name { .. } | ScalarExpression::Integer { .. } | ScalarExpression::Boolean { .. }
@@ -16375,6 +16381,28 @@ enum MemberFacts {
 // its parameters. The caller installs the origins of the evaluated arguments.
 type BorrowedStructFields = std::sync::Arc<[(Vec<ScalarStructFieldId>, usize)]>;
 
+// Only certify a pure, single-result function whose entire body is its
+// boolean parameter under zero or more logical negations.
+fn boolean_relay_inverts(function: &ScalarFunction, sites: &FunctionCallSites) -> Option<bool> {
+    let [parameter] = sites.boundary.parameters.as_slice() else { return None; };
+    if parameter.ty != ScalarType::Bool || function.body.unsafe_context || !function.generic_parameters.is_empty()
+        || !matches!(sites.boundary.root_outputs.as_slice(), [RootOutputType { output: 0, ty: ScalarType::Bool }])
+    { return None; }
+    let [ScalarBlockItem::Expression(expression)] = function.body.items.as_slice() else { return None; };
+    let mut value = expression;
+    let mut ordinal = sites.structure.blocks.get(sites.structure.root.0)?.final_outputs().next()?.expression;
+    let mut inverted = false;
+    while let ScalarExpression::Unary { operator: UnaryOperator::LogicalNot, operand, .. } = value {
+        let OccurrenceNode::Expression(child) = sites.structure.edges.get(&(OccurrenceParent::Expression(ordinal),
+            OccurrenceEdge::UnaryOperand))? else { return None; };
+        ordinal = *child;
+        value = operand;
+        inverted = !inverted;
+    }
+    (matches!(value, ScalarExpression::Name { .. }) && matches!(sites.prepared_plain_name(ordinal),
+        Some(PlainNameIdentity::Lexical(binding)) if binding.declaration_span == parameter.span)).then_some(inverted)
+}
+
 fn borrowed_struct_fields(function: &ScalarFunction, sites: &FunctionCallSites) -> Option<BorrowedStructFields> {
     let [RootOutputType { output: 0, ty: ScalarType::Struct(_) }] = sites.boundary.root_outputs.as_slice() else { return None; };
     if function.body.unsafe_context || !function.generic_parameters.is_empty() { return None; }
@@ -16435,6 +16463,7 @@ pub(super) struct FunctionCallSites {
     local_checked_result_families: BTreeMap<usize, std::sync::Arc<[ReferenceOrigin]>>,
     indexed_checked_result_targets: BTreeMap<usize, ReferenceBindingId>,
     borrowed_struct_calls: HashMap<OccurrenceOrdinal, BorrowedStructFields>,
+    boolean_relay_inversions: HashMap<OccurrenceOrdinal, bool>,
     exclusive_scalar_writers: HashSet<OccurrenceOrdinal>,
     declared_unsafe_calls: BTreeSet<usize>,
     pub(super) callable_escapes: HashSet<SourceSpan>,
@@ -16972,11 +17001,15 @@ fn resolve_project_call_sites_impl(
         }
     }
     let mut constructors = HashMap::new();
+    let mut boolean_relays = HashMap::new();
     for (module, calls) in modules.iter().zip(&result.modules) {
         if result.duplicate_sources.contains(&module.source) { continue; }
         let Ok(calls) = calls else { continue; };
         for (&item, sites) in &calls.functions {
             let ScalarItem::Function(function) = &module.items[item] else { continue; };
+            if let Some(inverted) = boolean_relay_inverts(function, sites) {
+                boolean_relays.insert((&module.source, function.name_span), inverted);
+            }
             if let Some(fields) = borrowed_struct_fields(function, sites) {
                 constructors.insert((&module.source, function.name_span), fields);
             }
@@ -16985,11 +17018,14 @@ fn resolve_project_call_sites_impl(
     for (module, calls) in modules.iter().zip(&mut result.modules) {
         if let Ok(calls) = calls {
             for function in calls.functions.values_mut() {
-                if !constructors.is_empty() {
+                if !constructors.is_empty() || !boolean_relays.is_empty() {
                     let mut pending = vec![&mut *function];
                     while let Some(body) = pending.pop() {
                         for call in &body.call_occurrences {
                             if let ResolvedCallTarget::ModuleCallable { source, declaration_span, concrete: ConcreteCallSelection::Declaration } = &body.sites[call.site].target {
+                                if let Some(&inverted) = boolean_relays.get(&(source, *declaration_span)) {
+                                    body.boolean_relay_inversions.insert(call.ordinal, inverted);
+                                }
                                 if let Some(fields) = constructors.get(&(source, *declaration_span)) {
                                     body.borrowed_struct_calls.insert(call.ordinal, fields.clone());
                                 }
@@ -19299,6 +19335,7 @@ fn resolve_function_call_sites(
         local_checked_result_families: BTreeMap::new(),
         indexed_checked_result_targets: BTreeMap::new(),
         borrowed_struct_calls: HashMap::new(),
+        boolean_relay_inversions: HashMap::new(),
         declared_unsafe_calls: {
             let mut unsafe_calls = callable.declared_unsafe_calls;
             unsafe_calls.extend(resolver.allocation_length_unsafe_calls);
