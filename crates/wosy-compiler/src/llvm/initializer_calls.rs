@@ -15,6 +15,7 @@ pub(super) struct InitializerSymbols<'input> {
     externs: HashMap<SourceSpan, String>,
     callable_bindings: std::collections::HashSet<SourceSpan>,
     pub(super) module_replacement_owners: HashMap<SourceSpan, BTreeSet<(String, Vec<(usize, bool)>)>>,
+    pub(super) module_unit_aliases: HashMap<SourceSpan, SourceSpan>,
     pub(super) inline_array_arms: HashMap<*const ScalarExpression, String>,
     pub(super) generated_array_factories: HashMap<*const ScalarExpression, (String, bool)>,
 }
@@ -192,6 +193,32 @@ impl PreparedCall<'_> {
 }
 
 impl<'ctx, 'module> EmitState<'ctx, 'module> {
+    pub(super) fn module_unit_alias_target(&self, alias: &SourceSpan) -> Option<&'module SourceSpan> {
+        self.initializer_symbols?.module_unit_aliases.get(alias)
+    }
+
+    pub(super) fn require_module_replacement_owners(
+        &self,
+        declaration: &SourceSpan,
+        arguments: &[ScalarExpression],
+    ) -> Result<(), String> {
+        if !self.initializer_nodes.is_some_and(|nodes| nodes.source() == &declaration.source) {
+            return Ok(());
+        }
+        if self.symbols().module_replacement_owners.get(declaration).is_some_and(|owners| {
+            owners.iter().any(|(owner, conditions)| {
+                self.runtime_array_owners.get(owner) != Some(&true)
+                    && !conditions.iter().any(|&(index, required)| matches!(
+                        arguments.get(index), Some(ScalarExpression::Boolean { value, .. })
+                            if *value != required
+                    ))
+            })
+        }) {
+            return Err("module array backing is unavailable after a move or release".into());
+        }
+        Ok(())
+    }
+
     pub(super) fn module_array_constructor_symbol(&self, declaration: &SourceSpan) -> Result<&'module str, String> {
         self.symbols().function_entry(declaration).map(|(_, symbol)| symbol.as_str())
     }
@@ -260,22 +287,10 @@ impl<'ctx, 'module> EmitState<'ctx, 'module> {
         } else if let Some(nodes) = self.initializer_nodes {
             let target = nodes.target(expression)?;
             if let ModuleInitializationCallTarget::Direct { declaration, .. } = target {
-                if declaration.source == *nodes.source() {
-                    if let Some(owners) = self.symbols().module_replacement_owners.get(declaration) {
-                        let ScalarExpression::Call { arguments, .. } = expression else {
-                            unreachable!("prepared initializer call");
-                        };
-                        if owners.iter().any(|(owner, conditions)| {
-                            self.runtime_array_owners.get(owner) != Some(&true)
-                                && !conditions.iter().any(|&(index, required)| matches!(
-                                    arguments.get(index), Some(ScalarExpression::Boolean { value, .. })
-                                        if *value != required
-                                ))
-                        }) {
-                            return Err("module array backing is unavailable after a move or release".into());
-                        }
-                    }
-                }
+                let ScalarExpression::Call { arguments, .. } = expression else {
+                    unreachable!("prepared initializer call");
+                };
+                self.require_module_replacement_owners(declaration, arguments)?;
             }
             match target {
                 ModuleInitializationCallTarget::Core(operation) => PreparedCall::Core(*operation),

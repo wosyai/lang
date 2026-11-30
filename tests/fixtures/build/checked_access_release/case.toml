@@ -1301,3 +1301,75 @@ source = "project/src/module_callable_replace_moved_relay.w"
 command = ["wosy", "build", "wasi"]
 exit = 1
 stderr_contains = ["module array backing is unavailable after a move or release"]
+
+[[assert]]
+source = "project/src/module_callable_unit_alias.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_callable_unit_alias.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_callable_unit_alias_live_branch.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_callable_unit_alias_live_branch.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_callable_unit_alias_moved.w"
+command = ["wosy", "build", "host"]
+exit = 1
+stderr_contains = ["module array backing is unavailable after a move or release"]
+
+[[assert]]
+source = "project/src/module_callable_unit_alias_moved.w"
+command = ["wosy", "build", "wasi"]
+exit = 1
+stderr_contains = ["module array backing is unavailable after a move or release"]
+
+[[assert]]
+source = "project/src/module_callable_unit_alias_dead_branch.w"
+command = ["wosy", "build", "host"]
+exit = 1
+stderr_contains = ["module array backing is unavailable after a move or release"]
+
+[[assert]]
+source = "project/src/module_callable_unit_alias_dead_branch.w"
+command = ["wosy", "build", "wasi"]
+exit = 1
+stderr_contains = ["module array backing is unavailable after a move or release"]

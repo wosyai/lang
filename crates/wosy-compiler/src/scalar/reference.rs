@@ -17069,6 +17069,51 @@ impl ProjectCallSiteResults {
 }
 
 impl ProjectCallSiteResults {
+    pub(super) fn module_unit_aliases(&self, project: &ScalarProject) -> HashMap<SourceSpan, SourceSpan> {
+        let mut aliases = HashMap::new();
+        let mut unavailable = HashSet::new();
+        for (position, module) in project.modules.iter().enumerate() {
+            let Some(Ok(calls)) = self.modules.get(position) else { continue; };
+            let ModuleInitializationDetail::Occurrences(initializer) = &calls.initialization.detail else { continue; };
+            unavailable.extend(initializer.structure.exposed_module_callables.iter().cloned());
+            unavailable.extend(initializer.structure.module_callable_writes.keys().cloned());
+            let mut bodies: Vec<_> = calls.functions.values().collect();
+            while let Some(body) = bodies.pop() {
+                bodies.extend(&body.arms);
+                unavailable.extend(body.structure.exposed_module_callables.iter().cloned());
+                unavailable.extend(body.structure.module_callable_writes.keys().cloned());
+                unavailable.extend(body.callable_escapes.iter().cloned());
+            }
+            for item in &module.items {
+                let ScalarItem::Binding(binding) = item else { continue; };
+                let [receiver] = binding.receivers.as_slice() else { continue; };
+                let ScalarType::Callable { parameters, outputs } = &receiver.ty else { continue; };
+                if !matches!(outputs.outputs.as_slice(), [output] if output.ty == ScalarType::Unit)
+                    || !parameters.iter().all(aggregate::ordinary_value)
+                { continue; }
+                let ScalarExpression::Name { name, span } = &binding.value else { continue; };
+                let Some(function) = module.items.iter().find_map(|item| match item {
+                    ScalarItem::Function(function) if &function.name == name
+                        && function.generic_parameters.is_empty() && function.overload_arms.is_empty()
+                        && function.name_span.end < binding.span.start
+                        && matches!(&function.signature, ScalarType::Callable { parameters: actual, outputs }
+                            if actual == parameters
+                            && matches!(outputs.outputs.as_slice(), [output] if output.ty == ScalarType::Unit)) => Some(function),
+                    _ => None,
+                }) else { continue; };
+                if initializer.identities.names.iter().any(|(point, identity)| {
+                    initializer.occurrences[point.0].span == *span
+                        && *identity == InitializationName::Storage(InitializationStorage::Module(function.name_span))
+                }) {
+                    aliases.insert(SourceSpan::new(module.source.clone(), receiver.name_span),
+                        SourceSpan::new(module.source.clone(), function.name_span));
+                }
+            }
+        }
+        aliases.retain(|alias, _| !unavailable.contains(alias));
+        aliases
+    }
+
     fn module_array_aliases(&self, project: &ScalarProject) -> HashMap<SourceSpan, ModuleArrayAliasCandidate> {
         let mut aliases = HashMap::new();
         for (position, module) in project.modules.iter().enumerate() {

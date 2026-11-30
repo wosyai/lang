@@ -445,6 +445,10 @@ impl PreparedScalarProject {
         self.calls.has_closed_shared_scalar_reader(module, declaration)
     }
 
+    pub(crate) fn module_unit_aliases(&self) -> std::collections::HashMap<SourceSpan, SourceSpan> {
+        self.calls.module_unit_aliases(&self.project)
+    }
+
     pub(crate) fn callable_module_replacement_owners(
         &self, module: usize, item: usize,
     ) -> std::collections::BTreeSet<(String, Vec<(usize, bool)>)> {

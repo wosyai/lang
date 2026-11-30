@@ -802,6 +802,20 @@ pub(super) fn emit_module_array_initializer<'ctx, 'module>(
     project: Option<ProjectCallScope<'_>>,
 ) -> Result<Option<EmitValue<'ctx>>, String> {
     let Some((global, _)) = state.globals.get(&binding.name) else { return Ok(None); };
+    if let Some(nodes) = state.initializer_nodes {
+        let alias = wosy_syntax::SourceSpan::new(nodes.source().clone(), binding.name_span);
+        if let Some(target) = state.module_unit_alias_target(&alias) {
+            if nodes.module_callable_value(&binding.value) != Some(target) {
+                return Err("module unit alias lost its prepared function value".into());
+            }
+            let symbol = state.module_array_constructor_symbol(target)?;
+            let function = state.functions[symbol];
+            if function.get_type().get_return_type().is_some() {
+                return Err("module unit alias requires a void LLVM target".into());
+            }
+            return Ok(Some(EmitValue::Basic(function.as_global_value().as_pointer_value().into())));
+        }
+    }
     if let Some(declaration) = state.globals.4.get(&global.as_pointer_value()) {
         let target = state.module_array_constructor_symbol(declaration)?;
         let function = state.functions.get(target)
@@ -924,6 +938,37 @@ fn emit_prepared_call<'ctx, 'module>(
     arguments: &[ScalarExpression],
     project: Option<ProjectCallScope<'_>>,
 ) -> Result<EmitValue<'ctx>, String> {
+    if matches!(selected, PreparedCall::Indirect) {
+        if let Some(nodes) = state.initializer_nodes {
+            if let crate::scalar::control::ModuleInitializationCallTarget::CallableBinding(alias) =
+                nodes.target(expression)?
+            {
+                if let Some(declaration) = state.module_unit_alias_target(alias) {
+                    let ScalarExpression::Call { span, .. } = expression else { unreachable!("prepared call"); };
+                    if receiver.is_some() || &alias.source != nodes.source() || span.start <= alias.range.end {
+                        return Err("module unit alias call requires its initialized local module slot".into());
+                    }
+                    let (storage, ScalarType::Callable { parameters, outputs }) =
+                        state.globals.get(name).ok_or("missing module unit alias storage")?
+                    else { return Err("invalid module unit alias storage".into()); };
+                    let symbol = state.module_array_constructor_symbol(declaration)?;
+                    let abi = state.functions[symbol].get_type();
+                    if abi.get_return_type().is_some() || abi.count_param_types() as usize != parameters.len() {
+                        return Err("module unit alias has an incompatible LLVM signature".into());
+                    }
+                    let callee = state.builder.build_load(context.ptr_type(AddressSpace::default()),
+                        storage.as_pointer_value(), "module_unit_target").map_err(builder_error)?.into_pointer_value();
+                    let values = emit_contextual_arguments(context, state, arguments, parameters, project)?
+                        .into_iter().map(|value| take_basic(value).map(Into::into))
+                        .collect::<Result<Vec<BasicMetadataValueEnum<'ctx>>, _>>()?;
+                    state.require_module_replacement_owners(declaration, arguments)?;
+                    let call = state.builder.build_indirect_call(abi, callee, &values, "")
+                        .map_err(builder_error)?;
+                    return ordinary_call_result(call.try_as_basic_value(), outputs);
+                }
+            }
+        }
+    }
     if let PreparedCall::Local(key) = selected {
         return super::local_callable::invoke(context, state, *key, arguments, project);
     }

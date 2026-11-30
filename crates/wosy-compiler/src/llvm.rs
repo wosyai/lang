@@ -1063,6 +1063,7 @@ fn emit_single_module_llvm<'a>(
     let inline_results = InlineResultShapes::new(&structs);
     let mut globals = BTreeMap::new();
     let extent_declarations = generic_input.module_extent_declarations();
+    let unit_aliases = generic_input.module_unit_aliases();
     let aliases = module_array_aliases(&extent_declarations);
     let mut module_aliases = HashMap::new();
     let returned_extent_declarations = module_return_extents(&extent_declarations);
@@ -1076,7 +1077,7 @@ fn emit_single_module_llvm<'a>(
                     continue;
                 }
                 let alias = aliases.get(&wosy_syntax::SourceSpan::new(source.clone(), binding.name_span));
-                let (llvm_ty, alignment) = if alias.is_some() {
+                let (llvm_ty, alignment) = if alias.is_some() || unit_aliases.contains_key(&wosy_syntax::SourceSpan::new(source.clone(), binding.name_span)) {
                     (context.ptr_type(AddressSpace::default()).into(), None)
                 } else {
                     storage_type_and_alignment(&context, ty, &layouts, target_layout)?
@@ -1119,6 +1120,7 @@ fn emit_single_module_llvm<'a>(
     let mut functions = BTreeMap::new();
     let mut call_targets = BTreeMap::new();
     let mut initializer_symbols = InitializerSymbols::default();
+    initializer_symbols.module_unit_aliases = unit_aliases;
     let mut definitions = Vec::new();
     for (item_ordinal, item) in items.iter().enumerate() {
         if prepared_render {
@@ -1556,6 +1558,7 @@ fn emit_project_llvm<'a>(
     let mut externs = Vec::new();
     let mut call_targets = BTreeMap::new();
     let mut initializer_symbols = InitializerSymbols::default();
+    initializer_symbols.module_unit_aliases = generic_input.module_unit_aliases();
     let root_array_uses = project_build.map(|build| build.prepared().root_array_uses());
     let root_source = project.initialization_order.first();
     let mut root_array_storage = HashMap::new();
@@ -1585,7 +1588,8 @@ fn emit_project_llvm<'a>(
                     }
                     let name = project_global_name(&source_module.source, name);
                     let alias = aliases.get(&wosy_syntax::SourceSpan::new(source_module.source.clone(), binding.name_span));
-                    let (llvm_ty, alignment) = if alias.is_some() {
+                    let (llvm_ty, alignment) = if alias.is_some() || initializer_symbols.module_unit_aliases.contains_key(
+                        &wosy_syntax::SourceSpan::new(source_module.source.clone(), binding.name_span)) {
                         (context.ptr_type(AddressSpace::default()).into(), None)
                     } else {
                         storage_type_and_alignment(&context, ty, &layouts, target_layout)?
@@ -6995,6 +6999,12 @@ enum GenericInitializerInput<'a> {
 }
 
 impl GenericInitializerInput<'_> {
+    fn module_unit_aliases(self) -> HashMap<wosy_syntax::SourceSpan, wosy_syntax::SourceSpan> {
+        match self {
+            Self::PreparedRows(prepared) => prepared.module_unit_aliases(),
+            _ => Default::default(),
+        }
+    }
     fn register_module_replacement_owners(
         self, symbols: &mut InitializerSymbols<'_>, module: usize, item: usize,
         source: &wosy_syntax::SourceIdentity, declaration: wosy_syntax::ByteSpan,
