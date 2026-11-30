@@ -827,7 +827,7 @@ pub(super) fn emit_module_array_initializer<'ctx, 'module>(
             result
         }
         crate::scalar::ModuleArrayExtentSource::Returned(routes)
-            if routes.first().is_some_and(|(_, site)| state.globals.returned_extent(target) == Some(*site)) =>
+            if routes.first().is_some_and(|(_, site)| state.globals.returned_extent(target) == Some(site)) =>
         {
             emit_call_values_with_extent(context, state, target, values, Some(count.as_pointer_value()))?
         }
@@ -882,8 +882,8 @@ fn emit_prepared_call<'ctx, 'module>(
     if let (ScalarExpression::Call { span, .. }, Some(function)) =
         (expression, state.builder.get_insert_block().and_then(|block| block.get_parent()))
     {
-        if function.get_name().to_str().ok().and_then(|symbol| state.globals.returned_extent(symbol))
-            == Some(crate::scalar::ModuleArrayReturnSite::Forward(*span))
+        if matches!(function.get_name().to_str().ok().and_then(|symbol| state.globals.returned_extent(symbol)),
+            Some(crate::scalar::ModuleArrayReturnSite::Forward(spans)) if spans.contains(span))
         {
             let Some(BasicValueEnum::PointerValue(destination)) = function.get_last_param() else {
                 return Err("module array forwarding call lost its extent destination".into());

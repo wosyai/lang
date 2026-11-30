@@ -107,8 +107,8 @@ impl<'ctx, 'module> GlobalNames<'ctx, 'module> {
         self.1.get(&slot).copied()
     }
 
-    fn returned_extent(&self, symbol: &str) -> Option<crate::scalar::ModuleArrayReturnSite> {
-        self.3?.get(symbol).copied()
+    fn returned_extent(&self, symbol: &str) -> Option<&crate::scalar::ModuleArrayReturnSite> {
+        self.3?.get(symbol)
     }
 }
 
@@ -118,7 +118,7 @@ fn module_return_extents(
     prepared.values().flat_map(|origin| match origin {
         crate::scalar::ModuleArrayExtentSource::Returned(routes) => routes.as_ref(),
         _ => &[],
-    }).map(|(callee, site)| (callee, *site)).collect()
+    }).map(|(callee, site)| (callee, site.clone())).collect()
 }
 
 fn with_module_return_extent<'ctx>(
@@ -144,7 +144,7 @@ fn publish_module_return_extent<'ctx>(
         return Ok(());
     };
     let Ok(symbol) = function.get_name().to_str() else { return Ok(()); };
-    if state.globals.returned_extent(symbol) != Some(crate::scalar::ModuleArrayReturnSite::Allocation(declaration)) {
+    if state.globals.returned_extent(symbol) != Some(&crate::scalar::ModuleArrayReturnSite::Allocation(declaration)) {
         return Ok(());
     }
     let Some(BasicValueEnum::PointerValue(destination)) = function.get_last_param() else {
@@ -1160,11 +1160,11 @@ fn emit_single_module_llvm<'a>(
     let aggregates = close_aggregates(&reservations)?;
     for &(function, cfg, _, item_ordinal, _) in &definitions {
         let returned = returned_extent_declarations.get(&wosy_syntax::SourceSpan::new(source.clone(), function.name_span));
-        if let Some(&allocation) = returned {
+        if let Some(site) = returned {
             if exports.iter().any(|export| export.symbol == function.name) {
                 return Err("module array constructor extent requires a non-exported ABI".into());
             }
-            returned_extents.insert(function.name.clone(), allocation);
+            returned_extents.insert(function.name.clone(), site.clone());
         }
         let value = module.add_function(
             &function.name,
@@ -1287,6 +1287,9 @@ fn emit_single_module_llvm<'a>(
             cfg,
         );
     }
+    // The closed extent graph ends exclusively in fresh allocations.
+    runtime_array_results.extend(returned_extents.keys().map(|symbol|
+        (symbol.clone(), RuntimeArrayResultProvenance::FreshCall)));
     let ordinary_scalar_return_owners = definitions.iter()
         .filter(|(function, cfg, _, item, arm)|
             ordinary_scalar_return_is_owned(function, cfg, aggregates.body(0, *item, *arm)))
@@ -1802,11 +1805,11 @@ fn emit_project_llvm<'a>(
                 let returned = returned_extent_declarations.get(&wosy_syntax::SourceSpan::new(
                     source_module.source.clone(), function.name_span,
                 ));
-                if let Some(&allocation) = returned {
+                if let Some(site) = returned {
                     if exports.unwrap_or_default().iter().any(|export| export.symbol == *name) {
                         return Err("module array constructor extent requires a non-exported ABI".into());
                     }
-                    returned_extents.insert(name.clone(), allocation);
+                    returned_extents.insert(name.clone(), site.clone());
                 }
                 if plan.is_some_and(|plan| plan.private_runtime_portable_formal) {
                     private_runtime_portable_symbols.insert(name.clone());
@@ -2043,6 +2046,8 @@ fn emit_project_llvm<'a>(
         let first_position = *module_positions.entry(&module.source).or_insert(position);
         ordered_positions[ordinal] = first_position;
     }
+    runtime_array_results.extend(returned_extents.keys().map(|symbol|
+        (symbol.clone(), RuntimeArrayResultProvenance::FreshCall)));
     let ordinary_scalar_return_owners = definitions.iter()
         .map(|(ordinal, module, function, cfg, name, item, arm)| (ordinal, module, *function, cfg, name, item, arm))
         .chain(project_specializations.iter().chain(&project_overloads)

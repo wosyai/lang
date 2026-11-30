@@ -16663,10 +16663,30 @@ pub(crate) enum ModuleArrayExtentSource {
     Returned(std::sync::Arc<[(SourceSpan, ModuleArrayReturnSite)]>),
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub(crate) enum ModuleArrayReturnSite {
     Allocation(ByteSpan),
-    Forward(ByteSpan),
+    Forward(std::sync::Arc<[ByteSpan]>),
+}
+
+fn module_extent_return_calls(root: &ScalarExpression) -> Option<Vec<&ScalarExpression>> {
+    let mut pending = vec![root];
+    let mut calls = Vec::new();
+    while let Some(expression) = pending.pop() {
+        match expression {
+            ScalarExpression::Call { .. } => calls.push(expression),
+            ScalarExpression::If { then_branch, else_branch, .. } => {
+                for branch in [else_branch, then_branch] {
+                    if branch.unsafe_context { return None; }
+                    let mut outputs = branch.final_expressions();
+                    pending.push(outputs.next()?.0);
+                    if outputs.next().is_some() { return None; }
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(calls)
 }
 
 fn module_array_assignment(
@@ -16876,11 +16896,19 @@ impl ProjectCallSiteResults {
         let (_, ModuleInitializationCallTarget::Direct { declaration, concrete: ConcreteCallSelection::Declaration }) =
             calls.next()? else { return None; };
         if calls.next().is_some() { return None; }
-        let mut target = declaration.clone();
-        let mut visited = HashSet::new();
+        let mut pending = vec![(declaration.clone(), false)];
+        let mut active = HashSet::new();
+        let mut finished = HashSet::new();
         let mut routes = Vec::new();
-        loop {
-            if !visited.insert(target.clone()) { return None; }
+        while let Some((target, exiting)) = pending.pop() {
+            if exiting {
+                active.remove(&target);
+                finished.insert(target);
+                continue;
+            }
+            if finished.contains(&target) { continue; }
+            if !active.insert(target.clone()) { return None; }
+            pending.push((target.clone(), true));
             let (module_index, module) = prepared.project().modules.iter().enumerate()
                 .find(|(_, module)| module.source == target.source)?;
             let (item, function) = module.items.iter().enumerate().find_map(|(item, row)| {
@@ -16890,12 +16918,21 @@ impl ProjectCallSiteResults {
             if function.body.unsafe_context || !function.generic_parameters.is_empty()
                 || !function.overload_arms.is_empty() { return None; }
             let nodes = prepared.bind_callable_body_call_nodes(module_index, item, None, &function.body).ok()?;
-            if let [ScalarBlockItem::Expression(call @ ScalarExpression::Call { span, .. })] = function.body.items.as_slice() {
+            let return_calls = match function.body.items.as_slice() {
+                [ScalarBlockItem::Expression(expression)] => module_extent_return_calls(expression),
+                _ => None,
+            };
+            if let Some(calls) = return_calls {
                 if escaped.contains(&target) || function.body.final_expressions().count() != 1 { return None; }
-                let ResolvedCallTarget::ModuleCallable { source, declaration_span, concrete: ConcreteCallSelection::Declaration } =
-                    nodes.target(call).ok()? else { return None; };
-                routes.push((target, ModuleArrayReturnSite::Forward(*span)));
-                target = SourceSpan::new(source.clone(), *declaration_span);
+                let mut spans = Vec::with_capacity(calls.len());
+                for call in calls {
+                    let ScalarExpression::Call { span, .. } = call else { return None; };
+                    let ResolvedCallTarget::ModuleCallable { source, declaration_span, concrete: ConcreteCallSelection::Declaration } =
+                        nodes.target(call).ok()? else { return None; };
+                    spans.push(*span);
+                    pending.push((SourceSpan::new(source.clone(), *declaration_span), false));
+                }
+                routes.push((target, ModuleArrayReturnSite::Forward(spans.into())));
                 continue;
             }
             let [ScalarBlockItem::LocalBinding(allocation), ScalarBlockItem::Expression(returned @ ScalarExpression::Name { .. })] =
@@ -16914,8 +16951,8 @@ impl ProjectCallSiteResults {
             }
             if escaped.contains(&target) { return None; }
             routes.push((target, ModuleArrayReturnSite::Allocation(allocated.name_span)));
-            return Some(ModuleArrayExtentSource::Returned(routes.into()));
         }
+        Some(ModuleArrayExtentSource::Returned(routes.into()))
     }
 
     pub(super) fn has_closed_shared_scalar_reader(&self, module: usize, declaration: ByteSpan) -> bool {
