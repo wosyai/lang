@@ -16971,10 +16971,7 @@ pub(super) fn module_callable_replacement_places(
         let owner = sites.structure.module_address_declaration(place)?;
         let Some(ScalarType::RuntimeArray { element, .. }) = sites.structure.checked_types.places.get(&place)
             else { return None; };
-        (&owner.source == source && matches!(element.as_ref(),
-            ScalarType::Bool | ScalarType::U8 | ScalarType::U16 | ScalarType::U32
-            | ScalarType::U64 | ScalarType::U128 | ScalarType::I8 | ScalarType::I16
-            | ScalarType::I32 | ScalarType::I64 | ScalarType::I128))
+        (&owner.source == source && aggregate::ordinary_value(element))
             .then_some((owner, place))
     };
     let local_operand = |call, index| {
