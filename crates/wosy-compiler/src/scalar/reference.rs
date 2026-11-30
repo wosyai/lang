@@ -14097,7 +14097,7 @@ fn transfer_reference_facts(
                         if !state.released.insert(binding.clone()) {
                             errors.push(ReferenceAnalysisError::MissingContext {
                                 source_span: point.source_span.clone(),
-                                reason: ReferenceAnalysisErrorReason::MissingCheckedReferenceOrigin,
+                                reason: ReferenceAnalysisErrorReason::AlreadyReleasedAllocation,
                             });
                         }
                     }

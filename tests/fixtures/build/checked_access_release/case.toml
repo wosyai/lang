@@ -396,13 +396,13 @@ stderr_contains = ["B0003", "origin of conflicting place or loan", "src/main.w"]
 source = "project/src/repeated_release.w"
 command = ["wosy", "build", "host"]
 exit = 1
-stderr_contains = ["B0003", "missing checked-reference origin", "src/main.w"]
+stderr_contains = ["B0003", "allocation has already been released", "src/main.w"]
 
 [[assert]]
 source = "project/src/repeated_release.w"
 command = ["wosy", "build", "wasi"]
 exit = 1
-stderr_contains = ["B0003", "missing checked-reference origin", "src/main.w"]
+stderr_contains = ["B0003", "allocation has already been released", "src/main.w"]
 
 [[assert]]
 source = "project/src/release_after_last_use.w"
@@ -439,3 +439,27 @@ source = "project/src/index_after_release.w"
 command = ["wosy", "build", "wasi"]
 exit = 1
 stderr_contains = ["B0003", "read or move of unavailable place", "src/main.w"]
+
+[[assert]]
+source = "project/src/branch_release.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/branch_release.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
