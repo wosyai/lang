@@ -16656,6 +16656,13 @@ struct ModuleArrayMove {
     destination: (OccurrenceOrdinal, ByteSpan),
 }
 
+#[derive(Clone)]
+pub(crate) enum ModuleArrayExtentSource {
+    Allocation,
+    Argument(usize),
+    Returned { callee: SourceSpan, allocation: ByteSpan },
+}
+
 fn module_array_assignment(
     initializer: &ModuleInitializationTopology,
     group: &AssignmentGroup,
@@ -16760,11 +16767,12 @@ impl ProjectCallSiteResults {
 }
 
 impl ProjectCallSiteResults {
-    pub(super) fn module_extent_declarations(&self, prepared: &super::PreparedScalarProject) -> HashMap<SourceSpan, Option<usize>> {
+    pub(super) fn module_extent_declarations(&self, prepared: &super::PreparedScalarProject) -> HashMap<SourceSpan, ModuleArrayExtentSource> {
         let project = prepared.project();
         let mut observed = HashSet::new();
         let mut exposed = HashSet::new();
         let mut connected: HashMap<SourceSpan, Vec<SourceSpan>> = HashMap::new();
+        let mut escaped = HashSet::new();
         let mut record = |structure: &OccurrenceStructure, calls: Vec<OccurrenceOrdinal>,
             moves: &HashSet<OccurrenceOrdinal>| {
             let extent_places: HashSet<_> = calls.into_iter()
@@ -16790,6 +16798,7 @@ impl ProjectCallSiteResults {
         for (source, module) in project.modules.iter().map(|module| &module.source).zip(&self.modules) {
             let Ok(module) = module else { return HashMap::new(); };
             if let ModuleInitializationDetail::Occurrences(initializer) = &module.initialization.detail {
+                escaped.extend(initializer.callable_escapes.iter().cloned());
                 let mut move_uses = module_array_rebind_uses(initializer, source);
                 let availability_joins = module_array_availability_joins(initializer);
                 for (&(block, _), group) in &initializer.assignments {
@@ -16810,20 +16819,22 @@ impl ProjectCallSiteResults {
             let mut bodies: Vec<_> = module.functions.values().collect();
             while let Some(body) = bodies.pop() {
                 bodies.extend(&body.arms);
+                escaped.extend(body.callable_escapes.iter().cloned());
                 record(&body.structure, body.call_occurrences.iter().filter_map(|call|
                     matches!(body.sites[call.site].target, ResolvedCallTarget::Core(CoreOperationId::ArrayLen))
                         .then_some(call.ordinal)
                 ).collect(), &HashSet::new());
             }
         }
+        let escaped = &escaped;
         let producers: HashMap<_, _> = project.modules.iter().enumerate().flat_map(|(module_index, module)| module.items.iter().filter_map(move |item| {
             let ScalarItem::Binding(binding) = item else { return None; };
             let [receiver] = binding.receivers.as_slice() else { return None; };
             if !matches!(&receiver.ty, ScalarType::RuntimeArray { .. }) { return None; }
             let argument = if binding.is_allocation && receiver.allocation_length.is_some() {
-                None
+                ModuleArrayExtentSource::Allocation
             } else {
-                Some(self.module_initializer_call_extent(prepared, module_index, binding)?)
+                self.module_initializer_call_extent(prepared, module_index, binding, escaped)?
             };
             Some((SourceSpan::new(module.source.clone(), receiver.name_span), argument))
         })).collect();
@@ -16841,7 +16852,7 @@ impl ProjectCallSiteResults {
             }
             if component.iter().all(|decl| producers.contains_key(decl) && !exposed.contains(decl)) {
                 paired.extend(component.into_iter().map(|decl| {
-                    let argument = producers[&decl];
+                    let argument = producers[&decl].clone();
                     (decl, argument)
                 }));
             }
@@ -16851,7 +16862,8 @@ impl ProjectCallSiteResults {
 
     fn module_initializer_call_extent(
         &self, prepared: &super::PreparedScalarProject, caller: usize, binding: &ScalarBinding,
-    ) -> Option<usize> {
+        escaped: &HashSet<SourceSpan>,
+    ) -> Option<ModuleArrayExtentSource> {
         let ScalarExpression::Call { span, .. } = &binding.value else { return None; };
         let ModuleInitializationDetail::Occurrences(initializer) =
             &self.initialization_region(caller)?.detail else { return None; };
@@ -16878,8 +16890,15 @@ impl ProjectCallSiteResults {
         if nodes.lexical_expression_declaration(returned) != Some(allocated.name_span)
             || nodes.checked_expression_type(length) != Some(&ScalarType::U64)
         { return None; }
-        let formal = nodes.lexical_expression_declaration(length)?;
-        function.parameter_spans.iter().position(|&span| span == formal)
+        if let Some(position) = nodes.lexical_expression_declaration(length)
+            .and_then(|formal| function.parameter_spans.iter().position(|&span| span == formal))
+        {
+            return Some(ModuleArrayExtentSource::Argument(position));
+        }
+        (!escaped.contains(declaration)).then(|| ModuleArrayExtentSource::Returned {
+            callee: declaration.clone(),
+            allocation: allocated.name_span,
+        })
     }
 
     pub(super) fn has_closed_shared_scalar_reader(&self, module: usize, declaration: ByteSpan) -> bool {

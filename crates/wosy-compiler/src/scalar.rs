@@ -4353,6 +4353,7 @@ fn derive_overload(node: &CstNode) -> ScalarFunction {
 pub(crate) mod control;
 mod occurrence_obligations;
 mod reference;
+pub(crate) use reference::ModuleArrayExtentSource;
 mod static_calls;
 pub(crate) use reference::aggregate::{private_runtime_whole_row_signature, private_runtime_copy_return_signature as reference_copy_return_signature, exclusive_runtime_relay_signature, private_runtime_copy_child_store_signature, private_runtime_copy_read_signature, private_runtime_copy_write_signature, private_runtime_read_signature, private_runtime_write_signature, mixed_owned_struct_result, mixed_owner_result_lanes, AggregateReservations, ArrayWriterSide, ClosedAggregates, ClosedBody, ClosedCall, ClosedFreshRecommit, ClosedInitializer, ClosedInitializerInput, ClosedInput, ClosedLiteralArray, ClosedLocalArrayRelease, ClosedReturn, FixedViewBacking, FreshArrayExtent, ReceiptGate, RecommittedArrayExtent, ReplacementArrayExtent, ReturnedArrayAddress};
 pub(crate) use static_calls::PreparedProgram;

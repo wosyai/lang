@@ -802,7 +802,7 @@ pub(super) fn emit_module_array_initializer<'ctx, 'module>(
     project: Option<ProjectCallScope<'_>>,
 ) -> Result<Option<EmitValue<'ctx>>, String> {
     let Some((global, _)) = state.globals.get(&binding.name) else { return Ok(None); };
-    let Some(&extent_argument) = state.globals.2.get(&global.as_pointer_value()) else {
+    let Some(origin) = state.globals.2.get(&global.as_pointer_value()).cloned() else {
         return Ok(None);
     };
     let count = state.globals.runtime_extent(*global).ok_or("missing module call extent slot")?;
@@ -816,15 +816,26 @@ pub(super) fn emit_module_array_initializer<'ctx, 'module>(
         return Err(state.missing_prepared_signature(target));
     };
     let values = emit_contextual_arguments(context, state, arguments, parameters, project)?;
-    let Some(EmitValue::Basic(BasicValueEnum::IntValue(extent))) = values.get(extent_argument) else {
-        return Err("module array initializer lost its evaluated extent argument".into());
+    let result = match origin {
+        crate::scalar::ModuleArrayExtentSource::Argument(argument) => {
+            let Some(EmitValue::Basic(BasicValueEnum::IntValue(extent))) = values.get(argument) else {
+                return Err("module array initializer lost its evaluated extent argument".into());
+            };
+            let extent = *extent;
+            let result = emit_call_values(context, state, target, values)?;
+            state.builder.build_store(count.as_pointer_value(), extent).map_err(builder_error)?;
+            result
+        }
+        crate::scalar::ModuleArrayExtentSource::Returned { allocation, .. }
+            if state.globals.returned_extent(target) == Some(allocation) =>
+        {
+            emit_call_values_with_extent(context, state, target, values, Some(count.as_pointer_value()))?
+        }
+        _ => return Err("module array initializer lost its exact extent route".into()),
     };
-    let extent = *extent;
-    let result = emit_call_values(context, state, target, values)?;
     if !matches!(result, EmitValue::Basic(BasicValueEnum::PointerValue(_))) {
         return Err("module array initializer lost its ordinary owning result".into());
     }
-    state.builder.build_store(count.as_pointer_value(), extent).map_err(builder_error)?;
     Ok(Some(result))
 }
 
@@ -2491,6 +2502,16 @@ fn emit_call_values<'ctx, 'module>(
     name: &str,
     values: Vec<EmitValue<'ctx>>,
 ) -> Result<EmitValue<'ctx>, String> {
+    emit_call_values_with_extent(context, state, name, values, None)
+}
+
+fn emit_call_values_with_extent<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    name: &str,
+    values: Vec<EmitValue<'ctx>>,
+    extent: Option<PointerValue<'ctx>>,
+) -> Result<EmitValue<'ctx>, String> {
     let function = *state
         .functions
         .get(name)
@@ -2515,7 +2536,14 @@ fn emit_call_values<'ctx, 'module>(
     else {
         return Err(format!("LLVM callable {name} has no callable signature"));
     };
-    let owner_outputs = if function.count_params() as usize > parameters.len() {
+    let ordinary_extent = state.globals.returned_extent(name).is_some();
+    if ordinary_extent {
+        let destination = extent.unwrap_or_else(|| context.ptr_type(AddressSpace::default()).const_null());
+        arguments.push(destination.into());
+    } else if extent.is_some() {
+        return Err("unexpected module array extent destination".into());
+    }
+    let owner_outputs = if function.count_params() as usize > parameters.len() + usize::from(ordinary_extent) {
         state
             .dynamic_owner_outputs
             .get(name)

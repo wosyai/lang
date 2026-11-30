@@ -90,7 +90,8 @@ type GlobalStorage<'ctx> = (GlobalValue<'ctx>, ScalarType);
 struct GlobalNames<'ctx, 'module>(
     BTreeMap<&'module str, &'module GlobalStorage<'ctx>>,
     HashMap<PointerValue<'ctx>, GlobalValue<'ctx>>,
-    HashMap<PointerValue<'ctx>, usize>,
+    HashMap<PointerValue<'ctx>, crate::scalar::ModuleArrayExtentSource>,
+    Option<&'module HashMap<String, wosy_syntax::ByteSpan>>,
 );
 
 impl<'ctx, 'module> GlobalNames<'ctx, 'module> {
@@ -105,6 +106,58 @@ impl<'ctx, 'module> GlobalNames<'ctx, 'module> {
     fn runtime_extent_for_slot(&self, slot: PointerValue<'ctx>) -> Option<GlobalValue<'ctx>> {
         self.1.get(&slot).copied()
     }
+
+    fn returned_extent(&self, symbol: &str) -> Option<wosy_syntax::ByteSpan> {
+        self.3?.get(symbol).copied()
+    }
+}
+
+fn module_return_extents(
+    prepared: &HashMap<wosy_syntax::SourceSpan, crate::scalar::ModuleArrayExtentSource>,
+) -> HashMap<&wosy_syntax::SourceSpan, wosy_syntax::ByteSpan> {
+    prepared.values().filter_map(|origin| match origin {
+        crate::scalar::ModuleArrayExtentSource::Returned { callee, allocation } => Some((callee, *allocation)),
+        _ => None,
+    }).collect()
+}
+
+fn with_module_return_extent<'ctx>(
+    context: &'ctx Context, ty: FunctionType<'ctx>, ordinary_parameters: usize, extra: bool,
+) -> Result<FunctionType<'ctx>, String> {
+    if !extra { return Ok(ty); }
+    let Some(BasicTypeEnum::PointerType(result)) = ty.get_return_type() else {
+        return Err("module array constructor does not return an ordinary backing".into());
+    };
+    let mut operands = ty.get_param_types().into_iter().map(Into::into).collect::<Vec<_>>();
+    if operands.len() != ordinary_parameters {
+        return Err("module array constructor has an incompatible result ABI".into());
+    }
+    operands.push(context.ptr_type(AddressSpace::default()).into());
+    Ok(result.fn_type(&operands, false))
+}
+
+fn publish_module_return_extent<'ctx>(
+    context: &'ctx Context, state: &EmitState<'ctx, '_>, declaration: wosy_syntax::ByteSpan,
+    extent: inkwell::values::IntValue<'ctx>,
+) -> Result<(), String> {
+    let Some(function) = state.builder.get_insert_block().and_then(|block| block.get_parent()) else {
+        return Ok(());
+    };
+    let Ok(symbol) = function.get_name().to_str() else { return Ok(()); };
+    if state.globals.returned_extent(symbol) != Some(declaration) { return Ok(()); }
+    let Some(BasicValueEnum::PointerValue(destination)) = function.get_last_param() else {
+        return Err("module array constructor lost its returned extent destination".into());
+    };
+    let present = state.builder.build_is_not_null(destination, "module_extent_requested")
+        .map_err(builder_error)?;
+    let publish = context.append_basic_block(function, "module_extent_publish");
+    let next = context.append_basic_block(function, "module_extent_continue");
+    state.builder.build_conditional_branch(present, publish, next).map_err(builder_error)?;
+    state.builder.position_at_end(publish);
+    state.builder.build_store(destination, extent).map_err(builder_error)?;
+    state.builder.build_unconditional_branch(next).map_err(builder_error)?;
+    state.builder.position_at_end(next);
+    Ok(())
 }
 
 fn declare_module_runtime_extent<'ctx>(context: &'ctx Context, module: &Module<'ctx>, name: &str) -> GlobalValue<'ctx> {
@@ -996,6 +1049,8 @@ fn emit_single_module_llvm<'a>(
     let inline_results = InlineResultShapes::new(&structs);
     let mut globals = BTreeMap::new();
     let extent_declarations = generic_input.module_extent_declarations();
+    let returned_extent_declarations = module_return_extents(&extent_declarations);
+    let mut returned_extents = HashMap::new();
     let mut module_runtime_extents = HashMap::new();
     let mut module_call_extents = HashMap::new();
     for item in items {
@@ -1017,8 +1072,8 @@ fn emit_single_module_llvm<'a>(
                 )) {
                     let count = declare_module_runtime_extent(&context, &module, &format!("{name}.runtime_extent"));
                     module_runtime_extents.insert(global.as_pointer_value(), count);
-                    if let Some(argument) = argument {
-                        module_call_extents.insert(global.as_pointer_value(), *argument);
+                    if !matches!(argument, crate::scalar::ModuleArrayExtentSource::Allocation) {
+                        module_call_extents.insert(global.as_pointer_value(), argument.clone());
                     }
                 }
                 globals.insert(name.clone(), (global, ty.clone()));
@@ -1102,9 +1157,16 @@ fn emit_single_module_llvm<'a>(
     }
     let aggregates = close_aggregates(&reservations)?;
     for &(function, cfg, _, item_ordinal, _) in &definitions {
+        let returned = returned_extent_declarations.get(&wosy_syntax::SourceSpan::new(source.clone(), function.name_span));
+        if let Some(&allocation) = returned {
+            if exports.iter().any(|export| export.symbol == function.name) {
+                return Err("module array constructor extent requires a non-exported ABI".into());
+            }
+            returned_extents.insert(function.name.clone(), allocation);
+        }
         let value = module.add_function(
             &function.name,
-            aggregate_transfer::definition_type(
+            with_module_return_extent(&context, aggregate_transfer::definition_type(
                 &context,
                 function,
                 cfg,
@@ -1112,8 +1174,9 @@ fn emit_single_module_llvm<'a>(
                 &inline_results,
                 &layouts,
                 aggregates.body(0, item_ordinal, None),
-            )?,
-            aggregate_transfer::linkage(aggregates.body(0, item_ordinal, None)),
+            )?, function.parameters.len(), returned.is_some())?,
+            if returned.is_some() { Some(Linkage::Private) }
+            else { aggregate_transfer::linkage(aggregates.body(0, item_ordinal, None)) },
         );
         for (index, name) in function.parameters.iter().enumerate() {
             if let Some(parameter) = value.get_nth_param(index as u32) {
@@ -1234,6 +1297,7 @@ fn emit_single_module_llvm<'a>(
                 .collect(),
             module_runtime_extents,
             module_call_extents,
+            Some(&returned_extents),
         ),
         unit_values: unit_values(items),
         members: BTreeMap::new(),
@@ -1468,6 +1532,8 @@ fn emit_project_llvm<'a>(
     let mut root_array_storage = HashMap::new();
     let mut root_array_accessors = HashMap::new();
     let extent_declarations = generic_input.module_extent_declarations();
+    let returned_extent_declarations = module_return_extents(&extent_declarations);
+    let mut returned_extents = HashMap::new();
     let mut module_runtime_extents = HashMap::new();
     let mut module_call_extents = HashMap::new();
     enum Declaration<'a> {
@@ -1514,8 +1580,8 @@ fn emit_project_llvm<'a>(
                             if observed {
                                 module_runtime_extents.insert(global.as_pointer_value(), count);
                             }
-                            if let Some(Some(argument)) = extent {
-                                module_call_extents.insert(global.as_pointer_value(), *argument);
+                            if let Some(argument) = extent.filter(|origin| !matches!(origin, crate::scalar::ModuleArrayExtentSource::Allocation)) {
+                                module_call_extents.insert(global.as_pointer_value(), argument.clone());
                             }
                         }
                     }
@@ -1729,15 +1795,26 @@ fn emit_project_llvm<'a>(
     for declaration in declarations {
         match declaration {
             Declaration::Ordinary(index) => {
-                let (module_ordinal, _, function, cfg, ref name, item_ordinal, _) = definitions[index];
+                let (module_ordinal, source_module, function, cfg, ref name, item_ordinal, _) = definitions[index];
                 let plan = aggregates.body(module_ordinal, item_ordinal, None);
+                let returned = returned_extent_declarations.get(&wosy_syntax::SourceSpan::new(
+                    source_module.source.clone(), function.name_span,
+                ));
+                if let Some(&allocation) = returned {
+                    if exports.unwrap_or_default().iter().any(|export| export.symbol == *name) {
+                        return Err("module array constructor extent requires a non-exported ABI".into());
+                    }
+                    returned_extents.insert(name.clone(), allocation);
+                }
                 if plan.is_some_and(|plan| plan.private_runtime_portable_formal) {
                     private_runtime_portable_symbols.insert(name.clone());
                 }
                 let value = module.add_function(
                     &name,
-                    aggregate_transfer::definition_type(&context, function, cfg, target_layout, &inline_results, &layouts, plan)?,
-                    if root_array_accessors.contains_key(name) { Some(Linkage::Private) }
+                    with_module_return_extent(&context,
+                        aggregate_transfer::definition_type(&context, function, cfg, target_layout, &inline_results, &layouts, plan)?,
+                        function.parameters.len(), returned.is_some())?,
+                    if returned.is_some() || root_array_accessors.contains_key(name) { Some(Linkage::Private) }
                     else { aggregate_transfer::linkage(plan) },
                 );
                 for (index, parameter) in function.parameters.iter().enumerate() {
@@ -1955,7 +2032,7 @@ fn emit_project_llvm<'a>(
     }
     let scopes = modules
         .iter()
-        .map(|module| project_module_names(module, &globals, &module_runtime_extents, &module_call_extents))
+        .map(|module| project_module_names(module, &globals, &module_runtime_extents, &module_call_extents, &returned_extents))
         .collect();
 
     let mut module_positions = HashMap::with_capacity(modules.len());
@@ -3014,6 +3091,7 @@ fn store_runtime_allocation<'ctx, 'module>(
         }
     }
     initialize(state, slot)?;
+    publish_module_return_extent(context, state, receiver.name_span, length)?;
     projected_owner::record_construction(context, state, binding, element, &allocation)?;
     aggregate_transfer::record_allocation(state, binding, &receiver.name, slot)?;
     if !mutable {
@@ -6863,7 +6941,7 @@ enum GenericInitializerInput<'a> {
 }
 
 impl GenericInitializerInput<'_> {
-    fn module_extent_declarations(self) -> HashMap<wosy_syntax::SourceSpan, Option<usize>> {
+    fn module_extent_declarations(self) -> HashMap<wosy_syntax::SourceSpan, crate::scalar::ModuleArrayExtentSource> {
         match self {
             Self::PreparedRows(prepared) => prepared.module_extent_declarations(),
             _ => Default::default(),
@@ -7450,7 +7528,8 @@ fn project_module_names<'ctx, 'module>(
     module: &'module ScalarModule,
     globals: &'module BTreeMap<String, GlobalStorage<'ctx>>,
     runtime_extents: &HashMap<PointerValue<'ctx>, GlobalValue<'ctx>>,
-    call_extents: &HashMap<PointerValue<'ctx>, usize>,
+    call_extents: &HashMap<PointerValue<'ctx>, crate::scalar::ModuleArrayExtentSource>,
+    returned_extents: &'module HashMap<String, wosy_syntax::ByteSpan>,
 ) -> ModuleNames<'ctx, 'module> {
     let mut names = ModuleNames {
         globals: GlobalNames::default(),
@@ -7459,6 +7538,7 @@ fn project_module_names<'ctx, 'module>(
         namespaces: BTreeMap::new(),
         externs: BTreeMap::new(),
     };
+    names.globals.3 = Some(returned_extents);
     for namespace in &module.namespace_bindings {
         names.namespaces.entry(namespace.binding.as_str()).or_insert(&namespace.target);
     }
@@ -7493,8 +7573,8 @@ fn project_module_names<'ctx, 'module>(
                 if let Some(&extent) = runtime_extents.get(&backing) {
                     names.globals.1.insert(backing, extent);
                 }
-                if let Some(&argument) = call_extents.get(&backing) {
-                    names.globals.2.insert(backing, argument);
+                if let Some(argument) = call_extents.get(&backing) {
+                    names.globals.2.insert(backing, argument.clone());
                 }
             }
         }
