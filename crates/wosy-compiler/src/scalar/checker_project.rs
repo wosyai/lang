@@ -3254,6 +3254,100 @@ fn selected_startup_scalar<'a>(
 
 // A stored scalar and a reached condition consume the same exact call
 // result and ordered receipts. Only the caller decides what to do with it.
+#[cfg(feature = "internal-checker")]
+fn concrete_ranked_scalar_graph(project:&ScalarProject,calls:&ProjectCallSiteResults,
+    target:PreparedCallable) -> Option<HashSet<PreparedCallable>> {
+    let mut pending=vec![target];
+    let mut checked=HashSet::new();
+    let mut has_ranked_requirement=false;
+    while let Some(current)=pending.pop() {
+        if !checked.insert(current) {continue;}
+        let body=calls.function_body(current.0,current.1,None)?;
+        if current.0!=target.0 || !body.arms.is_empty() || !body.assignments.is_empty()
+            || !body.callable_escapes.is_empty() || !body.allocation_length_call_targets.is_empty()
+            || body.structure.blocks.iter().any(|block| block.unsafe_context)
+        {return None;}
+        if has_callable_obligations(body) {
+            has_ranked_requirement |= stateful_provider::structural_advancing_range(body,current).is_some();
+            if !stateful_provider::has_supported_observed_requirements(body,|indexed,_|!indexed) {return None;}
+        }
+        for call in &body.call_occurrences {
+            let site=call.ordinal;
+            if body.structure.checker_directives.contains_key(&site) {continue;}
+            let signature=body.checked_call_signatures.get(&site)?;
+            let child=authenticate_prepared_direct_edge(project,calls,current.0,body,site,signature)?;
+            pending.push(child);
+        }
+    }
+    if !has_ranked_requirement {return None;}
+    Some(checked)
+}
+
+#[cfg(feature = "internal-checker")]
+fn try_concrete_ranked_scalar_initializer(
+    topology:&ModuleInitializationTopology, actual:&mut CheckedCalls<'_,impl ActualIntegerObserver>,
+    source:&SourceIdentity, occurrence:OccurrenceOrdinal, expected:&ScalarType,
+    initialized:&HashMap<ByteSpan,InitializerValue<'_>>, effects:&mut OrderedFailures,
+    visits:&[InitializationVisit],
+) -> Result<Option<ActualCallResult>,ProjectCheck> {
+    if *expected != ScalarType::I32 || !actual.permits_authored_startup_scalars()
+        || !effects.contextual_proofs.entries.is_empty() || effects.mixed_startup.is_some()
+    { return Ok(None); }
+    if effects.startup_search.as_ref().is_some_and(|s| {
+        let s=s.borrow(); !s.proof_free_scalar_initializers || s.proof_only_continuation()
+    }) { return Ok(None); }
+    let Some(ModuleInitializationCallTarget::Direct {declaration,concrete:ConcreteCallSelection::Declaration})
+        = topology.call_targets.get(&occurrence) else {return Ok(None);};
+    let Some(signature)=topology.checked_call_signatures.get(&occurrence) else {return Ok(None);};
+    if &declaration.source!=source || !signature.parameters.is_empty() {return Ok(None);}
+    let (target,_,_,_)=actual.validated_direct_body(&topology.structure,occurrence,source,declaration.range)?;
+    if visits.get(target.0)!=Some(&InitializationVisit::Started) {return Ok(None);}
+    let apply = || -> Option<_> {
+        concrete_ranked_scalar_graph(actual.project,actual.calls,target)?;
+        let mut row=super::checker_flow::ProjectedStorage::default();
+        for (&span,value) in initialized {
+            let declaration=wosy_syntax::SourceSpan::new(source.clone(),span);
+            match value {
+                InitializerValue::Integer {ty,value} => row.observe_scalar(declaration,ty,value),
+                InitializerValue::Boolean(value) => row.observe_boolean(declaration,*value),
+                _ => {}
+            }
+        }
+        let mut dispatch=stateful_provider::Dispatch::default();
+        dispatch.collect_concrete_startup();
+        let reached=std::cell::Cell::new(false);
+        let (value,_,_,selected)=stateful_provider::run(actual.project,actual.calls,target,Vec::new(),
+            &mut row,false,&mut dispatch,&HashMap::new(),visits,false,&reached,|_,_,_|None,|_,_,_|None)?;
+        let Some(ObservedExactValue::Integer(ScalarType::I32,value))=value else {return None;};
+        if selected.is_some() || dispatch.take_stop().is_some() {return None;}
+        let batch=dispatch.take_concrete_startup()?;
+        Some((value,batch,reached.get()))
+    };
+    let Some((value,batch,reached))=apply() else {return Ok(None);};
+    let call=wosy_syntax::SourceSpan::new(source.clone(),topology.occurrences.get(occurrence.0)
+        .ok_or(ProjectCheck::MissingRootOccurrences)?.span);
+    for (position,(target,site)) in batch.refuted.into_iter().enumerate() {
+        let body=actual.calls.function_body(target.0,target.1,None).ok_or(ProjectCheck::MissingRootOccurrences)?;
+        let directive=body.structure.checker_directives.get(&site).ok_or(ProjectCheck::MissingRootOccurrences)?;
+        let span=body.occurrences.get(site.0).ok_or(ProjectCheck::MissingRootOccurrences)?.span;
+        let stop=if let Some(search)=&effects.startup_search {
+            use failure_search::Admission;
+            let mut search=search.borrow_mut();
+            match search.admit_concrete_initializer(&call,position,wosy_syntax::SourceSpan::new(source.clone(),span))
+                .ok_or(ProjectCheck::Unsupported)? {
+                Admission::Duplicate => continue,
+                Admission::Selected => false,
+                Admission::SelectedAndStop => search.cannot_continue(),
+            }
+        } else {false};
+        effects.push(source,directive,span,IntegerInputs::closed(),Vec::new(),Vec::new());
+        if stop {return Err(ProjectCheck::StartupAuthoredLimitReached);}
+    }
+    for target in batch.reached {actual.note_reached(target);}
+    actual.had_obligations |= reached;
+    Ok(Some(ActualCallResult::Integer(value)))
+}
+
 fn run_scalar_initializer_call(
     topology: &ModuleInitializationTopology,
     actual: &mut CheckedCalls<'_, impl ActualIntegerObserver>,
@@ -3269,6 +3363,14 @@ fn run_scalar_initializer_call(
 ) -> Result<ActualCallResult, ProjectCheck> {
     #[cfg(feature = "internal-checker")]
     let proof_site = actual.initializer_proof_site(topology, source, occurrence, failures.as_deref());
+    #[cfg(feature = "internal-checker")]
+    if pair_receivers.is_none() && proof_site.is_none() {
+        if let Some(effects)=failures.as_deref_mut() {
+            if let Some(result)=try_concrete_ranked_scalar_initializer(topology,actual,source,occurrence,expected,storage,effects,visits)? {
+                return Ok(result);
+            }
+        }
+    }
     #[cfg(feature = "internal-checker")]
     let sink = failures.as_deref_mut().map(RefCell::new);
     #[cfg(feature = "internal-checker")]
@@ -13410,6 +13512,53 @@ fn plan_closed_authored_roots(
             }
         }
     }
+    // The bounded planner must not demand an unrelated symbolic Unit
+    // history for a proved-complete source ingress graph. This plan is a
+    // requirement to observe the real initializer, never a proof of reach.
+    if allow_startup_scalars && !owner.has_outside_dispatch() && startup_count == 1
+        && project.modules.len() == 1 && !ordered.is_empty()
+    {
+        let region=calls.initialization_region(root_module).ok_or(ProjectCheck::MissingRootOccurrences)?;
+        if let ModuleInitializationDetail::Occurrences(topology)=&region.detail {
+            let by_span=project.modules[root_module].items.iter().enumerate().filter_map(|(item,decl)|
+                match decl {ScalarItem::Function(f)=>Some((f.name_span,(root_module,item))),_=>None})
+                .collect::<HashMap<_,_>>();
+            let mut admitted=HashSet::new();
+            for (&site,selected) in &topology.call_targets {
+                let ModuleInitializationCallTarget::Direct {declaration,concrete:ConcreteCallSelection::Declaration}=selected
+                    else {continue;};
+                if &declaration.source!=root ||
+                    !topology.checked_call_signatures.get(&site).is_some_and(|s| s.parameters.is_empty() &&
+                        matches!(s.outputs.outputs.as_slice(),[out] if out.ty==ScalarType::I32))
+                {continue;}
+                let Some(&launch)=by_span.get(&declaration.range) else {continue;};
+                let Some(graph)=concrete_ranked_scalar_graph(project,calls,launch) else {continue;};
+                let Some(census)=source_call_census::SourceCallCensus::build(project,calls,graph.iter().copied())
+                    else {continue;};
+                use source_call_census::{SourceOwner,SourceUseKind};
+                if census.foreign_or_indirect!=0 || graph.iter().any(|&target| {
+                    owner.may_enter_independently(target) || census.uses.get(&target).is_none_or(|uses|
+                        uses.sites.is_empty() || !uses.escapes.is_empty() ||
+                        uses.sites.iter().any(|use_site| use_site.site.is_none() || use_site.kind!=SourceUseKind::Direct ||
+                            match &use_site.owner {
+                                SourceOwner::Initialization(module)=>*module!=root_module || target!=launch || use_site.site!=Some(site),
+                                SourceOwner::Function {declaration,arms}=>!arms.is_empty() || !graph.contains(declaration),
+                            }))
+                }) {continue;}
+                admitted.extend(graph);
+            }
+            if !admitted.is_empty() {
+                // Returning success must actually cover every planned body;
+                // later unknown, skipped, or unobserved calls remain unsupported.
+                ordered.retain(|target| {
+                    if admitted.contains(target) {
+                        mandatory_startup_scalars.push(*target);
+                        false
+                    } else {true}
+                });
+            }
+        }
+    }
     let mut planned_histories = HashSet::new();
     let mut history_work = 0;
     for (module, item) in ordered {
@@ -22522,6 +22671,91 @@ unit(i32,f32) frame = fn(mail_status,wreck_alpha) {
                 let site = wosy_syntax::SourceSpan::new(app.clone(), ByteSpan::new(offset, offset+nested.len() as u32));
                 assert_eq!(trace.contains_return(&site), age == "0");
             }
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    fn observed_readonly_scalar_require_checks_each_ranked_activation() {
+        use super::super::checker_flow::ProjectedStorage;
+        let app = source("src/main.w", "observed-ranked-scalar-require");
+        let text = r#"%%start
+            i32(i32,i32) scan=fn(i,value){
+                if(i<12){
+                    i32 v=if(i==11){ core.require(i>=0&&i<12,{.stdout="";.stderr="slot";.code=71;.files=[];}); 1 }else{0};
+                    scan(i+1,value|v)
+                }else{value}
+            };
+        %%end"#;
+        for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+            for (program,refutes) in [(text.to_owned(),false),(text.replace("i>=0&&i<12","i>=0&&i<11"),true)] {
+                let owner = prepare_checker_project(vec![(declarations(&app,&program),Vec::new())],vec![app.clone()],
+                    ScalarPreparationInputs {target_layout}).unwrap();
+                let (project,calls)=owner.parts();
+                let index=project.modules[0].items.iter().position(|item|
+                    matches!(item,ScalarItem::Function(f) if f.name=="scan")).unwrap();
+                let target=(0,index);
+                let mut dispatch=stateful_provider::Dispatch::default();
+                let mut storage=ProjectedStorage::default();
+                let reached=std::cell::Cell::new(false);
+                let int=|n:i32| ObservedExactValue::Integer(ScalarType::I32,n.into());
+                let result=stateful_provider::run(project,calls,target,vec![int(0),int(0)],&mut storage,true,&mut dispatch,
+                    &HashMap::new(),&[InitializationVisit::Completed],false,&reached,|_,_,_|None,|_,_,_|None);
+                assert!(reached.get(),"actual checked requirement reached for {target_layout:?}, refutes={refutes}");
+                if refutes {
+                    assert!(result.is_none());
+                    let Some(stateful_provider::ProviderStop::RefutedRow {directive,verified_prefix,..})=dispatch.take_stop()
+                        else {panic!("exact failed requirement, not unsupported");};
+                    assert_eq!(directive.source,app);
+                    assert_eq!(directive.range.start as usize,program.find("core.require").unwrap());
+                    assert_eq!(verified_prefix.spans().count(),0);
+                } else {
+                    let (value,_,_,failure)=result.expect("ordinary returning ranked activation");
+                    assert_eq!(value,Some(int(1)));
+                    assert!(failure.is_none()&&dispatch.take_stop().is_none());
+                }
+                assert_eq!(storage,ProjectedStorage::default());
+            }
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    fn completed_ranked_scalar_retains_distinct_false_requirements_in_order() {
+        use super::super::checker_flow::ProjectedStorage;
+        let app = source("src/main.w", "completed-ranked-scalar-refutations");
+        let text = r#"%%start
+            i32(i32,i32) scan=fn(i,value){
+                if(i<12){
+                    i32 a=if(i==10){core.require(i<10,{.stdout="";.stderr="ten";.code=71;.files=[];});1}else{0};
+                    i32 b=if(i==11){core.require(i<11,{.stdout="";.stderr="eleven";.code=72;.files=[];});2}else{0};
+                    scan(i+1,value|a|b)
+                }else{value}
+            };
+        %%end"#;
+        for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+            let owner=prepare_checker_project(vec![(declarations(&app,text),Vec::new())],vec![app.clone()],
+                ScalarPreparationInputs {target_layout}).unwrap();
+            let (project,calls)=owner.parts();
+            let index=project.modules[0].items.iter().position(|item|
+                matches!(item,ScalarItem::Function(f) if f.name=="scan")).unwrap();
+            let target=(0,index);
+            let mut dispatch=stateful_provider::Dispatch::default();
+            dispatch.collect_completed_refutations();
+            let mut storage=ProjectedStorage::default();
+            let int=|n:i32| ObservedExactValue::Integer(ScalarType::I32,n.into());
+            let (value,_,_,first)=stateful_provider::run(project,calls,target,vec![int(0),int(0)],&mut storage,true,
+                &mut dispatch,&HashMap::new(),&[InitializationVisit::Completed],false,&std::cell::Cell::new(false),
+                |_,_,_|None,|_,_,_|None).expect("complete activation despite two false requirements");
+            assert_eq!(value,Some(int(3)));
+            assert!(first.is_none()&&dispatch.take_stop().is_none());
+            let failures=dispatch.take_completed_refutations();
+            let body=calls.function_body(0,index,None).unwrap();
+            assert_eq!(failures.iter().map(|failure| {
+                assert_eq!(failure.target,target);
+                body.occurrences[failure.site.0].span.start as usize
+            }).collect::<Vec<_>>(),text.match_indices("core.require").map(|(at,_)|at).collect::<Vec<_>>());
+            assert_eq!(storage,ProjectedStorage::default());
         }
     }
 

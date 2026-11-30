@@ -8761,7 +8761,10 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                 || (matches!(self.mode,WalkMode::Callable(_)) && marker.operation==super::checker_directive::CheckerOperation::Require
                     && output.state_files.is_empty() && !output.has_module_values
                     && matches!(output.code_value,super::checker_directive::CheckerCode::Literal(_))
-                    && is_candidate_retained_requirement_predicate(condition, predicate.is_none(), |name| {
+                    && is_candidate_retained_requirement_predicate(condition,
+                        predicate.is_none()
+                            || matches!(&predicate, Some(super::checker_flow::CheckerPredicate::Integer(_))),
+                        |name| {
                         let WalkMode::Callable(callable) = &self.mode else { return (false,false); };
                         match callable.target_resolver.plain_name(name, names) {
                             Some(PlainNameIdentity::ModuleValue(_)) => (true,false),

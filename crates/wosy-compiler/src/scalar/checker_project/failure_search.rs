@@ -13,6 +13,9 @@ pub(in super::super) enum PathStep {
     Call(SourceSpan),
     Return(SourceSpan),
     Output(SourceSpan),
+    // Deterministic ordered refutation within one separately authenticated
+    // concrete startup call, identified by its original occurrence.
+    ConcreteInitializerRefutation { call:SourceSpan, position:usize },
     MatchArm(SourceSpan),
     Branch { condition: SourceSpan, accepted: bool },
 }
@@ -164,6 +167,14 @@ impl StartUpSearch {
     pub(super) fn admit(&mut self, directive: SourceSpan) -> Option<Admission> {
         super::super::checker_flow::charge_call_work(&mut self.work, self.prefix.len().saturating_add(1))?;
         self.select(FailurePath { steps: self.prefix.clone(), directive })
+    }
+
+    pub(super) fn admit_concrete_initializer(&mut self, call:&SourceSpan, position:usize,
+        directive:SourceSpan) -> Option<Admission> {
+        super::super::checker_flow::charge_call_work(&mut self.work,self.prefix.len().checked_add(1)?)?;
+        let mut steps=self.prefix.clone();
+        steps.push(PathStep::ConcreteInitializerRefutation {call:call.clone(),position});
+        self.select(FailurePath {steps,directive})
     }
 
     pub(super) fn admit_callable(

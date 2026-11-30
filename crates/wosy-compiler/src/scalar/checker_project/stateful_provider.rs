@@ -137,7 +137,7 @@ fn direct_symbol<'a>(project:&'a ScalarProject,calls:&'a ProjectCallSiteResults,
         || body.contextual_formal().is_some() || !body.allocation_length_calls.is_empty()
         || (has_callable_obligations(body) && !(supports_observed_requirements(body,|_,_|true)
             || (matches!(body.boundary.results.as_slice(), [result] if result.ty==ScalarType::I32)
-                && has_supported_observed_requirements(body,|indexed,module_state|indexed||module_state))))
+                && has_supported_observed_requirements(body,|_,_|true))))
     { return None; }
     let [return_slot]=body.boundary.results.as_slice() else { return None; };
     Some((function,body,return_slot.ty.clone()))
@@ -222,7 +222,7 @@ fn supports_observed_requirements(body:&FunctionCallSites,projection:impl Fn(boo
     body.checker_returns_unit() && has_supported_observed_requirements(body,projection)
 }
 
-fn has_supported_observed_requirements(body:&FunctionCallSites,projection:impl Fn(bool,bool)->bool) -> bool {
+pub(super) fn has_supported_observed_requirements(body:&FunctionCallSites,projection:impl Fn(bool,bool)->bool) -> bool {
     body.arms.is_empty() && !body.structure.checker_directives.is_empty()
         && body.structure.checker_directives.keys().all(|&site|requirement_condition(body,site)
             .is_some_and(|(_,indexed,module_state)|projection(indexed,module_state)))
@@ -276,10 +276,14 @@ pub(super) struct RangeRank { begin:usize, finish:RangeBound, inclusive:bool }
 /// Every self-edge must advance the same immutable finite-width formal.
 /// An enclosing guard refines the distance when it is a suitable bound.
 pub(super) fn advancing_range_plan(body:&FunctionCallSites,target:PreparedCallable) -> Option<RangeRank> {
+    if has_callable_obligations(body) && !supports_requirements(body) { return None; }
+    structural_advancing_range(body,target)
+}
+
+pub(super) fn structural_advancing_range(body:&FunctionCallSites,target:PreparedCallable) -> Option<RangeRank> {
     let st=&body.structure;
     let ids=body.boundary.checker_parameter_bindings.as_deref()?;
-    if ids.len()!=body.boundary.parameters.len()
-        || (has_callable_obligations(body) && !supports_requirements(body)) { return None; }
+    if ids.len()!=body.boundary.parameters.len() { return None; }
     let sites=st.checker_direct_targets.iter().filter_map(|(&site,&child)| (child==target).then_some(site));
     let parents=super::range_envelopes::occurrence_parents(body)?;
     let mut common:Option<RangeRank>=None;
@@ -912,6 +916,10 @@ struct ReadonlyValueKey { arguments:Vec<ExactValue>, reads:Vec<ExactValue> }
 #[derive(Default)]
 pub(super) struct Dispatch<'a> {
     stop: Option<ProviderStop>,
+    collect_completed_refutations: bool,
+    completed_refutations: Vec<SelectedRequirement>,
+    collect_concrete_startup: bool,
+    completed_concrete_startup: Option<ConcreteStartup>,
     declarations:HashMap<PreparedCallable,(&'a ScalarFunction,&'a FunctionCallSites,ScalarType)>,
     pure_plans:HashMap<PreparedCallable,Option<ordered_float_prefix::ReadonlyValuePlan>>,
     latest_pure:HashMap<PreparedCallable,(ReadonlyValueKey,ExactValue,Option<Rc<ObservedTrace>>)>,
@@ -923,11 +931,36 @@ pub(super) struct Dispatch<'a> {
     requirement_conditions:HashMap<(PreparedCallable,OccurrenceOrdinal),Option<OccurrenceOrdinal>>,
 }
 
+/// A completed single actual startup activation. The occurrence list
+/// stays in execution order and needs no copied history per refutation.
+#[derive(Default)]
+pub(super) struct ConcreteStartup {
+    pub(super) reached: HashSet<PreparedCallable>,
+    pub(super) refuted: Vec<(PreparedCallable,OccurrenceOrdinal)>,
+}
+
 impl Dispatch<'_> {
+    pub(super) fn collect_concrete_startup(&mut self) {
+        self.collect_concrete_startup = true;
+    }
+
+    pub(super) fn take_concrete_startup(&mut self) -> Option<ConcreteStartup> {
+        self.completed_concrete_startup.take()
+    }
     #[cfg(test)]
     pub(super) fn readonly_memo_evidence(&self,target:PreparedCallable)->Option<(usize,&[ExactValue],&ExactValue)> {
         let (key,value,_)=self.latest_pure.get(&target)?;
         Some((self.readonly_hits,&key.reads,value))
+    }
+
+    /// Opt into collecting authored false checks on a fully interpreted
+    /// activation. A later unsupported step publishes no partial batch.
+    pub(super) fn collect_completed_refutations(&mut self) {
+        self.collect_completed_refutations = true;
+    }
+
+    pub(super) fn take_completed_refutations(&mut self) -> Vec<SelectedRequirement> {
+        std::mem::take(&mut self.completed_refutations)
     }
 
     pub(super) fn take_stop(&mut self) -> Option<ProviderStop> {
@@ -989,6 +1022,12 @@ pub(super) fn run<'a>(
     // Keep each activation transactional. No partial state escapes if a
     // later operation is unsupported or a selected requirement stops it.
     dispatch.stop = None;
+    dispatch.completed_refutations.clear();
+    let collect_completed = std::mem::take(&mut dispatch.collect_completed_refutations);
+    let mut refutations = Vec::new();
+    dispatch.completed_concrete_startup = None;
+    let mut concrete = std::mem::take(&mut dispatch.collect_concrete_startup).then(ConcreteStartup::default);
+    if let Some(batch)=&mut concrete { batch.reached.insert(target); }
     let mut next_storage=caller_storage.clone();
     let storage=&mut next_storage;
     let mut active=HashSet::new();
@@ -1343,6 +1382,29 @@ pub(super) fn run<'a>(
                     values.push(ResultValue::Unit);
                     continue;
                 }
+                if let Some(batch)=&mut concrete {
+                    batch.refuted.push((frame.target,site));
+                    values.push(ResultValue::Unit);
+                    continue;
+                }
+                if collect_completed && !allow_single_failure {
+                    let owner = frame.target;
+                    // A refutation reports the current open call prefix.
+                    // Unlike narrow, require does not prune this activation.
+                    let mut paths = traces.as_ref()?.clone();
+                    if paths.len()!=stack.len() { return None; }
+                    let mut history_segments=segments.clone();
+                    for activation in stack.iter().skip(1).rev() {
+                        let events=paths.pop()?;
+                        let nested=history_segments.len();
+                        history_segments.push(events);
+                        paths.last_mut()?.push(ObservedStep::Entered {site:activation.entered_at.clone()?,nested});
+                    }
+                    let history=ObservedTrace::new(paths.pop()?,history_segments,&mut work)?;
+                    refutations.push(SelectedRequirement {target:owner,site,history});
+                    values.push(ResultValue::Unit);
+                    continue;
+                }
                 if !allow_single_failure {
                     dispatch.stop = Some(ProviderStop::RefutedRow {
                         directive: span(site)?,
@@ -1514,7 +1576,10 @@ pub(super) fn run<'a>(
                 let rank=if child==frame.target {
                     let bindings=body.boundary.checker_parameter_bindings.as_deref()?;
                     let advancing=ranges.get(&child).copied().or_else(||
-                        *dispatch.range_ranks.entry(child).or_insert_with(|| advancing_range_plan(body,child)));
+                        // The exact body has already passed direct_symbol. Rank
+                        // derives only from the checked recursive edge, not
+                        // from how a predicate reads storage.
+                        *dispatch.range_ranks.entry(child).or_insert_with(|| structural_advancing_range(body,child)));
                     if let Some(rank)=advancing {
                         rank.decreases(&frame.slots,bindings,&args,body,storage)?;
                         None
@@ -1557,6 +1622,7 @@ pub(super) fn run<'a>(
                 let field_rank_entry=recursive_field_rank.or_else(||dispatch.field_population_ranks.entry(child)
                     .or_insert_with(||FieldPopulationRank::plan(callee,child,&project.modules[child.0].source))
                     .as_ref().and_then(|rank|rank.track(&mut field_populations,storage,&read_nominal_backing,&mut work)));
+                if let Some(batch)=&mut concrete { batch.reached.insert(child); }
                 stack.push(enter(callee,child,args,rank,counter_entry,field_rank_entry,values.len(),Some(entered))?);
             }
             Task::Finish(site,ty) => {
@@ -1593,5 +1659,7 @@ pub(super) fn run<'a>(
     } else { None };
     let value=match values.pop()? { ResultValue::Scalar(v)=>Some(v),ResultValue::Unit=>None };
     *caller_storage=next_storage;
+    dispatch.completed_refutations = refutations;
+    dispatch.completed_concrete_startup = concrete;
     Some((value,trace,work,None))
 }

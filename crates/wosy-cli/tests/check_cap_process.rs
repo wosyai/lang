@@ -728,6 +728,60 @@ fn check_cap_stops_after_an_authored_path_before_a_real_qualified_call() {
 
 
 #[test]
+fn check_exact_ranked_scalar_initializer_reports_both_reached_requirements() {
+    let source=r#"%%start
+        i32 keyboard=2048;
+        i32(i32,i32) scan=fn(i,buttons){
+            if(i<12){
+                i32 a=if(i==10){core.require(i<11,{.stdout="";.stderr="ten";.code=71;.files=[];});2}else{0};
+                i32 v=if((keyboard&(1<<i))!=0){core.require(i>=0&&i<12,{.stdout="";.stderr="eleven";.code=72;.files=[];});1}else{0};
+                scan(i+1,buttons|a|v)
+            }else{buttons}
+        };
+        i32() sample=fn{scan(0,0)};
+        i32 observed=sample();
+    %%end"#;
+    let invalid=source.replace("core.require(i<11,","core.require(i<10,")
+        .replace("core.require(i>=0&&i<12,","core.require(i>=0&&i<11,");
+    for layout in ["native","wasm-wasip1"] {
+        let fixture=Fixture::new();
+        fixture.package("",layout,"dev","",source);
+        for scope in ["--declared-package","--main-flow-only"] {
+            for mode in [vec![scope],vec![scope,"--max-errors","2"],vec![scope,"--all-errors"]] {
+                assert_terminal(&fixture.run(&mode),0,b"",b"");
+            }
+        }
+        fixture.package("",layout,"dev","",&invalid);
+        for scope in ["--declared-package","--main-flow-only"] {
+            assert_terminal(&fixture.run(&[scope]),71,b"",b"ten");
+            assert_terminal(&fixture.run(&[scope,"--max-errors","2"]),71,b"",b"teneleven");
+            assert_terminal(&fixture.run(&[scope,"--all-errors"]),71,b"",b"teneleven");
+        }
+        let early = r#"core.require(false,{.stdout="";.stderr="early";.code=70;.files=[];});"#;
+        let with_earlier = invalid.replace("i32 observed=sample();",
+            &format!("{early}\ni32 observed=sample();"));
+        fixture.package("",layout,"dev","",&with_earlier);
+        for scope in ["--declared-package","--main-flow-only"] {
+            assert_terminal(&fixture.run(&[scope]),70,b"",b"early");
+            assert_terminal(&fixture.run(&[scope,"--max-errors","2"]),70,b"",b"earlyten");
+            assert_terminal(&fixture.run(&[scope,"--all-errors"]),70,b"",b"earlyteneleven");
+        }
+        let detached = r#"
+            unit(i32) detached=fn(input){
+                core.require(input>=0,{.stdout="";.stderr="detached";.code=73;.files=[];});
+            };"#;
+        let with_dormant = invalid.replace("%%end",&format!("{detached}\n%%end"));
+        fixture.package("",layout,"dev","",&with_dormant);
+        for mode in [vec!["--all-errors"],vec!["--max-errors","3"]] {
+            let mut main=vec!["--main-flow-only"]; main.extend(mode.iter().copied());
+            let mut full=vec!["--declared-package"]; full.extend(mode.iter().copied());
+            assert_terminal(&fixture.run(&main),71,b"",b"teneleven");
+            assert_terminal(&fixture.run(&full),71,b"",b"tenelevendetached");
+        }
+    }
+}
+
+#[test]
 fn check_nested_actual_callback_route_reuses_shape_not_lexical_values() {
     let app = |startup: &str| format!(r#"%%start
         unit(i32) _private = fn(value) {{
