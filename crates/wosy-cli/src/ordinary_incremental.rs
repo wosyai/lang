@@ -366,7 +366,7 @@ fn selected_source(
     session.block_on(async {
         let source_started = Instant::now();
         let mut state = SqliteSourceState::open(root, ClientSourceLimits { nodes: usize::MAX, encoded_bytes: usize::MAX })?;
-        let store = custody.open_store()?;
+        let store = Arc::new(custody.open_store()?);
         let result = async {
             let source = if pending.is_some() || refresh {
                 stage_local_build_source(&mut state, &store, target).await?
@@ -382,7 +382,7 @@ fn selected_source(
         }.await;
         // SurrealKV's owner moves to the private child serially. Nothing
         // in the parent keeps this store open across process activation.
-        store.close().await?;
+        Arc::try_unwrap(store).map_err(|_| "ordinary source publication retained its store")?.close().await?;
         let Some((staged, mut cut)) = result? else { return Ok(None); };
         let Some(pending) = pending else {
             return Ok(Some(SelectedOrdinarySource { state, acknowledged: staged, cut, verified: None }));

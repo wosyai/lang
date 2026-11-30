@@ -238,9 +238,9 @@ main_artifact = "main"
     }
 
     async fn publish_source(&self, source: &mut SqliteSourceState) -> AcknowledgedSourceGeneration {
-        let store = SourceStore::open(&self.acknowledged_store, 8 << 20).unwrap();
+        let store = Arc::new(SourceStore::open(&self.acknowledged_store, 8 << 20).unwrap());
         assert!(establish_local_build_source(source, &store, "app").await.unwrap());
-        store.close().await.unwrap();
+        Arc::try_unwrap(store).ok().unwrap().close().await.unwrap();
         source.capture_acknowledged_source("app").unwrap().unwrap()
     }
 

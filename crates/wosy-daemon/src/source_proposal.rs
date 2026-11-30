@@ -740,6 +740,7 @@ pub(super) enum AdmissionLease {
 
 enum PublicationLease {
     Open(Duration),
+    Process,
     Prepared { lease: Arc<SourceLease>, read: SourceRead, grammar: VerifiedFileGrammar },
 }
 
@@ -761,6 +762,15 @@ impl SourceStorageWorker {
         limits: BaseCstAdmissionLimits, lifetime: Duration,
     ) -> Result<SourceDeltaPublication> {
         Ok(self.publish_base_source(binding, Arc::new(proposal), limits, PublicationLease::Open(lifetime)).await?.source)
+    }
+
+    /// Admit the canonical source delta for the local caller that owns the
+    /// store across this whole process operation. No network lease or
+    /// timed peer can select this policy.
+    pub async fn publish_process_bound_base_source(
+        &self, binding: BaseCstProposalBinding, proposal: BaseCstProposal, limits: BaseCstAdmissionLimits,
+    ) -> Result<SourceDeltaPublication> {
+        Ok(self.publish_base_source(binding, Arc::new(proposal), limits, PublicationLease::Process).await?.source)
     }
 
     /// Consume the exact live preview accepted by this local store. The
@@ -796,6 +806,15 @@ impl SourceStorageWorker {
                     };
                     (Arc::new(lease), None, None)
                 }
+                PublicationLease::Process => {
+                    let selected = binding.selected.clone();
+                    let Some(lease) = worker.phase(None, move |store| store.lease_process_build_source(selected)).await? else {
+                        return Ok(PreparedSourcePublication {
+                            source: SourceDeltaPublication::PredecessorMissing, authored_reparsed_files: 0,
+                        });
+                    };
+                    (Arc::new(lease), None, None)
+                }
                 PublicationLease::Prepared { lease, read, grammar } => (lease, Some(read), Some(grammar)),
             };
             let grant = lease.grant();
@@ -823,7 +842,7 @@ impl SourceStorageWorker {
                         written_records: report.written, already_present, conflicts,
                     }, validated.grammar, validated.authored_reparsed_files))
                 }).await?;
-                if lease.deadline().is_none_or(|deadline| Instant::now() >= deadline) {
+                if lease.finish_current(|| ()).is_none() {
                     return Err("base CST predecessor lease expired".into());
                 }
                 match tx.commit().await {

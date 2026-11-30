@@ -161,7 +161,6 @@ pub struct SourcePublication {
 enum SourcePayload<'a> {
     Full(&'a Delta),
     Staged(SourceUpdate<'a>),
-    RetainedDelta { base: NodeId, added: &'a Delta },
 }
 
 impl SourceStore {
@@ -191,33 +190,21 @@ impl SourceStore {
 
     /// A race restarts publication against a complete committed snapshot.
     pub async fn publish(&self, root: NodeId, delta: &Delta) -> Result<PublishReport> {
-        Ok(self.publish_source(root, SourcePayload::Full(delta)).await?
-            .expect("complete payload cannot require a predecessor").report)
+        Ok(self.publish_source(root, SourcePayload::Full(delta)).await?.report)
     }
 
     /// Admit and publish a previously staged speculative source refresh.
     /// Recover only its requested root if the predecessor was lost. This
     /// direct operation does not confer a transport or retention capability.
     pub async fn publish_update(&self, update: SourceUpdate<'_>) -> Result<SourcePublication> {
-        Ok(self.publish_source(update.root, SourcePayload::Staged(update)).await?
-            .expect("staged payload carries a recovery predecessor"))
+        self.publish_source(update.root, SourcePayload::Staged(update)).await
     }
 
-    /// Publish just the changed branch when the exact predecessor is still
-    /// available under the publication guard. Missing predecessors request
-    /// full recovery; validation errors cannot be mistaken for misses.
-    pub async fn publish_retained_delta(
-        &self, base: NodeId, root: NodeId, added: &Delta,
-    ) -> Result<Option<SourcePublication>> {
-        self.publish_source(root, SourcePayload::RetainedDelta { base, added }).await
-    }
-
-    async fn publish_source(&self, root: NodeId, input: SourcePayload<'_>) -> Result<Option<SourcePublication>> {
+    async fn publish_source(&self, root: NodeId, input: SourcePayload<'_>) -> Result<SourcePublication> {
         use SourcePublicationMode::{Existing, Full, Incremental, Recovered};
         let predecessor = match &input {
             SourcePayload::Full(_) => None,
             SourcePayload::Staged(update) => Some(update.base),
-            SourcePayload::RetainedDelta { base, .. } => Some(*base),
         };
         let _write = self.guard_source_publication(root, predecessor);
         let mut conflicts = 0;
@@ -225,16 +212,10 @@ impl SourceStore {
             let mut tx = self.tree.begin()?;
             tx.set_durability(Durability::Eventual);
             if tx.get(&key(SNAPSHOT_ROOTS, root))?.is_some() {
-                return Ok(Some(SourcePublication { mode: Existing, report: PublishReport::default(), conflicts }));
+                return Ok(SourcePublication { mode: Existing, report: PublishReport::default(), conflicts });
             }
             let (mode, added, base) = match input {
                 SourcePayload::Full(delta) => (Full, Some(delta), None),
-                SourcePayload::RetainedDelta { base, added } => {
-                    if base == root || tx.get_for_update(&key(SNAPSHOT_ROOTS, base))?.is_none()
-                        || source_top(&tx, base)?.is_none()
-                    { return Ok(None); }
-                    (Incremental, Some(added), None)
-                }
                 SourcePayload::Staged(update) => {
                     // If both roots are the same, the first read proved it
                     // absent. Other predecessor reads join commit validation.
@@ -256,7 +237,7 @@ impl SourceStore {
             validate_snapshot(&mut tx, root, &mut report)?;
             tx.set(&key(SNAPSHOT_ROOTS, root), &root.0)?;
             match tx.commit().await {
-                Ok(()) => return Ok(Some(SourcePublication { mode, report, conflicts })),
+                Ok(()) => return Ok(SourcePublication { mode, report, conflicts }),
                 Err(surrealkv::Error::TransactionWriteConflict) => conflicts += 1,
                 Err(error) => return Err(error.into()),
             }

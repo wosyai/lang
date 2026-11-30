@@ -83,9 +83,9 @@ async fn run() {
 
     // Establish the ordinary project's actual acknowledgment, then simulate
     // reconnecting to a fresh store that has never seen this graph.
-    let original = SourceStore::open(&scratch.0.join("original"), 8 << 20).unwrap();
+    let original = Arc::new(SourceStore::open(&scratch.0.join("original"), 8 << 20).unwrap());
     assert!(establish_local_build_source(&mut client, &original, "app").await.unwrap());
-    original.close().await.unwrap();
+    Arc::try_unwrap(original).ok().unwrap().close().await.unwrap();
     let acknowledged = client.capture_acknowledged_source("app").unwrap().unwrap();
     let store = Arc::new(SourceStore::open(&scratch.0.join("reopened"), 8 << 20).unwrap());
     let one = NonZeroUsize::MIN;
@@ -203,27 +203,33 @@ async fn retained_source_generation_publishes_only_edited_branch_after_reopen() 
     fs::write(project.join("right.w"), "%%start\ni32 value = 13;\n%%end\n").unwrap();
     let mut local = SqliteSourceState::open(&project, ClientSourceLimits { nodes: 10_000, encoded_bytes: 2 << 20 }).unwrap();
     let retained_path = scratch.0.join("retained");
-    let first_store = SourceStore::open(&retained_path, 8 << 20).unwrap();
+    let first_store = Arc::new(SourceStore::open(&retained_path, 8 << 20).unwrap());
     let first = stage_local_build_source(&mut local, &first_store, "app").await.unwrap().unwrap();
-    first_store.close().await.unwrap();
-    let retained = SourceStore::open(&retained_path, 8 << 20).unwrap();
+    Arc::try_unwrap(first_store).ok().unwrap().close().await.unwrap();
+    let retained = Arc::new(SourceStore::open(&retained_path, 8 << 20).unwrap());
     fs::write(project.join("right.w"), "%%start\ni32 value = 17;\n%%end\n").unwrap();
     let changed = local.stage("app").unwrap();
     assert_eq!((changed.parsed, changed.reused), (1, 2));
     let attempt = changed.pending.unwrap();
     assert_ne!(attempt.root(), first.selection().root);
     assert_eq!(attempt.generation(), first.generation() + 1);
-    let (base, delta) = changed.sparse.as_ref().unwrap();
-    assert_eq!(*base, first.selection().root);
+    let (binding, proposal) = local.pending_base_cst_proposal("app", attempt).unwrap();
+    assert_eq!(binding.selected.root, first.selection().root);
+    assert_eq!(proposal.files.len(), 1);
+    assert_eq!(proposal.files[0].file.path.as_path(), PathBuf::from("right.w"));
+    let added = proposal.files[0].added.len() + proposal.source_index.len();
     let complete = local.replay("app", ReplaySource::Pending).unwrap().unwrap();
-    assert!(delta.nodes.len() < complete.source.delta.nodes.len());
-    assert_eq!(publish_staged_source(&local, &retained, "app", &changed, attempt).await.unwrap(), Some(Incremental));
-    let fresh = SourceStore::open(&scratch.0.join("fresh"), 8 << 20).unwrap();
-    assert_eq!(publish_staged_source(&local, &fresh, "app", &changed, attempt).await.unwrap(), Some(Full));
+    assert!(added < complete.source.delta.nodes.len());
+    assert_eq!(publish_staged_source(&mut local, &retained, "app", &changed, attempt).await.unwrap(), Some(Incremental));
     assert!(retained.snapshot(attempt.root()).unwrap().is_some());
-    assert!(fresh.snapshot(attempt.root()).unwrap().is_some());
-    assert!(local.acknowledge("app", attempt).unwrap());
-    assert_eq!(publish_staged_source(&local, &fresh, "app", &changed, attempt).await.unwrap(), None);
-    eprintln!("consecutive generations {} -> {}: parsed {}, retained {} files, submitted {} of {} graph records",
-        first.generation(), attempt.generation(), changed.parsed, changed.reused, delta.nodes.len(), complete.source.delta.nodes.len());
+    assert_eq!(local.capture_acknowledged_source("app").unwrap().unwrap().generation(), attempt.generation());
+    let fresh = Arc::new(SourceStore::open(&scratch.0.join("fresh"), 8 << 20).unwrap());
+    assert_eq!(publish_staged_source(&mut local, &fresh, "app", &changed, attempt).await.unwrap(), None);
+    fs::write(project.join("right.w"), "%%start\ni32 value = 19;\n%%end\n").unwrap();
+    let next = local.stage("app").unwrap();
+    let recover = next.pending.unwrap();
+    assert_eq!(publish_staged_source(&mut local, &fresh, "app", &next, recover).await.unwrap(), Some(Full));
+    assert!(fresh.snapshot(recover.root()).unwrap().is_some());
+    eprintln!("consecutive generations {} -> {}: parsed {}, retained {} files, issued {} of {} graph records for one exact file",
+        first.generation(), attempt.generation(), changed.parsed, changed.reused, added, complete.source.delta.nodes.len());
 }

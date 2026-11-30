@@ -111,7 +111,6 @@ pub struct SourceStage {
     /// No current-grammar predecessor can anchor a sparse update. The
     /// existing full upload of `ReplaySource::Pending` must be acknowledged.
     pub requires_complete_upload: bool,
-    pub(crate) sparse: Option<(NodeId, Delta)>,
 }
 
 #[derive(Clone, Copy)]
@@ -285,8 +284,8 @@ impl SqliteSourceState {
                 "INSERT INTO cst.nodes (digest, payload) VALUES (?1, ?2) ON CONFLICT(digest) DO NOTHING",
             )?;
             let mut equal = tx.prepare("SELECT payload = ?2 FROM cst.nodes WHERE digest = ?1")?;
-            for (&id, bytes) in &delta.nodes {
-                if insert_exact(&mut insert, &mut equal, id, bytes, "stored CST bytes differ from admitted source")? {
+            for (id, bytes) in delta.nodes {
+                if insert_exact(&mut insert, &mut equal, id, &bytes, "stored CST bytes differ from admitted source")? {
                     new_nodes += 1;
                     new_bytes += bytes.len();
                 }
@@ -307,10 +306,8 @@ impl SqliteSourceState {
                 "stored source observation receipt differs from admitted source")?;
         }
         tx.commit()?;
-        let sparse = pending.filter(|_| !requires_complete_upload)
-            .and(prior.selected).map(|base| (base, delta));
         Ok(SourceStage { root, parsed, reused, new_nodes, new_bytes, storage_reads, pending,
-            requires_complete_upload, sparse })
+            requires_complete_upload })
     }
 
     /// Bind only SQLite's acknowledged target selection to this canonical

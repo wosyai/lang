@@ -22,7 +22,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>
 /// the scoped child can challenge and replay it on a fresh connection.
 pub async fn stage_local_build_source(
     source: &mut SqliteSourceState,
-    store: &SourceStore,
+    store: &Arc<SourceStore>,
     target: &str,
 ) -> Result<Option<AcknowledgedSourceGeneration>> {
     if let Some(pending) = source.replay(target, ReplaySource::Pending)? {
@@ -37,9 +37,6 @@ pub async fn stage_local_build_source(
         if publish_staged_source(source, store, target, &staged, attempt).await?.is_none() {
             return Ok(None);
         }
-        if !source.acknowledge(target, attempt)? {
-            return Ok(None);
-        }
     }
 
     Ok(source.capture_acknowledged_source(target)?
@@ -47,16 +44,25 @@ pub async fn stage_local_build_source(
 }
 
 async fn publish_staged_source(
-    source: &SqliteSourceState, store: &SourceStore, target: &str,
+    source: &mut SqliteSourceState, store: &Arc<SourceStore>, target: &str,
     staged: &crate::source_state::SourceStage, attempt: crate::source_state::SourceAttempt,
 ) -> Result<Option<wosy_daemon::SourcePublicationMode>> {
-    if let Some((base, added)) = staged.sparse.as_ref() {
-        let current = source.selection(target)?;
-        if current.pending != Some(attempt) || current.selected != Some(*base) {
-            return Ok(None);
-        }
-        if let Some(published) = store.publish_retained_delta(*base, attempt.root(), added).await? {
-            return Ok(Some(published.mode));
+    use crate::source_state::PendingBasePublication;
+    use wosy_daemon::SourcePublicationMode::{Full, Incremental, Existing};
+    if !staged.requires_complete_upload {
+        let one = NonZeroUsize::MIN;
+        let worker = SourceStorageWorker::new(Arc::clone(store), tokio::runtime::Handle::current(), one, one, one)?;
+        let limits = BaseCstAdmissionLimits {
+            records: usize::MAX, record_bytes: usize::MAX, graph_edges: usize::MAX,
+            expanded_record_bytes: usize::MAX, cst_occurrences: usize::MAX, cst_depth: usize::MAX,
+            authored_bytes: usize::MAX,
+        };
+        match source.publish_pending_base(target, attempt, |binding, proposal| {
+            worker.publish_process_bound_base_source(binding, proposal, limits)
+        }).await? {
+            PendingBasePublication::Applied(receipt) => return Ok(Some(if receipt.already_present { Existing } else { Incremental })),
+            PendingBasePublication::StaleAttempt => return Ok(None),
+            PendingBasePublication::PredecessorMissing => {},
         }
     }
     let Some(pending) = source.replay(target, ReplaySource::Pending)? else { return Ok(None); };
@@ -64,14 +70,14 @@ async fn publish_staged_source(
         return Ok(None);
     }
     store.publish(pending.source.root, &pending.source.delta).await?;
-    Ok(Some(wosy_daemon::SourcePublicationMode::Full))
+    Ok(source.acknowledge(target, attempt)?.then_some(Full))
 }
 
 /// Local callers outside the child comparison need the graph present in
 /// the same SourceStore in which they will acquire their lease.
 pub async fn establish_local_build_source(
     source: &mut SqliteSourceState,
-    store: &SourceStore,
+    store: &Arc<SourceStore>,
     target: &str,
 ) -> Result<bool> {
     let Some(selected) = stage_local_build_source(source, store, target).await? else {
