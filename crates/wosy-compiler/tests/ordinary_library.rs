@@ -5764,18 +5764,20 @@ fn nullable_local_write_requires_the_guard_of_its_current_holder() {
     let program = include_str!("fixtures/guarded-exclusive-local.w");
     let guard = "if (out != null) { *out = 31; };";
     let reversed = program.replace(guard, "if (null == out) { a = 17; } else { *out = 31; };");
+    let ended = program.replace("*out = 31;", "*u64 view = &*out; u64 prior = *view; *out = prior + 14;");
     let conjunction = program.replace("out != null", "out != null && flag == 1");
     let disjunction = program.replace(guard, "if (flag == 0 || null == out) { a = 17; } else { *out = 31; };");
     for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         let prepare = |text: &str| prepare_scalar_project_with_access(vec![(declarations(&source, text), Vec::new())],
             vec![source.clone()], ScalarPreparationInputs { target_layout }, Some(wosy_stdlib_source::CheckedAccessComponent::linked())).unwrap();
-        for text in [program, &reversed, &conjunction, &disjunction] {
+        for text in [program, &reversed, &conjunction, &disjunction, &ended] {
             let prepared = prepare(text);
             let build = analyze_scalar_build(&prepared);
             assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
             emit_scalar_build_project_llvm(&build).unwrap();
         }
         for (replacement, token) in [
+            ("if (out != null) { *u64 view = &*out; *out = 31; u64 seen = *view; if (seen == 0) { core.system_panic(); }; };", "out"),
             ("if (out != null || flag == 0) { *out = 31; };", "out"),
             ("if (out != null) { *!u64 next = out; *next = 31; *out = 42; };", "out"),
             ("*out = 31;", "out"),
