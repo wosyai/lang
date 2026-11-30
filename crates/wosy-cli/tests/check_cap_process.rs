@@ -768,6 +768,15 @@ fn check_exact_ranked_scalar_initializer_reports_both_reached_requirements() {
             assert_terminal(&fixture.run(&[scope,"--max-errors","3"]),71,b"",b"teneleventen");
             assert_terminal(&fixture.run(&[scope,"--all-errors"]),71,b"",b"teneleventeneleven");
         }
+        let shared = invalid.replace("i32 observed=sample();",
+            "i32() alternate=fn{scan(11,0)}; i32 first=sample(); i32 observed=alternate();");
+        assert_ne!(shared,invalid);
+        fixture.package("",layout,"dev","",&shared);
+        for scope in ["--main-flow-only","--declared-package"] {
+            assert_terminal(&fixture.run(&[scope]),71,b"",b"ten");
+            assert_terminal(&fixture.run(&[scope,"--max-errors","2"]),71,b"",b"teneleven");
+            assert_terminal(&fixture.run(&[scope,"--all-errors"]),71,b"",b"teneleveneleven");
+        }
         let early = r#"core.require(false,{.stdout="";.stderr="early";.code=70;.files=[];});"#;
         let with_earlier = invalid.replace("i32 observed=sample();",
             &format!("{early}\ni32 observed=sample();"));

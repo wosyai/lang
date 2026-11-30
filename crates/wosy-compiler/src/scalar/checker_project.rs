@@ -13547,22 +13547,53 @@ fn plan_closed_authored_roots(
                 let Some(&launch)=by_span.get(&declaration.range) else {continue;};
                 eligible_launches.entry(launch).or_default().insert(site);
             }
-            for (launch, sites) in eligible_launches {
-                let Some(graph)=concrete_ranked_scalar_graph(project,calls,launch) else {continue;};
-                let Some(census)=source_call_census::SourceCallCensus::build(project,calls,graph.iter().copied())
-                    else {continue;};
+            // Discover the union first: two real launch declarations may
+            // reach the same helper. Validate all source origins together,
+            // but keep their actual runtimes and receipts separate.
+            let mut candidates=HashSet::new();
+            eligible_launches.retain(|&launch,_| {
+                let Some(graph)=concrete_ranked_scalar_graph(project,calls,launch) else {return false;};
+                candidates.extend(graph);
+                true
+            });
+            if let Some(census)=source_call_census::SourceCallCensus::build(project,calls,candidates.iter().copied())
+                .filter(|census|census.foreign_or_indirect==0)
+            {
                 use source_call_census::{SourceOwner,SourceUseKind};
-                if census.foreign_or_indirect!=0 || graph.iter().any(|&target| {
-                    owner.may_enter_independently(target) || census.uses.get(&target).is_none_or(|uses|
-                        uses.sites.is_empty() || !uses.escapes.is_empty() ||
-                        uses.sites.iter().any(|use_site| use_site.site.is_none() || use_site.kind!=SourceUseKind::Direct ||
-                            match &use_site.owner {
-                                SourceOwner::Initialization(module)=>*module!=root_module || target!=launch ||
-                                    !use_site.site.is_some_and(|site|sites.contains(&site)),
-                                SourceOwner::Function {declaration,arms}=>!arms.is_empty() || !graph.contains(declaration),
-                            }))
-                }) {continue;}
-                ranked_startup_candidates.extend(graph);
+                let mut adjacent=HashMap::<PreparedCallable,Vec<PreparedCallable>>::new();
+                let mut rejected=HashSet::new();
+                for &target in &candidates {
+                    let Some(uses)=census.uses.get(&target) else {rejected.insert(target);continue;};
+                    if owner.may_enter_independently(target) || uses.sites.is_empty() || !uses.escapes.is_empty() {
+                        rejected.insert(target);
+                    }
+                    for usage in &uses.sites {
+                        let exact=usage.site.is_some() && usage.kind==SourceUseKind::Direct;
+                        let authorized=match &usage.owner {
+                            SourceOwner::Initialization(module) => *module==root_module &&
+                                eligible_launches.get(&target).is_some_and(|sites|
+                                    usage.site.is_some_and(|site|sites.contains(&site))),
+                            SourceOwner::Function {declaration,arms} => {
+                                let candidate=candidates.contains(declaration);
+                                if candidate && *declaration!=target {
+                                    adjacent.entry(*declaration).or_default().push(target);
+                                    adjacent.entry(target).or_default().push(*declaration);
+                                }
+                                candidate && arms.is_empty()
+                            }
+                        };
+                        if !exact || !authorized {rejected.insert(target);}
+                    }
+                }
+                // An unaccounted origin taints the entire linked component,
+                // not a separate independently closed initializer graph.
+                let mut pending=rejected.iter().copied().collect::<Vec<_>>();
+                while let Some(target)=pending.pop() {
+                    if let Some(neighbors)=adjacent.get(&target) {
+                        pending.extend(neighbors.iter().copied().filter(|next|rejected.insert(*next)));
+                    }
+                }
+                ranked_startup_candidates.extend(candidates.into_iter().filter(|target|!rejected.contains(target)));
             }
         }
     }
