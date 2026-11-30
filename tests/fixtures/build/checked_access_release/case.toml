@@ -679,3 +679,39 @@ source = "project/src/invalid_imported_extent.w"
 command = ["wosy", "build", "wasi"]
 exit = 1
 stderr_contains = ["B0003", "requires the shared address of a named array place", "src/main.w"]
+
+[[assert]]
+source = "project/src/module_conditional_swap_extent.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_conditional_swap_extent.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_conditional_move_extent.w"
+command = ["wosy", "build", "host"]
+exit = 1
+stderr_contains = ["core.array_len requires a live module runtime array with a paired extent"]
+
+[[assert]]
+source = "project/src/module_conditional_move_extent.w"
+command = ["wosy", "build", "wasi"]
+exit = 1
+stderr_contains = ["core.array_len requires a live module runtime array with a paired extent"]

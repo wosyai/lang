@@ -16659,6 +16659,7 @@ struct ModuleArrayMove {
 fn module_array_assignment(
     initializer: &ModuleInitializationTopology,
     group: &AssignmentGroup,
+    must_preserve_owners: bool,
 ) -> Option<Vec<ModuleArrayMove>> {
     let mut sources = HashSet::new();
     let mut destinations = HashSet::new();
@@ -16689,7 +16690,10 @@ fn module_array_assignment(
             destination: (slot.destination, destination),
         });
     }
-    Some(moves)
+    // A nested assignment may run on only one edge. A permutation keeps
+    // every participating owner live on either edge, with whichever pair
+    // that edge installed in its module slot.
+    (!must_preserve_owners || sources == destinations).then_some(moves)
 }
 
 #[cfg(test)]
@@ -16731,8 +16735,8 @@ impl ProjectCallSiteResults {
             if let ModuleInitializationDetail::Occurrences(initializer) = &module.initialization.detail {
                 let mut move_uses = HashSet::new();
                 for (&(block, _), group) in &initializer.assignments {
-                    if block != initializer.structure.root { continue; }
-                    let Some(moves) = module_array_assignment(initializer, group) else { continue; };
+                    let nested = block != initializer.structure.root;
+                    let Some(moves) = module_array_assignment(initializer, group, nested) else { continue; };
                     for ModuleArrayMove { source: (source_use, source_binding), destination: (destination_use, destination_binding) } in moves {
                         move_uses.extend([source_use, destination_use]);
                         let from = SourceSpan::new(source.clone(), source_binding);
