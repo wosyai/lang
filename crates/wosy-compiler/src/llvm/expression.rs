@@ -1247,19 +1247,24 @@ fn emit_module_array_effect<'ctx, 'module>(
 ) -> Result<bool, String> {
     let Some(PreparedCall::Core(operation @ (CoreOperationId::Free | CoreOperationId::Invalidate | CoreOperationId::Rebind))) = selected
         else { return Ok(false); };
-    let [address @ ScalarExpression::CheckedAddress { place: crate::ScalarPlace::Name { name, .. }, .. }, tail @ ..] = arguments
+    let [address @ ScalarExpression::CheckedAddress { place: place @ crate::ScalarPlace::Name { name, .. }, .. }, tail @ ..] = arguments
         else { return Ok(false); };
-    if state.initializer_nodes.and_then(|nodes| nodes.module_address_declaration(address)).is_none() {
+    let initializer = state.initializer_nodes.and_then(|nodes| nodes.module_address_declaration(address)).is_some();
+    let callable = *operation == CoreOperationId::Rebind
+        && state.body_call_nodes.and_then(|nodes| nodes.module_address_declaration(place)).is_some();
+    if !initializer && !callable {
         return Ok(false);
     }
     let Some((slot, ScalarType::RuntimeArray { .. })) = state.globals.get(name) else { return Ok(false); };
     let Some(count) = state.globals.runtime_extent(*slot) else { return Ok(false); };
     let slot = slot.as_pointer_value();
-    if !state.storage.get(name).is_some_and(|(current, _)| *current == slot) {
+    if (initializer && !state.storage.get(name).is_some_and(|(current, _)| *current == slot))
+        || (callable && state.storage.get(name).is_some())
+    {
         return Err("module array effect requires an initialized owning binding".into());
     }
     let pointer_type = context.ptr_type(AddressSpace::default());
-    let owned = state.runtime_array_owners.get(name) == Some(&true);
+    let owned = callable || state.runtime_array_owners.get(name) == Some(&true);
     let (backing, length) = match (operation, tail) {
         (CoreOperationId::Free, []) if owned => {
             super::ownership::release_runtime_array_owner(context, state, name)?;
@@ -1292,9 +1297,15 @@ fn emit_module_array_effect<'ctx, 'module>(
                 .map_err(builder_error)?;
             let absent = state.builder.build_is_null(pointer, "module_array_rebind_absent")
                 .map_err(builder_error)?;
+            if callable {
+                super::emit_checked_place_guard(context, state, absent,
+                    "module_rebind_unavailable", "module_rebind_available")?;
+            }
             let length = state.builder.build_select(absent, context.i64_type().const_zero(), length,
                 "module_array_rebound_extent").map_err(builder_error)?.into_int_value();
-            state.runtime_array_owners.insert(name.clone(), true);
+            if initializer {
+                state.runtime_array_owners.insert(name.clone(), true);
+            }
             (pointer, length)
         }
         _ => return Err("module array release and rebind lost their prepared ownership order".into()),

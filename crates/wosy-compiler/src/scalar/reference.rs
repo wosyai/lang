@@ -2330,6 +2330,18 @@ impl<'a> ReferenceFlowBuilder<'a> {
             }
             ScalarExpression::Call { arguments, .. } => {
                 let target = self.call_target(expression, ordinal)?;
+                if target == ResolvedCallTarget::Core(CoreOperationId::Rebind)
+                    && module_callable_rebind_places(calls, ordinal, &self.source).is_some()
+                {
+                    // Both addresses are immediate operands naming the same
+                    // module allocation. Only the count may have other effects.
+                    let [_, _, length] = arguments.as_slice() else {
+                        unreachable!("prepared same-backing rebind arity");
+                    };
+                    self.expression_child(length, scope, parent, OccurrenceEdge::CallArgument(2))?;
+                    self.point(CfgPointKind::Evaluate(expression.clone()), span, scope, BTreeSet::new());
+                    return Ok(ReferenceValue::Other);
+                }
                 if !self.independent_checked_query && calls.local_shared_call_families.get(&ordinal) == Some(&false) {
                     return Err(self.missing_context(span, ReferenceAnalysisErrorReason::UnprovedLocalSharedCallableFamily));
                 }
@@ -16888,6 +16900,27 @@ fn initializer_call_has_raw_argument(initializer: &ModuleInitializationTopology,
         matches!(signature.parameters.as_slice(), [ScalarType::RawPointer(_)]))
 }
 
+fn module_callable_rebind_places(sites: &FunctionCallSites, call: OccurrenceOrdinal, source: &SourceIdentity)
+    -> Option<[OccurrenceOrdinal; 2]>
+{
+    let target_at = |point| sites.call_occurrences.iter().find(|candidate| candidate.ordinal == point)
+        .map(|candidate| &sites.sites[candidate.site].target);
+    if target_at(call) != Some(&ResolvedCallTarget::Core(CoreOperationId::Rebind)) { return None; }
+    let OccurrenceNode::Expression(cast) = sites.structure.edges.get(&(
+        OccurrenceParent::Expression(call), OccurrenceEdge::CallArgument(1),
+    ))? else { return None; };
+    if target_at(*cast) != Some(&ResolvedCallTarget::Core(CoreOperationId::PointerCast))
+        || !sites.checked_call_signatures.get(cast).is_some_and(|signature|
+            matches!(signature.parameters.as_slice(), [ScalarType::RawPointer(_)]))
+    { return None; }
+    let address = sites.structure.direct_extent_place(call)?;
+    let raw = sites.structure.direct_extent_place(*cast)?;
+    let owner = sites.structure.module_address_declaration(address)?;
+    (&owner.source == source && sites.structure.module_address_declaration(raw) == Some(owner)
+        && matches!(sites.structure.checked_types.places.get(&address), Some(ScalarType::RuntimeArray { .. })))
+        .then_some([address, raw])
+}
+
 fn module_array_availability_blocks(initializer: &ModuleInitializationTopology) -> HashSet<BlockOrdinal> {
     // Visit only evaluation paths whose LLVM lowering joins the definite owners.
     let root = initializer.structure.root;
@@ -17048,10 +17081,14 @@ impl ProjectCallSiteResults {
                 escaped.extend(body.structure.exposed_module_callables.iter().cloned());
                 escaped.extend(body.structure.module_callable_writes.keys().cloned());
                 escaped.extend(body.callable_escapes.iter().cloned());
+                let rebind_uses: HashSet<_> = body.call_occurrences.iter().filter_map(|call|
+                    module_callable_rebind_places(body, call.ordinal, source)).flatten().collect();
+                lifecycle_owners.extend(rebind_uses.iter().filter_map(|&place|
+                    body.structure.module_address_declaration(place).cloned()));
                 record(&body.structure, body.call_occurrences.iter().filter_map(|call|
                     matches!(body.sites[call.site].target, ResolvedCallTarget::Core(CoreOperationId::ArrayLen))
                         .then_some(call.ordinal)
-                ).collect(), &HashSet::new());
+                ).collect(), &rebind_uses);
             }
         }
         let escaped = &escaped;
@@ -21943,11 +21980,12 @@ fn build_function_reference_cfg(
                 && call_sites.allocation_length_call_targets.is_empty()
                 && call_sites.callable_escapes.is_empty();
             let module_uses = &call_sites.structure.module_storage_uses;
-            builder.aggregate_result.array_neutral = authenticated && module_uses.is_empty();
+            let only_scalar_module_effects = call_sites.structure.module_array_uses.is_empty();
+            builder.aggregate_result.array_neutral = authenticated && only_scalar_module_effects && module_uses.is_empty();
             // A read or replacement of an authenticated ordinary module
             // scalar is observable, but cannot transfer or free this array.
             // Preserve the effects while transporting the extent.
-            builder.aggregate_result.array_extent_flow_safe = authenticated
+            builder.aggregate_result.array_extent_flow_safe = authenticated && only_scalar_module_effects
                 && module_uses.values().flatten().all(|(occurrence, role)| match role {
                     ModuleStorageRole::Read => call_sites.structure.checked_types.expressions.get(occurrence),
                     ModuleStorageRole::Replace => call_sites.structure.checked_types.places.get(occurrence),
