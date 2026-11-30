@@ -3266,6 +3266,7 @@ fn concrete_ranked_scalar_graph(project:&ScalarProject,calls:&ProjectCallSiteRes
     let mut pending=vec![target];
     let mut checked=HashSet::new();
     let mut has_ranked_requirement=false;
+    let mut has_returning_callback=false;
     let mut callbacks=Vec::new();
     while let Some(current)=pending.pop() {
         if !checked.insert(current) {continue;}
@@ -3284,6 +3285,9 @@ fn concrete_ranked_scalar_graph(project:&ScalarProject,calls:&ProjectCallSiteRes
             if let Some(route)=prepare_ranked_callable_forwarder(project,calls,current,body,site) {
                 // The relay chain is already checked to forward exactly
                 // the selected value without other reachable operations.
+                let checked=body.checked_call_signatures.get(&site)?;
+                has_returning_callback |= matches!(checked.outputs.outputs.as_slice(),
+                    [output] if output.ty==ScalarType::I32);
                 pending.push(route.callback);
                 callbacks.push((current,route));
                 continue;
@@ -3293,7 +3297,10 @@ fn concrete_ranked_scalar_graph(project:&ScalarProject,calls:&ProjectCallSiteRes
             pending.push(child);
         }
     }
-    if !has_ranked_requirement {return None;}
+    // A returning relay may feed a later assertion even when this
+    // activation's own callback never executes an assertion or recurs.
+    // Selection uses the checked route, not an artificial extra rank.
+    if !has_ranked_requirement && !has_returning_callback {return None;}
     Some(RankedConcreteSourceGraph {bodies:checked,callbacks})
 }
 
