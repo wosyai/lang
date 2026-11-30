@@ -1901,3 +1901,51 @@ source = "project/src/value_array_signed_index.w"
 command = ["wosy", "build", "wasi"]
 exit = 1
 stderr_contains = ["B0003", "expression type does not match expected type", "src/main.w:4:12"]
+
+[[assert]]
+source = "project/src/generic_fixed_value_array.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/generic_fixed_value_array.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/generic_callable_array_drop.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/generic_callable_array_drop.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
