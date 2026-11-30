@@ -813,6 +813,7 @@ pub(super) fn emit_module_array_initializer<'ctx, 'module>(
             if function.get_type().get_return_type().is_some() {
                 return Err("module unit alias requires a void LLVM target".into());
             }
+            state.module_unit_selections.insert(alias, HashMap::from([(target.clone(), BTreeSet::new())]));
             return Ok(Some(EmitValue::Basic(function.as_global_value().as_pointer_value().into())));
         }
     }
@@ -915,6 +916,26 @@ pub(super) fn emit_module_array_alias_assignment<'ctx>(
     let crate::ScalarPlace::Name { name, .. } = &destination.place else { return Ok(false); };
     if state.storage.get(name).is_some() { return Ok(false); }
     let Some((slot, _)) = state.globals.get(name) else { return Ok(false); };
+    if let Some((nodes, alias)) = state.initializer_nodes.and_then(|nodes|
+        Some((nodes, nodes.module_destination(&destination.place)?))) {
+        if let Some(targets) = state.module_unit_alias_targets(alias) {
+            let replacement = nodes.module_callable_value(value)
+                .filter(|replacement| targets.contains(replacement))
+                .ok_or("module unit alias write lost its prepared target")?;
+            if !state.module_unit_selections.contains_key(alias) {
+                return Err("module unit alias write requires its initialized slot".into());
+            }
+            let target = state.module_array_constructor_symbol(replacement)?;
+            let initial = state.module_array_constructor_symbol(&targets[0])?;
+            let function = state.functions.get(target).filter(|function|
+                function.get_type() == state.functions[initial].get_type())
+                .ok_or("module unit alias replacement changed its LLVM signature")?;
+            state.builder.build_store(slot.as_pointer_value(), function.as_global_value().as_pointer_value())
+                .map_err(builder_error)?;
+            state.module_unit_selections.insert(alias.clone(), HashMap::from([(replacement.clone(), BTreeSet::new())]));
+            return Ok(true);
+        }
+    }
     let Some(initial) = state.globals.4.get(&slot.as_pointer_value()) else { return Ok(false); };
     let replacement = state.initializer_nodes.and_then(|nodes| nodes.module_callable_value(value))
         .ok_or("module array callable write lost its prepared target")?;
@@ -961,7 +982,11 @@ fn emit_prepared_call<'ctx, 'module>(
                     let values = emit_contextual_arguments(context, state, arguments, parameters, project)?
                         .into_iter().map(|value| take_basic(value).map(Into::into))
                         .collect::<Result<Vec<BasicMetadataValueEnum<'ctx>>, _>>()?;
-                    state.require_module_replacement_owners(declaration, arguments)?;
+                    let selected = state.module_unit_selections.get(alias)
+                        .ok_or("module unit alias lacks available selected targets")?;
+                    for (target, available) in selected {
+                        state.require_module_replacement_owners_with(target, arguments, Some(available))?;
+                    }
                     let call = state.builder.build_indirect_call(abi, callee, &values, "")
                         .map_err(builder_error)?;
                     return ordinary_call_result(call.try_as_basic_value(), outputs);
@@ -1326,10 +1351,12 @@ fn emit_module_array_effect<'ctx, 'module>(
             (pointer_type.const_null(), context.i64_type().const_zero())
         }
         (CoreOperationId::Free, []) if owned => {
+            state.forget_module_unit_owner(name);
             super::ownership::release_runtime_array_owner(context, state, name)?;
             (pointer_type.const_null(), context.i64_type().const_zero())
         }
         (CoreOperationId::Invalidate, []) if owned => {
+            state.forget_module_unit_owner(name);
             state.runtime_array_owners.insert(name.clone(), false);
             (pointer_type.const_null(), context.i64_type().const_zero())
         }
@@ -3699,7 +3726,9 @@ fn emit_unit_if<'ctx, 'module>(
         state, expression, then_branch, None, crate::scalar::ArrayWriterSide::Then,
     )?;
     let bypass_module_owners = module_owners_at_join(state);
+    let bypass_unit_targets = module_unit_targets_at_join(state);
     emit_block(context, state, then_branch)?;
+    join_module_unit_targets(state, bypass_unit_targets);
     join_module_array_owners(state, bypass_module_owners);
     let then_end = state.builder.get_insert_block().ok_or_else(|| "missing if arm terminal".to_owned())?;
     state
@@ -3759,7 +3788,9 @@ fn emit_project_unit_if<'ctx, 'module>(
         state, expression, then_branch, None, crate::scalar::ArrayWriterSide::Then,
     )?;
     let bypass_module_owners = module_owners_at_join(state);
+    let bypass_unit_targets = module_unit_targets_at_join(state);
     emit_project_block(context, state, then_branch, module, modules)?;
+    join_module_unit_targets(state, bypass_unit_targets);
     join_module_array_owners(state, bypass_module_owners);
     let then_end = state.builder.get_insert_block().ok_or_else(|| "missing if arm terminal".to_owned())?;
     state
@@ -3806,6 +3837,35 @@ fn join_module_array_owners(state: &mut EmitState<'_, '_>, other: Vec<(&str, boo
     }
 }
 
+fn module_unit_targets_at_join(state: &EmitState<'_, '_>) -> ModuleUnitSelections {
+    let mut selected = state.module_unit_selections.clone();
+    let Some(nodes) = state.initializer_nodes else { return selected; };
+    let available: BTreeSet<_> = module_owners_at_join(state).into_iter()
+        .filter_map(|(name, owned)| (owned && state.module_replacement_owner_available(name))
+            .then(|| name.to_owned())).collect();
+    for (alias, targets) in &mut selected {
+        if &alias.source != nodes.source() { continue; }
+        for owners in targets.values_mut() {
+            owners.extend(available.iter().cloned());
+        }
+    }
+    selected
+}
+
+fn join_module_unit_targets(state: &mut EmitState<'_, '_>, other: ModuleUnitSelections) {
+    let mut current = module_unit_targets_at_join(state);
+    current.retain(|alias, targets| {
+        let Some(others) = other.get(alias) else { return false; };
+        for (target, available) in others {
+            targets.entry(target.clone()).and_modify(|current|
+                current.retain(|owner| available.contains(owner)))
+                .or_insert_with(|| available.clone());
+        }
+        true
+    });
+    state.module_unit_selections = current;
+}
+
 fn emit_if_value_with_route<'ctx, 'module, F>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
@@ -3840,9 +3900,11 @@ where
     state.return_owner_flags = incoming_owners.clone();
     let incoming_projected = super::projected_owner::branch_owners(state);
     let incoming_module_owners = module_owners_at_join(state);
+    let incoming_unit_targets = state.module_unit_selections.clone();
     let then_value = emit(state, then_branch)?;
     let then_projected = super::projected_owner::branch_owners(state);
     let then_module_owners = module_owners_at_join(state);
+    let then_unit_targets = module_unit_targets_at_join(state);
     let then_owners = state.return_owner_flags.clone();
     state
         .builder
@@ -3857,8 +3919,10 @@ where
     for (name, owned) in incoming_module_owners {
         state.runtime_array_owners.insert(name.to_owned(), owned);
     }
+    state.module_unit_selections = incoming_unit_targets;
     super::projected_owner::enter_other_arm(state, incoming_projected);
     let else_value = emit(state, else_branch)?;
+    join_module_unit_targets(state, then_unit_targets);
     join_module_array_owners(state, then_module_owners);
     super::projected_owner::join_arms(state, expression, then_projected)?;
     let else_owners = state.return_owner_flags.clone();

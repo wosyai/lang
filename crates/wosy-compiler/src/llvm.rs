@@ -307,6 +307,10 @@ impl<'ctx> StorageBindings<'ctx> {
     }
 }
 
+// For each alias and each reaching target, retain the module owners available
+// on every incoming edge that can select that target.
+type ModuleUnitSelections = HashMap<wosy_syntax::SourceSpan, HashMap<wosy_syntax::SourceSpan, BTreeSet<String>>>;
+
 struct EmitState<'ctx, 'module> {
     projected_owner: Option<Box<projected_owner::ProjectedOwnerEmitter<'ctx>>>,
     prepared_render: bool,
@@ -341,6 +345,7 @@ struct EmitState<'ctx, 'module> {
     return_owner_flags: BTreeMap<usize, inkwell::values::IntValue<'ctx>>,
     return_owner_slots: BTreeMap<usize, PointerValue<'ctx>>,
     runtime_array_owners: BTreeMap<String, bool>,
+    module_unit_selections: ModuleUnitSelections,
     runtime_array_allocations: BTreeMap<String, bool>,
     runtime_array_lengths: BTreeMap<String, PointerValue<'ctx>>,
     // Exact emitted storage identity: shadowed/unproved bindings cannot
@@ -3528,6 +3533,7 @@ fn install_runtime_array_binding_owner(
     state.runtime_array_allocations.insert(name.into(), direct_backing);
     if owns {
         if let Some(source) = source.filter(|source| *source != name) {
+            state.forget_module_unit_owner(source);
             state.runtime_array_owners.insert(source.into(), false);
         }
     }
@@ -3766,6 +3772,7 @@ fn emit_function<'ctx, 'module>(
         return_owner_flags: BTreeMap::new(),
         return_owner_slots: BTreeMap::new(),
         runtime_array_owners: BTreeMap::new(),
+        module_unit_selections: Default::default(),
         runtime_array_allocations: BTreeMap::new(),
         runtime_array_lengths: BTreeMap::new(),
         local_runtime_extents: HashMap::new(),
@@ -4002,6 +4009,7 @@ fn emit_main<'ctx, 'module>(
         return_owner_flags: BTreeMap::new(),
         return_owner_slots: BTreeMap::new(),
         runtime_array_owners: BTreeMap::new(),
+        module_unit_selections: Default::default(),
         runtime_array_allocations: BTreeMap::new(),
         runtime_array_lengths: BTreeMap::new(),
         local_runtime_extents: HashMap::new(),
@@ -4181,6 +4189,7 @@ fn emit_project_function<'ctx, 'module>(
         return_owner_flags: BTreeMap::new(),
         return_owner_slots: BTreeMap::new(),
         runtime_array_owners: BTreeMap::new(),
+        module_unit_selections: Default::default(),
         runtime_array_allocations: BTreeMap::new(),
         runtime_array_lengths: BTreeMap::new(),
         local_runtime_extents: HashMap::new(),
@@ -4421,6 +4430,7 @@ fn emit_project_main<'ctx, 'module>(
         return_owner_flags: BTreeMap::new(),
         return_owner_slots: BTreeMap::new(),
         runtime_array_owners: BTreeMap::new(),
+        module_unit_selections: Default::default(),
         runtime_array_allocations: BTreeMap::new(),
         runtime_array_lengths: BTreeMap::new(),
         local_runtime_extents: HashMap::new(),
@@ -5509,6 +5519,7 @@ fn stage_runtime_array_assignments<'ctx>(
         if state.storage.get(name).map(|(storage, _)| *storage) == Some(slot) {
             state.runtime_array_owners.insert(name.clone(), false);
             if let Some(count) = state.globals.runtime_extent_for_slot(slot) {
+                state.forget_module_unit_owner(name);
                 if !destinations.iter().any(|destination|
                     matches!(destination, AssignmentDestination::Existing(target) if *target == slot))
                 {
@@ -6999,7 +7010,7 @@ enum GenericInitializerInput<'a> {
 }
 
 impl GenericInitializerInput<'_> {
-    fn module_unit_aliases(self) -> HashMap<wosy_syntax::SourceSpan, wosy_syntax::SourceSpan> {
+    fn module_unit_aliases(self) -> HashMap<wosy_syntax::SourceSpan, Vec<wosy_syntax::SourceSpan>> {
         match self {
             Self::PreparedRows(prepared) => prepared.module_unit_aliases(),
             _ => Default::default(),

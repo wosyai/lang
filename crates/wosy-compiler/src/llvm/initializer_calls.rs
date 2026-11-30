@@ -15,7 +15,7 @@ pub(super) struct InitializerSymbols<'input> {
     externs: HashMap<SourceSpan, String>,
     callable_bindings: std::collections::HashSet<SourceSpan>,
     pub(super) module_replacement_owners: HashMap<SourceSpan, BTreeSet<(String, Vec<(usize, bool)>)>>,
-    pub(super) module_unit_aliases: HashMap<SourceSpan, SourceSpan>,
+    pub(super) module_unit_aliases: HashMap<SourceSpan, Vec<SourceSpan>>,
     pub(super) inline_array_arms: HashMap<*const ScalarExpression, String>,
     pub(super) generated_array_factories: HashMap<*const ScalarExpression, (String, bool)>,
 }
@@ -194,7 +194,11 @@ impl PreparedCall<'_> {
 
 impl<'ctx, 'module> EmitState<'ctx, 'module> {
     pub(super) fn module_unit_alias_target(&self, alias: &SourceSpan) -> Option<&'module SourceSpan> {
-        self.initializer_symbols?.module_unit_aliases.get(alias)
+        self.module_unit_alias_targets(alias)?.first()
+    }
+
+    pub(super) fn module_unit_alias_targets(&self, alias: &SourceSpan) -> Option<&'module [SourceSpan]> {
+        self.initializer_symbols?.module_unit_aliases.get(alias).map(Vec::as_slice)
     }
 
     pub(super) fn require_module_replacement_owners(
@@ -202,12 +206,22 @@ impl<'ctx, 'module> EmitState<'ctx, 'module> {
         declaration: &SourceSpan,
         arguments: &[ScalarExpression],
     ) -> Result<(), String> {
+        self.require_module_replacement_owners_with(declaration, arguments, None)
+    }
+
+    pub(super) fn require_module_replacement_owners_with(
+        &self,
+        declaration: &SourceSpan,
+        arguments: &[ScalarExpression],
+        selected: Option<&BTreeSet<String>>,
+    ) -> Result<(), String> {
         if !self.initializer_nodes.is_some_and(|nodes| nodes.source() == &declaration.source) {
             return Ok(());
         }
         if self.symbols().module_replacement_owners.get(declaration).is_some_and(|owners| {
             owners.iter().any(|(owner, conditions)| {
-                self.runtime_array_owners.get(owner) != Some(&true)
+                !self.module_replacement_owner_available(owner)
+                    && !selected.is_some_and(|owners| owners.contains(owner))
                     && !conditions.iter().any(|&(index, required)| matches!(
                         arguments.get(index), Some(ScalarExpression::Boolean { value, .. })
                             if *value != required
@@ -217,6 +231,23 @@ impl<'ctx, 'module> EmitState<'ctx, 'module> {
             return Err("module array backing is unavailable after a move or release".into());
         }
         Ok(())
+    }
+
+    pub(super) fn module_replacement_owner_available(&self, owner: &str) -> bool {
+        self.runtime_array_owners.get(owner) == Some(&true)
+            && self.globals.get(owner).is_some_and(|(global, _)| {
+                self.storage.get(owner).is_some_and(|(slot, _)| *slot == global.as_pointer_value())
+            })
+    }
+
+    pub(super) fn forget_module_unit_owner(&mut self, owner: &str) {
+        let Some(nodes) = self.initializer_nodes else { return; };
+        for (alias, targets) in &mut self.module_unit_selections {
+            if &alias.source != nodes.source() { continue; }
+            for available in targets.values_mut() {
+                available.remove(owner);
+            }
+        }
     }
 
     pub(super) fn module_array_constructor_symbol(&self, declaration: &SourceSpan) -> Result<&'module str, String> {

@@ -16236,7 +16236,7 @@ pub(super) struct OccurrenceStructure {
     pub(super) module_storage_uses: HashMap<SourceSpan, Vec<(OccurrenceOrdinal, ModuleStorageRole)>>,
     module_array_uses: HashMap<SourceSpan, Vec<(OccurrenceOrdinal, ModuleStorageRole)>>,
     exposed_module_callables: HashSet<SourceSpan>,
-    module_callable_writes: HashMap<SourceSpan, Vec<OccurrenceOrdinal>>,
+    pub(super) module_callable_writes: HashMap<SourceSpan, Vec<OccurrenceOrdinal>>,
     pub(super) module_storage_installs: BTreeMap<usize, ModuleStorageInstall>,
     pub(super) initializer_static_utf8: HashSet<OccurrenceOrdinal>,
     pub(super) initializer_immediate: HashMap<OccurrenceOrdinal, OccurrenceOrdinal>,
@@ -17069,14 +17069,13 @@ impl ProjectCallSiteResults {
 }
 
 impl ProjectCallSiteResults {
-    pub(super) fn module_unit_aliases(&self, project: &ScalarProject) -> HashMap<SourceSpan, SourceSpan> {
+    pub(super) fn module_unit_aliases(&self, project: &ScalarProject) -> HashMap<SourceSpan, Vec<SourceSpan>> {
         let mut aliases = HashMap::new();
         let mut unavailable = HashSet::new();
         for (position, module) in project.modules.iter().enumerate() {
             let Some(Ok(calls)) = self.modules.get(position) else { continue; };
             let ModuleInitializationDetail::Occurrences(initializer) = &calls.initialization.detail else { continue; };
             unavailable.extend(initializer.structure.exposed_module_callables.iter().cloned());
-            unavailable.extend(initializer.structure.module_callable_writes.keys().cloned());
             let mut bodies: Vec<_> = calls.functions.values().collect();
             while let Some(body) = bodies.pop() {
                 bodies.extend(&body.arms);
@@ -17105,8 +17104,36 @@ impl ProjectCallSiteResults {
                     initializer.occurrences[point.0].span == *span
                         && *identity == InitializationName::Storage(InitializationStorage::Module(function.name_span))
                 }) {
-                    aliases.insert(SourceSpan::new(module.source.clone(), receiver.name_span),
-                        SourceSpan::new(module.source.clone(), function.name_span));
+                    let alias = SourceSpan::new(module.source.clone(), receiver.name_span);
+                    let mut targets = vec![SourceSpan::new(module.source.clone(), function.name_span)];
+                    let admitted = module_array_availability_blocks(initializer);
+                    let mut writes = HashSet::new();
+                    for (&(block, _), group) in &initializer.assignments {
+                        if !admitted.contains(&block) || group.destinations().len() != 1
+                            || group.rhs_evaluations().len() != 1 || alias.range.end >= group.span.start
+                        { continue; }
+                        let destination = group.destinations().next().unwrap().destination;
+                        let expression = group.rhs_evaluations().next().unwrap().expression;
+                        if initializer.identities.destinations.get(&destination)
+                            != Some(&InitializationDestination::Existing(InitializationStorage::Module(alias.range)))
+                        { continue; }
+                        let Some(InitializationName::Storage(InitializationStorage::Module(target))) =
+                            initializer.identities.names.get(&expression) else { continue; };
+                        if !module.items.iter().any(|item| matches!(item, ScalarItem::Function(function)
+                            if function.name_span == *target && function.generic_parameters.is_empty()
+                                && function.overload_arms.is_empty()
+                                && matches!(&function.signature, ScalarType::Callable { parameters: actual, outputs }
+                                    if actual == parameters
+                                    && matches!(outputs.outputs.as_slice(), [output] if output.ty == ScalarType::Unit))))
+                        { continue; }
+                        writes.insert(destination);
+                        let target = SourceSpan::new(module.source.clone(), *target);
+                        if !targets.contains(&target) { targets.push(target); }
+                    }
+                    if initializer.structure.module_callable_writes.get(&alias)
+                        .is_none_or(|effects| effects.iter().all(|effect| writes.contains(effect))) {
+                        aliases.insert(alias, targets);
+                    }
                 }
             }
         }

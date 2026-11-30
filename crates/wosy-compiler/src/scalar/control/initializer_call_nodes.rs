@@ -27,6 +27,7 @@ pub(crate) struct InitializerCallNodes<'a> {
     checked_immediate_element_addresses: HashMap<*const ScalarExpression, &'a ScalarType>,
     module_addresses: HashMap<*const ScalarExpression, &'a SourceSpan>,
     module_callable_values: HashMap<*const ScalarExpression, SourceSpan>,
+    module_destinations: HashMap<*const ScalarPlace, SourceSpan>,
     items: PhantomData<&'a [ScalarItem]>,
 }
 
@@ -111,6 +112,7 @@ impl<'a> InitializerCallNodes<'a> {
             checked_immediate_element_addresses: HashMap::new(),
             module_addresses: HashMap::new(),
             module_callable_values: HashMap::new(),
+            module_destinations: HashMap::new(),
             items: PhantomData,
         };
         let mut bind_call = |ordinal: OccurrenceOrdinal, expression: &'a ScalarExpression| {
@@ -232,7 +234,7 @@ impl<'a> InitializerCallNodes<'a> {
                 }
             }
         };
-        let mut initializer_places = record_initializer_places
+        let mut initializer_places = (record_initializer_places || !topology.structure.module_callable_writes.is_empty())
             .then(|| CallableProofNodes { initializer_bindings: true, ..Default::default() });
         Binder {
             structure: &topology.structure,
@@ -245,7 +247,14 @@ impl<'a> InitializerCallNodes<'a> {
         }
         .initializer_items(region, items)?;
         if let Some(initializer_places) = initializer_places {
-            nodes.collect_local_array_indexes(topology, initializer_places, &indexed_reads, &immediate_shared_reads, &named_shared_reads);
+            nodes.module_destinations.extend(initializer_places.places.iter().filter_map(|(&place, ordinal)| {
+                let InitializationDestination::Existing(InitializationStorage::Module(declaration)) =
+                    topology.identities.destinations.get(ordinal)? else { return None; };
+                Some((place, SourceSpan::new(region.source.clone(), *declaration)))
+            }));
+            if record_initializer_places {
+                nodes.collect_local_array_indexes(topology, initializer_places, &indexed_reads, &immediate_shared_reads, &named_shared_reads);
+            }
         }
         if nodes.targets.len() != topology.calls.len() {
             return Err(format!(
@@ -488,6 +497,10 @@ impl<'a> InitializerCallNodes<'a> {
 
     pub(crate) fn module_callable_value(&self, expression: &ScalarExpression) -> Option<&SourceSpan> {
         self.module_callable_values.get(&std::ptr::from_ref(expression))
+    }
+
+    pub(crate) fn module_destination(&self, place: &ScalarPlace) -> Option<&SourceSpan> {
+        self.module_destinations.get(&std::ptr::from_ref(place))
     }
 
     pub(crate) fn checked_local_index(&self, projection: &ScalarPlace, base: &ScalarPlace) -> Option<ByteSpan> {

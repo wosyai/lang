@@ -445,7 +445,7 @@ impl PreparedScalarProject {
         self.calls.has_closed_shared_scalar_reader(module, declaration)
     }
 
-    pub(crate) fn module_unit_aliases(&self) -> std::collections::HashMap<SourceSpan, SourceSpan> {
+    pub(crate) fn module_unit_aliases(&self) -> std::collections::HashMap<SourceSpan, Vec<SourceSpan>> {
         self.calls.module_unit_aliases(&self.project)
     }
 
