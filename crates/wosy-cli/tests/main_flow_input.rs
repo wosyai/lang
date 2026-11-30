@@ -1435,3 +1435,74 @@ else:
     assert_eq!(fs::read(pointer).unwrap(), selected);
     assert_eq!(fs::read_to_string(root.join("ordinary-builder-order")).unwrap(), "builder executed\n".repeat(8));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn check_projection_alone_is_durable_across_an_owner_restart_and_exact_epoch() {
+    use wosy_daemon::MainFlowInputPreparation;
+    struct CheckOnly {
+        calls: Arc<AtomicUsize>,
+        policy: u8,
+    }
+    impl EmbeddedMainFlowChecker for CheckOnly {
+        type Report = (NodeId, Vec<String>);
+        fn semantic_epoch(&self) -> MainFlowSemanticEpoch { epoch(self.policy) }
+        fn accepts_local_graphs(&self) -> bool { true }
+        fn evaluate(&self, input: &MainFlowSourceInput, _: Option<&Self::Report>)
+            -> Result<MainFlowEvaluation<Self::Report>, CheckError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(MainFlowEvaluation::Complete((input.selection().root, vec!["typed witness ".repeat(8000)])))
+        }
+    }
+
+    let project = project();
+    let path = project.0.join("independent-check-store");
+    let calls = Arc::new(AtomicUsize::new(0));
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        let store = Arc::new(SourceStore::open(&path, 8 << 20).unwrap());
+        let mut client = client(&project.0);
+        select(&mut client, &store).await;
+        let selected = client.acknowledged_build_source("app").unwrap().unwrap();
+        let gate = |store: &Arc<SourceStore>, policy| Arc::new(MainFlowCheckCoordinator::new(
+            storage(store), CheckOnly { calls: Arc::clone(&calls), policy }));
+        let execute = |owner: Arc<MainFlowCheckCoordinator<CheckOnly>>, source| async move {
+            let MainFlowInputPreparation::Ready(input) = owner.prepare_input(source, "dev".into(), None, deadline().into()).await.unwrap()
+                else { panic!("live source required for Check"); };
+            owner.retain_independent_check(input, deadline().into()).await.unwrap().unwrap()
+        };
+        let (id, report, reused) = execute(gate(&store, 111), selected.clone()).await;
+        assert!(!reused);
+        assert_eq!(report.0, selected.root);
+        assert!(report.1[0].len() > 65_536);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        Arc::into_inner(store).unwrap().close().await.unwrap();
+
+        let store = Arc::new(SourceStore::open(&path, 8 << 20).unwrap());
+        let (recovered, recovered_report, reused) = execute(gate(&store, 111), selected.clone()).await;
+        assert!(reused);
+        assert_eq!(recovered, id);
+        assert_eq!(*recovered_report, *report);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let (changed_policy, _, reused) = execute(gate(&store, 112), selected.clone()).await;
+        assert!(!reused);
+        assert_ne!(changed_policy, id);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        let file = project.0.join("main.w");
+        let authored = fs::read_to_string(&file).unwrap();
+        fs::write(&file, format!("{}\n", authored)).unwrap();
+        select(&mut client, &store).await;
+        let edited = client.acknowledged_build_source("app").unwrap().unwrap();
+        assert_ne!(selected.root, edited.root);
+        assert_eq!(store.withdraw_inactive_source_markers(&edited, &[selected.root]).await.unwrap(), Some(vec![selected.root]));
+        assert!(store.snapshot(selected.root).unwrap().is_none());
+        fs::write(&file, authored).unwrap();
+        select(&mut client, &store).await;
+        let readmitted = client.acknowledged_build_source("app").unwrap().unwrap();
+        assert_eq!(readmitted.root, selected.root);
+        let (_, _, reused) = execute(gate(&store, 111), readmitted).await;
+        assert!(!reused);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        Arc::into_inner(store).unwrap().close().await.unwrap();
+    });
+}

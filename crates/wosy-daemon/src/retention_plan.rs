@@ -19,6 +19,7 @@ const PROTECTED: u8 = 1;
 const CANDIDATE: u8 = 2;
 const SHARED: u8 = PROTECTED | CANDIDATE;
 const MAX_BUILD_SESSIONS: usize = 64;
+const RETIRED_SOURCE_ROOTS: u8 = 18;
 const MAX_LIVE_BASE_PREPARATIONS: usize = 8;
 
 /// Direct reads and expiring client sessions share the existing read gate.
@@ -30,6 +31,7 @@ pub(super) struct SourceReads(Arc<Mutex<ReadRegistry>>);
 struct ReadRegistry {
     active: BTreeMap<NodeId, usize>,
     sessions: BTreeMap<u64, (NodeId, Option<Instant>)>,
+    retiring: BTreeSet<NodeId>,
     next_session: u64,
     prepared: usize,
     prepared_bytes: usize,
@@ -154,6 +156,20 @@ impl Drop for SourceReadGuard {
     }
 }
 
+/// A writer may await its durable commit without holding the reader mutex.
+/// No new publication, pin or read can enter one of these exact roots.
+pub(super) struct MarkerRetirement {
+    reads: Arc<Mutex<ReadRegistry>>,
+    roots: BTreeSet<NodeId>,
+}
+
+impl Drop for MarkerRetirement {
+    fn drop(&mut self) {
+        let mut reads = self.reads.lock().expect("source reader registry");
+        for root in &self.roots { assert!(reads.retiring.remove(root)); }
+    }
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub struct SourceRetentionPlan {
     /// Exact logical protection inputs observed in a single MVCC transaction.
@@ -216,6 +232,7 @@ struct CensusRead<'a> {
     tx: &'a Transaction,
     remaining_bytes: usize,
     remaining_profiles: usize,
+    verify_graph_bytes: bool,
     configs: HashMap<NodeId, Arc<CensusConfig>>,
     admitted_roots: HashMap<NodeId, CensusRoot>,
 }
@@ -225,6 +242,7 @@ struct CensusConfig {
     envelope: SourceEnvelopeIdentity,
     entry: FileKey,
     owner: String,
+    target: String,
     profiles: Vec<SelectedBuildProfile<String>>,
     other_profile_names: BTreeSet<String>,
 }
@@ -241,11 +259,12 @@ impl<'a> CensusRead<'a> {
         // The caller supplies the record/profile census budget. Encoded
         // byte accounting is checked for representation overflow, not a
         // separate hidden limit on otherwise admitted storage.
-        Self { tx, remaining_bytes: usize::MAX, remaining_profiles: limit,
+        Self { tx, remaining_bytes: usize::MAX, remaining_profiles: limit, verify_graph_bytes: false,
             configs: HashMap::new(), admitted_roots: HashMap::new() }
     }
 
     fn record(&mut self, id: NodeId) -> Result<Node> {
+        if self.verify_graph_bytes { return self.verified(id); }
         read_node_with(self.tx, id, |bytes| charge_bytes(&mut self.remaining_bytes, bytes))
     }
 
@@ -276,7 +295,8 @@ impl<'a> CensusRead<'a> {
                     }
                 }
                 let candidate = Arc::new(CensusConfig {
-                    encoded_bytes, envelope, owner, entry: config.entry, profiles, other_profile_names,
+                    encoded_bytes, envelope, owner, target: config.target,
+                    entry: config.entry, profiles, other_profile_names,
                 });
                 slot.insert(Arc::clone(&candidate));
                 Ok(candidate)
@@ -550,6 +570,18 @@ fn rows(
     Ok(())
 }
 
+/// Every re-admission writer applies this in the same transaction as
+/// its verified closure. The digest is immutable; the catalog state is not.
+pub(super) fn publish_source_marker(tx: &mut Transaction, root: NodeId) -> Result<()> {
+    let retired = key(RETIRED_SOURCE_ROOTS, root);
+    if let Some(marker) = tx.get_for_update(&retired)? {
+        check_source_marker(root, &marker)?;
+        tx.delete(&retired)?;
+    }
+    tx.set(&key(SNAPSHOT_ROOTS, root), &root.0)?;
+    Ok(())
+}
+
 fn framed_hash(hash: &mut blake3::Hasher, bytes: &[u8]) {
     hash.update(&(bytes.len() as u64).to_be_bytes()).update(bytes);
 }
@@ -644,7 +676,7 @@ impl SourceStore {
             reads.sessions.remove(&grant.id);
             return Ok(None);
         }
-        if root != grant.root { return Ok(None); }
+        if root != grant.root || reads.retiring.contains(&root) { return Ok(None); }
         let mut tx = self.tree.begin_with_mode(mode)?;
         let marker_key = key(SNAPSHOT_ROOTS, root);
         let marker = if matches!(mode, Mode::ReadWrite) { tx.get_for_update(&marker_key)? } else { tx.get(&marker_key)? };
@@ -663,12 +695,16 @@ impl SourceStore {
     /// present. The caller may be holding an immutable predecessor cache.
     pub(super) fn guard_source_publication(
         &self, root: NodeId, predecessor: Option<NodeId>,
-    ) -> [Option<SourceRead>; 2] {
+    ) -> Result<[Option<SourceRead>; 2]> {
         let mut reads = self.source_reads.0.lock().expect("source reader registry");
-        [Some(root), predecessor.filter(|&parent| parent != root)].map(|root| root.map(|root| {
+        let pair = [Some(root), predecessor.filter(|&parent| parent != root)];
+        if pair.iter().flatten().any(|root| reads.retiring.contains(root)) {
+            return Err("source root is reserved for retirement".into());
+        }
+        Ok(pair.map(|root| root.map(|root| {
             *reads.active.entry(root).or_default() += 1;
             SourceRead::new(&self.source_reads.0, root)
-        }))
+        })))
     }
 
     /// Protect a root through its durable pin update, including the
@@ -676,6 +712,7 @@ impl SourceStore {
     /// write validation. Presence is separate from the lifetime permit.
     pub(super) fn begin_pin_update(&self, root: NodeId) -> Result<(Transaction, SourceRead, bool)> {
         let mut reads = self.source_reads.0.lock().expect("source reader registry");
+        if reads.retiring.contains(&root) { return Err("source root is reserved for retirement".into()); }
         let mut tx = self.tree.begin_with_mode(Mode::ReadWrite)?;
         let present = if let Some(marker) = tx.get_for_update(&key(SNAPSHOT_ROOTS, root))? {
             check_source_marker(root, &marker)?;
@@ -691,6 +728,7 @@ impl SourceStore {
         &self, roots: [NodeId; N],
     ) -> Result<Option<(Transaction, [SourceRead; N])>> {
         let mut reads = self.source_reads.0.lock().expect("source reader registry");
+        if roots.iter().any(|root| reads.retiring.contains(root)) { return Ok(None); }
         let tx = self.tree.begin_with_mode(Mode::ReadOnly)?;
         for root in roots {
             let Some(marker) = tx.get(&key(SNAPSHOT_ROOTS, root))? else { return Ok(None); };
@@ -703,6 +741,83 @@ impl SourceStore {
         Ok(Some((tx, admitted)))
     }
 
+    pub(super) fn reserve_marker_retirement(&self, roots: BTreeSet<NodeId>) -> Option<MarkerRetirement> {
+        let mut reads = self.source_reads.0.lock().expect("source reader registry");
+        let now = Instant::now();
+        reads.sessions.retain(|_, (_, expiry)| expiry.is_none_or(|cut| cut > now));
+        if roots.iter().any(|id| reads.active.contains_key(id) || reads.retiring.contains(id))
+            || reads.sessions.values().any(|(id, _)| roots.contains(id))
+        {
+            return None;
+        }
+        reads.retiring.extend(roots.iter().copied());
+        Some(MarkerRetirement { reads: Arc::clone(&self.source_reads.0), roots })
+    }
+
+    /// Marker withdrawal only. The trusted project adapter must hold the
+    /// transactional local selection and pin cut for this call. Neither a
+    /// remote request nor a prior census can grant that authority.
+    #[doc(hidden)]
+    pub async fn withdraw_inactive_source_markers(
+        &self, scope: &BuildSourceSelection, nominated: &[NodeId],
+    ) -> Result<Option<Vec<NodeId>>> {
+        let ids: BTreeSet<_> = nominated.iter().copied().collect();
+        if ids.contains(&scope.root) { return Err("retirement cannot withdraw its selected scope".into()); }
+        if ids.is_empty() { return Ok(Some(Vec::new())); }
+        let Some(reservation) = self.reserve_marker_retirement(ids) else { return Ok(None); };
+        let Some((_scope_view, _protect_scope)) = self.begin_source_read(scope.root)? else { return Ok(None); };
+        let mut tx = self.tree.begin_with_mode(Mode::ReadWrite)?;
+        let scope_marker = tx.get_for_update(&key(SNAPSHOT_ROOTS, scope.root))?
+            .ok_or("selected retirement scope was not published")?;
+        check_source_marker(scope.root, &scope_marker)?;
+        let (_, config) = checked_published_source_header_with_top(&tx, scope.root)?;
+        if !super::source_proposal::matches_source_scope(&config, scope) {
+            return Err("invalid authenticated retirement scope".into());
+        }
+        let mut marker_changes = BTreeSet::new();
+        for &root in &reservation.roots {
+            let marker = key(SNAPSHOT_ROOTS, root);
+            let Some(bytes) = tx.get_for_update(&marker)? else { continue; };
+            check_source_marker(root, &bytes)?;
+            let (_, config) = checked_published_source_header_with_top(&tx, root)?;
+            if !super::source_proposal::matches_source_scope(&config, scope) {
+                return Err("retirement candidate belongs to another workspace or target".into());
+            }
+            marker_changes.insert(root);
+        }
+        if marker_changes.is_empty() { return Ok(Some(Vec::new())); }
+
+        // No writer for an exact candidate can enter while this guard is
+        // live. Both old direct and mirrored pins use the same reservation.
+        pins::exclude_named_source_roots(&tx, &scope.project, &mut marker_changes)?;
+        rows(&tx, super::semantic_snapshot::SEMANTIC_ROOTS, |catalog, value| {
+            let id = decode_id(&catalog[1..])?;
+            if value != id.0 { return Err("incomplete semantic snapshot marker".into()); }
+            let node = read_verified_node_with(&tx, id, |_| Ok(()))?;
+            let (identity, owner, _) = wosy_protocol::SemanticSnapshotRoot::decode(&node)
+                .ok_or("malformed retained semantic snapshot")?;
+            if identity.identity() != id { return Err("semantic marker identity mismatch".into()); }
+            marker_changes.remove(&owner.authored);
+            Ok(())
+        })?;
+        if marker_changes.is_empty() { return Ok(Some(Vec::new())); }
+        tx.set_durability(surrealkv::Durability::Immediate);
+        for &root in &marker_changes {
+            let retired = key(RETIRED_SOURCE_ROOTS, root);
+            if tx.get_for_update(&retired)?.is_some() {
+                return Err("retirement candidate has contradictory source publication state".into());
+            }
+            super::semantic_snapshot::retire_independent_checks(&mut tx, root)?;
+            tx.set(&retired, &root.0)?;
+            tx.delete(&key(SNAPSHOT_ROOTS, root))?;
+        }
+        match tx.commit().await {
+            Ok(()) => Ok(Some(marker_changes.into_iter().collect())),
+            Err(surrealkv::Error::TransactionWriteConflict) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// Conservative, direct fixture inspection. All other published roots are
     /// protected by default. The supplied keep list adds fixture read roots;
     /// direct readers and current process-local session leases are protected
@@ -710,7 +825,7 @@ impl SourceStore {
     pub fn plan_source_retention(
         &self, scope: NodeId, nominated: &[NodeId], keep: &[NodeId], limit: usize,
     ) -> Result<SourceRetentionPlan> {
-        Ok(self.source_census(scope, nominated, keep, limit)?.0)
+        Ok(self.source_census(scope, nominated, keep, limit, false)?.0)
     }
 
     /// Check filesystem presence once per optional payload in the same
@@ -719,7 +834,7 @@ impl SourceStore {
     pub fn inspect_source_retention(
         &self, scope: NodeId, nominated: &[NodeId], keep: &[NodeId], limit: usize,
     ) -> Result<SourceRetentionInventory> {
-        let (plan, cas) = self.source_census(scope, nominated, keep, limit)?;
+        let (plan, cas) = self.source_census(scope, nominated, keep, limit, false)?;
         let mut protected = SourceCasInventory::default();
         let mut candidate_only = SourceCasInventory::default();
         for (digest, classes) in cas {
@@ -735,8 +850,17 @@ impl SourceStore {
         Ok(SourceRetentionInventory { plan, protected, candidate_only })
     }
 
+    /// Reopen exact withdrawn payload provenance for a caller-held
+    /// eligible project scope. This is inspection, not a deletion token.
+    #[doc(hidden)]
+    pub fn plan_withdrawn_source_payloads(
+        &self, scope: NodeId, nominated: &[NodeId], limit: usize,
+    ) -> Result<SourceRetentionPlan> {
+        Ok(self.source_census(scope, nominated, &[], limit, true)?.0)
+    }
+
     fn source_census(
-        &self, scope: NodeId, nominated: &[NodeId], keep: &[NodeId], limit: usize,
+        &self, scope: NodeId, nominated: &[NodeId], keep: &[NodeId], limit: usize, withdrawn: bool,
     ) -> Result<(SourceRetentionPlan, HashMap<NodeId, u8>)> {
         // Lease admission and the census cut share one short gate. Reads and
         // filesystem inspection never hold it during graph traversal.
@@ -761,6 +885,7 @@ impl SourceStore {
 
         let mut epoch = blake3::Hasher::new_derive_key("wosy source protection census v3");
         epoch.update(&scope.0);
+        if withdrawn { epoch.update(b"authenticated withdrawn roots"); }
         let image = self.derivation_image();
         if let Some(image) = image { framed_hash(&mut epoch, &image.0); }
         else { framed_hash(&mut epoch, &[]); }
@@ -780,11 +905,24 @@ impl SourceStore {
             Ok(())
         })?;
         if !published.contains(&scope) { return Err("unknown source retention scope".into()); }
-        if !keep.is_subset(&published) || !nominated.is_subset(&published) {
+        if !keep.is_subset(&published) {
+            return Err("retention selection names an unpublished root".into());
+        }
+        if withdrawn {
+            for &id in &nominated {
+                if published.contains(&id) || tx.get(&key(RETIRED_SOURCE_ROOTS, id))?
+                    .is_none_or(|marker| marker.as_slice() != id.0)
+                {
+                    return Err("withdrawn retention candidate is not an exact retired source".into());
+                }
+                framed_hash(&mut epoch, &id.0);
+            }
+        } else if !nominated.is_subset(&published) {
             return Err("retention selection names an unpublished root".into());
         }
 
         let mut reader = CensusRead::new(&tx, limit);
+        reader.verify_graph_bytes = withdrawn;
         let owner = reader.root_owner(scope)?;
         let mut marks = Marks::default();
         let mut saved_roots = BTreeMap::new();
@@ -875,8 +1013,9 @@ impl SourceStore {
 
         let mut candidates = BTreeSet::new();
         for &root in &nominated {
-            if reader.root_owner(root)?.owner != owner.owner {
-                return Err("retention candidate belongs to another workspace".into());
+            let candidate_owner = reader.root_owner(root)?;
+            if candidate_owner.owner != owner.owner || (withdrawn && candidate_owner.target != owner.target) {
+                return Err("retention candidate belongs to another workspace or target".into());
             }
             if !keep.contains(&root) && !pinned.contains(&root) && !active.contains(&root) {
                 candidates.insert(root);
@@ -888,11 +1027,37 @@ impl SourceStore {
         walk(&mut reader, candidates.iter().map(|&root| (root, WalkOrigin::Published)),
             image, CANDIDATE, limit, &mut marks)?;
         if let Some(image) = image { mark_receipts(&mut reader, image, limit, &mut marks)?; }
+        // Independently derived Check projections share the owning source's
+        // retention class, unless also referenced by a full historical root.
+        rows(&tx, super::semantic_snapshot::INDEPENDENT_CHECKS, |catalog, value| {
+            if catalog.len() != 65 { return Err("invalid independent Check index shape".into()); }
+            let source = decode_id(&catalog[1..33])?;
+            if !published.contains(&source) { return Err("independent Check outlived its source index".into()); }
+            let id = decode_id(value)?;
+            let node = reader.verified(id)?;
+            if node.kind != Kind::SemanticCheck || node.children != [source] {
+                return Err("independent Check projection has a different root owner".into());
+            }
+            let classes = if candidates.contains(&source) { CANDIDATE } else { PROTECTED };
+            if let Some(blob) = super::semantic_snapshot::component_payload_digest(&node)? {
+                *marks.cas.entry(blob).or_default() |= classes;
+            }
+            if let Some(existing) = marks.nodes.get_mut(&id) {
+                existing.classes |= classes;
+            } else {
+                if marks.nodes.len() >= limit { return Err("source retention plan exceeded node budget".into()); }
+                marks.nodes.insert(id, Mark { classes, graph_classes: [0; 2],
+                    encoded_bytes: node.encoded_len(), is_projection: false });
+            }
+            framed_hash(&mut epoch, catalog);
+            framed_hash(&mut epoch, value);
+            Ok(())
+        })?;
 
         let mut report = SourceRetentionPlan {
             protection_epoch: NodeId(*epoch.finalize().as_bytes()),
             nominated_roots: nominated.len(),
-            protected_roots: published.len() - candidates.len(),
+            protected_roots: published.len() - if withdrawn { 0 } else { candidates.len() },
             active_read_roots: active.len(),
             candidate_roots: candidates.len(),
             nodes_visited: marks.nodes.len(),
@@ -967,18 +1132,26 @@ mod lease_tests {
             let predecessor = NodeId([2; 32]);
             let active = |root| store.source_reads.0.lock().unwrap().active.get(&root).copied();
             assert!(store.begin_source_read(pending).unwrap().is_none());
-            let write = store.guard_source_publication(pending, Some(predecessor));
+            let write = store.guard_source_publication(pending, Some(predecessor)).unwrap();
             assert_eq!(active(pending), Some(1));
             assert_eq!(active(predecessor), Some(1));
             let (tx, pin, present) = store.begin_pin_update(pending).unwrap();
             assert!(!present, "pin replay has custody but does not imply publication");
             assert_eq!(active(pending), Some(2));
+            assert!(store.reserve_marker_retirement(BTreeSet::from([pending])).is_none());
             drop(write);
             assert_eq!(active(predecessor), None);
             assert_eq!(active(pending), Some(1));
             drop((tx, pin));
             assert_eq!(active(pending), None);
+            let cut = store.reserve_marker_retirement(BTreeSet::from([pending])).unwrap();
+            assert!(store.guard_source_publication(pending, Some(predecessor)).is_err());
+            assert!(store.guard_source_publication(predecessor, Some(pending)).is_err());
+            assert!(store.begin_pin_update(pending).is_err());
             assert!(store.begin_source_read(pending).unwrap().is_none());
+            assert_eq!(active(predecessor), None, "no admission of unrelated half of pair");
+            drop(cut);
+            assert!(store.begin_pin_update(pending).is_ok());
             store.close().await.unwrap();
         });
         std::fs::remove_dir_all(path).unwrap();
@@ -1102,4 +1275,10 @@ mod encoded_census_budget_tests {
         });
         std::fs::remove_dir_all(path).unwrap();
     }
+}
+
+pub(super) fn edge_raw(tag: u8, source: NodeId, role: u8, target: NodeId) -> [u8; 66] {
+    let mut row = super::edge(tag, source, super::Edge::CstChild, target);
+    row[33] = role;
+    row
 }

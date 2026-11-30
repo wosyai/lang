@@ -259,6 +259,73 @@ impl<C: EmbeddedMainFlowChecker> MainFlowCheckCoordinator<C> {
         self.with_current(epoch, |_| commit())
     }
 
+    /// Preserve a complete Check projection without requesting Build or IR.
+    /// The caller still needs current client generation authority to consume
+    /// the packet. A cache-miss may evaluate Check, but never a builder.
+    pub async fn retain_independent_check(
+        self: &Arc<Self>, selected: Arc<MainFlowSourceInput>, deadline: std::time::Instant,
+    ) -> Result<Option<(NodeId, Arc<C::Report>, bool)>>
+    where C::Report: serde::Serialize + serde::de::DeserializeOwned {
+        use crate::semantic_snapshot::{CompleteCheck, IndependentCheckPlan};
+        let source = selected.selection();
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() { return Ok(None); }
+        let Some(session) = self.storage.open_build_diagnostics(source.clone(), remaining).await?
+            else { return Ok(None); };
+        let scope = wosy_protocol::SemanticSnapshotScope {
+            authored: source.root, project: source.project.clone(), target: source.target.clone(),
+            profile: selected.profile().into(),
+        };
+        let epoch = self.epoch;
+        let input = selected.identity();
+        let lease = session.source_lease();
+        let grant = lease.grant();
+        let open = self.storage.try_slot()?;
+        let lookup = wosy_protocol::SemanticSnapshotScope {
+            authored: scope.authored, project: scope.project.clone(),
+            target: scope.target.clone(), profile: scope.profile.clone(),
+        };
+        let historical = self.storage.spawn_reserved(open, move |store| {
+            store.find_independent_check::<C::Report>(grant, &lookup, epoch, input)
+        }).await??;
+        if let Some((id, report)) = historical {
+            return Ok(lease.finish_current(|| self.with_current(epoch, |_| {
+                (std::time::Instant::now() < deadline).then(|| (id, Arc::new(report), true))
+            })).flatten().flatten());
+        }
+        let MainFlowCheck::Evaluated(report) = self.check(selected, deadline).await?
+            else { return Ok(None); };
+        if report.completion() != MainFlowCheckCompletion::Complete || report.input() != input
+            || report.root() != scope.authored || report.epoch() != epoch
+        { return Ok(None); }
+        let confirm = Arc::clone(&report.report);
+        let encode = Arc::clone(&confirm);
+        let slot = self.storage.try_slot()?;
+        let prepared = self.storage.spawn_reserved(slot, move |store| {
+            let bytes = serde_json::to_vec(encode.as_ref())?;
+            store.stage_independent_check(grant, scope, CompleteCheck { epoch, input, bytes })
+        }).await??;
+        let Some(IndependentCheckPlan { id, mut tx, _source }) = prepared else { return Ok(None); };
+        use std::{future::{Future, poll_fn}, task::Poll};
+        let mut commit = std::pin::pin!(tx.commit());
+        let mut started = false;
+        let result = poll_fn(|cx| {
+            if started { return commit.as_mut().poll(cx).map(Some); }
+            if std::time::Instant::now() >= deadline { return Poll::Ready(None); }
+            lease.finish_current(|| self.with_current(epoch, |_| {
+                started = true;
+                commit.as_mut().poll(cx).map(Some)
+            }).unwrap_or(Poll::Ready(None))).unwrap_or(Poll::Ready(None))
+        }).await;
+        match result {
+            Some(Ok(())) => Ok(lease.finish_current(|| self.with_current(epoch, |_| {
+                (std::time::Instant::now() < deadline).then_some((id, confirm, false))
+            })).flatten().flatten()),
+            Some(Err(surrealkv::Error::TransactionWriteConflict)) | None => Ok(None),
+            Some(Err(error)) => Err(error.into()),
+        }
+    }
+
     /// Complete independently-rooted Build and Check on the same held
     /// source; their order does not authorize or replace the other query.
     /// This is only the currently supported common comptime-free artifact,

@@ -44,7 +44,7 @@ pub(super) async fn reconcile_on_worker(
     limits: BaseCstAdmissionLimits,
 ) -> Result<SourceReconciliation> {
     let root = selected.root;
-    let _write = replay.as_ref().map(|_| worker.store.guard_source_publication(root, None));
+    let _write = replay.as_ref().map(|_| worker.store.guard_source_publication(root, None)).transpose()?;
     let replay = replay.map(Arc::new);
     // Keep the existing slot across blocking validation and async commits.
     // At most one retry; each attempt uses a new transaction cut.
@@ -90,7 +90,7 @@ fn reconciliation_plan(
     tx.set_durability(Durability::Eventual);
     let mut report = PublishReport::default();
     let (validated_files, grammar) = stage_reconciled_closure(&mut tx, selected, replay, limits, &mut report)?;
-    tx.set(&marker, &root.0)?;
+    super::retention_plan::publish_source_marker(&mut tx, root)?;
     Ok(Plan::Write { transaction: tx, report, validated_files, grammar })
 }
 

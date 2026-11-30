@@ -197,6 +197,24 @@ impl Owner {
     }
 }
 
+/// Remove candidates protected by one exact workspace's durable named
+/// pins. The caller already holds the source marker retirement admission.
+pub(super) fn exclude_named_source_roots(
+    tx: &Transaction, workspace: &str, candidates: &mut std::collections::BTreeSet<NodeId>,
+) -> Result<()> {
+    let owner = Owner::new(workspace.to_owned());
+    let mut scan = tx.range(owner.prefix.as_slice(), owner.upper_bound().as_slice())?;
+    scan.seek_first()?;
+    while scan.valid() && !candidates.is_empty() {
+        let value = scan.value_ref()?;
+        if let Some(root) = owner.stored(value.as_ref())?.retained_root() {
+            candidates.remove(&root);
+        }
+        scan.next()?;
+    }
+    Ok(())
+}
+
 impl SourceStore {
     /// Pin only a published source root in its own workspace. This is a
     /// storage operation, not a transport authorization boundary.
@@ -443,7 +461,7 @@ fn plan_reflection(
         } else {
             let Some(replay) = replay else { return Ok(Plan::ReplayRequired); };
             (_, grammar) = stage_reconciled_closure(&mut tx, source, replay, limits, &mut PublishReport::default())?;
-            tx.set(&super::key(SNAPSHOT_ROOTS, source.root), &source.root.0)?;
+            super::retention_plan::publish_source_marker(&mut tx, source.root)?;
         }
     }
     if same && (!retained || present) { return Ok(Plan::Confirmed); }

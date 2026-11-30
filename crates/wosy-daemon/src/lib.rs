@@ -206,7 +206,7 @@ impl SourceStore {
             SourcePayload::Full(_) => None,
             SourcePayload::Staged(update) => Some(update.base),
         };
-        let _write = self.guard_source_publication(root, predecessor);
+        let _write = self.guard_source_publication(root, predecessor)?;
         let mut conflicts = 0;
         loop {
             let mut tx = self.tree.begin()?;
@@ -235,7 +235,7 @@ impl SourceStore {
             })?;
             let mut report = PublishReport { written, ..Default::default() };
             validate_snapshot(&mut tx, root, &mut report)?;
-            tx.set(&key(SNAPSHOT_ROOTS, root), &root.0)?;
+            retention_plan::publish_source_marker(&mut tx, root)?;
             match tx.commit().await {
                 Ok(()) => return Ok(SourcePublication { mode, report, conflicts }),
                 Err(surrealkv::Error::TransactionWriteConflict) => conflicts += 1,

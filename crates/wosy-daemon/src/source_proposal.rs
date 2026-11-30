@@ -818,7 +818,7 @@ impl SourceStorageWorker {
                 PublicationLease::Prepared { lease, read, grammar } => (lease, Some(read), Some(grammar)),
             };
             let grant = lease.grant();
-            let _write = worker.store.guard_source_publication(proposal.root, Some(grant.root));
+            let _write = worker.store.guard_source_publication(proposal.root, Some(grant.root))?;
             for conflicts in 0..=1 {
                 let binding = Arc::clone(&binding);
                 let proposal = Arc::clone(&proposal);
@@ -836,7 +836,7 @@ impl SourceStorageWorker {
                     let mut report = PublishReport::default();
                     let validated = validate(&mut tx, &binding, &proposal, limits, Some(&mut report),
                         AdmissionInspection { prepared_changed, ..Default::default() })?;
-                    if !already_present { tx.set(&marker, &proposal.root.0)?; }
+                    if !already_present { super::retention_plan::publish_source_marker(&mut tx, proposal.root)?; }
                     Ok((tx, read, SourceDeltaCommit {
                         binding: binding.as_ref().clone(), validated_files: validated.admission.validated_files,
                         written_records: report.written, already_present, conflicts,
