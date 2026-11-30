@@ -516,6 +516,19 @@ fn verify_generated_pair(
     Ok(())
 }
 
+pub(super) fn named_array_extent<'ctx>(
+    state: &EmitState<'ctx, '_>, place: &crate::ScalarPlace,
+) -> Result<Option<IntValue<'ctx>>, String> {
+    let Some(crate::scalar::control::NamedPlaceRootIdentity::Lexical(owner)) =
+        state.body_call_nodes.and_then(|nodes| nodes.named_place_root(place)) else { return Ok(None); };
+    let Some(entry) = state.projected_owner.as_ref().and_then(|frame| frame.generated.get(owner))
+        else { return Ok(None); };
+    let Some((_, ScalarType::RuntimeArray { element, .. })) = state.storage.get(&entry.name)
+        else { return Err("projected array extent lost its live binding".into()); };
+    verify_generated_pair(state, &entry.name, &entry.pair, element)?;
+    Ok(Some(entry.pair.extent()))
+}
+
 pub(super) fn finish_binding<'ctx>(
     context: &'ctx Context, state: &mut EmitState<'ctx, '_>, binding: &crate::ScalarBinding,
 ) -> Result<(), String> {

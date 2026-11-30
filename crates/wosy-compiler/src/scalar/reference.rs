@@ -2466,6 +2466,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             }
                             Some(ScalarType::Array { .. }) if place.projections.is_empty() => {}
                             Some(ScalarType::RuntimeArray { .. }) if place.projections.is_empty()
+                                && (self.proof_points.indexed_owner_moves.contains_key(&place.binding)
+                                    || self.proof_points.detached_projected_arrays.contains_key(&place.binding)) => {}
+                            Some(ScalarType::RuntimeArray { .. }) if place.projections.is_empty()
                                 && self.proof_points.fallible_allocation_bindings.as_ref()
                                     .and_then(|sites| sites.get(&place.binding)).is_some_and(|site|
                                         site.has_runtime_extent()) => {}

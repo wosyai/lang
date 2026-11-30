@@ -3,7 +3,7 @@ use super::*;
 use std::collections::BTreeSet;
 #[cfg(test)]
 use std::{cell::RefCell, rc::Rc};
-use crate::scalar::{CfgPointId, CfgPointKind, ReferenceBindingId, ReferencePlaceId,
+use crate::scalar::{CfgPointId, CfgPointKind, ReferenceBindingId, ReferencePlaceId, ResolvedCallTarget,
     ReferenceFlowPoint, ReferencePlaceProjection, ScalarExpression, ScalarReferenceCfg, ScalarStructId};
 
 // A plain scalar read needs no reference candidates. A dereference with
@@ -2258,6 +2258,20 @@ impl<'a> ProjectedExtents<'a> {
             scalar_members.insert(point);
         }
         let mut typed_effects = scalar_calls.clone();
+        for point in &self.cfg.points {
+            let K::Call { target: ResolvedCallTarget::Core(CoreOperationId::ArrayLen), argument_points, .. } =
+                &point.kind else { continue; };
+            let [argument] = argument_points.as_slice() else { continue; };
+            let Some(issued) = self.cfg.points.get(argument.0) else { continue; };
+            let K::Borrow { place, loan } = &issued.kind else { continue; };
+            if issued.successors.as_slice() == [point.id] && place.projections.is_empty()
+                && loan.origin_place == *place
+                && (self.facts.indexed_owner_moves.contains_key(&place.binding)
+                    || self.facts.detached_projected_arrays.contains_key(&place.binding))
+            {
+                typed_effects.extend([*argument, point.id]);
+            }
+        }
         let mut accesses = HashMap::new();
         for &point in self.facts.projected_array_accesses.keys() {
             let access = self.checked_access_shape(point)?;

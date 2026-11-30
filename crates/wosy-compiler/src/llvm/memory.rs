@@ -947,6 +947,9 @@ pub(super) fn emit_array_len<'ctx>(
     let crate::ScalarPlace::Name { name, .. } = place else {
         return Err("core.array_len lacks a prepared named array address".into());
     };
+    if let Some(length) = super::projected_owner::named_array_extent(state, place)? {
+        return Ok(EmitValue::Basic(length.into()));
+    }
     if let Some(length) = super::local_callable::generated_fixed_extent(state, place) {
         return Ok(EmitValue::Basic(context.i64_type().const_int(length, false).into()));
     }
