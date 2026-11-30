@@ -124,6 +124,7 @@ struct ProjectNames<'ctx, 'module> {
     root_array_storage: HashMap<wosy_syntax::SourceSpan, RootRuntimeArrayStorage<'ctx>>,
     root_array_accessors: HashMap<String, (wosy_syntax::SourceSpan, std::collections::HashSet<(usize, usize)>)>,
     private_runtime_portable_symbols: std::collections::HashSet<String>,
+    ordinary_scalar_return_owners: BTreeSet<String>,
 
     require_release_checked_access: bool,
 
@@ -1189,6 +1190,10 @@ fn emit_single_module_llvm<'a>(
             cfg,
         );
     }
+    let ordinary_scalar_return_owners = definitions.iter()
+        .filter(|(function, cfg, _, item, arm)|
+            ordinary_scalar_return_is_owned(function, cfg, aggregates.body(0, *item, *arm)))
+        .map(|(_, _, name, _, _)| (*name).to_owned()).collect();
     let names = ModuleNames {
         globals: GlobalNames(
             globals
@@ -1231,6 +1236,7 @@ fn emit_single_module_llvm<'a>(
         prepared_render,
         generic_input.requires_release_checked_access(),
         aggregates.initializer(source),
+        &ordinary_scalar_return_owners,
         &context,
         &builder,
         &functions,
@@ -1909,11 +1915,19 @@ fn emit_project_llvm<'a>(
         let first_position = *module_positions.entry(&module.source).or_insert(position);
         ordered_positions[ordinal] = first_position;
     }
+    let ordinary_scalar_return_owners = definitions.iter()
+        .map(|(ordinal, module, function, cfg, name, item, arm)| (ordinal, module, *function, cfg, name, item, arm))
+        .chain(project_specializations.iter().chain(&project_overloads)
+            .map(|(ordinal, module, function, cfg, name, item, arm)| (ordinal, module, function.as_ref(), cfg, name, item, arm)))
+        .filter(|(ordinal, _, function, cfg, _, item, arm)|
+            ordinary_scalar_return_is_owned(function, cfg, aggregates.body(**ordinal, **item, **arm)))
+        .map(|(_, _, _, _, name, _, _)| name.clone()).collect();
     let names = ProjectNames {
         scopes,
         positions: module_positions,
         require_release_checked_access: generic_input.requires_release_checked_access(),
         private_runtime_portable_symbols,
+        ordinary_scalar_return_owners,
         root_array_storage,
         root_array_accessors,
         checked_access: project_build.and_then(|build| build.prepared().checked_access()).map(|access| {
@@ -3242,60 +3256,71 @@ fn release_automatic_return_result_owners<'ctx, 'module>(
             )
             .map_err(builder_error)?
             .into_int_value();
-        let block = state
-            .builder
-            .get_insert_block()
-            .ok_or_else(|| "missing return-result release block".to_owned())?;
-        let function = block
-            .get_parent()
-            .ok_or_else(|| "missing return-result release function".to_owned())?;
-        let free = context.append_basic_block(function, "return_result_release.live");
-        let next = context.append_basic_block(function, "return_result_release.next");
-        let mut is_live = state
-            .builder
-            .build_int_compare(
-                IntPredicate::NE,
-                address,
-                address.get_type().const_zero(),
-                "return_result_release_live",
-            )
-            .map_err(builder_error)?;
-        if let Some(flag) = state.checked_owner_flags.get(&name) {
-            is_live = state
-                .builder
-                .build_and(is_live, *flag, "return_result_owned")
-                .map_err(builder_error)?;
-        }
-        state
-            .builder
-            .build_conditional_branch(is_live, free, next)
-            .map_err(builder_error)?;
-        state.builder.position_at_end(free);
-        let pointer = state
-            .builder
-            .build_int_to_ptr(
-                address,
-                context.ptr_type(AddressSpace::default()),
-                "return_result_release",
-            )
-            .map_err(builder_error)?;
-        declare_core_runtime(context, state.module);
-        let release = state
-            .module
-            .get_function(CORE_FREE_SYMBOL)
-            .ok_or_else(|| "core free runtime declaration is missing".to_owned())?;
-        state
-            .builder
-            .build_call(release, &[pointer.into()], "return_result_release")
-            .map_err(builder_error)?;
-        state
-            .builder
-            .build_unconditional_branch(next)
-            .map_err(builder_error)?;
-        state.builder.position_at_end(next);
+        let flag = state.checked_owner_flags.get(&name).copied();
+        release_automatic_return_address(context, state, address, flag)?;
         state.automatic_return_result_owners.remove(&name);
         state.checked_owner_flags.remove(&name);
     }
+    Ok(())
+}
+
+fn release_automatic_return_address<'ctx>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, '_>,
+    address: inkwell::values::IntValue<'ctx>,
+    owner_flag: Option<inkwell::values::IntValue<'ctx>>,
+) -> Result<(), String> {
+    let block = state
+        .builder
+        .get_insert_block()
+        .ok_or_else(|| "missing return-result release block".to_owned())?;
+    let function = block
+        .get_parent()
+        .ok_or_else(|| "missing return-result release function".to_owned())?;
+    let free = context.append_basic_block(function, "return_result_release.live");
+    let next = context.append_basic_block(function, "return_result_release.next");
+    let mut is_live = state
+        .builder
+        .build_int_compare(
+            IntPredicate::NE,
+            address,
+            address.get_type().const_zero(),
+            "return_result_release_live",
+        )
+        .map_err(builder_error)?;
+    if let Some(flag) = owner_flag {
+        is_live = state
+            .builder
+            .build_and(is_live, flag, "return_result_owned")
+            .map_err(builder_error)?;
+    }
+    state
+        .builder
+        .build_conditional_branch(is_live, free, next)
+        .map_err(builder_error)?;
+    state.builder.position_at_end(free);
+    let pointer = state
+        .builder
+        .build_int_to_ptr(
+            address,
+            context.ptr_type(AddressSpace::default()),
+            "return_result_release",
+        )
+        .map_err(builder_error)?;
+    declare_core_runtime(context, state.module);
+    let release = state
+        .module
+        .get_function(CORE_FREE_SYMBOL)
+        .ok_or_else(|| "core free runtime declaration is missing".to_owned())?;
+    state
+        .builder
+        .build_call(release, &[pointer.into()], "return_result_release")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_unconditional_branch(next)
+        .map_err(builder_error)?;
+    state.builder.position_at_end(next);
     Ok(())
 }
 
@@ -3383,6 +3408,21 @@ fn runtime_array_assignment_provenance(
             source_name: None,
         },
     })
+}
+
+fn ordinary_scalar_return_is_owned(
+    function: &ScalarFunction, cfg: &ScalarReferenceCfg, body: Option<&crate::scalar::ClosedBody>,
+) -> bool {
+    let ScalarType::Callable { outputs, .. } = &function.signature else { return false; };
+    let [output] = outputs.outputs.as_slice() else { return false; };
+    let ScalarType::CheckedReference { inner, .. } = &output.ty else { return false; };
+    if !memory::ordinary_scalar_storage(inner) || body.is_some_and(|body|
+        body.checked_backing_producer.is_some() || body.checked_backing_wrapper.is_some()
+            || body.projected_checked_return.is_some() || body.projected_tree.is_some())
+    { return false; }
+    cfg.points.iter().any(|point| matches!(point.kind, CfgPointKind::ReturnOutput { output: 0, checked: true, .. })
+        && point.possible_origins.as_ref().is_some_and(|origins| origins.iter().any(|origin|
+            matches!(cfg.facts.get(origin.0), Some(ReferenceOrigin::Fresh { .. })))))
 }
 
 fn insert_function_result_provenance(
@@ -3698,10 +3738,35 @@ fn emit_function<'ctx, 'module>(
     emit_return(context, &mut state, result, outputs)
 }
 
+fn emit_initializer_statement<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    item: &ScalarBlockItem,
+    owners: &BTreeSet<String>,
+    emit: impl FnOnce(&mut EmitState<'ctx, 'module>) -> Result<EmitValue<'ctx>, String>,
+) -> Result<(), String> {
+    let discarded_call = match item {
+        ScalarBlockItem::Expression(expression @ ScalarExpression::Call { .. }) => state
+            .prepared_call(expression)?.filter(|call| call.symbol().is_some_and(|symbol| owners.contains(symbol))),
+        _ => None,
+    };
+    let value = emit(state)?;
+    if let Some(call) = discarded_call {
+        let target = call.symbol().expect("registered direct checked result");
+        let flag = if state.dynamic_owner_outputs.get(target).is_some_and(|outputs| outputs.contains(&0)) {
+            Some(state.call_owner_flags.get(&0).copied()
+                .ok_or("discarded checked result lacks its ownership flag")?)
+        } else { None };
+        release_automatic_return_address(context, state, take_basic(value)?.into_int_value(), flag)?;
+    }
+    Ok(())
+}
+
 fn emit_main<'ctx, 'module>(
     prepared_render: bool,
     require_release_checked_access: bool,
     initializer_plan: Option<&'module crate::scalar::ClosedInitializer>,
+    ordinary_scalar_return_owners: &BTreeSet<String>,
     context: &'ctx Context,
     builder: &'ctx Builder<'ctx>,
     functions: &'ctx BTreeMap<String, FunctionValue<'ctx>>,
@@ -3817,7 +3882,8 @@ fn emit_main<'ctx, 'module>(
                 }
             }
             (ModuleInitializationStepKind::ExecutableItem, ScalarItem::Executable(item)) => {
-                emit_block_item(context, &mut state, item)?;
+                emit_initializer_statement(context, &mut state, item, ordinary_scalar_return_owners,
+                    |state| emit_block_item(context, state, item))?;
             }
             (ModuleInitializationStepKind::NamespaceDispatch { .. }, ScalarItem::Namespace(_)) => {}
             _ => panic!(
@@ -4358,7 +4424,8 @@ fn initialize_project_module<'ctx, 'module>(
                 }
             }
             (ModuleInitializationStepKind::ExecutableItem, ScalarItem::Executable(item)) => {
-                emit_project_block_item(context, state, item, module, modules)?;
+                emit_initializer_statement(context, state, item, &names.ordinary_scalar_return_owners,
+                    |state| emit_project_block_item(context, state, item, module, modules))?;
             }
             _ => panic!(
                 "module initialization step disagrees with item {} in {:?}",

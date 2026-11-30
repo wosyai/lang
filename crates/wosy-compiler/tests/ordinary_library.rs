@@ -64,6 +64,34 @@ fn namespace(binding: &str, target: &SourceIdentity) -> ScalarNamespaceBinding {
     }
 }
 
+#[test]
+fn module_initializer_discards_only_owning_checked_scalar_results() {
+    let root = source("checked_access_release", "src/main.w");
+    let text = include_str!("../../../tests/fixtures/build/checked_access_release/project/src/discard_scalar_result.w");
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_scalar_project(
+            vec![(declarations(&root, text), Vec::new())],
+            vec![root.clone()],
+            ScalarPreparationInputs { target_layout },
+        ).unwrap();
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        for module in [
+            wosy_compiler::emit_scalar_build_single_module_llvm(&build).unwrap(),
+            emit_scalar_build_project_llvm(&build).unwrap(),
+        ] {
+            let context = Context::create();
+            let text = module.to_text();
+            let ir = context.create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
+                text.as_bytes(), "discarded checked scalar results",
+            )).unwrap();
+            ir.verify().unwrap();
+            assert_eq!(direct_calls(&ir, "main").iter().filter(|name| *name == "__wosy_core_free").count(), 3);
+            assert_eq!(text.lines().filter(|line| line.contains(" = and i1 ") && line.contains("%return_result_owned")).count(), 2);
+        }
+    }
+}
+
 fn direct_calls(module: &Module<'_>, caller: &str) -> Vec<String> {
     module
         .get_function(caller)
