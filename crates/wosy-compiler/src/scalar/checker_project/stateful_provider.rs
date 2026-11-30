@@ -271,7 +271,7 @@ pub(super) struct SelectedRequirement {
 enum RangeBound { Formal(usize), Literal(OccurrenceOrdinal), Module(OccurrenceOrdinal), Machine }
 
 #[derive(Clone,Copy,PartialEq,Eq)]
-pub(super) struct RangeRank { begin:usize, finish:RangeBound, inclusive:bool }
+pub(super) struct RangeRank { begin:usize, finish:RangeBound, inclusive:bool, descending:bool }
 
 /// Every self-edge must advance the same immutable finite-width formal.
 /// An enclosing guard refines the distance when it is a suitable bound.
@@ -282,7 +282,7 @@ pub(super) fn advancing_range_plan(body:&FunctionCallSites,target:PreparedCallab
 
 pub(super) fn unary_strict_literal_rank_finish(body:&FunctionCallSites,target:PreparedCallable) -> Option<BigInt> {
     let range=structural_advancing_range(body,target)?;
-    if range.begin!=0 || range.inclusive {return None;}
+    if range.begin!=0 || range.inclusive || range.descending {return None;}
     match range.finish {
         RangeBound::Literal(site)=>body.structure.prepared_range_literals.get(&site).cloned(),
         RangeBound::Machine=>super::super::typecheck::integer_bounds(&body.boundary.parameters.first()?.ty)
@@ -306,20 +306,22 @@ pub(super) fn structural_advancing_range(body:&FunctionCallSites,target:Prepared
         let argument=|slot| match st.edges.get(&(OccurrenceParent::Expression(backedge),OccurrenceEdge::CallArgument(slot)))? {
             OccurrenceNode::Expression(at)=>Some(*at), _=>None,
         };
-        let (begin,old)= (0..ids.len()).find_map(|slot| {
+        let (begin,old,descending)= (0..ids.len()).find_map(|slot| {
             let arg=argument(slot)?;
-            let (left,BinaryOperator::Add|BinaryOperator::WrappingAdd,right)=st.prepared_range_binary.get(&arg)
-                .or_else(||st.prepared_machine_integer_binary.get(&arg))?
-                else {return None;};
-            let (old,step)=if formal(*left)==Some(slot) {(*left,*right)}
-                else if formal(*right)==Some(slot) {(*right,*left)}
-                else {return None;};
+            let (left,operator,right)=st.prepared_range_binary.get(&arg)
+                .or_else(||st.prepared_machine_integer_binary.get(&arg))?;
+            let (old,step,subtract)=match operator {
+                BinaryOperator::Add|BinaryOperator::WrappingAdd if formal(*left)==Some(slot)=>(*left,*right,false),
+                BinaryOperator::Add|BinaryOperator::WrappingAdd if formal(*right)==Some(slot)=>(*right,*left,false),
+                BinaryOperator::Subtract if formal(*left)==Some(slot)=>(*left,*right,true),
+                _=>return None,
+            };
             let ty=&body.boundary.parameters.get(slot)?.ty;
             let delta=st.prepared_range_literals.get(&step)?;
             (is_integer_type(ty)
-                && delta>&BigInt::ZERO
+                && delta!=&BigInt::ZERO
                 && [arg,old,step].into_iter().all(|site|st.checked_types.expressions.get(&site)==Some(ty)))
-                .then_some((slot,old))
+                .then_some((slot,old,(delta<&BigInt::ZERO)^subtract))
         })?;
         use crate::scalar::reference::NamedPlaceRootIdentity;
         let advancing_formal=ids.get(begin)?;
@@ -337,7 +339,13 @@ pub(super) fn structural_advancing_range(body:&FunctionCallSites,target:Prepared
                 condition=cut.left;
             }
             let (left,operation,right)=st.prepared_range_binary.get(&condition)?;
-            let inclusive=match (operation,taken) { (BinaryOperator::Less,true)|(BinaryOperator::GreaterEqual,false)=>false,(BinaryOperator::LessEqual,true)|(BinaryOperator::Greater,false)=>true,_=>return None };
+            let inclusive=match (descending,operation,taken) {
+                (false,BinaryOperator::Less,true)|(false,BinaryOperator::GreaterEqual,false)
+                    |(true,BinaryOperator::Greater,true)|(true,BinaryOperator::LessEqual,false)=>false,
+                (false,BinaryOperator::LessEqual,true)|(false,BinaryOperator::Greater,false)
+                    |(true,BinaryOperator::GreaterEqual,true)|(true,BinaryOperator::Less,false)=>true,
+                _=>return None,
+            };
             if formal(*left)!=formal(old) || st.checked_types.expressions.get(right)?!=&body.boundary.parameters.get(begin)?.ty { return None; }
             let finish=if let Some(slot)=formal(*right) {
                 (slot!=begin && formal(argument(slot)?)==Some(slot)).then_some(RangeBound::Formal(slot))?
@@ -359,7 +367,7 @@ pub(super) fn structural_advancing_range(body:&FunctionCallSites,target:Prepared
                         ConditionalRegion::Unit {condition,..} | ConditionalRegion::Value {condition,..}=>*condition,
                     };
                     if let Some((finish,inclusive))=bound(condition,edge==OccurrenceEdge::ThenBranch) {
-                        verified=Some(RangeRank {begin,finish,inclusive});
+                        verified=Some(RangeRank {begin,finish,inclusive,descending});
                         break;
                     }
                 }
@@ -369,10 +377,10 @@ pub(super) fn structural_advancing_range(body:&FunctionCallSites,target:Prepared
         // Other guards (for example a geometric point reaching a
         // floating-path endpoint) need not restate the machine bound.
         // Runtime transfer still checks exact non-wrapping advancement.
-        let machine=RangeRank {begin,finish:RangeBound::Machine,inclusive:false};
+        let machine=RangeRank {begin,finish:RangeBound::Machine,inclusive:false,descending};
         let verified=verified.unwrap_or(machine);
         if let Some(prior)=common {
-            if prior.begin!=begin { return None; }
+            if prior.begin!=begin || prior.descending!=descending { return None; }
             common=Some(if prior==verified {verified}else{machine});
         } else { common=Some(verified); }
     }
@@ -549,8 +557,9 @@ impl RangeRank {
         // The original typed operation supplied the successor. Global
         // well-foundedness is strict order in its finite type; no
         // signed host-width distance or clone is needed.
-        if next<=begin {return None;}
-        let inside=|bound:&BigInt| begin<bound || (self.inclusive && begin==bound);
+        let toward_bound=|from:&BigInt,to:&BigInt| if self.descending {to<from}else{to>from};
+        if !toward_bound(begin,next) {return None;}
+        let inside=|bound:&BigInt| toward_bound(begin,bound) || (self.inclusive && begin==bound);
         match self.finish {
             RangeBound::Machine=>Some(()),
             RangeBound::Formal(slot)=>{
@@ -1613,7 +1622,8 @@ pub(super) fn run<'a>(
                             let [ExactValue::Integer(ty,next)]=args.as_slice() else {return None;};
                             let ExactValue::Integer(old_ty,prior)=frame.slots.get(bindings.first()?)?
                                 else {return None;};
-                            if ty!=old_ty || next>=prior {return None;}
+                            let crossed=if rank.descending {next>prior}else{next<prior};
+                            if ty!=old_ty || !crossed {return None;}
                             super::range_envelopes::exact_wrapped_successor_exits(project,calls,child,site,ty,next)?;
                         }
                         None

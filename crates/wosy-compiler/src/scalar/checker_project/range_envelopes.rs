@@ -1603,9 +1603,11 @@ pub(super) fn ranked_scalar_failure_depths<'a>(
             let ConditionalRegion::Value{condition,then_block,else_block,..}=body.conditionals.get(&outer)? else {return None;};
             let CheckerPredicate::Integer(guard)=st.checker_branches.get(condition)? else {return None;};
             if &guard.binding!=formal || &guard.ty!=ty {return None;}
-            let (recur,exit,taken)=match guard.operator {
-                BinaryOperator::Less=>(*then_block,*else_block,true),
-                BinaryOperator::GreaterEqual=>(*else_block,*then_block,false),
+            let (recur,exit,taken,descending)=match guard.operator {
+                BinaryOperator::Less=>(*then_block,*else_block,true,false),
+                BinaryOperator::GreaterEqual=>(*else_block,*then_block,false,false),
+                BinaryOperator::Greater=>(*then_block,*else_block,true,true),
+                BinaryOperator::LessEqual=>(*else_block,*then_block,false,true),
                 _=>return None,
             };
             if frame.formal(frame.output(exit)?)!=Some(0) {return None;}
@@ -1620,17 +1622,21 @@ pub(super) fn ranked_scalar_failure_depths<'a>(
                 .or_else(||st.prepared_machine_integer_binary.get(&argument))?;
             // For +@ as for ordinary +, the independent whole-row
             // proof below requires that no accepted edge can wrap.
-            let (actual_formal,step_at)=if matches!(operator,BinaryOperator::Add|BinaryOperator::WrappingAdd) {
-                if frame.formal(*left)==Some(0) {(*left,*right)}
-                else if frame.formal(*right)==Some(0) {(*right,*left)}
-                else {return None;}
-            } else {return None;};
-            let step=st.prepared_range_literals.get(&step_at)?;
+            let (actual_formal,step_at,subtract)=match operator {
+                BinaryOperator::Add|BinaryOperator::WrappingAdd if frame.formal(*left)==Some(0)=>(*left,*right,false),
+                BinaryOperator::Add|BinaryOperator::WrappingAdd if frame.formal(*right)==Some(0)=>(*right,*left,false),
+                BinaryOperator::Subtract if frame.formal(*left)==Some(0)=>(*left,*right,true),
+                _=>return None,
+            };
+            let amount=st.prepared_range_literals.get(&step_at)?;
+            let delta=if subtract {-amount}else{amount.clone()};
             let zero=BigInt::from(0);
-            let (_,maximum)=super::super::typecheck::integer_bounds(ty)?;
-            if step<=&zero || finish-1u8+step>maximum
+            let (minimum,maximum)=super::super::typecheck::integer_bounds(ty)?;
+            if (if descending {delta>=zero || finish+1u8+&delta<minimum}
+                else {delta<=zero || finish-1u8+&delta>maximum})
                 || [argument,actual_formal,step_at].into_iter().any(|at|st.checked_types.expressions.get(&at)!=Some(ty))
             {return None;}
+            let step=if descending {-delta}else{delta};
             let directive=st.checker_directives.get(&requirement)?;
             if directive.operation!=CheckerOperation::Require || !directive.output.state_files.is_empty()
                 || !matches!(directive.output.code_value,CheckerCode::Literal(_)) || directive.output.has_module_values
@@ -1643,19 +1649,25 @@ pub(super) fn ranked_scalar_failure_depths<'a>(
                 _=>return None,
             };
             let [Some(entry)]=row.as_slice() else {return None;};
+            let guard_order=if descending {BinaryOperator::Greater}else{BinaryOperator::Less};
             let failed=passing.complement_in_type(ty)?
-                .keep_relation(IntegerRelation::from_operator(&BinaryOperator::Less)?,finish);
-            // An activation at depth d has the exact translated input
-            // [entry.low + d*step, entry.high + d*step]. Intersect with
-            // each disjoint failed interval using signed floor/ceil.
+                .keep_relation(IntegerRelation::from_operator(&guard_order)?,finish);
+            // Reflect decreasing ranks only in the abstract domain.
+            // In particular, reflecting signed MIN is not a target
+            // operation. Each depths interval stays exact and compact.
+            let (low,high,failed,observed)=if descending {
+                (-&entry.high,-&entry.low,failed.affine_unit(true,&zero,false),&entry.high>finish)
+            } else {
+                (entry.low.clone(),entry.high.clone(),failed,&entry.low<finish)
+            };
             let floor_div=|n:BigInt| {
-                let q=&n/step;
-                if n<zero && &n%step!=zero {q-1u8}else{q}
+                let q=&n/&step;
+                if n<zero && &n%&step!=zero {q-1u8}else{q}
             };
             let mut depths=IntegerSet::default();
             for (lo,hi) in failed.intervals() {
-                let first=(-floor_div(&entry.high-lo)).max(zero.clone());
-                let last=floor_div(hi-&entry.low);
+                let first=(-floor_div(&high-lo)).max(zero.clone());
+                let last=floor_div(hi-&low);
                 if let Some(range)=IntegerSet::closed_interval(first,last) {
                     depths=depths.join(range);
                 }
@@ -1663,7 +1675,7 @@ pub(super) fn ranked_scalar_failure_depths<'a>(
             let prefix=Rc::new(super::failure_search::IndependentRankedPrefix::new(
                 prefix,span(*condition)?,taken,site));
             return Some(RankedScalarFailureDepths {terminal:target,requirement,prefix,
-                depths,observed:&entry.low<finish,edges});
+                depths,observed,edges});
         }
         if !st.checker_directives.is_empty() || frame.formal(argument)!=Some(0) {return None;}
         if outer!=at {
