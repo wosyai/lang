@@ -1610,6 +1610,37 @@ fn is_array_len_operand(ty: &ScalarType) -> bool {
         if matches!(inner.as_ref(), ScalarType::Array { .. } | ScalarType::RuntimeArray { .. }))
 }
 
+fn qualified_array_len_operand(
+    expression: &ScalarExpression,
+    arguments: &[ScalarExpression],
+    scope: &BTreeMap<String, ScalarType>,
+    module: &ScalarModuleTyping<'_>,
+    modules: &[ScalarModuleTyping<'_>],
+    inference: &mut ScalarInferenceBuilder<'_>,
+) -> Option<ScalarType> {
+    let ScalarExpression::Call { type_arguments, .. } = expression else { return None; };
+    if !type_arguments.is_empty() { return None; }
+    let [address @ ScalarExpression::CheckedAddress { mutability: ScalarReferenceMutability::Shared,
+        place: place @ ScalarPlace::Field { base, field: ScalarFieldReference::Unresolved { name, .. }, .. },
+        .. }] = arguments else { return None; };
+    let ScalarPlace::Name { name: qualifier, .. } = base.as_ref() else { return None; };
+    if scope.contains_key(qualifier) { return None; }
+    let namespace = module.namespace_bindings.iter().find(|namespace| &namespace.binding == qualifier)?;
+    let owner = modules.iter().find(|candidate| candidate.source == &namespace.target)?;
+    let ty = owner.members.get(name)?;
+    if !matches!(ty, ScalarType::Array { .. } | ScalarType::RuntimeArray { .. }) {
+        return None;
+    }
+    inference.record_resolved_namespace_place(base, owner.source);
+    inference.record_place_type(place, ty);
+    let reference = ScalarType::CheckedReference {
+        mutability: ScalarReferenceMutability::Shared,
+        inner: Box::new(ty.clone()),
+    };
+    inference.record_expression_type(address, &reference, false);
+    Some(reference)
+}
+
 fn type_core_memory_in_module(
     expression: &ScalarExpression,
     operation: &str,
@@ -1804,12 +1835,17 @@ fn type_core_memory_in_module(
             (parameters, ScalarType::Unit)
         }
         "array_len" => {
-            let Some(address) = array_len_address(expression, arguments, scope) else {
+            let actual = if let Some(actual) = qualified_array_len_operand(
+                expression, arguments, scope, module, modules, inference,
+            ) {
+                actual
+            } else if let Some(address) = array_len_address(expression, arguments, scope) {
+                expression_type_in_module(address, scope, visible_names, folded_names, module, modules, diagnostics, unsafe_context, overloads, inference)
+            } else {
                 diagnostics.push(module_diagnostic(module, "B0003",
                     "core.array_len requires the shared address of a named array place", span));
                 return ScalarType::Error;
             };
-            let actual = expression_type_in_module(address, scope, visible_names, folded_names, module, modules, diagnostics, unsafe_context, overloads, inference);
             if !is_array_len_operand(&actual) {
                 if !is_error_type(&actual) {
                     diagnostics.push(module_diagnostic(module, "B0003",

@@ -905,17 +905,20 @@ pub(super) fn emit_array_len<'ctx>(
     } else {
         state.initializer_nodes.and_then(|nodes| nodes.module_address_declaration(argument))
     };
-    let module_storage = if declaration.is_none() {
-        None
-    } else {
+    let module_storage = declaration.and_then(|declaration| {
         match place {
             crate::ScalarPlace::Name { name, .. } => state.globals.get(name)
                 .filter(|(global, _)| state.storage.get(name)
                     .is_none_or(|(slot, _)| *slot == global.as_pointer_value()))
                 .map(|storage| (state.globals, storage)),
+            crate::ScalarPlace::Field { field: ScalarFieldReference::Unresolved { name, .. }, .. } => {
+                let project = state.project_names?;
+                let module = project.scopes.get(*project.positions.get(&declaration.source)?)?;
+                module.globals.get(name).map(|storage| (&module.globals, storage))
+            }
             _ => None,
         }
-    };
+    });
     if let Some((globals, (backing, ty))) = module_storage {
         match ty {
             ScalarType::Array { length, .. } =>
