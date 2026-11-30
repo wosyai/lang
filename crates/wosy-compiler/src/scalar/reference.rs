@@ -16651,6 +16651,47 @@ pub(super) struct ProjectCallSiteResults {
     modules: Vec<Result<ModuleCallSites, ReferenceAnalysisError>>,
 }
 
+struct ModuleArrayMove {
+    source: (OccurrenceOrdinal, ByteSpan),
+    destination: (OccurrenceOrdinal, ByteSpan),
+}
+
+fn module_array_assignment(
+    initializer: &ModuleInitializationTopology,
+    group: &AssignmentGroup,
+) -> Option<Vec<ModuleArrayMove>> {
+    let mut sources = HashSet::new();
+    let mut destinations = HashSet::new();
+    let mut moves = Vec::new();
+    if group.projected_outputs().len() != 0 { return None; }
+    let evaluations = group.rhs_evaluations();
+    let slots = group.destinations();
+    if evaluations.len() != slots.len() { return None; }
+    for (value, slot) in evaluations.zip(slots) {
+        let AssignmentReplacement::Resolved(ty @ ScalarType::RuntimeArray { .. }) = &slot.replacement else {
+            continue;
+        };
+        let expression = value.expression;
+        if !initializer.structure.checked_types.expressions.get(&expression)
+            .is_some_and(|source| aggregate::same_runtime_array_type(source, ty))
+        {
+            return None;
+        }
+        let InitializationName::Storage(InitializationStorage::Module(source)) =
+            *initializer.identities.names.get(&expression)? else { return None; };
+        let InitializationDestination::Existing(InitializationStorage::Module(destination)) =
+            *initializer.identities.destinations.get(&slot.destination)? else { return None; };
+        if !sources.insert(source) || !destinations.insert(destination) {
+            return None;
+        }
+        moves.push(ModuleArrayMove {
+            source: (expression, source),
+            destination: (slot.destination, destination),
+        });
+    }
+    Some(moves)
+}
+
 #[cfg(test)]
 impl ProjectCallSiteResults {
     pub(super) fn module(&self, ordinal: usize) -> &ModuleCallSites {
@@ -16662,7 +16703,9 @@ impl ProjectCallSiteResults {
     pub(super) fn module_extent_declarations(&self, project: &super::ScalarProject) -> HashSet<SourceSpan> {
         let mut observed = HashSet::new();
         let mut exposed = HashSet::new();
-        let mut record = |structure: &OccurrenceStructure, calls: Vec<OccurrenceOrdinal>| {
+        let mut connected: HashMap<SourceSpan, Vec<SourceSpan>> = HashMap::new();
+        let mut record = |structure: &OccurrenceStructure, calls: Vec<OccurrenceOrdinal>,
+            moves: &HashSet<OccurrenceOrdinal>| {
             let extent_places: HashSet<_> = calls.into_iter()
                 .filter_map(|call| structure.direct_extent_place(call)).collect();
             let indexed_bases: HashSet<_> = structure.edges.iter().filter_map(|(&(parent, edge), node)| {
@@ -16677,18 +16720,30 @@ impl ProjectCallSiteResults {
                         && indexed_bases.contains(&place);
                     if indexed || (role == ModuleStorageRole::Address && extent_places.contains(&place)) {
                         observed.insert(declaration.clone());
-                    } else if role != ModuleStorageRole::Project {
+                    } else if role != ModuleStorageRole::Project && !moves.contains(&place) {
                         exposed.insert(declaration.clone());
                     }
                 }
             }
         };
-        for module in &self.modules {
+        for (source, module) in project.modules.iter().map(|module| &module.source).zip(&self.modules) {
             let Ok(module) = module else { return HashSet::new(); };
             if let ModuleInitializationDetail::Occurrences(initializer) = &module.initialization.detail {
+                let mut move_uses = HashSet::new();
+                for (&(block, _), group) in &initializer.assignments {
+                    if block != initializer.structure.root { continue; }
+                    let Some(moves) = module_array_assignment(initializer, group) else { continue; };
+                    for ModuleArrayMove { source: (source_use, source_binding), destination: (destination_use, destination_binding) } in moves {
+                        move_uses.extend([source_use, destination_use]);
+                        let from = SourceSpan::new(source.clone(), source_binding);
+                        let to = SourceSpan::new(source.clone(), destination_binding);
+                        connected.entry(from.clone()).or_default().push(to.clone());
+                        connected.entry(to).or_default().push(from);
+                    }
+                }
                 record(&initializer.structure, initializer.call_targets.iter().filter_map(|(&call, target)|
                     matches!(target, ModuleInitializationCallTarget::Core(CoreOperationId::ArrayLen)).then_some(call)
-                ).collect());
+                ).collect(), &move_uses);
             }
             let mut bodies: Vec<_> = module.functions.values().collect();
             while let Some(body) = bodies.pop() {
@@ -16696,18 +16751,34 @@ impl ProjectCallSiteResults {
                 record(&body.structure, body.call_occurrences.iter().filter_map(|call|
                     matches!(body.sites[call.site].target, ResolvedCallTarget::Core(CoreOperationId::ArrayLen))
                         .then_some(call.ordinal)
-                ).collect());
+                ).collect(), &HashSet::new());
             }
         }
-        project.modules.iter().flat_map(|module| module.items.iter().filter_map(|item| {
+        let allocations: HashSet<_> = project.modules.iter().flat_map(|module| module.items.iter().filter_map(|item| {
             let ScalarItem::Binding(binding) = item else { return None; };
             let [receiver] = binding.receivers.as_slice() else { return None; };
             if !binding.is_allocation || receiver.allocation_length.is_none()
                 || !matches!(&receiver.ty, ScalarType::RuntimeArray { .. })
             { return None; }
-            let identity = SourceSpan::new(module.source.clone(), receiver.name_span);
-            (observed.contains(&identity) && !exposed.contains(&identity)).then_some(identity)
-        })).collect()
+            Some(SourceSpan::new(module.source.clone(), receiver.name_span))
+        })).collect();
+        let mut visited = HashSet::new();
+        let mut paired = HashSet::new();
+        for root in observed {
+            if !visited.insert(root.clone()) { continue; }
+            let mut component = vec![root];
+            let mut position = 0;
+            while position < component.len() {
+                if let Some(neighbors) = connected.get(&component[position]) {
+                    component.extend(neighbors.iter().filter(|decl| visited.insert((*decl).clone())).cloned());
+                }
+                position += 1;
+            }
+            if component.iter().all(|decl| allocations.contains(decl) && !exposed.contains(decl)) {
+                paired.extend(component);
+            }
+        }
+        paired
     }
 
     pub(super) fn has_closed_shared_scalar_reader(&self, module: usize, declaration: ByteSpan) -> bool {

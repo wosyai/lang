@@ -98,7 +98,11 @@ impl<'ctx, 'module> GlobalNames<'ctx, 'module> {
     }
 
     fn runtime_extent(&self, backing: GlobalValue<'ctx>) -> Option<GlobalValue<'ctx>> {
-        self.1.get(&backing.as_pointer_value()).copied()
+        self.runtime_extent_for_slot(backing.as_pointer_value())
+    }
+
+    fn runtime_extent_for_slot(&self, slot: PointerValue<'ctx>) -> Option<GlobalValue<'ctx>> {
+        self.1.get(&slot).copied()
     }
 }
 
@@ -5178,6 +5182,7 @@ struct RuntimeArrayAssignment<'ctx> {
     same_array_rebind: bool,
     literal_array_call: Option<usize>,
     fresh_array_slots: Option<(PointerValue<'ctx>, PointerValue<'ctx>, inkwell::values::IntValue<'ctx>)>,
+    module_extent_install: Option<(PointerValue<'ctx>, inkwell::values::IntValue<'ctx>)>,
 }
 
 fn stage_runtime_array_assignments<'ctx>(
@@ -5250,6 +5255,7 @@ fn stage_runtime_array_assignments<'ctx>(
                 owns: false, previous: None, same_array_rebind: false,
                 literal_array_call: Some(call),
                 fresh_array_slots: None,
+                module_extent_install: None,
             }));
             continue;
         }
@@ -5273,6 +5279,7 @@ fn stage_runtime_array_assignments<'ctx>(
                 same_array_rebind: true,
                 literal_array_call: None,
                 fresh_array_slots: None,
+                module_extent_install: None,
             }));
             continue;
         }
@@ -5310,7 +5317,7 @@ fn stage_runtime_array_assignments<'ctx>(
             };
             staged.push(Some(RuntimeArrayAssignment {
                 owns: !proof.forward, previous, same_array_rebind: false,
-                literal_array_call: None, fresh_array_slots,
+                literal_array_call: None, fresh_array_slots, module_extent_install: None,
             }));
             continue;
         }
@@ -5321,17 +5328,43 @@ fn stage_runtime_array_assignments<'ctx>(
         } else {
             ownership::capture_runtime_array_release(context, state, name)?
         };
+        let destination_extent = match destination {
+            AssignmentDestination::Existing(slot) => state.globals.runtime_extent_for_slot(*slot),
+            _ => None,
+        };
+        let source_extent = value.runtime_array_source
+            .and_then(|slot| state.globals.runtime_extent_for_slot(slot));
+        let module_extent_install = match (source_extent, destination_extent) {
+            (Some(source), Some(destination)) if owns[position] => {
+                let count = state.builder.build_load(context.i64_type(), source.as_pointer_value(),
+                    "module_array_move_extent").map_err(builder_error)?.into_int_value();
+                Some((destination.as_pointer_value(), count))
+            }
+            (None, None) => None,
+            _ => return Err("module array assignment requires an available owning backing and its exact extent".into()),
+        };
         staged.push(Some(RuntimeArrayAssignment {
             owns: owns[position],
             previous,
             same_array_rebind: false,
             literal_array_call: None,
             fresh_array_slots: None,
+            module_extent_install,
         }));
     }
     for (name, slot) in sources {
         if state.storage.get(name).map(|(storage, _)| *storage) == Some(slot) {
             state.runtime_array_owners.insert(name.clone(), false);
+            if let Some(count) = state.globals.runtime_extent_for_slot(slot) {
+                if !destinations.iter().any(|destination|
+                    matches!(destination, AssignmentDestination::Existing(target) if *target == slot))
+                {
+                    state.builder.build_store(slot, context.ptr_type(AddressSpace::default()).const_null())
+                        .map_err(builder_error)?;
+                    state.builder.build_store(count.as_pointer_value(), context.i64_type().const_zero())
+                        .map_err(builder_error)?;
+                }
+            }
         }
     }
     Ok(staged)
@@ -6031,6 +6064,9 @@ fn transition_runtime_array_assignment<'ctx, 'module>(
     if let Some((length_slot, live_slot, length)) = staged.fresh_array_slots {
         state.builder.build_store(length_slot, length).map_err(builder_error)?;
         state.builder.build_store(live_slot, context.bool_type().const_int(1, false)).map_err(builder_error)?;
+    }
+    if let Some((destination, count)) = staged.module_extent_install {
+        state.builder.build_store(destination, count).map_err(builder_error)?;
     }
     state.runtime_array_owners.insert(name.clone(), staged.owns);
     state.runtime_array_allocations.insert(name.clone(), false);
