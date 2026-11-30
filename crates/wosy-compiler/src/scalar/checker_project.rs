@@ -3255,11 +3255,18 @@ fn selected_startup_scalar<'a>(
 // A stored scalar and a reached condition consume the same exact call
 // result and ordered receipts. Only the caller decides what to do with it.
 #[cfg(feature = "internal-checker")]
+struct RankedConcreteSourceGraph {
+    bodies:HashSet<PreparedCallable>,
+    callbacks:Vec<(PreparedCallable,PreparedCallbackRoute)>,
+}
+
+#[cfg(feature = "internal-checker")]
 fn concrete_ranked_scalar_graph(project:&ScalarProject,calls:&ProjectCallSiteResults,
-    target:PreparedCallable) -> Option<HashSet<PreparedCallable>> {
+    target:PreparedCallable) -> Option<RankedConcreteSourceGraph> {
     let mut pending=vec![target];
     let mut checked=HashSet::new();
     let mut has_ranked_requirement=false;
+    let mut callbacks=Vec::new();
     while let Some(current)=pending.pop() {
         if !checked.insert(current) {continue;}
         let body=calls.function_body(current.0,current.1,None)?;
@@ -3278,6 +3285,7 @@ fn concrete_ranked_scalar_graph(project:&ScalarProject,calls:&ProjectCallSiteRes
                 // The relay chain is already checked to forward exactly
                 // the selected value without other reachable operations.
                 pending.push(route.callback);
+                callbacks.push((current,route));
                 continue;
             }
             let signature=body.checked_call_signatures.get(&site)?;
@@ -3286,7 +3294,7 @@ fn concrete_ranked_scalar_graph(project:&ScalarProject,calls:&ProjectCallSiteRes
         }
     }
     if !has_ranked_requirement {return None;}
-    Some(checked)
+    Some(RankedConcreteSourceGraph {bodies:checked,callbacks})
 }
 
 #[cfg(feature = "internal-checker")]
@@ -13564,20 +13572,44 @@ fn plan_closed_authored_roots(
             // reach the same helper. Validate all source origins together,
             // but keep their actual runtimes and receipts separate.
             let mut candidates=HashSet::new();
+            let mut routes=Vec::new();
             eligible_launches.retain(|&launch,_| {
                 let Some(graph)=concrete_ranked_scalar_graph(project,calls,launch) else {return false;};
-                candidates.extend(graph);
+                candidates.extend(graph.bodies);
+                routes.extend(graph.callbacks);
                 true
             });
-            if let Some(census)=source_call_census::SourceCallCensus::build(project,calls,candidates.iter().copied())
+            let mut invoked=HashSet::new();
+            let mut callback_origins=HashMap::<PreparedCallable,HashSet<(PreparedCallable,OccurrenceOrdinal)>>::new();
+            let mut adjacent=HashMap::<PreparedCallable,Vec<PreparedCallable>>::new();
+            for (caller,route) in routes {
+                let final_relay=*route.relays.last().ok_or(ProjectCheck::MissingRootOccurrences)?;
+                let final_body=calls.function_body(final_relay.0,final_relay.1,None)
+                    .ok_or(ProjectCheck::MissingRootOccurrences)?;
+                let Some(super::reference::PreparedCallbackRelay::Invoke(site))=final_body.checker_callback_relay
+                    else {return Err(ProjectCheck::Unsupported);};
+                invoked.insert((final_relay,site));
+                callback_origins.entry(route.callback).or_default().insert((caller,route.formal_site));
+                candidates.extend(route.relays);
+                adjacent.entry(caller).or_default().push(route.callback);
+                adjacent.entry(route.callback).or_default().push(caller);
+            }
+            if let Some(census)=source_call_census::SourceCallCensus::build_ranked_relays(project,calls,
+                candidates.iter().copied(),&invoked)
                 .filter(|census|census.foreign_or_indirect==0)
             {
                 use source_call_census::{SourceOwner,SourceUseKind};
-                let mut adjacent=HashMap::<PreparedCallable,Vec<PreparedCallable>>::new();
                 let mut rejected=HashSet::new();
                 for &target in &candidates {
                     let Some(uses)=census.uses.get(&target) else {rejected.insert(target);continue;};
-                    if owner.may_enter_independently(target) || uses.sites.is_empty() || !uses.escapes.is_empty() {
+                    let sources=callback_origins.get(&target);
+                    let unaccounted_value=uses.escapes.iter().any(|usage| match &usage.owner {
+                        SourceOwner::Function {declaration,arms} if arms.is_empty() =>
+                            sources.is_none_or(|allowed|!allowed.contains(&(*declaration,usage.site))),
+                        _=>true,
+                    });
+                    if owner.may_enter_independently(target) || (uses.sites.is_empty() && sources.is_none())
+                        || unaccounted_value {
                         rejected.insert(target);
                     }
                     for usage in &uses.sites {

@@ -73,7 +73,15 @@ impl SourceCallCensus {
         calls: &ProjectCallSiteResults,
         selected: impl IntoIterator<Item = PreparedCallable>,
     ) -> Option<Self> {
-        Self::build_mode(project, calls, selected, None)
+        Self::build_mode(project, calls, selected, None, None)
+    }
+
+    pub(super) fn build_ranked_relays(
+        project:&ScalarProject, calls:&ProjectCallSiteResults,
+        selected:impl IntoIterator<Item=PreparedCallable>,
+        invocations:&HashSet<(PreparedCallable,OccurrenceOrdinal)>,
+    ) -> Option<Self> {
+        Self::build_mode(project,calls,selected,None,Some(invocations))
     }
 
     pub(super) fn build_ingress(
@@ -81,7 +89,7 @@ impl SourceCallCensus {
         selected: impl IntoIterator<Item = PreparedCallable>,
         leading: HashMap<PreparedCallable, OccurrenceOrdinal>,
     ) -> Option<(CompactSourceIngress, usize)> {
-        let out = Self::build_mode(project, calls, selected, Some(leading))?;
+        let out = Self::build_mode(project, calls, selected, Some(leading), None)?;
         Some((out.compact?, out.foreign_or_indirect))
     }
 
@@ -125,6 +133,7 @@ impl SourceCallCensus {
         project: &ScalarProject, calls: &ProjectCallSiteResults,
         selected: impl IntoIterator<Item = PreparedCallable>,
         leading: Option<HashMap<PreparedCallable, OccurrenceOrdinal>>,
+        invocations: Option<&HashSet<(PreparedCallable,OccurrenceOrdinal)>>,
     ) -> Option<Self> {
         let mut index = HashMap::new();
         let mut uses = HashMap::new();
@@ -185,7 +194,7 @@ impl SourceCallCensus {
             for (item, declaration) in source.items.iter().enumerate() {
                 if !matches!(declaration, ScalarItem::Function(_)) { continue; }
                 let body = calls.function_body(module, item, None)?;
-                out.scan_function(&index, (module, item), body)?;
+                out.scan_function(&index, (module, item), body, invocations)?;
             }
         }
         Some(out)
@@ -201,7 +210,7 @@ impl SourceCallCensus {
         let ScalarItem::Function(function) = owner.items.get(callee.1)? else { return None; };
         let index = HashMap::from([((&owner.source,function.name_span),callee)]);
         let mut census = Self { uses:HashMap::from([(callee,SourceUses::default())]), foreign_or_indirect:0, compact:None };
-        census.scan_function(&index,caller,&body)?;
+        census.scan_function(&index,caller,&body,None)?;
         Some(census.uses.remove(&callee)?.sites)
     }
 
@@ -279,6 +288,7 @@ impl SourceCallCensus {
         index: &HashMap<(&SourceIdentity, ByteSpan), PreparedCallable>,
         declaration: PreparedCallable,
         root: &FunctionCallSites,
+        invocations: Option<&HashSet<(PreparedCallable,OccurrenceOrdinal)>>,
     ) -> Option<()> {
         let mut todo = vec![(root, Vec::new())];
         while let Some((body, arms)) = todo.pop() {
@@ -296,6 +306,16 @@ impl SourceCallCensus {
                 // A prepared occurrence can refer to a shared resolution,
                 // without making the occurrences themselves interchangeable.
                 associated[occurrence.site] = true;
+                if matches!(call.target,ResolvedCallTarget::LocalCallable(_))
+                    && std::ptr::eq(root,body)
+                    && matches!(body.checker_callback_relay,
+                        Some(super::super::reference::PreparedCallbackRelay::Invoke(site)) if site==ordinal)
+                    && invocations.is_some_and(|sites|sites.contains(&(declaration,ordinal)))
+                {
+                    // Only this exact relay-formal invocation is accounted
+                    // by the caller's authenticated callback operand.
+                    continue;
+                }
                 if let Some((target, kind)) = self.select_target(index, &call.target)? {
                     let span = body.occurrences.get(ordinal.0)?.span;
                     self.record(target, &owner, kind, Some(ordinal), span, body.checked_call_signatures.get(&ordinal))?;

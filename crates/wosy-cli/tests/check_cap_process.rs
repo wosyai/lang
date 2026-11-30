@@ -839,6 +839,17 @@ fn check_ranked_actual_callback_keeps_typed_argument_and_selected_declaration() 
         // its declaration was not consumed at this initializer occurrence.
         let valid=source.replace("value<11","value<12");
         fixture.package("",layout,"dev","",&valid);
+        assert_terminal(&fixture.run(&["--declared-package","--all-errors"]),74,b"",b"sibling");
+        let complete=valid.replace("relay(checked,10)","relay(sibling,9);relay(checked,10)");
+        fixture.package("",layout,"dev","",&complete);
+        assert_terminal(&fixture.run(&["--declared-package"]),0,b"",b"");
+        assert_terminal(&fixture.run(&["--declared-package","--all-errors"]),0,b"",b"");
+
+        // An unconsumed value escape cannot borrow the initialized callback
+        // input from the otherwise identical successful invocation.
+        let escaped=complete.replace("i32 observed=sample();",
+            "unit(i32) alias=checked; i32 observed=sample(); alias(-1);");
+        fixture.package("",layout,"dev","",&escaped);
         assert!(!fixture.run(&["--declared-package","--all-errors"]).status.success());
     }
 }
