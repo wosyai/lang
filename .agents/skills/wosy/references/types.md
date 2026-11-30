@@ -90,6 +90,11 @@ terminates through `core.system_panic()`. The compiler checks the full `u64`
 index against the array's actual length before computing its address. No
 explicit helper import is needed. This does not apply to raw pointer operations.
 
+`core.array_len(&array)` returns the actual element count as `u64`. A fixed
+array declared in a function or in the current module has its declared count.
+For a checked array view, use `core.array_len(&(*view))`. The view is checked
+for null before the count is observed, even when the fixed count is known.
+
 ### Foreign buffers
 
 `extern` signatures reject array values and checked references. Use `*?u8` for

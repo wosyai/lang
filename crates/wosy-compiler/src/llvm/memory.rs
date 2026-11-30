@@ -879,6 +879,9 @@ pub(super) fn emit_array_len<'ctx>(
         return Ok(EmitValue::Basic(context.i64_type().const_int(length, false).into()));
     }
     let Some((storage, ty)) = state.storage.get(name) else {
+        if let Some((_, ScalarType::Array { length, .. })) = state.globals.get(name) {
+            return Ok(EmitValue::Basic(context.i64_type().const_int(*length, false).into()));
+        }
         return Err("core.array_len has no prepared local array".into());
     };
     let length = match ty {
