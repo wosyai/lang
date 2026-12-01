@@ -686,6 +686,9 @@ impl<'a> ScalarBuildValidation<'a> {
         Ok(result)
     }
 
+    pub(crate) fn module_tree_aliases(&self) -> &HashMap<SourceSpan, Vec<SourceSpan>> {
+        &self.private_runtime_reads.module_tree_aliases
+    }
     pub fn prepared(&self) -> &'a PreparedScalarProject {
         self.prepared
     }

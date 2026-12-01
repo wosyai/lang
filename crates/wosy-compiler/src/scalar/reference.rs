@@ -16734,6 +16734,25 @@ struct ModuleArrayAliasCandidate {
     writes: HashSet<OccurrenceOrdinal>,
 }
 
+fn module_callable_initializer_escapes<'a>(
+    initializer: &'a ModuleInitializationTopology,
+    source: &'a SourceIdentity,
+    aliases: &'a HashMap<SourceSpan, ModuleArrayAliasCandidate>,
+) -> impl Iterator<Item = &'a SourceSpan> + 'a {
+    initializer.callable_escapes.iter().filter(move |declaration| {
+        let allowed: HashSet<_> = aliases.values().flat_map(|alias| &alias.sources)
+            .filter_map(|(target, span)| {
+                (target == *declaration && &target.source == source).then_some(*span)
+            }).collect();
+        allowed.is_empty()
+            || initializer.identities.names.iter().any(|(point, identity)|
+                *identity == InitializationName::Storage(InitializationStorage::Module(declaration.range))
+                    && !allowed.contains(&initializer.occurrences[point.0].span))
+            || initializer.identities.members.values().any(|member| matches!(member,
+                InitializationMember::Module { declaration: imported, .. } if imported == *declaration))
+    })
+}
+
 fn module_extent_return_calls(root: &ScalarExpression) -> Option<Vec<&ScalarExpression>> {
     let mut pending = vec![root];
     let mut calls = Vec::new();
@@ -17264,16 +17283,7 @@ impl ProjectCallSiteResults {
                 escaped.extend(initializer.structure.module_callable_writes.iter().filter_map(|(declaration, writes)|
                     (&declaration.source != source || aliases.get(declaration).is_none_or(|alias|
                         writes.iter().any(|point| !alias.writes.contains(point)))).then_some(declaration.clone())));
-                escaped.extend(initializer.callable_escapes.iter().filter(|declaration| {
-                    let allowed: HashSet<_> = aliases.values().flat_map(|alias| &alias.sources).filter_map(|(target, span)|
-                        (target == *declaration && &target.source == source).then_some(*span)).collect();
-                    allowed.is_empty()
-                        || initializer.identities.names.iter().any(|(point, identity)|
-                            *identity == InitializationName::Storage(InitializationStorage::Module(declaration.range))
-                                && !allowed.contains(&initializer.occurrences[point.0].span))
-                        || initializer.identities.members.values().any(|member| matches!(member,
-                            InitializationMember::Module { declaration: imported, .. } if imported == *declaration))
-                }).cloned());
+                escaped.extend(module_callable_initializer_escapes(initializer, source, &aliases).cloned());
                 let mut move_uses = module_array_rebind_uses(initializer, source);
                 lifecycle_owners.extend(initializer.structure.module_array_uses.iter()
                     .filter(|(_, uses)| uses.iter().any(|(point, _)| move_uses.contains(point)))

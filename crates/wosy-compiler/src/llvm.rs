@@ -1564,6 +1564,9 @@ fn emit_project_llvm<'a>(
     let mut call_targets = BTreeMap::new();
     let mut initializer_symbols = InitializerSymbols::default();
     initializer_symbols.module_scalar_aliases = generic_input.module_scalar_aliases();
+    if let Some(build) = project_build {
+        initializer_symbols.module_scalar_aliases.extend(build.module_tree_aliases().clone());
+    }
     let root_array_uses = project_build.map(|build| build.prepared().root_array_uses());
     let root_source = project.initialization_order.first();
     let mut root_array_storage = HashMap::new();

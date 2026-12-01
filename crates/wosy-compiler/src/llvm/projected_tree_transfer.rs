@@ -150,7 +150,38 @@ pub(super) fn emit_call<'ctx, 'module>(
 ) -> Result<EmitValue<'ctx>, String> {
     let input = super::projected_owner::expected_tree_input(state, occurrence)?;
     enum Target<'ctx> { Direct(FunctionValue<'ctx>), Inline(PointerValue<'ctx>) }
-    let (callee, parameters) = if let Some((pointer, parameters, outputs)) =
+    let module_alias = if let (Some((module, _)), Some(nodes), ScalarExpression::Call { receiver: None, name, .. }) =
+        (project, state.body_call_nodes, expression)
+    {
+        match nodes.target(expression)? {
+            ResolvedCallTarget::ModuleCallable { source, declaration_span, concrete: crate::scalar::ConcreteCallSelection::Declaration }
+                if source == &module.source => {
+                let alias = wosy_syntax::SourceSpan::new(source.clone(), *declaration_span);
+                state.module_scalar_alias_targets(&alias).map(|targets| (name, targets))
+            }
+            _ => None,
+        }
+    } else { None };
+    let (callee, parameters) = if let Some((name, targets)) = module_alias {
+        let (storage, ScalarType::Callable { parameters, outputs }) =
+            state.globals.get(name).ok_or("missing indexed tree module callable storage")?
+        else { return Err("indexed tree module alias lost its checked signature".into()); };
+        if !matches!(outputs.outputs.as_slice(), [output] if matches!(&output.ty,
+            ScalarType::RuntimeArray { element, .. } if element.as_ref() == &input.shape.root_element))
+        { return Err("indexed tree module alias changed its checked result".into()); }
+        let abi = inline_tree_abi(context, state.target_layout, parameters)?;
+        for declaration in targets {
+            let symbol = state.module_array_constructor_symbol(declaration)?;
+            if state.functions.get(symbol).is_none_or(|function| function.get_type() != abi)
+                || !state.dynamic_owner_outputs.get(symbol).is_some_and(|flags| flags.is_empty())
+            { return Err("indexed tree module target changed its closed ABI".into()); }
+        }
+        let pointer = state.builder.build_load(context.ptr_type(AddressSpace::default()),
+            storage.as_pointer_value(), "module_tree_target").map_err(builder_error)?.into_pointer_value();
+        let absent = state.builder.build_is_null(pointer, "module_tree_target_uninitialized").map_err(builder_error)?;
+        super::emit_checked_place_guard(context, state, absent, "module_tree_call_panic", "module_tree_call_continue")?;
+        (Target::Inline(pointer), parameters.clone())
+    } else if let Some((pointer, parameters, outputs)) =
         super::local_callable::tree_target(context, state, expression)?
     {
         if !matches!(outputs.outputs.as_slice(), [output] if matches!(&output.ty,
