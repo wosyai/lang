@@ -14396,7 +14396,8 @@ impl ProjectReferenceResults {
                                 for (&call, upstream) in forward_source.get(&member)? {
                                     let actual = producers.get(upstream)?.result_tree_shape()?;
                                     let mapping = crate::scalar::control::projected_tree::IndexedTreeForwardAbi::between(
-                                        actual, alias_projections.get(upstream), alias_projections.get(&member),
+                                        actual, alias_projections.get(upstream),
+                                        forward.branch_projections.get(&call), alias_projections.get(&member),
                                     )?;
                                     if let Some(mapping) = mapping { forward.remaps.insert(call, mapping); }
                                 }

@@ -1172,15 +1172,21 @@ impl<'a> ProjectedExtents<'a> {
         if upstreams.len() != points.len() || upstreams.keys().any(|occurrence|
             self.cfg.primary_call_point(OccurrenceOrdinal(*occurrence)).is_none_or(|call| !points.contains(&call)))
         { return None; }
-        let mut common = None;
-        for (&occurrence, &upstream) in upstreams {
+        let alternatives = upstreams.iter().map(|(&occurrence, &upstream)| {
             if target_element != &upstream.root_element { return None; }
-            let shape = self.indexed_tree_forward_shape(OccurrenceOrdinal(occurrence), upstream)?;
-            if common.as_ref().is_some_and(|other| other != &shape) { return None; }
-            common = Some(shape);
-        }
+            Some((occurrence, self.indexed_tree_forward_shape(OccurrenceOrdinal(occurrence), upstream)?))
+        }).collect::<Option<Vec<_>>>()?;
+        let (_, first) = alternatives.first()?;
+        let (shape, branch_projections) = if alternatives.iter().all(|(_, shape)| shape == first) {
+            (first.clone(), BTreeMap::new())
+        } else {
+            super::projected_tree::unify_receipt_alternatives(
+                alternatives.iter().map(|(call, shape)| (*call, shape)),
+            )?
+        };
         Some(ClosedProjectedOwner { forwarded_tree: Some(super::projected_tree::IndexedTreeForward {
-            result: result.0, calls: upstreams.keys().copied().collect(), bindings, shape: common?, remaps: BTreeMap::new(),
+            result: result.0, calls: upstreams.keys().copied().collect(), bindings,
+            shape, branch_projections, remaps: BTreeMap::new(),
         }), ..Default::default() })
     }
 

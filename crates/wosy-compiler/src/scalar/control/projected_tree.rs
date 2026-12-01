@@ -63,9 +63,10 @@ impl IndexedTreeForwardAbi {
     pub(crate) fn between(
         original: &IndexedTreeShape,
         input: Option<&IndexedTreeAbiProjection>,
+        branch: Option<&IndexedTreeAbiProjection>,
         output: Option<&IndexedTreeAbiProjection>,
     ) -> Option<Option<Self>> {
-        if input.is_none() && output.is_none() { return Some(None); }
+        if input.is_none() && branch.is_none() && output.is_none() { return Some(None); }
         let width = original.nodes.len().checked_add(1)?;
         let mut source_slots = vec![None; width];
         if let Some(input) = input {
@@ -80,15 +81,24 @@ impl IndexedTreeForwardAbi {
         if source_slots.iter().any(Option::is_none) { return None; }
         let input_width = input.map_or(width, |abi| abi.slots.len());
         let input_conditional = input.map_or_else(|| original.has_conditional_children(), |abi| abi.conditional);
-        let output_conditional = output.map_or_else(|| original.has_conditional_children(), |abi| abi.conditional);
-        let slots = match output {
-            Some(output) => output.slots.iter().map(|actual| match actual {
-                Some(actual) => source_slots.get(*actual).copied(),
+        let output_conditional = output.or(branch)
+            .map_or_else(|| original.has_conditional_children(), |abi| abi.conditional);
+        let output_width = output.or(branch).map_or(width, |abi| abi.slots.len());
+        let lookup = |projection: Option<&IndexedTreeAbiProjection>, slot| match projection {
+            Some(abi) => abi.slots.get(slot).copied(),
+            None => Some(Some(slot)),
+        };
+        let slots = (0..output_width).map(|slot| {
+            let original = match lookup(output, slot)? {
+                Some(slot) => lookup(branch, slot)?,
+                None => None,
+            };
+            match original {
+                Some(slot) => source_slots.get(slot).copied(),
                 None if output_conditional => Some(None),
                 None => None,
-            }).collect::<Option<Vec<_>>>()?,
-            None => source_slots,
-        };
+            }
+        }).collect::<Option<Vec<_>>>()?;
         if slots.first() != Some(&Some(0)) { return None; }
         if input_conditional == output_conditional && slots.len() == input_width
             && slots.iter().enumerate().all(|(slot, source)| *source == Some(slot))
@@ -106,6 +116,7 @@ pub(crate) struct IndexedTreeForward {
     pub(crate) calls: BTreeSet<usize>,
     // Authored initializer -> (exact destination declaration, original call).
     pub(crate) bindings: BTreeMap<usize, (crate::ByteSpan, usize)>,
+    pub(crate) branch_projections: BTreeMap<usize, IndexedTreeAbiProjection>,
     pub(crate) remaps: BTreeMap<usize, IndexedTreeForwardAbi>,
     pub(crate) shape: IndexedTreeShape,
 }
