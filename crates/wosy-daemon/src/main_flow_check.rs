@@ -269,25 +269,39 @@ impl<C: EmbeddedMainFlowChecker> MainFlowCheckCoordinator<C> {
         use crate::semantic_snapshot::{CompleteCheck, IndependentCheckPlan};
         let source = selected.selection();
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() { return Ok(None); }
-        let Some(session) = self.storage.open_build_diagnostics(source.clone(), remaining).await?
-            else { return Ok(None); };
+        let epoch = self.epoch;
+        if remaining.is_zero() || !self.accepts_epoch(epoch) { return Ok(None); }
+        let exact = source.clone();
+        let slot = self.storage.try_slot()?;
+        // Hold an authored source lease, not a diagnostic Build session.
+        // The caller's cutoff also limits the lifetime of the retained query.
+        let Some(lease) = self.storage.spawn_reserved(slot, move |store| {
+            store.lease_build_source_with_cutoff(exact, remaining, Some(deadline), Some(deadline))
+        }).await?? else { return Ok(None); };
         let scope = wosy_protocol::SemanticSnapshotScope {
             authored: source.root, project: source.project.clone(), target: source.target.clone(),
             profile: selected.profile().into(),
         };
-        let epoch = self.epoch;
         let input = selected.identity();
-        let lease = session.source_lease();
         let grant = lease.grant();
         let open = self.storage.try_slot()?;
         let lookup = wosy_protocol::SemanticSnapshotScope {
             authored: scope.authored, project: scope.project.clone(),
             target: scope.target.clone(), profile: scope.profile.clone(),
         };
-        let historical = self.storage.spawn_reserved(open, move |store| {
-            store.find_independent_check::<C::Report>(grant, &lookup, epoch, input)
+        let expected = Arc::clone(&selected);
+        let local_graphs = self.local_graphs;
+        let historical = self.storage.spawn_reserved(open, move |store| -> Result<_> {
+            // A cached report must pass the same current authored/profile/
+            // graph admission as a cold Check, not just match a stored key.
+            match store.prepare_main_flow_source(expected.selection(), expected.profile(), Some(&expected), local_graphs)? {
+                MainFlowInputPreparation::Ready(current) if Arc::ptr_eq(&current, &expected) => {
+                    Ok(Some(store.find_independent_check::<C::Report>(grant, &lookup, epoch, input)?))
+                }
+                _ => Ok(None),
+            }
         }).await??;
+        let Some(historical) = historical else { return Ok(None); };
         if let Some((id, report)) = historical {
             return Ok(lease.finish_current(|| self.with_current(epoch, |_| {
                 (std::time::Instant::now() < deadline).then(|| (id, Arc::new(report), true))

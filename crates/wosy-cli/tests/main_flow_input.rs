@@ -1443,11 +1443,12 @@ fn check_projection_alone_is_durable_across_an_owner_restart_and_exact_epoch() {
     struct CheckOnly {
         calls: Arc<AtomicUsize>,
         policy: u8,
+        local_graphs: bool,
     }
     impl EmbeddedMainFlowChecker for CheckOnly {
         type Report = (NodeId, Vec<String>);
         fn semantic_epoch(&self) -> MainFlowSemanticEpoch { epoch(self.policy) }
-        fn accepts_local_graphs(&self) -> bool { true }
+        fn accepts_local_graphs(&self) -> bool { self.local_graphs }
         fn evaluate(&self, input: &MainFlowSourceInput, _: Option<&Self::Report>)
             -> Result<MainFlowEvaluation<Self::Report>, CheckError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
@@ -1456,6 +1457,9 @@ fn check_projection_alone_is_durable_across_an_owner_restart_and_exact_epoch() {
     }
 
     let project = project();
+    fs::write(project.0.join("library.w"), "%%start\ni32 value = 1;\n%%end\n").unwrap();
+    fs::write(project.0.join("main.w"), INPUT.replacen("%%start\n",
+        "%%start\nlib = namespace app \"library.w\";\ni32 use_value = lib.value;\n", 1)).unwrap();
     let path = project.0.join("independent-check-store");
     let calls = Arc::new(AtomicUsize::new(0));
     tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
@@ -1464,7 +1468,7 @@ fn check_projection_alone_is_durable_across_an_owner_restart_and_exact_epoch() {
         select(&mut client, &store).await;
         let selected = client.acknowledged_build_source("app").unwrap().unwrap();
         let gate = |store: &Arc<SourceStore>, policy| Arc::new(MainFlowCheckCoordinator::new(
-            storage(store), CheckOnly { calls: Arc::clone(&calls), policy }));
+            storage(store), CheckOnly { calls: Arc::clone(&calls), policy, local_graphs: true }));
         let execute = |owner: Arc<MainFlowCheckCoordinator<CheckOnly>>, source| async move {
             let MainFlowInputPreparation::Ready(input) = owner.prepare_input(source, "dev".into(), None, deadline().into()).await.unwrap()
                 else { panic!("live source required for Check"); };
@@ -1483,6 +1487,18 @@ fn check_projection_alone_is_durable_across_an_owner_restart_and_exact_epoch() {
         assert_eq!(recovered, id);
         assert_eq!(*recovered_report, *report);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let graph_owner = gate(&store, 111);
+        let MainFlowInputPreparation::Ready(graph_input) =
+            graph_owner.prepare_input(selected.clone(), "dev".into(), None, deadline().into()).await.unwrap()
+            else { panic!("graph owner should admit the exact authored input"); };
+        assert!(graph_input.modules().is_some());
+        let scalar_only = Arc::new(MainFlowCheckCoordinator::new(storage(&store),
+            CheckOnly { calls: Arc::clone(&calls), policy: 111, local_graphs: false }));
+        assert!(scalar_only.retain_independent_check(graph_input, deadline().into()).await.unwrap().is_none(),
+            "a durable report must not bypass the current owner's input admission");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        drop(graph_owner);
+        drop(scalar_only);
         let (changed_policy, _, reused) = execute(gate(&store, 112), selected.clone()).await;
         assert!(!reused);
         assert_ne!(changed_policy, id);

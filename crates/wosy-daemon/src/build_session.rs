@@ -343,7 +343,6 @@ impl BuildDiagnosticSession<'_> {
         }).await?
     }
 
-    pub(super) fn source_lease(&self) -> &SourceLease { &self.lease }
 
     pub(super) fn with_live<T>(&self, apply: impl FnOnce() -> T) -> Option<T> {
         self.lease.finish_current(apply)
