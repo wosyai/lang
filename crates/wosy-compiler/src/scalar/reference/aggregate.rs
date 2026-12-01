@@ -14021,14 +14021,19 @@ impl ProjectReferenceResults {
         });
 
         let mut alias_installers = BTreeMap::new();
-        for (&body @ (module, item, arm), writes) in &body_alias_writes {
-            if arm.is_some() { continue; }
+        let mut pending_installers = BTreeMap::new();
+        let mut installer_callers = BTreeMap::<BodyKey, Vec<BodyKey>>::new();
+        let mut ready_installers = Vec::new();
+        let no_writes = HashMap::new();
+        for (&body @ (module, item, arm), &authored) in &reservations.bodies {
+            if !authored || arm.is_some() { continue; }
+            let writes = body_alias_writes.get(&body).unwrap_or(&no_writes);
             let input = module_at(module)?;
             let sites = input.calls.function_body(item, arm)?;
             let ScalarItem::Function(function) = input.items.get(item)? else { return None; };
             if function.body.unsafe_context || !sites.boundary.parameters.iter().all(|parameter| ordinary_value(&parameter.ty))
                 || !matches!(sites.boundary.results.as_slice(), [result] if result.ty == ScalarType::Unit)
-                || !sites.call_occurrences.is_empty() || !sites.allocation_length_call_targets.is_empty()
+                || !sites.declared_unsafe_calls.is_empty() || !sites.allocation_length_call_targets.is_empty()
                 || !sites.structure.module_storage_uses.is_empty() || !sites.structure.module_array_uses.is_empty()
                 || !sites.structure.exposed_module_callables.is_empty() || sites.assignments.len() != writes.len()
                 || !sites.callable_escape_occurrences.keys().all(|point| writes.contains_key(point))
@@ -14037,7 +14042,21 @@ impl ProjectReferenceResults {
                 family.sources.iter().any(|(target, _)| target == &write.target)))
             { continue; }
             let cfg = self.reference_cfg(module, item, arm)?;
-            if !cfg.allocations.is_empty() || cfg.points.iter().any(|point| !matches!(&point.kind,
+            let mut dependencies = BTreeSet::new();
+            let mut exact_calls = BTreeSet::new();
+            for call in &sites.call_occurrences {
+                let Some(point) = cfg.primary_call_point(call.ordinal) else { break; };
+                let Some(target) = target_body(&declarations, cfg, point) else { break; };
+                let Some(signature) = sites.checked_call_signatures.get(&call.ordinal) else { break; };
+                if !signature.parameters.iter().all(ordinary_value)
+                    || !matches!(signature.outputs.outputs.as_slice(), [output] if output.ty == ScalarType::Unit)
+                { break; }
+                dependencies.insert(target);
+                exact_calls.insert(point);
+            }
+            if exact_calls.len() != sites.call_occurrences.len() { continue; }
+            if !cfg.allocations.is_empty() || cfg.points.iter().any(|point|
+                !exact_calls.contains(&point.id) && !matches!(&point.kind,
                 CfgPointKind::Entry | CfgPointKind::ScopeEnter | CfgPointKind::ScopeExit
                 | CfgPointKind::Return | CfgPointKind::ReturnOutput { checked: false, .. }
                 | CfgPointKind::Branch { .. } | CfgPointKind::Join | CfgPointKind::Bind { .. }
@@ -14048,7 +14067,23 @@ impl ProjectReferenceResults {
                     | ScalarExpression::Unary { .. } | ScalarExpression::If { .. }
                     | ScalarExpression::UnitIf { .. } | ScalarExpression::Block { .. })))
             { continue; }
-            alias_installers.insert(body, writes);
+            let aliases: HashSet<_> = writes.values().map(|write| &write.alias).collect();
+            if dependencies.is_empty() { ready_installers.push(body); }
+            for dependency in &dependencies {
+                installer_callers.entry(*dependency).or_default().push(body);
+            }
+            pending_installers.insert(body, (dependencies.len(), aliases));
+        }
+        // Calls with an unknown effect or a cycle cannot ground a proof.
+        while let Some(body) = ready_installers.pop() {
+            let (_, effects) = pending_installers.remove(&body)?;
+            for caller in installer_callers.remove(&body).into_iter().flatten() {
+                let (remaining, aliases) = pending_installers.get_mut(&caller)?;
+                aliases.extend(effects.iter().copied());
+                *remaining = remaining.checked_sub(1)?;
+                if *remaining == 0 { ready_installers.push(caller); }
+            }
+            alias_installers.insert(body, effects);
         }
 
         // A named function has one result ABI even if several mutable slots
@@ -14377,8 +14412,8 @@ impl ProjectReferenceResults {
                 for call in &sites.call_occurrences {
                     let Some(point) = caller_result.cfg.primary_call_point(call.ordinal) else { continue; };
                     let Some(target) = target_body(&declarations, &caller_result.cfg, point) else { continue; };
-                    let Some(writes) = alias_installers.get(&target) else { continue; };
-                    if !writes.values().all(|write| selected_aliases.contains(&write.alias)) { continue; }
+                    let Some(effects) = alias_installers.get(&target) else { continue; };
+                    if effects.is_empty() || !effects.iter().all(|alias| selected_aliases.contains(*alias)) { continue; }
                     let Some(signature) = sites.checked_call_signatures.get(&call.ordinal) else { continue; };
                     if !signature.parameters.iter().all(ordinary_value)
                         || !matches!(signature.outputs.outputs.as_slice(), [output] if output.ty == ScalarType::Unit)
