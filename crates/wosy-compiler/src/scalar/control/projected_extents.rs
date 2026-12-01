@@ -1315,6 +1315,7 @@ impl<'a> ProjectedExtents<'a> {
         table_operations: impl IntoIterator<Item = &'table usize>,
         checked_output: Option<(OccurrenceOrdinal, &ScalarType, crate::scalar::ScalarReferenceMutability)>, checked_forward: Option<(BTreeSet<usize>, CfgPointId)>,
         checked_uses: &BTreeSet<CfgPointId>, independent_checked_calls: &BTreeMap<usize, CfgPointId>,
+        independent_alias_effects: &BTreeSet<CfgPointId>,
         has_inline_checked_branch: bool,
     ) -> Option<ClosedProjectedOwner> {
         use CfgPointKind as K;
@@ -1323,7 +1324,8 @@ impl<'a> ProjectedExtents<'a> {
         let mut formal_trees = BTreeMap::new();
         let mut conditional_children = BTreeMap::new();
         let mut indexed_plain_releases = BTreeMap::new();
-        let mut call_points: BTreeSet<_> = independent_checked_calls.values().copied().collect();
+        let mut call_points: BTreeSet<_> = independent_checked_calls.values().copied()
+            .chain(independent_alias_effects.iter().copied()).collect();
         let mut by_owner = BTreeMap::new();
         let mut owner_start = BTreeMap::new();
         for (owner, (call, occurrence, ty)) in &self.facts.indexed_tree_call_receivers {

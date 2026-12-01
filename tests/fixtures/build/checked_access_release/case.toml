@@ -2561,3 +2561,123 @@ source = "project/src/tree_function_alias_mutation_opaque.w"
 command = ["wosy", "build", "wasi"]
 exit = 1
 stderr_contains = ["B0003", "checked runtime array indexing requires the extent of the dereferenced backing"]
+
+[[assert]]
+source = "project/src/tree_function_alias_mutation_helper.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_function_alias_mutation_helper_bound.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_function_alias_mutation_helper_absent.w"
+command = ["wosy", "build", "host"]
+exit = 1
+stderr_contains = ["B0003", "checked runtime array indexing requires the extent of the dereferenced backing"]
+
+[[assert]]
+source = "project/src/tree_function_alias_mutation_helper_opaque.w"
+command = ["wosy", "build", "host"]
+exit = 1
+stderr_contains = ["B0003", "checked runtime array indexing requires the extent of the dereferenced backing"]
+
+[[assert]]
+source = "project/src/tree_function_alias_mutation_helper_retains_owner.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_function_alias_mutation_helper_retains_owner_bound.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_function_alias_mutation_helper.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_function_alias_mutation_helper_bound.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_function_alias_mutation_helper_absent.w"
+command = ["wosy", "build", "wasi"]
+exit = 1
+stderr_contains = ["B0003", "checked runtime array indexing requires the extent of the dereferenced backing"]
+
+[[assert]]
+source = "project/src/tree_function_alias_mutation_helper_opaque.w"
+command = ["wosy", "build", "wasi"]
+exit = 1
+stderr_contains = ["B0003", "checked runtime array indexing requires the extent of the dereferenced backing"]
+
+[[assert]]
+source = "project/src/tree_function_alias_mutation_helper_retains_owner.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_function_alias_mutation_helper_retains_owner_bound.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true

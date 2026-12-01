@@ -6880,7 +6880,12 @@ struct IndexedTreeCallableCensus {
     instantiated_initializers: BTreeMap<BodyKey, Vec<Vec<ScalarType>>>,
 }
 
-type TreeAliasBodyWrites = BTreeMap<BodyKey, HashMap<OccurrenceOrdinal, SourceSpan>>;
+struct TreeAliasWrite {
+    alias: SourceSpan,
+    target: SourceSpan,
+}
+
+type TreeAliasBodyWrites = BTreeMap<BodyKey, HashMap<OccurrenceOrdinal, TreeAliasWrite>>;
 
 impl IndexedTreeCallableCensus {
     fn collect<'a>(
@@ -6900,7 +6905,7 @@ impl IndexedTreeCallableCensus {
                 let writes = rows.get(&body);
                 census.declaration_escapes.extend(sites.callable_escape_occurrences.iter().filter_map(|(point, decl)| {
                     let allowed = writes.and_then(|writes| writes.get(point)).is_some_and(|alias|
-                        module_aliases.is_some_and(|aliases| aliases.contains_key(alias)));
+                        module_aliases.is_some_and(|aliases| aliases.contains_key(&alias.alias)));
                     if allowed { None } else { identity(&decl.source, decl.range) }
                 }));
             } else {
@@ -13997,7 +14002,9 @@ impl ProjectReferenceResults {
                     let Some(family) = module_aliases.get_mut(alias) else { continue; };
                     family.sources.push((target.clone(), sites.occurrences.get(rhs.0)?.span));
                     exact_places.insert(slot.destination);
-                    body_alias_writes.entry(body).or_default().insert(rhs, alias.clone());
+                    body_alias_writes.entry(body).or_default().insert(rhs, TreeAliasWrite {
+                        alias: alias.clone(), target: target.clone(),
+                    });
                 }
             }
             unavailable.extend(sites.structure.module_callable_writes.iter().filter_map(|(alias, writes)|
@@ -14012,6 +14019,37 @@ impl ProjectReferenceResults {
         module_aliases.retain(|alias, family| {
             !unavailable.contains(alias) && family.sources.iter().all(|(target, _)| alias_producer(target).is_some())
         });
+
+        let mut alias_installers = BTreeMap::new();
+        for (&body @ (module, item, arm), writes) in &body_alias_writes {
+            if arm.is_some() { continue; }
+            let input = module_at(module)?;
+            let sites = input.calls.function_body(item, arm)?;
+            let ScalarItem::Function(function) = input.items.get(item)? else { return None; };
+            if function.body.unsafe_context || !sites.boundary.parameters.iter().all(|parameter| ordinary_value(&parameter.ty))
+                || !matches!(sites.boundary.results.as_slice(), [result] if result.ty == ScalarType::Unit)
+                || !sites.call_occurrences.is_empty() || !sites.allocation_length_call_targets.is_empty()
+                || !sites.structure.module_storage_uses.is_empty() || !sites.structure.module_array_uses.is_empty()
+                || !sites.structure.exposed_module_callables.is_empty() || sites.assignments.len() != writes.len()
+                || !sites.callable_escape_occurrences.keys().all(|point| writes.contains_key(point))
+            { continue; }
+            if !writes.values().all(|write| module_aliases.get(&write.alias).is_some_and(|family|
+                family.sources.iter().any(|(target, _)| target == &write.target)))
+            { continue; }
+            let cfg = self.reference_cfg(module, item, arm)?;
+            if !cfg.allocations.is_empty() || cfg.points.iter().any(|point| !matches!(&point.kind,
+                CfgPointKind::Entry | CfgPointKind::ScopeEnter | CfgPointKind::ScopeExit
+                | CfgPointKind::Return | CfgPointKind::ReturnOutput { checked: false, .. }
+                | CfgPointKind::Branch { .. } | CfgPointKind::Join | CfgPointKind::Bind { .. }
+                | CfgPointKind::Read { .. }
+                | CfgPointKind::Evaluate(ScalarExpression::Name { .. } | ScalarExpression::Integer { .. }
+                    | ScalarExpression::Float { .. } | ScalarExpression::Char { .. }
+                    | ScalarExpression::Boolean { .. } | ScalarExpression::Binary { .. }
+                    | ScalarExpression::Unary { .. } | ScalarExpression::If { .. }
+                    | ScalarExpression::UnitIf { .. } | ScalarExpression::Block { .. })))
+            { continue; }
+            alias_installers.insert(body, writes);
+        }
 
         // A named function has one result ABI even if several mutable slots
         // name it. Join the entire connected family before closing any caller.
@@ -14328,9 +14366,28 @@ impl ProjectReferenceResults {
                 let table_operations = inline_calls.get(&site).map_or(&empty, |uses| &uses.table_operations);
                 let inline_operations = selected_inline.then(||
                     checked_inline_calls.get(&site).map(|uses| &uses.table_operations)).flatten();
+                let selected_aliases: HashSet<_> = sites.call_occurrences.iter()
+                    .filter(|call| selected.contains_key(&call.ordinal.0))
+                    .filter_map(|call| match &sites.sites.get(call.site)?.target {
+                        ResolvedCallTarget::ModuleCallable { source, declaration_span, .. } =>
+                            Some(SourceSpan::new(source.clone(), *declaration_span)),
+                        _ => None,
+                    }).collect();
+                let mut alias_effect_calls = BTreeSet::new();
+                for call in &sites.call_occurrences {
+                    let Some(point) = caller_result.cfg.primary_call_point(call.ordinal) else { continue; };
+                    let Some(target) = target_body(&declarations, &caller_result.cfg, point) else { continue; };
+                    let Some(writes) = alias_installers.get(&target) else { continue; };
+                    if !writes.values().all(|write| selected_aliases.contains(&write.alias)) { continue; }
+                    let Some(signature) = sites.checked_call_signatures.get(&call.ordinal) else { continue; };
+                    if !signature.parameters.iter().all(ordinary_value)
+                        || !matches!(signature.outputs.outputs.as_slice(), [output] if output.ty == ScalarType::Unit)
+                    { continue; }
+                    alias_effect_calls.insert(point);
+                }
                 query.indexed_tree_receiver(&selected, formals, sites.structure.root.0, &handoffs,
                     table_operations.iter().chain(inline_operations.into_iter().flatten()),
-                    checked_output, checked_forward, &checked_uses, &independent, selected_inline)
+                    checked_output, checked_forward, &checked_uses, &independent, &alias_effect_calls, selected_inline)
             };
             let body_plans = receivers.iter().filter(|site| !exact_generics.contains_key(site) && !formal_targets.contains(site))
                 .map(|&site| Some((site, build_receiver(site, &BTreeMap::new())?))).collect::<Option<BTreeMap<_, _>>>();
