@@ -2071,7 +2071,7 @@ pub(super) fn emit_call<'ctx, 'module>(
         if forward.calls.contains(&ordinal) {
             let sidecar = aggregate.projected_tree_output.ok_or("indexed tree relay lost destination receipt")?;
             let element = forward.shape.root_element.clone();
-            let backing = super::projected_tree_transfer::emit_forward(context, state, expression, arguments, project, sidecar, &element)?;
+            let backing = super::projected_tree_transfer::emit_forward(context, state, expression, arguments, project, sidecar, &element, forward.remaps.get(&ordinal))?;
             let frame = state.aggregate.as_mut().ok_or("missing indexed tree relay frame")?;
             if frame.projected_tree_forwarded.insert(ordinal, backing).is_some() {
                 return Err("indexed tree relay emitted its receipt twice".into());

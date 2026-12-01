@@ -107,6 +107,7 @@ pub(super) fn emit_forward<'ctx, 'module>(
     context: &'ctx Context, state: &mut EmitState<'ctx, 'module>,
     expression: &ScalarExpression, arguments: &[ScalarExpression],
     project: Option<(&ScalarModule, &[&ScalarModule])>, sidecar: PointerValue<'ctx>, element: &ScalarType,
+    remap: Option<&crate::scalar::control::projected_tree::IndexedTreeForwardAbi>,
 ) -> Result<PointerValue<'ctx>, String> {
     let symbol = state.direct_aggregate_symbol(expression, None)?;
     let callee = *state.functions.get(symbol).ok_or("missing indexed tree relay target")?;
@@ -126,10 +127,37 @@ pub(super) fn emit_forward<'ctx, 'module>(
         };
         operands.push(BasicMetadataValueEnum::from(take_basic(value)?));
     }
-    operands.push(sidecar.into());
+    let upstream = if let Some(remap) = remap {
+        let storage = record_storage_type(context, state.target_layout,
+            remap.input_conditional, remap.input_width)?;
+        entry_alloca(state, storage.into(), "tree_forwarded_receipts")?
+    } else { sidecar };
+    operands.push(upstream.into());
     let result = state.builder.build_call(callee, &operands, "tree_forwarded_root").map_err(builder_error)?
         .try_as_basic_value().basic().ok_or("indexed tree relay omitted its original root")?;
     let BasicValueEnum::PointerValue(backing) = result else { return Err("indexed tree relay changed root representation".into()); };
+    if let Some(remap) = remap {
+        let source_ty = record_type(context, remap.input_conditional);
+        let records = remap.output.slots.iter().map(|source| {
+            let Some(source) = *source else {
+                return Ok((context.ptr_type(AddressSpace::default()).const_null(),
+                    context.i64_type().const_zero(), context.bool_type().const_zero()));
+            };
+            let record = state.builder.build_load(
+                source_ty, slot(context, state, upstream, source_ty, source)?, "tree_forwarded_record",
+            ).map_err(builder_error)?.into_struct_value();
+            let base = state.builder.build_extract_value(record, 0, "tree_forwarded_backing")
+                .map_err(builder_error)?.into_pointer_value();
+            let extent = state.builder.build_extract_value(record, 1, "tree_forwarded_extent")
+                .map_err(builder_error)?.into_int_value();
+            let live = if remap.input_conditional {
+                state.builder.build_extract_value(record, 2, "tree_forwarded_live")
+                    .map_err(builder_error)?.into_int_value()
+            } else { context.bool_type().const_all_ones() };
+            Ok((base, extent, live))
+        });
+        write_tree_raw_records(context, state, sidecar, remap.output.conditional, records)?;
+    }
     Ok(backing)
 }
 

@@ -13989,15 +13989,6 @@ impl ProjectReferenceResults {
             let shapes = members.iter().map(|member| Some((*member, producers.get(member)?.result_tree_shape()?)))
                 .collect::<Option<Vec<_>>>()?;
             if shapes.iter().all(|(_, shape)| *shape == shapes[0].1) { continue; }
-            // Direct forwarding writes into its caller's original sidecar.
-            // Such an edge needs a separate receipt remapping before it can
-            // share the ABI of a differently shaped family.
-            if members.iter().any(|member| forward_source.contains_key(member)
-                || forward_source.values().any(|sources| sources.values().any(|source| source == member)))
-            {
-                incompatible_aliases.extend(members);
-                continue;
-            }
             let Some((joined, projections)) =
                 crate::scalar::control::projected_tree::unify_receipt_alternatives(shapes)
             else {
@@ -14400,6 +14391,15 @@ impl ProjectReferenceResults {
                             let mut plan = producers[&member].clone();
                             if let Some(projection) = alias_projections.get(&member) {
                                 plan.inline_tree_abi = Some(projection.clone());
+                            }
+                            if let Some(forward) = plan.forwarded_tree.as_mut() {
+                                for (&call, upstream) in forward_source.get(&member)? {
+                                    let actual = producers.get(upstream)?.result_tree_shape()?;
+                                    let mapping = crate::scalar::control::projected_tree::IndexedTreeForwardAbi::between(
+                                        actual, alias_projections.get(upstream), alias_projections.get(&member),
+                                    )?;
+                                    if let Some(mapping) = mapping { forward.remaps.insert(call, mapping); }
+                                }
                             }
                             plans.projected.insert(body, plan);
                         }

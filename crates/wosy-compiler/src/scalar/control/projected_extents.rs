@@ -1180,7 +1180,7 @@ impl<'a> ProjectedExtents<'a> {
             common = Some(shape);
         }
         Some(ClosedProjectedOwner { forwarded_tree: Some(super::projected_tree::IndexedTreeForward {
-            result: result.0, calls: upstreams.keys().copied().collect(), bindings, shape: common?,
+            result: result.0, calls: upstreams.keys().copied().collect(), bindings, shape: common?, remaps: BTreeMap::new(),
         }), ..Default::default() })
     }
 

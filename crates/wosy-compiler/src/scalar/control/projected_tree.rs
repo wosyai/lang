@@ -53,11 +53,60 @@ pub(crate) struct IndexedTreeAbiProjection {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct IndexedTreeForwardAbi {
+    pub(crate) input_width: usize,
+    pub(crate) input_conditional: bool,
+    pub(crate) output: IndexedTreeAbiProjection,
+}
+
+impl IndexedTreeForwardAbi {
+    pub(crate) fn between(
+        original: &IndexedTreeShape,
+        input: Option<&IndexedTreeAbiProjection>,
+        output: Option<&IndexedTreeAbiProjection>,
+    ) -> Option<Option<Self>> {
+        if input.is_none() && output.is_none() { return Some(None); }
+        let width = original.nodes.len().checked_add(1)?;
+        let mut source_slots = vec![None; width];
+        if let Some(input) = input {
+            for (slot, actual) in input.slots.iter().enumerate() {
+                if let Some(actual) = actual {
+                    if source_slots.get_mut(*actual)?.replace(slot).is_some() { return None; }
+                }
+            }
+        } else {
+            for (slot, actual) in source_slots.iter_mut().enumerate() { *actual = Some(slot); }
+        }
+        if source_slots.iter().any(Option::is_none) { return None; }
+        let input_width = input.map_or(width, |abi| abi.slots.len());
+        let input_conditional = input.map_or_else(|| original.has_conditional_children(), |abi| abi.conditional);
+        let output_conditional = output.map_or_else(|| original.has_conditional_children(), |abi| abi.conditional);
+        let slots = match output {
+            Some(output) => output.slots.iter().map(|actual| match actual {
+                Some(actual) => source_slots.get(*actual).copied(),
+                None if output_conditional => Some(None),
+                None => None,
+            }).collect::<Option<Vec<_>>>()?,
+            None => source_slots,
+        };
+        if slots.first() != Some(&Some(0)) { return None; }
+        if input_conditional == output_conditional && slots.len() == input_width
+            && slots.iter().enumerate().all(|(slot, source)| *source == Some(slot))
+        { return Some(None); }
+        Some(Some(Self {
+            input_width, input_conditional,
+            output: IndexedTreeAbiProjection { conditional: output_conditional, slots },
+        }))
+    }
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct IndexedTreeForward {
     pub(crate) result: usize,
     pub(crate) calls: BTreeSet<usize>,
     // Authored initializer -> (exact destination declaration, original call).
     pub(crate) bindings: BTreeMap<usize, (crate::ByteSpan, usize)>,
+    pub(crate) remaps: BTreeMap<usize, IndexedTreeForwardAbi>,
     pub(crate) shape: IndexedTreeShape,
 }
 
