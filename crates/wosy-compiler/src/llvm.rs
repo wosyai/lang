@@ -1068,7 +1068,7 @@ fn emit_single_module_llvm<'a>(
     let inline_results = InlineResultShapes::new(&structs);
     let mut globals = BTreeMap::new();
     let extent_declarations = generic_input.module_extent_declarations();
-    let unit_aliases = generic_input.module_unit_aliases();
+    let unit_aliases = generic_input.module_scalar_aliases();
     let aliases = module_array_aliases(&extent_declarations);
     let mut module_aliases = HashMap::new();
     let returned_extent_declarations = module_return_extents(&extent_declarations);
@@ -1125,7 +1125,7 @@ fn emit_single_module_llvm<'a>(
     let mut functions = BTreeMap::new();
     let mut call_targets = BTreeMap::new();
     let mut initializer_symbols = InitializerSymbols::default();
-    initializer_symbols.module_unit_aliases = unit_aliases;
+    initializer_symbols.module_scalar_aliases = unit_aliases;
     let mut definitions = Vec::new();
     for (item_ordinal, item) in items.iter().enumerate() {
         if prepared_render {
@@ -1563,7 +1563,7 @@ fn emit_project_llvm<'a>(
     let mut externs = Vec::new();
     let mut call_targets = BTreeMap::new();
     let mut initializer_symbols = InitializerSymbols::default();
-    initializer_symbols.module_unit_aliases = generic_input.module_unit_aliases();
+    initializer_symbols.module_scalar_aliases = generic_input.module_scalar_aliases();
     let root_array_uses = project_build.map(|build| build.prepared().root_array_uses());
     let root_source = project.initialization_order.first();
     let mut root_array_storage = HashMap::new();
@@ -1593,7 +1593,7 @@ fn emit_project_llvm<'a>(
                     }
                     let name = project_global_name(&source_module.source, name);
                     let alias = aliases.get(&wosy_syntax::SourceSpan::new(source_module.source.clone(), binding.name_span));
-                    let (llvm_ty, alignment) = if alias.is_some() || initializer_symbols.module_unit_aliases.contains_key(
+                    let (llvm_ty, alignment) = if alias.is_some() || initializer_symbols.module_scalar_aliases.contains_key(
                         &wosy_syntax::SourceSpan::new(source_module.source.clone(), binding.name_span)) {
                         (context.ptr_type(AddressSpace::default()).into(), None)
                     } else {
@@ -7014,9 +7014,9 @@ enum GenericInitializerInput<'a> {
 }
 
 impl GenericInitializerInput<'_> {
-    fn module_unit_aliases(self) -> HashMap<wosy_syntax::SourceSpan, Vec<wosy_syntax::SourceSpan>> {
+    fn module_scalar_aliases(self) -> HashMap<wosy_syntax::SourceSpan, Vec<wosy_syntax::SourceSpan>> {
         match self {
-            Self::PreparedRows(prepared) => prepared.module_unit_aliases(),
+            Self::PreparedRows(prepared) => prepared.module_scalar_aliases(),
             _ => Default::default(),
         }
     }

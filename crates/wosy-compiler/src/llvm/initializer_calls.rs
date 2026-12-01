@@ -15,7 +15,7 @@ pub(super) struct InitializerSymbols<'input> {
     externs: HashMap<SourceSpan, String>,
     callable_bindings: std::collections::HashSet<SourceSpan>,
     pub(super) module_replacement_owners: HashMap<SourceSpan, BTreeSet<(String, Vec<(usize, bool)>)>>,
-    pub(super) module_unit_aliases: HashMap<SourceSpan, Vec<SourceSpan>>,
+    pub(super) module_scalar_aliases: HashMap<SourceSpan, Vec<SourceSpan>>,
     pub(super) inline_array_arms: HashMap<*const ScalarExpression, String>,
     pub(super) generated_array_factories: HashMap<*const ScalarExpression, (String, bool)>,
 }
@@ -193,14 +193,26 @@ impl PreparedCall<'_> {
 }
 
 impl<'ctx, 'module> EmitState<'ctx, 'module> {
-    pub(super) fn module_unit_alias_target(&self, alias: &SourceSpan) -> Option<&'module SourceSpan> {
-        self.module_unit_alias_targets(alias)?.first()
+    pub(super) fn module_scalar_alias_target(&self, alias: &SourceSpan) -> Option<&'module SourceSpan> {
+        self.module_scalar_alias_targets(alias)?.first()
     }
 
-    pub(super) fn module_unit_alias_targets(&self, alias: &SourceSpan) -> Option<&'module [SourceSpan]> {
-        self.initializer_symbols?.module_unit_aliases.get(alias).map(Vec::as_slice)
+    pub(super) fn module_scalar_alias_targets(&self, alias: &SourceSpan) -> Option<&'module [SourceSpan]> {
+        self.initializer_symbols?.module_scalar_aliases.get(alias).map(Vec::as_slice)
     }
 
+    pub(super) fn closed_module_scalar_alias(&self, alias: &SourceSpan) -> Option<&'module str> {
+        let targets = self.module_scalar_alias_targets(alias)?;
+        for target in targets {
+            let entry = self.symbols().functions.get(&target.source)?.get(&target.range)?;
+            if !entry.ordinary_body.is_some_and(|(function, cfg)| {
+                super::local_callable::closed_scalar_target(function, cfg)
+            }) {
+                return None;
+            }
+        }
+        self.module_array_constructor_symbol(targets.first()?).ok()
+    }
     pub(super) fn require_module_replacement_owners(
         &self,
         declaration: &SourceSpan,

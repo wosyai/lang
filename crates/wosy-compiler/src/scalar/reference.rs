@@ -17103,7 +17103,7 @@ impl ProjectCallSiteResults {
 }
 
 impl ProjectCallSiteResults {
-    pub(super) fn module_unit_aliases(&self, project: &ScalarProject) -> HashMap<SourceSpan, Vec<SourceSpan>> {
+    pub(super) fn module_scalar_aliases(&self, project: &ScalarProject) -> HashMap<SourceSpan, Vec<SourceSpan>> {
         let mut aliases = HashMap::new();
         let mut unavailable = HashSet::new();
         for (position, module) in project.modules.iter().enumerate() {
@@ -17121,9 +17121,10 @@ impl ProjectCallSiteResults {
                 let ScalarItem::Binding(binding) = item else { continue; };
                 let [receiver] = binding.receivers.as_slice() else { continue; };
                 let ScalarType::Callable { parameters, outputs } = &receiver.ty else { continue; };
-                if !matches!(outputs.outputs.as_slice(), [output] if output.ty == ScalarType::Unit)
+                if !matches!(outputs.outputs.as_slice(), [output] if output.ty == ScalarType::Unit || aggregate::ordinary_value(&output.ty))
                     || !parameters.iter().all(aggregate::ordinary_value)
                 { continue; }
+                let result_type = outputs.outputs[0].ty.clone();
                 let ScalarExpression::Name { name, span } = &binding.value else { continue; };
                 let Some(function) = module.items.iter().find_map(|item| match item {
                     ScalarItem::Function(function) if &function.name == name
@@ -17131,7 +17132,7 @@ impl ProjectCallSiteResults {
                         && function.name_span.end < binding.span.start
                         && matches!(&function.signature, ScalarType::Callable { parameters: actual, outputs }
                             if actual == parameters
-                            && matches!(outputs.outputs.as_slice(), [output] if output.ty == ScalarType::Unit)) => Some(function),
+                            && matches!(outputs.outputs.as_slice(), [output] if output.ty == result_type)) => Some(function),
                     _ => None,
                 }) else { continue; };
                 if initializer.identities.names.iter().any(|(point, identity)| {
@@ -17158,7 +17159,7 @@ impl ProjectCallSiteResults {
                                 && function.overload_arms.is_empty()
                                 && matches!(&function.signature, ScalarType::Callable { parameters: actual, outputs }
                                     if actual == parameters
-                                    && matches!(outputs.outputs.as_slice(), [output] if output.ty == ScalarType::Unit))))
+                                    && matches!(outputs.outputs.as_slice(), [output] if output.ty == result_type))))
                         { continue; }
                         writes.insert(destination);
                         let target = SourceSpan::new(module.source.clone(), *target);
@@ -21331,6 +21332,7 @@ fn resolve_reference_output_contracts(
 }
 
 struct ReferenceTemplateIndex<'a> {
+    callable_bindings: HashMap<&'a SourceIdentity, HashSet<ByteSpan>>,
     modules: HashMap<
         &'a SourceIdentity,
         HashMap<ByteSpan, (&'a ScalarFunction, &'a FunctionReferenceResult)>,
@@ -21354,7 +21356,17 @@ impl<'a> ReferenceTemplateIndex<'a> {
                 declarations
             });
         }
-        Self { modules: index }
+        let callable_bindings = modules.iter().map(|module| {
+            let spans = module.items.iter().filter_map(|item| match item {
+                ScalarItem::Binding(binding) => Some(binding),
+                _ => None,
+            }).flat_map(|binding| &binding.receivers)
+                .filter(|receiver| matches!(receiver.ty, ScalarType::Callable { .. }))
+                .map(|receiver| receiver.name_span)
+                .collect();
+            (module.source, spans)
+        }).collect();
+        Self { modules: index, callable_bindings }
     }
 }
 
@@ -21448,6 +21460,13 @@ fn derive_function_specialized_copy_policies<'a>(
             source_span: point.source_span.clone(),
             reason: ReferenceAnalysisErrorReason::MissingResolvedCallTarget,
         };
+        if matches!(concrete, ConcreteCallSelection::Declaration)
+            && type_arguments.is_empty()
+            && templates().callable_bindings.get(source)
+                .is_some_and(|bindings| bindings.contains(declaration_span))
+        {
+            continue;
+        }
         let Some((declaration, declaration_result)) = templates()
             .modules
             .get(source)
