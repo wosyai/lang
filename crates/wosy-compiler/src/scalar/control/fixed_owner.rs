@@ -1,6 +1,6 @@
 use super::projected_extents::{point_of_exact_move, ClosedProjectedOwner, EmittableProjectedBinding, EmittableProjectedBindingEvent};
 use super::{BindingDefinition, BlockOrdinal, CallableBodyCallNodes, CallablePointFacts, OccurrenceOrdinal};
-use crate::scalar::{CfgPointId, CfgPointKind as K, ReferenceBindingId, ReferencePlaceProjection, ReferenceScopeId,
+use crate::scalar::{CfgPointId, CfgPointKind as K, CoreOperationId, ReferenceBindingId, ReferencePlaceProjection, ReferenceScopeId, ResolvedCallTarget,
     ScalarBlock, ScalarBlockItem, ScalarExpression, ScalarReferenceCfg, ScalarStructFieldId, ScalarType};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -119,7 +119,17 @@ pub(in crate::scalar) fn close(
             K::Read { binding } if is_fixed(binding) && !consumed(point.id) => return None,
             K::Move { owner, .. } if (is_fixed(owner) || child_types.contains_key(owner))
                 && !exact_moves.contains(&point.id) => return None,
-            K::Borrow { place, .. } | K::Assign { target: place, .. } if is_fixed(&place.binding) => return None,
+            K::Borrow { place, loan } if is_fixed(&place.binding) => {
+                // This immediate consumer observes the declared count without
+                // retaining an address or changing the child inventory.
+                let [consumer] = point.successors.as_slice() else { return None; };
+                if !place.projections.is_empty() || loan.origin_place != *place
+                    || !matches!(cfg.points.get(consumer.0).map(|point| &point.kind),
+                        Some(K::Call { target: ResolvedCallTarget::Core(CoreOperationId::ArrayLen), argument_points, .. })
+                            if argument_points.as_slice() == [point.id])
+                { return None; }
+            }
+            K::Assign { target, .. } if is_fixed(&target.binding) => return None,
             K::Assign { target, .. } if child_types.contains_key(&target.binding) && target.projections.is_empty() => return None,
             K::Release { .. } | K::Invalidate { .. }
             | K::Evaluate(ScalarExpression::RawAddress { .. }) => return None,

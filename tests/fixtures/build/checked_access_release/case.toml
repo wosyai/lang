@@ -2035,6 +2035,42 @@ stderr = "expected/empty"
 exact = true
 
 [[assert]]
+source = "project/src/fixed_owning_array_extent.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/fixed_owning_array_moved_extent.w"
+command = ["wosy", "build", "host"]
+exit = 1
+stderr_contains = ["B0003", "core.array_len requires an exact local array extent"]
+
+[[assert]]
+source = "project/src/fixed_owning_array_extent.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/fixed_owning_array_moved_extent.w"
+command = ["wosy", "build", "wasi"]
+exit = 1
+stderr_contains = ["B0003", "core.array_len requires an exact local array extent"]
+
+[[assert]]
 source = "project/src/generic_array_local_drop.w"
 command = ["wosy", "build", "host"]
 exit = 0
