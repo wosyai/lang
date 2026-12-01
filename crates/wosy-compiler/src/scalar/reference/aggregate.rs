@@ -13949,15 +13949,65 @@ impl ProjectReferenceResults {
                 }));
             }
         }
+        let alias_producer = |target: &SourceSpan| {
+            let &(module, item) = declarations.get(&(&target.source, target.range))?;
+            let producer = Named((module, item, None), None);
+            producers.get(&producer)?.result_tree_shape()?;
+            Some(producer)
+        };
         module_aliases.retain(|alias, family| {
-            if unavailable.contains(alias) { return false; }
-            let mut shapes = family.sources.iter().map(|(target, _)| {
-                let &(module, item) = declarations.get(&(&target.source, target.range))?;
-                producers.get(&Named((module, item, None), None))?.result_tree_shape()
-            });
-            let Some(Some(first)) = shapes.next() else { return false; };
-            shapes.all(|shape| shape == Some(first))
+            !unavailable.contains(alias) && family.sources.iter().all(|(target, _)| alias_producer(target).is_some())
         });
+
+        // A named function has one result ABI even if several mutable slots
+        // name it. Join the entire connected family before closing any caller.
+        let mut alias_edges = BTreeMap::<Producer, BTreeSet<Producer>>::new();
+        for family in module_aliases.values() {
+            let initial = alias_producer(&family.initial)?;
+            for (target, _) in &family.sources {
+                let target = alias_producer(target)?;
+                alias_edges.entry(initial).or_default().insert(target);
+                alias_edges.entry(target).or_default().insert(initial);
+            }
+        }
+        let mut alias_shapes = BTreeMap::new();
+        let mut alias_projections = BTreeMap::new();
+        let mut incompatible_aliases = BTreeSet::new();
+        let mut visited_aliases = BTreeSet::new();
+        for &start in alias_edges.keys() {
+            if !visited_aliases.insert(start) { continue; }
+            let mut pending = vec![start];
+            let mut members = BTreeSet::from([start]);
+            while let Some(member) = pending.pop() {
+                for &next in &alias_edges[&member] {
+                    if visited_aliases.insert(next) {
+                        members.insert(next);
+                        pending.push(next);
+                    }
+                }
+            }
+            let shapes = members.iter().map(|member| Some((*member, producers.get(member)?.result_tree_shape()?)))
+                .collect::<Option<Vec<_>>>()?;
+            if shapes.iter().all(|(_, shape)| *shape == shapes[0].1) { continue; }
+            // Direct forwarding writes into its caller's original sidecar.
+            // Such an edge needs a separate receipt remapping before it can
+            // share the ABI of a differently shaped family.
+            if members.iter().any(|member| forward_source.contains_key(member)
+                || forward_source.values().any(|sources| sources.values().any(|source| source == member)))
+            {
+                incompatible_aliases.extend(members);
+                continue;
+            }
+            let Some((joined, projections)) =
+                crate::scalar::control::projected_tree::unify_receipt_alternatives(shapes)
+            else {
+                incompatible_aliases.extend(members);
+                continue;
+            };
+            let joined = std::sync::Arc::new(joined);
+            alias_shapes.extend(members.into_iter().map(|member| (member, joined.clone())));
+            alias_projections.extend(projections);
+        }
         let uses = IndexedTreeCallableCensus::collect(&reservations, &module_at, &declarations,
             calls.modules.iter().filter_map(|module| Some(&module.as_ref().ok()?.initialization)), Some(&module_aliases))?;
         let generic_arguments = |site| self.exact_tree_generic_arguments(
@@ -13967,7 +14017,7 @@ impl ProjectReferenceResults {
         let mut selected_receivers = BTreeMap::<(BodyKey, usize), BTreeSet<Producer>>::new();
         let mut edges = BTreeMap::<Producer, BTreeSet<BodyKey>>::new();
         let mut forward_edges = BTreeMap::<Producer, BTreeSet<Producer>>::new();
-        let mut invalid = BTreeSet::new();
+        let mut invalid = incompatible_aliases;
         for (&body, calls) in inline_calls {
             if reservations.bodies.get(&body) != Some(&true) { return None; }
             let caller = self.function_result(body.0, body.1, body.2)?;
@@ -14131,7 +14181,7 @@ impl ProjectReferenceResults {
                 let selected: BTreeMap<_, _> = reverse.get(&site).into_iter().flat_map(|calls| calls.iter()).map(|(&call, options)| {
                     let mut options = options.iter();
                     let only = options.next()?;
-                    let shape = inline_shape(*only).or_else(|| producers.get(only)?.result_tree_shape())?;
+                    let shape = inline_shape(*only).or_else(|| alias_shapes.get(only).map(|shape| shape.as_ref())).or_else(|| producers.get(only)?.result_tree_shape())?;
                     if let Some(alternative) = options.next() {
                         let ordinal = OccurrenceOrdinal(call);
                         let occurrence = sites.call_occurrences.iter().find(|site| site.ordinal == ordinal)?;
@@ -14139,7 +14189,7 @@ impl ProjectReferenceResults {
                             &sites.sites.get(occurrence.site)?.target else { return None; };
                         if !module_aliases.contains_key(&SourceSpan::new(source.clone(), *declaration_span))
                             || std::iter::once(alternative).chain(options)
-                                .any(|choice| producers.get(choice).and_then(|plan| plan.result_tree_shape()) != Some(shape))
+                                .any(|choice| alias_shapes.get(choice).map(|shape| shape.as_ref()).or_else(|| producers.get(choice)?.result_tree_shape()) != Some(shape))
                         { return None; }
                     }
                     Some((call, shape))
@@ -14346,7 +14396,13 @@ impl ProjectReferenceResults {
                 for member in cohort {
                     match member {
                         Named(body, Some(index)) => { plans.generic_tree_producers.insert((body, index)); }
-                        Named(body, None) => { plans.projected.insert(body, producers[&member].clone()); }
+                        Named(body, None) => {
+                            let mut plan = producers[&member].clone();
+                            if let Some(projection) = alias_projections.get(&member) {
+                                plan.inline_tree_abi = Some(projection.clone());
+                            }
+                            plans.projected.insert(body, plan);
+                        }
                         Producer::Inline(_, _) => {}
                     }
                 }
