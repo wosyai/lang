@@ -2658,7 +2658,7 @@ impl AggregateFlowFacts {
                         {
                             if checked_argument == *argument && state.holds_receipt(points, *call, *root) {
                                 // Keep the checked loan transient, but retain exact evidence
-                                // for a linear borrow→call owning return corridor.
+                                // for a linear borrowÔåÆcall owning return corridor.
                                 if root == argument && matches!(target,
                                     ResolvedCallTarget::ModuleCallable { concrete: ConcreteCallSelection::Declaration, .. })
                                 {
@@ -6880,6 +6880,8 @@ struct IndexedTreeCallableCensus {
     instantiated_initializers: BTreeMap<BodyKey, Vec<Vec<ScalarType>>>,
 }
 
+type TreeAliasBodyWrites = BTreeMap<BodyKey, HashMap<OccurrenceOrdinal, SourceSpan>>;
+
 impl IndexedTreeCallableCensus {
     fn collect<'a>(
         reservations: &AggregateReservations,
@@ -6887,13 +6889,23 @@ impl IndexedTreeCallableCensus {
         declarations: &HashMap<(&SourceIdentity, ByteSpan), (usize, usize)>,
         initializers: impl Iterator<Item = &'a ModuleInitializationRegion>,
         module_aliases: Option<&HashMap<SourceSpan, ModuleArrayAliasCandidate>>,
+        body_alias_writes: Option<&TreeAliasBodyWrites>,
     ) -> Option<Self> {
         let mut census = Self::default();
         let identity = |source, span| declarations.get(&(source, span)).copied();
         for (&body @ (module, item, arm), &authored) in &reservations.bodies {
             let input = module_at(module)?;
             let sites = input.calls.function_body(item, arm)?;
-            census.declaration_escapes.extend(sites.callable_escapes.iter().filter_map(|decl| identity(&decl.source, decl.range)));
+            if let Some(rows) = body_alias_writes {
+                let writes = rows.get(&body);
+                census.declaration_escapes.extend(sites.callable_escape_occurrences.iter().filter_map(|(point, decl)| {
+                    let allowed = writes.and_then(|writes| writes.get(point)).is_some_and(|alias|
+                        module_aliases.is_some_and(|aliases| aliases.contains_key(alias)));
+                    if allowed { None } else { identity(&decl.source, decl.range) }
+                }));
+            } else {
+                census.declaration_escapes.extend(sites.callable_escapes.iter().filter_map(|decl| identity(&decl.source, decl.range)));
+            }
             for target in sites.allocation_length_call_targets.values() {
                 if let ResolvedCallTarget::ModuleCallable { source, declaration_span, concrete } = target {
                     if let Some(origin) = identity(source, *declaration_span) {
@@ -13465,7 +13477,7 @@ impl ProjectReferenceResults {
             }
         }
         let uses = IndexedTreeCallableCensus::collect(&reservations, &module_at, &declarations,
-            calls.modules.iter().filter_map(|module| Some(&module.as_ref().ok()?.initialization)), None)?;
+            calls.modules.iter().filter_map(|module| Some(&module.as_ref().ok()?.initialization)), None, None)?;
         let mut receiver_indices = BTreeMap::new();
         let mut receiver_aliases = BTreeMap::new();
         struct Relay {
@@ -13741,7 +13753,7 @@ impl ProjectReferenceResults {
         }
         if candidates.is_empty() { return Some(BTreeMap::new()); }
         let uses = IndexedTreeCallableCensus::collect(&reservations, &module_at, &declarations,
-            calls.modules.iter().filter_map(|module| Some(&module.as_ref().ok()?.initialization)), None)?;
+            calls.modules.iter().filter_map(|module| Some(&module.as_ref().ok()?.initialization)), None, None)?;
         let mut instantiated_callers = BTreeMap::new();
         Some(candidates.into_iter().filter_map(|(key @ (module, item, _), declaration)| {
             if uses.declaration_escapes.contains(&(module, item)) || uses.exact_external_uses.contains(&key)
@@ -13940,14 +13952,56 @@ impl ProjectReferenceResults {
             while let Some(body) = bodies.pop() {
                 bodies.extend(&body.arms);
                 unavailable.extend(body.structure.exposed_module_callables.iter().cloned());
-                unavailable.extend(body.structure.module_callable_writes.keys().cloned());
-                unavailable.extend(body.callable_escapes.iter().cloned());
+                unavailable.extend(body.callable_escape_occurrences.values().cloned());
                 unavailable.extend(body.allocation_length_call_targets.values().filter_map(|target| match target {
                     ResolvedCallTarget::ModuleCallable { source, declaration_span, .. } =>
                         Some(SourceSpan::new(source.clone(), *declaration_span)),
                     _ => None,
                 }));
             }
+        }
+        let mut body_alias_writes = TreeAliasBodyWrites::new();
+        for (&body @ (module, item, arm), &authored) in &reservations.bodies {
+            let input = module_at(module)?;
+            let sites = input.calls.function_body(item, arm)?;
+            let mut exact_places = HashSet::new();
+            if authored {
+                for group in sites.assignments.values() {
+                    if group.destinations().len() != 1 || group.rhs_evaluations().len() != 1
+                        || group.projected_outputs().len() != 0
+                    { continue; }
+                    let slot = group.destinations().next()?;
+                    let rhs = group.rhs_evaluations().next()?.expression;
+                    let Some(DirectDestinationIdentity::Module(alias)) =
+                        sites.prepared_direct_destination(slot.destination) else { continue; };
+                    let Some(PlainNameIdentity::ModuleValue(target)) = sites.prepared_plain_name(rhs)
+                        else { continue; };
+                    if &alias.source != input.source || alias.source != target.source
+                        || !declarations.contains_key(&(&target.source, target.range))
+                        || sites.callable_escape_occurrences.get(&rhs) != Some(target)
+                        || !sites.structure.module_callable_writes.get(alias)
+                            .is_some_and(|writes| writes.contains(&slot.destination))
+                    { continue; }
+                    let Some(alias_type) = input.items.iter().find_map(|item| match item {
+                        ScalarItem::Binding(binding) if binding.name_span == alias.range =>
+                            Some(&binding.declared_type),
+                        _ => None,
+                    }) else { continue; };
+                    let Some(ScalarItem::Function(target_function)) = declarations
+                        .get(&(&target.source, target.range))
+                        .and_then(|&(_, item)| input.items.get(item))
+                    else { continue; };
+                    if scalar_type_identity(alias_type) != scalar_type_identity(&target_function.signature) {
+                        continue;
+                    }
+                    let Some(family) = module_aliases.get_mut(alias) else { continue; };
+                    family.sources.push((target.clone(), sites.occurrences.get(rhs.0)?.span));
+                    exact_places.insert(slot.destination);
+                    body_alias_writes.entry(body).or_default().insert(rhs, alias.clone());
+                }
+            }
+            unavailable.extend(sites.structure.module_callable_writes.iter().filter_map(|(alias, writes)|
+                writes.iter().any(|write| !exact_places.contains(write)).then_some(alias.clone())));
         }
         let alias_producer = |target: &SourceSpan| {
             let &(module, item) = declarations.get(&(&target.source, target.range))?;
@@ -14000,7 +14054,7 @@ impl ProjectReferenceResults {
             alias_projections.extend(projections);
         }
         let uses = IndexedTreeCallableCensus::collect(&reservations, &module_at, &declarations,
-            calls.modules.iter().filter_map(|module| Some(&module.as_ref().ok()?.initialization)), Some(&module_aliases))?;
+            calls.modules.iter().filter_map(|module| Some(&module.as_ref().ok()?.initialization)), Some(&module_aliases), Some(&body_alias_writes))?;
         let generic_arguments = |site| self.exact_tree_generic_arguments(
             site, project, &reservations, &uses, &declarations, &module_at);
         let mut generic_sites = BTreeMap::new();

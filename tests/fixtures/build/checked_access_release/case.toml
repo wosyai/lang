@@ -2489,3 +2489,75 @@ source = "project/src/tree_branch_constructor_absent.w"
 command = ["wosy", "build", "wasi"]
 exit = 1
 stderr_contains = ["B0003", "checked runtime array indexing requires the extent of the dereferenced backing"]
+
+[[assert]]
+source = "project/src/tree_function_alias_mutation.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_function_alias_mutation_bound.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_function_alias_mutation_absent.w"
+command = ["wosy", "build", "host"]
+exit = 1
+stderr_contains = ["B0003", "checked runtime array indexing requires the extent of the dereferenced backing"]
+
+[[assert]]
+source = "project/src/tree_function_alias_mutation_opaque.w"
+command = ["wosy", "build", "host"]
+exit = 1
+stderr_contains = ["B0003", "checked runtime array indexing requires the extent of the dereferenced backing"]
+
+[[assert]]
+source = "project/src/tree_function_alias_mutation.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_function_alias_mutation_bound.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_function_alias_mutation_absent.w"
+command = ["wosy", "build", "wasi"]
+exit = 1
+stderr_contains = ["B0003", "checked runtime array indexing requires the extent of the dereferenced backing"]
+
+[[assert]]
+source = "project/src/tree_function_alias_mutation_opaque.w"
+command = ["wosy", "build", "wasi"]
+exit = 1
+stderr_contains = ["B0003", "checked runtime array indexing requires the extent of the dereferenced backing"]

@@ -1103,6 +1103,11 @@ impl<'a> CallableBodyCallNodes<'a> {
         Some(declaration)
     }
 
+    pub(crate) fn module_direct_destination(&self, place: &ScalarPlace) -> Option<&'a SourceSpan> {
+        let DirectDestinationIdentity::Module(declaration) = self.direct_destination(place)? else { return None; };
+        Some(declaration)
+    }
+
     pub(crate) fn lexical_existing_destination_span(&self, place: &ScalarPlace) -> Option<ByteSpan> {
         match self.direct_destination(place)? {
             DirectDestinationIdentity::Existing(binding) => Some(binding.declaration_span),

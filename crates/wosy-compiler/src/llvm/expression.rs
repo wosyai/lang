@@ -920,6 +920,24 @@ pub(super) fn emit_module_array_alias_assignment<'ctx>(
     let crate::ScalarPlace::Name { name, .. } = &destination.place else { return Ok(false); };
     if state.storage.get(name).is_some() { return Ok(false); }
     let Some((slot, _)) = state.globals.get(name) else { return Ok(false); };
+    if let Some(nodes) = state.body_call_nodes {
+        if let Some(alias) = nodes.module_direct_destination(&destination.place)
+        {
+            if let Some(targets) = state.module_scalar_alias_targets(alias) {
+                let replacement = nodes.callable_value_declaration(value)
+                    .filter(|replacement| targets.contains(replacement))
+                    .ok_or("module callable write lost its exact constructor")?;
+                let initial = state.module_array_constructor_symbol(&targets[0])?;
+                let target = state.module_array_constructor_symbol(replacement)?;
+                let function = state.functions.get(target).filter(|function|
+                    function.get_type() == state.functions[initial].get_type())
+                    .ok_or("module callable write changed its receipt ABI")?;
+                state.builder.build_store(slot.as_pointer_value(), function.as_global_value().as_pointer_value())
+                    .map_err(builder_error)?;
+                return Ok(true);
+            }
+        }
+    }
     if let Some((nodes, alias)) = state.initializer_nodes.and_then(|nodes|
         Some((nodes, nodes.module_destination(&destination.place)?))) {
         if let Some(targets) = state.module_scalar_alias_targets(alias) {

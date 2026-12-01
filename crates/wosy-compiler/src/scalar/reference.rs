@@ -16564,6 +16564,7 @@ pub(super) struct FunctionCallSites {
     exclusive_scalar_writers: HashSet<OccurrenceOrdinal>,
     declared_unsafe_calls: BTreeSet<usize>,
     pub(super) callable_escapes: HashSet<SourceSpan>,
+    callable_escape_occurrences: HashMap<OccurrenceOrdinal, SourceSpan>,
     overload_reservation_sites: Vec<CallOccurrence>,
     pub(super) self_tail_candidates: Vec<OccurrenceOrdinal>,
     pub(super) allocation_length_calls: Vec<OccurrenceOrdinal>,
@@ -18051,6 +18052,7 @@ struct StructuralWalker<'a, 'typing> {
     initialization_call_targets: HashMap<OccurrenceOrdinal, ModuleInitializationCallTarget>,
     initialization_identities: InitializationIdentities,
     callable_escapes: HashSet<SourceSpan>,
+    callable_escape_occurrences: HashMap<OccurrenceOrdinal, SourceSpan>,
     initialization_reservations: Vec<(usize, OccurrenceOrdinal, bool)>,
     initialization_item: usize,
     reserve_legacy_blocks: Vec<bool>,
@@ -18102,6 +18104,7 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
             initialization_call_targets: HashMap::new(),
             initialization_identities: InitializationIdentities::default(),
             callable_escapes: HashSet::new(),
+            callable_escape_occurrences: HashMap::new(),
             initialization_reservations: Vec::new(),
             initialization_item: 0,
             reserve_legacy_blocks: vec![true],
@@ -18349,6 +18352,9 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                     if typed_callable {
                         self.callable_escapes.insert(target.clone());
                     }
+                    if typed_callable || resolver.declarations.callable(&target.source, None, name).is_some() {
+                        self.callable_escape_occurrences.insert(ordinal, target.clone());
+                    }
                     Self::storage_use(&mut self.structure, resolver.declarations, &target.source,
                         name, ordinal, ModuleStorageRole::value(parent, edge));
                 }
@@ -18399,9 +18405,13 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                     let ScalarExpression::Member { name, .. } = expression else {
                         unreachable!("prepared member occurrence");
                     };
-                    if typed_callable {
-                        if let Some(span) = resolver.declarations.value_token(target, name) {
-                            self.callable_escapes.insert(SourceSpan::new(target.clone(), span));
+                    if let Some(span) = resolver.declarations.value_token(target, name) {
+                        let declaration = SourceSpan::new(target.clone(), span);
+                        if typed_callable {
+                            self.callable_escapes.insert(declaration.clone());
+                        }
+                        if typed_callable || resolver.declarations.callable(target, None, name).is_some() {
+                            self.callable_escape_occurrences.insert(ordinal, declaration);
                         }
                     }
                     Self::storage_use(&mut self.structure, resolver.declarations, target, name,
@@ -20205,6 +20215,7 @@ fn resolve_function_call_sites(
             unsafe_calls
         },
         callable_escapes: resolver.callable_escapes,
+        callable_escape_occurrences: resolver.callable_escape_occurrences,
         overload_reservation_sites: callable.overload_reservation_sites,
         self_tail_candidates: Vec::new(),
         allocation_length_calls: resolver.structural_calls,
