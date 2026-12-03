@@ -1510,6 +1510,39 @@ impl SymbolicRootProof for () {
     const ENABLED: bool = false;
 }
 
+#[cfg(feature = "internal-checker")]
+fn owns_independent_linked_read(project: &ScalarProject, body: &FunctionCallSites) -> bool {
+    has_prepared_fixed_read_contract(body) && closed_snapshot_history(body, true)
+        && project.modules.last().is_some_and(|module| is_linked_access_source(&module.source))
+}
+
+#[cfg(feature = "internal-checker")]
+fn check_independent_linked_read(
+    prepared: &PreparedCheckerProject, target: PreparedCallable, effects: &mut OrderedFailures,
+) -> Result<bool, ProjectCheck> {
+    let (project, calls) = prepared.parts();
+    let module = project.modules.get(target.0).ok_or(ProjectCheck::MissingRoot)?;
+    let body = calls.function_body(target.0, target.1, None).ok_or(ProjectCheck::MissingRootOccurrences)?;
+    if !owns_independent_linked_read(project, body) { return Err(ProjectCheck::Unsupported); }
+    let mut cursor = ExactCallCursor::arbitrary_root(body, &ScalarType::Unit).ok_or(ProjectCheck::Unsupported)?;
+    cursor.use_linked_checked_reads();
+    cursor.allow_extended_scalar_locals();
+    let owner = RefCell::new(effects);
+    let mut symbolic = CheckedCalls::<ProofFreeSymbolic<true>, false> {
+        project, calls, active: HashSet::from([target]), legacy_native_depth: 0, reached: HashSet::new(),
+        mixed_reached: None, actual_callback_routes: HashMap::new(), nominal_store_routes: HashMap::new(),
+        had_obligations: false, observer: ProofFreeSymbolic { ordinary_projected_effects: true,
+            citation_only: false, named_pair: false, named_mixed_pair: false, named_pair_work: 0 },
+        symbolic_module: target.0,
+    };
+    let result = symbolic.run_call_cursor::<false>(body, &module.source, cursor, None,
+        Some(OrderedCallCollection::new(&owner, None)), None, &[])?;
+    if !matches!(result, ActualCallResult::Unit | ActualCallResult::EmptyUnit) {
+        return Err(ProjectCheck::Unsupported);
+    }
+    Ok(symbolic.had_obligations)
+}
+
 fn check_unused_module<const COLLECT: bool, const ENTRY_EVIDENCE: bool, Proof: SymbolicRootProof>(
     prepared: &PreparedCheckerProject,
     module: &ScalarModule,
@@ -1547,6 +1580,16 @@ fn check_unused_module<const COLLECT: bool, const ENTRY_EVIDENCE: bool, Proof: S
         let body = calls.function_body(ordinal, item, None).ok_or(ProjectCheck::MissingRootOccurrences)?;
         if !function.generic_parameters.is_empty() || !function.overload_arms.is_empty() {
             return Err(ProjectCheck::Unsupported);
+        }
+        #[cfg(feature = "internal-checker")]
+        if !Proof::ENABLED && owns_independent_linked_read(project, body) {
+            let mut local = OrderedFailures::default();
+            let effects = failures.as_deref_mut().unwrap_or(&mut local);
+            active |= check_independent_linked_read(prepared, (ordinal, item), effects)?;
+            if let Some(record) = local.records.into_iter().next() {
+                return Err(ProjectCheck::Directive(record));
+            }
+            continue;
         }
         #[cfg(feature = "internal-checker")]
         if certified_launches.contains(&(ordinal, item)) {
