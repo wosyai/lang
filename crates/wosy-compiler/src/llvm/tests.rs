@@ -9864,3 +9864,30 @@ fn nested_fixed_array_storage_keeps_target_order_alignment_and_failures() {
     assert_eq!(memory::storage_type(&context, &bad_bits, &layout_index, ScalarTargetLayout::NATIVE64).unwrap_err(),
         "aggregate bit size exceeds LLVM DataLayout range");
 }
+
+#[test]
+fn check_obligations_are_typed_and_erased_in_both_ordinary_compiler_paths() {
+    let text=r#"%%start
+bool(bool) keep = fn(input) {
+    core.require(input, { .stdout = "CHECK_ONLY_WITNESS"; .stderr = ""; .code = 27; .files = []; });
+    core.narrow(input, { .stdout = ""; .stderr = "CHECK_ONLY_NARROW"; .code = 29; .files = []; });
+    input
+};
+bool result = keep(false);
+%%end"#;
+    let source=SourceIdentity::new("p".into(),"p".into(),"main.w".into(),"fixture".into());
+    for layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+        let parsed=parse_source(source.clone(),text.to_owned(),&[]);
+        let raw=derive_scalar_program_with_layout(&parsed.result,layout);
+        assert!(raw.diagnostics.is_empty(),"{:?}",raw.diagnostics);
+        let prepared=prepare_initializer_test(text,layout);
+        let validation=analyze_scalar_build(&prepared);
+        assert!(validation.diagnostics().is_empty(),"{:?}",validation.diagnostics());
+        for ir in [crate::emit_scalar_llvm_text(&raw).unwrap(),
+            crate::emit_scalar_build_single_module_llvm_text(&validation).unwrap(),
+            crate::emit_scalar_build_project_llvm_text(&validation).unwrap()] {
+            assert!(ir.contains("ret i1"),"{ir}");
+            assert!(!ir.contains("CHECK_ONLY_") && !ir.contains("core.require") && !ir.contains("core.narrow"),"{ir}");
+        }
+    }
+}
