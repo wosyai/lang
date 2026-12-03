@@ -2061,6 +2061,7 @@ fn framed_prepare_delta_never_selects_a_workspace_or_acknowledges_a_forged_reply
             // before receipt delivery must not apply even a genuine reply.
             assert!(store.snapshot(old_attempt.root).unwrap().is_some());
             assert_eq!(concurrent.acknowledged_build_source("app").unwrap().unwrap(), current);
+            assert!(concurrent.abandon("app", attempt).unwrap());
             fs::write(workspace.0.join("main.w"), INPUT.replace("first", "newer pending attempt")).unwrap();
             let newer = concurrent.stage("app").unwrap();
             assert_ne!(newer.root, old_attempt.root);
