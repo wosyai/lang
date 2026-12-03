@@ -8469,6 +8469,8 @@ enum OrderedProofPreparation {
     MatchOnly,
     #[cfg(feature = "internal-checker")]
     All,
+    #[cfg(feature = "internal-checker")]
+    DeclaredGraph,
 }
 
 struct PreparedProofModule {
@@ -8561,31 +8563,54 @@ impl PreparedProofModule {
         #[cfg_attr(not(feature = "internal-checker"), allow(unused_variables))] ordered: OrderedProofPreparation,
         #[cfg_attr(not(feature = "internal-checker"), allow(unused_variables))] configured_root: bool,
     ) -> Result<Self, ProjectCheck> {
-        let mut graph_sources: HashMap<_, _> = initialization_order.iter().map(|source| (source, false)).collect();
-        if graph_sources.len() != initialization_order.len() {
-            return Err(ProjectCheck::AmbiguousRoot);
-        }
-        if !graph_sources.contains_key(&source) {
-            return Err(ProjectCheck::MissingRoot);
-        }
-        for (module, namespaces) in &declarations {
-            let seen = graph_sources.get_mut(module.source()).ok_or(ProjectCheck::RootSourceOutsideInitOrder)?;
-            if std::mem::replace(seen, true) {
+        let startup: HashSet<_> = initialization_order.iter().cloned().collect();
+        if startup.len() != initialization_order.len() { return Err(ProjectCheck::AmbiguousRoot); }
+        if !startup.contains(&source) { return Err(ProjectCheck::MissingRoot); }
+        #[cfg(feature = "internal-checker")]
+        let declared_graph = matches!(ordered,OrderedProofPreparation::DeclaredGraph);
+        #[cfg(not(feature = "internal-checker"))]
+        let declared_graph = false;
+        let mut graph_sources = HashSet::new();
+        let mut logical_sources = HashSet::new();
+        for (module, _) in &declarations {
+            let id=module.source();
+            if !graph_sources.insert(id.clone()) || !logical_sources.insert((&id.project,&id.package,&id.path)) {
                 return Err(ProjectCheck::AmbiguousRoot);
             }
-            if namespaces.iter().any(|edge| !graph_sources.contains_key(&edge.target)) {
+        }
+        if !startup.is_subset(&graph_sources) { return Err(ProjectCheck::MissingRoot); }
+        if declared_graph {
+            if !dormant.is_empty() { return Err(ProjectCheck::Unsupported); }
+            let edges: HashMap<_, _> = declarations.iter().map(|(module,edges)|(module.source(),edges)).collect();
+            let mut closure=HashSet::new();
+            let mut pending=edges.keys().copied().filter(|id|
+                id.project==source.project && id.package==source.package).collect::<Vec<_>>();
+            while let Some(owner)=pending.pop() {
+                if !closure.insert(owner) { continue; }
+                let bindings=edges.get(owner).ok_or(ProjectCheck::RootSourceOutsideInitOrder)?;
+                for binding in bindings.iter() {
+                    if startup.contains(owner) && !startup.contains(&binding.target) {
+                        return Err(ProjectCheck::RootSourceOutsideInitOrder);
+                    }
+                    pending.push(&binding.target);
+                }
+            }
+            // Check the independently loaded closure; unrelated foreign
+            // declarations cannot become authored roots of this package.
+            if edges.keys().any(|id| !startup.contains(*id) && !closure.contains(*id)) {
                 return Err(ProjectCheck::RootSourceOutsideInitOrder);
             }
-        }
-        if graph_sources.values().any(|seen| !seen) {
-            return Err(ProjectCheck::MissingRoot);
-        }
-        if !dormant.is_empty() {
-            validate_dormant_source_boundaries(
-                &declarations, &source, |source| graph_sources.contains_key(source),
-                dormant.iter().map(|proof| &proof.declarations),
-            )?;
-            declarations.reserve(dormant.len());
+            declarations.sort_by_key(|(module,_)| !startup.contains(module.source()));
+        } else {
+            if graph_sources != startup || declarations.iter().flat_map(|(_,edges)|edges).any(
+                |edge|!startup.contains(&edge.target)) { return Err(ProjectCheck::RootSourceOutsideInitOrder); }
+            if !dormant.is_empty() {
+                validate_dormant_source_boundaries(
+                    &declarations, &source, |source| startup.contains(source),
+                    dormant.iter().map(|proof| &proof.declarations),
+                )?;
+                declarations.reserve(dormant.len());
+            }
         }
         let mut proofs = HashMap::new();
         for catalog in catalogs {
@@ -8615,7 +8640,7 @@ impl PreparedProofModule {
                 #[cfg(feature = "internal-checker")]
                 match ordered {
                     OrderedProofPreparation::None => {}
-                    OrderedProofPreparation::All => ordered_steps.push(PreparedOrderedProofSteps::prepare(definition)?),
+                    OrderedProofPreparation::All | OrderedProofPreparation::DeclaredGraph => ordered_steps.push(PreparedOrderedProofSteps::prepare(definition)?),
                     OrderedProofPreparation::MatchOnly => {
                         let is_match = definition.children().any(|node| node.kind() == SyntaxKind::ProofMatchBlock);
                         ordered_steps.push(if is_match { PreparedOrderedProofSteps::prepare(definition)? } else { None });
@@ -12890,6 +12915,9 @@ fn prepare_configured_ordered_check<const LOCAL_CATALOGS: bool>(
         return Ok(PreparedConfiguredCheck::Plain { owner: prepared, startup_count });
     }
     let startup_count = initialization_order.len();
+    let declared_graph = LOCAL_CATALOGS && scope == ScalarCheckerScope::CurrentPackage
+        && declarations.len().checked_add(proofs.len()).is_some_and(|count| count > startup_count);
+
     let configured_root = proofs.iter().find(|(proof, _)| proof.configured_contextual_root).map(|(proof, _)| proof.declarations.source());
     let has_contextual_catalog = proofs.iter().any(|(proof, _)| !proof.contextual_proofs.is_empty());
     if let Some(source) = configured_root {
@@ -12903,7 +12931,7 @@ fn prepare_configured_ordered_check<const LOCAL_CATALOGS: bool>(
     if LOCAL_CATALOGS && has_contextual_catalog {
         // Transport preparation authenticates every source, namespace edge,
         // catalog owner and call. Module count is not scope authority.
-        if initialization_order.is_empty() || !dormant.is_empty() {
+        if initialization_order.is_empty() || !dormant.is_empty() || declared_graph {
             return Err(ProjectCheck::Unsupported);
         }
         let mut sources = declarations;
@@ -12923,6 +12951,7 @@ fn prepare_configured_ordered_check<const LOCAL_CATALOGS: bool>(
         return Ok(PreparedConfiguredCheck::Contextual { owner, effects, startup_count });
     }
     let ordered = match (LOCAL_CATALOGS, scope) {
+        (true, ScalarCheckerScope::CurrentPackage) if declared_graph => OrderedProofPreparation::DeclaredGraph,
         (true, ScalarCheckerScope::CurrentPackage) => OrderedProofPreparation::All,
         (true, ScalarCheckerScope::MainFlowOnly) => OrderedProofPreparation::MatchOnly,
         (false, _) => OrderedProofPreparation::None,
