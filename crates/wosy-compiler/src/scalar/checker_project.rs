@@ -16416,7 +16416,7 @@ fn run_private_named_after_startup(
             }
             if !observer.complete(&invoked) { return Err(ProjectCheck::Unsupported); }
         } else if invoked.len() <= 1 && (activation_count <= 1 || plans.len() == 1) {
-            observe_capped_bare_receipts(observer, &mut trace, invoked.iter().copied().next())?;
+            observe_capped_bare_receipts(observer, &mut trace, invoked.iter().copied().next(), None)?;
         } else {
             for observed in std::mem::take(&mut trace.named_observations) {
                 observe_capped_bare_receipt(observer, &mut trace, &invoked, None, observed)?;
@@ -16594,7 +16594,7 @@ fn publish_capped_bare_observation(observer: &mut MainFlowProofObserver<'_>, obs
 #[cfg(feature = "internal-checker")]
 fn observe_capped_bare_receipts(
     observer: &mut MainFlowProofObserver<'_>, trace: &mut failure_search::StartUpSearch,
-    invoked: Option<PreparedCallable>,
+    invoked: Option<PreparedCallable>, root: Option<&SourceIdentity>,
 ) -> Result<(), ProjectCheck> {
     // Generalized recollection multiplies the guard work by the number of
     // observed activations. Charge the full upper bound before testing any
@@ -16609,7 +16609,9 @@ fn observe_capped_bare_receipts(
             .ok_or(ProjectCheck::Unsupported)?).ok_or(ProjectCheck::Unsupported)?;
     }
     for observed in std::mem::take(&mut trace.named_observations) {
-        if invoked != Some(observed.target) { return Err(ProjectCheck::Unsupported); }
+        if invoked != Some(observed.target) || root.is_some_and(|root| &observed.site.source != root) {
+            return Err(ProjectCheck::Unsupported);
+        }
         publish_capped_bare_observation(observer, observed);
     }
     if !observer.complete(&invoked.into_iter().collect()) { return Err(ProjectCheck::Unsupported); }

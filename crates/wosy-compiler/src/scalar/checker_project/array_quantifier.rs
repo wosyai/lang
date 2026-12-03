@@ -596,10 +596,10 @@ impl<'a> Cohort<'a> {
         let bare_evidence = scalar.map(|mut observer| {
             if trace.named_observations.len() != scalar_observations { return Err(ProjectCheck::Unsupported); }
             if bare.len() == 1 {
-                observe_capped_bare_receipts(&mut observer, &mut trace, invoked_scalars.iter().copied().next(), root)?;
+                observe_capped_bare_receipts(&mut observer, &mut trace, invoked_scalars.iter().copied().next(), Some(root))?;
             } else {
                 for observed in std::mem::take(&mut trace.named_observations) {
-                    observe_capped_bare_receipt(&mut observer, &mut trace, &invoked_scalars, root, observed)?;
+                    observe_capped_bare_receipt(&mut observer, &mut trace, &invoked_scalars, Some(root), observed)?;
                 }
                 if !observer.complete(&invoked_scalars) { return Err(ProjectCheck::Unsupported); }
             }

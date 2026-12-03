@@ -7392,9 +7392,9 @@ impl ProjectCallSiteResults {
         if rank_self.is_some_and(|(owner, _, span)| !source_set.contains(owner) || !startup_uses.contains_key(&(owner, span))) {
             return None;
         }
-        let candidate = |span: &SourceSpan, uses: &HashMap<(&SourceIdentity, ByteSpan), Vec<OccurrenceOrdinal>>|
+        let candidate = |span: &SourceSpan, uses: &HashMap<(&SourceIdentity, ByteSpan), Vec<(&SourceIdentity, OccurrenceOrdinal)>>|
             uses.contains_key(&(&span.source, span.range));
-        let resolved = |call: &ResolvedCallTarget, uses: &HashMap<(&SourceIdentity, ByteSpan), Vec<OccurrenceOrdinal>>|
+        let resolved = |call: &ResolvedCallTarget, uses: &HashMap<(&SourceIdentity, ByteSpan), Vec<(&SourceIdentity, OccurrenceOrdinal)>>|
             matches!(call, ResolvedCallTarget::ModuleCallable { source, declaration_span, .. }
                 if uses.contains_key(&(source, *declaration_span)));
         let mut work = 0;
