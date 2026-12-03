@@ -3,28 +3,33 @@
 typedef unsigned long long u64;
 static unsigned char pool[17];
 static unsigned issued, released;
+#ifdef MIXED
+enum { extra = 1 };
+#else
+enum { extra = 0 };
+#endif
 static const unsigned char poison = 0xDB;
 static void require(int yes) { if (!yes) __builtin_trap(); }
 void *__wosy_core_alloc(u64 bytes, u64 alignment) {
-    require(issued == released && issued < 2 && bytes == 2u + issued && alignment == 1);
+    require(issued == released && issued < 2u + extra && bytes == 2u + issued - extra && alignment == 1);
     for (unsigned i = 0; i < sizeof pool; ++i) pool[i] = poison;
     ++issued;
     return pool + 3;
 }
 void __wosy_core_free(void *p) {
     require(issued == released + 1 && p == pool + 3);
-    unsigned n = released + 2;
+    unsigned n = released + 2 - extra;
     for (unsigned i = 0; i < sizeof pool; ++i) {
         unsigned char expected = poison;
         if (i >= 3 && i < 3 + n)
-            expected = released ? (unsigned char)(3 + 2*(i-3)) : (unsigned char)(11 + 2*(i-3));
+            expected = released < extra ? pool[i] : released > extra ? (unsigned char)(3 + 2*(i-3)) : (unsigned char)(11 + 2*(i-3));
         require(pool[i] == expected);
     }
     ++released;
 }
 void __wosy_core_system_panic(void) { __builtin_trap(); }
 extern int wosy_authored_main(void);
-int check(void) { require(wosy_authored_main() == 0 && issued == 2 && released == 2); return 0; }
+int check(void) { require(wosy_authored_main() == 0 && issued == 2u + extra && released == issued); return 0; }
 #ifndef WASI
 int main(void) { return check(); }
 #endif

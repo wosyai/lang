@@ -23,12 +23,13 @@ with tempfile.TemporaryDirectory(prefix="wosy-fixed-copy-move-") as directory:
         subprocess.run(args, cwd=repo, env=env, check=True)
     run("cargo", "test", "--offline", "-p", "wosy-compiler", "--lib",
         "fixed_copy_owning_argument_enters_sealed_runtime_formal_and_returns_one_owner")
-    for route in ("standalone", "project"):
+    for route in ("standalone", "project", "standalone-mixed", "project-mixed"):
+        define = ["-DMIXED"] if route.endswith("-mixed") else []
         exe = tmp / "control"
-        run(clang, "-O0", harness, tmp / f"native64-{route}-control.ll", "-o", exe)
+        run(clang, "-O0", *define, harness, tmp / f"native64-{route}-control.ll", "-o", exe)
         run(exe)
         flags = ("--target=wasm32-unknown-wasi", "-O0", "-ffreestanding")
-        run(clang, *flags, "-DWASI", "-c", harness, "-o", tmp / "harness.o")
+        run(clang, *flags, *define, "-DWASI", "-c", harness, "-o", tmp / "harness.o")
         run(clang, *flags, "-c", tmp / f"wasm32-{route}-control.ll", "-o", tmp / "lesson.o")
         wasm = tmp / "control.wasm"
         run(linker, "--no-entry", "--export=check", tmp / "harness.o", tmp / "lesson.o", "-o", wasm)

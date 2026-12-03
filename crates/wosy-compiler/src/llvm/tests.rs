@@ -11551,10 +11551,6 @@ if (roundtrip(2)");
                 (false, emit_scalar_build_single_module_llvm(&checked)),
                 (true, emit_scalar_build_project_llvm(&checked)),
             ] {
-                if !closed {
-                    assert!(matches!(llvm, Err(error) if error.contains("core.array_len requires a closed exact returned array extent")));
-                    continue;
-                }
                 let llvm = llvm.unwrap().to_text();
                 let relay = self_tail_test_symbol(source, project, "relay");
                 let caller = self_tail_test_body(&llvm, "i64", &self_tail_test_symbol(source, project, "roundtrip"));
@@ -11574,6 +11570,7 @@ if (roundtrip(2)");
                 if let Some(out) = std::env::var_os("WOSY_ARRAY_IDENTITY_IR_DIR") {
                     let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
                     let route = if project { "project" } else { "standalone" };
+                    let route = if closed {route.to_string()} else {format!("{route}-mixed")};
                     let controlled = llvm.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
                     assert_ne!(controlled, llvm);
                     std::fs::write(std::path::PathBuf::from(out).join(format!("{target}-{route}-control.ll")),
@@ -11611,10 +11608,6 @@ if (roundtrip(2)");
                 (false, emit_scalar_build_single_module_llvm(&checked)),
                 (true, emit_scalar_build_project_llvm(&checked)),
             ] {
-                if !closed {
-                    assert!(matches!(llvm, Err(error) if error.contains("core.array_len requires a closed exact owning formal extent")));
-                    continue;
-                }
                 let llvm = llvm.unwrap().to_text();
                 let inspect = self_tail_test_symbol(source, project, "inspect");
                 let callee = llvm.split_once(&format!("define internal {{ ptr, i64 }} @{inspect}({{ ptr, i64 }} %values)"))
@@ -11634,6 +11627,7 @@ if (roundtrip(2)");
                 if let Some(out) = std::env::var_os("WOSY_ARRAY_FORMAL_OBSERVE_IR_DIR") {
                     let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
                     let route = if project { "project" } else { "standalone" };
+                    let route = if closed {route.to_string()} else {format!("{route}-mixed")};
                     let controlled = llvm.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
                     assert_ne!(controlled, llvm);
                     std::fs::write(std::path::PathBuf::from(out).join(format!("{target}-{route}-control.ll")),
@@ -11702,10 +11696,6 @@ if (roundtrip(2)");
                 (false, emit_scalar_build_single_module_llvm(&checked)),
                 (true, emit_scalar_build_project_llvm(&checked)),
             ] {
-                if !closed {
-                    assert!(matches!(llvm, Err(error) if error.contains("core.array_len requires a closed exact owning formal extent")));
-                    continue;
-                }
                 let llvm = llvm.unwrap().to_text();
                 let symbol = |name| self_tail_test_symbol(source, project, name);
                 for (wrapper, target) in [("bridge_two", "bridge_one"), ("bridge_one", "inspect")] {
@@ -11726,6 +11716,7 @@ if (roundtrip(2)");
                 if let Some(out) = std::env::var_os("WOSY_ARRAY_FORMAL_FORWARD_IR_DIR") {
                     let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
                     let route = if project { "project" } else { "standalone" };
+                    let route = if closed {route.to_string()} else {format!("{route}-mixed")};
                     let controlled = llvm.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
                     assert_ne!(controlled, llvm);
                     std::fs::write(std::path::PathBuf::from(out).join(format!("{target}-{route}-control.ll")),
@@ -12559,7 +12550,7 @@ if (three() != 3) { core.system_panic(); };
 %%end";
     let mixed = text.replace("if (two()", "unit(u64) ordinary = fn(count) { u8[count] array; array = relay(array); }; ordinary(1);\nif (two()");
     for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
-        for (closed, text) in [(true, text), (false, mixed.as_str())] {
+        for text in [text, mixed.as_str()] {
             let prepared = prepare_initializer_test(text, layout);
             let checked = analyze_scalar_build(&prepared);
             assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());

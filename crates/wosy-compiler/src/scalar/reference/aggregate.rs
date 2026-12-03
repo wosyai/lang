@@ -8242,6 +8242,8 @@ fn seal_array_descriptor_identities(
     result: &mut ClosedAggregates,
 ) {
     if requests.is_empty() && widened_receives.is_empty() { return; }
+    // A caller can carry the descriptor without asking for its length. It joins
+    // an already-required ABI; it cannot initiate an otherwise unrelated change.
     let observations: HashMap<_, _> = requests.iter().map(|(key, _, obs)| (*key, obs.0)).collect();
     let mut candidates = HashMap::new();
     for (&caller, body) in bodies {
@@ -8249,24 +8251,24 @@ fn seal_array_descriptor_identities(
         if !body.is_monomorphic || caller.2.is_some() { continue; }
         let observation = observations.get(&caller).copied();
         for (call, binding, destination) in facts.array_rebinds.values() {
-        let Some(&(ordinal, moved, ref source)) = facts.array_calls.get(call) else { continue };
-        let points = &body.cfg.initial_points;
-        let Some(target) = target_body(declarations, body.cfg, *call).filter(|target| routes.contains_key(target))
-        else { continue };
-        let proved_local = result.bodies.get(&caller).is_some_and(|plan| plan.literal_array.is_some());
-        if source != binding || !body.cfg.allocations.contains(binding) || proved_local
-            || !matches!(&points[call.0].kind, CfgPointKind::Call { argument_points, .. }
-                if matches!(argument_points.as_slice(), [read]
-                    if matches!(&points[read.0].kind, CfgPointKind::Read { binding: actual } if actual == binding)
-                        && points[read.0].successors.as_slice() == [moved]))
-            || !matches!(&points[moved.0].kind, CfgPointKind::Move { place, owner, .. }
-                if owner == binding && place.binding == *binding && place.projections.is_empty())
-            || points[moved.0].successors.as_slice() != [*call]
-        {
-            continue;
-        }
-        candidates.insert((caller, ordinal.0), (target, binding.declaration_span,
-            OwningDescriptorDestination::Rebind { place: destination.0, observation }));
+            let Some(&(ordinal, moved, ref source)) = facts.array_calls.get(call) else { continue };
+            let points = &body.cfg.initial_points;
+            let Some(target) = target_body(declarations, body.cfg, *call).filter(|target| routes.contains_key(target))
+            else { continue };
+            let proved_local = result.bodies.get(&caller).is_some_and(|plan| plan.literal_array.is_some());
+            if source != binding || !body.cfg.allocations.contains(binding) || proved_local
+                || !matches!(&points[call.0].kind, CfgPointKind::Call { argument_points, .. }
+                    if matches!(argument_points.as_slice(), [read]
+                        if matches!(&points[read.0].kind, CfgPointKind::Read { binding: actual } if actual == binding)
+                            && points[read.0].successors.as_slice() == [moved]))
+                || !matches!(&points[moved.0].kind, CfgPointKind::Move { place, owner, .. }
+                    if owner == binding && place.binding == *binding && place.projections.is_empty())
+                || points[moved.0].successors.as_slice() != [*call]
+            {
+                continue;
+            }
+            candidates.insert((caller, ordinal.0), (target, binding.declaration_span,
+                OwningDescriptorDestination::Rebind { place: destination.0, observation }));
         }
     }
     for &(caller, body, point, call, owner, receiver, replace) in widened_receives {
@@ -8300,7 +8302,9 @@ fn seal_array_descriptor_identities(
                     OwningDescriptorDestination::Rebind { place, observation } => {
                         plan.same_array_rebinds.insert(call, place);
                         plan.array_descriptor_rebinds.insert(call, (binding, place));
-                        plan.replacement_extent_observation = observation;
+                        if let Some(observation) = observation {
+                            plan.replacement_extent_observation = Some(observation);
+                        }
                     }
                     OwningDescriptorDestination::Local { declaration: receiver, replace } => {
                         plan.widened_owning_receives.insert(call, (binding, receiver, replace));
