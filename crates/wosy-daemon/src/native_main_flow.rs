@@ -43,6 +43,8 @@ impl<C: NativeMainFlowChecker> EmbeddedMainFlowChecker for NativeMainFlowBinding
         }
     }
 
+    fn accepts_local_graphs(&self)->bool {self.checker.accepts_graph()}
+
     fn evaluate(
         &self, input: &MainFlowSourceInput, previous: Option<&Self::Report>,
     ) -> Result<MainFlowEvaluation<Self::Report>> {
@@ -50,9 +52,19 @@ impl<C: NativeMainFlowChecker> EmbeddedMainFlowChecker for NativeMainFlowBinding
             pointer_size: input.layout().pointer_size,
             pointer_alignment: input.layout().pointer_alignment,
         };
-        let Some(source) = NativeMainFlowSource::verify(
-            input.source(), input.text(), input.categories(), input.shape().0, input.profile(), layout,
-        ) else { return Ok(MainFlowEvaluation::Unavailable); };
+        let source=if let Some(modules)=input.modules() {
+            let authored=modules.iter().map(|module|wosy_compiler::NativeMainFlowModule {
+                source:module.source(),text:module.text(),roles:module.role_stamp().0,
+                edges:module.edges().iter().map(|edge|wosy_compiler::NativeMainFlowEdge{
+                    target:edge.target(),binding:edge.import().binding.clone(),
+                    span:wosy_syntax::ByteSpan::new(edge.import().span.start,edge.import().span.end),
+                }).collect(),
+            }).collect();
+            NativeMainFlowSource::verify_graph(authored,input.categories(),input.shape().0,input.profile(),layout)
+        } else {
+            NativeMainFlowSource::verify(input.source(),input.text(),input.categories(),input.shape().0,input.profile(),layout)
+        };
+        let Some(source)=source else {return Ok(MainFlowEvaluation::Unavailable);};
         let progress = self.checker.check(&source, previous)?;
         let report = match &progress {
             NativeCheckProgress::Complete(report) | NativeCheckProgress::Partial(report)

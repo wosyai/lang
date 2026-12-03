@@ -5,7 +5,7 @@ use serde::ser::{SerializeSeq, SerializeStruct};
 use serde::{Deserialize, Serialize, Serializer};
 
 mod main_flow;
-pub use main_flow::{local_main_flow_role_stamp, LOCAL_MAIN_FLOW_ROLES, main_flow_semantic_shape, verify_main_flow_source, MAIN_FLOW_SOURCE_CONTRACT};
+pub use main_flow::{local_main_flow_role_stamp, LOCAL_MAIN_FLOW_ROLES, main_flow_semantic_shape, verify_main_flow_source, verify_local_main_flow_source, MAIN_FLOW_SOURCE_CONTRACT};
 
 #[derive(pest_derive::Parser)]
 #[grammar = "grammar.pest"]

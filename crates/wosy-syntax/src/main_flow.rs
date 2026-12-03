@@ -108,6 +108,12 @@ pub fn local_main_flow_role_stamp(root: &super::CstNode, authored: &str) -> Opti
             Kind::BindingDecl=>"binding",Kind::TypeSpec=>"type-spec",Kind::TypeName=>"type-name",
             Kind::ReceiverList=>"receivers",Kind::Receiver=>"receiver",Kind::OutputList=>"outputs",
             Kind::QualifiedMember=>"qualified-member",Kind::FieldAccess=>"field-access",
+            Kind::Binary=>"binary",Kind::Unary=>"unary",Kind::Operator=>"operator",
+            Kind::Parenthesized=>"parenthesized",Kind::FunctionDecl=>"function",
+            Kind::CallableType=>"callable-type",Kind::Parameters=>"parameters",
+            Kind::Block=>"block",Kind::FinalOutputList=>"final-output",
+            Kind::CallableOutput=>"callable-output",Kind::BlockItem=>"block-item",
+            Kind::IfExpr=>"if",Kind::ExternDecl=>"extern",Kind::ExternFunction=>"extern-function",
             _=>return None,
         };
         let range=element.text_range();
@@ -124,4 +130,14 @@ pub fn local_main_flow_role_stamp(root: &super::CstNode, authored: &str) -> Opti
     }
     if cursor!=authored.len(){return None}
     Some(*roles.finalize().as_bytes())
+}
+
+
+pub fn verify_local_main_flow_source(
+    source: &SourceIdentity,text:&str,categories:&[String],expected:[u8;32],
+) -> Option<FreshParseResult> {
+    if blake3::hash(text.as_bytes()).to_hex().as_str()!=source.revision {return None;}
+    let fresh=super::parse_with_snapshot(source.clone(),text.to_owned(),categories);
+    let parsed=fresh.result();
+    (parsed.is_valid() && local_main_flow_role_stamp(&parsed.canonical_root.root,&parsed.text)?==expected).then_some(fresh)
 }

@@ -18,6 +18,9 @@ pub struct NativeMainFlowVersion {
 /// here, without accepting another compiler's declaration IDs.
 pub struct NativeMainFlowSource {
     parsed: FreshParseResult,
+    graph: Vec<(FreshParseResult,Vec<super::ScalarNamespaceBinding>)>,
+    entry_bindings: Vec<super::ScalarNamespaceBinding>,
+    initialization_order: Vec<SourceIdentity>,
     layout: ScalarTargetLayout,
     profile: String,
     categories: Box<[String]>,
@@ -33,7 +36,52 @@ impl NativeMainFlowSource {
             return None;
         }
         let parsed = wosy_syntax::verify_main_flow_source(owner, authored, categories, shape)?;
-        Some(Self { parsed, profile: profile.to_owned(), layout, categories: categories.into(), shape })
+        Some(Self { parsed, graph:vec![],entry_bindings:vec![],initialization_order:vec![owner.clone()], profile: profile.to_owned(), layout, categories: categories.into(), shape })
+    }
+
+    /// Receive only authenticated authored graph primitives; reconstruct all
+    /// syntax, verify edges against authored declarations, and use the same
+    /// namespace input to ordinary scalar project preparation as Build.
+    pub fn verify_graph(
+        authored:Vec<NativeMainFlowModule<'_>>, categories:&[String], shape:[u8;32],
+        profile:&str,layout:ScalarTargetLayout,
+    )->Option<Self> {
+        if authored.is_empty() || profile.is_empty() || !matches!(layout,ScalarTargetLayout::NATIVE64|ScalarTargetLayout::WASM32) {return None;}
+        let mut observed=std::collections::HashSet::new();
+        let mut modules=Vec::with_capacity(authored.len());
+        for module in &authored {
+            if !observed.insert((module.source.package.as_str(),module.source.path.as_str())) {return None;}
+            let parsed=wosy_syntax::verify_local_main_flow_source(module.source,module.text,categories,module.roles)?;
+            let declarations=super::derive_scalar_declarations_from_cst(&parsed.result().canonical_root);
+            let namespaces:Vec<_>=declarations.namespaces().collect();
+            if namespaces.len()!=module.edges.len(){return None;}
+            let mut bindings=Vec::new();
+            for (namespace,edge) in namespaces.into_iter().zip(&module.edges) {
+                let target=authored.get(edge.target)?.source;
+                if target.project!=module.source.project || namespace.binding!=edge.binding || namespace.package!=target.package
+                    || namespace.path!=target.path || namespace.span!=edge.span {return None;}
+                bindings.push(super::ScalarNamespaceBinding{binding:edge.binding.clone(),target:target.clone(),span:edge.span});
+            }
+            modules.push((parsed,bindings));
+        }
+        let mut initialization_order=Vec::new();
+        let mut states=vec![0u8;authored.len()];
+        let mut agenda=vec![(0,false)];
+        while let Some((index,complete))=agenda.pop() {
+            if complete {
+                states[index]=2;
+                initialization_order.push(authored[index].source.clone());
+                continue;
+            }
+            match states[index] {2=>continue,1=>return None,_=>{}}
+            states[index]=1;
+            agenda.push((index,true));
+            agenda.extend(authored[index].edges.iter().rev().map(|edge|(edge.target,false)));
+        }
+        if states.iter().any(|state|*state!=2){return None;}
+        let mut modules=modules.into_iter();
+        let (parsed,entry_bindings)=modules.next()?;
+        Some(Self{parsed,entry_bindings,initialization_order,graph:modules.collect(),layout,profile:profile.into(),categories:categories.into(),shape})
     }
 
     /// Exact configuration used to verify this authored input.
@@ -45,8 +93,9 @@ impl NativeMainFlowSource {
     pub fn source_text(&self) -> &str { &self.parsed.result().text }
 
     fn owns(&self, span: &SourceSpan) -> bool {
-        span.source == self.canonical().source
-            && self.source_text().get(span.range.start as usize..span.range.end as usize).is_some()
+        std::iter::once(&self.parsed).chain(self.graph.iter().map(|(parsed,_)|parsed))
+            .any(|parsed| parsed.result().source==span.source &&
+                parsed.result().text.get(span.range.start as usize..span.range.end as usize).is_some())
     }
 
     /// Validate projected authored locations, without normalizing, sorting,
@@ -62,6 +111,19 @@ impl NativeMainFlowSource {
                     [ &file.path_span, &file.bytes_span ].into_iter().flatten().all(|span| self.owns(span))),
         })
     }
+}
+
+pub struct NativeMainFlowModule<'a>{
+    pub source:&'a SourceIdentity,
+    pub text:&'a str,
+    pub roles:[u8;32],
+    pub edges:Vec<NativeMainFlowEdge>,
+}
+
+pub struct NativeMainFlowEdge {
+    pub target:usize,
+    pub binding:String,
+    pub span:wosy_syntax::ByteSpan,
 }
 
 #[derive(Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -121,6 +183,7 @@ pub trait NativeMainFlowChecker: Send + Sync + 'static {
     /// Cheap and non-reentrant. A native binding observes this before
     /// querying or returning a report from cache.
     fn version(&self) -> NativeMainFlowVersion;
+    fn accepts_graph(&self)->bool {false}
 
     /// Produce statements of fact and deferred intents only. The native
     /// evaluator must not write diagnostics, invoke tools, or apply effects.
