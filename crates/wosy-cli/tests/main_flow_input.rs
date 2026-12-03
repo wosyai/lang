@@ -1611,7 +1611,7 @@ fn fixture_provider_resumes_only_authenticated_partial_support_after_reopening()
         fs::write(project.0.join("main.w"), comment.replace("\"first\"", "\"different effect\"")).unwrap();
         select(&mut client, &store).await;
         let executable_edit = client.acknowledged_build_source("app").unwrap().unwrap();
-        let (changed, _) = execute(gate(&store, 71, 42), executable_edit, "dev").await;
+        let (changed, _) = execute(gate(&store, 71, 42), executable_edit.clone(), "dev").await;
         assert_eq!(changed.completion(), MainFlowCheckCompletion::Partial);
         assert_eq!(changed.origin(), MainFlowCheckOrigin::Derived);
         assert_eq!(cold.load(Ordering::SeqCst), 5);
