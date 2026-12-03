@@ -1430,6 +1430,8 @@ fn exercise_first_selected_pair(run_tools: bool) {
         manifest = manifest.replace(r#""fixture-must-not-build""#, r#""python3", "ordinary_wasip1_pair.py", "build""#)
             .replace(r#""fixture-must-not-run""#, r#""python3", "ordinary_wasip1_pair.py", "run""#)
             .replace("[targets.app.profiles.dev]", "[targets.app.profiles.dev]\ncomptime_builder = \"nominal\"\ncomptime_runner = \"nominal\"\nbuild_permissions = []\nbuild_mounts = []");
+        manifest.push_str("\n[comptime.prepare]\nwatch = [\"watch.txt\"]\n");
+        fs::write(project.join("watch.txt"), b"first exact watched input").unwrap();
         fs::write(project.join("ordinary_wasip1_pair.py"), include_str!("fixtures/ordinary_wasip1_pair.py")).unwrap();
     }
     fs::write(project.join("wosy.toml"), manifest).unwrap();
@@ -1500,6 +1502,22 @@ u32 different = solve(7, 13);
             assert_eq!(fs::read_dir(&stage).unwrap().count(), 0);
             assert!(!project.join("artifact").exists());
             assert_eq!(owner.retained_evidence_count().unwrap(), Some(1));
+            let old_result = selected.result_root();
+            let old_watches = &selected.inputs().manifest.comptime.as_ref().unwrap().watches;
+            assert_eq!(old_watches.len(), 1);
+            fs::write(project.join("watch.txt"), b"second exact watched input").unwrap();
+            let revised = client.prepare_selected_pair_ordinary_inputs(
+                &owner, &stage, &project.join("artifact"), wosy_cli::source_state::SelectedPairToolBudget {
+                    watch_limits: wosy_project::packages::ComptimeWatchLimits::default(),
+                    evaluator_ir_bytes: 1 << 20, evaluator_module_bytes: 1 << 20, timeout: None,
+                }, || false,
+            ).await.unwrap().expect("watched-only edit is a new exact result");
+            assert_eq!(revised.source().selection().root, first.root);
+            assert_ne!(revised.result_root(), old_result);
+            assert_ne!(&revised.inputs().manifest.comptime.as_ref().unwrap().watches, old_watches);
+            assert_eq!(revised.partition(), selected.partition());
+            assert_eq!(owner.retained_evidence_count().unwrap(), Some(2));
+
         }
         drop(owner);
         drop(session);
@@ -1512,7 +1530,7 @@ u32 different = solve(7, 13);
         let SelectedPairComptimePreparation::Ready(owner) =
             session.prepare_unique_selected_pair_wasip1("dev".into(), LIMITS, 1 << 20, 11).await.unwrap()
             else { panic!("reopened exact source must have its owned pair"); };
-        assert_eq!(owner.retained_evidence_count().unwrap(), Some(usize::from(run_tools)));
+        assert_eq!(owner.retained_evidence_count().unwrap(), Some(if run_tools { 2 } else { 0 }));
         drop(owner);
         drop(session);
         fs::write(project.join("main.w"), r#"%%start
