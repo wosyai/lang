@@ -709,11 +709,12 @@ impl BuildDiagnosticSession<'_> {
                 if analysis.is_ok() { released?; }
             }
             let analysis = analysis?;
-            Ok(BuildDiagnosticResponse::BuildDiagnostics {
+            worker.check_active()?;
+            lease.finish_current(|| BuildDiagnosticResponse::BuildDiagnostics {
                 version, source_root: analysis.source_root, profile,
                 preparation: analysis.preparation, receipt: analysis.key.digest(),
                 phase: analysis.phase, origin: analysis.origin, diagnostics: analysis.diagnostics,
-            })
+            }).ok_or_else(|| BuildRequestRejection::Expired.into())
         }).await?
     }
 }

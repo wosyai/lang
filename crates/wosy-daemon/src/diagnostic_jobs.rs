@@ -62,20 +62,23 @@ impl LeasedDiagnosticJob {
 
     pub(super) async fn release(self, worker: &QueryWorker) -> Result<bool> {
         if worker.store.diagnostic_job_epoch.get() != Some(&self.job.epoch) { return Ok(false); }
-        let plan = worker.diagnostic_job_cleanup(move |store| {
-            let mut tx = store.tree.begin()?;
-            let index = self.job.key()?;
-            let Some(record) = tx.get_for_update(&index)? else { return Ok(None); };
-            let observed: Job = serde_json::from_slice(&record)?;
-            if observed != self.job { return Err("diagnostic job record changed".into()); }
-            tx.delete(&index)?;
-            Ok(Some(tx))
-        }).await?;
-        let Some(mut tx) = plan else { return Ok(false); };
-        match tx.commit().await {
-            Ok(()) => Ok(true),
-            Err(surrealkv::Error::TransactionWriteConflict) => Ok(false),
-            Err(error) => Err(error.into()),
+        loop {
+            let job = self.job.clone();
+            let plan = worker.diagnostic_job_cleanup(move |store| {
+                let mut tx = store.tree.begin()?;
+                let index = job.key()?;
+                let Some(record) = tx.get_for_update(&index)? else { return Ok(None); };
+                let observed: Job = serde_json::from_slice(&record)?;
+                if observed != job { return Err("diagnostic job record changed".into()); }
+                tx.delete(&index)?;
+                Ok(Some(tx))
+            }).await?;
+            let Some(mut tx) = plan else { return Ok(false); };
+            match tx.commit().await {
+                Ok(()) => return Ok(true),
+                Err(surrealkv::Error::TransactionWriteConflict) => continue,
+                Err(error) => return Err(error.into()),
+            }
         }
     }
 }
