@@ -551,6 +551,17 @@ impl<'a> InitializerFacts<'a> {
             .ok_or(InitializerFactsError::Malformed("initializer occurrence"))
     }
 
+    pub(crate) fn checked_bool_module_member(&self, expression:&ScalarExpression) -> Result<&'a SourceSpan,InitializerFactsError> {
+        let ordinal=self.expression(expression)?;
+        if *self.checked_expression_type(expression)?!=ScalarType::Bool {
+            return Err(InitializerFactsError::Unsupported("initializer member must be boolean"));
+        }
+        match self.topology.identities.members.get(&ordinal) {
+            Some(InitializationMember::Module{declaration,..})=>Ok(declaration),
+            _=>Err(InitializerFactsError::Unsupported("initializer member is not a module declaration")),
+        }
+    }
+
     pub(crate) fn checked_external_scalar(&self, expression:&ScalarExpression, expected:&ScalarType) -> bool {
         let Ok(ordinal)=self.expression(expression) else { return false; };
         let Some(ModuleInitializationCallTarget::Extern(_))=self.topology.call_targets.get(&ordinal) else { return false; };

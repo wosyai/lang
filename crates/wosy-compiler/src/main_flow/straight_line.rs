@@ -46,8 +46,8 @@ impl NativeMainFlowChecker for StraightLineCheck {
         for (authored,edges) in &source.graph {
             let root=authored.result().canonical_root.root.children().find(|node|node.kind()==SyntaxKind::Root).ok_or("missing imported source root")?;
             if root.children().any(|node| !match node.kind() {
-                SyntaxKind::BoundaryStart|SyntaxKind::BoundaryEnd|SyntaxKind::TypedComment|SyntaxKind::FunctionDecl|SyntaxKind::NamespaceDecl=>true,
-                SyntaxKind::Item=>node.children().all(|item|matches!(item.kind(),SyntaxKind::FunctionDecl|SyntaxKind::NamespaceDecl)),
+                SyntaxKind::BoundaryStart|SyntaxKind::BoundaryEnd|SyntaxKind::TypedComment|SyntaxKind::FunctionDecl|SyntaxKind::NamespaceDecl|SyntaxKind::BindingDecl|SyntaxKind::ExternDecl=>true,
+                SyntaxKind::Item=>node.children().all(|item|matches!(item.kind(),SyntaxKind::FunctionDecl|SyntaxKind::NamespaceDecl|SyntaxKind::TopLevelItem|SyntaxKind::BindingDecl|SyntaxKind::ExternDecl)),
                 _=>false,
             }) {return Err("unsupported initializer or declaration in imported Check module".into());}
             graph.push((derive_scalar_declarations_from_cst(&authored.result().canonical_root),edges.clone()));
@@ -65,7 +65,13 @@ impl NativeMainFlowChecker for StraightLineCheck {
         let modules=&checked.project().modules;
         let owner = |module:usize,range:ByteSpan| SourceSpan::new(modules[module].source.clone(),range);
         let loc = |range:ByteSpan| owner(0,range);
-        let facts = checked.initializer_facts(0).map_err(|e| format!("Check initialization facts: {e:?}"))?;
+        let facts:Vec<_>=(0..modules.len()).map(|module|checked.initializer_facts(module))
+            .collect::<Result<_,_>>().map_err(|e|format!("Check initialization facts: {e:?}"))?;
+        let order:Vec<_>=checked.project().initialization_order.iter().map(|source|
+            modules.iter().position(|module|&module.source==source).ok_or("missing prepared initialization module"))
+            .collect::<Result<_,_>>()?;
+        let mut ranks=vec![0;modules.len()];
+        for (rank,&module) in order.iter().enumerate(){ranks[module]=rank;}
         let mut closed_functions = BTreeMap::new();
         let mut package_roots=Vec::new();
         let reached=std::cell::RefCell::new(std::collections::BTreeSet::new());
@@ -97,7 +103,7 @@ impl NativeMainFlowChecker for StraightLineCheck {
             closed_functions.insert((module,function.name_span.start,function.name_span.end),(&function.parameters,body,nodes,prefix));
         }
         }
-        let evaluate_call = |expression:&Expr, frame:Option<FunctionKey>, arity:usize| -> Result<CallBody<'_>,Fault> {
+        let evaluate_call = |initializer:usize,expression:&Expr, frame:Option<FunctionKey>, arity:usize| -> Result<CallBody<'_>,Fault> {
             let (source,span) = if let Some(frame)=frame {
                 let nodes=&closed_functions.get(&frame).ok_or("missing Check caller")?.2;
                 let crate::scalar::ResolvedCallTarget::ModuleCallable {source,declaration_span,concrete:crate::scalar::ConcreteCallSelection::Declaration} = nodes.target(expression)? else {
@@ -105,7 +111,7 @@ impl NativeMainFlowChecker for StraightLineCheck {
                 };
                 (source,*declaration_span)
             } else {
-                let call=facts.checked_direct_call(expression).map_err(|e| format!("Check call resolution: {e:?}"))?;
+                let call=facts[initializer].checked_direct_call(expression).map_err(|e| format!("Check call resolution: {e:?}"))?;
                 if call.parameters.len()!=arity || call.parameters.iter().any(|ty| *ty != ScalarType::Bool)
                     || call.outputs.len()!=1 || call.outputs[0].ty!=ScalarType::Bool
                 { return Err("unsupported Check call target".into()); }
@@ -118,18 +124,19 @@ impl NativeMainFlowChecker for StraightLineCheck {
             reached.borrow_mut().insert(key);
             Ok(CallBody { key, parameters, body, prefix })
         };
-        let items=&checked.project().modules[0].items;
-        let symbolic_inputs: Vec<_> = items.iter().filter_map(|item| match item {
-            ScalarItem::Binding(binding) if facts.checked_external_scalar(&binding.value,&ScalarType::Bool) => Some(binding.name.as_str()),
+        let typed_items=|| modules.iter().enumerate().flat_map(|(module,prepared)|
+            prepared.items.iter().map(move |item|(module,item)));
+        let symbolic_inputs:Vec<_>=typed_items().filter_map(|(module,item)| match item {
+            ScalarItem::Binding(binding) if facts[module].checked_external_scalar(&binding.value,&ScalarType::Bool) => Some((module,binding.name.as_str())),
             _=>None,
         }).collect();
-        let numeric_names:Vec<_>=items.iter().filter_map(|item| match item {
+        let numeric_names:Vec<_>=typed_items().filter_map(|(module,item)| match item {
             ScalarItem::Binding(binding) if binding.declared_type==ScalarType::U32
-                && facts.checked_external_scalar(&binding.value,&ScalarType::U32) => Some(binding.name.as_str()),
+                && facts[module].checked_external_scalar(&binding.value,&ScalarType::U32) => Some((module,binding.name.as_str())),
             _=>None,
         }).collect();
-        let origins:BTreeMap<_,_>=items.iter().filter_map(|item| match item {
-            ScalarItem::Binding(binding) => Some((binding.name.as_str(),loc(binding.name_span))),
+        let origins:BTreeMap<_,_>=typed_items().filter_map(|(module,item)| match item {
+            ScalarItem::Binding(binding) => Some(((module,binding.name.as_str()),owner(module,binding.name_span))),
             _=>None,
         }).collect();
         let mut cuts=std::collections::BTreeSet::from([0u32]);
@@ -145,13 +152,19 @@ impl NativeMainFlowChecker for StraightLineCheck {
         choices.fill(false);
         loop {
         let values:BTreeMap<_,_>=symbolic_inputs.iter().copied().zip(choices.iter().copied()).collect();
+        let mut initialized=std::collections::HashMap::new();
+        let mut accepted_witnesses=Vec::new();
+        for &initializer in &order {
+        let loc=|span|owner(initializer,span);
+        let resolve_call=|expr:&Expr,frame,arity|evaluate_call(initializer,expr,frame,arity);
+        let mut pruned=false;
         let mut locals=BTreeMap::new();
         let mut numeric_live=BTreeMap::new();
         let mut called_observations=Vec::new();
-        for item in &checked.project().modules[0].items {
+        for item in &modules[initializer].items {
             if matches!(item,ScalarItem::Function(_)|ScalarItem::Extern(_)|ScalarItem::Namespace(_)) {continue;}
             if let ScalarItem::Binding(binding) = item {
-                if let Some(&sample)=world.get(binding.name.as_str()).filter(|_|binding.declared_type==ScalarType::U32) {
+                if let Some(&sample)=world.get(&(initializer,binding.name.as_str())).filter(|_|binding.declared_type==ScalarType::U32) {
                     if numeric_live.contains_key(binding.name.as_str()) || binding.is_allocation || binding.receivers.len()!=1 || locals.contains_key(binding.name.as_str()) {
                         return Err("invalid symbolic numeric binding".into());
                     }
@@ -160,13 +173,19 @@ impl NativeMainFlowChecker for StraightLineCheck {
                 }
                 if binding.is_allocation || binding.receivers.len() != 1
                     || !matches!(binding.declared_type, ScalarType::Bool)
-                    || binding.name == "core" || world.contains_key(binding.name.as_str()) || locals.contains_key(binding.name.as_str())
+                    || binding.name == "core" || world.contains_key(&(initializer,binding.name.as_str())) || locals.contains_key(binding.name.as_str())
                 {
                     return Err("unsupported or duplicate Check binding".into());
                 }
-                let value = if let Some(value)=values.get(binding.name.as_str()) {Some(*value)}
-                    else {closed_bool(&binding.value, &locals,&evaluate_call, &numeric_live, &mut cuts, &mut call_values, None, &mut called_observations)?};
-                let Some(value)=value else {break;};
+                let value = if let Some(value)=values.get(&(initializer,binding.name.as_str())) {Some(*value)}
+                    else {closed_bool(&binding.value, &locals,&resolve_call, &numeric_live, &mut cuts, &mut call_values, None, &mut called_observations,
+                        &|expr| {
+                            let declaration=facts[initializer].checked_bool_module_member(expr)
+                                .map_err(|e|format!("prepared Check member: {e:?}"))?;
+                            initialized.get(declaration).copied().ok_or_else(||"module binding is not yet initialized".into())
+                        })?};
+                let Some(value)=value else {pruned=true;break;};
+                initialized.insert(loc(binding.name_span),value);
                 locals.insert(binding.name.as_str(), value);
                 continue;
             }
@@ -174,25 +193,34 @@ impl NativeMainFlowChecker for StraightLineCheck {
             if receiver.as_deref()!=Some("core") || !type_arguments.is_empty() { return Err("Check call lowering not implemented".into()) }
             let kind = check_builtin(receiver.as_deref(), name).ok_or("Check builtin not implemented")?;
             let [condition, Expr::StructLiteral {fields,..}] = arguments.as_slice() else { return Err("require expects a predicate and effect record; nonliteral lowering not implemented".into()) };
-            let Some(predicate)=closed_bool(condition, &locals,&evaluate_call, &numeric_live, &mut cuts, &mut call_values, None, &mut called_observations)? else {break;};
+            let Some(predicate)=closed_bool(condition, &locals,&resolve_call, &numeric_live, &mut cuts, &mut call_values, None, &mut called_observations,
+                        &|expr| {
+                            let declaration=facts[initializer].checked_bool_module_member(expr)
+                                .map_err(|e|format!("prepared Check member: {e:?}"))?;
+                            initialized.get(declaration).copied().ok_or_else(||"module binding is not yet initialized".into())
+                        })? else {pruned=true;break;};
             let obligation=TypedObligation { kind,predicate, origin:loc(*span), output:lower_effects(fields,&loc)? };
-            let row=results.entry((0,span.start,span.end)).or_insert((obligation,false,None));
-            if !predicate && row.2.is_none() { row.2=Some(values.iter().filter(|(name,_)|locals.contains_key(**name)).map(|(name,value)| (origins[name].clone(),u64::from(*value)))
-                .chain(numeric_live.iter().map(|(name,&sample)|(origins[name].clone(),u64::from(sample)))).collect()); }
+            let row=results.entry((ranks[initializer],span.start,span.end)).or_insert((obligation,false,None));
+            if !predicate && row.2.is_none() { row.2=Some(accepted_witnesses.iter().cloned().chain(values.iter().filter(|((module,name),_)|*module==initializer&&locals.contains_key(name)).map(|(key,value)| (origins[key].clone(),u64::from(*value))))
+                .chain(numeric_live.iter().map(|(&name,&sample)|(origins[&(initializer,name)].clone(),u64::from(sample)))).collect()); }
             row.0.predicate &= predicate;
             row.1 |= predicate;
-            if matches!(kind,ObligationKind::Narrow) && !predicate {break;}
+            if matches!(kind,ObligationKind::Narrow) && !predicate {pruned=true;break;}
         }
+        accepted_witnesses.extend(values.iter().filter(|((module,name),_)|*module==initializer&&locals.contains_key(name))
+            .map(|(key,value)|(origins[key].clone(),u64::from(*value))));
+        accepted_witnesses.extend(numeric_live.iter().map(|(&name,&sample)|(origins[&(initializer,name)].clone(),u64::from(sample))));
         for (module,kind,span,fields,verdict) in called_observations {
             let loc=|span|owner(module,span);
             let obligation=TypedObligation{kind,predicate:verdict,origin:loc(span),output:lower_effects(fields,&loc)?};
-            let row=results.entry((module,span.start,span.end)).or_insert((obligation,false,None));
+            let row=results.entry((ranks[module],span.start,span.end)).or_insert((obligation,false,None));
             row.0.predicate &= verdict;
             row.1 |= verdict;
             if !verdict && row.2.is_none() {
-                row.2=Some(values.iter().filter(|(name,_)|locals.contains_key(**name)).map(|(name,value)| (origins[name].clone(),u64::from(*value)))
-                    .chain(numeric_live.iter().map(|(name,&sample)|(origins[name].clone(),u64::from(sample)))).collect());
+                row.2=Some(accepted_witnesses.clone());
             }
+        }
+        if pruned {break;}
         }
         // Exhaust the exact finite boolean universe without an integer-width ceiling.
         let Some(next)=choices.iter().position(|choice| !choice) else {break};
@@ -213,11 +241,11 @@ impl NativeMainFlowChecker for StraightLineCheck {
                 loop {
                     let locals:BTreeMap<_,_>=parameters.iter().map(String::as_str).zip(symbolic.iter().copied()).collect();
                     let mut observations=Vec::new();
-                    closed_bool(tail,&locals,&evaluate_call,&BTreeMap::new(),&mut cuts,&mut call_values,Some((key,prefix)),&mut observations)?;
+                    closed_bool(tail,&locals,&|expr,frame,arity|evaluate_call(module,expr,frame,arity),&BTreeMap::new(),&mut cuts,&mut call_values,Some((key,prefix)),&mut observations,&|_|Err("external member in symbolic function root unsupported".into()))?;
                     for (observation_module,kind,span,fields,verdict) in observations {
                         let loc=|span|owner(observation_module,span);
                         let obligation=TypedObligation{kind,predicate:verdict,origin:loc(span),output:lower_effects(fields,&loc)?};
-                        let row=results.entry((observation_module,span.start,span.end)).or_insert((obligation,false,None));
+                        let row=results.entry((ranks[observation_module],span.start,span.end)).or_insert((obligation,false,None));
                         row.0.predicate &= verdict;
                         row.1 |= verdict;
                         if !verdict && row.2.is_none() {
@@ -311,7 +339,7 @@ type CallObservation<'a>=(usize,ObligationKind,ByteSpan,&'a [crate::ScalarStruct
 
 fn closed_bool<'a>(expression:&'a Expr, locals:&BTreeMap<&'a str,bool>,
     resolve_call:&impl Fn(&'a Expr, Option<FunctionKey>,usize)->Result<CallBody<'a>,Fault>, numeric:&BTreeMap<&str,u32>, cuts:&mut std::collections::BTreeSet<u32>, call_values:&mut BTreeMap<(FunctionKey,Vec<bool>),bool>,
-    initial:Option<(FunctionKey,&'a [ScalarBlockItem])>, observations:&mut Vec<CallObservation<'a>>) -> Result<Option<bool>,Fault> {
+    initial:Option<(FunctionKey,&'a [ScalarBlockItem])>, observations:&mut Vec<CallObservation<'a>>, member:&impl Fn(&Expr)->Result<bool,Fault>) -> Result<Option<bool>,Fault> {
     use crate::scalar::{BinaryOperator as B,UnaryOperator as U};
     enum Step<'a> { Visit(&'a Expr), Not, Binary(&'a B), Call(&'a Expr,usize), Return(usize,usize), Body(&'a [ScalarBlockItem]), Observe(ObligationKind,ByteSpan,&'a [crate::ScalarStructLiteralField]), Choose(&'a Expr,&'a Expr) }
     let mut agenda=vec![Step::Visit(expression)];
@@ -380,6 +408,7 @@ fn closed_bool<'a>(expression:&'a Expr, locals:&BTreeMap<&'a str,bool>,
                 let condition=values.pop().ok_or("missing checked branch condition")?;
                 agenda.push(Step::Visit(if condition {yes} else {no}));
             }
+            Step::Visit(expr @ Expr::Member{..}) if frames.last().is_some_and(|f|f.0.is_none())=>values.push(member(expr)?),
             Step::Visit(Expr::Name{name,..})=>values.push(*frames.last().and_then(|frame|frame.1.get(name.as_str())).ok_or("unknown Check boolean binding")?),
             Step::Visit(Expr::Boolean{value,..})=>values.push(*value),
             Step::Visit(Expr::Unary{operator:U::LogicalNot,operand,..})=>{agenda.push(Step::Not);agenda.push(Step::Visit(operand));}
