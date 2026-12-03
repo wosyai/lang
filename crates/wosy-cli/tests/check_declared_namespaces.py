@@ -36,6 +36,21 @@ def main():
                     assert declared.returncode != 0 and err in declared.stderr, declared
                 else:
                     assert (declared.returncode, declared.stdout, declared.stderr) == (0, b"", b""), declared
+            # An actual source-authored obligation in a declared-only
+            # module must be checked, not merely parsed or dropped.
+            leaf.write_text("%%start\nu64 value=5;\n%%end")
+            (source / "dormant.w").write_text(
+                '%%start\nchain=namespace app "middle.w";\n'
+                'unit(i32) work=fn(n) {core.require(n==0, '
+                '{.stdout="";.stderr="dormant requirement";.code=65;.files=[];});};\n%%end'
+            )
+            dormant = subprocess.run([binary, "check"], cwd=root, capture_output=True, timeout=15)
+            assert (dormant.returncode, dormant.stdout, dormant.stderr) == (65, b"", b"dormant requirement"), dormant
+            startup = subprocess.run([binary, "check", "--main-flow-only"],
+                                     cwd=root, capture_output=True, timeout=15)
+            assert (startup.returncode, startup.stdout, startup.stderr) == (0, b"", b""), startup
+            (source / "dormant.w").write_text('%%start\nchain=namespace app "middle.w";\n%%end\n')
+
 
 
 if __name__ == "__main__":
