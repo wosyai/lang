@@ -2301,7 +2301,7 @@ fn rooted_compiler_analysis_reuses_exact_dependency_closure_after_reopen() {
             let prepared = store.rooted_prepared_project(initial.root, "dev").await.unwrap().unwrap();
             let declared = prepared.declarations();
             assert_eq!((declared.report.modules_reused, declared.report.bodies_derived), (3, 0));
-            let bodies = declared.modules().iter().map(|module| (module.key.path.as_str().to_owned(), module.body))
+            let bodies = declared.modules().iter().map(|module| (module.key.path.as_path().to_str().unwrap().to_owned(), module.body))
                 .collect::<std::collections::BTreeMap<_, _>>();
             (prepared.build_analysis().await.unwrap(), bodies)
         };
@@ -2320,7 +2320,7 @@ fn rooted_compiler_analysis_reuses_exact_dependency_closure_after_reopen() {
             assert_eq!(declared.report.bodies_derived, 1, "only the changed module body may be derived");
             assert_eq!(declared.modules().len(), original_bodies.len());
             for module in declared.modules() {
-                let path = module.key.path.as_str();
+                let path = module.key.path.as_path().to_str().unwrap();
                 assert_eq!(module.body == original_bodies[path], path != "leaf.w", "{path}");
             }
             prepared.build_analysis().await.unwrap()
