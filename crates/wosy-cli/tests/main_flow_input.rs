@@ -1621,7 +1621,7 @@ fn fixture_provider_resumes_only_authenticated_partial_support_after_reopening()
 #[cfg(target_os = "linux")]
 #[test]
 fn fixture_module_continuation_batch_keeps_only_unaffected_dependency_closure() {
-    struct ModuleFixture;
+    struct ModuleFixture { invalid_batch: bool }
     impl EmbeddedMainFlowChecker for ModuleFixture {
         type Report = Vec<Option<Vec<u8>>>;
         fn semantic_epoch(&self) -> MainFlowSemanticEpoch { epoch(82) }
@@ -1640,6 +1640,9 @@ fn fixture_module_continuation_batch_keeps_only_unaffected_dependency_closure() 
         }
         fn encode_module_partials(&self, report: &Self::Report) -> Result<Vec<(usize, Vec<u8>)>, CheckError> {
             assert_eq!(report.len(), 2);
+            if self.invalid_batch {
+                return Ok(vec![(0, vec![71]), (0, vec![72])]);
+            }
             Ok(report.iter().enumerate().filter_map(|(index, found)|
                 found.is_none().then(|| (index, vec![index as u8 + 41]))).collect())
         }
@@ -1651,7 +1654,7 @@ fn fixture_module_continuation_batch_keeps_only_unaffected_dependency_closure() 
 
     async fn execute(store: &Arc<SourceStore>, selection: wosy_protocol::BuildSourceSelection,
         profile: &str) -> (MainFlowCheckOrigin, Vec<Option<Vec<u8>>>) {
-        let owner = Arc::new(MainFlowCheckCoordinator::new(storage(store), ModuleFixture));
+        let owner = Arc::new(MainFlowCheckCoordinator::new(storage(store), ModuleFixture { invalid_batch: false }));
         let MainFlowInputPreparation::Ready(input) =
             owner.prepare_input(selection, profile.into(), None, deadline().into()).await.unwrap()
             else { panic!("fixture graph should be selected"); };
@@ -1672,12 +1675,18 @@ fn fixture_module_continuation_batch_keeps_only_unaffected_dependency_closure() 
             assert_eq!(execute(&store, second.clone(), "dev").await,
                 (MainFlowCheckOrigin::Resumed, vec![None, Some(vec![42])]),
                 "transitive leaf edit invalidates only left, although left source is unchanged");
-            assert_eq!(execute(&store, second, "wasm").await,
-                (MainFlowCheckOrigin::Derived, vec![None, None]),
-                "different target profile cannot resume either entry");
-            Arc::into_inner(store).unwrap().close().await.unwrap();
+            let reject = Arc::new(MainFlowCheckCoordinator::new(storage(&store),
+                ModuleFixture { invalid_batch: true }));
+            let MainFlowInputPreparation::Ready(wasm) =
+                reject.prepare_input(second, "wasm".into(), None, deadline().into()).await.unwrap()
+                else { panic!("WASI fixture must admit the selected source"); };
+            assert!(matches!(reject.check(wasm, deadline().into()).await, Err(error)
+                if error.to_string().contains("duplicate module continuation index")));
+            // Only the disposable child exits, leaving the committed dev
+            // module batch but no graceful store close or running cleanup.
+            std::process::exit(81);
         });
-        return;
+        unreachable!();
     }
 
     let project = project();
@@ -1719,9 +1728,12 @@ fn fixture_module_continuation_batch_keeps_only_unaffected_dependency_closure() 
         .env(CHILD_SOURCE, source)
         .args(["fixture_module_continuation_batch_keeps_only_unaffected_dependency_closure",
             "--exact", "--nocapture"]).output().unwrap();
-    assert!(child.status.success(), "child process: {}", String::from_utf8_lossy(&child.stderr));
+    assert_eq!(child.status.code(), Some(81), "child process: {}", String::from_utf8_lossy(&child.stderr));
     runtime.block_on(async {
         let store = Arc::new(SourceStore::open(&db, 8 << 20).unwrap());
+        assert_eq!(execute(&store, second.clone(), "wasm").await,
+            (MainFlowCheckOrigin::Derived, vec![None, None]),
+            "rejected WASI batch must be wholly absent after owner exit");
         assert!(store.withdraw_inactive_source_markers(&second, &[first.root]).await.unwrap().unwrap().is_empty());
         let before = store.plan_source_retention(second.root, &[first.root], &[], 20_000).unwrap();
         assert!(store.unpin_source(second.root, "fixture-original").await.unwrap());
