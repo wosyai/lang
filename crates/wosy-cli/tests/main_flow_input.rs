@@ -1961,8 +1961,12 @@ fn ordinary_check_invalidates_imported_module_revision_for_default_and_main_flow
 library = namespace app "library.w";
 core.require(library.forward(true), { .stdout = ""; .stderr = ""; .code = 31; .files = []; });
 %%end"#).unwrap();
+    fs::write(project.0.join("library.w"),r#"%%start
+leaf = namespace app "leaf.w";
+bool(bool) forward = fn(flag) { leaf.guard(flag) };
+%%end"#).unwrap();
     let imported=r#"%%start
-bool(bool) forward = fn(flag) {
+bool(bool) guard = fn(flag) {
     core.require(flag, { .stdout = "imported"; .stderr = ""; .code = 23; .files = []; });
     flag
 };
@@ -1971,7 +1975,7 @@ bool(bool) dormant = fn(flag) {
     flag
 };
 %%end"#;
-    let path=project.0.join("library.w");
+    let path=project.0.join("leaf.w");
     for profile in ["dev","wasm"] {
         for mode in [None,Some("--main-flow-only")] {
             let failing=if mode.is_some() {0} else {29};
@@ -1986,6 +1990,13 @@ bool(bool) dormant = fn(flag) {
                     assert_eq!(output.stdout,stdout);
                 }
             }
+            fs::write(&path,imported.replace("core.require(flag,","core.require(42,")).unwrap();
+            let mut cmd=std::process::Command::new(env!("CARGO_BIN_EXE_wosy"));
+            cmd.current_dir(&project.0).args(["check","--profile",profile]).args(mode);
+            let output=cmd.output().unwrap();
+            assert_eq!(output.status.code(),Some(1));
+            assert!(output.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("leaf.w"));
         }
     }
 }
