@@ -609,11 +609,11 @@ mod dependency_check_preparation_tests {
         let dependency = fixture.join("library");
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::create_dir_all(dependency.join("src")).unwrap();
-        std::fs::write(root.join("src/main.w"), "").unwrap();
+        std::fs::write(root.join("src/main.w"), "%%start\nbool ready = true;\n%%end").unwrap();
         std::fs::write(root.join("wosy.toml"), "[package]\nname = \"app\"\ndefault_target = \"app\"\n[comments]\ncategories = []\n[dependencies.library]\npath = \"../library\"\n[builders]\n[runners]\n[targets.app]\nroot = \"src/main.w\"\n[targets.app.artifacts]\n[targets.app.profiles]\n").unwrap();
         std::fs::write(dependency.join("wosy.toml"), "[package]\nname = \"library\"\nsource_root = \"src\"\n").unwrap();
         let dormant = dependency.join("src/dormant.w");
-        std::fs::write(&dormant, "").unwrap();
+        std::fs::write(&dormant, "%%start\nbool ready = true;\n%%end").unwrap();
         let (ordinary, ordinary_files) = prepare_with_scope(&root, None, None, false).unwrap();
         let (scoped, scoped_files) = prepare_with_scope(&root, None, None, true).unwrap();
         assert_ne!(ordinary.root, scoped.root);
@@ -623,7 +623,7 @@ mod dependency_check_preparation_tests {
         assert!(verify_live_source_with_scope(&root, "app", &scoped_files, scoped.root, reader(), false, true).unwrap().is_some());
         assert!(verify_live_source_with_scope(&root, "app", &scoped_files, scoped.root, reader(), false, false).unwrap().is_none());
 
-        std::fs::write(&dormant, "\n").unwrap();
+        std::fs::write(&dormant, "%%start\nbool ready = false;\n%%end").unwrap();
         assert!(verify_live_source_with_scope(&root, "app", &ordinary_files, ordinary.root, reader(), false, false).unwrap().is_some());
         assert!(verify_live_source_with_scope(&root, "app", &scoped_files, scoped.root, reader(), false, true).unwrap().is_none());
         let (updated, _) = prepare_with_scope(&root, None, Some(&scoped_files), true).unwrap();
