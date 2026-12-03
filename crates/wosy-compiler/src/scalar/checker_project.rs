@@ -15028,7 +15028,7 @@ fn closed_callable_history_shape(body: &FunctionCallSites, actual: bool) -> bool
             || (parameter.ty == ScalarType::Bool && body.checker_has_authored_match_history()))
         && body.call_occurrences.iter().all(|call| body.structure.checker_direct_targets.contains_key(&call.ordinal)
             || (actual && matches!(body.resolved_call_site(call.ordinal).map(|site| &site.target),
-                Some(ResolvedCallTarget::Core(CoreOperationId::SystemPanic)))))
+                Some(ResolvedCallTarget::Core(crate::scalar::CoreOperationId::SystemPanic)))))
         && body.structure.module_storage_uses.is_empty() && body.callable_escapes.is_empty()
         && body.conditionals.iter().all(|(expression, region)| {
             let condition = match region {
