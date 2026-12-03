@@ -444,6 +444,11 @@ struct CheckedInitialization<'a> {
     #[cfg(feature = "internal-checker")] completed_arrays: CompletedPassiveStorage<'a>,
 }
 
+#[cfg(all(test, feature = "internal-checker"))]
+thread_local! {
+    static LINKED_FIXED_READ_ACTIVATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[cfg(feature = "internal-checker")]
 fn is_linked_access_source(source: &SourceIdentity) -> bool {
     let linked = wosy_stdlib_source::CheckedAccessComponent::linked();
@@ -6053,6 +6058,8 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                             cursor.track_startup_path(&owner.source, Rc::clone(trace), false).ok_or(ProjectCheck::Unsupported)?;
                         }
                         if !self.active.insert(target) { return Err(ProjectCheck::Unsupported); }
+                        #[cfg(test)]
+                        LINKED_FIXED_READ_ACTIVATIONS.with(|count| count.set(count.get() + 1));
                         frames.push(ExactCallActivation {
                             body: callee, source: &owner.source, cursor, entry: None, followed_self_edge: false,
                             callback_route: None, named_site: None, named_nested_scalars: false, plain_unit_frame: trace.is_some(),
@@ -33392,6 +33399,39 @@ core.require(false, {leaf_output});
             assert!(matches!(outcome, ScalarOrderedCheckerOutcome::Failed(_)));
             assert!(observed.is_none());
             assert_eq!(prepared::take_fixed_index_captures(), 0);
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    fn linked_fixed_read_activates_exactly_once_and_only_on_a_reached_guarded_path() {
+        let template = r#"%%start
+            unit(u64) inspect = fn(index) {
+                i8[2] pair = [3,9];
+                if (index < 2) {
+                    i8 selected = pair[index];
+                    core.require(selected == 3, {.stdout="";.stderr="read value refuted";.code=67;.files=[];});
+                };
+            };
+            inspect(ARGUMENT);
+        %%end"#;
+        for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            for (argument, activations, fails) in [("0", 1, false), ("2", 0, false), ("1", 1, true)] {
+                let text = template.replace("ARGUMENT", argument);
+                let source = source("src/main.w", argument);
+                LINKED_FIXED_READ_ACTIVATIONS.with(|count| count.set(0));
+                let outcome = check_scalar_package_ordered_with_dormant_sources(
+                    vec![(declarations(&source, &text), Vec::new())], vec![source], Vec::new(),
+                    ScalarPreparationInputs { target_layout }, ScalarCheckerScope::MainFlowOnly,
+                );
+                assert_eq!(LINKED_FIXED_READ_ACTIVATIONS.with(std::cell::Cell::get), activations, "{outcome:?}");
+                if fails {
+                    let ScalarOrderedCheckerOutcome::Failed(errors) = outcome else { panic!("{outcome:?}"); };
+                    assert_eq!(errors.len(), 1);
+                } else {
+                    assert!(matches!(outcome, ScalarOrderedCheckerOutcome::Passed | ScalarOrderedCheckerOutcome::NoChecks), "{outcome:?}");
+                }
+            }
         }
     }
 
