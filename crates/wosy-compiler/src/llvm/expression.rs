@@ -1298,6 +1298,16 @@ fn emit_address_with_owner<'ctx, 'module>(
     context: &'ctx Context, state: &mut EmitState<'ctx, 'module>,
     expression: &ScalarExpression, place: &crate::ScalarPlace, project: Option<ProjectCallScope<'_>>,
 ) -> Result<EmitValue<'ctx>, String> {
+    // A tagged lexical value is stored as an ordinary ABI value plus a
+    // separate local receipt. It may not expose just the value slot to a
+    // write which would bypass storing the companion.
+    if let crate::ScalarPlace::Name { name, .. } = place {
+        if state.storage.get(name).is_some_and(|(slot, _)|
+            state.checked_alias_slots.contains_key(slot))
+        {
+            return Err("checked alias address would escape its paired lexical slot".into());
+        }
+    }
     let owner = if matches!(expression, ScalarExpression::CheckedAddress { .. }) {
         checked_address_owner_slot(state, place)?
     } else { None };
