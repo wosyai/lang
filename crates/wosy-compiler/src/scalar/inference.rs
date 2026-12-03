@@ -84,12 +84,20 @@ impl ScalarAssignmentTyping {
     }
 }
 
+/// Selects the ordinary stdlib contract for one exactly typed place. It
+/// carries no proof or indication that the runtime guard can be erased.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CheckedAccessKind {
+    FixedIndex { extent: u64 },
+    NonNull,
+}
+
 #[derive(Default)]
 // Preparation-local address identity. Validation and the structural walk borrow the same
 // AST nodes; intervening ownership moves preserve their Vec buffers, and overload selections
 // update fields in place. Keys are compared only and never dereferenced or published.
 pub(super) struct PreparationOccurrenceTyping {
-    needs_checked_access: bool,
+    checked_access: HashMap<*const ScalarPlace, CheckedAccessKind>,
     pub(super) runtime_erased_directives: std::collections::HashSet<*const ScalarExpression>,
     pub(super) runtime_contextual_locals: bool,
     module_assignments: HashMap<*const ScalarAssignment, Vec<ScalarType>>,
@@ -244,7 +252,11 @@ impl PreparationOccurrenceTyping {
     }
 
     pub(super) fn needs_checked_access(&self) -> bool {
-        self.needs_checked_access
+        !self.checked_access.is_empty()
+    }
+
+    pub(super) fn take_checked_access(&mut self, place: &ScalarPlace) -> Option<CheckedAccessKind> {
+        self.checked_access.remove(&std::ptr::from_ref(place))
     }
 
     pub(super) fn take_place_type(&mut self, place: &ScalarPlace) -> Option<ScalarType> {
@@ -533,22 +545,27 @@ impl<'a> ScalarInferenceBuilder<'a> {
 
     pub(super) fn record_place_type(&mut self, place: &ScalarPlace, ty: &ScalarType) {
         if !self.suppress_checked_occurrences && !contains_error_type(ty) {
-            if !self.occurrences.needs_checked_access {
-                self.occurrences.needs_checked_access = match place {
-                    ScalarPlace::Index { base, index, .. } => match self.occurrences
-                        .places.get(&std::ptr::from_ref(base.as_ref()))
+            let access = match place {
+                ScalarPlace::Index { base, index, .. } => match self.occurrences
+                    .places.get(&std::ptr::from_ref(base.as_ref()))
+                {
+                    Some(ScalarType::Array { length, .. })
+                        if !self.index_root_is_raw(base)
+                            && !matches!(index.as_ref(), ScalarExpression::Integer { value, .. }
+                                if value >= &0.into() && value < &(*length).into()) =>
                     {
-                        Some(ScalarType::Array { length, .. }) =>
-                            !self.index_root_is_raw(base)
-                                && !matches!(index.as_ref(), ScalarExpression::Integer { value, .. }
-                                    if value >= &0.into() && value < &(*length).into()),
-                        _ => false,
-                    },
-                    ScalarPlace::Dereference { pointer, .. } => self.occurrences.expressions
-                        .get(&std::ptr::from_ref(pointer.as_ref()))
-                        .is_some_and(|entry| matches!(entry.ty, ScalarType::CheckedReference { .. })),
-                    _ => false,
-                };
+                        Some(CheckedAccessKind::FixedIndex { extent: *length })
+                    }
+                    _ => None,
+                },
+                ScalarPlace::Dereference { pointer, .. } => self.occurrences.expressions
+                    .get(&std::ptr::from_ref(pointer.as_ref()))
+                    .filter(|entry| matches!(entry.ty, ScalarType::CheckedReference { .. }))
+                    .map(|_| CheckedAccessKind::NonNull),
+                _ => None,
+            };
+            if let Some(access) = access {
+                self.occurrences.checked_access.insert(std::ptr::from_ref(place), access);
             }
             self.occurrences
                 .places

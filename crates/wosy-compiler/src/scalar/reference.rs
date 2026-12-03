@@ -14,7 +14,7 @@ use super::control::{
     AssignmentEvaluation, AssignmentGroup, AssignmentProjection, AssignmentReplacement,
     AssignmentSlot, BindingDefinition, CallablePointFacts, FrozenInstall, ScalarDescriptorCandidates, ScalarDescriptorInstall,
 };
-use super::inference::CheckedMember;
+use super::inference::{CheckedAccessKind, CheckedMember};
 use super::*;
 
 pub(crate) mod aggregate;
@@ -6437,6 +6437,7 @@ pub(super) struct OccurrenceStructure {
     pub(super) blocks: Vec<BlockRegion>,
     pub(super) edges: HashMap<(OccurrenceParent, OccurrenceEdge), OccurrenceNode>,
     pub(super) checked_types: CheckedOccurrenceTypes,
+    pub(super) checked_access: HashMap<OccurrenceOrdinal, CheckedAccessKind>,
     #[cfg(feature = "internal-checker")]
     pub(super) checker_contextual_declarations: HashSet<(BlockOrdinal, usize)>,
     #[cfg(feature = "internal-checker")]
@@ -6690,6 +6691,7 @@ impl OccurrenceStructure {
             blocks: vec![BlockRegion::new(span, Vec::new(), false)],
             edges: HashMap::new(),
             checked_types: CheckedOccurrenceTypes::default(),
+            checked_access: HashMap::new(),
             #[cfg(any(test, feature = "internal-checker"))]
             checker_contextual_occurrences: HashSet::new(),
             #[cfg(feature = "internal-checker")]
@@ -10053,6 +10055,9 @@ impl StructuralWalker<'_, '_> {
         );
         if let Some(ty) = self.occurrence_typing.take_place_type(place) {
             self.structure.checked_types.places.insert(ordinal, ty);
+        }
+        if let Some(access) = self.occurrence_typing.take_checked_access(place) {
+            self.structure.checked_access.insert(ordinal, access);
         }
         if edge == OccurrenceEdge::PlaceBase {
             if let Some(source) = self.occurrence_typing.take_resolved_namespace_place(place) {
