@@ -749,6 +749,31 @@ pub(super) fn emit_struct_literal<'ctx, 'module>(
     Ok(EmitValue::Basic(destination.into()))
 }
 
+// Only scalar literal syntax is folded here. Calls, reads, arithmetic and
+// nested aggregates retain their existing evaluation order and ownership.
+fn literal_float_values<'ctx>(
+    context: &'ctx Context,
+    ty: &ScalarType,
+    elements: &[ScalarExpression],
+) -> Option<Vec<inkwell::values::FloatValue<'ctx>>> {
+    if elements.is_empty() || !matches!(ty, ScalarType::F32 | ScalarType::F64) {
+        return None;
+    }
+    elements.iter().map(|expr| {
+        let value = match expr {
+            ScalarExpression::Float { value, .. } => *value,
+            ScalarExpression::Unary {
+                operator: crate::scalar::UnaryOperator::Negate, operand, ..
+            } => match operand.as_ref() {
+                ScalarExpression::Float { value, .. } => -*value,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        float_constant(context, ty, value).ok()
+    }).collect()
+}
+
 pub(super) fn emit_array_literal<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
@@ -768,6 +793,17 @@ pub(super) fn emit_array_literal<'ctx, 'module>(
         storage_type_and_alignment(context, expected, state.layouts, state.target_layout)?;
     let destination = entry_alloca(state, storage, "array_literal")?;
     align_storage_alloca(destination, alignment)?;
+    if let Some(values) = literal_float_values(context, element, elements) {
+        let initializer = values[0].get_type().const_array(&values);
+        let literal = state.module.add_global(initializer.get_type(), None, "wosy_float_array_data");
+        literal.set_linkage(Linkage::Private);
+        literal.set_constant(true);
+        literal.set_initializer(&initializer);
+        // Preserve by-value semantics: every evaluation still returns fresh
+        // mutable storage, never the address of the shared constant.
+        copy_fixed_aggregate(context, state, destination, literal.as_pointer_value(), expected)?;
+        return Ok(EmitValue::Basic(destination.into()));
+    }
     for (index, expression) in elements.iter().enumerate() {
         let pointer = unsafe {
             state.builder.build_in_bounds_gep(
