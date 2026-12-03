@@ -69,6 +69,10 @@ pub async fn run_retained_native_check<E,C>(
 )->Result<(u8,bool)>
 where C:EmbeddedMainFlowChecker<Report=NativeCheckReport<E>>,
       E:Send+Sync+serde::Serialize+serde::de::DeserializeOwned+'static {
+    let mut args:Vec<std::ffi::OsString>=args.into_iter().map(Into::into).collect();
+    for compatibility_flag in ["--main-flow-only","--all-errors"] {
+        if !args.iter().any(|arg|arg==compatibility_flag) { args.push(compatibility_flag.into()); }
+    }
     let captured=capture_check_input(args,start,coordinator,limits,deadline,None).await?;
     let selected=captured.owner.shared_input();
     let epoch=coordinator.epoch();

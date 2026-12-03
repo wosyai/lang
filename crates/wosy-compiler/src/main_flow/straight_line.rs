@@ -5,9 +5,10 @@ use crate::scalar::ScalarType;
 use crate::scalar::{derive_scalar_declarations_from_cst, ScalarBlockItem, ScalarExpression as Expr, ScalarItem};
 use wosy_syntax::{ByteSpan, SyntaxKind};
 
-pub struct StraightLineCheck { image: [u8; 32] }
+pub struct StraightLineCheck { image: [u8; 32], package: bool }
 impl StraightLineCheck {
-    pub fn new(image: [u8; 32]) -> Self { Self { image } }
+    pub fn new(image: [u8; 32]) -> Self { Self { image, package:false } }
+    pub fn including_package(mut self, package:bool)->Self { self.package=package; self }
 }
 
 // Only main-flow calls with no authored imports, namespace, shadowing
@@ -24,7 +25,7 @@ type Fault = Box<dyn std::error::Error + Send + Sync>;
 impl NativeMainFlowChecker for StraightLineCheck {
     type Evidence = Vec<(SourceSpan,u64)>;
     fn version(&self) -> NativeMainFlowVersion {
-        NativeMainFlowVersion { image: self.image, semantics: *b"WOSY literal obligation rules v1", evidence_schema: *b"WOSY Check scalar witness ABI v2" }
+        NativeMainFlowVersion { image: self.image, semantics: if self.package { *b"WOSY package obligation rules v1" } else { *b"WOSY literal obligation rules v1" }, evidence_schema: *b"WOSY Check scalar witness ABI v2" }
     }
     fn check(&self, source: &NativeMainFlowSource, _: Option<&NativeCheckReport<Self::Evidence>>) -> Result<NativeCheckProgress<Self::Evidence>, Fault> {
         let cst = source.canonical();
@@ -53,16 +54,25 @@ impl NativeMainFlowChecker for StraightLineCheck {
         let loc = |range: ByteSpan| SourceSpan::new(cst.source.clone(),range);
         let facts = checked.initializer_facts(0).map_err(|e| format!("Check initialization facts: {e:?}"))?;
         let mut closed_functions = BTreeMap::new();
+        let mut package_roots=Vec::new();
         for (index,item) in checked.project().modules[0].items.iter().enumerate() {
             let ScalarItem::Function(function) = item else { continue };
             let ScalarType::Callable { parameters, outputs } = &function.signature else { return Err("expected Check function signature".into()); };
             if parameters.iter().any(|ty| *ty!=ScalarType::Bool) || !function.generic_parameters.is_empty() || !function.overload_arms.is_empty()
                 || outputs.outputs.len()!=1 || outputs.outputs[0].ty!=ScalarType::Bool || function.body.unsafe_context
-                || function.body.items.len() != 1 || function.body.terminated_items.as_slice() != [false]
             { return Err("unsupported Check function body or signature".into()); }
-            let [ScalarBlockItem::Expression(body)] = function.body.items.as_slice() else {
+            let entries=function.body.items.as_slice();
+            let Some((ScalarBlockItem::Expression(body),prefix)) = entries.split_last() else {
                 return Err("Check function must have a single closed bool return".into());
             };
+            if function.body.terminated_items.last()!=Some(&false) {return Err("missing Check function result".into());}
+            if !prefix.is_empty() {
+                if function.body.terminated_items[..prefix.len()].iter().any(|x| !x)
+                    || prefix.iter().any(|item| !matches!(item,ScalarBlockItem::Expression(Expr::Call{receiver,name,..}) if check_builtin(receiver.as_deref(),name).is_some()))
+                {return Err("unsupported statements in Check function body".into());}
+                package_roots.push((function,prefix,body));
+                continue;
+            }
             let nodes=checked.bind_callable_body_call_nodes(0,index,None,&function.body)?;
             closed_functions.insert((function.name_span.start,function.name_span.end),(&function.parameters,body,nodes));
         }
@@ -141,18 +151,7 @@ impl NativeMainFlowChecker for StraightLineCheck {
             let kind = check_builtin(receiver.as_deref(), name).ok_or("Check builtin not implemented")?;
             let [condition, Expr::StructLiteral {fields,..}] = arguments.as_slice() else { return Err("require expects a predicate and effect record; nonliteral lowering not implemented".into()) };
             let predicate=closed_bool(condition, &locals,&evaluate_call, &numeric_live, &mut cuts, &mut call_values)?;
-            let (mut stdout,mut stderr,mut code,mut files)=(None,None,None,None);
-            for field in fields {
-                match (field.name.as_ref(), &field.value) {
-                    ("stdout",Expr::Utf8{value,span}) if stdout.is_none() => stdout=Some((value.clone(),loc(*span))),
-                    ("stderr",Expr::Utf8{value,span}) if stderr.is_none() => stderr=Some((value.clone(),loc(*span))),
-                    ("code",Expr::Integer{value,span}) if code.is_none() => code=Some((u8::try_from(value).map_err(|_|"Check status outside byte range")?,loc(*span))),
-                    ("files",Expr::ArrayLiteral{elements,span}) if files.is_none() => files=Some((output_files(elements,&loc)?,loc(*span))),
-                    _ => return Err(format!("unhandled, duplicate or mistyped Check effect {}",field.name).into()),
-                }
-            }
-            let ((stdout,out),(stderr,err),(code,status),(files,file))=(stdout.ok_or("missing stdout")?,stderr.ok_or("missing stderr")?,code.ok_or("missing code")?,files.ok_or("missing files")?);
-            let obligation=TypedObligation { kind,predicate, origin:loc(*span), output:DeferredCheckEffects {stdout,stderr,code:code.into(),files,stdout_span:Some(out),stderr_span:Some(err),code_span:Some(status),files_span:Some(file)} };
+            let obligation=TypedObligation { kind,predicate, origin:loc(*span), output:lower_effects(fields,&loc)? };
             let row=results.entry((span.start,span.end)).or_insert((obligation,false,None));
             if !predicate && row.2.is_none() { row.2=Some(values.iter().filter(|(name,_)|locals.contains_key(**name)).map(|(name,value)| (origins[name].clone(),u64::from(*value)))
                 .chain(numeric_live.iter().map(|(name,&sample)|(origins[name].clone(),u64::from(sample)))).collect()); }
@@ -168,6 +167,35 @@ impl NativeMainFlowChecker for StraightLineCheck {
         }
         }
         if cuts.len()==before {break;}
+        }
+        if self.package {
+            for (function,body,tail) in package_roots {
+                let mut symbolic=vec![false;function.parameters.len()];
+                loop {
+                    let locals:BTreeMap<_,_>=function.parameters.iter().map(String::as_str).zip(symbolic.iter().copied()).collect();
+                    let no_calls=|_:&Expr,_,_| Err("nested calls in symbolic package obligations are not implemented".into());
+                    let mut reachable=true;
+                    for item in body {
+                        let ScalarBlockItem::Expression(Expr::Call{receiver,name,arguments,span,..})=item else {unreachable!()};
+                        let kind=check_builtin(receiver.as_deref(),name).ok_or("expected Check obligation")?;
+                        let [condition,Expr::StructLiteral{fields,..}]=arguments.as_slice() else {return Err("expected Check obligation and effects".into());};
+                        let verdict=closed_bool(condition,&locals,&no_calls,&BTreeMap::new(),&mut cuts,&mut call_values)?;
+                        let obligation=TypedObligation{kind,predicate:verdict,origin:loc(*span),output:lower_effects(fields,&loc)?};
+                        let row=results.entry((span.start,span.end)).or_insert((obligation,false,None));
+                        row.0.predicate &= verdict;
+                        row.1 |= verdict;
+                        if !verdict && row.2.is_none() {
+                            row.2=Some(function.parameter_spans.iter().zip(&symbolic)
+                                .map(|(span,value)|(loc(*span),u64::from(*value))).collect());
+                        }
+                        if matches!(kind,ObligationKind::Narrow) && !verdict {reachable=false;break;}
+                    }
+                    if reachable {closed_bool(tail,&locals,&no_calls,&BTreeMap::new(),&mut cuts,&mut call_values)?;}
+                    let Some(next)=symbolic.iter().position(|x| !x) else {break};
+                    symbolic[..next].fill(false);
+                    symbolic[next]=true;
+                }
+            }
         }
         let entries=results.into_values().flat_map(|(obligation,any_true,witness)| {
             let report=match obligation.kind {ObligationKind::Require=>!obligation.predicate,
@@ -187,6 +215,21 @@ impl NativeMainFlowChecker for StraightLineCheck {
 
 // Lower and evaluate pure closed boolean operators with an explicit stack.
 // Both operands must still type as bool even when one operand decides the value.
+fn lower_effects(fields:&[crate::ScalarStructLiteralField],loc:&impl Fn(ByteSpan)->SourceSpan)->Result<DeferredCheckEffects,Fault> {
+            let (mut stdout,mut stderr,mut code,mut files)=(None,None,None,None);
+            for field in fields {
+                match (field.name.as_ref(), &field.value) {
+                    ("stdout",Expr::Utf8{value,span}) if stdout.is_none() => stdout=Some((value.clone(),loc(*span))),
+                    ("stderr",Expr::Utf8{value,span}) if stderr.is_none() => stderr=Some((value.clone(),loc(*span))),
+                    ("code",Expr::Integer{value,span}) if code.is_none() => code=Some((u8::try_from(value).map_err(|_|"Check status outside byte range")?,loc(*span))),
+                    ("files",Expr::ArrayLiteral{elements,span}) if files.is_none() => files=Some((output_files(elements,&loc)?,loc(*span))),
+                    _ => return Err(format!("unhandled, duplicate or mistyped Check effect {}",field.name).into()),
+                }
+            }
+            let ((stdout,out),(stderr,err),(code,status),(files,file))=(stdout.ok_or("missing stdout")?,stderr.ok_or("missing stderr")?,code.ok_or("missing code")?,files.ok_or("missing files")?);
+    Ok(DeferredCheckEffects {stdout,stderr,code:code.into(),files,stdout_span:Some(out),stderr_span:Some(err),code_span:Some(status),files_span:Some(file)})
+}
+
 /// Each region stores the ordered equality classes of inputs assigned to
 /// it. Extend by tying with an existing class or inserting a new rank,
 /// never by shifting a set of representatives inside the same region.

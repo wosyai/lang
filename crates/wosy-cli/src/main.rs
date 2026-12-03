@@ -59,8 +59,8 @@ enum Command {
     Check {
         target: Option<String>,
         #[arg(long, default_value="dev")] profile:String,
-        #[arg(long, required=true)] main_flow_only:bool,
-        #[arg(long, required=true)] all_errors:bool,
+        #[arg(long)] main_flow_only:bool,
+        #[arg(long)] all_errors:bool,
     },
     Parse {
         target: Option<String>,
@@ -103,7 +103,7 @@ fn main() -> ExitCode {
     let arguments = Arguments::parse();
     match arguments.command {
         #[cfg(target_os = "linux")]
-        Command::Check { .. } => match standalone_check() {
+        Command::Check { main_flow_only,.. } => match standalone_check(main_flow_only) {
             Ok(code) => ExitCode::from(code),
             Err(error) => { eprintln!("wosy: {error}"); ExitCode::FAILURE }
         },
@@ -1356,7 +1356,7 @@ mod tests {
 }
 
 #[cfg(target_os="linux")]
-fn standalone_check() -> Result<u8,Box<dyn std::error::Error+Send+Sync>> {
+fn standalone_check(main_flow_only:bool) -> Result<u8,Box<dyn std::error::Error+Send+Sync>> {
     use std::{sync::Arc,num::NonZeroUsize,time::Duration};
     use wosy_cli::{embedded_check::run_retained_native_check,local_build_daemon::SourceStoreCustody,source_recovery::ClientSourceLimits};
     let runtime=tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
@@ -1368,7 +1368,7 @@ fn standalone_check() -> Result<u8,Box<dyn std::error::Error+Send+Sync>> {
         // Hash the executable actually running, not argv[0] or a mutable path.
         let mut image=blake3::Hasher::new();
         std::io::copy(&mut fs::File::open("/proc/self/exe")?,&mut image)?;
-        let checker=worker.attach_native_main_flow(wosy_compiler::StraightLineCheck::new(*image.finalize().as_bytes()));
+        let checker=worker.attach_native_main_flow(wosy_compiler::StraightLineCheck::new(*image.finalize().as_bytes()).including_package(!main_flow_only));
         // An interactive Check has no time budget. Transport still takes an
         // Instant, so select the latest representable whole-second instant.
         let now=std::time::Instant::now();
