@@ -59,7 +59,7 @@ impl NativeMainFlowSource {
             for (namespace,edge) in namespaces.into_iter().zip(&module.edges) {
                 let target=authored.get(edge.target)?.source;
                 if target.project!=module.source.project || namespace.binding!=edge.binding || namespace.package!=target.package
-                    || namespace.path!=target.path || namespace.span!=edge.span {return None;}
+                    || serde_json::from_str::<String>(&namespace.path).ok()?.as_str()!=target.path || namespace.span!=edge.span {return None;}
                 bindings.push(super::ScalarNamespaceBinding{binding:edge.binding.clone(),target:target.clone(),span:edge.span});
             }
             modules.push((parsed,bindings));
