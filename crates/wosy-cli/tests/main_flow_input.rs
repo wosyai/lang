@@ -2246,3 +2246,41 @@ bool(bool) dormant = fn(flag) {{
     assert!(!cli(&["check","--dependencies","--main-flow-only"]).status.success());
     assert!(!project.0.join(".wosy/artifacts").exists());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ordinary_check_keeps_coincident_module_names_in_distinct_local_packages() {
+    let project = project();
+    fs::write(project.0.join("wosy.toml"), format!(
+        "{MANIFEST}\n[dependencies.left]\npath = \"left\"\n[dependencies.right]\npath = \"right\"\n"
+    )).unwrap();
+    for (package, root, value) in [("left","src","true"),("right","code","false")] {
+        let path=project.0.join(package);
+        fs::create_dir_all(path.join(root)).unwrap();
+        fs::write(path.join("wosy.toml"),format!(
+            "[package]\nname = \"{package}\"\nsource_root = \"{root}\"\n"
+        )).unwrap();
+        fs::write(path.join(root).join("same.w"),format!("%%start\nbool ready = {value};\n%%end")).unwrap();
+    }
+    fs::write(project.0.join("main.w"),r#"%%start
+l = namespace left "same.w";
+r = namespace right "same.w";
+core.require(l.ready, { .stdout = "wrong-left"; .stderr = ""; .code = 17; .files = []; });
+core.require(r.ready, { .stdout = "exact-right"; .stderr = ""; .code = 41; .files = []; });
+%%end"#).unwrap();
+    let check=|code,stdout:&[u8]| {
+        for profile in ["dev","wasm"] {
+            for scope in [None,Some("--main-flow-only"),Some("--dependencies")] {
+                let mut args=vec!["check","--profile",profile];
+                args.extend(scope);
+                let output=std::process::Command::new(env!("CARGO_BIN_EXE_wosy")).current_dir(&project.0)
+                    .args(&args).output().unwrap();
+                assert_eq!(output.status.code(),Some(code),"{args:?}: {}",String::from_utf8_lossy(&output.stderr));
+                assert_eq!(output.stdout,stdout,"{args:?}");
+            }
+        }
+    };
+    check(41,b"exact-right");
+    fs::write(project.0.join("right/code/same.w"),"%%start\nbool ready = true;\n%%end").unwrap();
+    check(0,b"");
+}
