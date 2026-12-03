@@ -1591,3 +1591,29 @@ fn standalone_check_reads_typed_boolean_binding_and_rejects_invalid_initializer(
         if code == 1 { assert!(result.stdout.is_empty()); }
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn standalone_check_writes_typed_structured_state_only_for_failed_require() {
+    let project = project();
+    let valid = INPUT.replacen(".files = []", r#".files = [{ .path = "skip.json"; .state = true; }]"#, 1)
+        .replace(".files = []", r#".files = [{ .path = "state.json"; .state = 17; }]"#);
+    for profile in ["dev", "wasm"] {
+        for (source,status) in [(valid.clone(),19), (valid.replace(".state = 17;", ".state = 17; .text = \"ambiguous\";"),1)] {
+            fs::write(project.0.join("main.w"), source).unwrap();
+            let output = std::process::Command::new(env!("CARGO_BIN_EXE_wosy")).current_dir(&project.0)
+                .args(["check","--main-flow-only","--all-errors","--profile",profile]).output().unwrap();
+            let dir=project.0.join(".wosy/outputs/check");
+            assert_eq!(output.status.code(),Some(status),"{}",String::from_utf8_lossy(&output.stderr));
+            assert!(!dir.join("skip.json").exists());
+            if status==19 {
+                let bytes=fs::read(dir.join("state.json")).unwrap();
+                assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),serde_json::json!({"type":{"kind":"i32"},"value":17}));
+                fs::remove_file(dir.join("state.json")).unwrap();
+            } else {
+                assert!(output.stdout.is_empty());
+                assert!(!dir.join("state.json").exists());
+            }
+        }
+    }
+}

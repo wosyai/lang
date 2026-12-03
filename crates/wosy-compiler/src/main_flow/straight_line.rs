@@ -76,7 +76,7 @@ impl NativeMainFlowChecker for StraightLineCheck {
                     ("stdout",Expr::Utf8{value,span}) if stdout.is_none() => stdout=Some((value.clone(),loc(*span))),
                     ("stderr",Expr::Utf8{value,span}) if stderr.is_none() => stderr=Some((value.clone(),loc(*span))),
                     ("code",Expr::Integer{value,span}) if code.is_none() => code=Some((u8::try_from(value).map_err(|_|"Check status outside byte range")?,loc(*span))),
-                    ("files",Expr::ArrayLiteral{elements,span}) if files.is_none() => files=Some((text_files(elements,&loc)?,loc(*span))),
+                    ("files",Expr::ArrayLiteral{elements,span}) if files.is_none() => files=Some((output_files(elements,&loc)?,loc(*span))),
                     _ => return Err(format!("unhandled, duplicate or mistyped Check effect {}",field.name).into()),
                 }
             }
@@ -134,22 +134,24 @@ pub(crate) fn type_check_output(record: &Expr, mut record_type: impl FnMut(&Expr
             let ty = match (file, label, expression) {
                 (false, "stdout" | "stderr", Expr::Utf8 { .. }) |
                 (true, "path" | "text", Expr::Utf8 { .. }) => ScalarType::CheckUtf8,
+                (true, "state", _) => state_scalar(expression)?.0,
                 (false, "code", Expr::Integer { value, .. }) => {
                     u8::try_from(value).map_err(|_| "Check status outside byte range")?;
                     ScalarType::U8
                 }
                 (false, "files", Expr::ArrayLiteral { elements, span }) => {
                     for element in elements { collect(element, true, rows)?; }
-                    ScalarType::Array { element: Box::new(ScalarType::CheckTextFile),
+                    ScalarType::Array { element: Box::new(ScalarType::CheckFile),
                         length: elements.len().try_into()?, length_span: *span, span: *span }
                 }
                 _ => return Err(format!("unknown, unimplemented or mistyped Check output field {label}").into()),
             };
             rows.push((expression, ty));
         }
-        let required: &[&str] = if file { &["path", "text"] } else { &["stdout", "stderr", "code", "files"] };
+        let required: &[&str] = if file { &["path"] } else { &["stdout", "stderr", "code", "files"] };
+        if file && labels.contains("state") == labels.contains("text") { return Err("Check file requires exactly one of state or text".into()); }
         if !required.iter().all(|name| labels.contains(name)) { return Err("missing required Check output field".into()); }
-        rows.push((value, if file { ScalarType::CheckTextFile } else { ScalarType::CheckOutput }));
+        rows.push((value, if file { ScalarType::CheckFile } else { ScalarType::CheckOutput }));
         Ok(())
     }
     let mut rows = Vec::new();
@@ -158,7 +160,18 @@ pub(crate) fn type_check_output(record: &Expr, mut record_type: impl FnMut(&Expr
     Ok(())
 }
 
-fn text_files(elements:&[Expr],loc:&impl Fn(wosy_syntax::ByteSpan)->SourceSpan)->Result<Vec<DeferredCheckFile>,Fault>{
+fn state_scalar(expression: &Expr) -> Result<(ScalarType, serde_json::Value), Fault> {
+    Ok(match expression {
+        Expr::Boolean { value, .. } => (ScalarType::Bool, serde_json::json!({"type":{"kind":"bool"},"value":value})),
+        Expr::Integer { value, .. } => {
+            let exact=i32::try_from(value).map_err(|_| "structured Check i32 literal outside range")?;
+            (ScalarType::I32, serde_json::json!({"type":{"kind":"i32"},"value":exact}))
+        }
+        _ => return Err("structured Check state requires a supported closed scalar".into()),
+    })
+}
+
+fn output_files(elements:&[Expr],loc:&impl Fn(wosy_syntax::ByteSpan)->SourceSpan)->Result<Vec<DeferredCheckFile>,Fault>{
     elements.iter().map(|element| {
         let Expr::StructLiteral {fields,..}=element else {return Err("Check file requires an output record".into())};
         let (mut path,mut text)=(None,None);
@@ -166,12 +179,15 @@ fn text_files(elements:&[Expr],loc:&impl Fn(wosy_syntax::ByteSpan)->SourceSpan)-
             match (field.name.as_ref(),&field.value) {
                 ("path",Expr::Utf8{value,span}) if path.is_none()=>path=Some((String::from_utf8(value.clone())?,loc(*span))),
                 ("text",Expr::Utf8{value,span}) if text.is_none()=>text=Some((value.clone(),loc(*span))),
-                ("state",_)=>return Err("structured Check state lowering not implemented".into()),
+                ("state",value) if text.is_none()=> {
+                    let (_, json)=state_scalar(value)?;
+                    text=Some((serde_json::to_vec(&json)?,loc(crate::scalar::span_of(value))));
+                }
                 _=>return Err("duplicate, mistyped, or unknown Check file field".into()),
             }
         }
         let (path,path_span)=path.ok_or("missing file path")?;
-        let (bytes,bytes_span)=text.ok_or("missing file text")?;
+        let (bytes,bytes_span)=text.ok_or("missing file content")?;
         Ok(DeferredCheckFile {path,bytes,path_span:Some(path_span),bytes_span:Some(bytes_span)})
     }).collect()
 }

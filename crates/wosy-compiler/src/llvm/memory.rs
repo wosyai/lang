@@ -225,7 +225,7 @@ fn allocation_leaf_layout(
         | ScalarType::RuntimeArray { .. }
         | ScalarType::Unit
         | ScalarType::Error
-        | ScalarType::CheckOutput | ScalarType::CheckTextFile | ScalarType::CheckUtf8
+        | ScalarType::CheckOutput | ScalarType::CheckFile | ScalarType::CheckUtf8
         | ScalarType::Callable { .. } => {
             Err("runtime allocation requires a sized element type".to_owned())
         }

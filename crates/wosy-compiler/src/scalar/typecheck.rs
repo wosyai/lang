@@ -110,7 +110,7 @@ pub(super) fn validate_module_type(
             validate_module_type(source, element, span, diagnostics)
         }
         ScalarType::Struct(_) | ScalarType::Enum(_) => {}
-        ScalarType::Error | ScalarType::CheckOutput | ScalarType::CheckTextFile | ScalarType::CheckUtf8 => {}
+        ScalarType::Error | ScalarType::CheckOutput | ScalarType::CheckFile | ScalarType::CheckUtf8 => {}
     }
 }
 
@@ -7472,7 +7472,7 @@ fn validate_type(
         ScalarType::Array { element, .. } | ScalarType::RuntimeArray { element, .. } => {
             validate_type(program, element, span, diagnostics)
         }
-        ScalarType::Error | ScalarType::CheckOutput | ScalarType::CheckTextFile | ScalarType::CheckUtf8 => {}
+        ScalarType::Error | ScalarType::CheckOutput | ScalarType::CheckFile | ScalarType::CheckUtf8 => {}
     }
 }
 

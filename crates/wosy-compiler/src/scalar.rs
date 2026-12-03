@@ -31,7 +31,7 @@ pub enum ScalarType {
     Char,
     ArtifactId,
     CheckOutput,
-    CheckTextFile,
+    CheckFile,
     CheckUtf8,
     RawPointer(Box<ScalarType>),
     CheckedReference {
@@ -148,7 +148,7 @@ fn copy_policy_with(
             Ok(CopyPolicy::Deferred)
         }
         ScalarType::Named { .. } | ScalarType::Qualified { .. } | ScalarType::Error
-        | ScalarType::CheckOutput | ScalarType::CheckTextFile | ScalarType::CheckUtf8 => {
+        | ScalarType::CheckOutput | ScalarType::CheckFile | ScalarType::CheckUtf8 => {
             Err(ty.clone())
         }
     }
@@ -991,7 +991,7 @@ enum ScalarExpressionIdentity {
 #[derive(Clone, Debug, PartialEq)]
 enum ScalarTypeIdentity {
     CheckOutput,
-    CheckTextFile,
+    CheckFile,
     CheckUtf8,
     Unit,
     Bool,
@@ -1212,7 +1212,7 @@ fn scalar_type_identity(ty: &ScalarType) -> ScalarTypeIdentity {
         }
         ScalarType::Error => ScalarTypeIdentity::Error,
         ScalarType::CheckOutput => ScalarTypeIdentity::CheckOutput,
-        ScalarType::CheckTextFile => ScalarTypeIdentity::CheckTextFile,
+        ScalarType::CheckFile => ScalarTypeIdentity::CheckFile,
         ScalarType::CheckUtf8 => ScalarTypeIdentity::CheckUtf8,
     }
 }
@@ -5244,7 +5244,7 @@ fn token_span(token: &CstToken) -> ByteSpan {
     ByteSpan::new(u32::from(range.start()), u32::from(range.end()))
 }
 
-fn span_of(expression: &ScalarExpression) -> ByteSpan {
+pub(crate) fn span_of(expression: &ScalarExpression) -> ByteSpan {
     match expression {
         ScalarExpression::Name { span, .. }
         | ScalarExpression::Member { span, .. }
