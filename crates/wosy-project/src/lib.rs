@@ -642,11 +642,11 @@ impl ProjectConfiguration {
         let mut sources = Vec::new();
         for (name, package) in &self.resolved_packages {
             let mut paths = if let Some((_, checkout)) = self.git_package(name)? {
-                checkout.authored_sources(&package.source_root)?
+                checkout.authored_sources(package.identity.path.as_path())?
                     .into_iter().map(|(path, file)| (path, Some(file))).collect::<Vec<_>>()
             } else {
                 let mut paths = Vec::new();
-                let mut pending = vec![package.source_root.clone()];
+                let mut pending = vec![package.identity.path.as_path().to_owned()];
                 while let Some(parent) = pending.pop() {
                     let entries = fs::read_dir(package.project_root.join(&parent))
                         .map_err(|error| format!("cannot list source root of package {name} at {}: {error}", parent.display()))?;
@@ -2034,6 +2034,32 @@ mod tests {
         let sibling = &configuration.resolved_packages["sibling"];
         assert_eq!(sibling.project_root, project.join("../sibling"));
         assert_eq!(sibling.source_root, project.join("../sibling/src/nested"));
+    }
+
+    #[test]
+    fn resolved_sources_include_unimported_nested_module_only_inside_source_root() {
+        let fixture = dependency_test_root();
+        let project = fixture.join("app");
+        let dep = fixture.join("library");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(dep.join("authored/sub")).unwrap();
+        fs::write(project.join("wosy.toml"), dependency_project_manifest(
+            "[dependencies.library]\npath = \"../library\""
+        )).unwrap();
+        fs::write(dep.join("wosy.toml"), "[package]\nname = \"library\"\nsource_root = \"authored\"\n").unwrap();
+        fs::write(dep.join("unused.w"), "").unwrap();
+        fs::write(dep.join("authored/sub/dormant.w"), "").unwrap();
+        fs::write(dep.join("authored/another.w"), "").unwrap();
+        fs::write(dep.join("authored/noise.txt"), "").unwrap();
+        let configuration = ProjectConfiguration::load(&project).unwrap();
+        let package = &configuration.resolved_packages["library"];
+        let sources = configuration.resolved_dependency_sources().unwrap();
+        assert_eq!(sources.iter().map(|(source, file)| {
+            assert_eq!(source.project, package.identity.project);
+            assert_eq!(source.package, "library");
+            assert!(file.is_none());
+            source.path.as_path().to_owned()
+        }).collect::<Vec<_>>(), [PathBuf::from("authored/another.w"), PathBuf::from("authored/sub/dormant.w")]);
     }
 
     #[cfg(target_os = "linux")]
