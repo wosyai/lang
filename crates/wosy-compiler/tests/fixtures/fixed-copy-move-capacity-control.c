@@ -3,22 +3,27 @@
 typedef unsigned long long u64;
 static unsigned char pool[17];
 static unsigned issued, released;
-#ifdef MIXED
+#if defined(CONDITIONAL)
+static const unsigned sizes[] = {1, 4, 2, 3};
+enum { extra = 2 };
+#elif defined(MIXED)
+static const unsigned sizes[] = {1, 2, 3};
 enum { extra = 1 };
 #else
+static const unsigned sizes[] = {2, 3};
 enum { extra = 0 };
 #endif
 static const unsigned char poison = 0xDB;
 static void require(int yes) { if (!yes) __builtin_trap(); }
 void *__wosy_core_alloc(u64 bytes, u64 alignment) {
-    require(issued == released && issued < 2u + extra && bytes == 2u + issued - extra && alignment == 1);
+    require(issued == released && issued < 2u + extra && bytes == sizes[issued] && alignment == 1);
     for (unsigned i = 0; i < sizeof pool; ++i) pool[i] = poison;
     ++issued;
     return pool + 3;
 }
 void __wosy_core_free(void *p) {
     require(issued == released + 1 && p == pool + 3);
-    unsigned n = released + 2 - extra;
+    unsigned n = sizes[released];
     for (unsigned i = 0; i < sizeof pool; ++i) {
         unsigned char expected = poison;
         if (i >= 3 && i < 3 + n)

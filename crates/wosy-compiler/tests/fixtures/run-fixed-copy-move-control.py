@@ -23,8 +23,9 @@ with tempfile.TemporaryDirectory(prefix="wosy-fixed-copy-move-") as directory:
         subprocess.run(args, cwd=repo, env=env, check=True)
     run("cargo", "test", "--offline", "-p", "wosy-compiler", "--lib",
         "fixed_copy_owning_argument_enters_sealed_runtime_formal_and_returns_one_owner")
-    for route in ("standalone", "project", "standalone-mixed", "project-mixed"):
-        define = ["-DMIXED"] if route.endswith("-mixed") else []
+    for route in ("standalone", "project", "standalone-mixed", "project-mixed",
+                  "standalone-conditional", "project-conditional"):
+        define = ["-DMIXED"] if route.endswith("-mixed") else ["-DCONDITIONAL"] if route.endswith("-conditional") else []
         exe = tmp / "control"
         run(clang, "-O0", *define, harness, tmp / f"native64-{route}-control.ll", "-o", exe)
         run(exe)
