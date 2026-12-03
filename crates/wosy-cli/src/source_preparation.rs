@@ -129,12 +129,24 @@ fn parse_file(
 /// reusing shared subgraphs on diamonds.
 fn module_roots(graph: &SourceGraph, leaves: &[NodeId], delta: &mut Delta) -> Vec<NodeId> {
     let mut roots = vec![None; graph.nodes.len()];
-    for node in &graph.initialization_order {
-        let id = node.0;
-        let children = std::iter::once(leaves[id])
-            .chain(graph.nodes[id].namespace_edges.iter().map(|edge| roots[edge.target.0].expect("dependency visited")))
-            .collect();
-        roots[id] = Some(delta.add(Kind::Module, vec![], children));
+    for root in 0..graph.nodes.len() {
+        if roots[root].is_some() { continue; }
+        let mut stack = vec![(root, 0usize)];
+        while let Some((id, next)) = stack.last_mut() {
+            let edges = &graph.nodes[*id].namespace_edges;
+            if let Some(edge) = edges.get(*next) {
+                *next += 1;
+                if roots[edge.target.0].is_none() {
+                    stack.push((edge.target.0, 0));
+                }
+            } else {
+                let children = std::iter::once(leaves[*id])
+                    .chain(edges.iter().map(|e| roots[e.target.0].expect("dependency visited")))
+                    .collect();
+                roots[*id] = Some(delta.add(Kind::Module, vec![], children));
+                stack.pop();
+            }
+        }
     }
     roots.into_iter().map(|id| id.expect("reachable module")).collect()
 }
