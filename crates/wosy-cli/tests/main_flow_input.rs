@@ -1617,3 +1617,83 @@ fn fixture_provider_resumes_only_authenticated_partial_support_after_reopening()
         assert_eq!(warm.load(Ordering::SeqCst), 1);
     });
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn fixture_module_continuation_batch_keeps_only_unaffected_dependency_closure() {
+    struct ModuleFixture;
+    impl EmbeddedMainFlowChecker for ModuleFixture {
+        type Report = Vec<Option<Vec<u8>>>;
+        fn semantic_epoch(&self) -> MainFlowSemanticEpoch { epoch(82) }
+        fn accepts_local_graphs(&self) -> bool { true }
+        fn partial_module_proofs(&self, input: &MainFlowSourceInput) -> Vec<(usize, NodeId)> {
+            let modules = input.modules().expect("admitted fixture graph");
+            ["left.w", "right.w"].into_iter().map(|name| {
+                let index = modules.iter().position(|m| m.source().path.as_path() == Path::new(name))
+                    .expect("fixture module");
+                (index, NodeId([27; 32]))
+            }).collect()
+        }
+        fn evaluate_with_module_partials(&self, _: &MainFlowSourceInput, _: Option<&Self::Report>,
+            found: &[Option<Vec<u8>>]) -> Result<MainFlowEvaluation<Self::Report>, CheckError> {
+            Ok(MainFlowEvaluation::Partial(found.to_vec()))
+        }
+        fn encode_module_partials(&self, report: &Self::Report) -> Result<Vec<(usize, Vec<u8>)>, CheckError> {
+            assert_eq!(report.len(), 2);
+            Ok(report.iter().enumerate().filter_map(|(index, found)|
+                found.is_none().then(|| (index, vec![index as u8 + 41]))).collect())
+        }
+        fn evaluate(&self, _: &MainFlowSourceInput, _: Option<&Self::Report>)
+            -> Result<MainFlowEvaluation<Self::Report>, CheckError> {
+            panic!("fixture must use explicit subgraph custody")
+        }
+    }
+
+    let project = project();
+    let source = &project.0;
+    for (name, text) in [
+        ("main.w", "%%start\nl = namespace app \"left.w\";\nr = namespace app \"right.w\";\ni32 x = l.answer;\ni32 y = r.answer;\n%%end\n"),
+        ("left.w", "%%start\nd = namespace app \"leaf.w\";\ni32 answer = d.value;\n%%end\n"),
+        ("right.w", "%%start\ni32 answer = 2;\n%%end\n"),
+        ("leaf.w", "%%start\ni32 value = 1;\n%%end\n"),
+    ] { fs::write(source.join(name), text).unwrap(); }
+    let db = source.join("module-partial-store");
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        let mut client = client(source);
+        let execute = |store: &Arc<SourceStore>, selection, profile: &'static str| {
+            let owner = Arc::new(MainFlowCheckCoordinator::new(storage(store), ModuleFixture));
+            async move {
+                let MainFlowInputPreparation::Ready(input) =
+                    owner.prepare_input(selection, profile.into(), None, deadline().into()).await.unwrap()
+                    else { panic!("fixture graph should be selected"); };
+                let wosy_daemon::MainFlowCheck::Evaluated(report) = owner.check(input, deadline().into()).await.unwrap()
+                    else { panic!("fixture should evaluate"); };
+                assert_eq!(report.completion(), MainFlowCheckCompletion::Partial);
+                (report.origin(), report.report().clone())
+            }
+        };
+
+        let store = Arc::new(SourceStore::open(&db, 8 << 20).unwrap());
+        select(&mut client, &store).await;
+        let first = client.acknowledged_build_source("app").unwrap().unwrap();
+        assert_eq!(execute(&store, first.clone(), "dev").await, (MainFlowCheckOrigin::Derived, vec![None, None]));
+        Arc::into_inner(store).unwrap().close().await.unwrap();
+
+        let store = Arc::new(SourceStore::open(&db, 8 << 20).unwrap());
+        assert_eq!(execute(&store, first.clone(), "dev").await,
+            (MainFlowCheckOrigin::Resumed, vec![Some(vec![41]), Some(vec![42])]),
+            "both entries are durable after a single batch");
+        let previous_left = fs::read(source.join("left.w")).unwrap();
+        fs::write(source.join("leaf.w"), "%%start\ni32 value = 701;\n%%end\n").unwrap();
+        assert_eq!(fs::read(source.join("left.w")).unwrap(), previous_left);
+        select(&mut client, &store).await;
+        let second = client.acknowledged_build_source("app").unwrap().unwrap();
+        assert_ne!(second.root, first.root);
+        assert_eq!(execute(&store, second.clone(), "dev").await,
+            (MainFlowCheckOrigin::Resumed, vec![None, Some(vec![42])]),
+            "transitive leaf edit invalidates only left, although left source is unchanged");
+        assert_eq!(execute(&store, second, "wasm").await,
+            (MainFlowCheckOrigin::Derived, vec![None, None]),
+            "different target profile cannot resume either entry");
+    });
+}
