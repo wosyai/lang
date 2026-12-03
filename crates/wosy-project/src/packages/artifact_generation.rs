@@ -229,8 +229,7 @@ impl SelectedArtifactGeneration {
         }
         let mut bytes = [0; 64];
         receipt.read_exact(&mut bytes)?;
-        let digest = blake3::Hash::from_hex(&expected.blake3).map_err(io::Error::other)?;
-        if &bytes[..32] != key.as_bytes() || &bytes[32..] != digest.as_bytes() { return Ok(None); }
+        if &bytes[..32] != key.as_bytes() || bytes[32..] != expected.digest { return Ok(None); }
         // Verify the output and committed generation manifest under shared custody.
         self.hold_for_run().map(Some)
     }
@@ -798,6 +797,51 @@ mod tests {
         let selected = SelectedArtifactGeneration::open(&scratch.0).unwrap().unwrap();
         assert_eq!(selected.manifest_path(), previous);
         selected.verify_committed_builder_output().unwrap();
+    }
+
+    #[test]
+    fn cache_receipt_requires_committed_output_and_retains_the_verified_generation() {
+        let scratch = Scratch::new();
+        let expected = blake3::hash(b"independently selected fixture tool and inputs");
+        let wrong = blake3::hash(b"changed toolchain");
+        let mut stage = StagedArtifactGeneration::create(&scratch.0).unwrap();
+        let mut current = manifest(&stage, "opaque");
+        fs::write(&current.executable, b"opaque output").unwrap();
+        let mut output = stage.capture_output().unwrap();
+        current.committed_builder_output = Some(output.committed_observation().unwrap());
+        stage.prepare_with_output(&current, output).unwrap().publish().unwrap();
+        let opaque = SelectedArtifactGeneration::open(&scratch.0).unwrap().unwrap();
+        assert!(opaque.hold_for_cached_build(&expected).unwrap().is_none());
+
+        stage = StagedArtifactGeneration::create(&scratch.0).unwrap();
+        current = manifest(&stage, "controlled fixture");
+        fs::write(&current.executable, b"controlled output").unwrap();
+        stage.record_cache_receipt(&expected).unwrap();
+        let output = stage.capture_output().unwrap();
+        stage.prepare_with_output(&current, output).unwrap().publish().unwrap();
+        let uncommitted = SelectedArtifactGeneration::open(&scratch.0).unwrap().unwrap();
+        assert!(uncommitted.hold_for_cached_build(&expected).unwrap().is_none(),
+            "receipts from an uncommitted legacy generation do not qualify");
+
+        stage = StagedArtifactGeneration::create(&scratch.0).unwrap();
+        current = manifest(&stage, "approved fixture");
+        fs::write(&current.executable, b"controlled output").unwrap();
+        stage.record_cache_receipt(&expected).unwrap();
+        let mut output = stage.capture_output().unwrap();
+        current.committed_builder_output = Some(output.committed_observation().unwrap());
+        let approved = stage.prepare_with_output(&current, output).unwrap().publish().unwrap();
+        let selected = SelectedArtifactGeneration::open(&scratch.0).unwrap().unwrap();
+        assert!(selected.hold_for_cached_build(&wrong).unwrap().is_none());
+        let held = selected.hold_for_cached_build(&expected).unwrap().expect("exact cached binary");
+        assert_eq!(held.manifest_path(), approved);
+        let contender = GitDirectory::open_absolute(approved.parent().unwrap()).unwrap();
+        assert!(matches!(contender.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+        drop(held);
+
+        fs::write(&current.executable, b"substitute bytes!").unwrap();
+        assert!(selected.hold_for_cached_build(&expected).is_err());
+        assert_eq!(SelectedArtifactGeneration::open(&scratch.0).unwrap().unwrap().manifest_path(), approved,
+            "refusing corrupted bytes never publishes a fallback");
     }
 
     #[test]
