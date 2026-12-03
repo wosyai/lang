@@ -157,9 +157,9 @@ impl<C: EmbeddedMainFlowChecker> MainFlowCheckCoordinator<C> {
     /// neither chooses a checker nor admits a diagnostic or Check result.
     pub async fn publish_check_source_delta(
         &self, binding: wosy_protocol::BaseCstProposalBinding, proposal: wosy_protocol::BaseCstProposal,
-        limits: crate::BaseCstAdmissionLimits, lifetime: std::time::Duration,
+        limits: crate::BaseCstAdmissionLimits, deadline: std::time::Instant,
     ) -> Result<wosy_protocol::SourceDeltaPublication> {
-        self.storage.publish_bound_base_source(binding, proposal, limits, lifetime).await
+        self.storage.publish_check_base_source_until(binding, proposal, limits, deadline).await
     }
 
     pub fn epoch(&self) -> MainFlowSemanticEpoch { self.epoch }
