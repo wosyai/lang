@@ -1838,3 +1838,49 @@ fn standalone_check_recovers_pending_edit_and_replays_current_acknowledgement_un
     assert_eq!(owner.selection("app").unwrap(),current);
     assert!(!project.0.join(".wosy/artifacts").exists());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ordinary_cli_verdict_survives_process_exit_but_not_revision_profile_or_compiler_change() {
+    use wosy_cli::{embedded_check::run_retained_native_check,local_build_daemon::SourceStoreCustody};
+    let project=project();
+    let binary=env!("CARGO_BIN_EXE_wosy");
+    let cold=std::process::Command::new(binary).current_dir(&project.0)
+        .args(["check","--main-flow-only","--all-errors"]).output().unwrap();
+    assert_eq!((cold.status.code(),cold.stdout.as_slice()),(Some(19),b"first".as_slice()));
+    let mut digest=blake3::Hasher::new();
+    std::io::copy(&mut fs::File::open(binary).unwrap(),&mut digest).unwrap();
+    let image=*digest.finalize().as_bytes();
+    let runtime=tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let observe=|profile:&str,image:[u8;32]| runtime.block_on(async {
+        let custody=SourceStoreCustody::try_acquire(&project.0).unwrap().unwrap();
+        let store=Arc::new(custody.open_store().unwrap());
+        let worker=storage(&store);
+        let coordinator=worker.attach_native_main_flow(wosy_compiler::StraightLineCheck::new(image));
+        let (mut stdout,mut stderr)=(Vec::new(),Vec::new());
+        let (code,reused)=run_retained_native_check(
+            ["wosy","check","--main-flow-only","--all-errors","--profile",profile],
+            &project.0,&coordinator,ClientSourceLimits{nodes:25_000,encoded_bytes:16<<20},
+            deadline(),&mut stdout,&mut stderr,
+        ).await.unwrap();
+        assert!(stderr.is_empty());
+        drop(coordinator);
+        drop(worker);
+        Arc::into_inner(store).expect("unique Check store").close().await.unwrap();
+        drop(custody);
+        (code,reused,stdout)
+    });
+    assert_eq!(observe("dev",image),(19,true,b"first".to_vec()));
+    assert_eq!(observe("wasm",image),(19,false,b"first".to_vec()));
+    let mut different_image=image;
+    different_image[0]^=1;
+    assert_eq!(observe("dev",different_image),(19,false,b"first".to_vec()));
+    let path=project.0.join("main.w");
+    fs::write(&path,INPUT.replace("core.require(false","core.require(true")).unwrap();
+    assert_eq!(observe("dev",image),(0,false,Vec::new()));
+    assert_eq!(observe("dev",image),(0,true,Vec::new()));
+    fs::write(path,INPUT.replace("\"first\"","\"updated\"")).unwrap();
+    assert_eq!(observe("dev",image),(19,false,b"updated".to_vec()));
+    assert_eq!(observe("dev",image),(19,true,b"updated".to_vec()));
+    assert!(!project.0.join(".wosy/artifacts").exists());
+}
