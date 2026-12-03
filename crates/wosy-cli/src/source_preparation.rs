@@ -604,9 +604,9 @@ mod dependency_check_preparation_tests {
 
     #[test]
     fn dormant_edit_invalidates_only_dependency_scoped_source_root() {
-        let fixture = tempfile::tempdir().unwrap();
-        let root = fixture.path().join("app");
-        let dependency = fixture.path().join("library");
+        let fixture = std::env::temp_dir().join(format!("wosy-checked-dependency-roots-{}", std::process::id()));
+        let root = fixture.join("app");
+        let dependency = fixture.join("library");
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::create_dir_all(dependency.join("src")).unwrap();
         std::fs::write(root.join("src/main.w"), "").unwrap();
@@ -628,5 +628,6 @@ mod dependency_check_preparation_tests {
         assert!(verify_live_source_with_scope(&root, "app", &scoped_files, scoped.root, reader(), false, true).unwrap().is_none());
         let (updated, _) = prepare_with_scope(&root, None, Some(&scoped_files), true).unwrap();
         assert_ne!(updated.root, scoped.root);
+        std::fs::remove_dir_all(fixture).unwrap();
     }
 }
