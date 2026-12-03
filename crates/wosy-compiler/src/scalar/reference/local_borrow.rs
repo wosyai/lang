@@ -2118,11 +2118,11 @@ unit() examine = fn {
                 assert!(errors.is_empty(), "{errors:?}");
                 results.into_iter().last().unwrap().1
             };
-            assert_eq!(calls.shared_scalar_read_effects.values().filter(|effect| effect.staged_local_forward).count(), 1);
+            assert_eq!(calls.shared_scalar_read_effects.values().filter(|effect| effect.staged_certified_reader).count(), 1);
             let mut staged = prepared(&calls);
             if uses_relay {
                 for effect in calls.shared_scalar_read_effects.values_mut() {
-                    effect.staged_local_forward = false;
+                    effect.staged_certified_reader = false;
                 }
             }
             let mut incumbent = prepared(&calls);
@@ -2161,6 +2161,8 @@ unit() examine = fn {
 };
 %%end";
         let leaf = "%%start\nu16(*u16) read = fn(view) { *view };\n%%end";
+        let wrapper = "%%start\nend_reader = namespace package \"src/decoy.w\";\n\
+            u16(*u16) read = fn(view) { end_reader.read(view) };\n%%end";
         let not_certified = leaf.replace("{ *view }", "{ u16 observed = *view; observed }");
         let overlapping = text.replace("owner.right = 3", "owner.left = 3");
         let declarations = |source: &SourceIdentity, text: &str| {
@@ -2172,14 +2174,20 @@ unit() examine = fn {
             for (program, body, alternate, stage, valid) in [
                 (text, leaf, not_certified.as_str(), true, true),
                 (text, not_certified.as_str(), leaf, false, true),
+                (text, wrapper, leaf, true, true),
+                (text, wrapper, not_certified.as_str(), false, true),
                 (overlapping.as_str(), leaf, not_certified.as_str(), true, false),
             ] {
                 let root = declarations(&app, program);
                 let namespace = root.namespaces().next().unwrap();
                 let bindings = vec![crate::ScalarNamespaceBinding { binding: namespace.binding.clone(),
                     target: library.clone(), span: namespace.span }];
+                let reader = declarations(&library, body);
+                let reader_bindings = reader.namespaces().map(|namespace| crate::ScalarNamespaceBinding {
+                    binding: namespace.binding.clone(), target: decoy.clone(), span: namespace.span,
+                }).collect();
                 let prepared = crate::prepare_scalar_project(vec![
-                    (root, bindings), (declarations(&library, body), vec![]),
+                    (root, bindings), (reader, reader_bindings),
                     (declarations(&decoy, alternate), vec![]),
                 ], vec![app.clone(), library.clone(), decoy.clone()], crate::ScalarPreparationInputs { target_layout })
                     .unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
@@ -2228,10 +2236,10 @@ unit() examine = fn {
                 assert!(errors.is_empty(), "{errors:?}");
                 results.into_iter().last().unwrap().1
             };
-            assert_eq!(calls.shared_scalar_read_effects.values().filter(|effect| effect.staged_local_forward).count(), 1);
+            assert_eq!(calls.shared_scalar_read_effects.values().filter(|effect| effect.staged_certified_reader).count(), 1);
             let mut staged = prepared(&calls);
             for effect in calls.shared_scalar_read_effects.values_mut() {
-                effect.staged_local_forward = false;
+                effect.staged_certified_reader = false;
             }
             let mut incumbent = prepared(&calls);
             assert!(incumbent.proof_points.local_borrow.is_none());
@@ -2284,10 +2292,10 @@ unit() examine = fn {
                 assert!(errors.is_empty(), "{errors:?}");
                 results.into_iter().last().unwrap().1
             };
-            assert_eq!(calls.shared_scalar_read_effects.values().filter(|effect| effect.staged_local_forward).count(), 2);
+            assert_eq!(calls.shared_scalar_read_effects.values().filter(|effect| effect.staged_certified_reader).count(), 2);
             let mut staged = prepared(&calls);
             for effect in calls.shared_scalar_read_effects.values_mut() {
-                effect.staged_local_forward = false;
+                effect.staged_certified_reader = false;
             }
             let mut incumbent = prepared(&calls);
             assert!(incumbent.proof_points.local_borrow.is_none());
@@ -2315,7 +2323,7 @@ unit() examine = fn {
             let (typed, occurrences) = typecheck_scalar_program_with_occurrences(declarations, layout);
             assert!(typed.diagnostics.is_empty(), "{:?}", typed.diagnostics);
             let calls = resolve_program_call_sites_with_occurrences(&typed.program, occurrences).unwrap();
-            assert!(!calls.shared_scalar_read_effects.values().any(|effect| effect.staged_local_forward),
+            assert!(!calls.shared_scalar_read_effects.values().any(|effect| effect.staged_certified_reader),
                 "the caller's true edge alone cannot certify an unprepared target's false entry");
         }
     }

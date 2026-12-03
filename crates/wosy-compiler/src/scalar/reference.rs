@@ -2892,7 +2892,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             // A certified direct reader is at least as precise here as
                             // a relay already grounded in that exact scalar effect.
                             let certified_scalar_read = !effect.returns_formal
-                                && (!effect.joined_only || (same_module && effect.staged_local_forward));
+                                && (!effect.joined_only || (effect.staged_certified_reader && (same_module || !effect.bool_prefix)));
                             if !checked_call_output && certified_scalar_read
                                 && argument_points.len() == effect.parameter + 1
                             {
@@ -11717,7 +11717,7 @@ fn shared_scalar_read_effect(
 ) -> Option<SharedScalarReadEffect> {
     if matches!(target, ResolvedCallTarget::LocalCallable(_)) {
         return (calls.local_shared_call_families.get(&ordinal) == Some(&true))
-            .then_some(SharedScalarReadEffect { parameter: 0, descriptor: false, joined_only: false, bool_prefix: false, returns_formal: false, staged_local_forward: false });
+            .then_some(SharedScalarReadEffect { parameter: 0, descriptor: false, joined_only: false, bool_prefix: false, returns_formal: false, staged_certified_reader: false });
     }
     let ResolvedCallTarget::ModuleCallable {
         source: callee, declaration_span, concrete: ConcreteCallSelection::Declaration,
@@ -16029,7 +16029,7 @@ struct SharedScalarReadEffect {
     joined_only: bool,
     bool_prefix: bool,
     returns_formal: bool,
-    staged_local_forward: bool,
+    staged_certified_reader: bool,
 }
 
 // A small, total structural pass for one typed conditional-reader body.
@@ -16209,7 +16209,7 @@ impl SharedScalarReadEffect {
             && formal_name(output, parameter.span)
             && structure.checked_types.expressions.get(&output) == Some(&result.ty)
         {
-            return Some(Self { parameter: parameter.ordinal, descriptor: false, joined_only: false, bool_prefix: false, returns_formal: true, staged_local_forward: false });
+            return Some(Self { parameter: parameter.ordinal, descriptor: false, joined_only: false, bool_prefix: false, returns_formal: true, staged_certified_reader: false });
         }
         if if descriptor { !aggregate::ordinary_value(&result.ty) || !calls.call_occurrences.is_empty() }
             else { &result.ty != inner.as_ref() || !aggregate::ordinary_value(inner) } {
@@ -16230,7 +16230,7 @@ impl SharedScalarReadEffect {
             exact_joined_conditional_reader(expression, output, structure, parameter, scalar,
                 inner, &formal_name)?;
             return Some(Self { parameter: parameter.ordinal, descriptor: false,
-                joined_only: true, bool_prefix: scalar.is_some(), returns_formal: false, staged_local_forward: false });
+                joined_only: true, bool_prefix: scalar.is_some(), returns_formal: false, staged_certified_reader: false });
         }
         if scalar.is_some_and(|scalar| &scalar.ty != inner.as_ref() || !aggregate::ordinary_value(&scalar.ty)) {
             return None;
@@ -16303,7 +16303,7 @@ impl SharedScalarReadEffect {
         (formal_name(pointer, parameter.span)
             && structure.checked_types.expressions.get(&pointer) == Some(&parameter.ty)
             && structure.checked_types.expressions.get(&read) == Some(&result.ty))
-            .then_some(Self { parameter: parameter.ordinal, descriptor, joined_only: false, bool_prefix: false, returns_formal: false, staged_local_forward: false })
+            .then_some(Self { parameter: parameter.ordinal, descriptor, joined_only: false, bool_prefix: false, returns_formal: false, staged_certified_reader: false })
     }
 }
 
@@ -16789,7 +16789,7 @@ impl FunctionCallSites {
                 continue;
             }
             if let Some(&effect) = readers.get(source).and_then(|readers| readers.get(declaration_span))
-                .filter(|effect| !(effect.staged_local_forward && effect.bool_prefix))
+                .filter(|effect| !(effect.staged_certified_reader && effect.bool_prefix))
             {
                 self.imported_shared_readers.insert(
                     call.ordinal, (SourceSpan::new(source.clone(), *declaration_span), effect),
@@ -19945,17 +19945,17 @@ fn ground_shared_reader_forwarders<'a>(
                 !effect.joined_only && !effect.returns_formal))
         }));
     }
-    // Cycles cannot ground themselves. The staged lane also requires
-    // each hop to reach an exact leaf in the same module.
+    // Cycles cannot ground themselves. The staged lane requires every
+    // exact declaration edge to reach a certified direct scalar leaf.
     while let Some(target) = grounded.pop() {
         if let Some(callers) = reverse.remove(&(target.0, target.1, target.2)) {
             for (index, declaration) in callers {
-                let staged_local_forward = target.3 && index == target.0;
+                let staged_certified_reader = target.3;
                 rows[index].1.shared_scalar_read_effects.insert(declaration, SharedScalarReadEffect {
                     parameter: 0, descriptor: false, joined_only: true, bool_prefix: false,
-                    returns_formal: target.2 == SharedForwardKind::ReturnedFormal, staged_local_forward,
+                    returns_formal: target.2 == SharedForwardKind::ReturnedFormal, staged_certified_reader,
                 });
-                grounded.push((index, declaration, target.2, staged_local_forward));
+                grounded.push((index, declaration, target.2, staged_certified_reader));
             }
         }
     }
@@ -20058,7 +20058,7 @@ fn resolve_module_call_sites(
             if ranked_reader_entries.contains_key(target) {
                 shared_scalar_read_effects.insert(declaration, SharedScalarReadEffect {
                     parameter: 1, descriptor: false, joined_only: true,
-                    bool_prefix: true, returns_formal: false, staged_local_forward: true,
+                    bool_prefix: true, returns_formal: false, staged_certified_reader: true,
                 });
             }
         }
