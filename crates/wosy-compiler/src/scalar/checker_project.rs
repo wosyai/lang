@@ -2249,14 +2249,7 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                         project, ordinals, work: &mut effects.passive_literal_work, maximum_depth: 0,
                         copies: Some(PassiveCopySource::Current { topology, storage, generation: frame.passive_generation }),
                     };
-                    let mut read_origins = Vec::new();
-                    let value = preparation.node_observing_current_copies(outputs.primary, ty, expression, 0,
-                        Some(&mut read_origins)).ok_or(ProjectCheck::Unsupported)?;
-                    // Passive snapshots of authored backing cannot stand in for a
-                    // mutated allocation. Its indexed reads use exact writeback.
-                    if read_origins.iter().any(|(_,span)| projected_storage.f64_array_was_written(
-                        &wosy_syntax::SourceSpan::new(source.clone(),*span)))
-                    { return Err(ProjectCheck::Unsupported); }
+                    let value = preparation.node(outputs.primary, ty, expression, 0).ok_or(ProjectCheck::Unsupported)?;
                     let value = match value {
                         PassiveLiteral::Copy(value) => value,
                         literal => std::rc::Rc::new(literal),
@@ -2539,7 +2532,7 @@ fn try_indexed_f64_initializer(
     site: OccurrenceOrdinal,
     arguments: &[ScalarExpression],
     visits: &[InitializationVisit],
-    initialized: &HashMap<ByteSpan, InitializerValue<'_>>,
+    initialized: &mut HashMap<ByteSpan, InitializerValue<'_>>,
     storage: &mut super::checker_flow::ProjectedStorage,
     failures: &mut Option<&mut OrderedFailures>,
     generation: usize,
@@ -2561,13 +2554,23 @@ fn try_indexed_f64_initializer(
     { return Err(ProjectCheck::Unsupported); }
     // Only the observed F64 indexed delta can survive this initializer.
     // Other module effects must use their own authenticated settlement path.
-    if body.assignments.values().any(|group| group.destinations().any(|dst|
-        !matches!(body.prepared_direct_destination(dst.destination),
-            Some(super::reference::DirectDestinationIdentity::Existing(_)))
-        && !(matches!(dst.replacement, super::control::AssignmentReplacement::Resolved(ScalarType::F64))
-            && super::checker_flow::observed_f32_array::typed_provider_place(
-                body, dst.destination, &ScalarType::F64).is_some())))
-    { return Err(ProjectCheck::Unsupported); }
+    let mut writes = HashSet::new();
+    for group in body.assignments.values() {
+        for dst in group.destinations() {
+            if matches!(body.prepared_direct_destination(dst.destination),
+                Some(super::reference::DirectDestinationIdentity::Existing(_))) { continue; }
+            if !matches!(dst.replacement, super::control::AssignmentReplacement::Resolved(ScalarType::F64)) {
+                return Err(ProjectCheck::Unsupported);
+            }
+            let place = super::checker_flow::observed_f32_array::typed_provider_place(
+                body, dst.destination, &ScalarType::F64).ok_or(ProjectCheck::Unsupported)?;
+            if &place.declaration.source != source
+                || !matches!(initialized.get(&place.declaration.range), Some(
+                    InitializerValue::PassiveAggregate { ty, .. }) if observed_nested_array_leaf(ty)==Some(&ScalarType::F64))
+            { return Err(ProjectCheck::Unsupported); }
+            writes.insert(place.declaration.clone());
+        }
+    }
     let effects = failures.as_deref_mut().ok_or(ProjectCheck::Unsupported)?;
     let args = arguments.iter().zip(&signature.parameters).enumerate().map(|(position,(syntax,ty))| {
         let OccurrenceNode::Expression(at) = *topology.structure.edges.get(&(
@@ -2613,6 +2616,19 @@ fn try_indexed_f64_initializer(
     if dispatch.take_stop().is_some() { return Err(ProjectCheck::Unsupported); }
     super::checker_flow::charge_call_work(&mut effects.passive_literal_work,work)
         .ok_or(ProjectCheck::Unsupported)?;
+    // Publish backing snapshots with the returning activation. A later
+    // copy shares the immutable snapshot, not the future writes to its owner.
+    let snapshot=Rc::new(next.clone());
+    for declaration in writes {
+        if !next.f64_array_was_written(&declaration) { continue; }
+        let Some(InitializerValue::PassiveAggregate { value, .. }) = initialized.get_mut(&declaration.range)
+        else { unreachable!("authenticated passive declaration"); };
+        let original=match value.as_ref() {
+            PassiveLiteral::F64Snapshot { original, owner, .. } if owner==&declaration => Rc::clone(original),
+            _=>Rc::clone(value),
+        };
+        *value=Rc::new(PassiveLiteral::F64Snapshot { original,owner:declaration,storage:Rc::clone(&snapshot) });
+    }
     *storage = next;
     actual.note_reached(target);
     Ok(bits)
@@ -3850,6 +3866,11 @@ enum PassiveLiteral<'a> {
     Nominal(&'a super::ScalarStructId, Box<[Self]>),
     // Share immutable semantic data, not Wosy locations or runtime storage.
     Copy(std::rc::Rc<Self>),
+    F64Snapshot {
+        original: Rc<Self>,
+        owner: wosy_syntax::SourceSpan,
+        storage: Rc<super::checker_flow::ProjectedStorage>,
+    },
 }
 
 // Prepare closed arithmetic in the original evaluation order and at the
@@ -4004,10 +4025,36 @@ fn observed_passive_array_element(value: &InitializerValue<'_>, indices: &[u64],
     let InitializerValue::PassiveAggregate { mut ty,value,.. } = value else { return None; };
     let mut value = value.as_ref();
     let mut work = 1usize;
-    for &index in indices {
+    for (axis,&index) in indices.iter().enumerate() {
         let ScalarType::Array { element,length,.. } = ty else { return None; };
         work = work.checked_add(1)?;
-        while let PassiveLiteral::Copy(next) = value { value = next; work = work.checked_add(1)?; }
+        loop {
+            match value {
+                PassiveLiteral::Copy(next) => value = next,
+                PassiveLiteral::F64Snapshot {original,owner,storage} => {
+                    if field.is_none() && *expected==ScalarType::F64 {
+                        let remaining=indices.get(axis..)?;
+                        let mut leaf=ty;
+                        for &coordinate in remaining {
+                            let ScalarType::Array {element,length,..}=leaf else {return None;};
+                            if coordinate>=*length {return None;}
+                            leaf=element;
+                            work=work.checked_add(1)?;
+                        }
+                        if leaf!=expected {return None;}
+                        let cell=super::checker_flow::observed_f32_array::Cell {
+                            declaration:owner.clone(),indices:remaining.into(),
+                        };
+                        if let Some(bits)=storage.observed_f64_array_element(&cell) {
+                            return Some((ObservedExactValue::F64(bits),work));
+                        }
+                    }
+                    value=original;
+                }
+                _=>break,
+            }
+            work=work.checked_add(1)?;
+        }
         let PassiveLiteral::Array(cells) = value else { return None; };
         if u64::try_from(cells.len()).ok()? != *length || index >= *length { return None; }
         value = cells.get(usize::try_from(index).ok()?)?;
