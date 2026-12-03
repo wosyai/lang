@@ -3788,13 +3788,15 @@ fn emits_runtime_array_allocation_and_indexing_for_both_targets() {
             vec![source.clone()],
         ));
         assert!(project.diagnostics.is_empty(), "{:?}", project.diagnostics);
-        for llvm in [
-            emit_scalar_llvm(&validation)
+        let linked = crate::PreparedScalarProject::new_with_linked_access(project.project.clone()).unwrap();
+        let helper = project_function_name(linked.checked_access_source().unwrap(), "check_index_in_extent");
+        for (project_route, llvm) in [
+            (false, emit_scalar_llvm(&validation)
                 .expect("runtime array LLVM")
-                .to_text(),
-            emit_scalar_project_llvm(&project)
+                .to_text()),
+            (true, emit_scalar_project_llvm(&project)
                 .expect("project runtime array LLVM")
-                .to_text(),
+                .to_text()),
         ] {
             assert!(
                 llvm.contains("declare ptr @__wosy_core_alloc(i64, i64)"),
@@ -3810,13 +3812,30 @@ fn emits_runtime_array_allocation_and_indexing_for_both_targets() {
                 llvm.contains("call void @__wosy_core_system_panic()\n  unreachable"),
                 "{llvm}"
             );
-            assert!(llvm.contains("getelementptr inbounds i8"), "{llvm}");
-            assert!(
-                llvm.contains("getelementptr inbounds i8, ptr %allocation, i64 0"),
-                "{llvm}"
-            );
-            assert!(!llvm.contains("%bytes_backing"), "{llvm}");
-            assert!(!llvm.contains("icmp ult"), "{llvm}");
+            if project_route {
+                let body = self_tail_test_body(&llvm, "i8", &project_function_name(&source, "read"));
+                let expected = format!("call void @{helper}(i64 0, i64 {length})");
+                let target_offset = if layout == ScalarTargetLayout::WASM32 { "i32" } else { "i64" };
+                let mut checked = false;
+                let mut operations = 0;
+                for line in body.lines() {
+                    if line.contains(&expected) {
+                        assert!(!checked, "{body}");
+                        checked = true;
+                    } else if line.contains("getelementptr") {
+                        assert!(checked, "{body}");
+                        assert!(line.contains(&format!("i8, ptr %allocation, {target_offset} 0")), "{body}");
+                        checked = false;
+                        operations += 1;
+                    }
+                }
+                assert_eq!(operations, 2, "{body}");
+                assert!(!checked && !body.contains("%bytes_backing"), "{body}");
+            } else {
+                assert!(llvm.contains("getelementptr inbounds i8, ptr %allocation, i64 0"), "{llvm}");
+                assert!(!llvm.contains("%bytes_backing"), "{llvm}");
+                assert!(!llvm.contains("icmp ult"), "{llvm}");
+            }
         }
     }
 }
