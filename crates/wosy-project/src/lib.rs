@@ -2068,7 +2068,7 @@ mod tests {
         fs::create_dir_all(root.join("nested/src")).unwrap();
         fs::create_dir_all(root.join("deps/installed")).unwrap();
         fs::create_dir_all(root.join(".wosy")).unwrap();
-        fs::write(root.join("wosy.toml"), manifest).unwrap();
+        fs::write(root.join("wosy.toml"), format!("{manifest}\n[comments]\ncategories = []\n")).unwrap();
         fs::write(root.join("nested/wosy.toml"), "[package]\nname = \"nested\"\nsource_root = \"src\"\n").unwrap();
         for path in ["src/main.w", "src/nested/dormant.w", "nested/src/foreign.w", "deps/installed/stale.w", ".wosy/cache.w"] {
             fs::write(root.join(path), "").unwrap();
