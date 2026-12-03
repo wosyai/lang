@@ -2431,3 +2431,44 @@ bool called = outer(true);
     check(&passed,None,31,b"dormant");
     check(&text.replace("bool local = !flag","bool local = 9"),None,1,b"");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn check_projects_typed_conditional_branch_returns_once_with_lexical_storage() {
+    let project=project();
+    let text=r#"%%start
+bool(bool) gate = fn(flag) {
+    core.require(flag, { .stdout = "condition"; .stderr = ""; .code = 17; .files = []; });
+    flag
+};
+bool(bool) choose = fn(flag) {
+    if gate(flag) {
+        bool local = !flag;
+        core.require(local, { .stdout = "then"; .stderr = ""; .code = 23; .files = []; });
+        local
+    } else {
+        bool local = !flag;
+        core.require(local, { .stdout = "else"; .stderr = ""; .code = 29; .files = []; });
+        local
+    }
+};
+bool result = choose(true);
+core.require(result, { .stdout = "returned"; .stderr = ""; .code = 31; .files = []; });
+%%end"#;
+    let check=|code,stdout:&[u8],source:&str| {
+        fs::write(project.0.join("main.w"),source).unwrap();
+        for profile in ["dev","wasm"] {
+            for scope in [None,Some("--main-flow-only")] {
+                let mut args=vec!["check","--profile",profile];
+                args.extend(scope);
+                let output=std::process::Command::new(env!("CARGO_BIN_EXE_wosy")).current_dir(&project.0)
+                    .args(&args).output().unwrap();
+                assert_eq!(output.status.code(),Some(code),"{args:?}: {}",String::from_utf8_lossy(&output.stderr));
+                assert_eq!(output.stdout,stdout,"{args:?}");
+            }
+        }
+    };
+    check(23,b"thenreturned",text);
+    check(17,b"condition",&text.replace("choose(true)","choose(false)"));
+    check(1,b"",&text.replacen("        local\n    } else","        9\n    } else",1));
+}
