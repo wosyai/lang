@@ -1,0 +1,42 @@
+"""Prove declared-only namespace resolution does not widen main flow."""
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+from check_main_flow import MANIFEST
+
+
+def main():
+    binary = Path(sys.argv[1]).resolve(strict=True)
+    manifest = MANIFEST.replace('name = "app"', 'name = "app"\nsource_root = "src"').replace(
+        'root = "main.w"', 'root = "src/main.w"'
+    )
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        source = root / "src"
+        source.mkdir()
+        (source / "main.w").write_text("%%start\nu64 selected = 1;\n%%end\n")
+        (source / "dormant.w").write_text('%%start\nchain=namespace app "middle.w";\n%%end\n')
+        (source / "middle.w").write_text('%%start\nleaf=namespace app "leaf.w";\n%%end\n')
+        leaf = source / "leaf.w"
+        for layout in ("native", "wasm-wasip1"):
+            (root / "wosy.toml").write_text(manifest.replace('output = "native"', f'output = "{layout}"'))
+            for tail, err in (
+                ("u64 value = 5;", b""),
+                ('cycle=namespace app "dormant.w";', b"cycle"),
+                ('missing=namespace app "absent.w";', b"absent.w"),
+            ):
+                leaf.write_text("%%start\n" + tail + "\n%%end\n")
+                actual = subprocess.run([binary, "check", "--main-flow-only"],
+                                        cwd=root, capture_output=True, timeout=15)
+                assert (actual.returncode, actual.stdout, actual.stderr) == (0, b"", b""), actual
+                declared = subprocess.run([binary, "check"], cwd=root, capture_output=True, timeout=15)
+                if err:
+                    assert declared.returncode != 0 and err in declared.stderr, declared
+                else:
+                    assert (declared.returncode, declared.stdout, declared.stderr) == (0, b"", b""), declared
+
+
+if __name__ == "__main__":
+    main()
