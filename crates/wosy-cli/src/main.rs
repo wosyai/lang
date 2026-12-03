@@ -54,6 +54,14 @@ enum Command {
         #[command(subcommand)]
         command: DepCommand,
     },
+    /// Analyze the selected main flow without building or running the program.
+    #[cfg(target_os = "linux")]
+    Check {
+        target: Option<String>,
+        #[arg(long, default_value="dev")] profile:String,
+        #[arg(long, required=true)] main_flow_only:bool,
+        #[arg(long, required=true)] all_errors:bool,
+    },
     Parse {
         target: Option<String>,
     },
@@ -94,6 +102,11 @@ fn main() -> ExitCode {
     }
     let arguments = Arguments::parse();
     match arguments.command {
+        #[cfg(target_os = "linux")]
+        Command::Check { .. } => match standalone_check() {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => { eprintln!("wosy: {error}"); ExitCode::FAILURE }
+        },
         Command::Init => match env::current_dir()
             .map_err(|error| error.to_string())
             .and_then(|root| wosy_project::packages::init_project(&root))
@@ -1340,4 +1353,29 @@ mod tests {
             std::path::PathBuf::from("/workspace/stdlib/src/math.w")
         );
     }
+}
+
+#[cfg(target_os="linux")]
+fn standalone_check() -> Result<u8,Box<dyn std::error::Error+Send+Sync>> {
+    use std::{sync::Arc,num::NonZeroUsize,time::Duration};
+    use wosy_cli::{embedded_check::run_explicit_check,local_build_daemon::SourceStoreCustody,source_recovery::ClientSourceLimits};
+    let runtime=tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    runtime.block_on(async {
+        let root=discover_root(&env::current_dir()?)?.canonicalize()?;
+        let custody=SourceStoreCustody::try_acquire(&root)?.ok_or("project source store is busy")?;
+        let store=Arc::new(custody.open_store()?);
+        let worker=Arc::new(wosy_daemon::SourceStorageWorker::new(store.clone(),tokio::runtime::Handle::current(),NonZeroUsize::MIN,NonZeroUsize::MAX,NonZeroUsize::MAX)?);
+        let checker=worker.attach_native_main_flow(wosy_compiler::StraightLineCheck);
+        // An interactive Check has no time budget. Transport still takes an
+        // Instant, so select the latest representable whole-second instant.
+        let now=std::time::Instant::now();
+        let (mut lo,mut hi)=(0u64,u64::MAX);
+        while lo<hi { let mid=lo+(hi-lo)/2+1; if now.checked_add(Duration::from_secs(mid)).is_some(){lo=mid}else{hi=mid-1} }
+        let deadline=tokio::time::Instant::from_std(now+Duration::from_secs(lo));
+        let result=run_explicit_check(env::args_os(),&root,&checker,ClientSourceLimits{nodes:usize::MAX,encoded_bytes:usize::MAX},deadline,&mut std::io::stdout(),&mut std::io::stderr()).await;
+        drop(checker);drop(worker);
+        Arc::into_inner(store).ok_or("Check store is still referenced")?.close().await?;
+        drop(custody);
+        result
+    })
 }

@@ -1522,3 +1522,17 @@ fn check_projection_alone_is_durable_across_an_owner_restart_and_exact_epoch() {
         Arc::into_inner(store).unwrap().close().await.unwrap();
     });
 }
+
+#[cfg(target_os="linux")]
+#[test]
+fn standalone_check_emits_only_authored_failure_effects_without_building() {
+    let project=project();
+    for profile in ["dev","wasm"] {
+        let result=std::process::Command::new(env!("CARGO_BIN_EXE_wosy"))
+            .current_dir(&project.0).args(["check","--main-flow-only","--all-errors","--profile",profile]).output().unwrap();
+        assert_eq!(result.status.code(),Some(19),"{}",String::from_utf8_lossy(&result.stderr));
+        assert_eq!(result.stdout,b"first");
+        assert!(result.stderr.is_empty());
+        assert!(!project.0.join(".wosy/artifacts").exists());
+    }
+}
