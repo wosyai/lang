@@ -295,45 +295,13 @@ fn authored_bodies(function: &mut ScalarFunction) -> &mut [ScalarFunction] {
     }
 }
 
-/// One binding map per resolver traversal. Child scopes log only writes, including
-/// repeated shadowing of the same name; unwinding restores the exact parent map.
-struct PlaceScope {
-    bindings: BTreeMap<String, ScalarType>,
-    undo: Vec<(String, Option<ScalarType>)>,
-}
-
-impl PlaceScope {
-    fn new(bindings: BTreeMap<String, ScalarType>) -> Self {
-        Self { bindings, undo: Vec::new() }
-    }
-    fn insert(&mut self, name: String, ty: ScalarType) {
-        let previous = self.bindings.insert(name.clone(), ty);
-        self.undo.push((name, previous));
-    }
-    fn nested(&mut self, visit: impl FnOnce(&mut Self)) {
-        let mark = self.undo.len();
-        visit(self);
-        while self.undo.len() > mark {
-            let (name, previous) = self.undo.pop().expect("scope journal entry");
-            if let Some(ty) = previous {
-                self.bindings.insert(name, ty);
-            } else {
-                self.bindings.remove(&name);
-            }
-        }
-    }
-}
-
-impl std::ops::Deref for PlaceScope {
-    type Target = BTreeMap<String, ScalarType>;
-    fn deref(&self) -> &Self::Target { &self.bindings }
-}
+use super::lexical_scope::LexicalScope;
 
 #[cfg(test)]
 #[test]
 fn nested_place_scope_restores_shadowing_and_branch_locals() {
     let outer = BTreeMap::from([("global".to_owned(), ScalarType::Bool)]);
-    let mut scope = PlaceScope::new(outer.clone());
+    let mut scope = LexicalScope::new(outer.clone());
     scope.nested(|scope| {
         scope.insert("global".to_owned(), ScalarType::Error);
         scope.nested(|scope| {
@@ -388,7 +356,7 @@ pub(super) fn resolve_program_places(
             _ => None,
         })
         .collect::<BTreeMap<_, _>>();
-    let mut scope = PlaceScope::new(declarations);
+    let mut scope = LexicalScope::new(declarations);
     for item in &mut program.items {
         match item {
             ScalarItem::Binding(binding) => {
@@ -451,7 +419,7 @@ pub(super) fn resolve_program_places(
 
 fn resolve_item_places(
     item: &mut ScalarBlockItem,
-    scope: &mut PlaceScope,
+    scope: &mut LexicalScope,
     program: &ScalarProgramTyping<'_>,
     names: &BTreeMap<String, ScalarType>,
     unsafe_context: bool,
@@ -531,7 +499,7 @@ fn resolve_item_places(
 
 fn resolve_block_places(
     block: &mut ScalarBlock,
-    scope: &mut PlaceScope,
+    scope: &mut LexicalScope,
     program: &ScalarProgramTyping<'_>,
     names: &BTreeMap<String, ScalarType>,
     unsafe_context: bool,
@@ -565,7 +533,7 @@ fn resolve_block_places(
 
 fn resolve_expression_places(
     expression: &mut ScalarExpression,
-    scope: &mut PlaceScope,
+    scope: &mut LexicalScope,
     program: &ScalarProgramTyping<'_>,
     names: &BTreeMap<String, ScalarType>,
     unsafe_context: bool,
@@ -776,7 +744,7 @@ fn resolve_expression_places(
 
 fn resolve_place(
     place: &mut ScalarPlace,
-    scope: &mut PlaceScope,
+    scope: &mut LexicalScope,
     program: &ScalarProgramTyping<'_>,
     names: &BTreeMap<String, ScalarType>,
     unsafe_context: bool,
@@ -1236,7 +1204,7 @@ pub(super) fn resolve_module_places(
             _ => None,
         })
         .collect::<BTreeMap<_, _>>();
-    let mut scope = PlaceScope::new(bindings);
+    let mut scope = LexicalScope::new(bindings);
     for item in items {
         match item {
             ScalarItem::Binding(binding) => {
@@ -1313,7 +1281,7 @@ pub(super) fn resolve_module_places(
 
 fn resolve_item_module_places(
     item: &mut ScalarBlockItem,
-    scope: &mut PlaceScope,
+    scope: &mut LexicalScope,
     module: &ScalarModuleTyping<'_>,
     modules: &[ScalarModuleTyping<'_>],
     names: &BTreeMap<String, ScalarType>,
@@ -1414,7 +1382,7 @@ fn resolve_item_module_places(
 
 fn resolve_block_module_places(
     block: &mut ScalarBlock,
-    scope: &mut PlaceScope,
+    scope: &mut LexicalScope,
     module: &ScalarModuleTyping<'_>,
     modules: &[ScalarModuleTyping<'_>],
     names: &BTreeMap<String, ScalarType>,
@@ -1457,7 +1425,7 @@ fn resolve_block_module_places(
 
 fn resolve_expression_module_places(
     expression: &mut ScalarExpression,
-    scope: &mut PlaceScope,
+    scope: &mut LexicalScope,
     module: &ScalarModuleTyping<'_>,
     modules: &[ScalarModuleTyping<'_>],
     names: &BTreeMap<String, ScalarType>,
@@ -1745,7 +1713,7 @@ pub(super) fn enum_member_in_module(
 
 fn resolve_module_place(
     place: &mut ScalarPlace,
-    scope: &mut PlaceScope,
+    scope: &mut LexicalScope,
     module: &ScalarModuleTyping<'_>,
     modules: &[ScalarModuleTyping<'_>],
     names: &BTreeMap<String, ScalarType>,

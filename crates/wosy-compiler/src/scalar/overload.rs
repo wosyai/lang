@@ -396,9 +396,21 @@ pub(super) fn record_overload_selections(
 ) {
     #[cfg(test)]
     let _recording = observations::RecordingScope::new();
-    let scope = &environment.modules[0].scope;
-    let overloads = environment.lookup(0);
-    for item in &mut program.items {
+    record_module_overload_selections(
+        &mut program.items, &environment.modules[0].scope, &environment.lookup(0),
+    );
+}
+
+fn record_module_overload_selections(
+    items: &mut [ScalarItem],
+    bindings: &BTreeMap<String, ScalarType>,
+    overloads: &BTreeMap<String, &ScalarOverloadHeader>,
+) {
+    if overloads.is_empty() {
+        return;
+    }
+    let mut scope = super::lexical_scope::LexicalScope::new(bindings.clone());
+    for item in items {
         match item {
             ScalarItem::Binding(binding) => {
                 let expected = binding
@@ -407,25 +419,20 @@ pub(super) fn record_overload_selections(
                     .map(|receiver| &receiver.ty)
                     .unwrap_or(&binding.declared_type);
                 record_expression_overload_selection(
-                    &mut binding.value,
-                    Some(expected),
-                    &scope,
-                    &overloads,
+                    &mut binding.value, Some(expected), &mut scope, overloads,
                 );
             }
-            ScalarItem::Function(function) => {
-                let mut body_scope = scope.clone();
+            ScalarItem::Function(function) => scope.nested(|scope| {
                 if let ScalarType::Callable { parameters, .. } = &function.signature {
                     for (name, ty) in function.parameters.iter().zip(parameters) {
-                        body_scope.insert(name.clone(), ty.clone());
+                        scope.insert(name.clone(), ty.clone());
                     }
                 }
-                record_block_overload_selections(&mut function.body, &body_scope, &overloads);
-            }
-            ScalarItem::Executable(item) => {
-                let mut item_scope = scope.clone();
-                record_block_item_overload_selections(item, &mut item_scope, &overloads);
-            }
+                record_block_overload_selections(&mut function.body, scope, overloads);
+            }),
+            ScalarItem::Executable(item) => scope.nested(|scope| {
+                record_block_item_overload_selections(item, scope, overloads);
+            }),
             ScalarItem::Namespace(_) | ScalarItem::Extern(_) => {}
         }
     }
@@ -434,7 +441,7 @@ pub(super) fn record_overload_selections(
 fn record_expression_overload_selection(
     expression: &mut ScalarExpression,
     expected: Option<&ScalarType>,
-    scope: &BTreeMap<String, ScalarType>,
+    scope: &mut super::lexical_scope::LexicalScope,
     overloads: &BTreeMap<String, &ScalarOverloadHeader>,
 ) {
     match expression {
@@ -561,7 +568,7 @@ fn record_expression_overload_selection(
 
 fn record_place_overload_selections(
     place: &mut ScalarPlace,
-    scope: &BTreeMap<String, ScalarType>,
+    scope: &mut super::lexical_scope::LexicalScope,
     overloads: &BTreeMap<String, &ScalarOverloadHeader>,
 ) {
     match place {
@@ -580,21 +587,22 @@ fn record_place_overload_selections(
 
 fn record_block_overload_selections(
     block: &mut ScalarBlock,
-    scope: &BTreeMap<String, ScalarType>,
+    scope: &mut super::lexical_scope::LexicalScope,
     overloads: &BTreeMap<String, &ScalarOverloadHeader>,
 ) {
-    let mut scope = scope.clone();
-    for item in &mut block.items {
-        record_block_item_overload_selections(item, &mut scope, overloads);
-    }
-    for output in &mut block.final_output_values {
-        record_expression_overload_selection(&mut output.value, None, &scope, overloads);
-    }
+    scope.nested(|scope| {
+        for item in &mut block.items {
+            record_block_item_overload_selections(item, scope, overloads);
+        }
+        for output in &mut block.final_output_values {
+            record_expression_overload_selection(&mut output.value, None, scope, overloads);
+        }
+    });
 }
 
 fn record_block_item_overload_selections(
     item: &mut ScalarBlockItem,
-    scope: &mut BTreeMap<String, ScalarType>,
+    scope: &mut super::lexical_scope::LexicalScope,
     overloads: &BTreeMap<String, &ScalarOverloadHeader>,
 ) {
     match item {
@@ -607,7 +615,7 @@ fn record_block_item_overload_selections(
             record_expression_overload_selection(
                 &mut binding.value,
                 Some(expected),
-                &scope,
+                scope,
                 overloads,
             );
             if binding.contextual_storage().is_none() {
@@ -618,20 +626,20 @@ fn record_block_item_overload_selections(
             }
         }
         ScalarBlockItem::Expression(expression) => {
-            record_expression_overload_selection(expression, None, &scope, overloads)
+            record_expression_overload_selection(expression, None, scope, overloads)
         }
         ScalarBlockItem::Assignment(assignment) => {
             record_expression_overload_selection(
                 &mut assignment.value,
-                scope.get(&assignment.target),
-                &scope,
+                scope.get(&assignment.target).cloned().as_ref(),
+                scope,
                 overloads,
             );
             for (value, target) in assignment.values.iter_mut().zip(&assignment.targets) {
                 record_expression_overload_selection(
                     value,
-                    scope.get(&target.target),
-                    &scope,
+                    scope.get(&target.target).cloned().as_ref(),
+                    scope,
                     overloads,
                 );
             }
@@ -646,42 +654,9 @@ pub(super) fn record_project_overload_selections(
     #[cfg(test)]
     let _recording = observations::RecordingScope::new();
     for (ordinal, module) in project.modules.iter_mut().enumerate() {
-        let overloads = environment.lookup(ordinal);
-        if overloads.is_empty() {
-            continue;
-        }
-        let scope = &environment.modules[ordinal].scope;
-        for item in &mut module.items {
-            match item {
-                ScalarItem::Binding(binding) => {
-                    let expected = binding
-                        .receivers
-                        .first()
-                        .map(|receiver| &receiver.ty)
-                        .unwrap_or(&binding.declared_type);
-                    record_expression_overload_selection(
-                        &mut binding.value,
-                        Some(expected),
-                        &scope,
-                        &overloads,
-                    );
-                }
-                ScalarItem::Function(function) => {
-                    let mut body_scope = scope.clone();
-                    if let ScalarType::Callable { parameters, .. } = &function.signature {
-                        for (name, ty) in function.parameters.iter().zip(parameters) {
-                            body_scope.insert(name.clone(), ty.clone());
-                        }
-                    }
-                    record_block_overload_selections(&mut function.body, &body_scope, &overloads);
-                }
-                ScalarItem::Executable(item) => {
-                    let mut item_scope = scope.clone();
-                    record_block_item_overload_selections(item, &mut item_scope, &overloads);
-                }
-                ScalarItem::Namespace(_) | ScalarItem::Extern(_) => {}
-            }
-        }
+        record_module_overload_selections(
+            &mut module.items, &environment.modules[ordinal].scope, &environment.lookup(ordinal),
+        );
     }
 }
 

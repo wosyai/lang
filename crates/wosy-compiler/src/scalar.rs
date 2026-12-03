@@ -2740,6 +2740,7 @@ use declarations::ScalarDeclarationEnvironment;
 mod inference;
 use inference::{PreparationOccurrenceTyping, ScalarAssignmentOwners, ScalarInferenceBuilder};
 pub use inference::{ResolvedAssignmentOutputId, ScalarAssignmentTyping};
+mod lexical_scope;
 mod overload;
 use overload::{
     record_overload_selections, record_project_overload_selections, ScalarOverloadEnvironment,
