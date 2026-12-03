@@ -360,15 +360,43 @@ pub(super) fn attach_linked_access_component(
     if validation.project.modules.iter().any(|module| module.source == source) {
         return Err(access_component_rejection(validation));
     }
+    let (helper, typed, checked_access) = load_linked_access_component(
+        input, target_layout,
+        #[cfg(any(test, feature = "internal-checker"))] for_check,
+    )?;
+    validation.project.modules.extend(helper.project.modules);
+    #[cfg(any(test, feature = "internal-checker"))]
+    let declare_startup = !for_check;
+    #[cfg(not(any(test, feature = "internal-checker")))]
+    let declare_startup = true;
+    if declare_startup {
+        validation.project.initialization_order.push(source);
+    }
+    occurrence_typing.extend(typed);
+    Ok(((validation, occurrence_typing), Some(checked_access)))
+}
+
+pub(super) fn load_linked_access_component(
+    input: wosy_stdlib_source::CheckedAccessComponent,
+    target_layout: ScalarTargetLayout,
+    #[cfg(any(test, feature = "internal-checker"))] for_check: bool,
+) -> Result<(ScalarProjectValidation, Vec<PreparationOccurrenceTyping>, CheckedAccessDeclarations), ScalarProjectPreparationRejection> {
+    let source = SourceIdentity::new(
+        input.project().to_owned(), input.package().to_owned(),
+        input.path().to_owned(), input.revision().to_owned(),
+    );
+    let empty_owner = || ScalarProject::new(Vec::new(), Vec::new());
     let (fresh, diagnostics) = crate::parse_source_with_snapshot(source.clone(), input.text().to_owned(), &[]);
     if !diagnostics.is_empty() {
-        validation.diagnostics = diagnostics;
-        return Err(ScalarProjectPreparationRejection::extraction_or_typing(validation));
+        return Err(ScalarProjectPreparationRejection::extraction_or_typing(ScalarProjectValidation {
+            project: empty_owner(), diagnostics,
+        }));
     }
     let declarations = derive_scalar_declarations_from_cst(fresh.result().canonical_cst());
     if !declarations.diagnostics.is_empty() {
-        validation.diagnostics = declarations.diagnostics;
-        return Err(ScalarProjectPreparationRejection::extraction_or_typing(validation));
+        return Err(ScalarProjectPreparationRejection::extraction_or_typing(ScalarProjectValidation {
+            project: empty_owner(), diagnostics: declarations.diagnostics,
+        }));
     }
     let mut module = ScalarModule::new(source.clone(), declarations.items, Vec::new());
     module.structs = declarations.structs;
@@ -383,18 +411,9 @@ pub(super) fn attach_linked_access_component(
         return Err(ScalarProjectPreparationRejection::extraction_or_typing(helper));
     }
     let Some(checked_access) = helper.project.modules.first().and_then(CheckedAccessDeclarations::seal) else {
-        return Err(access_component_rejection(validation));
+        return Err(access_component_rejection(helper));
     };
-    validation.project.modules.extend(helper.project.modules);
-    #[cfg(any(test, feature = "internal-checker"))]
-    let declare_startup = !for_check;
-    #[cfg(not(any(test, feature = "internal-checker")))]
-    let declare_startup = true;
-    if declare_startup {
-        validation.project.initialization_order.push(source);
-    }
-    occurrence_typing.extend(typed);
-    Ok(((validation, occurrence_typing), Some(checked_access)))
+    Ok((helper, typed, checked_access))
 }
 
 fn access_component_rejection(mut validation: ScalarProjectValidation) -> ScalarProjectPreparationRejection {

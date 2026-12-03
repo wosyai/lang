@@ -7826,6 +7826,29 @@ mod prepared {
             }
         }
 
+        #[cfg(feature = "internal-checker")]
+        pub(super) fn link_reached_fixed_read_owner(&mut self, target_layout: super::super::ScalarTargetLayout)
+            -> Result<(), ProjectCheck>
+        {
+            let needs_leaf = self.project.modules.iter().enumerate().any(|(module, declaration)|
+                declaration.items.iter().enumerate().any(|(item, value)| matches!(value, ScalarItem::Function(_))
+                    && self.calls.function_body(module, item, None).is_some_and(has_prepared_fixed_read_contract)));
+            if !needs_leaf { return Ok(()); }
+
+            let (helper, types, _) = super::super::static_calls::load_linked_access_component(
+                wosy_stdlib_source::CheckedAccessComponent::linked(), target_layout, true,
+            ).map_err(|rejected| ProjectCheck::Invalid(rejected.into_inspection().diagnostics))?;
+            let (mut helper, calls) = prepare_project_occurrences((helper, types), &[])
+                .map_err(|rejected| ProjectCheck::Invalid(rejected.into_inspection().diagnostics))?;
+            let [module] = helper.modules.as_mut_slice() else { return Err(ProjectCheck::Unsupported); };
+            if self.project.modules.iter().any(|existing| existing.source == module.source) {
+                return Err(ProjectCheck::AmbiguousRoot);
+            }
+            self.calls.append_sealed_core_leaf(calls).ok_or(ProjectCheck::Unsupported)?;
+            self.project.modules.append(&mut helper.modules);
+            Ok(())
+        }
+
         pub(in crate::scalar) fn parts(&self) -> (&ScalarProject, &ProjectCallSiteResults) {
             (&self.project, &self.calls)
         }
@@ -8035,16 +8058,9 @@ mod prepared {
         inputs: ScalarPreparationInputs,
     ) -> Result<PreparedCheckerProject, ProjectCheck> {
         let target_layout = inputs.target_layout;
-        let project = project_from_declarations(declarations, initialization_order, inputs)
-            .map_err(|rejected| ProjectCheck::Invalid(rejected.into_inspection().diagnostics))?;
-        let (validation, occurrences) = typecheck_scalar_project_in_mode(project, true);
-        let (typed, _) = super::super::static_calls::attach_linked_access_component(
-            validation, occurrences, wosy_stdlib_source::CheckedAccessComponent::linked(),
-            target_layout, true,
-        ).map_err(|rejected| ProjectCheck::Invalid(rejected.into_inspection().diagnostics))?;
-        let (project, calls) = prepare_project_occurrences(typed, &[])
-            .map_err(|rejected| ProjectCheck::Invalid(rejected.into_inspection().diagnostics))?;
-        Ok(PreparedCheckerProject::new(project, calls))
+        let mut prepared = prepare_checker_project(declarations, initialization_order, inputs)?;
+        prepared.link_reached_fixed_read_owner(target_layout)?;
+        Ok(prepared)
     }
 
     pub(super) fn prepare_checker_project(
@@ -13185,15 +13201,7 @@ fn prepare_configured_ordered_check<const LOCAL_CATALOGS: bool>(
     dormant: Vec<ScalarProofDeclarations>,
 ) -> Result<PreparedConfiguredCheck, ProjectCheck> {
     let dormant = if scope == ScalarCheckerScope::CurrentPackage { dormant } else { Vec::new() };
-    // The configured loader may wrap every module in a catalog even
-    // when there are no authored proofs. This is the ordinary checker
-    // owner; a transport wrapper does not authorize a different evaluator.
-    if dormant.is_empty() && declarations.len().checked_add(proofs.len()) == Some(initialization_order.len())
-        && proofs.iter().all(|(catalog, _)| catalog.definitions.is_empty()
-            && catalog.contextual_proofs.is_empty() && !catalog.configured_contextual_root)
-    {
-        let mut declarations = declarations;
-        declarations.extend(proofs.into_iter().map(|(catalog, namespaces)| (catalog.declarations, namespaces)));
+    if proofs.is_empty() && dormant.is_empty() {
         let (prepared, startup_count) = prepare_checked_package_scope(
             declarations, initialization_order, Vec::new(), inputs, scope,
         )?;
@@ -13241,7 +13249,9 @@ fn prepare_configured_ordered_check<const LOCAL_CATALOGS: bool>(
         (true, ScalarCheckerScope::MainFlowOnly) => OrderedProofPreparation::MatchOnly,
         (false, _) => OrderedProofPreparation::None,
     };
-    let prepared = prepare_loaded_proof_project(declarations, proofs, initialization_order, inputs, dormant, ordered)?;
+    let target_layout = inputs.target_layout;
+    let mut prepared = prepare_loaded_proof_project(declarations, proofs, initialization_order, inputs, dormant, ordered)?;
+    prepared.prepared.link_reached_fixed_read_owner(target_layout)?;
     Ok(PreparedConfiguredCheck::Named { owner: prepared, startup_count })
 }
 

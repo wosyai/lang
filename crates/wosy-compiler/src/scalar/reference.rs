@@ -7580,6 +7580,29 @@ impl ProjectCallSiteResults {
         (calls.occurrences[ordinal.0].span, ordinal.0)
     }
 
+    #[cfg(feature = "internal-checker")]
+    pub(super) fn append_sealed_core_leaf(&mut self, mut leaf: Self) -> Option<()> {
+        if leaf.modules.len() != 1 || !leaf.checker_targets.is_empty() || leaf.has_callable_value_uses
+            || !leaf.nested_proof_targets.is_empty()
+        {
+            return None;
+        }
+        let module = leaf.modules.pop()?.ok()?;
+        // An independently typed, sealed leaf has no relocatable
+        // inter-module target. Future source that exceeds this contract
+        // must go through the common resolver, not patch ordinal IDs.
+        if module.functions.values().any(|body| !body.arms.is_empty()
+            || !body.structure.checker_direct_targets.is_empty()
+            || body.call_occurrences.iter().any(|site| !matches!(
+                body.resolved_call_site(site.ordinal).map(|call| &call.target),
+                Some(ResolvedCallTarget::Core(_))))
+        ) {
+            return None;
+        }
+        self.modules.push(Ok(module));
+        Some(())
+    }
+
     #[cfg(test)]
     pub(super) fn function(&self, module: usize, item: usize) -> &FunctionCallSites {
         self.function_body(module, item, None).unwrap()
