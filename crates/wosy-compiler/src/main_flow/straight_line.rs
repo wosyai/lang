@@ -10,9 +10,9 @@ impl StraightLineCheck {
 
 // Only main-flow calls with no authored imports, namespace, shadowing
 // declaration, or alternative overload are admitted by this lowering.
-enum TypedObligation {
-    Require { predicate: bool, origin: SourceSpan, output: DeferredCheckEffects },
-}
+#[derive(Clone,Copy)]
+enum ObligationKind { Require, Narrow }
+struct TypedObligation { kind: ObligationKind, predicate: bool, origin: SourceSpan, output: DeferredCheckEffects }
 
 type Fault = Box<dyn std::error::Error + Send + Sync>;
 impl NativeMainFlowChecker for StraightLineCheck {
@@ -37,8 +37,13 @@ impl NativeMainFlowChecker for StraightLineCheck {
         let mut program = Vec::new();
         for item in declarations.items() {
             let ScalarItem::Executable(ScalarBlockItem::Expression(Expr::Call { receiver, name, arguments, type_arguments, span, .. })) = item else { return Err("expected a Check obligation".into()) };
-            if receiver.as_deref()!=Some("core") || name!="require" || !type_arguments.is_empty() { return Err("Check call lowering not implemented".into()) }
-            let [Expr::Boolean {value,..}, Expr::StructLiteral {fields,..}] = arguments.as_slice() else { return Err("require expects a predicate and effect record; nonliteral lowering not implemented".into()) };
+            if receiver.as_deref()!=Some("core") || !type_arguments.is_empty() { return Err("Check call lowering not implemented".into()) }
+            let kind=match name.as_str() {
+                "require"=>ObligationKind::Require, "narrow"=>ObligationKind::Narrow,
+                _=>return Err("Check builtin not implemented".into()),
+            };
+            let [condition, Expr::StructLiteral {fields,..}] = arguments.as_slice() else { return Err("require expects a predicate and effect record; nonliteral lowering not implemented".into()) };
+            let predicate=closed_bool(condition)?;
             let (mut stdout,mut stderr,mut code,mut files)=(None,None,None,None);
             for field in fields {
                 match (field.name.as_ref(), &field.value) {
@@ -50,14 +55,43 @@ impl NativeMainFlowChecker for StraightLineCheck {
                 }
             }
             let ((stdout,out),(stderr,err),(code,status),(files,file))=(stdout.ok_or("missing stdout")?,stderr.ok_or("missing stderr")?,code.ok_or("missing code")?,files.ok_or("missing files")?);
-            program.push(TypedObligation::Require { predicate:*value, origin:loc(*span), output:DeferredCheckEffects {stdout,stderr,code:code.into(),files,stdout_span:Some(out),stderr_span:Some(err),code_span:Some(status),files_span:Some(file)} });
+            program.push(TypedObligation { kind,predicate, origin:loc(*span), output:DeferredCheckEffects {stdout,stderr,code:code.into(),files,stdout_span:Some(out),stderr_span:Some(err),code_span:Some(status),files_span:Some(file)} });
         }
-        let entries=program.into_iter().filter_map(|obligation| match obligation {
-            TypedObligation::Require { predicate:true,.. }=>None,
-            TypedObligation::Require { predicate:false,origin,output }=>Some(NativeCheckEntry::Effects {origin,deferred:output}),
-        }).collect();
+        let mut entries=Vec::new();
+        for TypedObligation {kind,predicate,origin,output} in program {
+            if !predicate {
+                entries.push(NativeCheckEntry::Effects {origin,deferred:output});
+                if matches!(kind,ObligationKind::Narrow) {break}
+            }
+        }
         Ok(NativeCheckProgress::Complete(NativeCheckReport::from_ordered(entries)))
     }
+}
+
+// Lower and evaluate pure closed boolean operators with an explicit stack.
+// Both operands must still type as bool even when one operand decides the value.
+fn closed_bool(expression:&Expr)->Result<bool,Fault> {
+    use crate::scalar::{BinaryOperator as B,UnaryOperator as U};
+    enum Step<'a> { Visit(&'a Expr), Not, Binary(&'a B) }
+    let mut agenda=vec![Step::Visit(expression)];
+    let mut values=Vec::new();
+    while let Some(step)=agenda.pop() {
+        match step {
+            Step::Visit(Expr::Boolean{value,..})=>values.push(*value),
+            Step::Visit(Expr::Unary{operator:U::LogicalNot,operand,..})=>{agenda.push(Step::Not);agenda.push(Step::Visit(operand));}
+            Step::Visit(Expr::Binary{operator,left,right,..}) if matches!(operator,B::And|B::Or|B::Equal|B::NotEqual)=>{
+                agenda.extend([Step::Binary(operator),Step::Visit(right),Step::Visit(left)]);
+            }
+            Step::Visit(_)=>return Err("unsupported or non-boolean Check predicate".into()),
+            Step::Not=>{let v=values.pop().ok_or("missing bool operand")?; values.push(!v);}
+            Step::Binary(op)=>{
+                let r=values.pop().ok_or("missing rhs")?;
+                let l=values.pop().ok_or("missing lhs")?;
+                values.push(match op {B::And=>l&&r,B::Or=>l||r,B::Equal=>l==r,B::NotEqual=>l!=r,_=>unreachable!()});
+            }
+        }
+    }
+    values.pop().ok_or_else(||"missing Check truth value".into())
 }
 
 fn text_files(elements:&[Expr],loc:&impl Fn(wosy_syntax::ByteSpan)->SourceSpan)->Result<Vec<DeferredCheckFile>,Fault>{

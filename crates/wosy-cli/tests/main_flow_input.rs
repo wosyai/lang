@@ -1563,3 +1563,16 @@ fn standalone_check_types_unreachable_output_before_publishing_any_effects() {
     assert!(result.stdout.is_empty());
     assert!(String::from_utf8_lossy(&result.stderr).contains("status outside byte range"));
 }
+
+#[cfg(target_os="linux")]
+#[test]
+fn standalone_closed_bool_narrow_reports_once_and_removes_following_unreachable_obligations() {
+    let project=project();
+    let text=INPUT.replace("core.require(true","core.narrow(true != true")
+        .replace(".code = 0;",".code = 23;").replace(".stdout = \"\";",".stdout = \"narrow\";");
+    fs::write(project.0.join("main.w"),text).unwrap();
+    let result=std::process::Command::new(env!("CARGO_BIN_EXE_wosy")).current_dir(&project.0)
+        .args(["check","--main-flow-only","--all-errors"]).output().unwrap();
+    assert_eq!(result.status.code(),Some(23),"{}",String::from_utf8_lossy(&result.stderr));
+    assert_eq!(result.stdout,b"narrow");
+}
