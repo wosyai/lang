@@ -2286,15 +2286,25 @@ fn rooted_compiler_analysis_reuses_exact_dependency_closure_after_reopen() {
         let store = SourceStore::open(&path, 8 << 20).unwrap();
         select(&mut client, &store).await;
         let initial = client.acknowledged_build_source("app").unwrap().unwrap();
-        let cold = store.rooted_prepared_project(initial.root, "dev").await.unwrap().unwrap()
-            .build_analysis().await.unwrap();
+        let cold = {
+            let prepared = store.rooted_prepared_project(initial.root, "dev").await.unwrap().unwrap();
+            let declared = prepared.declarations();
+            assert_eq!((declared.report.modules_derived, declared.report.bodies_derived), (3, 3));
+            prepared.build_analysis().await.unwrap()
+        };
         assert_eq!(cold.origin, BuildAnalysisOrigin::Derived);
         assert!(cold.receipt_written);
         store.close().await.unwrap();
 
         let store = SourceStore::open(&path, 8 << 20).unwrap();
-        let warm = store.rooted_prepared_project(initial.root, "dev").await.unwrap().unwrap()
-            .build_analysis().await.unwrap();
+        let (warm, original_bodies) = {
+            let prepared = store.rooted_prepared_project(initial.root, "dev").await.unwrap().unwrap();
+            let declared = prepared.declarations();
+            assert_eq!((declared.report.modules_reused, declared.report.bodies_derived), (3, 0));
+            let bodies = declared.modules().iter().map(|module| (module.key.path.as_str().to_owned(), module.body))
+                .collect::<std::collections::BTreeMap<_, _>>();
+            (prepared.build_analysis().await.unwrap(), bodies)
+        };
         assert_eq!(warm.origin, BuildAnalysisOrigin::Stored);
         assert_eq!(warm.key, cold.key);
         assert_eq!(warm.diagnostics, cold.diagnostics);
@@ -2304,8 +2314,17 @@ fn rooted_compiler_analysis_reuses_exact_dependency_closure_after_reopen() {
         select(&mut client, &store).await;
         let changed = client.acknowledged_build_source("app").unwrap().unwrap();
         assert_ne!(changed.root, initial.root);
-        let after_edit = store.rooted_prepared_project(changed.root, "dev").await.unwrap().unwrap()
-            .build_analysis().await.unwrap();
+        let after_edit = {
+            let prepared = store.rooted_prepared_project(changed.root, "dev").await.unwrap().unwrap();
+            let declared = prepared.declarations();
+            assert_eq!(declared.report.bodies_derived, 1, "only the changed module body may be derived");
+            assert_eq!(declared.modules().len(), original_bodies.len());
+            for module in declared.modules() {
+                let path = module.key.path.as_str();
+                assert_eq!(module.body == original_bodies[path], path != "leaf.w", "{path}");
+            }
+            prepared.build_analysis().await.unwrap()
+        };
         assert_eq!(after_edit.origin, BuildAnalysisOrigin::Derived);
         assert_ne!(after_edit.key, cold.key);
         assert!(after_edit.receipt_written);
