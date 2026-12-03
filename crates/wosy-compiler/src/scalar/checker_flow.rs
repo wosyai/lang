@@ -9463,6 +9463,19 @@ fn project_callable_compound_directive<'a>(
     Some(())
 }
 
+/// Atomic predicates have no short-circuit events to add to a startup
+/// history. Their result and witness still belong to the ordinary typed walk.
+#[cfg(feature = "internal-checker")]
+pub(super) fn exact_startup_ordinary_atom(structure: &OccurrenceStructure, site: OccurrenceOrdinal) -> bool {
+    use super::reference::CheckerOrdinaryBoolean as Boolean;
+    let mut condition = structure.checker_ordinary_booleans.get(&site);
+    while let Some(Boolean::Not(operand)) = condition {
+        condition = Some(operand.as_ref());
+    }
+    matches!(condition, Some(Boolean::Binding(_) | Boolean::Lexical(_)))
+        || (condition.is_none() && structure.checker_ordinary_integer_comparisons.contains_key(&site))
+}
+
 #[cfg(feature = "internal-checker")]
 pub(super) fn call_free_history_boolean(condition: &super::reference::CheckerOrdinaryBoolean) -> bool {
     call_free_history_boolean_with_difference(condition, false)
@@ -10014,9 +10027,17 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                         }
                     }
                     #[cfg(feature = "internal-checker")]
-                    if roots.startup_trace.is_some() && (evaluated_guard.1.is_some()
-                        || !matches!(directive.predicate, Some(CheckerPredicate::Boolean(_) | CheckerPredicate::Integer(_))))
-                    { return None; }
+                    if let Some((_, trace)) = &roots.startup_trace {
+                        let ordinary = roots.ordinary_comparison_work.is_some()
+                            && trace.borrow().admits_typed_ordinary_startup()
+                            && directive.operation == CheckerOperation::Require
+                            && path.0.len() == 1
+                            && path.0[0].iter().all(|domain| domain.singleton_value().is_some())
+                            && exact_startup_ordinary_atom(structure, expression);
+                        if evaluated_guard.1.is_some() || !(ordinary ||
+                            matches!(directive.predicate, Some(CheckerPredicate::Boolean(_) | CheckerPredicate::Integer(_))))
+                        { return None; }
+                    }
                     #[cfg(feature = "internal-checker")]
                     if evaluated_guard.1.is_some() {
                         let [rejected, accepted] = evaluated_guard.0.take()?;

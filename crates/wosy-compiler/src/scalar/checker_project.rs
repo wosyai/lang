@@ -15003,6 +15003,11 @@ fn forwarded_float_history_frame(body: &FunctionCallSites) -> bool {
 
 #[cfg(feature = "internal-checker")]
 fn closed_callable_history_body(body: &FunctionCallSites) -> bool {
+    closed_callable_history_shape(body, false)
+}
+
+#[cfg(feature = "internal-checker")]
+fn closed_callable_history_shape(body: &FunctionCallSites, actual: bool) -> bool {
     let scoped_context = body.structure.has_ordinary_contextual_places()
         && body.arms.is_empty() && body.allocation_length_calls.is_empty()
         && body.structure.checker_selected_snapshots.is_empty()
@@ -15021,7 +15026,9 @@ fn closed_callable_history_body(body: &FunctionCallSites) -> bool {
         && body.contextual_formal().is_none() && body.boundary.parameters.iter().all(|parameter|
             is_integer_type(&parameter.ty) || matches!(parameter.ty, ScalarType::F32 | ScalarType::F64)
             || (parameter.ty == ScalarType::Bool && body.checker_has_authored_match_history()))
-        && body.call_occurrences.iter().all(|call| body.structure.checker_direct_targets.contains_key(&call.ordinal))
+        && body.call_occurrences.iter().all(|call| body.structure.checker_direct_targets.contains_key(&call.ordinal)
+            || (actual && matches!(body.resolved_call_site(call.ordinal).map(|site| &site.target),
+                Some(ResolvedCallTarget::Core(crate::scalar::CoreOperationId::SystemPanic)))))
         && body.structure.module_storage_uses.is_empty() && body.callable_escapes.is_empty()
         && body.conditionals.iter().all(|(expression, region)| {
             let condition = match region {
@@ -15034,14 +15041,23 @@ fn closed_callable_history_body(body: &FunctionCallSites) -> bool {
                 Some(CheckerPredicate::Boolean(_) | CheckerPredicate::Integer(_)))
                 || body.structure.checker_ordinary_booleans.get(condition)
                     .is_some_and(super::checker_flow::call_free_history_boolean)
+                || (actual && super::checker_flow::exact_startup_ordinary_atom(&body.structure, *condition))
         })
-        && witness_history_directives(body, true)
+        && (witness_history_directives(body, true) || (actual
+            && body.structure.checker_directives.iter().all(|(site, directive)|
+                directive.operation == CheckerOperation::Require
+                && super::checker_flow::exact_startup_ordinary_atom(&body.structure, *site)
+                && !directive.output.has_module_values
+                && directive.output.state_files.is_empty()
+                && matches!(directive.output.code_value, CheckerCode::Literal(_)))))
 }
 
 #[cfg(feature = "internal-checker")]
 fn closed_actual_unit_history_frame(body: &FunctionCallSites) -> bool {
     !body.structure.has_ordinary_contextual_places()
-        && closed_callable_history_body(body)
+        // The ordinary exact cursor decides branch reachability, not
+        // this structural admission. It never executes a host operation.
+        && closed_callable_history_shape(body, true)
         && body.call_occurrences.iter().all(|site| body.checked_call_signatures.get(&site.ordinal)
             .is_some_and(|signature| matches!(signature.outputs.outputs.as_slice(), [output] if output.ty == ScalarType::Unit)))
 }
