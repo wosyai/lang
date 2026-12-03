@@ -108,6 +108,7 @@ pub(crate) struct Author {
     last_literal_aggregate: Option<CfgPointId>,
     identity_calls: Vec<(CfgPointId, CfgPointId)>,
     pending_scalar_read: Option<(CfgPointId, CfgPointId, usize)>,
+    prepared_scalar_self_call: Option<CfgPointId>,
     prepared_projected_write: Option<CfgPointId>,
     prepared_scalar_operation: Option<CfgPointId>,
     prepared_scalar_projected_read: Option<CfgPointId>,
@@ -171,6 +172,7 @@ impl Author {
     ) -> bool {
         let child_hint = self.prepared_child.take();
         let scalar_read = self.pending_scalar_read.take();
+        let scalar_self_call = self.prepared_scalar_self_call.take();
         let projected_write = self.prepared_projected_write.take();
         let scalar_operation = self.prepared_scalar_operation.take();
         let scalar_projected_read = self.prepared_scalar_projected_read.take();
@@ -190,8 +192,8 @@ impl Author {
             return false;
         }
         match kind {
-            CfgPointKind::Call { argument_points, output: 0, .. } => self.identity_calls.last()
-                .is_some_and(|&(call, argument)| call == id && argument_points.as_slice() == [argument])
+            CfgPointKind::Call { argument_points, output: 0, .. } =>
+                scalar_self_call == Some(id) || self.identity_calls.last().is_some_and(|&(call, argument)| call == id && argument_points.as_slice() == [argument])
                 || scalar_read.is_some_and(|(call, argument, arity)| call == id
                     && argument_points.len() == arity && argument_points.last() == Some(&argument)),
             CfgPointKind::Branch { .. } => {
@@ -434,6 +436,10 @@ impl Author {
         self.child_parents.insert(child, parent);
         self.pending_rhs = Some(child);
         self.pending_loan = Some(Loan { owner: installed.loan.owner, issued: child, mutable: true });
+    }
+
+    pub(super) fn prepare_scalar_self_call(&mut self, call: CfgPointId) {
+        self.prepared_scalar_self_call = Some(call);
     }
 
     pub(super) fn prepare_scalar_read(
@@ -1829,8 +1835,10 @@ unit(bool) examine = fn(choose) {
 %%end";
         let reversed = text.replace("if (choose) {", "if (choose) { owner.left = 4; } else {")
             .replace("} else { owner.left = 4; };", "};");
+        let recursive = text.replace("        observed;\n    } else", "        observed;\n        examine(false);\n    } else")
+            .replace("    owner.left = 5;\n", "");
         for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
-            for safe in [text, reversed.as_str()] {
+            for safe in [text, reversed.as_str(), recursive.as_str()] {
                 let conflict = safe.replace("owner.right = 3", "owner.left = 3");
                 for (program, expected_error) in [(safe, false), (conflict.as_str(), true)] {
                     let source = SourceIdentity::new("p".into(), "local".into(), "branch-holder.w".into(), "r1".into());
@@ -1854,6 +1862,14 @@ unit(bool) examine = fn(choose) {
                     let [local] = sealed.holders.as_slice() else { panic!("expected the single branch holder"); };
                     let (_, Some(exit)) = local.holder.lexical.expect("branch-local holder scope") else { panic!("scope exit"); };
                     assert!(matches!(staged.cfg.initial_points[exit.0].kind, CfgPointKind::ScopeExit));
+                    if safe == recursive {
+                        let mut calls = staged.cfg.initial_points.iter().filter(|point|
+                            matches!(point.kind, CfgPointKind::Call { .. }));
+                        let call = calls.next().expect("one authored recursive call");
+                        assert!(calls.next().is_none());
+                        assert!(local.holder.reads.iter().all(|read| *read < call.id));
+                        assert!(call.id < exit);
+                    }
                     COUNTS.with(|counts| counts.set([0; 9]));
                     let actual = definitive(&mut staged);
                     assert_eq!(actual, definitive(&mut incumbent));

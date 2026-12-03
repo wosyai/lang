@@ -468,6 +468,7 @@ pub(super) struct ReferenceFlowBuilder<'a> {
     joined_reborrow_call_admission: Option<bool>,
     pub(super) source: SourceIdentity,
     pub(super) function_span: ByteSpan,
+    function_declaration: ByteSpan,
     pub(super) names: BTreeMap<String, ReferenceBindingId>,
     pub(super) module_names: &'a HashSet<String>,
     pub(super) call_sites: &'a FunctionCallSites,
@@ -640,6 +641,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             joined_reborrow_call_admission: None,
             source: source.clone(),
             function_span: function.span,
+            function_declaration: function.name_span,
             names: BTreeMap::new(),
             module_names,
             call_sites,
@@ -2870,6 +2872,33 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         ).then_some((moved, *argument))
                     })()
                 } else { None };
+                if self.local_borrow.is_some() {
+                if let CfgPointKind::Call {
+                    target: ResolvedCallTarget::ModuleCallable {
+                        source, declaration_span, concrete: ConcreteCallSelection::Declaration,
+                    },
+                    argument_points, output: 0, ..
+                } = &call {
+                    // Recursive activations own separate lexical frames. This
+                    // call cannot transport a local loan: exact same declaration,
+                    // primitive inputs and no reference result.
+                    if source == &self.source && *declaration_span == self.function_declaration
+                        && !calls.declared_unsafe_calls.contains(&ordinal.0)
+                        && signature.is_some_and(|signature|
+                            signature.parameters.len() == argument_points.len()
+                            && signature.parameters.iter().enumerate().all(|(index, ty)| {
+                                let argument = self.expression_ordinal(parent, OccurrenceEdge::CallArgument(index));
+                                aggregate::ordinary_value(ty)
+                                    && calls.structure.checked_types.expressions.get(&argument) == Some(ty)
+                                    && self.cfg.points[argument_points[index].0].scope == scope
+                            })
+                            && signature.outputs.outputs.iter().all(|slot|
+                                slot.ty == ScalarType::Unit || aggregate::ordinary_value(&slot.ty)))
+                    {
+                        self.local_borrow.as_mut().unwrap().prepare_scalar_self_call(CfgPointId(self.cfg.points.len()));
+                    }
+                }
+                }
                 if let (Some(author), CfgPointKind::Call {
                     target: target @ ResolvedCallTarget::ModuleCallable { source, .. },
                     argument_points, output: 0, ..
