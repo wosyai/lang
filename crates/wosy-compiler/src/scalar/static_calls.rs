@@ -341,11 +341,12 @@ pub(super) fn prepare_project_occurrences(
 /// Attach the single toolchain-authenticated source before sealing a
 /// project's occurrence graph. No user expressions or proof results are
 /// supplied by the leaf and neither access predicate is duplicated here.
-fn attach_linked_access_component(
+pub(super) fn attach_linked_access_component(
     mut validation: ScalarProjectValidation,
     mut occurrence_typing: Vec<PreparationOccurrenceTyping>,
     input: wosy_stdlib_source::CheckedAccessComponent,
     target_layout: ScalarTargetLayout,
+    #[cfg(any(test, feature = "internal-checker"))] for_check: bool,
 ) -> Result<((ScalarProjectValidation, Vec<PreparationOccurrenceTyping>), Option<CheckedAccessDeclarations>), ScalarProjectPreparationRejection> {
     if !validation.diagnostics.is_empty()
         || !occurrence_typing.iter().any(PreparationOccurrenceTyping::needs_checked_access)
@@ -374,8 +375,9 @@ fn attach_linked_access_component(
     module.enums = declarations.enums;
     module.target_layout = target_layout;
     module.layouts = ScalarTargetLayouts::new(target_layout);
-    let (helper, typed) = typecheck_scalar_project_with_occurrences(
+    let (helper, typed) = typecheck_scalar_project_in_mode(
         ScalarProject::new(vec![module], vec![source.clone()]),
+        #[cfg(any(test, feature = "internal-checker"))] for_check,
     );
     if !helper.diagnostics.is_empty() {
         return Err(ScalarProjectPreparationRejection::extraction_or_typing(helper));
@@ -384,7 +386,13 @@ fn attach_linked_access_component(
         return Err(access_component_rejection(validation));
     };
     validation.project.modules.extend(helper.project.modules);
-    validation.project.initialization_order.push(source);
+    #[cfg(any(test, feature = "internal-checker"))]
+    let declare_startup = !for_check;
+    #[cfg(not(any(test, feature = "internal-checker")))]
+    let declare_startup = true;
+    if declare_startup {
+        validation.project.initialization_order.push(source);
+    }
     occurrence_typing.extend(typed);
     Ok(((validation, occurrence_typing), Some(checked_access)))
 }
@@ -427,6 +435,7 @@ impl PreparedScalarProject {
         let (typed, checked_access) = match release {
             Some((input, target_layout)) => attach_linked_access_component(
                 typed.0, typed.1, input, target_layout,
+                #[cfg(any(test, feature = "internal-checker"))] false,
             )?,
             None => (typed, None),
         };
