@@ -150,6 +150,8 @@ pub struct ResolvedPackage {
     pub name: String,
     #[serde(skip)]
     pub git_checkout: Option<packages::GitDirectory>,
+    #[serde(skip)]
+    pub default_check_entry: Option<Result<PackageRelativePath, String>>,
     pub git_pin_identity: Option<packages::LockedInputId>,
     pub patch_stack_id: Option<packages::PatchStackId>,
     pub local_root_identity: Option<PathBuf>,
@@ -694,6 +696,17 @@ impl ProjectConfiguration {
 
     /// The primary package owns sources under its configured module root,
     /// excluding nested packages, installed dependencies, and project state.
+    /// Entry roots selected by the same package manifest as ordinary
+    /// target selection. A library that declares no targets has no main.
+    pub fn dependency_check_entries(&self) -> Result<BTreeMap<String,SourceIdentity>,String> {
+        self.resolved_packages.iter().filter_map(|(name,package)|{
+            package.default_check_entry.as_ref().map(|entry| {
+                let path=entry.as_ref().map_err(|error|format!("dependency {name}: {error}"))?;
+                Ok((name.clone(),SourceIdentity::new(package.identity.project.clone(),name.clone(),path.clone())))
+            })
+        }).collect()
+    }
+
     pub fn primary_package_sources(&self, project: &Path, context: &ProjectContext) -> Result<Vec<SourceIdentity>, String> {
         let root = self.module_source_root.as_ref().map_or(Path::new("."), PackageRelativePath::as_path);
         let name = context.package.as_str();
@@ -959,9 +972,16 @@ fn load_dependency_package(
         return Err(error(format!("dependency {name} source root is missing")));
     }
     let dependencies = parse_dependencies(&package_root, &resolved_name, document.get("dependencies"))?;
+    let default_check_entry = if package_table.contains_key("default_target") ||
+        document.get("targets").and_then(Item::as_table).is_some_and(|targets| !targets.is_empty()) {
+        Some(scalar_string(package_table,"default_target")
+            .and_then(|target|target_source_path(document.as_table(),&target).map(PathBuf::from))
+            .and_then(PackageRelativePath::new))
+    } else {None};
     Ok((ResolvedPackage {
         name: resolved_name.clone(),
         git_checkout,
+        default_check_entry,
         git_pin_identity: None,
         patch_stack_id: None,
         local_root_identity: None,
@@ -1347,6 +1367,19 @@ pub fn publish_artifact(
     Ok(manifest)
 }
 
+fn target_source_path<'a>(document:&'a toml_edit::Table,target:&str)->Result<&'a str,String>{
+    let target_table = document
+        .get("targets")
+        .and_then(Item::as_table)
+        .and_then(|targets| targets.get(target))
+        .and_then(Item::as_table)
+        .ok_or_else(|| format!("target {target} is missing from wosy.toml"))?;
+    target_table
+        .get("root")
+        .and_then(Item::as_value)
+        .and_then(|value| value.as_str())
+        .ok_or_else(|| format!("target {target} has no root source"))
+}
 impl ProjectContext {
     pub fn new(
         root: PathBuf,
@@ -1388,17 +1421,7 @@ impl ProjectContext {
         target: &str,
         document: &toml_edit::Table,
     ) -> Result<Self, String> {
-        let target_table = document
-            .get("targets")
-            .and_then(Item::as_table)
-            .and_then(|targets| targets.get(target))
-            .and_then(Item::as_table)
-            .ok_or_else(|| format!("target {target} is missing from wosy.toml"))?;
-        let source = target_table
-            .get("root")
-            .and_then(Item::as_value)
-            .and_then(|value| value.as_str())
-            .ok_or_else(|| format!("target {target} has no root source"))?;
+        let source = target_source_path(document, target)?;
         let package = document
             .get("package")
             .and_then(Item::as_table)
@@ -1906,6 +1929,7 @@ mod tests {
             "std".to_owned(),
             ResolvedPackage {
                 git_checkout: None,
+                default_check_entry: None,
                 git_pin_identity: None,
         patch_stack_id: None,
                 local_root_identity: None,
