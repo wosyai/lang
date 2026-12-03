@@ -340,7 +340,13 @@ fn prepare_startup_comptime_inputs(
 pub(crate) fn prepare_with_files(
     root: &Path, target: Option<&str>, base: Option<&Files>,
 ) -> Result<(PreparedSources, Files), String> {
-    match prepare_from_observation(root, target, base, None, None, None, None, false) {
+    prepare_with_scope(root, target, base, false)
+}
+
+fn prepare_with_scope(
+    root: &Path, target: Option<&str>, base: Option<&Files>, dependencies: bool,
+) -> Result<(PreparedSources, Files), String> {
+    match prepare_from_observation(root, target, base, None, None, None, None, dependencies) {
         Ok((prepared, files, _, _)) => Ok((prepared, files)),
         Err(ObservationError::Source(error)) => Err(error),
         Err(ObservationError::LiveRead(_)) => unreachable!("fresh preparation uses the ordinary reader"),
@@ -358,7 +364,14 @@ pub(crate) fn verify_live_source(
     root: &Path, target: &str, base: &Files, selected: NodeId, reader: LiveSourceReader,
     observe_builder: bool,
 ) -> Result<Option<LiveSourceVerification>, Box<dyn std::error::Error + Send + Sync>> {
-    match prepare_from_observation(root, Some(target), Some(base), Some(reader), observe_builder.then_some(selected), None, None, false) {
+    verify_live_source_with_scope(root, target, base, selected, reader, observe_builder, false)
+}
+
+fn verify_live_source_with_scope(
+    root: &Path, target: &str, base: &Files, selected: NodeId, reader: LiveSourceReader,
+    observe_builder: bool, dependencies: bool,
+) -> Result<Option<LiveSourceVerification>, Box<dyn std::error::Error + Send + Sync>> {
+    match prepare_from_observation(root, Some(target), Some(base), Some(reader), observe_builder.then_some(selected), None, None, dependencies) {
         Ok((observed, _, builder, _)) if observed.root == selected => Ok(Some(LiveSourceVerification { builder })),
         Ok(_) | Err(ObservationError::Changed) => Ok(None),
         Err(ObservationError::Source(error)) => Err(error.into()),
@@ -583,4 +596,37 @@ fn prepare_from_observation(
         })
     } else { None };
     Ok((PreparedSources { root, delta, parsed, reused }, files, builder, comptime))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod dependency_check_preparation_tests {
+    use super::*;
+
+    #[test]
+    fn dormant_edit_invalidates_only_dependency_scoped_source_root() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("app");
+        let dependency = fixture.path().join("library");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(dependency.join("src")).unwrap();
+        std::fs::write(root.join("src/main.w"), "").unwrap();
+        std::fs::write(root.join("wosy.toml"), "[package]\nname = \"app\"\ndefault_target = \"app\"\n[dependencies.library]\npath = \"../library\"\n[builders]\n[runners]\n[targets.app]\nroot = \"src/main.w\"\n[targets.app.artifacts]\n[targets.app.profiles]\n").unwrap();
+        std::fs::write(dependency.join("wosy.toml"), "[package]\nname = \"library\"\nsource_root = \"src\"\n").unwrap();
+        let dormant = dependency.join("src/dormant.w");
+        std::fs::write(&dormant, "").unwrap();
+        let (ordinary, ordinary_files) = prepare_with_scope(&root, None, None, false).unwrap();
+        let (scoped, scoped_files) = prepare_with_scope(&root, None, None, true).unwrap();
+        assert_ne!(ordinary.root, scoped.root);
+        assert_eq!(ordinary_files.len(), 1);
+        assert_eq!(scoped_files.len(), 2);
+        let reader = || LiveSourceReader::new(usize::MAX, None);
+        assert!(verify_live_source_with_scope(&root, "app", &scoped_files, scoped.root, reader(), false, true).unwrap().is_some());
+        assert!(verify_live_source_with_scope(&root, "app", &scoped_files, scoped.root, reader(), false, false).unwrap().is_none());
+
+        std::fs::write(&dormant, "\n").unwrap();
+        assert!(verify_live_source_with_scope(&root, "app", &ordinary_files, ordinary.root, reader(), false, false).unwrap().is_some());
+        assert!(verify_live_source_with_scope(&root, "app", &scoped_files, scoped.root, reader(), false, true).unwrap().is_none());
+        let (updated, _) = prepare_with_scope(&root, None, Some(&scoped_files), true).unwrap();
+        assert_ne!(updated.root, scoped.root);
+    }
 }
