@@ -2048,7 +2048,7 @@ fn framed_prepare_delta_never_selects_a_workspace_or_acknowledges_a_forged_reply
 
         let (client_side, mut response_relay) = UnixStream::pair().unwrap();
         let (mut request_relay, server_side) = UnixStream::pair().unwrap();
-        let mut concurrent = client(&workspace.0);
+        let mut concurrent = self::client(&workspace.0);
         let relay = async {
             let frame = SessionFrameReader::default()
                 .read::<_, PrepareBaseDeltaRequest>(&mut response_relay).await.unwrap().unwrap();
