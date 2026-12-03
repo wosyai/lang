@@ -1,7 +1,7 @@
 //! Shared semantic-grammar contract for authored MainFlow queries.
 use super::{FreshParseResult, SourceIdentity, SyntaxKind as Kind};
 
-pub const MAIN_FLOW_SOURCE_CONTRACT: &str = "Wosy common MainFlowOnly semantic occurrences v1";
+pub const MAIN_FLOW_SOURCE_CONTRACT: &str = "Wosy common MainFlowOnly semantic occurrences v2";
 
 // The tag alphabet is semantic, not SyntaxKind's discriminants or Debug
 // spellings. Each receiver must explicitly bind its parser's node AND token
@@ -64,6 +64,7 @@ pub fn main_flow_semantic_shape(fresh: &FreshParseResult) -> Option<[u8; 32]> {
             (true, Kind::IfExpr) => 39,
             (true, Kind::ExternDecl) => 40,
             (true, Kind::ExternFunction) => 41,
+            (true, Kind::LocalBinding) => 42,
             _ => return None,
         };
         let range = occurrence.text_range();
