@@ -7132,6 +7132,23 @@ impl FunctionCallSites {
         Some(SharedCheckedReadShape { read, place, pointer, binding, result })
     }
 
+    #[cfg(feature = "internal-checker")]
+    pub(super) fn runtime_index_read_shape(
+        &self, read: OccurrenceOrdinal,
+    ) -> Option<(OccurrenceOrdinal, &ReferenceBindingId, &ReferenceBindingId)> {
+        let OccurrenceNode::Place(place) = *self.structure.edges.get(&(
+            OccurrenceParent::Expression(read), OccurrenceEdge::ExpressionPlace))?
+        else { return None; };
+        let CheckedAccessOperands::RuntimeIndex { base, index } = self.checked_access_operands(place)?
+        else { return None; };
+        let ScalarType::RuntimeArray { element, .. } = self.structure.checked_types.places.get(&base)?
+        else { return None; };
+        if self.structure.checked_types.expressions.get(&read)? != element.as_ref() { return None; }
+        let NamedPlaceRootIdentity::Lexical(owner) = self.prepared_named_place_root(base)? else { return None; };
+        let PlainNameIdentity::Lexical(index) = self.prepared_plain_name(index)? else { return None; };
+        Some((place, owner, index))
+    }
+
     /// Project only existing prepared identities. No checker-only rows, AST
     /// rewalk, control-flow fact, or runtime helper lowering is implied.
     pub(super) fn fixed_index_read_shape(&self, read: OccurrenceOrdinal) -> Option<FixedIndexReadShape<'_>> {

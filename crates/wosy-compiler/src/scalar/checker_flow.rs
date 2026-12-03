@@ -11029,6 +11029,32 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                         roots.add(identity, &receiver.ty);
                         continue;
                     }
+                    if let Some((place, _, _)) = calls.runtime_index_read_shape(outputs.primary) {
+                        let [receiver] = binding.receivers() else { return None; };
+                        if !SUSPEND_CALL || !roots.linked_checked_reads || !outputs.secondary.is_empty()
+                            || !is_integer_type(&receiver.ty)
+                        { return None; }
+                        let read = outputs.primary;
+                        match roots.checked_read_resume.take() {
+                            Some(CheckedReadResume::Returned { place: resumed_place, read: resumed_read })
+                                if (resumed_place, resumed_read) == (place, read) => {}
+                            None => {
+                                roots.checked_read_resume = Some(CheckedReadResume::Pending { place, read });
+                                *cursor = IntegerBlockCursor {
+                                    block, next: next.checked_sub(1)?, depth, path, branches, terminal, guard,
+                                };
+                                return Some(IntegerControl::PendingCall(ExactCallEffect::CheckedArrayRead { place, read }));
+                            }
+                            _ => return None,
+                        }
+                        // This narrow lane tracks declarations without element
+                        // writes. The checked read has the full type domain.
+                        // No memory operation or concrete value is synthesized.
+                        let identity = structure.projected_integer_locals.get(&(block, item.position))?;
+                        path.append_local(IntegerSet::from_type(&receiver.ty)?);
+                        roots.add(identity, &receiver.ty);
+                        continue;
+                    }
                 }
                 #[cfg(feature = "internal-checker")]
                 if roots.observed_float_field_read.is_some() {
@@ -11640,7 +11666,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                                                     *cursor = IntegerBlockCursor {
                                                         block, next: next.checked_sub(1)?, depth, path, branches, terminal, guard,
                                                     };
-                                                    return Some(IntegerControl::PendingCall(ExactCallEffect::CheckedFixedRead { place, read }));
+                                                    return Some(IntegerControl::PendingCall(ExactCallEffect::CheckedArrayRead { place, read }));
                                                 }
                                                 _ => return None,
                                             }
@@ -11847,7 +11873,7 @@ pub(super) enum ExactCallEffect<'a> {
     #[cfg(feature = "internal-checker")]
     TailInteger { call: OccurrenceOrdinal, ty: &'a ScalarType },
     #[cfg(feature = "internal-checker")]
-    CheckedFixedRead { place: OccurrenceOrdinal, read: OccurrenceOrdinal },
+    CheckedArrayRead { place: OccurrenceOrdinal, read: OccurrenceOrdinal },
 }
 
 impl ExactCallEffect<'_> {
@@ -11857,7 +11883,7 @@ impl ExactCallEffect<'_> {
             #[cfg(feature = "internal-checker")]
             Self::TailInteger { call, .. } => call,
             #[cfg(feature = "internal-checker")]
-            Self::CheckedFixedRead { place, .. } => place,
+            Self::CheckedArrayRead { place, .. } => place,
         }
     }
 
@@ -11868,7 +11894,7 @@ impl ExactCallEffect<'_> {
             #[cfg(feature = "internal-checker")]
             Self::TailInteger { ty, .. } => ty,
             #[cfg(feature = "internal-checker")]
-            Self::CheckedFixedRead { .. } => &ScalarType::Unit,
+            Self::CheckedArrayRead { .. } => &ScalarType::Unit,
         }
     }
 }
@@ -12640,22 +12666,33 @@ impl<'a> ExactCallCursor<'a> {
     }
 
     #[cfg(feature = "internal-checker")]
-    pub(super) fn fixed_read_arguments(
+    pub(super) fn checked_read_arguments(
         &self, calls: &FunctionCallSites, place: OccurrenceOrdinal, read: OccurrenceOrdinal,
     ) -> Option<(usize, Rc<IntegerSet>, BigInt)> {
         use super::reference::CheckedAccessOperands;
         if self.roots.checked_read_resume != Some(CheckedReadResume::Pending { place, read }) {
             return None;
         }
-        let shape = calls.fixed_index_read_shape(read)?;
-        let CheckedAccessOperands::FixedIndex { base, index, extent } = calls.checked_access_operands(place)?
-            else { return None; };
-        if shape.place != place || shape.base != base || shape.index != index {
-            return None;
-        }
-        let (axis, ty) = self.roots.lookup(shape.index_binding)?;
-        if *ty != ScalarType::U64 || self.block.path.0.iter().any(|row| row.affine.is_some()) { return None; }
-        Some((axis, self.block.path.project_axis(axis)?, BigInt::from(extent)))
+        let (index_binding, extent) = match calls.checked_access_operands(place)? {
+            CheckedAccessOperands::FixedIndex { base, index, extent } => {
+                let shape = calls.fixed_index_read_shape(read)?;
+                if (shape.place, shape.base, shape.index) != (place, base, index) { return None; }
+                (shape.index_binding, BigInt::from(extent))
+            }
+            CheckedAccessOperands::RuntimeIndex { .. } => {
+                let (read_place, owner, index) = calls.runtime_index_read_shape(read)?;
+                if read_place != place { return None; }
+                let extent_at = |row: &IntegerRow| row.runtime_array_extents.as_ref()?.get(owner)?.singleton_value().cloned();
+                let (first, remaining) = self.block.path.0.split_first()?;
+                let extent = extent_at(first)?;
+                if remaining.iter().any(|row| extent_at(row).as_ref() != Some(&extent)) { return None; }
+                (index, extent)
+            }
+            CheckedAccessOperands::NonNull { .. } => return None,
+        };
+        let (axis, ty) = self.roots.lookup(index_binding)?;
+        if *ty != ScalarType::U64 || self.block.path.0.iter().any(|row| row.affine.is_some() || row.has_closed_radix()) { return None; }
+        Some((axis, self.block.path.project_axis(axis)?, extent))
     }
 
     #[cfg(feature = "internal-checker")]
@@ -12674,7 +12711,7 @@ impl<'a> ExactCallCursor<'a> {
     pub(super) fn resume(&mut self, effect: ExactCallEffect<'a>, caller_axis: Option<usize>, result: ActualCallResult) -> Option<()> {
         match (effect, result) {
             #[cfg(feature = "internal-checker")]
-            (ExactCallEffect::CheckedFixedRead { place, read }, result) => {
+            (ExactCallEffect::CheckedArrayRead { place, read }, result) => {
                 let axis = caller_axis?;
                 if self.roots.checked_read_resume != Some(CheckedReadResume::Pending { place, read }) {
                     return None;

@@ -465,6 +465,10 @@ fn has_prepared_fixed_read_contract(body: &FunctionCallSites) -> bool {
     body.structure.checker_ordinary_scalar_locals.values().any(|local|
         body.fixed_index_read_shape(local.source).is_some_and(|shape|
             body.structure.checked_access.contains_key(&shape.place)))
+        || (closed_array_extent_history(body) && body.structure.blocks.iter().any(|block|
+            block.items.iter().any(|item| matches!(&item.kind, BlockItemKind::Binding(binding)
+                if matches!(&binding.initialization, BindingInitialization::Outputs(outputs)
+                    if body.runtime_index_read_shape(outputs.primary).is_some())))))
 }
 
 #[cfg(test)]
@@ -5992,7 +5996,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             let active_collection = collection;
             #[cfg(feature = "internal-checker")]
             let linked_parent_site = match frames.last().and_then(|frame| frame.target) {
-                Some((_, _, ExactCallEffect::CheckedFixedRead { place, .. }, _)) => {
+                Some((_, _, ExactCallEffect::CheckedArrayRead { place, .. }, _)) => {
                     let parent = frames.get(frames.len().checked_sub(2).ok_or(ProjectCheck::Unsupported)?)
                         .ok_or(ProjectCheck::Unsupported)?;
                     let span = parent.body.occurrences.get(place.0).ok_or(ProjectCheck::MissingRootOccurrences)?.span;
@@ -6094,8 +6098,8 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             match progress {
                 ExactCallProgress::Pending(call) => {
                     #[cfg(feature = "internal-checker")]
-                    if let ExactCallEffect::CheckedFixedRead { place, read } = call {
-                        let (axis, index, extent) = frame.cursor.fixed_read_arguments(body, place, read)
+                    if let ExactCallEffect::CheckedArrayRead { place, read } = call {
+                        let (axis, index, extent) = frame.cursor.checked_read_arguments(body, place, read)
                             .ok_or(ProjectCheck::Unsupported)?;
                         let (module, owner) = self.project.modules.iter().enumerate()
                             .find(|(_, module)| is_linked_access_source(&module.source))
@@ -6424,7 +6428,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                         let plain_unit_return = (parent.plain_unit_frame && completed.plain_unit_frame
                             && matches!(effect, ExactCallEffect::Unit(_)))
                             || (completed.plain_unit_frame && is_linked_access_source(completed.source)
-                                && matches!(effect, ExactCallEffect::CheckedFixedRead { .. }));
+                                && matches!(effect, ExactCallEffect::CheckedArrayRead { .. }));
                         if plain_unit_return && matches!(&result, ActualCallResult::EmptyUnit) {
                             // The exact child's Narrow eliminated the path.
                             // Resume the original continuation as empty, with
@@ -15238,7 +15242,7 @@ fn closed_callable_history_shape(body: &FunctionCallSites, actual: bool) -> bool
 
 #[cfg(feature = "internal-checker")]
 fn closed_array_extent_history(body: &FunctionCallSites) -> bool {
-    !body.structure.checker_runtime_array_lengths.is_empty() && body.checker_returns_unit()
+    !body.structure.checker_runtime_array_lengths.is_empty() && body.checker_returns_unit() && body.assignments.is_empty()
         && body.boundary.parameters.iter().all(|parameter| is_integer_type(&parameter.ty))
         && body.arms.is_empty() && body.allocation_length_calls.is_empty() && body.callable_escapes.is_empty()
         && !body.structure.has_ordinary_contextual_places() && body.structure.module_storage_uses.is_empty()
