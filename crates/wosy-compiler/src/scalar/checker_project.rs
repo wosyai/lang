@@ -33621,7 +33621,7 @@ core.require(false, {leaf_output});
                 %%end"#);
                 for capped in [false, true] {
                     let src = source("src/main.w", comparison);
-                    let catalog = crate::parse_proof_source(src.clone(), &text, &[]).unwrap().1;
+                    let catalog = crate::parse_proof_source(src.clone(), text.clone(), &[]).ok().unwrap().1;
                     let prepared = prepare_loaded_scalar_ordered_local_proof_contexts(
                         vec![(declarations(&src, &text), Vec::new())], [(catalog, Vec::new())],
                         vec![src], ScalarPreparationInputs { target_layout }, ScalarCheckerScope::CurrentPackage, Vec::new(),
