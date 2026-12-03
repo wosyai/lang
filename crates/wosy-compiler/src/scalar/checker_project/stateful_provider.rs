@@ -1348,6 +1348,7 @@ pub(super) fn run<'a>(
                     ExactValue::F32(value)=>storage.overwrite_f32_array_element(cell,value)?,
                     ExactValue::F64(bits) if cell.indices.is_empty()=>
                         storage.overwrite_float(cell.declaration,super::ranked_float::Atom::Double(bits))?,
+                    ExactValue::F64(bits)=>storage.overwrite_f64_array_element(cell,bits)?,
                     ExactValue::Integer(ty,value) if cell.indices.is_empty()=>
                         storage.overwrite_scalar(&cell.declaration,&ty,&value)?,
                     ExactValue::Integer(ty,value) if storage.has_observed_flat_array(&cell.declaration)=>

@@ -1868,7 +1868,7 @@ pub(super) struct ProjectedStorage {
     aggregate_initial: Rc<HashSet<wosy_syntax::SourceSpan>>,
     field_updates: StorageDelta<FloatFieldCell, super::checker_project::ObservedFloatAtom>,
     integer_field_updates: StorageDelta<ObservedNominalCell, (ScalarType, i32)>,
-    f32_array_updates: StorageDelta<observed_f32_array::Cell, projected_f32::ExactF32>,
+    float_array_updates: StorageDelta<observed_f32_array::Cell, super::checker_project::ObservedFloatAtom>,
     i32_array_updates: StorageDelta<observed_f32_array::Cell, i32>,
     u16_array_updates: StorageDelta<observed_f32_array::Cell, u16>,
     u8_array_updates: StorageDelta<observed_f32_array::Cell, u8>,
@@ -2023,12 +2023,24 @@ impl ProjectedStorage {
     }
 
     pub(super) fn observed_f32_array_element(&self, cell: &observed_f32_array::Cell) -> Option<projected_f32::ExactF32> {
-        self.f32_array_updates.get(cell).copied()
+        let super::checker_project::ObservedFloatAtom::Single(bits) = *self.float_array_updates.get(cell)? else { return None; };
+        projected_f32::ExactF32::checked_bits(bits)
+    }
+
+    pub(super) fn observed_f64_array_element(&self, cell: &observed_f32_array::Cell) -> Option<u64> {
+        let super::checker_project::ObservedFloatAtom::Double(bits) = *self.float_array_updates.get(cell)? else { return None; };
+        Some(bits)
+    }
+
+    pub(super) fn overwrite_f64_array_element(&mut self, cell: observed_f32_array::Cell, bits: u64) -> Option<()> {
+        if !self.has_observed_aggregate(&cell.declaration) || !f64::from_bits(bits).is_finite() { return None; }
+        self.float_array_updates.insert(cell, super::checker_project::ObservedFloatAtom::Double(bits));
+        Some(())
     }
 
     pub(super) fn overwrite_f32_array_element(&mut self, cell: observed_f32_array::Cell, value: projected_f32::ExactF32) -> Option<()> {
         if !self.has_observed_aggregate(&cell.declaration) { return None; }
-        self.f32_array_updates.insert(cell,value);
+        self.float_array_updates.insert(cell,super::checker_project::ObservedFloatAtom::Single(value.0));
         Some(())
     }
 

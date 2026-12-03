@@ -2737,7 +2737,7 @@ fn try_observed_projected_storage_call(
         if !storage.has_observed_aggregate(&cell.declaration) { return None; }
         let overlay = match ty {
             ScalarType::F32 => storage.observed_f32_array_element(cell).map(ObservedExactValue::F32),
-            ScalarType::F64 => None, // Only immutable observed backing is installed in this lane.
+            ScalarType::F64 => storage.observed_f64_array_element(cell).map(ObservedExactValue::F64),
             ScalarType::I32 => storage.observed_i32_array_element(cell).map(|n| ObservedExactValue::Integer(ScalarType::I32,n.into())),
             ScalarType::U8 => storage.observed_u8_array_element(cell).map(|n| ObservedExactValue::Integer(ScalarType::U8,n.into())),
             ScalarType::U16 => storage.observed_u16_array_element(cell).map(|n| ObservedExactValue::Integer(ScalarType::U16,n.into())),
@@ -13506,6 +13506,7 @@ fn observe_independent_current_state(
                 }
                 let current=match ty {
                     ScalarType::F32=>storage.observed_f32_array_element(cell).map(ObservedExactValue::F32),
+                    ScalarType::F64=>storage.observed_f64_array_element(cell).map(ObservedExactValue::F64),
                     ScalarType::I32=>storage.observed_i32_array_element(cell).map(|value|ObservedExactValue::Integer(ty.clone(),value.into())),
                     ScalarType::U8=>storage.observed_u8_array_element(cell).map(|value|ObservedExactValue::Integer(ty.clone(),value.into())),
                     ScalarType::U16=>storage.observed_u16_array_element(cell).map(|value|ObservedExactValue::Integer(ty.clone(),value.into())),
@@ -32559,6 +32560,50 @@ core.require(false, {leaf_output});
                     assert_eq!(conditions, expected);
                 }
             }
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
+    fn nested_f64_indexed_writes_preserve_neighbors_and_use_last_value() {
+        use crate::scalar::checker_flow::{ProjectedStorage,observed_f32_array::Cell};
+        let app=source("src/main.w","nested-f64-writeback");
+        let code=r#"%%start
+            f64[2][2] matrix=[[0.0,0.0],[0.0,0.0]];
+            f64(u64,u64,f64,f64) update=fn(row,col,first,last) {
+                matrix[row][col]=first;
+                matrix[row][col]=last;
+                matrix[row][col]
+            };
+        %%end"#;
+        for target_layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+            let owner=prepare_checker_project(vec![(declarations(&app,code),Vec::new())],vec![app.clone()],
+                ScalarPreparationInputs { target_layout }).unwrap();
+            let (project,calls)=owner.parts();
+            let module=&project.modules[0];
+            let at=module.items.iter().position(|item|matches!(item,ScalarItem::Function(f) if f.name=="update")).unwrap();
+            let binding=module.items.iter().find_map(|item|match item { ScalarItem::Binding(b) if b.name=="matrix"=>Some(b), _=>None }).unwrap();
+            let decl=wosy_syntax::SourceSpan::new(app.clone(),binding.name_span);
+            let cell=|r,c|Cell { declaration:decl.clone(),indices:vec![r,c].into_boxed_slice() };
+            let index=|n:u64|ObservedExactValue::Integer(ScalarType::U64,n.into());
+            let number=|n:f64|ObservedExactValue::F64(n.to_bits());
+            let mut storage=ProjectedStorage::default();
+            storage.observe_aggregate(decl.clone());
+            storage.overwrite_f64_array_element(cell(0,1),3.125f64.to_bits()).unwrap();
+            let run=|row,col,storage:&mut ProjectedStorage| stateful_provider::run(project,calls,(0,at),
+                vec![index(row),index(col),number(11.5),number(-0.0)],storage,true,&mut stateful_provider::Dispatch::default(),
+                &HashMap::new(),&[InitializationVisit::Started],false,&std::cell::Cell::new(false),
+                |s,c,t| (*t==ScalarType::F64).then(||Some((ObservedExactValue::F64(s.observed_f64_array_element(c)?),1)))?,
+                |_,_,_|None);
+            let before=storage.clone();
+            let (answer,_,_,_)=run(1,0,&mut storage).expect("typed indexed F64 update");
+            assert_eq!(answer,Some(number(-0.0)));
+            assert_eq!(storage.observed_f64_array_element(&cell(1,0)),Some((-0.0f64).to_bits()));
+            assert_eq!(storage.observed_f64_array_element(&cell(0,1)),Some(3.125f64.to_bits()));
+            assert_eq!(before.observed_f64_array_element(&cell(1,0)),None);
+            let valid=storage.clone();
+            assert!(run(2,0,&mut storage).is_none()); assert_eq!(storage,valid);
+            assert!(run(1,2,&mut storage).is_none()); assert_eq!(storage,valid);
         }
     }
 
