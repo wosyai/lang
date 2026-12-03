@@ -8338,7 +8338,10 @@ impl AggregateFlowFacts {
         }
         points.iter().filter_map(|point| {
             let CfgPointKind::Call { target: ResolvedCallTarget::Core(CoreOperationId::ArrayLen),
-                argument_points, expression, .. } = &point.kind else { return None };
+                argument_points, .. } = &point.kind else { return None };
+            if self.literal_array_extent_output.is_some_and(|(call, _)| call == point.id) {
+                return None;
+            }
             let [borrow] = argument_points.as_slice() else { return None };
             let CfgPointKind::Borrow { place, .. } = &points[borrow.0].kind else { return None };
             let owner = &place.binding;
@@ -8366,7 +8369,6 @@ impl AggregateFlowFacts {
                 pending.extend(&predecessors[id.0]);
             }
             let occurrence = self.array_length_calls.get(&point.id).copied()?;
-            let _ = expression;
             (!dependencies.is_empty()).then_some((point.id, occurrence, dependencies))
         }).collect()
     }
