@@ -2099,7 +2099,10 @@ unit() examine = fn {
     observed;
 };
 %%end";
-        for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let direct = text.replace("relay(held)", "leaf(held)");
+        for (layout, text, uses_relay) in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32]
+            .into_iter().flat_map(|layout| [(layout, text, true), (layout, direct.as_str(), false)])
+        {
             let source = SourceIdentity::new("p".into(), "local".into(), "relay.w".into(), "r1".into());
             let parsed = crate::parse_source(source, text.into(), &[]);
             assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
@@ -2117,12 +2120,17 @@ unit() examine = fn {
             };
             assert_eq!(calls.shared_scalar_read_effects.values().filter(|effect| effect.staged_local_forward).count(), 1);
             let mut staged = prepared(&calls);
-            for effect in calls.shared_scalar_read_effects.values_mut() {
-                effect.staged_local_forward = false;
+            if uses_relay {
+                for effect in calls.shared_scalar_read_effects.values_mut() {
+                    effect.staged_local_forward = false;
+                }
             }
             let mut incumbent = prepared(&calls);
-            assert!(incumbent.proof_points.local_borrow.is_none());
-            let sealed = staged.proof_points.local_borrow.as_ref().expect("locally grounded nonleaf graph");
+            if uses_relay {
+                assert!(incumbent.proof_points.local_borrow.is_none());
+            }
+            incumbent.proof_points.local_borrow = None;
+            let sealed = staged.proof_points.local_borrow.as_ref().expect("certified local scalar reader graph");
             assert!(sealed.identity_calls.is_empty(), "scalar readers do not mint return loans");
             let points = &staged.cfg.initial_points;
             let call = points.iter().find(|point| matches!(point.kind, CfgPointKind::Call { .. })).unwrap();

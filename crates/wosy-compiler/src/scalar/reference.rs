@@ -2888,7 +2888,11 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                     author.prepare_shared_identity(call_point, *argument);
                                 }
                             }
-                            if !checked_call_output && effect.staged_local_forward
+                            // A certified direct reader is at least as precise here as
+                            // a relay already grounded in that exact scalar effect.
+                            let local_scalar_read = !effect.returns_formal
+                                && (!effect.joined_only || effect.staged_local_forward);
+                            if !checked_call_output && local_scalar_read
                                 && argument_points.len() == effect.parameter + 1
                             {
                                 if let Some((read, true, _, false)) = read_effect_argument {
