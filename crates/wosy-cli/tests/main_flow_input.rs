@@ -1689,7 +1689,7 @@ fn fixture_module_continuation_batch_keeps_only_unaffected_dependency_closure() 
         ("leaf.w", "%%start\ni32 value = 1;\n%%end\n"),
     ] { fs::write(source.join(name), text).unwrap(); }
     let db = source.join("module-partial-store");
-    runtime.block_on(async {
+    let (first, second) = runtime.block_on(async {
         let mut client = client(source);
 
         let store = Arc::new(SourceStore::open(&db, 8 << 20).unwrap());
@@ -1708,13 +1708,43 @@ fn fixture_module_continuation_batch_keeps_only_unaffected_dependency_closure() 
         select(&mut client, &store).await;
         let second = client.acknowledged_build_source("app").unwrap().unwrap();
         assert_ne!(second.root, first.root);
+        // This durable pin protects the producing source until the child
+        // has used and adopted its unchanged dependency's checkpoint.
+        store.pin_source(first.root, "fixture-original").await.unwrap();
+        assert_eq!(store.plan_source_retention(second.root, &[first.root], &[], 20_000).unwrap().candidate_roots, 0);
         Arc::into_inner(store).unwrap().close().await.unwrap();
+        (first, second)
     });
     let child = std::process::Command::new(std::env::current_exe().unwrap())
         .env(CHILD_SOURCE, source)
         .args(["fixture_module_continuation_batch_keeps_only_unaffected_dependency_closure",
             "--exact", "--nocapture"]).output().unwrap();
     assert!(child.status.success(), "child process: {}", String::from_utf8_lossy(&child.stderr));
+    runtime.block_on(async {
+        let store = Arc::new(SourceStore::open(&db, 8 << 20).unwrap());
+        assert!(store.withdraw_inactive_source_markers(&second, &[first.root]).await.unwrap().unwrap().is_empty());
+        let before = store.plan_source_retention(second.root, &[first.root], &[], 20_000).unwrap();
+        assert!(store.unpin_source(second.root, "fixture-original").await.unwrap());
+        let lease = store.snapshot(first.root).unwrap().unwrap();
+        let held = store.plan_source_retention(second.root, &[first.root], &[], 20_000).unwrap();
+        assert_eq!((held.candidate_roots, held.active_read_roots), (0, 1));
+        assert!(store.withdraw_inactive_source_markers(&second, &[first.root]).await.unwrap().is_none());
+        drop(lease);
+        let released = store.plan_source_retention(second.root, &[first.root], &[], 20_000).unwrap();
+        assert_eq!((released.candidate_roots, released.active_read_roots), (1, 0));
+        assert_ne!(before.protection_epoch, released.protection_epoch);
+        assert_eq!(store.withdraw_inactive_source_markers(&second, &[first.root]).await.unwrap().unwrap(), vec![first.root]);
+        assert!(store.snapshot(first.root).unwrap().is_none());
+        let after = store.plan_source_retention(second.root, &[], &[], 20_000).unwrap();
+        assert_eq!(released.nodes_visited - after.nodes_visited, released.candidate_only_nodes);
+        Arc::into_inner(store).unwrap().close().await.unwrap();
+
+        let store = Arc::new(SourceStore::open(&db, 8 << 20).unwrap());
+        assert_eq!(execute(&store, second, "dev").await,
+            (MainFlowCheckOrigin::Resumed, vec![Some(vec![41]), Some(vec![42])]),
+            "the continued branch remains reachable under the selected root after producer retirement");
+        Arc::into_inner(store).unwrap().close().await.unwrap();
+    });
 }
 
 #[cfg(target_os = "linux")]
