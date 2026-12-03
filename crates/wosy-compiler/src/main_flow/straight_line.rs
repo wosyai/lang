@@ -191,7 +191,7 @@ impl StraightLineCheck {
             reached.borrow_mut().insert(key);
             Ok(CallBody { key, parameters, body, prefix })
         };
-        let lexical_name=|frame:FunctionKey,expression:&Expr| -> Result<crate::ReferenceBindingId,Fault>{
+        let lexical_name=|frame:FunctionKey,expression:&Expr| -> Result<crate::scalar::ReferenceBindingId,Fault>{
             let nodes=&closed_functions.get(&frame).ok_or("missing prepared Check body for a lexical value")?.2;
             let Some(identity)=nodes.checked_lexical_use(expression)
                 else {return Err("unsupported prepared callable name (expected lexical storage)".into());};
@@ -440,21 +440,21 @@ fn ordered_worlds(cuts:&std::collections::BTreeSet<u32>, input_count:usize) -> i
 
 type FunctionKey = (usize,u32,u32);
 enum PreparedBodyStep<'a> {
-    Install(crate::ReferenceBindingId,&'a Expr),
+    Install(crate::scalar::ReferenceBindingId,&'a Expr),
     Obligation(ObligationKind,ByteSpan,&'a [crate::ScalarStructLiteralField],&'a Expr),
 }
-struct CallBody<'a> { key:FunctionKey, parameters:&'a [crate::ReferenceBindingId], body:&'a Expr, prefix:&'a [PreparedBodyStep<'a>] }
+struct CallBody<'a> { key:FunctionKey, parameters:&'a [crate::scalar::ReferenceBindingId], body:&'a Expr, prefix:&'a [PreparedBodyStep<'a>] }
 
 type CallObservation<'a>=(usize,ObligationKind,ByteSpan,&'a [crate::ScalarStructLiteralField],bool);
 
 fn closed_bool<'a>(expression:&'a Expr, locals:&BTreeMap<&'a str,bool>,
     resolve_call:&impl Fn(&'a Expr, Option<FunctionKey>,usize)->Result<CallBody<'a>,Fault>, numeric:&BTreeMap<&str,u32>, cuts:&mut std::collections::BTreeSet<u32>, call_values:&mut BTreeMap<(FunctionKey,Vec<bool>),bool>,
-    initial:Option<(FunctionKey,&'a [PreparedBodyStep<'a>],BTreeMap<crate::ReferenceBindingId,bool>)>,
+    initial:Option<(FunctionKey,&'a [PreparedBodyStep<'a>],BTreeMap<crate::scalar::ReferenceBindingId,bool>)>,
     observations:&mut Vec<CallObservation<'a>>, member:&impl Fn(&Expr)->Result<bool,Fault>,
-    lexical_name:&impl Fn(FunctionKey,&Expr)->Result<crate::ReferenceBindingId,Fault>,
+    lexical_name:&impl Fn(FunctionKey,&Expr)->Result<crate::scalar::ReferenceBindingId,Fault>,
 ) -> Result<Option<bool>,Fault> {
     use crate::scalar::{BinaryOperator as B,UnaryOperator as U};
-    enum Step<'a> { Visit(&'a Expr), Not, Binary(&'a B), Call(&'a Expr,usize), Return(usize,usize), Body(&'a [PreparedBodyStep<'a>]), Install(&'a crate::ReferenceBindingId), Observe(ObligationKind,ByteSpan,&'a [crate::ScalarStructLiteralField]), Choose(&'a Expr,&'a Expr) }
+    enum Step<'a> { Visit(&'a Expr), Not, Binary(&'a B), Call(&'a Expr,usize), Return(usize,usize), Body(&'a [PreparedBodyStep<'a>]), Install(&'a crate::scalar::ReferenceBindingId), Observe(ObligationKind,ByteSpan,&'a [crate::ScalarStructLiteralField]), Choose(&'a Expr,&'a Expr) }
     let mut agenda=vec![Step::Visit(expression)];
     let mut values=Vec::new();
     let mut frames=vec![(None, BTreeMap::new(), Vec::new())];
