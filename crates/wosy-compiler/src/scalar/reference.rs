@@ -9253,7 +9253,7 @@ fn declared_local_loan(origin: &ReferenceOrigin) -> Option<&ReferenceLoanId> {
 fn terminal_scalar_materializations(
     cfg: &ScalarReferenceCfg,
     candidates: &BTreeSet<ReferenceOriginId>,
-    raw_addresses: &[(CfgPointId, Option<ReferenceBindingId>)],
+    proof: &CallablePointFacts,
 ) -> BTreeSet<(CfgPointId, ReferenceOriginId)> {
     let mut result = BTreeSet::new();
     if candidates.is_empty() { return result; }
@@ -9271,10 +9271,23 @@ fn terminal_scalar_materializations(
         CfgPointKind::Borrow { place, .. } => &place.binding == holder,
         _ => false,
     }) { return result; }
+    let producers = cfg.points.iter().filter_map(|point| match &point.kind {
+        CfgPointKind::Bind { binding } if binding == holder => Some(
+            proof.checked_binding_initializers.iter().find_map(|&(bind, value)| (bind == point.id).then_some(value))),
+        CfgPointKind::Assign { target, rhs_point, .. } if &target.binding == holder =>
+            Some(target.projections.is_empty().then_some(*rhs_point)),
+        _ => None,
+    });
+    // Do not mix an external or caller-owned reference into a result for
+    // which the emitter selects ordinary fresh-result materialization.
+    if producers.into_iter().any(|source| source.is_none_or(|source|
+        cfg.points[source.0].possible_origins.as_ref().is_none_or(|origins|
+            origins.is_empty() || !origins.iter().all(|origin| candidates.contains(origin)))))
+    { return result; }
     for &origin in candidates {
         let Some(loan) = declared_local_loan(&cfg.facts[origin.0]) else { continue };
         let owner = &loan.origin_place.binding;
-        if raw_addresses.iter().any(|(_, root)| root.as_ref().is_none_or(|root| root == owner || root == holder)) {
+        if proof.raw_address_exposures.iter().any(|(_, root)| root.as_ref().is_none_or(|root| root == owner || root == holder)) {
             continue;
         }
         let mut issue = None;
@@ -22438,7 +22451,7 @@ fn build_function_reference_cfg(
     if has_flow {
         if builder.independent_checked_query {
             builder.proof_points.terminal_scalar_materializations = terminal_scalar_materializations(
-                &builder.cfg, &builder.checked_result_origins, &builder.proof_points.raw_address_exposures);
+                &builder.cfg, &builder.checked_result_origins, &builder.proof_points);
         }
         let observations = builder.aggregate_facts.rebound_extent_dependencies(
             &builder.cfg, &builder.proof_points.array_length_owners);

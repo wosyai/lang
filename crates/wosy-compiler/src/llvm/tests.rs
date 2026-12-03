@@ -11258,6 +11258,36 @@ if (observed(4) != 5 || observed(8) != 9 || fixed() != 2 || observed_before_rele
 }
 
 #[test]
+fn checked_terminal_result_materializes_unexposed_branch_scalar() {
+    let word = "%%start
+*f32(bool) parse = fn(success) {
+    *f32 result = null;
+    if (success) { f32 out = 7.0; result = &out; };
+    result
+};
+parse(true);
+parse(false);
+%%end";
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(word, layout);
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        for ir in [emit_scalar_build_single_module_llvm(&build), emit_scalar_build_project_llvm(&build)] {
+            let ir = ir.unwrap().to_text();
+            let context = Context::create();
+            let ll = inkwell::memory_buffer::MemoryBuffer::create_from_memory_range_copy(ir.as_bytes(), "terminal return");
+            context.create_module_from_ir(ll).unwrap().verify().unwrap();
+        }
+        let invalid = word.replace("    result\n", "    result;\n    result\n");
+        let prepared = prepare_initializer_test(&invalid, layout);
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().iter().any(|d| d.code == "B0003"
+            && d.labels.iter().skip(1).any(|label| label.message == "origin of conflicting place or loan")),
+            "{:?}", build.diagnostics());
+    }
+}
+
+#[test]
 fn array_len_does_not_invent_missing_extent_or_accept_nonarrays() {
     for (source, message) in [
         ("u64(u8[]) observed = fn(bytes) { core.array_len(&bytes) };",
