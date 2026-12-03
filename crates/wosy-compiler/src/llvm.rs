@@ -809,6 +809,7 @@ fn emit_scalar_llvm_with_metadata(
         &program.layouts,
         program.target_layout,
         GenericInitializerInput::RawStandalone(&prepared),
+        None,
         &|reservations| prepared.aggregate(reservations),
         &|_, _, function| Some(&function.reference_cfg),
         metadata,
@@ -1025,6 +1026,7 @@ fn emit_scalar_build_single_module_with_metadata(
         &module.layouts,
         module.target_layout,
         GenericInitializerInput::PreparedRows(prepared),
+        Some(validation),
         &|reservations| validation.aggregate(reservations),
         &|item, arm, _| validation.reference_cfg(0, item, arm),
         metadata,
@@ -1040,6 +1042,7 @@ fn emit_single_module_llvm<'a>(
     layouts: &ScalarTargetLayouts,
     target_layout: ScalarTargetLayout,
     generic_input: GenericInitializerInput<'a>,
+    single_build: Option<&crate::scalar::ScalarBuildValidation<'a>>,
     close_aggregates: &dyn Fn(&crate::scalar::AggregateReservations) -> Result<crate::scalar::ClosedAggregates, String>,
     reference_cfg: &dyn Fn(
         usize,
@@ -1148,13 +1151,18 @@ fn emit_single_module_llvm<'a>(
         definitions.push((function, cfg, function.name.as_str(), item_ordinal, None));
     }
     let ordinary_count = definitions.len();
-    let specializations = generic_specializations(
+    let mut reserved = generic_specializations(
         std::iter::once((0, source, items, initialization_region)),
         |_, name| name.to_owned(),
         prepared_render,
-    )?
-    .remove(&0)
-    .expect("single module has a specialization set");
+    )?;
+    if let Some(build) = single_build {
+        let [module] = build.prepared().project().modules.as_slice() else {
+            return Err("single-module generic reservation requires exactly one module".into());
+        };
+        reserve_checked_body_generics(build, &[(0, module)], &mut reserved, |_, name| name.to_owned())?;
+    }
+    let specializations = reserved.remove(&0).expect("single module has a specialization set");
     let mut prepared_overloads = prepared_initializer_overloads(
         initializer_nodes
             .iter()
@@ -1710,7 +1718,7 @@ fn emit_project_llvm<'a>(
         prepared_render,
     )?;
     if let Some(build) = project_build {
-        reserve_checked_body_generics(build, &ordered_modules, &mut prepared_specializations)?;
+        reserve_checked_body_generics(build, &ordered_modules, &mut prepared_specializations, project_function_name)?;
     }
     let mut project_overloads = Vec::new();
     let mut prepared_overloads = prepared_initializer_overloads(
@@ -7173,6 +7181,7 @@ fn reserve_checked_body_generics<'a>(
     build: &crate::scalar::ScalarBuildValidation<'_>,
     modules: &[(usize, &'a ScalarModule)],
     specializations: &mut BTreeMap<usize, BTreeMap<String, LlvmSpecialization<'a>>>,
+    symbol: impl Fn(&wosy_syntax::SourceIdentity, &str) -> String,
 ) -> Result<(), String> {
     let mut declarations = HashMap::new();
     for &(module, row) in modules {
@@ -7205,7 +7214,7 @@ fn reserve_checked_body_generics<'a>(
                     let arguments = type_arguments.iter().map(|row| row.ty.clone()).collect::<Vec<_>>();
                     insert_generic_specialization(
                         specializations.get_mut(&target_module).ok_or("missing generic body reservation module")?,
-                        template, target_item, &arguments, &project_function_name(source, &template.name),
+                        template, target_item, &arguments, &symbol(source, &template.name),
                     )?;
                 }
             }
@@ -7267,7 +7276,7 @@ fn reserve_checked_body_generics<'a>(
             }
             let Some(arguments) = type_arguments.iter().map(|arg|
                 finite_generic_argument(&arg.ty, &substitutions)).collect::<Option<Vec<_>>>() else { continue; };
-            let base = project_function_name(source, &template.name);
+            let base = symbol(source, &template.name);
             let key = generic_specialization_key(&base, &arguments);
             let variants = specializations.get_mut(&target_module).ok_or("missing transitive generic reservation module")?;
             if !variants.contains_key(&key) {

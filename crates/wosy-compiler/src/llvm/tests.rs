@@ -12800,12 +12800,12 @@ if (two() != 2 || three() != 3) { core.system_panic(); };
 u64(u64) step = fn(count) {
     u8[count] array;
     if (count == 3) { array = relay(array); } else { array = relay(array); array = relay(array); };
-    core.array_len(&array)
+    scalar<u64>(core.array_len(&array))
 };
 u64(u64,u64) descend = fn(count, sum) {
     if (count == 0) { sum } else { descend(count - 1, sum + step(count)) }
 };
-if (scalar<u64>(descend(4, 0)) != 10) { core.system_panic(); };
+if (descend(4, 0) != 10) { core.system_panic(); };
 if (two()");
     for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         for (case, text) in [("", text), ("-mixed", mixed.as_str()), ("-conditional", conditional.as_str()), ("-recursive", recursive.as_str())] {
