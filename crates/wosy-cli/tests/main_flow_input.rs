@@ -1952,3 +1952,40 @@ core.require(wrap(true), { .stdout = "outer"; .stderr = ""; .code = 31; .files =
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ordinary_check_invalidates_imported_module_revision_for_default_and_main_flow_scope() {
+    let project=project();
+    fs::write(project.0.join("main.w"),r#"%%start
+library = namespace app "library.w";
+core.require(library.forward(true), { .stdout = ""; .stderr = ""; .code = 31; .files = []; });
+%%end"#).unwrap();
+    let imported=r#"%%start
+bool(bool) forward = fn(flag) {
+    core.require(flag, { .stdout = "imported"; .stderr = ""; .code = 23; .files = []; });
+    flag
+};
+bool(bool) dormant = fn(flag) {
+    core.require(flag, { .stdout = "dormant"; .stderr = ""; .code = 29; .files = []; });
+    flag
+};
+%%end"#;
+    let path=project.0.join("library.w");
+    for profile in ["dev","wasm"] {
+        for mode in [None,Some("--main-flow-only")] {
+            let failing=if mode.is_some() {0} else {29};
+            let expected=if mode.is_some() {b"".as_slice()} else {b"dormant".as_slice()};
+            for (source,code,stdout) in [(imported.to_owned(),failing,expected),(imported.replace("core.require(flag,","core.require(flag == flag,"),0,b"".as_slice())] {
+                fs::write(&path,source).unwrap();
+                for _ in 0..2 {
+                    let mut cmd=std::process::Command::new(env!("CARGO_BIN_EXE_wosy"));
+                    cmd.current_dir(&project.0).args(["check","--profile",profile]).args(mode);
+                    let output=cmd.output().unwrap();
+                    assert_eq!(output.status.code(),Some(code),"{}",String::from_utf8_lossy(&output.stderr));
+                    assert_eq!(output.stdout,stdout);
+                }
+            }
+        }
+    }
+}
