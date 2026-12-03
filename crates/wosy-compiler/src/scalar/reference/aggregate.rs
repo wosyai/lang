@@ -8228,7 +8228,7 @@ fn array_descriptor_route(body: &Body<'_>) -> Option<ArrayDescriptorRoute> {
 
 #[derive(Clone, Copy)]
 enum OwningDescriptorDestination {
-    Rebind { place: usize, observation: usize },
+    Rebind { place: usize, observation: Option<usize> },
     Local { declaration: ByteSpan, replace: Option<(CfgPointId, usize)> },
 }
 
@@ -8241,11 +8241,14 @@ fn seal_array_descriptor_identities(
     bodies: &BTreeMap<BodyKey, Body<'_>>,
     result: &mut ClosedAggregates,
 ) {
+    if requests.is_empty() && widened_receives.is_empty() { return; }
+    let observations: HashMap<_, _> = requests.iter().map(|(key, _, obs)| (*key, obs.0)).collect();
     let mut candidates = HashMap::new();
-    for &(caller, body, observation) in requests {
+    for (&caller, body) in bodies {
         let Some(facts) = body.facts else { continue };
-        let Some((call, binding, destination)) = facts.array_rebinds.first_key_value()
-            .filter(|_| facts.array_rebinds.len() == 1).map(|(_, proof)| proof) else { continue };
+        if !body.is_monomorphic || caller.2.is_some() { continue; }
+        let observation = observations.get(&caller).copied();
+        for (call, binding, destination) in facts.array_rebinds.values() {
         let Some(&(ordinal, moved, ref source)) = facts.array_calls.get(call) else { continue };
         let points = &body.cfg.initial_points;
         let Some(target) = target_body(declarations, body.cfg, *call).filter(|target| routes.contains_key(target))
@@ -8263,7 +8266,8 @@ fn seal_array_descriptor_identities(
             continue;
         }
         candidates.insert((caller, ordinal.0), (target, binding.declaration_span,
-            OwningDescriptorDestination::Rebind { place: destination.0, observation: observation.0 }));
+            OwningDescriptorDestination::Rebind { place: destination.0, observation }));
+        }
     }
     for &(caller, body, point, call, owner, receiver, replace) in widened_receives {
         if !body.is_monomorphic || caller.2.is_some() { continue; }
@@ -8275,7 +8279,8 @@ fn seal_array_descriptor_identities(
     let sealed = closed_descriptor_routes(ordinary, routes, |key| !result.bodies.contains_key(&key), |key, route| match *route {
         ArrayDescriptorRoute::Identity(..) => None,
         ArrayDescriptorRoute::Forward { call, point } => Some((call, target_body(declarations, bodies[&key].cfg, point))),
-    }, |caller, call| candidates.get(&(caller, call)).map(|(target, ..)| *target));
+    }, |caller, call| candidates.get(&(caller, call)).map(|&(target, _, dest)|
+        (target, !matches!(dest, OwningDescriptorDestination::Rebind { observation: None, .. }))));
     for key in sealed {
         let definition = result.bodies.entry(key).or_default();
         definition.array_descriptor_identity = true;
@@ -8295,7 +8300,7 @@ fn seal_array_descriptor_identities(
                     OwningDescriptorDestination::Rebind { place, observation } => {
                         plan.same_array_rebinds.insert(call, place);
                         plan.array_descriptor_rebinds.insert(call, (binding, place));
-                        plan.replacement_extent_observation = Some(observation);
+                        plan.replacement_extent_observation = observation;
                     }
                     OwningDescriptorDestination::Local { declaration: receiver, replace } => {
                         plan.widened_owning_receives.insert(call, (binding, receiver, replace));
@@ -8690,7 +8695,7 @@ fn closed_descriptor_routes<Route>(
     routes: &BTreeMap<BodyKey, Route>,
     can_seal: impl Fn(BodyKey) -> bool,
     forward: impl Fn(BodyKey, &Route) -> Option<(OccurrenceOrdinal, Option<BodyKey>)>,
-    caller_target: impl Fn(BodyKey, usize) -> Option<BodyKey>,
+    caller_target: impl Fn(BodyKey, usize) -> Option<(BodyKey, bool)>,
 ) -> Vec<BodyKey> {
     // Each wrapper has at most one outgoing edge. A connected component
     // with a terminal descriptor leaf cannot contain a forwarding cycle.
@@ -8739,8 +8744,8 @@ fn closed_descriptor_routes<Route>(
             }
             if let Some(uses) = ordinary.transport_uses.get(&key).and_then(Option::as_ref).filter(|uses| !uses.is_empty()) {
                 for &(caller, call) in uses {
-                    if caller_target(caller, call) == Some(key) {
-                        has_local = true;
+                    if let Some((_, required)) = caller_target(caller, call).filter(|(target, _)| *target == key) {
+                        has_local |= required;
                     } else {
                         if edges.get(&caller) == Some(&(key, call)) {
                             closed &= admitted_forwards.insert(caller);
@@ -8791,7 +8796,7 @@ fn seal_borrowed_extent_observers(
     let sealed = closed_descriptor_routes(ordinary, observations, |key| !result.bodies.contains_key(&key), |key, route| match *route {
         BorrowedExtentRoute::Observer(..) => None,
         BorrowedExtentRoute::Forward(call, point) => Some((call, target_body(declarations, bodies[&key].cfg, point))),
-    }, |caller, call| sites.get(&(caller, call)).map(|(target, ..)| *target));
+    }, |caller, call| sites.get(&(caller, call)).map(|(target, ..)| (*target, true)));
     for target in sealed {
         let definition = result.bodies.entry(target).or_default();
         match observations[&target] {
@@ -15072,7 +15077,7 @@ impl ProjectReferenceResults {
             PrivateRuntimeAccessRoute::Read(_) | PrivateRuntimeAccessRoute::Write(_) | PrivateRuntimeAccessRoute::Borrow(_)
                 | PrivateRuntimeAccessRoute::ChildStore(_) | PrivateRuntimeAccessRoute::ExclusiveRelay(_) => None,
             PrivateRuntimeAccessRoute::Forward { call, target, .. } => Some((call, target)),
-        }, |caller, call| local_sites.get(&(caller, call)).map(|site| site.target)).into_iter().collect();
+        }, |caller, call| local_sites.get(&(caller, call)).map(|site| (site.target, true))).into_iter().collect();
         let mut linked = HashMap::<BodyKey, Vec<BodyKey>>::new();
         let inherited: HashMap<_, _> = exclusive_edges.iter().flat_map(|(&source, calls)|
             calls.iter().map(move |&(call, site)| ((source, call), site))).collect();

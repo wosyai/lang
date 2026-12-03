@@ -101,7 +101,7 @@ pub(super) struct AggregateEmitter<'ctx, 'plan> {
     ordinary_indexed_emitted: u8,
     ordinary_visited: BTreeSet<usize>,
     literal_array_receipt: LiteralArrayReceipt<'ctx>,
-    array_descriptor_rebound: bool,
+    array_descriptor_rebound: BTreeSet<usize>,
     array_descriptor_extent: Option<inkwell::values::IntValue<'ctx>>,
     array_descriptor_result: Option<inkwell::values::StructValue<'ctx>>,
     pub(super) fresh_recommit_extent: Option<(usize, inkwell::values::IntValue<'ctx>)>,
@@ -280,7 +280,7 @@ impl<'ctx, 'plan> AggregateEmitter<'ctx, 'plan> {
             ordinary_visited: BTreeSet::new(),
             literal_array_receipt: LiteralArrayReceipt::Awaiting,
             array_descriptor_extent: None,
-            array_descriptor_rebound: false,
+            array_descriptor_rebound: BTreeSet::new(),
             array_descriptor_result: None,
             fresh_recommit_extent: None,
             literal_array_branch_original: None,
@@ -1462,7 +1462,7 @@ pub(super) fn check_replacement_extent_observation(
     if state.body_call_nodes.and_then(|nodes| nodes.expression_ordinal(expression)) == Some(expected)
         && if aggregate.plan.array_descriptor_rebinds.is_empty() {
             !matches!(aggregate.literal_array_receipt, LiteralArrayReceipt::Fresh { joined_storage: None, .. })
-        } else { !aggregate.array_descriptor_rebound }
+        } else { aggregate.array_descriptor_rebound.is_empty() }
     {
         return Err("returned extent observation must follow its sealed replacement".into());
     }
@@ -1478,7 +1478,7 @@ pub(super) fn install_literal_array_replacement<'ctx>(
 ) -> Result<(), String> {
     let Some(aggregate) = state.aggregate.as_mut() else { return Err("missing checked literal array plan".into()) };
     if aggregate.plan.array_descriptor_rebinds.contains_key(&call) {
-        if std::mem::replace(&mut aggregate.array_descriptor_rebound, true) {
+        if !aggregate.array_descriptor_rebound.insert(call) {
             return Err("checked array descriptor already rebound".into());
         }
         let EmitValue::Basic(BasicValueEnum::StructValue(pair)) = value else {

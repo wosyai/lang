@@ -12506,10 +12506,6 @@ if (three() != 3) { core.system_panic(); };
             for (project, emitted) in [(false, emit_scalar_build_single_module_llvm(&checked)),
                 (true, emit_scalar_build_project_llvm(&checked))]
             {
-                if !closed {
-                    assert!(matches!(emitted, Err(error) if error.contains("widened array move requires a closed exact owning roundtrip")));
-                    continue;
-                }
                 let llvm = emitted.unwrap().to_text();
                 let relay = self_tail_test_symbol(source, project, "relay");
                 let identity = self_tail_test_symbol(source, project, "identity");
@@ -12530,6 +12526,7 @@ if (three() != 3) { core.system_panic(); };
                 if let Some(out) = std::env::var_os("WOSY_WIDENED_OWNING_ROUNDTRIP_IR_DIR") {
                     let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
                     let route = if project { "project" } else { "standalone" };
+                    let route = if closed {route.to_string()} else {format!("{route}-mixed")};
                     let controlled = llvm.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
                     assert_ne!(controlled, llvm);
                     std::fs::write(std::path::PathBuf::from(out).join(format!("{target}-{route}-control.ll")), controlled).unwrap();
@@ -12570,10 +12567,6 @@ if (three() != 3) { core.system_panic(); };
             for (project, emitted) in [(false, emit_scalar_build_single_module_llvm(&checked)),
                 (true, emit_scalar_build_project_llvm(&checked))]
             {
-                if !closed {
-                    assert!(matches!(emitted, Err(error) if error.contains("widened array move requires a closed exact owning receiver")));
-                    continue;
-                }
                 let llvm = emitted.unwrap().to_text();
                 let context = Context::create();
                 let buffer = MemoryBuffer::create_from_memory_range_copy(llvm.as_bytes(), "exact widened fresh owning receipts");
@@ -12820,10 +12813,6 @@ if (two() != 2 || three() != 3) { core.system_panic(); };
             for (project, emitted) in [(false, emit_scalar_build_single_module_llvm(&checked)),
                 (true, emit_scalar_build_project_llvm(&checked))]
             {
-                if !closed {
-                    assert!(matches!(emitted, Err(error) if error.contains("widened array move requires a closed exact owning receiver")));
-                    continue;
-                }
                 let llvm = emitted.unwrap().to_text();
                 let context = Context::create();
                 let buffer = MemoryBuffer::create_from_memory_range_copy(llvm.as_bytes(), "fixed argument runtime formal");
@@ -12866,6 +12855,7 @@ if (two() != 2 || three() != 3) { core.system_panic(); };
                 if let Some(out) = std::env::var_os("WOSY_FIXED_OWNING_ARGUMENT_IR_DIR") {
                     let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
                     let route = if project { "project" } else { "standalone" };
+                    let route = if closed {route.to_string()} else {format!("{route}-mixed")};
                     let controlled = llvm.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
                     assert_ne!(controlled, llvm);
                     std::fs::write(std::path::PathBuf::from(out).join(format!("{target}-{route}-control.ll")), controlled).unwrap();
