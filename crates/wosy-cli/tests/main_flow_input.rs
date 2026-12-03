@@ -2037,3 +2037,61 @@ core.require(ready, { .stdout = "leaf"; .stderr = ""; .code = 23; .files = []; }
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ordinary_check_rechecks_locked_git_dependency_only_after_update() {
+    let project=project();
+    let upstream=project.0.join("upstream");
+    let package=upstream.join("pkg");
+    fs::create_dir_all(package.join("src")).unwrap();
+    fs::write(package.join("wosy.toml"),"[package]\nname = \"remote_lib\"\nsource_root = \"src\"\n").unwrap();
+    let git=|args:&[&str]| {
+        let result=std::process::Command::new("git").current_dir(&upstream)
+            .env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null")
+            .args(["-c","user.name=Check Fixture","-c","user.email=fixture@example.invalid"]).args(args).output().unwrap();
+        assert!(result.status.success(),"{}",String::from_utf8_lossy(&result.stderr));
+    };
+    git(&["init","--quiet","--template=","--object-format=sha1"]);
+    let original=r#"%%start
+bool ready = false;
+bool(bool) dormant = fn(input) {
+    core.require(input, { .stdout = "dependency-dormant"; .stderr = ""; .code = 29; .files = []; });
+    input
+};
+%%end"#;
+    let dep=package.join("src/library.w");
+    let commit=|text:&str| {
+        fs::write(&dep,text).unwrap();
+        git(&["add","--all"]);git(&["commit","--quiet","--no-gpg-sign","-m","fixture revision"]);
+    };
+    commit(original);
+    fs::write(project.0.join("main.w"),r#"%%start
+remote = namespace remote_lib "library.w";
+core.require(remote.ready, { .stdout = "locked-negative"; .stderr = ""; .code = 31; .files = []; });
+%%end"#).unwrap();
+    let cli=|args:&[&str]| std::process::Command::new(env!("CARGO_BIN_EXE_wosy")).current_dir(&project.0).args(args).output().unwrap();
+    let success=|args:&[&str]| {
+        let out=cli(args);
+        assert!(out.status.success(),"{}",String::from_utf8_lossy(&out.stderr));
+    };
+    success(&["dep","add","upstream","--path","pkg"]);
+    success(&["dep","sync"]);
+    let check=|code,stdout:&[u8]| {
+        for profile in ["dev","wasm"] {
+            for scope in [None,Some("--main-flow-only")] {
+                let mut args=vec!["check","--profile",profile];args.extend(scope);
+                let output=cli(&args);
+                assert_eq!(output.status.code(),Some(code),"{}",String::from_utf8_lossy(&output.stderr));
+                assert_eq!(output.stdout,stdout);
+            }
+        }
+    };
+    check(31,b"locked-negative");
+    let lock=fs::read(project.0.join("wosy.lock")).unwrap();
+    commit(&original.replace("= false","= true"));
+    check(31,b"locked-negative");
+    success(&["dep","update"]);
+    assert_ne!(fs::read(project.0.join("wosy.lock")).unwrap(),lock);
+    check(0,b"");
+}
