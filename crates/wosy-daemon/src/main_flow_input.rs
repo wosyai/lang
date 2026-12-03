@@ -44,6 +44,7 @@ pub struct MainFlowAuthoredModule {
     source: SourceIdentity,
     text: Arc<str>,
     file: NodeId,
+    checkpoint_module: NodeId,
     edges: Box<[MainFlowAuthoredEdge]>,
     roles: NodeId,
 }
@@ -57,6 +58,7 @@ impl MainFlowAuthoredModule {
     pub fn source(&self) -> &SourceIdentity { &self.source }
     pub fn text(&self) -> &str { &self.text }
     pub fn role_stamp(&self) -> NodeId { self.roles }
+    pub(super) fn checkpoint_module(&self) -> NodeId { self.checkpoint_module }
     pub fn edges(&self) -> &[MainFlowAuthoredEdge] { &self.edges }
 }
 
@@ -197,7 +199,10 @@ impl SourceStore {
                     ordinals.get(id).map(|&target| MainFlowAuthoredEdge { import: import.clone(), target })
                         .ok_or("dependency outside selected graph")
                 }).collect::<std::result::Result<Box<[_]>,_>>()?;
-                modules.push(MainFlowAuthoredModule { source, text, file, edges, roles: stamp });
+                modules.push(MainFlowAuthoredModule {
+                    source, text, file, edges, roles: stamp,
+                    checkpoint_module: *view.modules.get(key).ok_or("unselected checkpoint module")?,
+                });
             }
             // The retained root already binds all authored bytes, ordered
             // imports, config and parser policy. Separate this key domain from

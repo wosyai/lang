@@ -395,6 +395,7 @@ fn validate_shape(node: &Node) -> Result<()> {
         SemanticSnapshot => wosy_protocol::SemanticSnapshotRoot::decode(node).is_some(),
         SemanticComptime | SemanticBuild | SemanticCheck => count == 1,
         SemanticCheckPartial => count == 3,
+        SemanticCheckModulePartial => count == 2,
     };
     if good { Ok(()) } else { Err("invalid base source schema or node shape".into()) }
 }
@@ -476,6 +477,10 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
             4 => (Edge::SemanticComptime, Exact(SemanticComptime)),
             5 => (Edge::SemanticBuild, Exact(SemanticBuild)),
             _ => (Edge::SemanticCheck, Exact(SemanticCheck)),
+        },
+        SemanticCheckModulePartial => match i {
+            0 => (Edge::Config, Exact(Config)),
+            _ => (Edge::Files, Exact(Module)),
         },
         SemanticCheckPartial => match i {
             0 => (Edge::Config, Exact(Config)),
