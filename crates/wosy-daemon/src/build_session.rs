@@ -61,7 +61,7 @@ pub struct SelectedComptimeContinuation<'a> {
     lease: &'a SourceLease,
     independent_export_inputs: Option<(NodeId, [u8; 32])>,
     result_members: NodeId,
-    member_evidence: Vec<super::source_proposal::OwnedComptimeMemberEvidence>,
+    member_evidence: Option<Vec<super::source_proposal::OwnedComptimeMemberEvidence>>,
     observed_evaluators: Vec<wosy_project::ObservedArtifactEvaluator>,
     source_root: NodeId,
     result_root: wosy_protocol::ComptimeResultRoot,
@@ -86,7 +86,37 @@ impl SelectedComptimeContinuation<'_> {
 
     /// These freshly verified members are not a cache-hit or publication receipt.
     pub fn member_evidence(&self) -> Option<&[super::source_proposal::OwnedComptimeMemberEvidence]> {
-        self.lease.finish_current(|| self.member_evidence.as_slice())
+        self.lease.finish_current(|| self.member_evidence.as_deref()).flatten()
+    }
+
+    /// Verify the identical compiled result set from its typed evidence.
+    /// This does not permit using persisted terminals instead of running tools.
+    pub(crate) fn verify_member_evidence(&self, target: &str, profile: &str) -> Result<bool> {
+        use wosy_protocol::{ComptimeResultRoot, ComptimeValue};
+        let Some(evidence) = self.member_evidence() else { return Ok(false); };
+        if evidence.is_empty() || evidence.len() != self.observed_evaluators.len() {
+            return Err("incomplete selected comptime member evidence".into());
+        }
+        let results = evidence.iter().zip(&self.observed_evaluators).map(|(member, observed)| {
+            let inputs = member.inputs();
+            if inputs.target != target || inputs.profile != profile || inputs.compiler_image != self.compiler_image
+                || inputs.fragment_ir.0 != observed.fragment_ir
+                || blake3::hash(member.stdout()).as_bytes() != &observed.terminal
+            {
+                return Err("comptime terminal evidence belongs to a different selected input".into());
+            }
+            let key = inputs.clone().key()?;
+            let result = key.identify_result(member.resolved_type(), &ComptimeValue::Scalar(member.value().clone()))?;
+            if key.identity().0 != observed.key || result.identity().0 != observed.result {
+                return Err("comptime terminal evidence differs from its evaluator receipt".into());
+            }
+            Ok(result)
+        }).collect::<Result<Vec<_>>>()?;
+        let (root, members) = ComptimeResultRoot::identify_with_members(self.source_root, target, profile, results)?;
+        if root != self.result_root || members != self.result_members {
+            return Err("selected comptime member roster differs from its rooted result".into());
+        }
+        Ok(self.is_live())
     }
 
     pub fn is_live(&self) -> bool { self.lease.finish_current(|| ()).is_some() }
@@ -129,15 +159,19 @@ impl SelectedPairComptimeOwner<'_> {
             plan, project, self.configuration_inputs, acknowledged_generation, &self.execution_seal, executed,
         )?;
         let output = plan.wasip1_output().ok_or("selected paired plan is not ordinary WASIp1")?;
-        Ok(self.lease.finish_current(|| SelectedComptimeContinuation {
+        let continuation = self.lease.finish_current(|| SelectedComptimeContinuation {
             lease: self.lease, source_root: plan.source_root(), result_root: decoded.root, compiler_image: plan.compiler_image(),
             independent_export_inputs: None,
             result_members: decoded.members,
-            member_evidence: decoded.evidence,
+            member_evidence: Some(decoded.evidence),
             observed_evaluators: decoded.observed_evaluators,
             emit: Box::new(move || output.emit_ordinary_startup(&decoded.values)
                 .map_err(|error| format!("ordinary comptime continuation rejected: {error:?}").into())),
-        }))
+        });
+        match continuation {
+            Some(ready) if ready.verify_member_evidence(plan.target(), plan.profile())? => Ok(Some(ready)),
+            _ => Ok(None),
+        }
     }
 
 }
@@ -180,7 +214,7 @@ impl SelectedExportedComptimeOwner<'_> {
             lease: self.lease, source_root: plan.source_root(), result_root: decoded.root, compiler_image: plan.compiler_image(),
             independent_export_inputs,
             result_members: decoded.members,
-            member_evidence: decoded.evidence,
+            member_evidence: Some(decoded.evidence),
             observed_evaluators: decoded.observed_evaluators,
             emit: Box::new(move || plan.evaluator.emit(&decoded.values)
                 .map_err(|error| format!("selected comptime export continuation rejected: {error:?}").into())),
@@ -230,7 +264,7 @@ impl SelectedOrderedComptimeOwner<'_> {
             lease: self.lease, source_root: plan.source_root(), result_root, compiler_image: plan.compiler_image(),
             independent_export_inputs: None,
             result_members,
-            member_evidence: Vec::new(),
+            member_evidence: None,
             observed_evaluators: observations,
             emit: Box::new(move || plan.evaluator.emit_with_values(values)
                 .map_err(|error| format!("ordered comptime continuation rejected: {error:?}").into())),
