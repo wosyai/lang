@@ -13,7 +13,15 @@ impl StraightLineCheck {
 // Only main-flow calls with no authored imports, namespace, shadowing
 // declaration, or alternative overload are admitted by this lowering.
 #[derive(Clone,Copy)]
-enum ObligationKind { Require, Narrow }
+pub(crate) enum ObligationKind { Require, Narrow }
+pub(crate) fn check_builtin(receiver: Option<&str>, name: &str) -> Option<ObligationKind> {
+    match (receiver, name) {
+        (Some("core"), "require") => Some(ObligationKind::Require),
+        (Some("core"), "narrow") => Some(ObligationKind::Narrow),
+        _ => None,
+    }
+}
+
 struct TypedObligation { kind: ObligationKind, predicate: bool, origin: SourceSpan, output: DeferredCheckEffects }
 
 type Fault = Box<dyn std::error::Error + Send + Sync>;
@@ -36,10 +44,20 @@ impl NativeMainFlowChecker for StraightLineCheck {
         }
         let declarations = derive_scalar_declarations_from_cst(cst);
         if declarations.items().len()!=count { return Err("Check lowering did not cover every authored item".into()) }
+        let checked = crate::prepare_scalar_project(
+            vec![(declarations, Vec::new())], vec![cst.source.clone()],
+            crate::ScalarPreparationInputs { target_layout: source.layout() },
+        );
+        let checked = match checked {
+            Ok(checked) => checked,
+            Err(error) => return Ok(NativeCheckProgress::Complete(NativeCheckReport::from_ordered(
+                error.into_ordered_diagnostics().into_iter().map(NativeCheckEntry::Diagnostic).collect()
+            ))),
+        };
         let loc = |range: ByteSpan| SourceSpan::new(cst.source.clone(),range);
         let mut program = Vec::new();
         let mut locals = BTreeMap::new();
-        for item in declarations.items() {
+        for item in &checked.project().modules[0].items {
             if let ScalarItem::Binding(binding) = item {
                 if binding.is_allocation || binding.receivers.len() != 1
                     || !matches!(binding.declared_type, ScalarType::Bool)
@@ -53,10 +71,7 @@ impl NativeMainFlowChecker for StraightLineCheck {
             }
             let ScalarItem::Executable(ScalarBlockItem::Expression(Expr::Call { receiver, name, arguments, type_arguments, span, .. })) = item else { return Err("expected a Check obligation".into()) };
             if receiver.as_deref()!=Some("core") || !type_arguments.is_empty() { return Err("Check call lowering not implemented".into()) }
-            let kind=match name.as_str() {
-                "require"=>ObligationKind::Require, "narrow"=>ObligationKind::Narrow,
-                _=>return Err("Check builtin not implemented".into()),
-            };
+            let kind = check_builtin(receiver.as_deref(), name).ok_or("Check builtin not implemented")?;
             let [condition, Expr::StructLiteral {fields,..}] = arguments.as_slice() else { return Err("require expects a predicate and effect record; nonliteral lowering not implemented".into()) };
             let predicate=closed_bool(condition, &locals)?;
             let (mut stdout,mut stderr,mut code,mut files)=(None,None,None,None);

@@ -3760,6 +3760,18 @@ fn check_expression_type_in_module(
             type_arguments,
             ..
         } => {
+            if crate::main_flow::check_builtin(receiver.as_deref(), name).is_some() {
+                let [predicate, ScalarExpression::StructLiteral { .. }] = arguments.as_slice() else {
+                    diagnostics.push(module_diagnostic(module, "B0004", "Check builtin requires a boolean predicate and an output record", *span));
+                    return ScalarType::Error;
+                };
+                let actual = expression_type_in_module_expected(
+                    predicate, Some(&ScalarType::Bool), scope, visible_names, folded_names,
+                    module, modules, diagnostics, unsafe_context, overloads, inference,
+                );
+                expect_module_type(module, &ScalarType::Bool, &actual, *span, diagnostics);
+                return ScalarType::Unit;
+            }
             if receiver.as_deref() == Some("core") && name == "this_artifact_id" {
                 if !arguments.is_empty() {
                     diagnostics.push(module_diagnostic(
