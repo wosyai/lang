@@ -1587,7 +1587,7 @@ fn check_unused_module<const COLLECT: bool, const ENTRY_EVIDENCE: bool, Proof: S
             let effects = failures.as_deref_mut().unwrap_or(&mut local);
             active |= check_independent_linked_read(prepared, (ordinal, item), effects)?;
             if let Some(record) = local.records.into_iter().next() {
-                return Err(ProjectCheck::Directive(record));
+                return Err(ordered_failure_as_legacy(record));
             }
             continue;
         }
@@ -8610,7 +8610,7 @@ fn serialize_scalar_analysis_state(ty: &ScalarType, values: &IntegerSet) -> Opti
     Some(result)
 }
 
-#[cfg(all(test, feature = "internal-checker"))]
+#[cfg(feature = "internal-checker")]
 fn ordered_failure_as_legacy(failure: ScalarOrderedCheckerFailure) -> ProjectCheck {
     let ScalarOrderedCheckerFailure {
         source, operation, directive, condition, witness: ScalarCheckerIntegerWitness { axes, state, .. }, output,
