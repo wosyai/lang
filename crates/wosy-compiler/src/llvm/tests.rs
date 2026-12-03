@@ -3483,9 +3483,14 @@ fn lowers_nested_project_conditionals_with_runtime_array_operations() {
     let length = length_loaded_for_runtime_array(caller);
     let check = format!("call void @{helper}(i64 0, i64 {length})");
     let guard = caller.find(&check).unwrap();
-    let address = caller.find("getelementptr i8, ptr %allocation, i32 0").unwrap();
-    let store = caller.find("store i8 1").unwrap();
-    assert!(guard < address && address < store, "{caller}");
+    let destination = caller[guard..].lines().find_map(|line| {
+        let (destination, instruction) = line.trim().split_once(" = ")?;
+        (instruction == "getelementptr i8, ptr %allocation, i32 0").then_some(destination)
+    }).expect("checked array destination");
+    let address = caller.find(&format!("{destination} = getelementptr")).unwrap();
+    let staged_rhs = caller.find("store i8 1, ptr %assignment_value").unwrap();
+    let store = caller.find(&format!(", ptr {destination}, align 1")).unwrap();
+    assert!(staged_rhs < guard && guard < address && address < store, "{caller}");
     assert_eq!(caller.matches(&check).count(), 1, "{caller}");
 }
 
