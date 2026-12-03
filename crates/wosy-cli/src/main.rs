@@ -54,12 +54,14 @@ enum Command {
         #[command(subcommand)]
         command: DepCommand,
     },
-    /// Analyze the selected main flow without building or running the program.
+    /// Check the selected package without building or running it.
     #[cfg(target_os = "linux")]
     Check {
         target: Option<String>,
         #[arg(long, default_value="dev")] profile:String,
         #[arg(long)] main_flow_only:bool,
+        /// Also check every resolved dependency as its own package.
+        #[arg(long, conflicts_with="main_flow_only")] dependencies:bool,
         #[arg(long)] all_errors:bool,
     },
     Parse {
@@ -103,7 +105,7 @@ fn main() -> ExitCode {
     let arguments = Arguments::parse();
     match arguments.command {
         #[cfg(target_os = "linux")]
-        Command::Check { main_flow_only,.. } => match standalone_check(main_flow_only) {
+        Command::Check { main_flow_only, dependencies,.. } => match standalone_check(main_flow_only, dependencies) {
             Ok(code) => ExitCode::from(code),
             Err(error) => { eprintln!("wosy: {error}"); ExitCode::FAILURE }
         },
@@ -1356,7 +1358,7 @@ mod tests {
 }
 
 #[cfg(target_os="linux")]
-fn standalone_check(main_flow_only:bool) -> Result<u8,Box<dyn std::error::Error+Send+Sync>> {
+fn standalone_check(main_flow_only:bool, dependencies:bool) -> Result<u8,Box<dyn std::error::Error+Send+Sync>> {
     use std::{sync::Arc,num::NonZeroUsize,time::Duration};
     use wosy_cli::{embedded_check::run_retained_native_check,local_build_daemon::SourceStoreCustody,source_recovery::ClientSourceLimits};
     let runtime=tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
@@ -1368,7 +1370,8 @@ fn standalone_check(main_flow_only:bool) -> Result<u8,Box<dyn std::error::Error+
         // Hash the executable actually running, not argv[0] or a mutable path.
         let mut image=blake3::Hasher::new();
         std::io::copy(&mut fs::File::open("/proc/self/exe")?,&mut image)?;
-        let checker=worker.attach_native_main_flow(wosy_compiler::StraightLineCheck::new(*image.finalize().as_bytes()).including_package(!main_flow_only));
+        let compiler=wosy_compiler::StraightLineCheck::new(*image.finalize().as_bytes()).including_package(!main_flow_only);
+        let checker=worker.attach_native_main_flow(if dependencies {compiler.including_dependencies()} else {compiler});
         // An interactive Check has no time budget. Transport still takes an
         // Instant, so select the latest representable whole-second instant.
         let now=std::time::Instant::now();

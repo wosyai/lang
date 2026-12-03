@@ -38,6 +38,8 @@ enum PairedCommand {
         /// Required: this embedding does not advertise CurrentPackage.
         #[arg(long)]
         main_flow_only:bool,
+        #[arg(long, conflicts_with="main_flow_only")]
+        dependencies:bool,
         /// Required: the paired provider enumerates the full selected flow.
         #[arg(long)]
         all_errors:bool,
@@ -322,7 +324,7 @@ async fn capture_check_input<C:EmbeddedMainFlowChecker>(
     start:&Path, coordinator:&Arc<MainFlowCheckCoordinator<C>>, limits:ClientSourceLimits,
     deadline:Instant, prior:Option<&SelectedMainFlowInput>, ordinary:bool,
 )->Result<CapturedCheck>{
-    let PairedCommand::Check{target,profile,main_flow_only,all_errors}=PairedArgs::try_parse_from(args)?.command;
+    let PairedCommand::Check{target,profile,main_flow_only,dependencies,all_errors}=PairedArgs::try_parse_from(args)?.command;
     if !ordinary && !(main_flow_only && all_errors) {
         return Err("embedded Check requires --main-flow-only --all-errors".into());
     }
@@ -333,7 +335,7 @@ async fn capture_check_input<C:EmbeddedMainFlowChecker>(
     // Reject a nonselected profile without accepting an unrelated source.
     config.artifact_profile(&target,&profile)?;
     let max_authored_source_bytes=limits.encoded_bytes;
-    let mut client=SqliteSourceState::open(&root,limits)?;
+    let mut client=if dependencies {SqliteSourceState::open_dependency_check(&root,limits)?} else {SqliteSourceState::open(&root,limits)?};
     if let Some(attempt)=client.selection(&target)?.pending {
         let proposal = if client.pending_has_current_predecessor(&target, attempt)? {
             let Some(bound) = client.proposal_if_current(&target, attempt)? else {
