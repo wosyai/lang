@@ -2187,16 +2187,59 @@ bool(bool) dormant = fn(flag) {{
             }
         }
     };
+    let mut image = blake3::Hasher::new();
+    std::io::copy(&mut fs::File::open(env!("CARGO_BIN_EXE_wosy")).unwrap(), &mut image).unwrap();
+    let image = *image.finalize().as_bytes();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let observe_retained = |profile: &str| {
+        use wosy_cli::{embedded_check::run_retained_native_check, local_build_daemon::SourceStoreCustody};
+        for name in ["local", "remote"] {
+            let file = project.0.join(format!(".wosy/outputs/check/{name}.txt"));
+            if file.is_file() { fs::remove_file(file).unwrap(); }
+        }
+        runtime.block_on(async {
+            let cutoff = deadline();
+            let custody = loop {
+                if let Some(value) = SourceStoreCustody::try_acquire(&project.0).unwrap() { break value; }
+                assert!(Instant::now() < cutoff);
+                tokio::task::yield_now().await;
+            };
+            let store = Arc::new(custody.open_store().unwrap());
+            let worker = storage(&store);
+            let checker = worker.attach_native_main_flow(wosy_compiler::StraightLineCheck::new(image).including_dependencies());
+            let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+            let (code, reused) = run_retained_native_check(
+                ["wosy","check","--dependencies","--profile",profile], &project.0, &checker,
+                ClientSourceLimits { nodes: usize::MAX, encoded_bytes: usize::MAX },
+                cutoff, &mut stdout, &mut stderr,
+            ).await.unwrap();
+            assert!(stderr.is_empty());
+            drop((checker, worker));
+            Arc::into_inner(store).unwrap().close().await.unwrap();
+            drop(custody);
+            (code, reused, stdout)
+        })
+    };
     let scoped=Some("--dependencies");
     check(None,0,b"",&[]);
     check(scoped,29,b"localremote",&["local","remote"]);
     check(Some("--main-flow-only"),0,b"",&[]);
     check(scoped,29,b"localremote",&["local","remote"]);
+    for profile in ["dev", "wasm"] {
+        assert_eq!(observe_retained(profile), (29, true, b"localremote".to_vec()));
+    }
     fs::write(&local_file, source("true", 29, "local")).unwrap();
+    for profile in ["dev", "wasm"] {
+        assert_eq!(observe_retained(profile), (31, false, b"remote".to_vec()));
+        assert_eq!(observe_retained(profile), (31, true, b"remote".to_vec()));
+    }
     check(scoped,31,b"remote",&["remote"]);
     commit("true");
     check(scoped,31,b"remote",&["remote"]);
     success(&["dep","update"]);
+    for profile in ["dev", "wasm"] {
+        assert_eq!(observe_retained(profile), (0, false, Vec::new()));
+    }
     check(scoped,0,b"",&[]);
     check(None,0,b"",&[]);
     check(Some("--main-flow-only"),0,b"",&[]);
