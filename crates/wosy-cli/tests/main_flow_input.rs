@@ -1915,3 +1915,33 @@ bool(bool) dormant = fn(flag) {
         check(profile,true,0,b"");
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn called_and_dormant_obligations_share_prepared_execution_but_not_argument_contexts() {
+    let project=project();
+    let source=r#"%%start
+bool(bool) guarded = fn(flag) {
+    core.require(flag, { .stdout = "callee"; .stderr = ""; .code = 23; .files = []; });
+    flag
+};
+bool(bool) wrap = fn(flag) { guarded(flag) };
+core.require(wrap(true), { .stdout = "outer"; .stderr = ""; .code = 31; .files = []; });
+%%end"#;
+    let path=project.0.join("main.w");
+    for profile in ["dev","wasm"] {
+        for mode in [None,Some("--main-flow-only")] {
+            for (text,status,stdout) in [(source.to_owned(),0,b"".as_slice()),
+                (source.replace("wrap(true)","wrap(false)"),23,b"calleeouter".as_slice()),
+                (source.replace("core.require(flag,","core.require(flag == flag,").replace("wrap(true)","wrap(false)"),31,b"outer".as_slice())] {
+                fs::write(&path,text).unwrap();
+                let mut command=std::process::Command::new(env!("CARGO_BIN_EXE_wosy"));
+                command.current_dir(&project.0).args(["check","--profile",profile]);
+                command.args(mode);
+                let output=command.output().unwrap();
+                assert_eq!(output.status.code(),Some(status),"{}",String::from_utf8_lossy(&output.stderr));
+                assert_eq!(output.stdout,stdout);
+            }
+        }
+    }
+}

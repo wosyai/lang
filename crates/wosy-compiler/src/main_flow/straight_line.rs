@@ -71,9 +71,15 @@ impl NativeMainFlowChecker for StraightLineCheck {
                 if function.body.terminated_items[..prefix.len()].iter().any(|x| !x)
                     || prefix.iter().any(|item| !matches!(item,ScalarBlockItem::Expression(Expr::Call{receiver,name,..}) if check_builtin(receiver.as_deref(),name).is_some()))
                 {return Err("unsupported statements in Check function body".into());}
-                package_roots.push(function);
             }
             let nodes=checked.bind_callable_body_call_nodes(0,index,None,&function.body)?;
+            for item in prefix {
+                let ScalarBlockItem::Expression(expression)=item else {unreachable!()};
+                if !matches!(nodes.target(expression)?,crate::scalar::ResolvedCallTarget::Core(ObligationKind::Require|ObligationKind::Narrow)) {
+                    return Err("prepared Check obligation has a non-core destination".into());
+                }
+            }
+            package_roots.push(function);
             closed_functions.insert((function.name_span.start,function.name_span.end),(&function.parameters,body,nodes,prefix));
         }
         let evaluate_call = |expression:&Expr, frame:Option<FunctionKey>, arity:usize| -> Result<CallBody<'_>,Fault> {
