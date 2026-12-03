@@ -660,6 +660,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             cfg: ScalarReferenceCfg {
                 primary_call_points: HashMap::new(),
                 checked_effect_calls: HashMap::new(),
+                checked_return_formals: HashMap::new(),
                 runtime_array_read_sites: HashMap::new(),
                 runtime_array_child_sites: Vec::new(),
                 runtime_array_exclusive_sites: HashMap::new(),
@@ -2921,6 +2922,14 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 }
                 if checked_call_output {
                     self.proof_points.resolved_checked_call_outputs.push(id);
+                    if !calls.declared_unsafe_calls.contains(&ordinal.0)
+                        && matches!(&self.cfg.points[id.0].kind, CfgPointKind::Call {
+                            target: ResolvedCallTarget::ModuleCallable { .. }, output: 0, ..
+                        })
+                        && signature.is_some_and(|signature| signature.outputs.outputs.len() == 1)
+                    {
+                        self.proof_points.borrowed_call_occurrences.insert(id, ordinal);
+                    }
                 }
                 if let Some((moved, binding)) = array_argument.filter(|_| array_call) {
                     self.aggregate_facts.array_calls.insert(id, (ordinal, moved, binding));
@@ -12853,6 +12862,19 @@ enum CallOriginTransfer<'a> {
     WholeFormal(usize),
 }
 
+impl CallOriginTransfer<'_> {
+    fn same_borrowed_formal(self) -> Option<usize> {
+        match self {
+            Self::WholeFormal(parameter) => Some(parameter),
+            Self::Explicit([ReferenceOrigin::BorrowedFrom { parameter, .. }, others @ ..])
+                if others.iter().all(|origin| matches!(origin, ReferenceOrigin::BorrowedFrom {
+                    parameter: other, ..
+                } if other == parameter)) => Some(*parameter),
+            Self::Explicit(_) => None,
+        }
+    }
+}
+
 /// Immutable local projection of a solved checked-return contract onto
 /// its caller CFG. No new callee effects are inferred here.
 #[derive(Clone, Copy)]
@@ -21306,6 +21328,7 @@ fn transfer_function_output_contracts<'a>(
     let replay = &mut replays[index];
     let mut changed = initial;
     inputs.clear();
+    result.cfg.checked_return_formals.clear();
     result.aggregate.checked_successor_contract = false;
     result.aggregate.raw_read_forward_contract = false;
     for &id in &replay.module_calls {
@@ -21326,6 +21349,14 @@ fn transfer_function_output_contracts<'a>(
         }
         if let Some((row, unique, transfer)) = current {
             inputs.insert(id, transfer);
+            if unique {
+                if let (Some(ordinal), Some(formal)) = (
+                    result.proof_points.borrowed_call_occurrences.get(&id),
+                    transfer.same_borrowed_formal(),
+                ) {
+                    result.cfg.checked_return_formals.insert(ordinal.0, formal);
+                }
+            }
             if *output == 0 && type_arguments.is_empty() && row.independent_static && unique {
                 result.aggregate.checked_successor_contract |= result.aggregate.checked_successor_candidate == Some(id);
                 result.aggregate.raw_read_forward_contract |= result.aggregate.raw_read_forward_candidate == Some(id)
@@ -21408,10 +21439,14 @@ fn transfer_function_output_contracts<'a>(
             .filter(|(_, marker)| marker.validate_backing)
             .map(|(destination, marker)| (destination.0, marker.call.0, marker.frozen.rhs));
         if !transferred.is_empty() {
+            result.cfg.checked_return_formals.clear();
             result.cfg.guarded_scalar_allocation = None;
             result.cfg.observed_runtime_allocations = None;
         }
         replay.errors = transferred;
+    }
+    if !replay.errors.is_empty() {
+        result.cfg.checked_return_formals.clear();
     }
 }
 
@@ -23004,7 +23039,7 @@ u64(u64,u64) inspect = fn(first, second) {
             ],
             initial_points: Vec::new(), allocations: BTreeSet::new(), facts: Vec::new(),
             specialized_policies: Vec::new(), guarded_scalar_allocation: None,
-            observed_runtime_allocations: None, primary_call_points: HashMap::new(), checked_effect_calls: HashMap::new(),
+            observed_runtime_allocations: None, primary_call_points: HashMap::new(), checked_effect_calls: HashMap::new(), checked_return_formals: HashMap::new(),
             runtime_array_read_sites: HashMap::new(), runtime_array_child_sites: Vec::new(),
             runtime_array_exclusive_sites: HashMap::new(), runtime_array_field_sites: HashMap::new(),
             raw_indexed_array_roots: Default::default(),

@@ -1198,7 +1198,28 @@ fn emit_prepared_call<'ctx, 'module>(
     }
     reject_unpaired_fixed_copy_argument(state, arguments, parameters)?;
     aggregate_transfer::capture_checked_array_argument_extent(state, expression, arguments, &values)?;
-    emit_call_values(context, state, target, values)
+    let formal = state.body_call_nodes.and_then(|nodes| nodes.expression_ordinal(expression))
+        .and_then(|ordinal| state.checked_return_formals.get(&ordinal)).copied();
+    let owner = if let Some(formal) = formal {
+        if !matches!(parameters.get(formal), Some(ScalarType::CheckedReference { .. })) {
+            return Err("borrowed call result changed its prepared formal type".into());
+        }
+        let Some(EmitValue::Basic(argument)) = values.get(formal) else {
+            return Err("borrowed call result lost its evaluated formal argument".into());
+        };
+        state.checked_alias_values.get(argument).copied()
+    } else {
+        None
+    };
+    let result = emit_call_values(context, state, target, values)?;
+    if let Some(owner) = owner {
+        let EmitValue::Basic(value @ BasicValueEnum::IntValue(_)) = result else {
+            return Err("borrowed call result changed its checked-reference ABI".into());
+        };
+        state.checked_alias_values.insert(value, owner);
+        return Ok(EmitValue::Basic(value));
+    }
+    Ok(result)
 }
 
 fn emit_sealed_allocation_call_values<'ctx>(

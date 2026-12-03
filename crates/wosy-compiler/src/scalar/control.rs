@@ -64,6 +64,7 @@ impl GuardedAllocationBinding {
 
 #[derive(Default)]
 pub(crate) struct CallablePointFacts {
+    pub(super) borrowed_call_occurrences: HashMap<super::CfgPointId, OccurrenceOrdinal>,
     pub(super) local_borrow: Option<Box<super::reference::local_borrow::Sealed>>,
     pub(super) evaluations: HashMap<OccurrenceOrdinal, super::CfgPointId>,
     pub(super) installs: HashMap<OccurrenceOrdinal, FrozenInstall>,

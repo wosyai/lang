@@ -677,6 +677,7 @@ impl Clone for ScalarReferenceCfg {
             specialized_policies: self.specialized_policies.clone(),
             primary_call_points: self.primary_call_points.clone(),
             checked_effect_calls: self.checked_effect_calls.clone(),
+            checked_return_formals: self.checked_return_formals.clone(),
             runtime_array_read_sites: self.runtime_array_read_sites.clone(),
             runtime_array_child_sites: self.runtime_array_child_sites.clone(),
             runtime_array_exclusive_sites: self.runtime_array_exclusive_sites.clone(),
