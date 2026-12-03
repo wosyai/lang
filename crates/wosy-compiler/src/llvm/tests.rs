@@ -2765,6 +2765,9 @@ fn checked_core_free_selects_joined_owner_without_freeing_other_allocation() {
                 .expect("project LLVM")
                 .to_text(),
         ] {
+            assert!(llvm.contains("checked_alias_owner_load"), "{llvm}");
+            assert!(llvm.contains("selected_owner_slot"), "{llvm}");
+            assert!(!llvm.contains("candidate_address"), "{llvm}");
             assert_eq!(
                 llvm.lines()
                     .filter(|line| line.contains("core_effect_target") && line.contains("icmp eq"))
@@ -3318,6 +3321,9 @@ fn invalidation_of_joined_alias_selects_exact_runtime_owner_on_both_targets() {
                 .expect("project LLVM")
                 .to_text(),
         ] {
+            assert!(llvm.contains("checked_alias_owner_load"), "{llvm}");
+            assert!(llvm.contains("selected_owner_slot"), "{llvm}");
+            assert!(!llvm.contains("candidate_address"), "{llvm}");
             assert_eq!(
                 llvm.lines()
                     .filter(|line| line.contains("core_effect_target") && line.contains("icmp eq"))
