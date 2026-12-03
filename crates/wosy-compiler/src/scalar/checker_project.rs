@@ -2113,6 +2113,12 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                 _ => None,
             };
             #[cfg(feature = "internal-checker")]
+            let symbolic_return = if let Some(receiver) = passive_receiver.filter(|receiver| is_integer_type(&receiver.ty)) {
+                try_symbolic_integer_initializer_call(
+                    actual, topology, source, outputs.primary, &receiver.ty, storage, visits, failures,
+                )?
+            } else { None };
+            #[cfg(feature = "internal-checker")]
             let passive_float = passive_receiver.and_then(|receiver|
                 prepared_closed_float_initializer(&binding.value,outputs.primary,structure,&receiver.ty)
                     .or_else(|| current_passive_float_projection(topology,storage,outputs.primary,&binding.value,
@@ -2186,7 +2192,7 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
             }
             #[cfg(feature = "internal-checker")]
             if startup_trace_requested(failures) && !passive_literal && passive_return.is_none() && passive_import.is_none()
-                && external_integer.is_none() && passive_float.is_none() && observed_f64_return.is_none() && passive_integer.is_none() && passive_enum.is_none()
+                && external_integer.is_none() && symbolic_return.is_none() && passive_float.is_none() && observed_f64_return.is_none() && passive_integer.is_none() && passive_enum.is_none()
                 && passive_boolean.is_none() && !matches!(binding.value, ScalarExpression::Boolean { .. } | ScalarExpression::Char { .. })
                 && !(matches!(binding.value, ScalarExpression::If { .. }) && startup_ordinary_scalars_requested(failures))
                 && !(matches!(binding.value, ScalarExpression::Call { .. }) && failures.as_ref()
@@ -2243,7 +2249,15 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                         trace.append(failure_search::PathStep::Call(occurrence.clone())).ok_or(ProjectCheck::Unsupported)?;
                         trace.append(failure_search::PathStep::Return(occurrence)).ok_or(ProjectCheck::Unsupported)?;
                     }
-                    InitializerValue::SymbolicInteger { ty, domain: RefCell::new(external_integer.ok_or(ProjectCheck::Unsupported)?) }
+                    let occurrence = topology.occurrences.get(outputs.primary.0).ok_or(ProjectCheck::MissingRootOccurrences)?;
+                    InitializerValue::SymbolicInteger {
+                        ty, view: super::checker_flow::InitializerIntegerView::external(
+                            external_integer.ok_or(ProjectCheck::Unsupported)?, occurrence.span),
+                    }
+                }
+                #[cfg(feature = "internal-checker")]
+                (ty, _) if symbolic_return.is_some() => {
+                    InitializerValue::SymbolicInteger { ty, view: symbolic_return.ok_or(ProjectCheck::Unsupported)? }
                 }
                 (ScalarType::Bool, ScalarExpression::Boolean { value, .. }) => InitializerValue::Boolean(*value),
                 #[cfg(feature = "internal-checker")]
@@ -3186,7 +3200,7 @@ fn check_initializer_step<const COLLECT: bool, const PRIVATE_NESTED_SCALAR: bool
         let symbolic = split_symbolic_initializer_integer(predicate, storage);
         #[cfg(feature = "internal-checker")]
         let (passing, failing) = if let Some(split) = &symbolic {
-            (!split.accepted.is_empty(), !split.rejected.is_empty())
+            (!split.accepted.is_empty(), split.witness.is_some())
         } else {
             let value = evaluate_initializer_predicate(predicate, storage, allow_authored_startup)
                 .ok_or(ProjectCheck::Unsupported)?;
@@ -3201,7 +3215,7 @@ fn check_initializer_step<const COLLECT: bool, const PRIVATE_NESTED_SCALAR: bool
         #[cfg(feature = "internal-checker")]
         if directive.operation == CheckerOperation::Narrow && passing {
             if let Some(split) = &symbolic {
-                *split.domain.borrow_mut() = split.accepted.clone();
+                split.view.retain_input(split.accepted.clone());
             }
         }
         #[cfg(feature = "internal-checker")]
@@ -3237,7 +3251,7 @@ fn check_initializer_step<const COLLECT: bool, const PRIVATE_NESTED_SCALAR: bool
             #[cfg(feature = "internal-checker")]
             if let Some(split) = symbolic {
                 if startup_values { return Err(ProjectCheck::Unsupported); }
-                let point = split.rejected.intervals().next().ok_or(ProjectCheck::Unsupported)?.0.clone();
+                let point = split.witness.ok_or(ProjectCheck::Unsupported)?;
                 let root = topology.structure.blocks.get(topology.structure.root.0)
                     .ok_or(ProjectCheck::MissingRootOccurrences)?.span;
                 let binding = ReferenceBindingId {
@@ -3862,7 +3876,7 @@ enum InitializerValue<'a> {
     Character(BigInt),
     Integer { ty: &'a ScalarType, value: Cow<'a, BigInt> },
     #[cfg(feature = "internal-checker")]
-    SymbolicInteger { ty: &'a ScalarType, domain: RefCell<IntegerSet> },
+    SymbolicInteger { ty: &'a ScalarType, view: super::checker_flow::InitializerIntegerView },
     #[cfg(feature = "internal-checker")]
     FixedArray { ty: &'a ScalarType, cells: Vec<BigInt> },
     #[cfg(feature = "internal-checker")]
@@ -4491,9 +4505,9 @@ fn initialized_integer_argument<'a>(
 struct SymbolicInitializerSplit<'a> {
     binding: ByteSpan,
     ty: &'a ScalarType,
-    domain: &'a RefCell<IntegerSet>,
+    view: &'a super::checker_flow::InitializerIntegerView,
     accepted: IntegerSet,
-    rejected: IntegerSet,
+    witness: Option<BigInt>,
 }
 
 #[cfg(feature = "internal-checker")]
@@ -4512,13 +4526,73 @@ fn split_symbolic_initializer_integer<'a>(
     let [left, right] = operands.as_ref();
     for (symbolic, exact, relation) in [(left, right, *relation), (right, left, relation.reversed())] {
         if let Storage(binding) = symbolic {
-            if let Some(InitializerValue::SymbolicInteger { ty, domain }) = storage.get(binding) {
-                let (accepted, rejected) = domain.borrow().split_relation(relation, operand(exact)?);
-                return Some(SymbolicInitializerSplit { binding: *binding, ty, domain, accepted, rejected });
+            if let Some(InitializerValue::SymbolicInteger { ty, view }) = storage.get(binding) {
+                let (accepted, witness) = view.partition(relation, operand(exact)?)?;
+                return Some(SymbolicInitializerSplit { binding: *binding, ty, view, accepted, witness });
             }
         }
     }
     None
+}
+
+#[cfg(feature = "internal-checker")]
+fn try_symbolic_integer_initializer_call<'a, Observer: ActualIntegerObserver>(
+    actual: &mut CheckedCalls<'a, Observer>, topology: &'a ModuleInitializationTopology,
+    caller: &SourceIdentity, call: OccurrenceOrdinal, expected: &ScalarType,
+    storage: &HashMap<ByteSpan, InitializerValue<'a>>, visits: &[InitializationVisit],
+    failures: &mut Option<&mut OrderedFailures>,
+) -> Result<Option<super::checker_flow::InitializerIntegerView>, ProjectCheck> {
+    use super::reference::{OccurrenceEdge, OccurrenceNode, OccurrenceParent};
+    let structure = &topology.structure;
+    let Some(ModuleInitializationCallTarget::Direct {
+        declaration, concrete: ConcreteCallSelection::Declaration,
+    }) = topology.call_targets.get(&call) else { return Ok(None); };
+    let Some(signature) = topology.checked_call_signatures.get(&call) else { return Ok(None); };
+    let [parameter] = signature.parameters.as_slice() else { return Ok(None); };
+    let Some(OccurrenceNode::Expression(argument)) =
+        structure.edges.get(&(OccurrenceParent::Expression(call), OccurrenceEdge::CallArgument(0)))
+    else { return Ok(None); };
+    let Some(InitializationName::Storage(InitializationStorage::Module(binding))) =
+        topology.identities.names.get(argument) else { return Ok(None); };
+    let Some(InitializerValue::SymbolicInteger { ty, view }) = storage.get(binding) else { return Ok(None); };
+    let (target, owner, function, body) =
+        actual.validated_direct_body(structure, call, &declaration.source, declaration.range)?;
+    if Observer::ENABLED || *ty != parameter || structure.checked_types.expressions.get(argument) != Some(parameter)
+        || !matches!(signature.outputs.outputs.as_slice(), [output] if &output.ty == expected)
+        || !matches!(body.boundary.parameters.as_slice(), [entry] if &entry.ty == parameter)
+        || !matches!(body.boundary.results.as_slice(), [output] if &output.ty == expected)
+        || (caller != &owner.source && !completed_namespace_owner(caller, &owner.source, target.0, Some(visits)))
+        || !function.generic_parameters.is_empty() || !function.overload_arms.is_empty()
+        || !body.checker_pure_calling_frame() || body.contextual_formal().is_some()
+        || !body.structure.module_storage_uses.is_empty() || !body.callable_escapes.is_empty()
+        || !body.call_occurrences.is_empty() || !body.conditionals.is_empty()
+        || !body.structure.checker_directives.is_empty()
+    {
+        return Err(ProjectCheck::Unsupported);
+    }
+    let domain = view.current_output();
+    let mut cursor = ExactCallCursor::projected(body, Rc::new(domain), expected).ok_or(ProjectCheck::Unsupported)?;
+    cursor.observe_named_affine_partitions(true).ok_or(ProjectCheck::Unsupported)?;
+    let mut outputs = OrderedFailures::default();
+    let runtime = SymbolicProofRuntime { project: actual.project, calls: actual.calls, visits: Some(visits) };
+    let (result, active, reached) =
+        run_named_partition_cursor::<true>(target, body, &owner.source, cursor, &mut outputs, runtime, false, false, false)?;
+    if active || !outputs.records.is_empty() || !reached.is_empty() { return Err(ProjectCheck::Unsupported); }
+    let view = view.returned(result).ok_or(ProjectCheck::Unsupported)?;
+    if let Some(trace) = failures.as_ref().and_then(|effects| effects.startup_search.as_ref()) {
+        let span = topology.occurrences.get(call.0).ok_or(ProjectCheck::MissingRootOccurrences)?.span;
+        let site = wosy_syntax::SourceSpan::new(caller.clone(), span);
+        let root = body.structure.blocks.get(body.structure.root.0).ok_or(ProjectCheck::MissingRootOccurrences)?;
+        let Some(BlockItemKind::FinalOutput(output)) = root.items.last().map(|item| &item.kind)
+            else { return Err(ProjectCheck::Unsupported); };
+        let returned = wosy_syntax::SourceSpan::new(owner.source.clone(), output.span);
+        let mut trace = trace.borrow_mut();
+        trace.append(failure_search::PathStep::Call(site.clone())).ok_or(ProjectCheck::Unsupported)?;
+        trace.append(failure_search::PathStep::Output(returned)).ok_or(ProjectCheck::Unsupported)?;
+        trace.append(failure_search::PathStep::Return(site)).ok_or(ProjectCheck::Unsupported)?;
+    }
+    actual.note_reached(target);
+    Ok(Some(view))
 }
 
 fn evaluate_initializer_predicate(

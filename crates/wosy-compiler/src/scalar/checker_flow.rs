@@ -5188,6 +5188,129 @@ enum IntegerPartitionOutput {
     InputAffine(Rc<IntegerAffineTransform>),
 }
 
+// A local scalar view of one reached symbolic input. Every view keeps
+// the original input partition, so refining a returned value can refine
+// another view of that same activation, but never a separate ABI call.
+#[cfg(feature = "internal-checker")]
+pub(super) struct InitializerIntegerView {
+    domain: Rc<std::cell::RefCell<IntegerSet>>,
+    pieces: Vec<IntegerReturnPartition>,
+}
+
+#[cfg(feature = "internal-checker")]
+impl InitializerIntegerView {
+    pub(super) fn external(domain: IntegerSet, span: super::ByteSpan) -> Self {
+        Self {
+            domain: Rc::new(std::cell::RefCell::new(domain.clone())),
+            pieces: vec![IntegerReturnPartition {
+                span, input: Rc::new(domain), output: IntegerPartitionOutput::InputAlias,
+            }],
+        }
+    }
+
+    pub(super) fn current_output(&self) -> IntegerSet {
+        let domain = self.domain.borrow();
+        let images = self.pieces.iter().filter_map(|piece| {
+            let retained = intersect_initializer_domain(&piece.input, &domain)?;
+            Some(initializer_image(&piece.output, &retained))
+        }).collect::<Vec<_>>();
+        IntegerSet::union(images.iter())
+    }
+
+    pub(super) fn returned(&self, returned: ActualCallResult) -> Option<Self> {
+        let ActualCallResult::PartitionedInteger(returned) = returned else { return None; };
+        let domain = self.domain.borrow();
+        let mut pieces = Vec::new();
+        for source in &self.pieces {
+            let Some(live) = intersect_initializer_domain(&source.input, &domain) else { continue; };
+            for result in &returned {
+                let input = match &source.output {
+                    IntegerPartitionOutput::Singleton(value) => {
+                        let Some(value) = value.singleton_value() else { return None; };
+                        if !result.input.contains(value) { continue; }
+                        live.clone()
+                    }
+                    IntegerPartitionOutput::InputAlias => {
+                        let Some(input) = intersect_initializer_domain(&live, &result.input) else { continue; };
+                        input
+                    }
+                    IntegerPartitionOutput::InputAffine(transform) => {
+                        let Some(input) = intersect_initializer_domain(&live, &transform.apply(&result.input, true))
+                            else { continue; };
+                        input
+                    }
+                };
+                let output = match (&source.output, &result.output) {
+                    (_, IntegerPartitionOutput::Singleton(value)) => IntegerPartitionOutput::Singleton(Rc::clone(value)),
+                    (IntegerPartitionOutput::Singleton(value), output) => {
+                        IntegerPartitionOutput::Singleton(Rc::new(initializer_image(output, value)))
+                    }
+                    (IntegerPartitionOutput::InputAlias, IntegerPartitionOutput::InputAlias) => IntegerPartitionOutput::InputAlias,
+                    (IntegerPartitionOutput::InputAffine(transform), IntegerPartitionOutput::InputAlias)
+                    | (IntegerPartitionOutput::InputAlias, IntegerPartitionOutput::InputAffine(transform)) =>
+                        IntegerPartitionOutput::InputAffine(Rc::clone(transform)),
+                    (IntegerPartitionOutput::InputAffine(inner), IntegerPartitionOutput::InputAffine(outer)) =>
+                        IntegerPartitionOutput::InputAffine(Rc::new(outer.compose(inner))),
+                };
+                pieces.push(IntegerReturnPartition { span: result.span, input: Rc::new(input), output });
+            }
+        }
+        let coverage = IntegerSet::union(pieces.iter().map(|piece| piece.input.as_ref()));
+        domain.is_subset_of(&coverage).then(|| Self { domain: Rc::clone(&self.domain), pieces })
+    }
+
+    pub(super) fn partition(&self, relation: IntegerRelation, bound: &BigInt) -> Option<(IntegerSet, Option<BigInt>)> {
+        let domain = self.domain.borrow();
+        let mut accepted = Vec::new();
+        let mut witness = None;
+        for piece in &self.pieces {
+            let Some(live) = intersect_initializer_domain(&piece.input, &domain) else { continue; };
+            let (passing, failing) = match &piece.output {
+                IntegerPartitionOutput::Singleton(value) => {
+                    if relation.accepts(value.singleton_value()?.cmp(bound)) {
+                        (live, IntegerSet::default())
+                    } else {
+                        (IntegerSet::default(), live)
+                    }
+                }
+                IntegerPartitionOutput::InputAlias => live.split_relation(relation, bound),
+                IntegerPartitionOutput::InputAffine(transform) => {
+                    let (relation, bound) = transform.pull_back_cut(relation, bound);
+                    live.split_relation(relation, &bound)
+                }
+            };
+            accepted.push(passing);
+            if witness.is_none() {
+                witness = initializer_image(&piece.output, &failing).into_extremum(true);
+            }
+        }
+        Some((IntegerSet::union(accepted.iter()), witness))
+    }
+
+    pub(super) fn retain_input(&self, accepted: IntegerSet) {
+        *self.domain.borrow_mut() = accepted;
+    }
+}
+
+#[cfg(feature = "internal-checker")]
+fn intersect_initializer_domain(left: &IntegerSet, right: &IntegerSet) -> Option<IntegerSet> {
+    match left.intersection(right) {
+        IntegerIntersection::Unchanged => Some(left.clone()),
+        IntegerIntersection::Changed(domain) => Some(domain),
+        IntegerIntersection::Empty => None,
+    }
+}
+
+#[cfg(feature = "internal-checker")]
+fn initializer_image(output: &IntegerPartitionOutput, domain: &IntegerSet) -> IntegerSet {
+    if domain.is_empty() { return IntegerSet::default(); }
+    match output {
+        IntegerPartitionOutput::Singleton(value) => value.as_ref().clone(),
+        IntegerPartitionOutput::InputAlias => domain.clone(),
+        IntegerPartitionOutput::InputAffine(transform) => transform.apply(domain, false),
+    }
+}
+
 #[cfg(feature = "internal-checker")]
 pub(super) struct PartitionedCallProof<'a> {
     pub(super) applicable: bool,
