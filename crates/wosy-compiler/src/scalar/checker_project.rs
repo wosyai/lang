@@ -290,7 +290,7 @@ fn prepare_checked_package_scope(
         declarations.extend(dormant.into_iter().map(|source| (source, Vec::new())));
     }
 
-    Ok((prepare_checker_project(declarations, initialization_order, inputs)?, startup_count))
+    Ok((prepared::prepare_release_checker_project(declarations, initialization_order, inputs)?, startup_count))
 }
 
 fn validate_dormant_source_boundaries<'a>(
@@ -444,8 +444,23 @@ struct CheckedInitialization<'a> {
     #[cfg(feature = "internal-checker")] completed_arrays: CompletedPassiveStorage<'a>,
 }
 
+#[cfg(feature = "internal-checker")]
+fn is_linked_access_source(source: &SourceIdentity) -> bool {
+    let linked = wosy_stdlib_source::CheckedAccessComponent::linked();
+    source.project == linked.project() && source.package == linked.package()
+        && source.path == linked.path() && source.revision == linked.revision()
+}
+
 fn has_callable_obligations(body: &FunctionCallSites) -> bool {
     !body.structure.checker_directives.is_empty() || body.arms.iter().any(has_callable_obligations)
+        || {
+            #[cfg(feature = "internal-checker")]
+            { body.structure.checker_ordinary_scalar_locals.values().any(|local|
+                body.fixed_index_read_shape(local.source).is_some_and(|shape|
+                    body.structure.checked_access.contains_key(&shape.place))) }
+            #[cfg(not(feature = "internal-checker"))]
+            { false }
+        }
 }
 
 #[cfg(test)]
@@ -1089,6 +1104,8 @@ fn package_obligation_roots(
     let mut potential_obligations = false;
     let mut authored_roots = HashMap::<usize, Vec<usize>>::new();
     for (module, source_module) in project.modules.iter().enumerate() {
+        #[cfg(feature = "internal-checker")]
+        if is_linked_access_source(&source_module.source) { continue; }
         if module < startup_count {
             let region = calls.initialization_region(module).ok_or(ProjectCheck::MissingRootOccurrences)?;
             let ModuleInitializationDetail::Occurrences(topology) = &region.detail else {
@@ -5763,6 +5780,10 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
         #[allow(unused_mut)]
         let mut cursor = ExactCallCursor::new(body, exact, expected).ok_or(ProjectCheck::Unsupported)?;
         #[cfg(feature = "internal-checker")]
+        if self.project.modules.iter().any(|module| is_linked_access_source(&module.source)) {
+            cursor.use_linked_checked_reads();
+        }
+        #[cfg(feature = "internal-checker")]
         if NAMED && !named_root.is_some_and(|root| root.nested_scalars) {
             cursor.allow_named_exact_bool_parameters().ok_or(ProjectCheck::Unsupported)?;
         }
@@ -6004,6 +6025,36 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             }.ok_or_else(|| nested_error.unwrap_or(ProjectCheck::Unsupported))?;
             match progress {
                 ExactCallProgress::Pending(call) => {
+                    #[cfg(feature = "internal-checker")]
+                    if let ExactCallEffect::CheckedFixedRead { place, read } = call {
+                        let (index, extent) = frame.cursor.fixed_read_arguments(body, place, read)
+                            .ok_or(ProjectCheck::Unsupported)?;
+                        let (module, owner) = self.project.modules.iter().enumerate()
+                            .find(|(_, module)| is_linked_access_source(&module.source))
+                            .ok_or(ProjectCheck::MissingRootOccurrences)?;
+                        // The linked-source preparation seals item one as the
+                        // fixed-index function and authenticates its signature.
+                        let target = (module, 1);
+                        let callee = self.calls.function_body(module, 1, None)
+                            .ok_or(ProjectCheck::MissingRootOccurrences)?;
+                        let mut cursor = ExactCallCursor::new(callee, &[&index, &extent], &ScalarType::Unit)
+                            .ok_or(ProjectCheck::Unsupported)?;
+                        let trace = active_collection.and_then(|ordered| ordered.failures.borrow().startup_search.clone());
+                        if let Some(trace) = &trace {
+                            let span = body.occurrences.get(place.0).ok_or(ProjectCheck::MissingRootOccurrences)?.span;
+                            trace.borrow_mut().append(failure_search::PathStep::Call(
+                                wosy_syntax::SourceSpan::new(source.clone(), span))).ok_or(ProjectCheck::Unsupported)?;
+                            cursor.track_startup_path(&owner.source, Rc::clone(trace), false).ok_or(ProjectCheck::Unsupported)?;
+                        }
+                        if !self.active.insert(target) { return Err(ProjectCheck::Unsupported); }
+                        frames.push(ExactCallActivation {
+                            body: callee, source: &owner.source, cursor, entry: None, followed_self_edge: false,
+                            callback_route: None, named_site: None, named_nested_scalars: false, plain_unit_frame: trace.is_some(),
+                            contextual_origin: None, contextual_explicit: None, verified_contextual_result: None,
+                            target: Some((target, true, call, None)),
+                        });
+                        continue;
+                    }
                     #[cfg(feature = "internal-checker")]
                     if ACTUAL_STARTUP && !NAMED && Observer::EXACT_POINTEE_UPDATE {
                         if let (Some(ordered), ExactCallEffect::Unit(occurrence)) = (active_collection, call) {
@@ -6300,8 +6351,10 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                     }
                     #[cfg(feature = "internal-checker")]
                     if let Some(trace) = collection.and_then(|ordered| ordered.failures.borrow().startup_search.clone()) {
-                        let plain_unit_return = parent.plain_unit_frame && completed.plain_unit_frame
-                            && matches!(effect, ExactCallEffect::Unit(_));
+                        let plain_unit_return = (parent.plain_unit_frame && completed.plain_unit_frame
+                            && matches!(effect, ExactCallEffect::Unit(_)))
+                            || (completed.plain_unit_frame && is_linked_access_source(completed.source)
+                                && matches!(effect, ExactCallEffect::CheckedFixedRead { .. }));
                         if plain_unit_return && matches!(&result, ActualCallResult::EmptyUnit) {
                             // The exact child's Narrow eliminated the path.
                             // Resume the original continuation as empty, with
@@ -7957,6 +8010,24 @@ mod prepared {
                 observed_bodies,
             });
         (outcome, completed)
+    }
+
+    #[cfg(feature = "internal-checker")]
+    pub(super) fn prepare_release_checker_project(
+        declarations: Vec<(ScalarSourceDeclarations, Vec<ScalarNamespaceBinding>)>,
+        initialization_order: Vec<SourceIdentity>,
+        inputs: ScalarPreparationInputs,
+    ) -> Result<PreparedCheckerProject, ProjectCheck> {
+        let project = project_from_declarations(declarations, initialization_order, inputs)
+            .map_err(|rejected| ProjectCheck::Invalid(rejected.into_inspection().diagnostics))?;
+        let (validation, occurrences) = typecheck_scalar_project_in_mode(project, true);
+        let (typed, _) = super::super::static_calls::attach_linked_access_component(
+            validation, occurrences, wosy_stdlib_source::CheckedAccessComponent::linked(),
+            inputs.target_layout, true,
+        ).map_err(|rejected| ProjectCheck::Invalid(rejected.into_inspection().diagnostics))?;
+        let (project, calls) = prepare_project_occurrences(typed, &[])
+            .map_err(|rejected| ProjectCheck::Invalid(rejected.into_inspection().diagnostics))?;
+        Ok(PreparedCheckerProject::new(project, calls))
     }
 
     pub(super) fn prepare_checker_project(
@@ -13554,7 +13625,8 @@ impl PreparedScalarOrderedCheck {
         let startup = project.modules.get(..startup_count).ok_or(ScalarOrderedCheckerOutcome::Unsupported)?;
         let (root, ordinals) = package_startup_order(project, startup).map_err(configured_ordered_error)?;
         if startup.iter().any(|module| module.source.project != root.project || module.source.package != root.package)
-            || (self.scope != ScalarCheckerScope::CurrentPackage && project.modules.len() != startup_count)
+            || (self.scope != ScalarCheckerScope::CurrentPackage
+                && project.modules[startup_count..].iter().any(|module| !is_linked_access_source(&module.source)))
         { return Err(ScalarOrderedCheckerOutcome::Unsupported); }
         // Match the incumbent's authoritative zero-obligation outcome on
         // this exact prepared proof-free owner. An empty deferred-root map
