@@ -158,7 +158,7 @@ impl NativeMainFlowChecker for StraightLineCheck {
             let locals=&mut locals_by_module[initializer];
             let numeric_live=&mut numeric_by_module[initializer];
             let mut called_observations=Vec::new();
-            let resolve_member=|expr| {
+            let resolve_member=|expr:&Expr| {
                 let declaration=facts[initializer].checked_bool_module_member(expr)
                     .map_err(|e|format!("prepared Check member: {e:?}"))?;
                 initialized.get(declaration).copied().ok_or_else(||"module binding is not yet initialized".into())
