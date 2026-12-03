@@ -32,6 +32,7 @@ pub struct BuildDiagnosticSession<'a> {
 #[cfg(target_os = "linux")]
 pub struct SelectedPairComptimeOwner<'a> {
     lease: &'a SourceLease,
+    store: &'a SourceStore,
     configuration_inputs: NodeId,
     plan: super::RootedPairCallGraphComptimePlan,
     execution_seal: wosy_project::packages::PreparedComptimeExecutionSeal,
@@ -131,6 +132,24 @@ impl SelectedComptimeContinuation<'_> {
 
 #[cfg(target_os = "linux")]
 impl SelectedPairComptimeOwner<'_> {
+    /// Keep an exact historical record only after the caller has reobserved
+    /// its selected source and watches. A previous record never substitutes
+    /// for the just-completed execution.
+    pub async fn retain_owned_evidence(&self, generation: i64, ready: &SelectedComptimeContinuation<'_>)
+        -> Result<Option<bool>> {
+        let Some(plan) = self.plan() else { return Ok(None); };
+        if !std::ptr::eq(self.lease, ready.lease) || plan.source_root() != ready.source_root() {
+            return Err("typed comptime evidence belongs to a different source lease".into());
+        }
+        let Some(evidence) = ready.member_evidence() else { return Ok(None); };
+        let members: Vec<_> = evidence.iter().map(|member|
+            (member.inputs(), member.resolved_type(), member.value(), member.stdout())).collect();
+        let data = serde_json::to_vec(&(1u16, generation, plan.authored_cst(), plan.target(),
+            plan.profile(), self.configuration_inputs, ready.result_root.identity(), ready.result_members,
+            members, &ready.observed_evaluators))?;
+        self.store.retain_exact_typed_comptime(self.lease, data).await
+    }
+
     pub fn configuration_inputs(&self) -> NodeId { self.configuration_inputs }
     pub fn execution_seal(&self) -> &wosy_project::packages::PreparedComptimeExecutionSeal { &self.execution_seal }
     pub fn plan(&self) -> Option<&super::RootedPairCallGraphComptimePlan> {
@@ -580,7 +599,7 @@ impl BuildDiagnosticSession<'_> {
                 let execution_seal = wosy_project::packages::PreparedComptimeExecutionSeal::fresh();
                 match plan {
                     RootedSelectedComptime::Pair(plan) => SelectedComptimePreparation::Pair(SelectedPairComptimeOwner {
-                        lease: self.lease.as_ref(), configuration_inputs, plan, execution_seal,
+                        lease: self.lease.as_ref(), store: self.worker.store.as_ref(), configuration_inputs, plan, execution_seal,
                     }),
                     RootedSelectedComptime::Ordered(plan) => SelectedComptimePreparation::Ordered(SelectedOrderedComptimeOwner {
                         lease: self.lease.as_ref(), configuration_inputs, plan, execution_seal,
@@ -601,7 +620,7 @@ impl BuildDiagnosticSession<'_> {
             Ok((configuration_inputs, plan)) => {
                 self.lease.finish_current(|| ()).ok_or("selected comptime source lease expired")?;
                 SelectedPairComptimePreparation::Ready(SelectedPairComptimeOwner {
-                    lease: self.lease.as_ref(), configuration_inputs, plan,
+                    lease: self.lease.as_ref(), store: self.worker.store.as_ref(), configuration_inputs, plan,
                     execution_seal: wosy_project::packages::PreparedComptimeExecutionSeal::fresh(),
                 })
             }

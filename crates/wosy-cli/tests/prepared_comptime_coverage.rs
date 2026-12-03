@@ -1488,7 +1488,7 @@ u32 different = solve(7, 13);
                     watch_limits: wosy_project::packages::ComptimeWatchLimits::default(),
                     evaluator_ir_bytes: 1 << 20, evaluator_module_bytes: 1 << 20, timeout: None,
                 }, || false,
-            ).unwrap().expect("real first selected compilation");
+            ).await.unwrap().expect("real first selected compilation");
             assert_eq!(selected.source().selection().root, first.root);
             assert_eq!(selected.inputs().manifest.identity.output, "wasm-wasip1");
             let ir = std::str::from_utf8(selected.partition()).unwrap();

@@ -220,7 +220,7 @@ pub(super) fn try_selected_comptime(
         let result = match session.prepare_selected_wasip1_comptime(profile.to_owned(), limits, usize::MAX).await? {
             SelectedComptimePreparation::Pair(owner) => {
                 admitted = true;
-                state.prepare_selected_pair_ordinary_inputs(&owner, &store_path, &paths.output, budget(), || false)?
+                state.prepare_selected_pair_ordinary_inputs(&owner, &store_path, &paths.output, budget(), || false).await?
             }
             SelectedComptimePreparation::Ordered(owner) => {
                 admitted = true;

@@ -975,7 +975,7 @@ impl SqliteSourceState {
             compiler_partition_receipt: SelectedComptimePartitionReceipt { verified, reused, tool_elapsed, llvm_elapsed: started.elapsed() } }))
     }
 
-    pub fn prepare_selected_pair_ordinary_inputs(
+    pub async fn prepare_selected_pair_ordinary_inputs(
         &mut self, owner: &wosy_daemon::SelectedPairComptimeOwner<'_>,
         private_parent: &Path, output: &Path, budget: SelectedPairToolBudget,
         cancelled: impl Fn() -> bool,
@@ -1017,6 +1017,10 @@ impl SqliteSourceState {
             || owner.plan().is_none()
         {
             return Ok(None);
+        }
+        {
+            let Some(_held) = self.hold_publication_selection(&source)? else { return Ok(None); };
+            if owner.retain_owned_evidence(source.generation(), &ready).await?.is_none() { return Ok(None); }
         }
         let observation = wosy_project::ArtifactComptimeObservation {
             source_root: ready.source_root().0, result_root: ready.result_root().identity().0,
