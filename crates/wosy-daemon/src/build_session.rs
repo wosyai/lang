@@ -341,7 +341,11 @@ impl BuildDiagnosticSession<'_> {
         let lease = Arc::clone(&self.lease);
         let (_observer, cancellation) = QueryCancellation::observe_before(lease.hard_deadline());
         self.worker.spawn_reserved_query(slot, Some(cancellation), move |worker| async move {
-            worker.begin_diagnostic_job(lease, profile).await
+            use super::diagnostic_jobs::DiagnosticJobAdmission;
+            Ok(match worker.admit_diagnostic_job(lease, profile).await? {
+                DiagnosticJobAdmission::Started(job) => Some(job),
+                _ => None,
+            })
         }).await?
     }
 
@@ -692,7 +696,19 @@ impl BuildDiagnosticSession<'_> {
         let slot = self.worker.try_slot()?;
         let lease = Arc::clone(&self.lease);
         self.worker.spawn_reserved_query(slot, cancellation, move |worker| async move {
-            let analysis = analyze_leased(&worker, &lease, &profile).await?;
+            use super::diagnostic_jobs::DiagnosticJobAdmission;
+            let job = match worker.admit_diagnostic_job(Arc::clone(&lease), profile.clone()).await? {
+                DiagnosticJobAdmission::Started(job) => Some(job),
+                DiagnosticJobAdmission::NotRecordable => None,
+                DiagnosticJobAdmission::Duplicate => return Err(super::StorageAdmissionError::Busy.into()),
+                DiagnosticJobAdmission::Expired => return Err(BuildRequestRejection::Expired.into()),
+            };
+            let analysis = analyze_leased(&worker, &lease, &profile).await;
+            if let Some(job) = job {
+                let released = job.release(&worker).await;
+                if analysis.is_ok() { released?; }
+            }
+            let analysis = analysis?;
             Ok(BuildDiagnosticResponse::BuildDiagnostics {
                 version, source_root: analysis.source_root, profile,
                 preparation: analysis.preparation, receipt: analysis.key.digest(),

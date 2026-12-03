@@ -62,7 +62,7 @@ impl LeasedDiagnosticJob {
 
     pub(super) async fn release(self, worker: &QueryWorker) -> Result<bool> {
         if worker.store.diagnostic_job_epoch.get() != Some(&self.job.epoch) { return Ok(false); }
-        let plan = worker.phase(None, move |store| {
+        let plan = worker.diagnostic_job_cleanup(move |store| {
             let mut tx = store.tree.begin()?;
             let index = self.job.key()?;
             let Some(record) = tx.get_for_update(&index)? else { return Ok(None); };
@@ -160,48 +160,83 @@ impl SourceStore {
     }
 }
 
+pub(super) enum DiagnosticJobAdmission {
+    Started(LeasedDiagnosticJob),
+    Duplicate,
+    Expired,
+    /// Existing analysis on a platform without a trusted compiler image, or
+    /// with an unconfigured profile, keeps its original error/behavior.
+    NotRecordable,
+}
+
+enum JobPlan {
+    Start(Transaction, Job, SourceRead),
+    Duplicate,
+    Expired,
+    NotRecordable,
+}
+
 impl QueryWorker {
-    pub(super) async fn begin_diagnostic_job(&self, lease: Arc<SourceLease>, profile: String)
-        -> Result<Option<LeasedDiagnosticJob>> {
+    pub(super) async fn admit_diagnostic_job(&self, lease: Arc<SourceLease>, profile: String)
+        -> Result<DiagnosticJobAdmission> {
+        if lease.finish_current(|| ()).is_none() { return Ok(DiagnosticJobAdmission::Expired); }
+        let Some(compiler) = self.store.derivation_image() else { return Ok(DiagnosticJobAdmission::NotRecordable); };
         let epoch = self.store.diagnostic_job_epoch(self).await?;
         let grant = lease.grant();
         let ordinal = lease.ordinal();
-        let plan = self.phase(None, move |store| {
-            let Some((source_tx, source)) = store.begin_leased_source(grant, Mode::ReadOnly)? else { return Ok(None); };
-            let config = checked_published_source_header(&source_tx, grant.root)?;
-            if !config.profiles.contains_key(&profile) { return Ok(None); }
-            let Some(compiler) = store.derivation_image() else { return Ok(None); };
-            drop(source_tx);
-            let job = Job { root: grant.root, profile, compiler, epoch, lease: ordinal,
-                priority: Priority::Requested, status: Status::Running };
-            let mut tx = store.tree.begin()?;
-            let Some(marker) = tx.get_for_update(&key(SNAPSHOT_ROOTS, grant.root))? else { return Ok(None); };
-            check_source_marker(grant.root, &marker)?;
-            if tx.get_for_update(&EPOCH)?.as_deref() != Some(epoch.to_be_bytes().as_slice()) {
-                return Err("diagnostic job belongs to a different store epoch".into());
+        loop {
+            let profile = profile.clone();
+            let plan = self.phase(None, move |store| {
+                let Some((source_tx, source)) = store.begin_leased_source(grant, Mode::ReadOnly)?
+                    else { return Ok(JobPlan::Expired); };
+                let config = checked_published_source_header(&source_tx, grant.root)?;
+                if !config.profiles.contains_key(&profile) { return Ok(JobPlan::NotRecordable); }
+                drop(source_tx);
+                let job = Job { root: grant.root, profile, compiler, epoch, lease: ordinal,
+                    priority: Priority::Requested, status: Status::Running };
+                let mut tx = store.tree.begin()?;
+                let Some(marker) = tx.get_for_update(&key(SNAPSHOT_ROOTS, grant.root))?
+                    else { return Ok(JobPlan::Expired); };
+                check_source_marker(grant.root, &marker)?;
+                if tx.get_for_update(&EPOCH)?.as_deref() != Some(epoch.to_be_bytes().as_slice()) {
+                    return Err("diagnostic job belongs to a different store epoch".into());
+                }
+                remove_diagnostic_jobs_if(&mut tx, grant.root, |old| old.epoch != epoch
+                    || !store.diagnostic_job_lease_live(old.root, old.lease))?;
+                let index = job.key()?;
+                if tx.get_for_update(&index)?.is_some() { return Ok(JobPlan::Duplicate); }
+                tx.set(&index, &serde_json::to_vec(&job)?)?;
+                Ok(JobPlan::Start(tx, job, source))
+            }).await?;
+            let (mut tx, job, _source) = match plan {
+                JobPlan::Start(tx, job, source) => (tx, job, source),
+                JobPlan::Duplicate => return Ok(DiagnosticJobAdmission::Duplicate),
+                JobPlan::Expired => return Ok(DiagnosticJobAdmission::Expired),
+                JobPlan::NotRecordable => return Ok(DiagnosticJobAdmission::NotRecordable),
+            };
+            let mut commit = std::pin::pin!(tx.commit());
+            let mut started = false;
+            let confirmed = poll_fn(|cx| {
+                if started { return commit.as_mut().poll(cx).map(Some); }
+                if self.check_active().is_err() { return Poll::Ready(None); }
+                lease.finish_current(|| {
+                    started = true;
+                    commit.as_mut().poll(cx).map(Some)
+                }).unwrap_or(Poll::Ready(None))
+            }).await;
+            match confirmed {
+                Some(Ok(())) => {
+                    let handle = LeasedDiagnosticJob { job, lease: Arc::downgrade(&lease) };
+                    if lease.finish_current(|| ()).is_none() || self.check_active().is_err() {
+                        handle.release(self).await?;
+                        return Ok(DiagnosticJobAdmission::Expired);
+                    }
+                    return Ok(DiagnosticJobAdmission::Started(handle));
+                }
+                Some(Err(surrealkv::Error::TransactionWriteConflict)) => continue,
+                None => return Ok(DiagnosticJobAdmission::Expired),
+                Some(Err(error)) => return Err(error.into()),
             }
-            remove_diagnostic_jobs_if(&mut tx, grant.root, |old| old.epoch != epoch
-                || !store.diagnostic_job_lease_live(old.root, old.lease))?;
-            let index = job.key()?;
-            if tx.get_for_update(&index)?.is_some() { return Ok(None); }
-            tx.set(&index, &serde_json::to_vec(&job)?)?;
-            Ok(Some((tx, job, source)))
-        }).await?;
-        let Some((mut tx, job, _source)): Option<(Transaction, Job, SourceRead)> = plan else { return Ok(None); };
-        let mut commit = std::pin::pin!(tx.commit());
-        let mut started = false;
-        let confirmed = poll_fn(|cx| {
-            if started { return commit.as_mut().poll(cx).map(Some); }
-            if self.check_active().is_err() { return Poll::Ready(None); }
-            lease.finish_current(|| {
-                started = true;
-                commit.as_mut().poll(cx).map(Some)
-            }).unwrap_or(Poll::Ready(None))
-        }).await;
-        match confirmed {
-            Some(Ok(())) => Ok(lease.finish_current(|| LeasedDiagnosticJob { job, lease: Arc::downgrade(&lease) })),
-            Some(Err(surrealkv::Error::TransactionWriteConflict)) | None => Ok(None),
-            Some(Err(error)) => Err(error.into()),
         }
     }
 }

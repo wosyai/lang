@@ -189,6 +189,19 @@ impl QueryWorker {
         QueryCancellation::check(self.cancellation.as_ref())
     }
 
+    /// Release already-owned bookkeeping after a request stops. Unlike a
+    /// query phase this never grants a source lease or runs derivation.
+    pub(super) async fn diagnostic_job_cleanup<T: Send + 'static>(
+        &self, job: impl FnOnce(&SourceStore) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let store = Arc::clone(&self.store);
+        let slot = Arc::clone(&self.slot);
+        self.runtime.spawn_blocking(move || {
+            let _slot = slot;
+            job(&store)
+        }).await?
+    }
+
     pub async fn phase<T: Send + 'static>(
         &self, source: Option<&SourceRead>, job: impl FnOnce(&SourceStore) -> Result<T> + Send + 'static,
     ) -> Result<T> {
