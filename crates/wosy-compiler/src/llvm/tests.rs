@@ -622,14 +622,21 @@ i32(*u8, i32) ordinary = fn(view, outcome) {
         let drive = self_tail_test_body(&single, "i32", "drive");
         assert!(drive.contains("call i32 @drive("), "{drive}");
         assert!(!drive.contains("self_tail.header"), "{drive}");
-        let legacy = validate_scalar_project(prepared.project().clone());
-        let legacy = emit_scalar_project_llvm(&legacy).unwrap().to_text();
-        let drive = self_tail_test_body(&legacy, "i32", &symbol("drive"));
-        assert!(
-            drive.contains(&format!("call i32 @{}(", symbol("drive"))),
-            "{drive}"
-        );
-        assert!(!drive.contains("self_tail.header"), "{drive}");
+        let validated = validate_scalar_project(prepared.project().clone());
+        assert!(validated.diagnostics.is_empty(), "{:?}", validated.diagnostics);
+        let linked = crate::PreparedScalarProject::new_with_linked_access(validated.project.clone()).unwrap();
+        assert!(linked.checked_access_source().is_some());
+        let linked_build = analyze_scalar_build(&linked);
+        assert!(linked_build.diagnostics().is_empty(), "{:?}", linked_build.diagnostics());
+        let attached = emit_scalar_project_llvm(&validated).unwrap().to_text();
+        let detached = emit_scalar_build_project_llvm(&linked_build).unwrap().to_text();
+        assert_eq!(attached, detached);
+        let drive = self_tail_test_body(&attached, "i32", &symbol("drive"));
+        assert!(drive.contains("self_tail.header"), "{drive}");
+        assert!(!drive.contains(&format!("call i32 @{}(", symbol("drive"))), "{drive}");
+        let ordinary = self_tail_test_body(&attached, "i32", &symbol("ordinary"));
+        assert!(ordinary.contains(&format!("call i32 @{}(", symbol("ordinary"))), "{ordinary}");
+        assert!(!ordinary.contains("self_tail.header"), "{ordinary}");
     }
 }
 
@@ -3015,11 +3022,17 @@ select = overload {
         let legacy = validate_scalar_project(prepared.project().clone());
         assert!(legacy.diagnostics.is_empty(), "{:?}", legacy.diagnostics);
 
-        let detached_ir = emit_scalar_build_project_llvm(&build).unwrap().to_text();
+        let linked = crate::PreparedScalarProject::new_with_linked_access(legacy.project.clone()).unwrap();
+        let helper = project_function_name(linked.checked_access_source().unwrap(), "check_index_in_extent");
+        let linked_build = analyze_scalar_build(&linked);
+        assert!(linked_build.diagnostics().is_empty(), "{:?}", linked_build.diagnostics());
+        let detached_ir = emit_scalar_build_project_llvm(&linked_build).unwrap().to_text();
         assert_eq!(
             detached_ir,
             emit_scalar_project_llvm(&legacy).unwrap().to_text()
         );
+        let discard = self_tail_test_body(&detached_ir, "void", &project_function_name(&root, "discard"));
+        assert!(discard.contains(&format!("call void @{helper}(i64 0, i64 ")), "{discard}");
         assert!(
             detached_ir.contains("store i1 false, ptr %direct_live"),
             "{detached_ir}"
