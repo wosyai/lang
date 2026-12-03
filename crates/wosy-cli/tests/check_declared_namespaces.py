@@ -51,23 +51,30 @@ def main():
             assert (startup.returncode, startup.stdout, startup.stderr) == (0, b"", b""), startup
             (source / "dormant.w").write_text('%%start\nchain=namespace app "middle.w";\n%%end\n')
 
-            for goal, code in (("out <= 127", 0), ("out != 7", 1)):
-                leaf.write_text(
-                    "%%start\ni8(i8) identity=fn(value) { value };\n"
-                    f"proof bounded for identity(entry) -> (out) ensures ({goal}) {{}}\n%%end"
-                )
-                for flags in ([], ["--all-errors"]):
-                    named = subprocess.run([binary, "check", *flags], cwd=root,
-                                           capture_output=True, timeout=15)
-                    assert named.returncode == code and not named.stdout, named
-                    if code:
-                        assert b"src/leaf.w" in named.stderr and b"symbolic call can return 7" in named.stderr, named
-                    else:
-                        assert not named.stderr, named
-                actual = subprocess.run([binary, "check", "--main-flow-only"], cwd=root,
-                                        capture_output=True, timeout=15)
-                assert (actual.returncode, actual.stdout, actual.stderr) == (0, b"", b""), actual
+            (source / "boot.w").write_text("%%start\ni8 real_seed=3;\n%%end")
+            for primary in (
+                "%%start\ni8 selected=1;\n%%end",
+                '%%start\nstartup=namespace app "boot.w";\ni8 selected=1;\n%%end',
+            ):
+                (source / "main.w").write_text(primary)
+                for goal, code in (("out <= 127", 0), ("out != 7", 1)):
+                    leaf.write_text(
+                        "%%start\ni8(i8) identity=fn(value) { value };\n"
+                        f"proof bounded for identity(entry) -> (out) ensures ({goal}) {{}}\n%%end"
+                    )
+                    for flags in ([], ["--all-errors"]):
+                        named = subprocess.run([binary, "check", *flags], cwd=root,
+                                               capture_output=True, timeout=15)
+                        assert named.returncode == code and not named.stdout, named
+                        if code:
+                            assert b"src/leaf.w" in named.stderr and b"symbolic call can return 7" in named.stderr, named
+                        else:
+                            assert not named.stderr, named
+                    actual = subprocess.run([binary, "check", "--main-flow-only"], cwd=root,
+                                            capture_output=True, timeout=15)
+                    assert (actual.returncode, actual.stdout, actual.stderr) == (0, b"", b""), actual
 
+            (source / "main.w").write_text("%%start\nu64 selected=1;\n%%end")
 
 
 if __name__ == "__main__":
