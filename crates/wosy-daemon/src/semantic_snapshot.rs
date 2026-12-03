@@ -243,14 +243,15 @@ impl PartialSupport {
 }
 
 impl SourceStore {
-    pub(super) fn find_check_partials(
-        &self, input: &super::MainFlowSourceInput, proofs: &[PartialSupport],
+    pub(super) fn find_check_partials<'a>(
+        &self, input: &super::MainFlowSourceInput,
+        proofs: impl IntoIterator<Item = &'a PartialSupport>,
     ) -> Result<Vec<Option<Vec<u8>>>> {
         let root = input.selection().root;
         let Some((tx, _read)) = self.begin_source_read(root)? else {
-            return Ok((0..proofs.len()).map(|_| None).collect());
+            return Ok(proofs.into_iter().map(|_| None).collect());
         };
-        proofs.iter().map(|proof| {
+        proofs.into_iter().map(|proof| {
             proof.verify_owner(&tx, root)?;
             let prefix = key(CHECK_PARTIAL_BY_SUPPORT, proof.key);
             let mut rows = tx.range(prefix.as_slice(), [CHECK_PARTIAL_BY_SUPPORT + 1].as_slice())?;

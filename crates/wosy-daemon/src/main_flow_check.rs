@@ -56,6 +56,24 @@ pub trait EmbeddedMainFlowChecker: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// Each entry selects a canonical module ordinal in the current input
+    /// and a provider-owned versioned proof context. Only states whose entire
+    /// derivation is contained by that module's outward closure may be stored
+    /// this way; the context must bind all incoming assumptions/entry states.
+    /// Ordinals are current-input handles, never persistent identities.
+    fn partial_module_proofs(&self, _input: &MainFlowSourceInput) -> Vec<(usize, NodeId)> { Vec::new() }
+
+    fn evaluate_with_module_partials(
+        &self, input: &MainFlowSourceInput, previous: Option<&Self::Report>,
+        _modules: &[Option<Vec<u8>>],
+    ) -> Result<MainFlowEvaluation<Self::Report>> { self.evaluate(input, previous) }
+
+    /// The indices address this call's partial_module_proofs roster, not the
+    /// input's module array. The whole batch commits or none of it does.
+    fn encode_module_partials(&self, _report: &Self::Report) -> Result<Vec<(usize, Vec<u8>)>> {
+        Ok(Vec::new())
+    }
+
     fn evaluate(
         &self, input: &MainFlowSourceInput, previous: Option<&Self::Report>,
     ) -> Result<MainFlowEvaluation<Self::Report>>;
@@ -510,22 +528,43 @@ impl<C: EmbeddedMainFlowChecker> MainFlowCheckCoordinator<C> {
             if !owner.accepts_epoch(key.epoch) {
                 return Ok((MainFlowCheckOrigin::Derived, MainFlowEvaluation::Unavailable, None));
             }
+            use crate::semantic_snapshot::PartialSupport;
             let proof = owner.checker.partial_proof_context(&selected);
             let previous = match (previous, proof) {
-                (None, Some(proof)) => match store.find_check_partial(&selected, key.epoch, proof)? {
-                    Some(bytes) => owner.checker.decode_partial(&selected, &bytes)?.map(Arc::new),
-                    None => None,
-                },
-                (previous, _) => previous,
-            };
-            let origin = if previous.is_some() { MainFlowCheckOrigin::Resumed } else { MainFlowCheckOrigin::Derived };
-            let evaluated = owner.checker.evaluate(&selected, previous.as_deref())?;
-            let continuation = match (proof, &evaluated) {
-                (Some(proof), MainFlowEvaluation::Partial(report)) if owner.accepts_epoch(key.epoch) => {
-                    match owner.checker.encode_partial(report)? {
-                        Some(bytes) => store.stage_check_partial(&selected, key.epoch, proof, bytes)?,
+                (None, Some(proof)) => {
+                    let support = PartialSupport::selected(&selected, key.epoch, proof, None)?;
+                    match store.find_check_partials(&selected, [&support])?.pop().flatten() {
+                        Some(bytes) => owner.checker.decode_partial(&selected, &bytes)?.map(Arc::new),
                         None => None,
                     }
+                }
+                (previous, _) => previous,
+            };
+            let modules = owner.checker.partial_module_proofs(&selected).into_iter()
+                .map(|(module, proof)| PartialSupport::selected(&selected, key.epoch, proof, Some(module)))
+                .collect::<Result<Vec<_>>>()?;
+            let mut modules = modules.into_iter().map(Some).collect::<Vec<_>>();
+            let retained = if modules.is_empty() { Vec::new() } else {
+                store.find_check_partials(&selected, modules.iter().flatten())?
+            };
+            let origin = if previous.is_some() || retained.iter().any(Option::is_some) {
+                MainFlowCheckOrigin::Resumed
+            } else { MainFlowCheckOrigin::Derived };
+            let evaluated = owner.checker.evaluate_with_module_partials(&selected, previous.as_deref(), &retained)?;
+            let continuation = match &evaluated {
+                MainFlowEvaluation::Partial(report) if owner.accepts_epoch(key.epoch) => {
+                    let mut artifacts = Vec::new();
+                    if let Some(proof) = proof {
+                        if let Some(bytes) = owner.checker.encode_partial(report)? {
+                            artifacts.push((PartialSupport::selected(&selected, key.epoch, proof, None)?, bytes));
+                        }
+                    }
+                    for (index, payload) in owner.checker.encode_module_partials(report)? {
+                        let support = modules.get_mut(index).and_then(Option::take)
+                            .ok_or("invalid or duplicate module continuation index")?;
+                        artifacts.push((support, payload));
+                    }
+                    store.stage_check_partials(&selected, artifacts)?
                 }
                 _ => None,
             };
