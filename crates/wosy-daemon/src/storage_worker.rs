@@ -205,12 +205,25 @@ impl QueryWorker {
     pub async fn phase<T: Send + 'static>(
         &self, source: Option<&SourceRead>, job: impl FnOnce(&SourceStore) -> Result<T> + Send + 'static,
     ) -> Result<T> {
+        self.cancellable_phase(source, job, true).await
+    }
+
+    pub(super) async fn diagnostic_job_phase<T: Send + 'static>(
+        &self, job: impl FnOnce(&SourceStore) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.cancellable_phase(None, job, false).await
+    }
+
+    async fn cancellable_phase<T: Send + 'static>(
+        &self, source: Option<&SourceRead>, job: impl FnOnce(&SourceStore) -> Result<T> + Send + 'static,
+        #[cfg_attr(not(test), allow(unused_variables))] compiler_phase: bool,
+    ) -> Result<T> {
         self.check_active()?;
         let store = Arc::clone(&self.store);
         let ownership = (Arc::clone(&self.slot), source.cloned());
         let cancellation = self.cancellation.clone();
         #[cfg(test)]
-        let after_phase = self.after_phase.clone();
+        let after_phase = self.after_phase.as_ref().filter(|_| compiler_phase).cloned();
         let result = self.runtime.spawn_blocking(move || {
             let _ownership = ownership;
             QueryCancellation::check(cancellation.as_ref())?;

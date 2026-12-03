@@ -847,6 +847,8 @@ mod tests {
                     start(&mut client, &mut frames, root).await;
                     send_request(&mut client, 31, analyze_request()).await;
                     wait.await.unwrap();
+                    assert_eq!(store.diagnostic_job_rows(root).unwrap(), 1,
+                        "the real diagnostic job is registered before compilation");
                     send_request(&mut client, 32, Request::Disconnect).await;
                     assert!(matches!(receive(&mut client, &mut frames, 32).await, Reply::Closed));
                     assert!(frames.read::<_, BuildSessionResponse<Diagnostic>>(&mut client).await.unwrap().is_none());
@@ -869,6 +871,8 @@ mod tests {
             }).await.unwrap();
             assert_eq!((drained.active_read_roots, drained.candidate_roots), (0, 1));
             assert_eq!(phases.load(Ordering::Relaxed), 1);
+            assert_eq!(store.diagnostic_job_rows(root).unwrap(), 0,
+                "closing the observer must still drain its original job ownership");
 
             let (mut client, stream) = io::duplex(256);
             let (end, ()) = tokio::time::timeout(limit, async {

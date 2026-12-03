@@ -117,10 +117,26 @@ pub(super) fn retire_diagnostic_jobs(tx: &mut Transaction, root: NodeId) -> Resu
 }
 
 impl SourceStore {
+    #[cfg(test)]
+    pub(super) fn diagnostic_job_rows(&self, root: NodeId) -> Result<usize> {
+        let tx = self.tree.begin_with_mode(Mode::ReadOnly)?;
+        let prefix = key(DIAGNOSTIC_JOBS, root);
+        let mut scan = tx.range(prefix.as_slice(), [DIAGNOSTIC_JOBS + 1].as_slice())?;
+        scan.seek_first()?;
+        let mut count = 0;
+        while scan.valid() && scan.key().user_key().starts_with(&prefix) {
+            let job: Job = serde_json::from_slice(scan.value_ref()?.as_ref())?;
+            if job.root != root { return Err("diagnostic job belongs to another root".into()); }
+            count += 1;
+            scan.next()?;
+        }
+        Ok(count)
+    }
+
     async fn diagnostic_job_epoch(&self, worker: &QueryWorker) -> Result<u64> {
         let epoch = self.diagnostic_job_epoch.get_or_try_init(|| async {
             loop {
-                let (mut tx, revision) = worker.phase(None, |store| store.stage_diagnostic_epoch()).await?;
+                let (mut tx, revision) = worker.diagnostic_job_phase(|store| store.stage_diagnostic_epoch()).await?;
                 match tx.commit().await {
                     Ok(()) => return Ok::<u64, super::Error>(revision),
                     Err(surrealkv::Error::TransactionWriteConflict) => continue,
@@ -189,7 +205,7 @@ impl QueryWorker {
         let ordinal = lease.ordinal();
         loop {
             let profile = profile.clone();
-            let plan = self.phase(None, move |store| {
+            let plan = self.diagnostic_job_phase(move |store| {
                 let Some((source_tx, source)) = store.begin_leased_source(grant, Mode::ReadOnly)?
                     else { return Ok(JobPlan::Expired); };
                 let config = checked_published_source_header(&source_tx, grant.root)?;
