@@ -51,6 +51,11 @@ fn read_partial_projection(tx: &Transaction, pointer: &[u8], support_key: NodeId
     owner: NodeId) -> Result<(NodeId, Node, PartialCheckProjection)> {
     let id = NodeId(pointer.try_into().map_err(|_| "invalid Check partial index pointer")?);
     let node = read_verified_node_with(tx, id, |_| Ok(()))?;
+    let record = check_partial_projection(&node, support_key, owner)?;
+    Ok((id, node, record))
+}
+
+fn check_partial_projection(node: &Node, support_key: NodeId, owner: NodeId) -> Result<PartialCheckProjection> {
     if !matches!(node.kind, Kind::SemanticCheckPartial | Kind::SemanticCheckModulePartial) {
         return Err("invalid Check partial projection".into());
     }
@@ -58,26 +63,31 @@ fn read_partial_projection(tx: &Transaction, pointer: &[u8], support_key: NodeId
     if record.owner != owner || record.support_key != support_key {
         return Err("Check partial projection index mismatch".into());
     }
-    Ok((id, node, record))
+    Ok(record)
 }
 
-pub(super) fn inspect_partial_attachment(
+pub(super) fn verify_partial_index(
     tx: &Transaction, forward: bool, index: &[u8], pointer: &[u8],
-) -> Result<(NodeId, NodeId, Node)> {
-    let [_, first @ ..] = index else { return Err("empty Check partial index".into()); };
-    let [left, right] = first.chunks(32).collect::<Vec<_>>().try_into()
-        .map_err(|_| "malformed Check partial index")?;
-    let left = NodeId(left.try_into().map_err(|_| "invalid Check partial index prefix")?);
-    let right = NodeId(right.try_into().map_err(|_| "invalid Check partial index suffix")?);
+) -> Result<(NodeId, NodeId, NodeId)> {
+    if index.len() != 65 { return Err("malformed Check partial index".into()); }
+    let left = NodeId(index[1..33].try_into().expect("validated index"));
+    let right = NodeId(index[33..].try_into().expect("validated index"));
     let (owner, support) = if forward { (left, right) } else { (right, left) };
     let reciprocal = if forward { partial_index(CHECK_PARTIAL_BY_SUPPORT, support, owner) }
         else { partial_index(CHECK_PARTIAL_BY_OWNER, owner, support) };
     if tx.get(&reciprocal)?.as_deref() != Some(pointer) {
         return Err("Check partial attachment index is not reciprocal".into());
     }
-    let (id, node, _) = read_partial_projection(tx, pointer, support, owner)?;
-    PartialSupport { kind: node.kind, key: support, children: node.children.clone() }.verify_owner(tx, owner)?;
-    Ok((owner, id, node))
+    let id = NodeId(pointer.try_into().map_err(|_| "invalid Check partial index pointer")?);
+    Ok((owner, support, id))
+}
+
+pub(super) fn verify_partial_attachment(
+    node: &Node, owner: NodeId, support: NodeId, owners: &mut PartialOwners,
+    read: impl FnMut(NodeId) -> Result<Node>,
+) -> Result<()> {
+    check_partial_projection(node, support, owner)?;
+    owners.verify(owner, node.kind, &node.children, read)
 }
 
 pub(super) fn retire_check_partials(tx: &mut Transaction, owner: NodeId) -> Result<()> {
@@ -248,16 +258,40 @@ impl PartialSupport {
         }
     }
 
-    fn verify_owner(&self, tx: &Transaction, owner: NodeId) -> Result<()> {
-        let root = read_verified_node_with(tx, owner, |_| Ok(()))?;
-        let support = source_preparation_parts(&root).ok_or("malformed Check partial owner")?;
-        let valid = match self.kind {
-            Kind::SemanticCheckPartial =>
-                self.children == [support.config, support.executable, support.dependencies],
+}
+
+#[derive(Default)]
+pub(super) struct PartialOwners(std::collections::BTreeMap<NodeId, PartialOwner>);
+
+struct PartialOwner {
+    components: [NodeId; 3],
+    modules: Option<std::collections::BTreeSet<NodeId>>,
+}
+
+impl PartialOwners {
+    fn verify(
+        &mut self, owner: NodeId, kind: Kind, support: &[NodeId],
+        mut read: impl FnMut(NodeId) -> Result<Node>,
+    ) -> Result<()> {
+        use std::collections::btree_map::Entry;
+        let entry = match self.0.entry(owner) {
+            Entry::Occupied(found) => found.into_mut(),
+            Entry::Vacant(new) => {
+                let root = read(owner)?;
+                let parts = source_preparation_parts(&root).ok_or("malformed Check partial owner")?;
+                new.insert(PartialOwner { components: [parts.config, parts.executable, parts.dependencies], modules: None })
+            }
+        };
+        let valid = match kind {
+            Kind::SemanticCheckPartial => support == entry.components,
             Kind::SemanticCheckModulePartial => {
-                let roster = read_verified_node_with(tx, support.dependencies, |_| Ok(()))?;
-                roster.kind == Kind::Dependencies && self.children.first() == Some(&support.config)
-                    && self.children.get(1).is_some_and(|module| roster.children.contains(module))
+                if entry.modules.is_none() {
+                    let roster = read(entry.components[2])?;
+                    if roster.kind != Kind::Dependencies { return Err("invalid Check partial module roster".into()); }
+                    entry.modules = Some(roster.children.into_iter().collect());
+                }
+                support.first() == Some(&entry.components[0])
+                    && support.get(1).is_some_and(|module| entry.modules.as_ref().unwrap().contains(module))
             }
             _ => false,
         };
@@ -275,8 +309,9 @@ impl SourceStore {
         let Some((tx, _read)) = self.begin_source_read(root)? else {
             return Ok(proofs.into_iter().map(|_| None).collect());
         };
+        let mut owners = PartialOwners::default();
         proofs.into_iter().map(|proof| {
-            proof.verify_owner(&tx, root)?;
+            owners.verify(root, proof.kind, &proof.children, |id| read_verified_node_with(&tx, id, |_| Ok(())))?;
             let (owner, bytes) = if let Some(bytes) = tx.get(&partial_index(CHECK_PARTIAL_BY_OWNER, root, proof.key))? {
                 (root, bytes.to_vec())
             } else {
@@ -297,7 +332,7 @@ impl SourceStore {
             }
             let marker = tx.get(&key(SNAPSHOT_ROOTS, owner))?.ok_or("retired Check partial owner")?;
             super::check_source_marker(owner, &marker)?;
-            proof.verify_owner(&tx, owner)?;
+            owners.verify(owner, proof.kind, &proof.children, |id| read_verified_node_with(&tx, id, |_| Ok(())))?;
             Ok(Some(RetainedPartial { inherited: owner != root, bytes: partial.bytes }))
         }).collect()
     }
@@ -309,9 +344,10 @@ impl SourceStore {
         let owner = input.selection().root;
         let Some((read, source)) = self.begin_source_read(owner)? else { return Ok(None); };
         let mut keys = std::collections::BTreeSet::new();
+        let mut owners = PartialOwners::default();
         for (proof, _, _) in &artifacts {
             if !keys.insert(proof.key) { return Err("duplicate Check partial support key".into()); }
-            proof.verify_owner(&read, owner)?;
+            owners.verify(owner, proof.kind, &proof.children, |id| read_verified_node_with(&read, id, |_| Ok(())))?;
         }
         drop(read);
         let mut tx = self.tree.begin()?;

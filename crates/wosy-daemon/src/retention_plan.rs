@@ -1066,9 +1066,16 @@ impl SourceStore {
         // Partial attachments are roots only under their published owner.
         // The support children were visited by the owning source closure;
         // this reachability pass accounts for their separately indexed state.
+        let mut owners = super::semantic_snapshot::PartialOwners::default();
         rows(&tx, super::semantic_snapshot::CHECK_PARTIAL_BY_OWNER, |catalog, value| {
-            let (source, id, node) = super::semantic_snapshot::inspect_partial_attachment(&tx, true, catalog, value)?;
+            let (source, support, id) = super::semantic_snapshot::verify_partial_index(&tx, true, catalog, value)?;
             if !published.contains(&source) { return Err("Check partial outlived its source index".into()); }
+            if !marks.nodes.contains_key(&id) && marks.nodes.len() >= limit {
+                return Err("source retention plan exceeded node budget".into());
+            }
+            let node = reader.verified(id)?;
+            super::semantic_snapshot::verify_partial_attachment(&node, source, support, &mut owners,
+                |id| reader.verified(id))?;
             let classes = if candidates.contains(&source) { CANDIDATE } else { PROTECTED };
             if let Some(existing) = marks.nodes.get_mut(&id) {
                 existing.classes |= classes;
@@ -1082,7 +1089,7 @@ impl SourceStore {
             Ok(())
         })?;
         rows(&tx, super::semantic_snapshot::CHECK_PARTIAL_BY_SUPPORT, |catalog, value| {
-            let _ = super::semantic_snapshot::inspect_partial_attachment(&tx, false, catalog, value)?;
+            let _ = super::semantic_snapshot::verify_partial_index(&tx, false, catalog, value)?;
             Ok(())
         })?;
 
