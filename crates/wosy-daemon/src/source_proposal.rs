@@ -735,11 +735,11 @@ fn prepared_identity(
 
 pub(super) enum AdmissionLease {
     Open(Duration),
-    CheckUntil(std::time::Instant),
     Connection(Arc<SourceLease>),
 }
 
 enum PublicationLease {
+    CheckUntil(std::time::Instant),
     Open(Duration),
     Process,
     Prepared { lease: Arc<SourceLease>, read: SourceRead, grammar: VerifiedFileGrammar },
