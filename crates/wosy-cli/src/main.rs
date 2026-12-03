@@ -1359,7 +1359,7 @@ mod tests {
 
 #[cfg(target_os="linux")]
 fn standalone_check(main_flow_only:bool, dependencies:bool) -> Result<u8,Box<dyn std::error::Error+Send+Sync>> {
-    use std::{sync::Arc,num::NonZeroUsize,time::Duration};
+    use std::{sync::Arc,num::NonZeroUsize};
     use wosy_cli::{embedded_check::run_retained_native_check,local_build_daemon::SourceStoreCustody,source_recovery::ClientSourceLimits};
     let runtime=tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     runtime.block_on(async {
@@ -1372,16 +1372,45 @@ fn standalone_check(main_flow_only:bool, dependencies:bool) -> Result<u8,Box<dyn
         std::io::copy(&mut fs::File::open("/proc/self/exe")?,&mut image)?;
         let compiler=wosy_compiler::StraightLineCheck::new(*image.finalize().as_bytes()).including_package(!main_flow_only);
         let checker=worker.attach_native_main_flow(if dependencies {compiler.including_dependencies()} else {compiler});
-        // An interactive Check has no time budget. Transport still takes an
-        // Instant, so select the latest representable whole-second instant.
-        let now=std::time::Instant::now();
-        let (mut lo,mut hi)=(0u64,u64::MAX);
-        while lo<hi { let mid=lo+(hi-lo)/2+1; if now.checked_add(Duration::from_secs(mid)).is_some(){lo=mid}else{hi=mid-1} }
-        let deadline=tokio::time::Instant::from_std(now+Duration::from_secs(lo));
+        let deadline=interactive_check_transport_horizon(std::time::Instant::now());
         let result=run_retained_native_check(env::args_os(),&root,&checker,ClientSourceLimits{nodes:usize::MAX,encoded_bytes:usize::MAX},deadline,&mut std::io::stdout(),&mut std::io::stderr()).await.map(|(status,_)|status);
         drop(checker);drop(worker);
         Arc::into_inner(store).ok_or("Check store is still referenced")?.close().await?;
         drop(custody);
         result
     })
+}
+
+
+// An interactive Check has no analysis deadline. The shared transport takes
+// an Instant; select its representational horizon, not a resource budget.
+// Its timer registration rounds upward to milliseconds, so that rounded
+// instant must also be representable.
+#[cfg(target_os="linux")]
+fn interactive_check_transport_horizon(now:std::time::Instant)->tokio::time::Instant {
+    use std::time::Duration;
+    let mut lower=0u64;
+    let mut upper=u64::MAX;
+    while lower<upper {
+        let candidate=lower+(upper-lower)/2+1;
+        let rounded=Duration::new(candidate,1_000_000);
+        if now.checked_add(rounded).is_some() {lower=candidate;} else {upper=candidate-1;}
+    }
+    tokio::time::Instant::from_std(now+Duration::from_secs(lower))
+}
+
+#[cfg(all(test,target_os="linux"))]
+#[test]
+fn interactive_check_transport_horizon_can_register_a_timer() {
+    let runtime=tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    runtime.block_on(async {
+        let deadline=interactive_check_transport_horizon(std::time::Instant::now());
+        assert!(deadline.into_std().checked_add(std::time::Duration::from_millis(1)).is_some());
+        let selected=tokio::select! {
+            biased;
+            _=tokio::time::sleep_until(deadline)=>false,
+            _=std::future::ready(())=>true,
+        };
+        assert!(selected);
+    });
 }
