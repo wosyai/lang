@@ -1786,3 +1786,55 @@ fn standalone_check_reuses_nested_boolean_constraints_across_order_equivalent_nu
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn standalone_check_recovers_pending_edit_and_replays_current_acknowledgement_under_custody() {
+    use wosy_cli::local_build_daemon::SourceStoreCustody;
+
+    let project=project();
+    let source_path=project.0.join("main.w");
+    let check=|profile:&str| std::process::Command::new(env!("CARGO_BIN_EXE_wosy")).current_dir(&project.0)
+        .args(["check","--main-flow-only","--all-errors","--profile",profile]).output().unwrap();
+    let assert_out=|profile:&str,code:i32,message:&[u8]| {
+        let output=check(profile);
+        assert_eq!(output.status.code(),Some(code),"{}",String::from_utf8_lossy(&output.stderr));
+        assert_eq!(output.stdout,message);
+        assert!(output.stderr.is_empty());
+    };
+    let mut owner=client(&project.0);
+    assert_out("dev",19,b"first");
+    let first=owner.selection("app").unwrap();
+    assert!(first.selected.is_some() && first.pending.is_none());
+
+    // Simulate interruption after observing B, then author C before the
+    // ordinary command resumes. B is never allowed to publish its effects.
+    fs::write(&source_path,INPUT.replace("\"first\"","\"stale\"").replace("19;", "22;")).unwrap();
+    let interrupted=owner.stage("app").unwrap();
+    assert!(interrupted.pending.is_some());
+    fs::write(&source_path,INPUT.replace("\"first\"","\"current\"").replace("19;", "31;")).unwrap();
+    let custody=SourceStoreCustody::try_acquire(&project.0).unwrap().unwrap();
+    let rejected=check("dev");
+    assert!(!rejected.status.success());
+    assert!(rejected.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("project source store is busy"));
+    assert_eq!(owner.selection("app").unwrap().pending,interrupted.pending);
+    drop(custody);
+
+    assert_out("dev",31,b"current");
+    let current=owner.selection("app").unwrap();
+    assert!(current.pending.is_none());
+    assert_ne!(current.selected,first.selected);
+    assert_ne!(current.selected,Some(interrupted.root));
+
+    // Lose the daemon data, not the local acknowledged source. The real
+    // command must replay C from its owner and never revive A or B.
+    let custody=SourceStoreCustody::try_acquire(&project.0).unwrap().unwrap();
+    fs::rename(custody.store_path(),project.0.join(".wosy/detached-test-daemon")).unwrap();
+    drop(custody);
+    assert_out("wasm",31,b"current");
+    assert_eq!(owner.selection("app").unwrap(),current);
+    assert_out("dev",31,b"current");
+    assert_eq!(owner.selection("app").unwrap(),current);
+    assert!(!project.0.join(".wosy/artifacts").exists());
+}
