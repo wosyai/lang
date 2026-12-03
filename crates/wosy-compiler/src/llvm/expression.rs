@@ -749,6 +749,7 @@ fn initializer_core_name(operation: CoreOperationId) -> &'static str {
         Free => "free",
         Invalidate => "invalidate",
         Rebind => "rebind",
+        ArrayLen => "array_len",
         SystemPanic => "system_panic",
         ThisArtifactId => "this_artifact_id",
         DeclareArtifact => "declare_artifact",

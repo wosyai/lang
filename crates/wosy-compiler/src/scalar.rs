@@ -439,6 +439,7 @@ pub enum CoreOperationId {
     Offset,
     Load,
     PointerCast,
+    ArrayLen,
 }
 
 impl CoreOperationId {
@@ -463,6 +464,7 @@ impl CoreOperationId {
             "offset" => Self::Offset,
             "load" => Self::Load,
             "pointer_cast" => Self::PointerCast,
+            "array_len" => Self::ArrayLen,
             _ => return None,
         })
     }

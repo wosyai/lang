@@ -1575,6 +1575,23 @@ fn type_core_memory_in_module(
         ));
     }
     let (parameters, result) = match operation {
+        "array_len" => {
+            let [array] = arguments else {
+                diagnostics.push(module_diagnostic(module, "B0004", "core.array_len requires one array reference", span));
+                return ScalarType::Error;
+            };
+            let actual = expression_type_in_module(array, scope, visible_names, folded_names, module, modules,
+                diagnostics, unsafe_context, overloads, inference);
+            if is_error_type(&actual) { return ScalarType::Error; }
+            if !matches!(&actual, ScalarType::CheckedReference { inner, .. }
+                if matches!(inner.as_ref(), ScalarType::Array { .. } | ScalarType::RuntimeArray { .. }))
+            {
+                diagnostics.push(module_diagnostic(module, "B0003", "core.array_len requires a checked reference to an array",
+                    expression_span(array)));
+                return ScalarType::Error;
+            }
+            (vec![actual], ScalarType::U64)
+        }
         "alloc" => {
             if arguments.len() != 2 {
                 diagnostics.push(module_diagnostic(
@@ -1787,6 +1804,23 @@ fn type_core_memory(
         ));
     }
     let (parameters, result) = match operation {
+        "array_len" => {
+            let [array] = arguments else {
+                diagnostics.push(diagnostic(program, "B0004", "core.array_len requires one array reference", span));
+                return ScalarType::Error;
+            };
+            let actual = expression_type(array, scope, visible_names, folded_names, program,
+                diagnostics, unsafe_context, overloads, inference);
+            if is_error_type(&actual) { return ScalarType::Error; }
+            if !matches!(&actual, ScalarType::CheckedReference { inner, .. }
+                if matches!(inner.as_ref(), ScalarType::Array { .. } | ScalarType::RuntimeArray { .. }))
+            {
+                diagnostics.push(diagnostic(program, "B0003", "core.array_len requires a checked reference to an array",
+                    expression_span(array)));
+                return ScalarType::Error;
+            }
+            (vec![actual], ScalarType::U64)
+        }
         "alloc" => {
             if arguments.len() != 2 {
                 diagnostics.push(diagnostic(
@@ -4080,7 +4114,7 @@ fn check_expression_type_in_module(
             if receiver.as_deref() == Some("core")
                 && matches!(
                     name.as_str(),
-                    "alloc" | "free" | "invalidate" | "rebind" | "system_panic"
+                    "alloc" | "free" | "invalidate" | "rebind" | "system_panic" | "array_len"
                 )
             {
                 return type_core_memory_in_module(
@@ -8749,7 +8783,7 @@ fn check_expression_type(
             if receiver.as_deref() == Some("core")
                 && matches!(
                     name.as_str(),
-                    "alloc" | "free" | "invalidate" | "rebind" | "system_panic"
+                    "alloc" | "free" | "invalidate" | "rebind" | "system_panic" | "array_len"
                 )
             {
                 return type_core_memory(

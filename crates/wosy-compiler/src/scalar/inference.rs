@@ -89,6 +89,7 @@ impl ScalarAssignmentTyping {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CheckedAccessKind {
     FixedIndex { extent: u64 },
+    RuntimeIndex,
     NonNull,
 }
 
@@ -556,6 +557,8 @@ impl<'a> ScalarInferenceBuilder<'a> {
                     {
                         Some(CheckedAccessKind::FixedIndex { extent: *length })
                     }
+                    Some(ScalarType::RuntimeArray { .. }) if !self.index_root_is_raw(base) =>
+                        Some(CheckedAccessKind::RuntimeIndex),
                     _ => None,
                 },
                 ScalarPlace::Dereference { pointer, .. } => self.occurrences.expressions

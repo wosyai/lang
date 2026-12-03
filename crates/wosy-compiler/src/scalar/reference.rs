@@ -7003,6 +7003,7 @@ struct ContextualCallPlace {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CheckedAccessOperands {
     FixedIndex { base: OccurrenceOrdinal, index: OccurrenceOrdinal, extent: u64 },
+    RuntimeIndex { base: OccurrenceOrdinal, index: OccurrenceOrdinal },
     NonNull { pointer: OccurrenceOrdinal },
 }
 
@@ -7045,6 +7046,14 @@ impl FunctionCallSites {
                     return None;
                 }
                 Some(CheckedAccessOperands::FixedIndex { base, index, extent })
+            }
+            CheckedAccessKind::RuntimeIndex => {
+                let OccurrenceNode::Place(base) = get(OccurrenceEdge::PlaceBase)? else { return None; };
+                let OccurrenceNode::Expression(index) = get(OccurrenceEdge::PlaceIndex)? else { return None; };
+                if !matches!(checked.places.get(&base)?, ScalarType::RuntimeArray { .. })
+                    || checked.expressions.get(&index)? != &ScalarType::U64
+                { return None; }
+                Some(CheckedAccessOperands::RuntimeIndex { base, index })
             }
             CheckedAccessKind::NonNull => {
                 let OccurrenceNode::Expression(pointer) = get(OccurrenceEdge::DereferencePointer)? else { return None; };
