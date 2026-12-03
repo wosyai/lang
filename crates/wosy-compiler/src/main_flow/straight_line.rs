@@ -61,8 +61,12 @@ impl NativeMainFlowChecker for StraightLineCheck {
             let initialized=source.initialization_order.iter().filter(|key|index.get(key)
                 .is_some_and(|index|members.binary_search(index).is_ok())).cloned().collect();
             let prepared=members.iter().map(|member|graph[*member]).collect::<Vec<_>>();
-            let roots=roots.iter().map(|root|members.binary_search(root).expect("admitted root selected")).collect::<Vec<_>>();
-            match self.check_package(&prepared,&roots,initialized,source.layout())? {
+            let initializers=if scope==0 {vec![0]} else {
+                source.dependency_entries.iter().copied().filter(|entry|roots.contains(entry)).collect()
+            };
+            let initializers=initializers.iter().map(|root|members.binary_search(root).expect("admitted root selected")).collect::<Vec<_>>();
+            let package=members.binary_search(&roots[0]).expect("admitted root owner selected");
+            match self.check_package(&prepared,package,&initializers,initialized,source.layout())? {
                 NativeCheckProgress::Complete(report)=>output.extend(report.0),
                 other=>return Ok(other),
             }
@@ -80,9 +84,9 @@ impl NativeMainFlowChecker for StraightLineCheck {
 impl StraightLineCheck {
     fn check_package(
         &self, authored:&[(&wosy_syntax::FreshParseResult,&Vec<crate::ScalarNamespaceBinding>)],
-        roots:&[usize], initialization_order:Vec<SourceIdentity>, layout:ScalarTargetLayout,
+        package:usize, initializers:&[usize], initialization_order:Vec<SourceIdentity>, layout:ScalarTargetLayout,
     )->Result<NativeCheckProgress<Vec<(SourceSpan,u64)>>,Fault>{
-        let cst = authored[roots[0]].0.result().canonical_cst();
+        let cst = authored[package].0.result().canonical_cst();
         let root = cst.root.children().find(|n| n.kind()==SyntaxKind::Root).ok_or("missing source root")?;
         let mut count = 0;
         for node in root.children() {
@@ -119,7 +123,7 @@ impl StraightLineCheck {
         let owner = |module:usize,range:ByteSpan| SourceSpan::new(modules[module].source.clone(),range);
         let facts:Vec<_>=(0..modules.len()).map(|module|checked.initializer_facts(module))
             .collect::<Result<_,_>>().map_err(|e|format!("Check initialization facts: {e:?}"))?;
-        let order=initializer_items(modules,roots)?;
+        let order=initializer_items(modules,initializers)?;
         let mut closed_functions = BTreeMap::new();
         let mut package_roots=Vec::new();
         let reached=std::cell::RefCell::new(std::collections::BTreeSet::new());

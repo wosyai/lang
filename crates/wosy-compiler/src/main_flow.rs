@@ -23,6 +23,7 @@ pub struct NativeMainFlowSource {
     initialization_order: Vec<SourceIdentity>,
     dependency_roots: Option<Vec<usize>>,
     primary_roots: Option<Vec<usize>>,
+    dependency_entries: Vec<usize>,
     layout: ScalarTargetLayout,
     profile: String,
     categories: Box<[String]>,
@@ -38,7 +39,7 @@ impl NativeMainFlowSource {
             return None;
         }
         let parsed = wosy_syntax::verify_main_flow_source(owner, authored, categories, shape)?;
-        Some(Self { parsed, graph:vec![],entry_bindings:vec![],initialization_order:vec![owner.clone()],dependency_roots:None,primary_roots:None, profile: profile.to_owned(), layout, categories: categories.into(), shape })
+        Some(Self { parsed, graph:vec![],entry_bindings:vec![],initialization_order:vec![owner.clone()],dependency_roots:None,primary_roots:None,dependency_entries:vec![], profile: profile.to_owned(), layout, categories: categories.into(), shape })
     }
 
     /// Receive only authenticated authored graph primitives; reconstruct all
@@ -48,12 +49,12 @@ impl NativeMainFlowSource {
         authored:Vec<NativeMainFlowModule<'_>>, categories:&[String], shape:[u8;32],
         profile:&str,layout:ScalarTargetLayout,
     )->Option<Self> {
-        Self::verify_graph_with_dependencies(authored, categories, shape, profile, layout, None, None)
+        Self::verify_graph_with_dependencies(authored, categories, shape, profile, layout, None, None, &[])
     }
 
     pub fn verify_graph_with_dependencies(
         authored:Vec<NativeMainFlowModule<'_>>, categories:&[String], shape:[u8;32],
-        profile:&str,layout:ScalarTargetLayout,primary_roots:Option<&[usize]>,dependency_roots:Option<&[usize]>,
+        profile:&str,layout:ScalarTargetLayout,primary_roots:Option<&[usize]>,dependency_roots:Option<&[usize]>,dependency_entries:&[usize],
     )->Option<Self> {
         if authored.is_empty() || profile.is_empty() || !matches!(layout,ScalarTargetLayout::NATIVE64|ScalarTargetLayout::WASM32) {return None;}
         let mut observed=std::collections::HashSet::new();
@@ -95,6 +96,11 @@ impl NativeMainFlowSource {
         for root in dependency_roots.into_iter().flatten() {
             if !seen_roots.insert(*root) || authored.get(*root)?.source.package==authored[0].source.package {return None;}
         }
+        let mut entries_by_package=std::collections::BTreeSet::new();
+        for &entry in dependency_entries {
+            if !dependency_roots.is_some_and(|roots|roots.contains(&entry)) ||
+                !entries_by_package.insert(&authored.get(entry)?.source.package) {return None;}
+        }
         let mut initialization_order=Vec::new();
         let mut states=vec![0u8;authored.len()];
         let mut agenda=primary_roots.into_iter().flatten().chain(dependency_roots.into_iter().flatten()).rev().map(|index|(*index,false)).collect::<Vec<_>>();
@@ -113,7 +119,7 @@ impl NativeMainFlowSource {
         if states.iter().any(|state|*state!=2){return None;}
         let mut modules=modules.into_iter();
         let (parsed,entry_bindings)=modules.next()?;
-        Some(Self{parsed,entry_bindings,initialization_order,dependency_roots:dependency_roots.map(<[usize]>::to_vec),primary_roots:primary_roots.map(<[usize]>::to_vec),graph:modules.collect(),layout,profile:profile.into(),categories:categories.into(),shape})
+        Some(Self{parsed,entry_bindings,initialization_order,dependency_roots:dependency_roots.map(<[usize]>::to_vec),primary_roots:primary_roots.map(<[usize]>::to_vec),dependency_entries:dependency_entries.to_vec(),graph:modules.collect(),layout,profile:profile.into(),categories:categories.into(),shape})
     }
 
     /// Exact configuration used to verify this authored input.

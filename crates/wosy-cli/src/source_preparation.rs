@@ -544,6 +544,7 @@ fn prepare_from_observation(
     }).collect();
     let config = SourceConfig {
         entry: FileKey::from(&graph.nodes[0].source), namespaces, target, inputs, parser, profiles, artifact_variants,
+        dependency_check_entries: roster.dependency_entries.iter().map(|(name,source)|(name.clone(),FileKey::from(source))).collect(),
         dependency_check_roots: roster.dependencies.map(|roots| roots.iter().map(FileKey::from).collect()),
         package_check_roots: roster.primary.map(|roots| roots.iter().map(FileKey::from).collect()),
     };

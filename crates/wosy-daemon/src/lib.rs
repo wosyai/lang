@@ -605,6 +605,10 @@ fn validate_snapshot(tx: &mut Transaction, root: NodeId, report: &mut PublishRep
 /// live inventory equality is checked by the owning CLI during observation.
 fn validated_check_roots(config: &SourceConfig, primary: bool) -> Result<&[FileKey]> {
     let roster = if primary {&config.package_check_roots} else {&config.dependency_check_roots};
+    if !primary && config.dependency_check_entries.iter().any(|(name,entry)|
+        name != &entry.package || roster.as_ref().is_none_or(|roots|roots.binary_search(entry).is_err())) {
+        return Err("dependency Check entry is not bound by its source roster".into());
+    }
     let Some(roots) = roster else { return Ok(&[]) };
     if roots.windows(2).any(|pair| pair[0] >= pair[1]) {
         return Err("Check roots must be strictly sorted".into());
@@ -617,7 +621,8 @@ fn validated_check_roots(config: &SourceConfig, primary: bool) -> Result<&[FileK
         let namespace = config.namespaces.get(&root.package).ok_or("unknown Check root namespace")?;
         let base = namespace.source_root.as_ref().map(|path|path.as_path())
             .unwrap_or(std::path::Path::new("."));
-        let relative = if base == std::path::Path::new(".") {root.path.as_path()}
+        let relative = if base == std::path::Path::new(".") ||
+            (!primary && config.dependency_check_entries.get(&root.package)==Some(root)) {root.path.as_path()}
         else {root.path.as_path().strip_prefix(base).map_err(|_| "Check root is outside its package source root")?};
         if relative.extension().is_none_or(|extension| extension != "w") {
             return Err("Check root is not authored Wosy source".into());

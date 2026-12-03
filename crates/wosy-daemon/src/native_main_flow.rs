@@ -69,7 +69,7 @@ impl<C: NativeMainFlowChecker> EmbeddedMainFlowChecker for NativeMainFlowBinding
                     span:wosy_syntax::ByteSpan::new(edge.import().span.start,edge.import().span.end),
                 }).collect(),
             }).collect();
-            NativeMainFlowSource::verify_graph_with_dependencies(authored,input.categories(),input.shape().0,input.profile(),layout,input.primary_roots(),input.dependency_roots())
+            NativeMainFlowSource::verify_graph_with_dependencies(authored,input.categories(),input.shape().0,input.profile(),layout,input.primary_roots(),input.dependency_roots(),input.dependency_entries())
         } else {
             NativeMainFlowSource::verify(input.source(),input.text(),input.categories(),input.shape().0,input.profile(),layout)
         };

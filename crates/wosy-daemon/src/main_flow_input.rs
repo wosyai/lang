@@ -33,6 +33,7 @@ pub struct MainFlowSourceInput {
     graph_parses: usize,
     dependency_roots: Option<Box<[usize]>>,
     primary_roots: Option<Box<[usize]>>,
+    dependency_entries: Box<[usize]>,
 }
 
 enum AuthoredInput {
@@ -96,6 +97,7 @@ impl MainFlowSourceInput {
     pub fn graph_preparation_parses(&self) -> usize { self.graph_parses }
     pub fn primary_roots(&self) -> Option<&[usize]> { self.primary_roots.as_deref() }
     pub fn dependency_roots(&self) -> Option<&[usize]> { self.dependency_roots.as_deref() }
+    pub fn dependency_entries(&self)->&[usize] {&self.dependency_entries}
     pub fn categories(&self) -> &[String] { &self.categories }
     /// Grammar stamp for the root-only contract. For local graphs this
     /// returns the authenticated aggregate root, not an entry grammar stamp.
@@ -232,6 +234,10 @@ impl SourceStore {
                 authored: AuthoredInput::LocalGraph(modules.into_boxed_slice()),
                 authored_policy: Some(policy), graph_parses,
                 primary_roots: config.package_check_roots.as_ref().map(|_| primary.iter().map(|root| ordinals[root]).collect()),
+                dependency_entries: config.dependency_check_entries.values().map(|key|
+                    view.modules.get(key).and_then(|id|ordinals.get(id)).copied()
+                        .ok_or("missing authenticated dependency target entry"))
+                    .collect::<std::result::Result<Box<[_]>,_>>()?,
                 dependency_roots: config.dependency_check_roots.as_ref().map(|_| roots.iter()
                     .map(|root| ordinals[root]).collect()),
             })));
@@ -256,7 +262,7 @@ impl SourceStore {
             selection: selected.clone(), profile: profile.to_owned(), layout,
             categories: config.parser.categories, identity: NodeId(*identity.finalize().as_bytes()),
             authored: AuthoredInput::Root { source: authored.cst.source, text: fresh.into_result().text, shape },
-            authored_policy: None, graph_parses: 0, dependency_roots: None, primary_roots: None,
+            authored_policy: None, graph_parses: 0, dependency_roots: None, primary_roots: None, dependency_entries: Box::new([]),
         })))
     }
 }

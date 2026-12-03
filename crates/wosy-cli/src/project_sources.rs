@@ -180,6 +180,7 @@ pub(crate) fn load_with_reader<E: From<String>, S>(
 pub(crate) struct CheckRootRoster {
     pub primary: Option<Vec<SourceIdentity>>,
     pub dependencies: Option<Vec<SourceIdentity>>,
+    pub dependency_entries: std::collections::BTreeMap<String,SourceIdentity>,
 }
 
 /// Select extra authored roots from the resolved package set without
@@ -215,12 +216,25 @@ pub(crate) fn load_with_dependency_roots<E: From<String>, S>(
         for source in &roots { enqueue(source, None); }
         Some(roots)
     } else { None };
+    let dependency_entries=if scope.dependencies() {configuration.dependency_check_entries()?}
+        else {std::collections::BTreeMap::new()};
     let dependencies = if scope.dependencies() {
         let mut roots = Vec::new();
         for (source, opened) in configuration.resolved_dependency_sources()? {
             enqueue(&source, opened);
             roots.push(source);
         }
+        for (name,source) in &dependency_entries {
+            if !roots.contains(source) {
+                let opened=if let Some((_,checkout))=configuration.git_package(name)? {
+                    Some(checkout.source(source.path.as_path())?
+                        .ok_or_else(||format!("dependency {name} target source is missing"))?)
+                } else {None};
+                enqueue(source, opened);
+                roots.push(source.clone());
+            }
+        }
+        roots.sort_unstable();
         Some(roots)
     } else { None };
     let mut nodes = Vec::new();
@@ -282,7 +296,7 @@ pub(crate) fn load_with_dependency_roots<E: From<String>, S>(
         .collect::<Result<_, _>>()?;
     let available=remaining.into_values().collect();
     load_source_graph_with_roots(&packages, entry, additional, available)
-        .map(|graph| (graph, CheckRootRoster {primary, dependencies})).map_err(Error::Graph)
+        .map(|graph| (graph, CheckRootRoster {primary, dependencies, dependency_entries})).map_err(Error::Graph)
 }
 
 

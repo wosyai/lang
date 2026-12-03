@@ -478,6 +478,8 @@ pub struct SourceConfig {
     /// incumbent source envelope. A selected empty roster is not absence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dependency_check_roots: Option<Vec<FileKey>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub dependency_check_entries: BTreeMap<String, FileKey>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package_check_roots: Option<Vec<FileKey>>,
     pub inputs: NodeId,
@@ -523,6 +525,7 @@ mod source_envelope_tests {
             })]),
             target: "app".into(),
             dependency_check_roots: None,
+            dependency_check_entries: BTreeMap::new(),
             package_check_roots: None,
             inputs: NodeId([2; 32]),
             parser: ParserPolicy { schema: NodeId(*parser), categories: vec!["WHY".into()] },
