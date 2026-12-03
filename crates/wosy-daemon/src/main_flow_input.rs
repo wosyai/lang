@@ -117,6 +117,13 @@ impl SourceStore {
         self.prepare_main_flow_source(selected, profile, prior, false, false, false)
     }
 
+    #[doc(hidden)]
+    pub fn prepare_dependency_check_source(
+        &self, selected: &BuildSourceSelection, profile: &str,
+    ) -> Result<MainFlowInputPreparation> {
+        self.prepare_main_flow_source(selected, profile, None, true, true, true)
+    }
+
     pub(super) fn prepare_main_flow_source(
         &self, selected: &BuildSourceSelection, profile: &str, prior: Option<&Arc<MainFlowSourceInput>>,
         allow_local_graph: bool,

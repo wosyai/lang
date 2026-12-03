@@ -613,7 +613,38 @@ mod dependency_check_preparation_tests {
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::create_dir_all(dependency.join("src")).unwrap();
         std::fs::write(root.join("src/main.w"), "%%start\nbool ready = true;\n%%end").unwrap();
-        std::fs::write(root.join("wosy.toml"), "[package]\nname = \"app\"\ndefault_target = \"app\"\n[comments]\ncategories = []\n[dependencies.library]\npath = \"../library\"\n[builders]\n[runners]\n[targets.app]\nroot = \"src/main.w\"\n[targets.app.artifacts]\n[targets.app.profiles]\n").unwrap();
+        std::fs::write(root.join("wosy.toml"), r#"
+[package]
+name = "app"
+default_target = "app"
+[dependencies.library]
+path = "../library"
+[comments]
+categories = ["WHY"]
+[builders.nominal]
+command = ["fixture-must-not-build"]
+toolchain_identity = "source-only fixture"
+[runners.nominal]
+command = ["fixture-must-not-run"]
+[targets.app]
+root = "src/main.w"
+[targets.app.artifacts.main]
+artifact = "Main"
+[targets.app.artifacts.main.profiles.dev]
+backend = "llvm"
+output = "native"
+builder = "nominal"
+run_runner = "nominal"
+[targets.app.artifacts.main.profiles.wasm]
+backend = "llvm"
+output = "wasm-wasip1"
+builder = "nominal"
+run_runner = "nominal"
+[targets.app.profiles.dev]
+main_artifact = "main"
+[targets.app.profiles.wasm]
+main_artifact = "main"
+"#).unwrap();
         std::fs::write(dependency.join("wosy.toml"), "[package]\nname = \"library\"\nsource_root = \"src\"\n").unwrap();
         let dormant = dependency.join("src/dormant.w");
         std::fs::write(&dormant, "%%start\nbool ready = true;\n%%end").unwrap();
@@ -632,8 +663,19 @@ mod dependency_check_preparation_tests {
                 project: root.canonicalize().unwrap().to_str().unwrap().to_owned(),
                 target: "app".into(), root: scoped.root,
             };
-            assert!(matches!(store.prepare_common_main_flow_source(&selection, "dev", None).unwrap(),
-                wosy_daemon::MainFlowInputPreparation::Refused(wosy_daemon::MainFlowInputRefusal::OutsideCommonScope)));
+            for profile in ["dev", "wasm"] {
+                assert!(matches!(store.prepare_common_main_flow_source(&selection, profile, None).unwrap(),
+                    wosy_daemon::MainFlowInputPreparation::Refused(wosy_daemon::MainFlowInputRefusal::OutsideCommonScope)));
+                let wosy_daemon::MainFlowInputPreparation::Ready(input) =
+                    store.prepare_dependency_check_source(&selection, profile).unwrap() else {
+                        panic!("authenticated dependency root was not prepared for {profile}")
+                    };
+                let modules = input.modules().unwrap();
+                let roots = input.dependency_roots().unwrap();
+                assert_eq!(roots, &[1]);
+                assert_eq!(modules[roots[0]].source().path, "src/dormant.w");
+                assert!(modules[0].edges().is_empty());
+            }
             store.close().await.unwrap();
         });
         let reader = || LiveSourceReader::new(usize::MAX, None);
