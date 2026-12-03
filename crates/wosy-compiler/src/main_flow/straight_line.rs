@@ -28,11 +28,12 @@ impl NativeMainFlowChecker for StraightLineCheck {
     fn accepts_graph(&self)->bool {true}
     fn accepts_locked_git_graph(&self)->bool {true}
     fn accepts_dependency_roots(&self)->bool {self.dependencies}
+    fn accepts_primary_roots(&self)->bool {self.package}
     fn version(&self) -> NativeMainFlowVersion {
         NativeMainFlowVersion { image: self.image, semantics: if self.dependencies { *b"WOSY dependency Check roots v001" } else if self.package { *b"WOSY package obligation rules v1" } else { *b"WOSY literal obligation rules v1" }, evidence_schema: *b"WOSY Check scalar witness ABI v2" }
     }
     fn check(&self, source: &NativeMainFlowSource, _: Option<&NativeCheckReport<Self::Evidence>>) -> Result<NativeCheckProgress<Self::Evidence>, Fault> {
-        if source.dependency_roots.is_some()!=self.dependencies {
+        if source.dependency_roots.is_some()!=self.dependencies || source.primary_roots.is_some()!=self.package {
             return Err("Check evaluator scope does not match authenticated source".into());
         }
         let graph=std::iter::once((&source.parsed,&source.entry_bindings))
@@ -46,9 +47,10 @@ impl NativeMainFlowChecker for StraightLineCheck {
         let index=graph.iter().enumerate().map(|(index,(parse,_))|(&parse.result().source,index))
             .collect::<std::collections::HashMap<_,_>>();
         let mut output=Vec::new();
-        for roots in scopes {
+        for (scope,roots) in scopes.into_iter().enumerate() {
             let mut members=std::collections::BTreeSet::new();
             let mut pending=roots.clone();
+            if scope==0 {pending.extend(source.primary_roots.iter().flatten());}
             while let Some(proposed)=pending.pop(){
                 if !members.insert(proposed){continue;}
                 for edge in graph[proposed].1 {

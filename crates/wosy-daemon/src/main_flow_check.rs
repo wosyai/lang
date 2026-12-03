@@ -45,7 +45,7 @@ pub trait EmbeddedMainFlowChecker: Send + Sync + 'static {
     /// lifetime of the coordinator, like the embedded semantic epoch.
     fn accepts_local_graphs(&self) -> bool { false }
     fn accepts_locked_git_graphs(&self)->bool {false}
-    fn accepts_dependency_roots(&self)->bool {false}
+    fn check_scope(&self)->wosy_protocol::CheckRootScope {wosy_protocol::CheckRootScope::MainFlow}
 
     fn evaluate(
         &self, input: &MainFlowSourceInput, previous: Option<&Self::Report>,
@@ -126,7 +126,7 @@ pub struct MainFlowCheckCoordinator<C: EmbeddedMainFlowChecker> {
     epoch: MainFlowSemanticEpoch,
     local_graphs: bool,
     locked_git_graphs: bool,
-    dependency_roots: bool,
+    check_scope: wosy_protocol::CheckRootScope,
     flights: Flights<QueryIdentity>,
     registry: Mutex<Registry<C::Report>>,
 }
@@ -139,8 +139,8 @@ impl<C: EmbeddedMainFlowChecker> MainFlowCheckCoordinator<C> {
         let epoch = checker.semantic_epoch();
         let local_graphs = checker.accepts_local_graphs();
         let locked_git_graphs=checker.accepts_locked_git_graphs();
-        let dependency_roots=checker.accepts_dependency_roots();
-        Self { storage, checker, epoch, local_graphs, locked_git_graphs, dependency_roots, flights: Flights::default(),
+        let check_scope=checker.check_scope();
+        Self { storage, checker, epoch, local_graphs, locked_git_graphs, check_scope, flights: Flights::default(),
             registry: Mutex::new(Registry { retired: false, saved: HashMap::new(), retained_inputs:None }) }
     }
 
@@ -222,11 +222,11 @@ impl<C: EmbeddedMainFlowChecker> MainFlowCheckCoordinator<C> {
         let slot = self.storage.try_slot()?;
         let local_graphs = self.local_graphs;
         let locked_git_graphs=self.locked_git_graphs;
-        let dependency_roots=self.dependency_roots;
+        let check_scope=self.check_scope;
         let (_observer, cancellation) = QueryCancellation::observe_before(Some(deadline));
         self.storage.spawn_reserved_query(slot, Some(cancellation), move |worker| async move {
             worker.phase(None, move |store| {
-                store.prepare_main_flow_source(&selection, &profile, prior.as_ref(), local_graphs, locked_git_graphs, dependency_roots)
+                store.prepare_main_flow_source(&selection, &profile, prior.as_ref(), local_graphs, locked_git_graphs, check_scope)
             }).await
         }).await?
     }
@@ -300,11 +300,11 @@ impl<C: EmbeddedMainFlowChecker> MainFlowCheckCoordinator<C> {
         let expected = Arc::clone(&selected);
         let local_graphs = self.local_graphs;
         let locked_git_graphs=self.locked_git_graphs;
-        let dependency_roots=self.dependency_roots;
+        let check_scope=self.check_scope;
         let historical = self.storage.spawn_reserved(open, move |store| -> Result<_> {
             // A cached report must pass the same current authored/profile/
             // graph admission as a cold Check, not just match a stored key.
-            match store.prepare_main_flow_source(expected.selection(), expected.profile(), Some(&expected), local_graphs, locked_git_graphs, dependency_roots)? {
+            match store.prepare_main_flow_source(expected.selection(), expected.profile(), Some(&expected), local_graphs, locked_git_graphs, check_scope)? {
                 MainFlowInputPreparation::Ready(current) if Arc::ptr_eq(&current, &expected) => {
                     Ok(Some(store.find_independent_check::<C::Report>(grant, &lookup, epoch, input)?))
                 }
@@ -468,7 +468,7 @@ impl<C: EmbeddedMainFlowChecker> MainFlowCheckCoordinator<C> {
         let basis = Arc::clone(&input);
         let local_graphs = self.local_graphs;
         let locked_git_graphs=self.locked_git_graphs;
-        let dependency_roots=self.dependency_roots;
+        let check_scope=self.check_scope;
         // Take the actual source retention guard before observing the index;
         // the previously prepared packet itself cannot establish store ownership.
         let source = worker.phase(None, move |store| {
@@ -476,7 +476,7 @@ impl<C: EmbeddedMainFlowChecker> MainFlowCheckCoordinator<C> {
                 return Ok(Err(MainFlowInputRefusal::SourceUnavailable));
             };
             drop(tx);
-            match store.prepare_main_flow_source(basis.selection(), basis.profile(), Some(&basis), local_graphs, locked_git_graphs, dependency_roots)? {
+            match store.prepare_main_flow_source(basis.selection(), basis.profile(), Some(&basis), local_graphs, locked_git_graphs, check_scope)? {
                 MainFlowInputPreparation::Ready(current) if Arc::ptr_eq(&basis, &current) => Ok(Ok(read)),
                 MainFlowInputPreparation::Ready(_) => Ok(Err(MainFlowInputRefusal::UnverifiedGrammar)),
                 MainFlowInputPreparation::Refused(reason) => Ok(Err(reason)),

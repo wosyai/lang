@@ -603,25 +603,24 @@ fn validate_snapshot(tx: &mut Transaction, root: NodeId, report: &mut PublishRep
 /// The roster is part of the source digest. Confirm its canonical form
 /// and package authority before admitting additional source closures. Exact
 /// live inventory equality is checked by the owning CLI during observation.
-fn validated_dependency_roots(config: &SourceConfig) -> Result<&[FileKey]> {
-    let Some(roots) = &config.dependency_check_roots else { return Ok(&[]) };
+fn validated_check_roots(config: &SourceConfig, primary: bool) -> Result<&[FileKey]> {
+    let roster = if primary {&config.package_check_roots} else {&config.dependency_check_roots};
+    let Some(roots) = roster else { return Ok(&[]) };
     if roots.windows(2).any(|pair| pair[0] >= pair[1]) {
-        return Err("dependency Check roots must be strictly sorted".into());
+        return Err("Check roots must be strictly sorted".into());
     }
     for root in roots {
         check_path(&root.path)?;
-        if root.package == config.entry.package {
-            return Err("dependency Check root belongs to the primary package".into());
+        if (root.package == config.entry.package) != primary || *root == config.entry {
+            return Err("Check root belongs to the wrong package roster".into());
         }
-        let namespace = config.namespaces.get(&root.package).ok_or("unknown dependency Check root namespace")?;
-        let base = namespace.source_root.as_ref().ok_or("dependency Check namespace has no source root")?;
-        let relative = if base.as_path() == std::path::Path::new(".") {
-            root.path.as_path()
-        } else {
-            root.path.as_path().strip_prefix(base.as_path()).map_err(|_| "dependency Check root is outside its package source root")?
-        };
+        let namespace = config.namespaces.get(&root.package).ok_or("unknown Check root namespace")?;
+        let base = namespace.source_root.as_ref().map(|path|path.as_path())
+            .unwrap_or(std::path::Path::new("."));
+        let relative = if base == std::path::Path::new(".") {root.path.as_path()}
+        else {root.path.as_path().strip_prefix(base).map_err(|_| "Check root is outside its package source root")?};
         if relative.extension().is_none_or(|extension| extension != "w") {
-            return Err("dependency Check root is not authored Wosy source".into());
+            return Err("Check root is not authored Wosy source".into());
         }
     }
     Ok(roots)
@@ -653,7 +652,7 @@ fn validate_snapshot_with(
     let policy = config.parser.id();
     let mut reachable = BTreeSet::new();
     let mut pending = vec![config.entry.clone()];
-    pending.extend(validated_dependency_roots(&config)?.iter().cloned());
+    pending.extend(validated_check_roots(&config, true)?.iter().chain(validated_check_roots(&config, false)?).cloned());
     while let Some(key) = pending.pop() {
         if !reachable.insert(key.clone()) {
             continue;

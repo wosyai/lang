@@ -344,7 +344,7 @@ fn prepare_startup_comptime_inputs(
 pub(crate) fn prepare_with_files(
     root: &Path, target: Option<&str>, base: Option<&Files>,
 ) -> Result<(PreparedSources, Files), String> {
-    prepare_with_scope(root, target, base, false)
+    prepare_with_scope(root, target, base, CheckRootScope::MainFlow)
 }
 
 pub(crate) fn prepare_with_scope(

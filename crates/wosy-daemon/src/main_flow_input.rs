@@ -3,7 +3,7 @@
 use super::{source_proposal::same_cst, ConfiguredSourceView, Result, SourceStore};
 use std::sync::Arc;
 use wosy_project::TargetLayout;
-use wosy_protocol::{BuildSourceSelection, Import, NodeId};
+use wosy_protocol::{BuildSourceSelection, CheckRootScope, Import, NodeId};
 use wosy_syntax::SourceIdentity;
 
 #[derive(Debug, Eq, PartialEq)]
@@ -32,6 +32,7 @@ pub struct MainFlowSourceInput {
     authored_policy: Option<(NodeId, NodeId)>,
     graph_parses: usize,
     dependency_roots: Option<Box<[usize]>>,
+    primary_roots: Option<Box<[usize]>>,
 }
 
 enum AuthoredInput {
@@ -93,6 +94,7 @@ impl MainFlowSourceInput {
     /// packet. Reusing the whole packet preserves this receipt, not the work.
     #[doc(hidden)]
     pub fn graph_preparation_parses(&self) -> usize { self.graph_parses }
+    pub fn primary_roots(&self) -> Option<&[usize]> { self.primary_roots.as_deref() }
     pub fn dependency_roots(&self) -> Option<&[usize]> { self.dependency_roots.as_deref() }
     pub fn categories(&self) -> &[String] { &self.categories }
     /// Grammar stamp for the root-only contract. For local graphs this
@@ -114,21 +116,21 @@ impl SourceStore {
     pub fn prepare_common_main_flow_source(
         &self, selected: &BuildSourceSelection, profile: &str, prior: Option<&Arc<MainFlowSourceInput>>,
     ) -> Result<MainFlowInputPreparation> {
-        self.prepare_main_flow_source(selected, profile, prior, false, false, false)
+        self.prepare_main_flow_source(selected, profile, prior, false, false, CheckRootScope::MainFlow)
     }
 
     #[doc(hidden)]
     pub fn prepare_dependency_check_source(
         &self, selected: &BuildSourceSelection, profile: &str,
     ) -> Result<MainFlowInputPreparation> {
-        self.prepare_main_flow_source(selected, profile, None, true, true, true)
+        self.prepare_main_flow_source(selected, profile, None, true, true, CheckRootScope::Dependencies)
     }
 
     pub(super) fn prepare_main_flow_source(
         &self, selected: &BuildSourceSelection, profile: &str, prior: Option<&Arc<MainFlowSourceInput>>,
         allow_local_graph: bool,
         allow_locked_git_graph:bool,
-        allow_dependency_roots:bool,
+        scope:CheckRootScope,
     ) -> Result<MainFlowInputPreparation> {
         use MainFlowInputPreparation::{Ready, Refused};
         use MainFlowInputRefusal::*;
@@ -140,11 +142,12 @@ impl SourceStore {
         }
         if config.parser.schema.0 != *wosy_syntax::base_cst_schema() { return Ok(Refused(UnverifiedGrammar)); }
         let Some(artifact) = config.profiles.get(profile) else { return Ok(Refused(ProfileNotSelected)); };
-        if config.dependency_check_roots.is_some() != allow_dependency_roots {
+        if !config.matches_check_scope(scope) {
             return Ok(Refused(OutsideCommonScope));
         }
-        let roster = super::validated_dependency_roots(&config)?;
-        let graph = config.dependency_check_roots.is_some() || view.files.len() != 1 || !view.module_edges.get(&config.entry).is_some_and(Vec::is_empty);
+        let primary = super::validated_check_roots(&config, true)?;
+        let dependencies = super::validated_check_roots(&config, false)?;
+        let graph = scope.primary() || view.files.len() != 1 || !view.module_edges.get(&config.entry).is_some_and(Vec::is_empty);
         if artifact.exports.is_some() || (graph && (!allow_local_graph || (!allow_locked_git_graph && config.namespaces.values().any(|n| n.git.is_some())))) {
             return Ok(Refused(OutsideCommonScope));
         }
@@ -155,9 +158,11 @@ impl SourceStore {
         if graph {
             use std::collections::BTreeMap;
             let by_node = view.modules.iter().map(|(key, id)| (*id, key)).collect::<BTreeMap<_,_>>();
-            let roots = roster.iter().map(|key| view.modules.get(key).copied()
-                .ok_or("missing dependency Check root module")).collect::<std::result::Result<Vec<_>, _>>()?;
-            let mut pending = roots.iter().rev().copied().collect::<Vec<_>>();
+            let resolve = |roster:&[wosy_protocol::FileKey]| roster.iter().map(|key| view.modules.get(key).copied()
+                .ok_or("missing dependency Check root module")).collect::<std::result::Result<Vec<_>, _>>();
+            let primary = resolve(primary)?;
+            let roots = resolve(dependencies)?;
+            let mut pending = primary.iter().chain(&roots).rev().copied().collect::<Vec<_>>();
             pending.push(*view.modules.get(&config.entry).ok_or("missing entry module")?);
             let mut ordinals = BTreeMap::new();
             let mut ordered = Vec::new();
@@ -226,6 +231,7 @@ impl SourceStore {
                 categories: config.parser.categories, identity: NodeId(*identity.finalize().as_bytes()),
                 authored: AuthoredInput::LocalGraph(modules.into_boxed_slice()),
                 authored_policy: Some(policy), graph_parses,
+                primary_roots: config.package_check_roots.as_ref().map(|_| primary.iter().map(|root| ordinals[root]).collect()),
                 dependency_roots: config.dependency_check_roots.as_ref().map(|_| roots.iter()
                     .map(|root| ordinals[root]).collect()),
             })));
@@ -250,7 +256,7 @@ impl SourceStore {
             selection: selected.clone(), profile: profile.to_owned(), layout,
             categories: config.parser.categories, identity: NodeId(*identity.finalize().as_bytes()),
             authored: AuthoredInput::Root { source: authored.cst.source, text: fresh.into_result().text, shape },
-            authored_policy: None, graph_parses: 0, dependency_roots: None,
+            authored_policy: None, graph_parses: 0, dependency_roots: None, primary_roots: None,
         })))
     }
 }
