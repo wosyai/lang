@@ -8614,7 +8614,7 @@ impl PreparedProofModule {
         }
         let mut proofs = HashMap::new();
         for catalog in catalogs {
-            if !graph_sources.contains_key(&catalog.source) {
+            if !graph_sources.contains(&catalog.source) {
                 return Err(ProjectCheck::RootSourceOutsideInitOrder);
             }
             if proofs.insert(catalog.source, ModuleProofs { definitions: catalog.definitions, first_query: 0 }).is_some() {

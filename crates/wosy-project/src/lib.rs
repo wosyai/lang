@@ -301,7 +301,7 @@ pub fn load_source_graph_with_dormant_roots(
     packages: &NamespacePackages<'_>,
     root: SourceNodeInput,
     available: Vec<SourceNodeInput>,
-    dormant_roots: &[ProjectSourceIdentity],
+    dormant_roots: &[SourceIdentity],
 ) -> Result<SourceGraph, GraphLoadError> {
     let root_key = source_key(&root.source);
     let root_span = SourceSpan {
