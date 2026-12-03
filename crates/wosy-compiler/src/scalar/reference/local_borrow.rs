@@ -1171,6 +1171,7 @@ pub(super) mod tests {
         FunctionCallSites {
             boundary: CallableBoundary { parameters: vec![], results: vec![], root_outputs: vec![], generics: vec![] },
             sites: vec![], arms: vec![], occurrences: vec![], call_occurrences: vec![],
+            callable_escape_occurrences: HashMap::new(),
             imported_shared_readers: HashMap::new(),
             local_shared_call_families: HashMap::new(),
             local_checked_result_families: Default::default(),
