@@ -360,6 +360,9 @@ struct EmitState<'ctx, 'module> {
     runtime_array_live: BTreeMap<String, PointerValue<'ctx>>,
     mutable_runtime_allocations: BTreeSet<(u32, u32)>,
     invalidations: BTreeMap<CheckedEffectSite, CheckedEffect>,
+    checked_alias_values: HashMap<BasicValueEnum<'ctx>, PointerValue<'ctx>>,
+    checked_alias_slots: HashMap<PointerValue<'ctx>, PointerValue<'ctx>>,
+    checked_alias_backings: BTreeMap<crate::scalar::ReferenceBindingId, PointerValue<'ctx>>,
     automatic_return_result_owners: BTreeMap<String, ScalarAutomaticReturnResult>,
     globals: &'module GlobalNames<'ctx, 'module>,
     all_globals: &'module BTreeMap<String, GlobalStorage<'ctx>>,
@@ -2951,6 +2954,12 @@ fn store_binding_outputs<'ctx, 'module>(
             }
         } else {
             let slot = entry_storage_alloca(context, state, ty, name)?;
+            if matches!(ty, ScalarType::CheckedReference { .. })
+                && matches!(&value, EmitValue::Basic(address) if state.checked_alias_values.contains_key(address))
+            {
+                let owner_slot = entry_alloca(state, context.ptr_type(AddressSpace::default()).into(), "checked_alias_owner")?;
+                state.checked_alias_slots.insert(slot, owner_slot);
+            }
             store_value(context, state, slot, ty, value)?;
             slot
         };
@@ -3803,6 +3812,9 @@ fn emit_function<'ctx, 'module>(
         runtime_array_live: BTreeMap::new(),
         mutable_runtime_allocations,
         invalidations: resolved_invalidations(reference_cfg, body_call_nodes.is_some())?,
+        checked_alias_values: HashMap::new(),
+        checked_alias_slots: HashMap::new(),
+        checked_alias_backings: BTreeMap::new(),
         automatic_return_result_owners: BTreeMap::new(),
         globals: &names.globals,
         all_globals: globals,
@@ -4040,6 +4052,9 @@ fn emit_main<'ctx, 'module>(
         runtime_array_live: BTreeMap::new(),
         mutable_runtime_allocations: BTreeSet::new(),
         invalidations: BTreeMap::new(),
+        checked_alias_values: HashMap::new(),
+        checked_alias_slots: HashMap::new(),
+        checked_alias_backings: BTreeMap::new(),
         automatic_return_result_owners: BTreeMap::new(),
         globals: &names.globals,
         all_globals: globals,
@@ -4220,6 +4235,9 @@ fn emit_project_function<'ctx, 'module>(
         runtime_array_live: BTreeMap::new(),
         mutable_runtime_allocations,
         invalidations: resolved_invalidations(reference_cfg, body_call_nodes.is_some())?,
+        checked_alias_values: HashMap::new(),
+        checked_alias_slots: HashMap::new(),
+        checked_alias_backings: BTreeMap::new(),
         automatic_return_result_owners: BTreeMap::new(),
         globals: &names.globals,
         all_globals: globals,
@@ -4461,6 +4479,9 @@ fn emit_project_main<'ctx, 'module>(
         runtime_array_live: BTreeMap::new(),
         mutable_runtime_allocations: BTreeSet::new(),
         invalidations: BTreeMap::new(),
+        checked_alias_values: HashMap::new(),
+        checked_alias_slots: HashMap::new(),
+        checked_alias_backings: BTreeMap::new(),
         automatic_return_result_owners: BTreeMap::new(),
         globals: &empty_globals,
         all_globals: globals,

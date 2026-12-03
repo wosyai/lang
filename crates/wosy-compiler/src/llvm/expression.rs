@@ -113,16 +113,17 @@ pub(super) fn emit_expression<'ctx, 'module>(
                 {
                     return Ok(EmitValue::Basic(slot.into()));
                 }
-                return Ok(EmitValue::Basic(
-                    state
-                        .builder
-                        .build_load(
-                            storage_type(context, &ty, state.layouts, state.target_layout)?,
-                            slot,
-                            name,
-                        )
-                        .map_err(builder_error)?,
-                ));
+                let value = state.builder.build_load(
+                    storage_type(context, &ty, state.layouts, state.target_layout)?,
+                    slot, name,
+                ).map_err(builder_error)?;
+                if let Some(&owner_slot) = state.checked_alias_slots.get(&slot) {
+                    let owner = state.builder.build_load(
+                        context.ptr_type(AddressSpace::default()), owner_slot, "checked_alias_owner_load",
+                    ).map_err(builder_error)?.into_pointer_value();
+                    state.checked_alias_values.insert(value, owner);
+                }
+                return Ok(EmitValue::Basic(value));
             }
             if let Some((global, ty)) = state.globals.get(name) {
                 if matches!(ty, ScalarType::Struct(_) | ScalarType::Array { .. }) {
@@ -319,18 +320,8 @@ pub(super) fn emit_expression<'ctx, 'module>(
             ..
         } => emit_unit_if(context, state, expression, condition, then_branch),
         ScalarExpression::Block(block) => emit_block(context, state, block),
-        ScalarExpression::RawAddress { place, .. }
-        | ScalarExpression::CheckedAddress { place, .. } => Ok(EmitValue::Basic(
-            state
-                .builder
-                .build_ptr_to_int(
-                    place_pointer(context, state, place, None)?,
-                    pointer_integer_type(context, state.target_layout),
-                    "address",
-                )
-                .map_err(builder_error)?
-                .into(),
-        )),
+        ScalarExpression::RawAddress { place, .. } | ScalarExpression::CheckedAddress { place, .. } =>
+            emit_address_with_owner(context, state, expression, place, None),
         ScalarExpression::StructLiteral { .. } => {
             return Err("struct literal requires an expected struct type".to_owned())
         }
@@ -658,14 +649,7 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
                 .collect::<Result<Vec<_>, _>>()?;
             emit_call_values(context, state, &target, values)
         }
-        ScalarExpression::Name { name, .. } => emit_expression(
-            context,
-            state,
-            &ScalarExpression::Name {
-                name: name.clone(),
-                span: wosy_syntax::ByteSpan::new(0, 0),
-            },
-        ),
+        ScalarExpression::Name { .. } => emit_expression(context, state, expression),
         ScalarExpression::Integer { value, .. } => Ok(EmitValue::Basic(
             context
                 .i32_type()
@@ -752,15 +736,10 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
         ScalarExpression::Block(block) => {
             emit_project_block(context, state, block, module, modules)
         }
-        ScalarExpression::RawAddress { place, .. } | ScalarExpression::CheckedAddress { place, .. } => {
-            let address = match super::projected_owner::capture_indexed_address(context, state, expression)? {
-                Some(address) => address,
-                None => place_pointer(context, state, place, Some(ProjectCallScope { module, modules }))?,
-            };
-            Ok(EmitValue::Basic(state.builder.build_ptr_to_int(
-                address, pointer_integer_type(context, state.target_layout), "address",
-            ).map_err(builder_error)?.into()))
-        }
+        ScalarExpression::RawAddress { place, .. } | ScalarExpression::CheckedAddress { place, .. } =>
+            emit_address_with_owner(
+                context, state, expression, place, Some(ProjectCallScope { module, modules }),
+            ),
         ScalarExpression::StructLiteral { .. } => {
             return Err("struct literal requires an expected struct type".to_owned())
         }
@@ -1315,6 +1294,61 @@ fn emit_call<'ctx, 'module>(
     emit_call_values(context, state, &target, values)
 }
 
+fn emit_address_with_owner<'ctx, 'module>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, 'module>,
+    expression: &ScalarExpression, place: &crate::ScalarPlace, project: Option<ProjectCallScope<'_>>,
+) -> Result<EmitValue<'ctx>, String> {
+    let owner = if matches!(expression, ScalarExpression::CheckedAddress { .. }) {
+        checked_address_owner_slot(state, place)?
+    } else { None };
+    let projected = if project.is_some() {
+        super::projected_owner::capture_indexed_address(context, state, expression)?
+    } else { None };
+    let address = match projected {
+        Some(address) => address,
+        None => place_pointer(context, state, place, project)?,
+    };
+    let address: BasicValueEnum = state.builder.build_ptr_to_int(
+        address, pointer_integer_type(context, state.target_layout), "address",
+    ).map_err(builder_error)?.into();
+    if let Some(owner) = owner {
+        state.checked_alias_values.insert(address, owner);
+    }
+    Ok(EmitValue::Basic(address))
+}
+
+fn checked_address_owner_slot<'ctx>(
+    state: &mut EmitState<'ctx, '_>, mut place: &crate::ScalarPlace,
+) -> Result<Option<PointerValue<'ctx>>, String> {
+    use crate::scalar::control::NamedPlaceRootIdentity;
+    loop {
+        match place {
+            crate::ScalarPlace::Name { .. } => break,
+            crate::ScalarPlace::Index { base, .. } | crate::ScalarPlace::Field { base, .. } => place = base,
+            crate::ScalarPlace::Dereference { .. } => return Ok(None),
+        }
+    }
+    let crate::ScalarPlace::Name { name, .. } = place else { unreachable!() };
+    let Some(NamedPlaceRootIdentity::Lexical(owner)) = state.body_call_nodes
+        .and_then(|nodes| nodes.named_place_root(place)) else { return Ok(None); };
+    if !state.invalidations.values().any(|(op, candidates, _)| {
+        matches!(op, CoreOperationId::Free | CoreOperationId::Invalidate)
+            && candidates.iter().any(|candidate| &candidate.place.binding == owner)
+            && candidates.iter().any(|candidate| &candidate.place.binding != owner)
+    }) { return Ok(None); }
+    let Some(&(slot, ScalarType::RuntimeArray { .. })) = state.storage.get(name) else {
+        return Err("checked address lost its prepared runtime allocation slot".into());
+    };
+    if state.runtime_array_allocations.get(name) != Some(&false)
+        || !state.runtime_array_live.contains_key(name) {
+        return Err("checked address lacks its managed allocation receipt".into());
+    }
+    if state.checked_alias_backings.insert(owner.clone(), slot).is_some_and(|prior| prior != slot) {
+        return Err("checked address owner acquired inconsistent backing storage".into());
+    }
+    Ok(Some(slot))
+}
+
 fn allocation_root_name(place: &crate::ScalarPlace) -> Result<&str, String> {
     match place {
         crate::ScalarPlace::Name { name, .. } => Ok(name),
@@ -1333,6 +1367,7 @@ fn core_effect_owners<'ctx, 'module>(
     address: inkwell::values::IntValue<'ctx>,
     candidates: &[InvalidationCandidate],
     project: Option<ProjectCallScope<'_>>,
+    carry_owner: bool,
 ) -> Result<Vec<(String, inkwell::values::IntValue<'ctx>)>, String> {
     let distinct = candidates
         .iter()
@@ -1342,7 +1377,19 @@ fn core_effect_owners<'ctx, 'module>(
     let mut owners = BTreeMap::new();
     for candidate in candidates {
         let name = allocation_root_name(&candidate.place.place)?.to_owned();
-        let selected = if multiple {
+        let selected = if multiple && carry_owner && state.body_call_nodes.is_some() {
+            let owner = *state.checked_alias_values.get(&address.into())
+                .ok_or("joined checked address lacks its runtime allocation identity")?;
+            let slot = *state.checked_alias_backings.get(&candidate.place.binding)
+                .ok_or("checked effect candidate lacks its typed backing slot")?;
+            if !matches!(state.storage.get(&name), Some((actual, ScalarType::RuntimeArray { .. })) if *actual == slot) {
+                return Err("checked effect candidate changed its typed backing slot".into());
+            }
+            let pointer_width = pointer_integer_type(context, state.target_layout);
+            let selected_slot = state.builder.build_ptr_to_int(owner, pointer_width, "selected_owner_slot").map_err(builder_error)?;
+            let expected_slot = state.builder.build_ptr_to_int(slot, pointer_width, "candidate_owner_slot").map_err(builder_error)?;
+            state.builder.build_int_compare(IntPredicate::EQ, selected_slot, expected_slot, "core_effect_target").map_err(builder_error)?
+        } else if multiple {
             let pointer = place_pointer(context, state, &candidate.place.place, project)?;
             let pointer = state
                 .builder
@@ -1530,7 +1577,7 @@ fn emit_core_invalidation<'ctx, 'module>(
         if !matches!(inputs, InvalidationInputs::Invalidate) {
             return Err("inconsistent core.invalidate inputs".to_owned());
         }
-        let owners = core_effect_owners(context, state, address, &candidates, project)?;
+        let owners = core_effect_owners(context, state, address, &candidates, project, true)?;
         let multiple = owners.len() > 1;
         for (name, selected) in owners {
             let live = *state
@@ -1587,7 +1634,7 @@ fn emit_core_invalidation<'ctx, 'module>(
             .module
             .get_function(CORE_FREE_SYMBOL)
             .ok_or_else(|| "core free runtime declaration is missing".to_owned())?;
-        let owners = core_effect_owners(context, state, address, &candidates, project)?;
+        let owners = core_effect_owners(context, state, address, &candidates, project, true)?;
         let multiple = owners.len() > 1;
         for (name, selected) in owners {
             let (slot, ty) = state
@@ -1716,7 +1763,7 @@ fn emit_core_invalidation<'ctx, 'module>(
             "rebound_address",
         )
         .map_err(builder_error)?;
-    let owners = core_effect_owners(context, state, address, &candidates, project)?;
+    let owners = core_effect_owners(context, state, address, &candidates, project, false)?;
     let multiple = owners.len() > 1;
     for (name, selected) in owners {
         let (slot, ty) = state
@@ -4044,7 +4091,16 @@ where
                 .build_phi(then_value.get_type(), "if")
                 .map_err(builder_error)?;
             phi.add_incoming(&[(&then_value, then_end), (&else_value, else_end)]);
-            Ok(EmitValue::Basic(phi.as_basic_value()))
+            let value = phi.as_basic_value();
+            if let (Some(&then_owner), Some(&else_owner)) = (
+                state.checked_alias_values.get(&then_value), state.checked_alias_values.get(&else_value),
+            ) {
+                let owner = state.builder.build_phi(context.ptr_type(AddressSpace::default()), "checked_alias_owner_phi")
+                    .map_err(builder_error)?;
+                owner.add_incoming(&[(&then_owner, then_end), (&else_owner, else_end)]);
+                state.checked_alias_values.insert(value, owner.as_basic_value().into_pointer_value());
+            }
+            Ok(EmitValue::Basic(value))
         }
         (
             EmitValue::Aggregate {

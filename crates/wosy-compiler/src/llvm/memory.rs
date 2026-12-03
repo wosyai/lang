@@ -2096,9 +2096,18 @@ pub(super) fn store_value<'ctx, 'module>(
         let source = take_basic(value)?.into_pointer_value();
         copy_fixed_aggregate(context, state, destination, source, ty)
     } else {
+        let value = take_basic(value)?;
+        if let Some(&owner_slot) = state.checked_alias_slots.get(&destination) {
+            if !matches!(ty, ScalarType::CheckedReference { .. }) {
+                return Err("checked alias slot changed its value type".into());
+            }
+            let owner = *state.checked_alias_values.get(&value)
+                .ok_or("checked alias assignment lacks paired allocation identity")?;
+            state.builder.build_store(owner_slot, owner).map_err(builder_error)?;
+        }
         state
             .builder
-            .build_store(destination, take_basic(value)?)
+            .build_store(destination, value)
             .map_err(builder_error)
             .map(|_| ())
     }
