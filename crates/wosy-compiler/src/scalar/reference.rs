@@ -2886,6 +2886,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     }
                 }
                 let id = self.point_with_origins(call, span, scope, cast_origins.clone());
+                if target == ResolvedCallTarget::Core(CoreOperationId::ArrayLen) {
+                    self.aggregate_facts.array_length_calls.insert(id, ordinal);
+                }
                 if let Some(release) = indexed_release {
                     self.proof_points.indexed_owner_releases.insert(id, release);
                 }
@@ -11483,6 +11486,7 @@ struct ReferenceTransferCfg<'a> {
     checked_block_values: &'a [(CfgPointId, CfgPointId)],
     array_length_owners: Option<&'a HashSet<ReferenceBindingId>>,
     fixed_module_extent_arguments: Option<&'a HashSet<CfgPointId>>,
+    pending_rebound_extents: Option<&'a BTreeSet<CfgPointId>>,
     pending_returned_extent: Option<CfgPointId>,
     widened_rebind_points: Option<&'a HashSet<CfgPointId>>,
     fallible_allocation_bindings: Option<&'a HashMap<ReferenceBindingId, super::control::GuardedAllocationBinding>>,
@@ -11534,6 +11538,7 @@ impl<'a> ReferenceTransferCfg<'a> {
             runtime_array_exclusive: (!cfg.runtime_array_exclusive_sites.is_empty()).then_some(&mut cfg.runtime_array_exclusive_sites),
             checked_join_values: proof.map_or(&[], |proof| &proof.checked_join_values),
             checked_block_values: proof.map_or(&[], |proof| &proof.checked_block_values),
+            pending_rebound_extents: proof.map(|proof| &proof.pending_rebound_extents),
             pending_returned_extent: proof.and_then(|proof| proof.pending_returned_extent),
             widened_rebind_points: proof.and_then(|proof| proof.widened_rebind_points.as_ref()),
             array_length_owners: proof.map(|proof| &proof.array_length_owners).filter(|owners| !owners.is_empty()),
@@ -15128,7 +15133,8 @@ fn transfer_reference_facts(
                                     && !state.invalidated.contains(&place.binding)
                                     && !state.uninitialized.contains(&place.binding)
                                     && (!state.replaced_array_extents.contains(&place.binding)
-                                        || cfg.pending_returned_extent == Some(id))
+                                        || cfg.pending_returned_extent == Some(id)
+                                        || cfg.pending_rebound_extents.is_some_and(|pending| pending.contains(&id)))
                                     && !state.moved.iter().any(|(moved, _)| moved.binding == place.binding
                                         && moved.projections.is_empty())));
                         if !live {
@@ -21593,6 +21599,7 @@ fn derive_function_specialized_copy_policies<'a>(
                     runtime_array_exclusive: None,
                     checked_join_values: &template_result.proof_points.checked_join_values,
                     checked_block_values: &template_result.proof_points.checked_block_values,
+                    pending_rebound_extents: Some(&template_result.proof_points.pending_rebound_extents),
                     pending_returned_extent: template_result.proof_points.pending_returned_extent,
                     widened_rebind_points: template_result.proof_points.widened_rebind_points.as_ref(),
                     array_length_owners: Some(&template_result.proof_points.array_length_owners).filter(|owners| !owners.is_empty()),
@@ -22366,6 +22373,12 @@ fn build_function_reference_cfg(
             &builder.proof_points, builder.structs).map(Box::new);
     }
     if has_flow {
+        let observations = builder.aggregate_facts.rebound_extent_dependencies(
+            &builder.cfg, &builder.proof_points.array_length_owners);
+        for (point, occurrence, dependencies) in observations {
+            builder.proof_points.pending_rebound_extents.insert(point);
+            aggregate.rebound_extent_dependencies.insert(occurrence, dependencies);
+        }
         builder.cfg.initial_points = builder.cfg.points.clone();
         if let Some((Some(moved), Some(call))) = builder.formal_forward_shape {
             let terminal = builder.cfg.points.last().map(|point| &point.kind);

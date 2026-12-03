@@ -116,6 +116,7 @@ pub(crate) struct CallablePointFacts {
     pub(super) checked_join_values: Vec<(super::CfgPointId, [Option<super::CfgPointId>; 2])>,
     pub(super) checked_block_values: Vec<(super::CfgPointId, super::CfgPointId)>,
     pub(super) fallible_allocation_bindings: Option<HashMap<super::ReferenceBindingId, GuardedAllocationBinding>>,
+    pub(super) pending_rebound_extents: BTreeSet<super::CfgPointId>,
     pub(super) pending_returned_extent: Option<super::CfgPointId>,
     pub(super) widened_rebind_points: Option<HashSet<super::CfgPointId>>,
     pub(super) array_length_owners: HashSet<super::ReferenceBindingId>,

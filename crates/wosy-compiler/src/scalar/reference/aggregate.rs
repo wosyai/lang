@@ -19,6 +19,7 @@ pub(super) struct AggregateFlowFacts {
     pub(super) literal_array_unit: Option<LiteralArrayUnit>,
     pub(super) literal_array_value: Option<(CfgPointId, OccurrenceOrdinal)>,
     pub(super) literal_array_index_output: Option<ReturnedArrayIndex>,
+    pub(super) array_length_calls: BTreeMap<CfgPointId, OccurrenceOrdinal>,
     pub(super) literal_array_extent_output: Option<(CfgPointId, OccurrenceOrdinal)>,
     pub(super) views: BTreeMap<CfgPointId, CfgPointId>,
     pub(super) plain_literals: BTreeSet<CfgPointId>,
@@ -1386,6 +1387,7 @@ pub(super) struct AggregateFlowResult {
     pub(super) literal_array_index_required: Option<ReturnedArrayIndex>,
     pub(super) literal_array_extent_required: Option<OccurrenceOrdinal>,
     pub(super) literal_array_extent_owner: Option<ByteSpan>,
+    pub(super) rebound_extent_dependencies: BTreeMap<OccurrenceOrdinal, BTreeSet<usize>>,
     literal_array_join: LiteralArrayJoin,
     pub(super) checked_backing_forward_candidate: Option<(OccurrenceOrdinal, CfgPointId, CfgPointId)>,
     pub(super) checked_backing_forward: Option<(OccurrenceOrdinal, CfgPointId)>,
@@ -8243,7 +8245,8 @@ fn seal_array_descriptor_identities(
     bodies: &BTreeMap<BodyKey, Body<'_>>,
     result: &mut ClosedAggregates,
 ) {
-    if requests.is_empty() && widened_receives.is_empty() { return; }
+    if requests.is_empty() && widened_receives.is_empty() && !bodies.values().any(|body|
+        body.facts.is_some_and(|facts| !facts.rebound_extent_dependencies.is_empty())) { return; }
     // A caller can carry the descriptor without asking for its length. It joins
     // an already-required ABI; it cannot initiate an otherwise unrelated change.
     let observations: HashMap<_, _> = requests.iter().map(|(key, _, obs)| (*key, obs.0)).collect();
@@ -8285,7 +8288,9 @@ fn seal_array_descriptor_identities(
         ArrayDescriptorRoute::Identity(..) => None,
         ArrayDescriptorRoute::Forward { call, point } => Some((call, target_body(declarations, bodies[&key].cfg, point))),
     }, |caller, call| candidates.get(&(caller, call)).map(|&(target, _, dest)|
-        (target, !matches!(dest, OwningDescriptorDestination::Rebind { observation: None, .. }))));
+        (target, !matches!(dest, OwningDescriptorDestination::Rebind { observation: None, .. })
+            || bodies[&caller].facts.is_some_and(|facts|
+                facts.rebound_extent_dependencies.values().any(|calls| calls.contains(&call))))));
     for key in sealed {
         let definition = result.bodies.entry(key).or_default();
         definition.array_descriptor_identity = true;
@@ -8316,6 +8321,54 @@ fn seal_array_descriptor_identities(
                 }
             }
         }
+    }
+}
+
+impl AggregateFlowFacts {
+    pub(super) fn rebound_extent_dependencies(
+        &self, cfg: &ScalarReferenceCfg, owners: &HashSet<ReferenceBindingId>,
+    ) -> Vec<(CfgPointId, OccurrenceOrdinal, BTreeSet<usize>)> {
+        if owners.is_empty() || self.array_installs.is_empty() { return Vec::new(); }
+        let points = &cfg.points;
+        let mut predecessors = vec![Vec::new(); points.len()];
+        for point in points {
+            for next in &point.successors {
+                predecessors[next.0].push(point.id);
+            }
+        }
+        points.iter().filter_map(|point| {
+            let CfgPointKind::Call { target: ResolvedCallTarget::Core(CoreOperationId::ArrayLen),
+                argument_points, expression, .. } = &point.kind else { return None };
+            let [borrow] = argument_points.as_slice() else { return None };
+            let CfgPointKind::Borrow { place, .. } = &points[borrow.0].kind else { return None };
+            let owner = &place.binding;
+            if !place.projections.is_empty() || !owners.contains(owner) || !cfg.allocations.contains(owner) {
+                return None;
+            }
+            let mut seen = HashSet::new();
+            let mut pending = vec![*borrow];
+            let mut dependencies = BTreeSet::new();
+            while let Some(id) = pending.pop() {
+                if !seen.insert(id) { continue; }
+                match &points[id.0].kind {
+                    CfgPointKind::Bind { binding } if binding == owner => continue,
+                    CfgPointKind::Assign { target, rhs_point, .. }
+                        if &target.binding == owner && target.projections.is_empty() => {
+                        let &(call, _, ref source) = self.array_calls.get(rhs_point)?;
+                        if source != owner || !self.array_installs.contains_key(&id) { return None; }
+                        dependencies.insert(call.0);
+                    }
+                    // Before reference solving, even unresolved indirect stores
+                    // and backing invalidations cannot establish this receipt.
+                    CfgPointKind::AssignThrough { .. } | CfgPointKind::Invalidate { .. } => return None,
+                    _ => {}
+                }
+                pending.extend(&predecessors[id.0]);
+            }
+            let occurrence = self.array_length_calls.get(&point.id).copied()?;
+            let _ = expression;
+            (!dependencies.is_empty()).then_some((point.id, occurrence, dependencies))
+        }).collect()
     }
 }
 
@@ -10955,6 +11008,14 @@ fn closed_aggregates<'a>(
         for &(key, source) in &formal_extent_requirements {
             if !result.bodies.get(&key).is_some_and(|plan| plan.array_descriptor_observer.is_some()) {
                 return Err(format!("core.array_len requires a closed exact owning formal extent in {source:?}"));
+            }
+        }
+        for (&key, body) in &bodies {
+            let Some(facts) = body.facts else { continue };
+            if facts.rebound_extent_dependencies.values().any(|calls|
+                !result.bodies.get(&key).is_some_and(|plan| calls.iter().all(|call|
+                    plan.array_descriptor_rebinds.contains_key(call)))) {
+                return Err(format!("core.array_len requires a closed exact rebound array extent in {:?}", body.source));
             }
         }
         for &(key, body, occurrence) in &returned_extent_requirements {
