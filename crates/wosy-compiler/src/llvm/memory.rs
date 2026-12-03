@@ -809,11 +809,10 @@ pub(super) fn emit_array_literal<'ctx, 'module>(
     // element from the binding, then duplicate the initialized prefix.
     if elements.len() > 1
         && matches!(element.as_ref(), ScalarType::Struct(_) | ScalarType::Array { .. })
-        && let ScalarExpression::Name { name, .. } = &elements[0]
-        && name != "null"
-        && elements.iter().all(|value| {
-            matches!(value, ScalarExpression::Name { name: repeated, .. } if repeated == name)
-        })
+        && matches!(elements.first(), Some(ScalarExpression::Name { name, .. })
+            if name != "null" && elements[1..].iter().all(|value| {
+                matches!(value, ScalarExpression::Name { name: repeated, .. } if repeated == name)
+            }))
     {
         let source = take_basic(emit_typed_expression(context, state, &elements[0], element)?)?
             .into_pointer_value();
