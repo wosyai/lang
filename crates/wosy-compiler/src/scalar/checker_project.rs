@@ -15059,7 +15059,13 @@ fn closed_actual_unit_history_frame(body: &FunctionCallSites) -> bool {
         // this structural admission. It never executes a host operation.
         && closed_callable_history_shape(body, true)
         && body.call_occurrences.iter().all(|site| body.checked_call_signatures.get(&site.ordinal)
-            .is_some_and(|signature| matches!(signature.outputs.outputs.as_slice(), [output] if output.ty == ScalarType::Unit)))
+            .is_some_and(|signature| {
+                match body.resolved_call_site(site.ordinal).map(|call| &call.target) {
+                    Some(ResolvedCallTarget::Core(crate::scalar::CoreOperationId::SystemPanic)) =>
+                        signature.parameters.is_empty() && signature.outputs.outputs.is_empty(),
+                    _ => matches!(signature.outputs.outputs.as_slice(), [output] if output.ty == ScalarType::Unit),
+                }
+            }))
 }
 
 #[cfg(feature = "internal-checker")]
