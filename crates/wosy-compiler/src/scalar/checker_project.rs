@@ -33607,6 +33607,40 @@ core.require(false, {leaf_output});
 
     #[cfg(feature = "internal-checker")]
     #[test]
+    fn linked_fixed_independent_root_runs_identical_contract_under_both_report_policies() {
+        for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            for (comparison, activations, failures) in [("< 2", 1, 1), ("< 0", 0, 0)] {
+                let text = format!(r#"%%start
+                    unit(u64) inspect = fn(index) {{
+                        i8[2] pair = [3,9];
+                        if (index {comparison}) {{
+                            i8 selected = pair[index];
+                            core.require(selected == 3, {{.stdout="";.stderr="read value refuted";.code=67;.files=[];}});
+                        }};
+                    }};
+                %%end"#);
+                for capped in [false, true] {
+                    let src = source("src/main.w", comparison);
+                    let catalog = crate::parse_proof_source(src.clone(), &text, &[]).unwrap().1;
+                    let prepared = prepare_loaded_scalar_ordered_local_proof_contexts(
+                        vec![(declarations(&src, &text), Vec::new())], [(catalog, Vec::new())],
+                        vec![src], ScalarPreparationInputs { target_layout }, ScalarCheckerScope::CurrentPackage, Vec::new(),
+                    ).unwrap();
+                    LINKED_FIXED_READ_ACTIVATIONS.with(|count| count.set(0));
+                    let receipt = if capped {
+                        prepared.run_private_authored_root(std::num::NonZeroUsize::MIN).unwrap().0
+                    } else {
+                        prepared.run().unwrap()
+                    };
+                    assert_eq!(receipt.directives.len(), failures);
+                    assert_eq!(LINKED_FIXED_READ_ACTIVATIONS.with(std::cell::Cell::get), activations);
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
     fn fixed_index_observation_uses_every_distinct_prepared_read_after_completed_check() {
         let src = source("src/main.w", "many-distinct-fixed-index-requests");
         let mut input = String::from("%%start\n");
