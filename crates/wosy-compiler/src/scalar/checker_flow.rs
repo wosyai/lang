@@ -1869,6 +1869,7 @@ pub(super) struct ProjectedStorage {
     field_updates: StorageDelta<FloatFieldCell, super::checker_project::ObservedFloatAtom>,
     integer_field_updates: StorageDelta<ObservedNominalCell, (ScalarType, i32)>,
     float_array_updates: StorageDelta<observed_f32_array::Cell, super::checker_project::ObservedFloatAtom>,
+    f64_written_declarations: StorageDelta<wosy_syntax::SourceSpan, ()>,
     i32_array_updates: StorageDelta<observed_f32_array::Cell, i32>,
     u16_array_updates: StorageDelta<observed_f32_array::Cell, u16>,
     u8_array_updates: StorageDelta<observed_f32_array::Cell, u8>,
@@ -2032,8 +2033,13 @@ impl ProjectedStorage {
         Some(bits)
     }
 
+    pub(super) fn f64_array_was_written(&self, declaration: &wosy_syntax::SourceSpan) -> bool {
+        self.f64_written_declarations.get(declaration).is_some()
+    }
+
     pub(super) fn overwrite_f64_array_element(&mut self, cell: observed_f32_array::Cell, bits: u64) -> Option<()> {
         if !self.has_observed_aggregate(&cell.declaration) || !f64::from_bits(bits).is_finite() { return None; }
+        self.f64_written_declarations.insert(cell.declaration.clone(), ());
         self.float_array_updates.insert(cell, super::checker_project::ObservedFloatAtom::Double(bits));
         Some(())
     }

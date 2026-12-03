@@ -2249,7 +2249,14 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                         project, ordinals, work: &mut effects.passive_literal_work, maximum_depth: 0,
                         copies: Some(PassiveCopySource::Current { topology, storage, generation: frame.passive_generation }),
                     };
-                    let value = preparation.node(outputs.primary, ty, expression, 0).ok_or(ProjectCheck::Unsupported)?;
+                    let mut read_origins = Vec::new();
+                    let value = preparation.node_observing_current_copies(outputs.primary, ty, expression, 0,
+                        Some(&mut read_origins)).ok_or(ProjectCheck::Unsupported)?;
+                    // Passive snapshots of authored backing cannot stand in for a
+                    // mutated allocation. Its indexed reads use exact writeback.
+                    if read_origins.iter().any(|(_,span)| projected_storage.f64_array_was_written(
+                        &wosy_syntax::SourceSpan::new(source.clone(),*span)))
+                    { return Err(ProjectCheck::Unsupported); }
                     let value = match value {
                         PassiveLiteral::Copy(value) => value,
                         literal => std::rc::Rc::new(literal),
@@ -2570,7 +2577,13 @@ fn try_indexed_f64_initializer(
             ScalarType::F64 => {
                 let (ranked_float::Atom::Double(bits), cost) =
                     prepared_closed_float_initializer(syntax,at,&topology.structure,ty)
-                    .or_else(|| current_passive_float_projection(topology,initialized,at,syntax,ty,generation,source,storage))?
+                    .or_else(|| current_passive_float_projection(topology,initialized,at,syntax,ty,generation,source,storage))
+                    .or_else(|| {
+                        let InitializationName::Storage(InitializationStorage::Module(span)) =
+                            topology.identities.names.get(&at)? else { return None; };
+                        let InitializerValue::PassiveFloat { _atom } = initialized.get(span)? else { return None; };
+                        Some((*_atom, 1))
+                    })?
                 else { return None; };
                 super::checker_flow::charge_call_work(&mut effects.passive_literal_work,cost)?;
                 Some(ObservedExactValue::F64(bits))
