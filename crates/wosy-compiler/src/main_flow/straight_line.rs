@@ -65,7 +65,7 @@ impl NativeMainFlowChecker for StraightLineCheck {
                 other=>return Ok(other),
             }
         }
-        let mut seen=std::collections::BTreeSet::new();
+        let mut seen=std::collections::HashSet::new();
         output.retain(|entry| match entry {
             NativeCheckEntry::Effects {origin,..}=>seen.insert((origin.clone(),false)),
             NativeCheckEntry::Evidence {origin,..}=>seen.insert((origin.clone(),true)),
@@ -333,7 +333,7 @@ fn merge_obligation(
 /// Use verified typed namespace edges at their authored occurrence. Do not
 /// initialize a dependency before statements that precede its first import.
 fn initializer_items<'a>(modules:&'a [crate::ScalarModule],roots:&[usize])->Result<Vec<(usize,&'a ScalarItem)>,Fault>{
-    let mut seen=std::collections::BTreeSet::new();
+    let mut seen=std::collections::HashSet::new();
     let mut agenda=roots.iter().rev().map(|root|(*root,0usize,true)).collect::<Vec<_>>();
     let mut schedule=Vec::new();
     while let Some((module,index,root))=agenda.pop(){

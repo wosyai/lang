@@ -647,7 +647,13 @@ main_artifact = "main"
 "#).unwrap();
         std::fs::write(dependency.join("wosy.toml"), "[package]\nname = \"library\"\nsource_root = \"src\"\n").unwrap();
         let dormant = dependency.join("src/dormant.w");
-        std::fs::write(&dormant, "%%start\nbool ready = true;\n%%end").unwrap();
+        let failure = r#"%%start
+bool(bool) dormant = fn(flag) {
+    core.require(flag, { .stdout = "dependency-only"; .stderr = ""; .code = 29; .files = []; });
+    flag
+};
+%%end"#;
+        std::fs::write(&dormant, failure).unwrap();
         let (ordinary, ordinary_files) = prepare_with_scope(&root, None, None, false).unwrap();
         let (scoped, scoped_files) = prepare_with_scope(&root, None, None, true).unwrap();
         assert_ne!(ordinary.root, scoped.root);
@@ -688,6 +694,32 @@ main_artifact = "main"
                 assert_eq!(modules[roots[0]].source().path, "src/dormant.w");
                 assert!(modules[0].edges().is_empty());
             }
+            use std::{num::NonZeroUsize, sync::Arc};
+            use wosy_daemon::{MainFlowCheck, MainFlowCheckOrigin, SourceStorageWorker};
+            use wosy_compiler::{NativeCheckEntry, StraightLineCheck};
+            let store=Arc::new(store);
+            let worker=Arc::new(SourceStorageWorker::new(store.clone(),tokio::runtime::Handle::current(),
+                NonZeroUsize::MIN,NonZeroUsize::MAX,NonZeroUsize::MAX).unwrap());
+            let checker=worker.attach_native_main_flow(StraightLineCheck::new([42;32]).including_dependencies());
+            for profile in ["dev","wasm"] {
+                let deadline=std::time::Instant::now()+std::time::Duration::from_secs(10);
+                let wosy_daemon::MainFlowInputPreparation::Ready(input)=checker.prepare_input(
+                    selection.clone(),profile.into(),None,deadline).await.unwrap() else {panic!("missing package input")};
+                for expected in [MainFlowCheckOrigin::Derived,MainFlowCheckOrigin::Reused] {
+                    let MainFlowCheck::Ready(result)=checker.check(input.clone(),deadline).await.unwrap()
+                        else {panic!("missing package verdict")};
+                    assert_eq!(result.origin(),expected);
+                    let effects=result.report().ordered().iter().filter_map(|entry|match entry {
+                        NativeCheckEntry::Effects{origin,deferred}=>Some((origin,deferred)), _=>None,
+                    }).collect::<Vec<_>>();
+                    assert_eq!(effects.len(),1);
+                    assert_eq!(effects[0].0.source.path,"src/dormant.w");
+                    assert_eq!(effects[0].1.stdout,b"dependency-only");
+                    assert_eq!(effects[0].1.code,29.into());
+                }
+            }
+            drop((checker,worker));
+            let store=Arc::into_inner(store).unwrap();
             store.close().await.unwrap();
         });
         let reader = || LiveSourceReader::new(usize::MAX, None);
