@@ -2125,3 +2125,81 @@ core.require(ready, { .stdout = "import"; .stderr = ""; .code = 23; .files = [];
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ordinary_dependency_check_isolates_unimported_local_and_locked_git_verdicts() {
+    let project = project();
+    let local = project.0.join("local");
+    let upstream = project.0.join("upstream-dormant");
+    let git_package = upstream.join("pkg");
+    fs::create_dir_all(local.join("src/nested")).unwrap();
+    fs::create_dir_all(git_package.join("src/nested")).unwrap();
+    fs::write(local.join("wosy.toml"), "[package]\nname = \"local_pkg\"\nsource_root = \"src\"\n").unwrap();
+    fs::write(git_package.join("wosy.toml"), "[package]\nname = \"remote_pkg\"\nsource_root = \"src\"\n").unwrap();
+    fs::write(project.0.join("wosy.toml"), format!("{MANIFEST}\n[dependencies.local_pkg]\npath = \"local\"\n")).unwrap();
+    fs::write(project.0.join("main.w"), "%%start\nbool ready = true;\n%%end").unwrap();
+    let source = |value, code, label| format!(r#"%%start
+bool(bool) dormant = fn(flag) {{
+    core.require({value}, {{ .stdout = "{label}"; .stderr = ""; .code = {code}; .files = [{{ .path = "{label}.txt"; .text = "{label}"; }}]; }});
+    flag
+}};
+%%end"#);
+    let local_file = local.join("src/nested/local.w");
+    let remote_file = git_package.join("src/nested/remote.w");
+    fs::write(&local_file, source("flag", 29, "local")).unwrap();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git").current_dir(&upstream)
+            .env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["-c","user.name=Check Fixture","-c","user.email=test@example.invalid"]).args(args).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    };
+    git(&["init","--quiet","--template=","--object-format=sha1"]);
+    let commit = |value| {
+        fs::write(&remote_file, source(value, 31, "remote")).unwrap();
+        git(&["add","--all"]);
+        git(&["commit","--quiet","--no-gpg-sign","-m","dormant fixture revision"]);
+    };
+    commit("flag");
+    let cli = |args: &[&str]| std::process::Command::new(env!("CARGO_BIN_EXE_wosy"))
+        .current_dir(&project.0).args(args).output().unwrap();
+    let success = |args: &[&str]| {
+        let output=cli(args);
+        assert!(output.status.success(),"{}",String::from_utf8_lossy(&output.stderr));
+    };
+    success(&["dep","add","upstream-dormant","--path","pkg"]);
+    success(&["dep","sync"]);
+    let check = |scope, code, stdout: &[u8], files: &[&str]| {
+        for profile in ["dev","wasm"] {
+            for name in ["local","remote"] {
+                let file=project.0.join(format!("{name}.txt"));
+                if file.is_file() { fs::remove_file(file).unwrap(); }
+            }
+            let mut args=vec!["check","--profile",profile];
+            args.extend(scope);
+            let output=cli(&args);
+            assert_eq!(output.status.code(),Some(code),"{args:?}: {}",String::from_utf8_lossy(&output.stderr));
+            assert_eq!(output.stdout,stdout,"{args:?}");
+            for name in ["local","remote"] {
+                let file=project.0.join(format!("{name}.txt"));
+                if files.contains(&name) { assert_eq!(fs::read_to_string(file).unwrap(),name); }
+                else { assert!(!file.exists()); }
+            }
+        }
+    };
+    let scoped=Some("--dependencies");
+    check(None,0,b"",&[]);
+    check(scoped,29,b"localremote",&["local","remote"]);
+    check(Some("--main-flow-only"),0,b"",&[]);
+    check(scoped,29,b"localremote",&["local","remote"]);
+    fs::write(&local_file, source("true", 29, "local")).unwrap();
+    check(scoped,31,b"remote",&["remote"]);
+    commit("true");
+    check(scoped,31,b"remote",&["remote"]);
+    success(&["dep","update"]);
+    check(scoped,0,b"",&[]);
+    check(None,0,b"",&[]);
+    check(Some("--main-flow-only"),0,b"",&[]);
+    assert!(!cli(&["check","--dependencies","--main-flow-only"]).status.success());
+    assert!(!project.0.join(".wosy/artifacts").exists());
+}
