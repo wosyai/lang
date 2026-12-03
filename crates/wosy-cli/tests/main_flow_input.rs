@@ -1655,3 +1655,23 @@ fn standalone_check_binds_prepared_boolean_arguments_in_order() {
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn standalone_check_returns_from_nested_prepared_calls_without_losing_caller_bindings() {
+    let project = project();
+    let source=INPUT.replace("core.require(false,", "core.require(outer(true, false),")
+        .replace("%%start\n", "%%start\nbool(bool) invert = fn(inner) { !inner };\nbool(bool, bool) outer = fn(left, right) { invert(left) || right };\n");
+    for profile in ["dev","wasm"] {
+        for (text,status) in [(source.clone(),19),
+            (source.replace("outer(true, false)","outer(true, true)"),0),
+            (source.replace("invert(left)","invert(42)"),1)] {
+            fs::write(project.0.join("main.w"),text).unwrap();
+            let output=std::process::Command::new(env!("CARGO_BIN_EXE_wosy")).current_dir(&project.0)
+                .args(["check","--main-flow-only","--all-errors","--profile",profile]).output().unwrap();
+            assert_eq!(output.status.code(),Some(status),"{}",String::from_utf8_lossy(&output.stderr));
+            assert_eq!(output.stdout,if status==19 {b"first".as_slice()} else {b""});
+            if status==1 { assert!(String::from_utf8_lossy(&output.stderr).contains("type")); }
+        }
+    }
+}
