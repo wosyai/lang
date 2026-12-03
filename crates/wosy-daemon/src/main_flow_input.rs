@@ -45,6 +45,7 @@ pub struct MainFlowAuthoredModule {
     file: NodeId,
     edges: Box<[MainFlowAuthoredEdge]>,
     roles: NodeId,
+    locked_git: bool,
 }
 
 pub struct MainFlowAuthoredEdge {
@@ -55,6 +56,7 @@ pub struct MainFlowAuthoredEdge {
 impl MainFlowAuthoredModule {
     pub fn source(&self) -> &SourceIdentity { &self.source }
     pub fn text(&self) -> &str { &self.text }
+    pub fn is_locked_git(&self)->bool {self.locked_git}
     pub fn role_stamp(&self) -> NodeId { self.roles }
     pub fn edges(&self) -> &[MainFlowAuthoredEdge] { &self.edges }
 }
@@ -110,12 +112,13 @@ impl SourceStore {
     pub fn prepare_common_main_flow_source(
         &self, selected: &BuildSourceSelection, profile: &str, prior: Option<&Arc<MainFlowSourceInput>>,
     ) -> Result<MainFlowInputPreparation> {
-        self.prepare_main_flow_source(selected, profile, prior, false)
+        self.prepare_main_flow_source(selected, profile, prior, false, false)
     }
 
     pub(super) fn prepare_main_flow_source(
         &self, selected: &BuildSourceSelection, profile: &str, prior: Option<&Arc<MainFlowSourceInput>>,
         allow_local_graph: bool,
+        allow_locked_git_graph:bool,
     ) -> Result<MainFlowInputPreparation> {
         use MainFlowInputPreparation::{Ready, Refused};
         use MainFlowInputRefusal::*;
@@ -128,7 +131,7 @@ impl SourceStore {
         if config.parser.schema.0 != *wosy_syntax::base_cst_schema() { return Ok(Refused(UnverifiedGrammar)); }
         let Some(artifact) = config.profiles.get(profile) else { return Ok(Refused(ProfileNotSelected)); };
         let graph = view.files.len() != 1 || !view.module_edges.get(&config.entry).is_some_and(Vec::is_empty);
-        if artifact.exports.is_some() || (graph && (!allow_local_graph || config.namespaces.values().any(|n| n.git.is_some()))) {
+        if artifact.exports.is_some() || (graph && (!allow_local_graph || (!allow_locked_git_graph && config.namespaces.values().any(|n| n.git.is_some())))) {
             return Ok(Refused(OutsideCommonScope));
         }
         let layout = artifact.target_layout()?;
@@ -190,7 +193,9 @@ impl SourceStore {
                     ordinals.get(id).map(|&target| MainFlowAuthoredEdge { import: import.clone(), target })
                         .ok_or("dependency outside selected graph")
                 }).collect::<std::result::Result<Box<[_]>,_>>()?;
-                modules.push(MainFlowAuthoredModule { source, text, file, edges, roles: stamp });
+                let namespace=config.namespaces.get(&key.package).ok_or("authored Check namespace missing")?;
+                if namespace.project!=source.project {return Ok(Refused(UnverifiedGrammar));}
+                modules.push(MainFlowAuthoredModule { source, text, file, edges, roles: stamp, locked_git:namespace.git.is_some() });
             }
             // The retained root already binds all authored bytes, ordered
             // imports, config and parser policy. Separate this key domain from

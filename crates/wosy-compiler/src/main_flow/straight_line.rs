@@ -25,6 +25,7 @@ type Fault = Box<dyn std::error::Error + Send + Sync>;
 impl NativeMainFlowChecker for StraightLineCheck {
     type Evidence = Vec<(SourceSpan,u64)>;
     fn accepts_graph(&self)->bool {true}
+    fn accepts_locked_git_graph(&self)->bool {true}
     fn version(&self) -> NativeMainFlowVersion {
         NativeMainFlowVersion { image: self.image, semantics: if self.package { *b"WOSY package obligation rules v1" } else { *b"WOSY literal obligation rules v1" }, evidence_schema: *b"WOSY Check scalar witness ABI v2" }
     }

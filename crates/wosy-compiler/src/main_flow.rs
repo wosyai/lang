@@ -57,8 +57,9 @@ impl NativeMainFlowSource {
             if namespaces.len()!=module.edges.len(){return None;}
             let mut bindings=Vec::new();
             for (namespace,edge) in namespaces.into_iter().zip(&module.edges) {
-                let target=authored.get(edge.target)?.source;
-                if target.project!=module.source.project || namespace.binding!=edge.binding || namespace.package!=target.package
+                let selected=authored.get(edge.target)?;
+                let target=selected.source;
+                if (target.project!=module.source.project && !selected.locked_git && !module.locked_git) || namespace.binding!=edge.binding || namespace.package!=target.package
                     || serde_json::from_str::<String>(&namespace.path).ok()?.as_str()!=target.path || namespace.span!=edge.span {return None;}
                 bindings.push(super::ScalarNamespaceBinding{binding:edge.binding.clone(),target:target.clone(),span:edge.span});
             }
@@ -117,6 +118,7 @@ pub struct NativeMainFlowModule<'a>{
     pub source:&'a SourceIdentity,
     pub text:&'a str,
     pub roles:[u8;32],
+    pub locked_git:bool,
     pub edges:Vec<NativeMainFlowEdge>,
 }
 
@@ -184,6 +186,7 @@ pub trait NativeMainFlowChecker: Send + Sync + 'static {
     /// querying or returning a report from cache.
     fn version(&self) -> NativeMainFlowVersion;
     fn accepts_graph(&self)->bool {false}
+    fn accepts_locked_git_graph(&self)->bool {false}
 
     /// Produce statements of fact and deferred intents only. The native
     /// evaluator must not write diagnostics, invoke tools, or apply effects.

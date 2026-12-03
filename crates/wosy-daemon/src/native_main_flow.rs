@@ -44,6 +44,7 @@ impl<C: NativeMainFlowChecker> EmbeddedMainFlowChecker for NativeMainFlowBinding
     }
 
     fn accepts_local_graphs(&self)->bool {self.checker.accepts_graph()}
+    fn accepts_locked_git_graphs(&self)->bool {self.checker.accepts_locked_git_graph()}
 
     fn evaluate(
         &self, input: &MainFlowSourceInput, previous: Option<&Self::Report>,
@@ -54,7 +55,7 @@ impl<C: NativeMainFlowChecker> EmbeddedMainFlowChecker for NativeMainFlowBinding
         };
         let source=if let Some(modules)=input.modules() {
             let authored=modules.iter().map(|module|wosy_compiler::NativeMainFlowModule {
-                source:module.source(),text:module.text(),roles:module.role_stamp().0,
+                source:module.source(),text:module.text(),roles:module.role_stamp().0,locked_git:module.is_locked_git(),
                 edges:module.edges().iter().map(|edge|wosy_compiler::NativeMainFlowEdge{
                     target:edge.target(),binding:edge.import().binding.clone(),
                     span:wosy_syntax::ByteSpan::new(edge.import().span.start,edge.import().span.end),
