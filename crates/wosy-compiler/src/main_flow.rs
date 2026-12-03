@@ -56,8 +56,12 @@ impl NativeMainFlowSource {
     )->Option<Self> {
         if authored.is_empty() || profile.is_empty() || !matches!(layout,ScalarTargetLayout::NATIVE64|ScalarTargetLayout::WASM32) {return None;}
         let mut observed=std::collections::HashSet::new();
+        let mut namespaces_by_package=std::collections::HashMap::new();
         let mut modules=Vec::with_capacity(authored.len());
         for module in &authored {
+            let authority=(module.source.project.as_str(),module.namespace_root);
+            if namespaces_by_package.insert(module.source.package.as_str(),authority)
+                .is_some_and(|previous|previous!=authority) {return None;}
             if !observed.insert((module.source.package.as_str(),module.source.path.as_str())) {return None;}
             let parsed=wosy_syntax::verify_local_main_flow_source(module.source,module.text,categories,module.roles)?;
             let declarations=super::derive_scalar_declarations_from_cst(&parsed.result().canonical_root);
@@ -67,8 +71,18 @@ impl NativeMainFlowSource {
             for (namespace,edge) in namespaces.into_iter().zip(&module.edges) {
                 let selected=authored.get(edge.target)?;
                 let target=selected.source;
-                if (target.project!=module.source.project && !selected.locked_git && !module.locked_git) || namespace.binding!=edge.binding || namespace.package!=target.package
-                    || serde_json::from_str::<String>(&namespace.path).ok()?.as_str()!=edge.authored_path || namespace.span!=edge.span {return None;}
+                if namespace.binding!=edge.binding || namespace.package!=target.package
+                    || serde_json::from_str::<String>(&namespace.path).ok()?.as_str()!=edge.authored_path
+                    || namespace.span!=edge.span {return None;}
+                // The daemon supplied the already resolved namespace root
+                // from its authenticated envelope. Rebind it to the
+                // authored occurrence, not to a coincident package name.
+                let requested=std::path::Path::new(&edge.authored_path);
+                if requested.as_os_str().is_empty() || requested.is_absolute() ||
+                    requested.components().any(|part| matches!(part,std::path::Component::ParentDir|std::path::Component::Prefix(_)))
+                {return None;}
+                let resolved=selected.namespace_root.map_or_else(||requested.to_owned(),|root|root.join(requested));
+                if resolved!=std::path::Path::new(&target.path) {return None;}
                 bindings.push(super::ScalarNamespaceBinding{binding:edge.binding.clone(),target:target.clone(),span:edge.span});
             }
             modules.push((parsed,bindings));
@@ -131,7 +145,7 @@ pub struct NativeMainFlowModule<'a>{
     pub source:&'a SourceIdentity,
     pub text:&'a str,
     pub roles:[u8;32],
-    pub locked_git:bool,
+    pub namespace_root:Option<&'a std::path::Path>,
     pub edges:Vec<NativeMainFlowEdge>,
 }
 

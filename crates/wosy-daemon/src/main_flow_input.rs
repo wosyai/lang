@@ -46,7 +46,7 @@ pub struct MainFlowAuthoredModule {
     file: NodeId,
     edges: Box<[MainFlowAuthoredEdge]>,
     roles: NodeId,
-    locked_git: bool,
+    namespace_root: Option<wosy_project::PackageRelativePath>,
 }
 
 pub struct MainFlowAuthoredEdge {
@@ -57,7 +57,7 @@ pub struct MainFlowAuthoredEdge {
 impl MainFlowAuthoredModule {
     pub fn source(&self) -> &SourceIdentity { &self.source }
     pub fn text(&self) -> &str { &self.text }
-    pub fn is_locked_git(&self)->bool {self.locked_git}
+    pub fn namespace_root(&self)->Option<&std::path::Path> {self.namespace_root.as_ref().map(|path|path.as_path())}
     pub fn role_stamp(&self) -> NodeId { self.roles }
     pub fn edges(&self) -> &[MainFlowAuthoredEdge] { &self.edges }
 }
@@ -212,7 +212,7 @@ impl SourceStore {
                 }).collect::<std::result::Result<Box<[_]>,_>>()?;
                 let namespace=config.namespaces.get(&key.package).ok_or("authored Check namespace missing")?;
                 if namespace.project!=source.project {return Ok(Refused(UnverifiedGrammar));}
-                modules.push(MainFlowAuthoredModule { source, text, file, edges, roles: stamp, locked_git:namespace.git.is_some() });
+                modules.push(MainFlowAuthoredModule { source, text, file, edges, roles: stamp, namespace_root:namespace.source_root.clone() });
             }
             // The retained root already binds all authored bytes, ordered
             // imports, config and parser policy. Separate this key domain from

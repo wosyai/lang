@@ -57,7 +57,7 @@ impl<C: NativeMainFlowChecker> EmbeddedMainFlowChecker for NativeMainFlowBinding
         };
         let source=if let Some(modules)=input.modules() {
             let authored=modules.iter().map(|module|wosy_compiler::NativeMainFlowModule {
-                source:module.source(),text:module.text(),roles:module.role_stamp().0,locked_git:module.is_locked_git(),
+                source:module.source(),text:module.text(),roles:module.role_stamp().0,namespace_root:module.namespace_root(),
                 edges:module.edges().iter().map(|edge|wosy_compiler::NativeMainFlowEdge{
                     target:edge.target(),binding:edge.import().binding.clone(),
                     authored_path:edge.import().path.as_path().to_string_lossy().into_owned(),
