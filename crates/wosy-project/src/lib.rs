@@ -694,9 +694,9 @@ impl ProjectConfiguration {
 
     /// The primary package owns sources under its configured module root,
     /// excluding nested packages, installed dependencies, and project state.
-    pub fn primary_package_sources(&self, project: &Path) -> Result<Vec<SourceIdentity>, String> {
+    pub fn primary_package_sources(&self, project: &Path, context: &ProjectContext) -> Result<Vec<SourceIdentity>, String> {
         let root = self.module_source_root.as_ref().map_or(Path::new("."), PackageRelativePath::as_path);
-        let name = self.package_name.as_str();
+        let name = context.package.as_str();
         package_authored_paths(project, root, name)?.into_iter().map(|path| {
             Ok(SourceIdentity::new(project.to_str().ok_or("project path is not UTF-8")?.to_owned(), name.to_owned(),
                 PackageRelativePath::new(path)?))
@@ -2074,7 +2074,8 @@ mod tests {
             fs::write(root.join(path), "").unwrap();
         }
         let configuration = ProjectConfiguration::load(&root).unwrap();
-        let roots = configuration.primary_package_sources(&root).unwrap();
+        let context = ProjectContext::load_parse_target(&root, Some("app")).unwrap();
+        let roots = configuration.primary_package_sources(&root, &context).unwrap();
         assert_eq!(roots.iter().map(|file| {
             assert_eq!(file.package, "app");
             assert_eq!(Path::new(&file.project), root);
