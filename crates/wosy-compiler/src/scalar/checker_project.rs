@@ -16054,8 +16054,7 @@ fn run_private_named_after_startup(
         catalog.definitions.is_empty() || dormant.iter().any(|module| &module.source==source));
     if startup_count == 0
         || (wide_bare && expected.is_some())
-        || (has_dormant && ((startup_count != 1 && !only_dormant_catalogs)
-            || scope != ScalarCheckerScope::CurrentPackage || expected.is_some()))
+        || (has_dormant && (scope != ScalarCheckerScope::CurrentPackage || expected.is_some()))
     { return Err(ProjectCheck::Unsupported); }
     let (root, ordinals) = package_startup_order(project, startup)?;
     if root != &owner.source { return Err(ProjectCheck::Unsupported); }
@@ -16155,7 +16154,12 @@ fn run_private_named_after_startup(
         let body = plan.typed.body;
         let unary_bound = matches!(body.boundary.parameters.as_slice(),
             [entry] if &entry.ty == plan.typed.result_type);
-        let plain_unary = (ordinary_relations || dormant_targets.contains(&plan.target)) && unary_bound;
+        // An independent dormant literal has no startup activation. A
+        // root's unary relation still observes its real startup invocation;
+        // unrelated initialized modules do not change that typed entry.
+        let plain_unary = (ordinary_relations || dormant_targets.contains(&plan.target)
+            || (has_dormant && expected.is_none() && arrays.is_empty() && ranked.is_none()
+                && plan.proof_source == root)) && unary_bound;
         let binary_entry = ordinary_relations && plan.proof_source == root && matches!(&plan.typed.goal,
             TypedProofGoal::EntryComparison { slot, .. } if matches!(body.boundary.parameters.as_slice(), [first, second]
                 if is_integer_type(&first.ty) && is_integer_type(&second.ty))
@@ -16270,6 +16274,7 @@ fn run_private_named_after_startup(
         (true, false, false, 1, _) if invoked.first().is_some_and(|(owner, _)|
             project.modules.get(owner.0).map(|module| &module.source) == provider) => StartupNamedMode::Qualified,
         (_, false, false, 0, _) if only_dormant_catalogs => StartupNamedMode::Dormant,
+        (true, false, false, 0, _) if has_dormant => StartupNamedMode::BareRoster,
         (false, false, false, 0, 1) => StartupNamedMode::Dormant,
         (false, false, false, 1, 1) => StartupNamedMode::Invoked,
         (false, false, false, 2.., 1) => StartupNamedMode::RepeatedInvoked,
