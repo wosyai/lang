@@ -479,6 +479,10 @@ pub(super) fn place_pointer<'ctx, 'module>(
                 }
                 .map_err(builder_error);
             }
+            if state.require_release_checked_access && !index_has_raw_root(state, base) {
+                let ScalarType::Array { length, .. } = &base_type else { return Err("missing fixed array extent".into()); };
+                check_release_fixed_index(context, state, &base_type, index, *length)?;
+            }
             fixed_array_element_pointer(context, state, &base_type, base_pointer, index)
         }
     }
@@ -559,7 +563,9 @@ pub(super) fn checked_fixed_element_pointer<'ctx>(
     labels: (&str, &str, &str),
 ) -> Result<PointerValue<'ctx>, String> {
     let index = emit_place_index(context, state, index, project)?;
-    if !index.get_zero_extended_constant().is_some_and(|index| index < length) {
+    if state.require_release_checked_access {
+        check_release_fixed_index(context, state, ty, index, length)?;
+    } else if !index.get_zero_extended_constant().is_some_and(|index| index < length) {
         let invalid = state.builder.build_int_compare(
             IntPredicate::UGE, index, context.i64_type().const_int(length, false), labels.0,
         ).map_err(builder_error)?;
@@ -568,6 +574,44 @@ pub(super) fn checked_fixed_element_pointer<'ctx>(
     fixed_array_element_pointer(context, state, ty, pointer, index)
 }
 
+
+fn check_release_fixed_index<'ctx>(
+    context: &'ctx Context, state: &EmitState<'ctx, '_>, array: &ScalarType,
+    index: inkwell::values::IntValue<'ctx>, length: u64,
+) -> Result<(), String> {
+    let (bytes, _) = allocation_layout(array, state.layouts, state.target_layout)?;
+    let bits = u32::from(state.target_layout.pointer_size).checked_mul(8)
+        .ok_or("unsupported fixed-array pointer width")?;
+    let max_offset = (1u64.checked_shl(bits.checked_sub(1).ok_or("zero pointer width")?)
+        .ok_or("unsupported fixed-array pointer width")?) - 1;
+    if bytes > max_offset {
+        return Err("fixed array exceeds the target's addressable index domain".into());
+    }
+    if index.get_zero_extended_constant().is_some_and(|index| index < length) {
+        return Ok(());
+    }
+    let access = state.project_names.and_then(|names| names.checked_access.as_ref())
+        .ok_or_else(|| "fixed index lacks its prepared release bounds helper".to_owned())?;
+    emit_checked_access_call(state, &access.in_extent, &[index.into(), context.i64_type().const_int(length, false).into()])
+}
+
+fn index_has_raw_root(state: &EmitState<'_, '_>, mut place: &crate::ScalarPlace) -> bool {
+    loop {
+        match place {
+            crate::ScalarPlace::Field { base, .. } | crate::ScalarPlace::Index { base, .. } => place = base,
+            crate::ScalarPlace::Name { .. } => return false,
+            crate::ScalarPlace::Dereference { pointer, .. } => return match pointer.as_ref() {
+                ScalarExpression::Name { name, .. } => state.storage.get(name).map(|(_, ty)| ty)
+                    .or_else(|| state.globals.get(name).map(|(_, ty)| ty))
+                    .is_some_and(|ty| matches!(ty, ScalarType::RawPointer(_))),
+                ScalarExpression::Call { .. } => matches!(state.prepared_call_output(pointer),
+                    Ok(Some(ScalarType::RawPointer(_)))),
+                ScalarExpression::RawAddress { .. } => true,
+                _ => false,
+            },
+        }
+    }
+}
 
 fn byte_layout_field_pointer<'ctx>(
     context: &'ctx Context,

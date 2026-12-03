@@ -107,9 +107,16 @@ struct MemberName<'module> {
     unsigned: bool,
 }
 
+struct CheckedAccessSymbols {
+    non_null: String,
+    in_extent: String,
+}
+
 struct ProjectNames<'ctx, 'module> {
     scopes: Vec<ModuleNames<'ctx, 'module>>,
     positions: HashMap<&'module wosy_syntax::SourceIdentity, usize>,
+    checked_access: Option<CheckedAccessSymbols>,
+    require_release_checked_access: bool,
 }
 
 impl<'ctx, 'module> ProjectNames<'ctx, 'module> {
@@ -169,6 +176,7 @@ impl<'ctx> StorageBindings<'ctx> {
 
 struct EmitState<'ctx, 'module> {
     prepared_render: bool,
+    require_release_checked_access: bool,
     runtime_enum_initializer: Option<(&'module crate::scalar::runtime_enum_match::Occurrence,
         &'module crate::ScalarEnumPayloadLayout)>,
     aggregate: Option<aggregate_transfer::AggregateEmitter<'ctx, 'module>>,
@@ -830,6 +838,7 @@ fn emit_single_module_llvm<'a>(
         }
         emit_function(
             prepared_render,
+            generic_input.requires_release_checked_access(),
             match (project_build, nodes.as_ref()) {
                 (Some(build), Some(nodes)) if arm.is_none() =>
                     build.bind_runtime_enum_initializer(0, item, function, nodes)?,
@@ -858,6 +867,7 @@ fn emit_single_module_llvm<'a>(
     }
     emit_main(
         prepared_render,
+        generic_input.requires_release_checked_access(),
         aggregates.initializer(source),
         &context,
         &builder,
@@ -1348,6 +1358,13 @@ fn emit_project_llvm<'a>(
     let names = ProjectNames {
         scopes,
         positions: module_positions,
+        checked_access: project_build.and_then(|build| build.prepared().checked_access()).map(|access| {
+            CheckedAccessSymbols {
+                non_null: project_function_name(&access.source, &access.non_null),
+                in_extent: project_function_name(&access.source, &access.in_extent),
+            }
+        }),
+        require_release_checked_access: generic_input.requires_release_checked_access(),
     };
     for (ordinal, source_module, function, cfg, name, item, arm, original) in definitions
         .iter()
@@ -2324,6 +2341,7 @@ fn emit_project_binding_value<'ctx, 'module>(
 
 fn emit_function<'ctx, 'module>(
     prepared_render: bool,
+    require_release_checked_access: bool,
     runtime_enum_initializer: Option<(&'module crate::scalar::runtime_enum_match::Occurrence,
         &'module crate::ScalarEnumPayloadLayout)>,
     aggregate_plan: Option<&'module crate::scalar::ClosedBody>,
@@ -2358,6 +2376,7 @@ fn emit_function<'ctx, 'module>(
         joined_assignment_owners(function.span, reference_cfg, &joined_bindings)?;
     let mut state = EmitState {
         prepared_render,
+        require_release_checked_access,
         runtime_enum_initializer,
         aggregate: aggregate_transfer::AggregateEmitter::new(
             aggregate_plan,
@@ -2516,6 +2535,7 @@ fn emit_function<'ctx, 'module>(
 
 fn emit_main<'ctx, 'module>(
     prepared_render: bool,
+    require_release_checked_access: bool,
     initializer_plan: Option<&'module crate::scalar::ClosedInitializer>,
     context: &'ctx Context,
     builder: &'ctx Builder<'ctx>,
@@ -2542,6 +2562,7 @@ fn emit_main<'ctx, 'module>(
     builder.position_at_end(entry);
     let mut state = EmitState {
         prepared_render,
+        require_release_checked_access,
         runtime_enum_initializer: None,
         aggregate: None,
         initializer_aggregate: initializer_plan.map(aggregate_transfer::InitializerEmitter::new),
@@ -2683,6 +2704,7 @@ fn emit_project_function<'ctx, 'module>(
         joined_assignment_owners(function.span, reference_cfg, &joined_bindings)?;
     let mut state = EmitState {
         prepared_render,
+        require_release_checked_access: project_names.require_release_checked_access,
         runtime_enum_initializer,
         aggregate: aggregate_transfer::AggregateEmitter::new(
             aggregate_plan,
@@ -2906,6 +2928,7 @@ fn emit_project_main<'ctx, 'module>(
     let empty_unit_values = BTreeSet::new();
     let mut state = EmitState {
         prepared_render,
+        require_release_checked_access: names.require_release_checked_access,
         runtime_enum_initializer: None,
         aggregate: None,
         initializer_aggregate: None,
@@ -4633,6 +4656,12 @@ fn emit_checked_dereference_guard<'ctx, 'module>(
     state: &mut EmitState<'ctx, 'module>,
     address: inkwell::values::IntValue<'ctx>,
 ) -> Result<(), String> {
+    if let Some(access) = state.project_names.and_then(|names| names.checked_access.as_ref()) {
+        return emit_checked_access_call(state, &access.non_null, &[address.into()]);
+    }
+    if state.require_release_checked_access {
+        return Err("checked dereference lacks its prepared release helper".to_owned());
+    }
     let is_null = state
         .builder
         .build_int_compare(
@@ -4643,6 +4672,26 @@ fn emit_checked_dereference_guard<'ctx, 'module>(
         )
         .map_err(builder_error)?;
     emit_checked_place_guard(context, state, is_null, "deref_null_panic", "deref_null_continue")
+}
+
+fn emit_checked_access_call<'ctx>(
+    state: &EmitState<'ctx, '_>, symbol: &str, arguments: &[BasicMetadataValueEnum<'ctx>],
+) -> Result<(), String> {
+    let function = state.functions.get(symbol).copied()
+        .ok_or_else(|| "missing sealed release checked-access function".to_owned())?;
+    let ty = function.get_type();
+    let parameters = ty.get_param_types();
+    if ty.get_return_type().is_some() || parameters.len() != arguments.len()
+        || !parameters.iter().zip(arguments).all(|(expected, value)| {
+            matches!((expected, value),
+                (BasicMetadataTypeEnum::IntType(expected), BasicMetadataValueEnum::IntValue(value))
+                    if *expected == value.get_type())
+        })
+    {
+        return Err("invalid release checked-access function ABI".to_owned());
+    }
+    state.builder.build_call(function, arguments, "").map_err(builder_error)?;
+    Ok(())
 }
 
 fn emit_checked_place_guard<'ctx>(
@@ -5045,6 +5094,10 @@ enum GenericInitializerInput<'a> {
 }
 
 impl<'a> GenericInitializerInput<'a> {
+    fn requires_release_checked_access(self) -> bool {
+        matches!(self, Self::PreparedRows(prepared) if prepared.requires_release_checked_access())
+    }
+
     fn prepared_render(self) -> bool {
         matches!(self, Self::PreparedRows(_))
     }
