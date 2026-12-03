@@ -6,7 +6,7 @@ use std::path::Path;
 use tokio::time::Instant;
 use wosy_compiler::ScalarSourceDeclarations;
 use wosy_project::{
-    load_reachable_source_graph, ContentRevision, GraphLoadError, NamespaceEdgeInput,
+    load_source_graph_with_roots, ContentRevision, GraphLoadError, NamespaceEdgeInput,
     NamespacePackages, PackageRelativePath, ProjectConfiguration, ProjectContext, SourceGraph,
     SourceIdentity, SourceNodeInput, SourceObservation, SourceSpan,
 };
@@ -171,9 +171,22 @@ pub(crate) fn load_with_reader<E: From<String>, S>(
     root: &Path,
     project: &ProjectContext,
     configuration: &ProjectConfiguration,
+    read: impl FnMut(&Path, Option<fs::File>) -> Result<(ContentRevision, S), E>,
+    observe: impl FnMut(&SourceIdentity, &ContentRevision, S) -> Result<Vec<Import>, E>,
+) -> Result<SourceGraph, Error<E>> {
+    load_with_dependency_roots(root, project, configuration, false, read, observe).map(|(graph, _)| graph)
+}
+
+/// Select extra authored roots from the resolved package set without
+/// fabricating import edges or separating source observation from custody.
+pub(crate) fn load_with_dependency_roots<E: From<String>, S>(
+    root: &Path,
+    project: &ProjectContext,
+    configuration: &ProjectConfiguration,
+    dependencies: bool,
     mut read: impl FnMut(&Path, Option<fs::File>) -> Result<(ContentRevision, S), E>,
     mut observe: impl FnMut(&SourceIdentity, &ContentRevision, S) -> Result<Vec<Import>, E>,
-) -> Result<SourceGraph, Error<E>> {
+) -> Result<(SourceGraph, Option<Vec<SourceIdentity>>), Error<E>> {
     let root_path = PackageRelativePath::new(project.source_root.clone())?;
     let root_project = root.to_string_lossy().into_owned();
     let packages = NamespacePackages {
@@ -182,10 +195,20 @@ pub(crate) fn load_with_reader<E: From<String>, S>(
         dependencies: &configuration.resolved_packages,
     };
     let mut discovered = HashMap::from([(
-        project.package.as_str(),
+        project.package.clone(),
         HashSet::from([root_path.clone()]),
     )]);
-    let mut pending = VecDeque::from([(project.package.as_str(), root_path, None::<fs::File>)]);
+    let mut pending = VecDeque::from([(project.package.clone(), root_path, None::<fs::File>)]);
+    let roster = if dependencies {
+        let mut roster = Vec::new();
+        for (source, opened) in configuration.resolved_dependency_sources()? {
+            if discovered.entry(source.package.clone()).or_default().insert(source.path.clone()) {
+                pending.push_back((source.package.clone(), source.path.clone(), opened));
+            }
+            roster.push(source);
+        }
+        Some(roster)
+    } else { None };
     let mut nodes = Vec::new();
 
     while let Some((package, path, checked_git_source)) = pending.pop_front() {
@@ -194,7 +217,7 @@ pub(crate) fn load_with_reader<E: From<String>, S>(
         } else {
             let resolved = configuration
                 .resolved_packages
-                .get(package)
+                .get(&package)
                 .ok_or_else(|| format!("dependency package {package} is missing"))?;
             (resolved.project_root.as_path(), resolved.identity.project.clone())
         };
@@ -220,8 +243,8 @@ pub(crate) fn load_with_reader<E: From<String>, S>(
                 };
                 if let Some(checked_git_source) = available {
                     let target_path = module.path.into_owned();
-                    discovered.entry(target).or_default().insert(target_path.clone());
-                    pending.push_back((target, target_path, checked_git_source));
+                    discovered.entry(target.to_owned()).or_default().insert(target_path.clone());
+                    pending.push_back((target.to_owned(), target_path, checked_git_source));
                 }
             }
             namespace_edges.push(NamespaceEdgeInput {
@@ -239,7 +262,18 @@ pub(crate) fn load_with_reader<E: From<String>, S>(
     }
     let mut nodes = nodes.into_iter();
     let entry = nodes.next().ok_or_else(|| "project root source is missing".to_owned())?;
-    load_reachable_source_graph(&packages, entry, nodes.collect()).map_err(Error::Graph)
+    let (additional, available) = match &roster {
+        Some(roots) => {
+            let mut remaining: HashMap<_, _> = nodes.map(|node| (node.source.clone(), node)).collect();
+            let additional = roots.iter().map(|root| remaining.remove(root)
+                .ok_or_else(|| format!("resolved source {} was not observed", root.path.as_path().display())))
+                .collect::<Result<_, _>>()?;
+            (additional, remaining.into_values().collect())
+        }
+        None => (Vec::new(), nodes.collect()),
+    };
+    load_source_graph_with_roots(&packages, entry, additional, available)
+        .map(|graph| (graph, roster)).map_err(Error::Graph)
 }
 
 

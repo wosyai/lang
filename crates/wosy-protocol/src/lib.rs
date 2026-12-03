@@ -463,6 +463,10 @@ pub struct SourceConfig {
     pub entry: FileKey,
     pub namespaces: BTreeMap<String, Namespace>,
     pub target: String,
+    /// Explicitly selected resolved dependency roots; absence is the
+    /// incumbent source envelope. A selected empty roster is not absence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dependency_check_roots: Option<Vec<FileKey>>,
     pub inputs: NodeId,
     pub parser: ParserPolicy,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -500,6 +504,7 @@ mod source_envelope_tests {
                 project: "/workspace/app".into(), source_root: None, git: None,
             })]),
             target: "app".into(),
+            dependency_check_roots: None,
             inputs: NodeId([2; 32]),
             parser: ParserPolicy { schema: NodeId(*parser), categories: vec!["WHY".into()] },
             profiles: BTreeMap::new(),

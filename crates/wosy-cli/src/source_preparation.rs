@@ -260,7 +260,7 @@ pub fn prepare_comptime_watches(
     root: &Path, target: &str, profile: &str, owner: &str, id: &str, limits: ComptimeWatchLimits,
 ) -> Result<(PreparedSources, PreparedComptimeWatches), String> {
     let selected = WatchSelection { profile, owner: Some(owner), id, limits, site: None, input: None };
-    match prepare_from_observation(root, Some(target), None, None, None, Some(selected), None) {
+    match prepare_from_observation(root, Some(target), None, None, None, Some(selected), None, false) {
         Ok((prepared, _, _, Some(ComptimeAttachment::Watches(watches)))) => Ok((prepared, watches)),
         Ok(_) => unreachable!("successful selection produces watch observation"),
         Err(ObservationError::Source(error)) => Err(error),
@@ -282,7 +282,7 @@ pub fn prepare_closed_comptime_input_facts(
             selected_profile: None, observed: None,
         }),
     };
-    match prepare_from_observation(root, Some(scope.target), None, None, None, Some(selected), None) {
+    match prepare_from_observation(root, Some(scope.target), None, None, None, Some(selected), None, false) {
         Ok((prepared, _, _, Some(ComptimeAttachment::Closed(facts)))) => Ok((prepared, facts)),
         Ok(_) => unreachable!("successful attachment produces closed input facts"),
         Err(ObservationError::Source(error)) => Err(error),
@@ -328,7 +328,7 @@ fn prepare_startup_comptime_inputs(
             kind, layout: scope.evaluator_layout, ir_limit: scope.max_ir_bytes, selected_profile: None, observed: None,
         }),
     };
-    match prepare_from_observation(root, Some(scope.target), None, None, None, Some(selected), None) {
+    match prepare_from_observation(root, Some(scope.target), None, None, None, Some(selected), None, false) {
         Ok((prepared, _, _, Some(facts))) => Ok((prepared, facts)),
         Ok(_) => unreachable!("successful startup observation produces input facts"),
         Err(ObservationError::Source(error)) => Err(error),
@@ -340,7 +340,7 @@ fn prepare_startup_comptime_inputs(
 pub(crate) fn prepare_with_files(
     root: &Path, target: Option<&str>, base: Option<&Files>,
 ) -> Result<(PreparedSources, Files), String> {
-    match prepare_from_observation(root, target, base, None, None, None, None) {
+    match prepare_from_observation(root, target, base, None, None, None, None, false) {
         Ok((prepared, files, _, _)) => Ok((prepared, files)),
         Err(ObservationError::Source(error)) => Err(error),
         Err(ObservationError::LiveRead(_)) => unreachable!("fresh preparation uses the ordinary reader"),
@@ -358,7 +358,7 @@ pub(crate) fn verify_live_source(
     root: &Path, target: &str, base: &Files, selected: NodeId, reader: LiveSourceReader,
     observe_builder: bool,
 ) -> Result<Option<LiveSourceVerification>, Box<dyn std::error::Error + Send + Sync>> {
-    match prepare_from_observation(root, Some(target), Some(base), Some(reader), observe_builder.then_some(selected), None, None) {
+    match prepare_from_observation(root, Some(target), Some(base), Some(reader), observe_builder.then_some(selected), None, None, false) {
         Ok((observed, _, builder, _)) if observed.root == selected => Ok(Some(LiveSourceVerification { builder })),
         Ok(_) | Err(ObservationError::Changed) => Ok(None),
         Err(ObservationError::Source(error)) => Err(error.into()),
@@ -383,7 +383,7 @@ impl From<&str> for ObservationError {
 fn prepare_from_observation(
     root: &Path, target: Option<&str>, base: Option<&Files>, mut live: Option<LiveSourceReader>,
     builder_source: Option<NodeId>, mut watch: Option<WatchSelection<'_>>,
-    wasip1: Option<Wasip1ComptimeInputSelection<'_>>,
+    wasip1: Option<Wasip1ComptimeInputSelection<'_>>, dependencies: bool,
 ) -> Result<(PreparedSources, Files, Option<ObservedBuilderBasis>, Option<ComptimeAttachment>), ObservationError> {
     let check_time = |live: &Option<LiveSourceReader>| {
         live.as_ref().map_or(Ok(()), LiveSourceReader::check_time).map_err(ObservationError::LiveRead)
@@ -452,7 +452,7 @@ fn prepare_from_observation(
     let mut wasm_fresh = wasip1.map(|_| BTreeMap::new());
     let mut wasm_remaining = wasip1.map(|selection| selection.max_authored_source_bytes);
     let singleton = watch.as_ref().is_some_and(|selection| selection.owner.is_none());
-    let graph = project_sources::load_with_reader(&project, &ctx, &cfg, |path, opened| match live.as_mut() {
+    let graph = project_sources::load_with_dependency_roots(&project, &ctx, &cfg, dependencies, |path, opened| match live.as_mut() {
         Some(reader) => reader.observe(path, opened).map(|id| (id, None)).map_err(ObservationError::LiveRead),
         None if wasm_remaining.is_some() => {
             #[cfg(target_os = "linux")]
@@ -503,7 +503,7 @@ fn prepare_from_observation(
         Ok(imports)
     });
     check_time(&live)?;
-    let graph = graph.map_err(|error| match error {
+    let (graph, dependency_roots) = graph.map_err(|error| match error {
         crate::project_sources::Error::Observe(error) => error,
         crate::project_sources::Error::Graph(error) => ObservationError::Source(format!("{error:?}")),
     })?;
@@ -527,6 +527,7 @@ fn prepare_from_observation(
     }).collect();
     let config = SourceConfig {
         entry: FileKey::from(&graph.nodes[0].source), namespaces, target, inputs, parser, profiles, artifact_variants,
+        dependency_check_roots: dependency_roots.map(|roots| roots.iter().map(FileKey::from).collect()),
     };
     let schema = config.schema();
     let config = delta.add(Kind::Config, json(&config), vec![]);
