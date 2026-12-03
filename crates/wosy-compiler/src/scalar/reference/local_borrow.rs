@@ -1989,7 +1989,7 @@ unit() examine = fn {
     independent;
 };
 %%end";
-        let indexed_read = text.replace("u16 independent = 13;", "u16 independent = (*parent)[1];");
+        let indexed_read = text.replace("u16 independent = 13;", "u16 sibling = (*parent)[1]; sibling; u16 independent = 13;");
         for (layout, text) in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32]
             .into_iter().flat_map(|layout| [text, indexed_read.as_str()].map(move |text| (layout, text)))
         {
