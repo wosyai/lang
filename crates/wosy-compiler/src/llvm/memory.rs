@@ -804,6 +804,40 @@ pub(super) fn emit_array_literal<'ctx, 'module>(
         copy_fixed_aggregate(context, state, destination, literal.as_pointer_value(), expected)?;
         return Ok(EmitValue::Basic(destination.into()));
     }
+    // A plain aggregate name is an address, with no calls, traps or writes
+    // between reads. The array literal owns a fresh allocation. Copy one
+    // element from the binding, then duplicate the initialized prefix.
+    if elements.len() > 1
+        && matches!(element.as_ref(), ScalarType::Struct(_) | ScalarType::Array { .. })
+        && let ScalarExpression::Name { name, .. } = &elements[0]
+        && name != "null"
+        && elements.iter().all(|value| {
+            matches!(value, ScalarExpression::Name { name: repeated, .. } if repeated == name)
+        })
+    {
+        let source = take_basic(emit_typed_expression(context, state, &elements[0], element)?)?
+            .into_pointer_value();
+        let (stride, _) = allocation_layout(element, state.layouts, state.target_layout)?;
+        copy_aggregate_bytes(context, state, destination, source, stride)?;
+        let mut filled = 1_u64;
+        while filled < *length && stride != 0 {
+            let copied = filled.min(*length - filled);
+            let next = unsafe {
+                state.builder.build_in_bounds_gep(
+                    storage,
+                    destination,
+                    &[context.i32_type().const_zero(), context.i32_type().const_int(filled, false)],
+                    "array_repeat_element",
+                )
+            }
+            .map_err(builder_error)?;
+            let size = stride.checked_mul(copied)
+                .ok_or_else(|| "runtime allocation size overflows u64".to_owned())?;
+            copy_aggregate_bytes(context, state, next, destination, size)?;
+            filled += copied;
+        }
+        return Ok(EmitValue::Basic(destination.into()));
+    }
     for (index, expression) in elements.iter().enumerate() {
         let pointer = unsafe {
             state.builder.build_in_bounds_gep(
@@ -942,6 +976,16 @@ pub(super) fn copy_fixed_aggregate<'ctx>(
     ty: &ScalarType,
 ) -> Result<(), String> {
     let (size, _) = allocation_layout(ty, state.layouts, state.target_layout)?;
+    copy_aggregate_bytes(context, state, destination, source, size)
+}
+
+fn copy_aggregate_bytes<'ctx>(
+    context: &'ctx Context,
+    state: &EmitState<'ctx, '_>,
+    destination: PointerValue<'ctx>,
+    source: PointerValue<'ctx>,
+    size: u64,
+) -> Result<(), String> {
     if size == 0 {
         return Ok(());
     }
