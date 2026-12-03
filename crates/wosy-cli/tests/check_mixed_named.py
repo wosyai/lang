@@ -45,13 +45,19 @@ def main():
                 ):
                     (src / "main.w").write_text(MAIN.format(namespace=namespace, goal=reached))
                     (src / "dormant.w").write_text(DORMANT.format(goal=dormant))
-                    for flags in ((), ("--all-errors",)):
+                    for flags in ((), ("--max-errors", "2"), ("--all-errors",)):
                         result = subprocess.run([binary, "check", *flags],
                                                 cwd=root, capture_output=True, timeout=15)
                         expected_code = 1 if expected else 0
                         assert (result.returncode, result.stdout) == (expected_code, b""), (layout, namespace, flags, result)
                         assert bool(result.stderr) == bool(expected), result
-                        assert all(piece in result.stderr for piece in expected), (layout, namespace, flags, expected, result)
+                        visible = expected if flags or len(expected) != 4 else expected[:2]
+                        assert all(piece in result.stderr for piece in visible), (layout, namespace, flags, visible, result)
+                        if len(expected) == 4:
+                            if flags:
+                                assert result.stderr.index(expected[1]) < result.stderr.index(expected[3]), result
+                            else:
+                                assert expected[3] not in result.stderr, result
 
 
 if __name__ == "__main__":
