@@ -169,6 +169,13 @@ impl Author {
         let child_hint = self.prepared_child.take();
         let scalar_read = self.pending_scalar_read.take();
         let projected_write = self.prepared_projected_write.take();
+        // A typed ordinary result carries no checked holder. The root lifetime
+        // still ends at ScopeExit; a terminal Return may only follow that exit.
+        if matches!(kind, CfgPointKind::Return) {
+            return self.pending_loan.is_none() && self.open_forks.is_empty()
+                && self.pending_exit.is_some_and(|(exit, pending_scope)|
+                    scope == ReferenceScopeId(0) && pending_scope == scope && exit.0 + 1 == id.0);
+        }
         if self.root_exit.is_some() || self.pending_exit.is_some() || (self.pending_loan.is_some()
             && !matches!(kind, CfgPointKind::Bind { .. } | CfgPointKind::Assign { .. })
             && !matches!(kind, CfgPointKind::Call { .. } if self.pending_rhs == Some(id))
@@ -197,6 +204,9 @@ impl Author {
                 true
             }
             CfgPointKind::Entry | CfgPointKind::ScopeEnter => true,
+            CfgPointKind::ReturnOutput { checked: false, value_point, .. } =>
+                scope == ReferenceScopeId(0) && self.open_forks.is_empty()
+                    && *value_point < id && self.pending_loan.is_none(),
             CfgPointKind::Evaluate(ScalarExpression::CheckedAddress { .. })
                 if self.deferred_child.is_some_and(|receipt| receipt.child == id) => true,
             CfgPointKind::Evaluate(expression) => {
@@ -501,7 +511,11 @@ impl Author {
             return None;
         }
         let exit = self.root_exit?;
-        if self.pending_loan.is_some() || self.pending_exit.is_some() || exit != points.last()?.id {
+        let last = points.last()?;
+        let terminal_return = (last.id.0 == exit.0 + 1
+            && matches!(last.kind, CfgPointKind::Return)).then_some(last.id);
+        if self.pending_loan.is_some() || self.pending_exit.is_some()
+            || (exit != last.id && terminal_return.is_none()) {
             return None;
         }
         let mut owners = (0..self.owners.len()).map(|_| Owner::default()).collect::<Vec<_>>();
@@ -554,8 +568,8 @@ impl Author {
         for owner in &mut owners {
             for active in &mut owner.active { compact(active); }
         }
-        let nested = if self.nested { Some(NestedGraph::seal(points, &self.forks, exit)?) } else { None };
-        Some(Box::new(Sealed { exit, forks: self.forks, nested, identity_calls: self.identity_calls,
+        let nested = if self.nested { Some(NestedGraph::seal(points, &self.forks, terminal_return.unwrap_or(exit))?) } else { None };
+        Some(Box::new(Sealed { exit, terminal_return, forks: self.forks, nested, identity_calls: self.identity_calls,
             child_parents: self.child_parents, deferred_child: self.deferred_child, holders, owner_index: self.owners, owners }))
     }
 }
@@ -975,6 +989,7 @@ impl NestedGraph {
 
 pub(crate) struct Sealed {
     exit: CfgPointId,
+    terminal_return: Option<CfgPointId>,
     forks: Forks,
     nested: Option<NestedGraph>,
     identity_calls: Vec<(CfgPointId, CfgPointId)>,
@@ -1028,7 +1043,12 @@ impl Sealed {
         if id != index {
             return false;
         }
-        if let Some(graph) = &self.nested { return graph.matches(point, self.exit); }
+        if Some(point.id) == self.terminal_return {
+            return matches!(point.kind, CfgPointKind::Return) && point.successors.is_empty();
+        }
+        if let Some(graph) = &self.nested {
+            return graph.matches(point, self.terminal_return.unwrap_or(self.exit));
+        }
         let next = CfgPointId(index + 1);
         let fork = self.forks.get(*fork_index);
         if let Some(fork) = fork.filter(|fork| fork.branch == point.id) {
@@ -1042,7 +1062,10 @@ impl Sealed {
             matches!(&point.kind, CfgPointKind::ScopeExit)
                 && point.successors.as_slice() == [fork.join]
         } else if point.id == self.exit {
-            fork.is_none() && point.successors.is_empty()
+            fork.is_none() && match self.terminal_return {
+                Some(terminal) => point.successors.as_slice() == [terminal],
+                None => point.successors.is_empty(),
+            }
         } else {
             point.successors.as_slice() == [next]
         }
@@ -1731,14 +1754,15 @@ pub(super) mod tests {
                 ("Pair owner = { .left = 7; .right = 9; };", "owner.left", "owner.right"),
                 ("u16[2] owner = [7, 9];", "owner[0]", "owner[1]"),
             ] {
+                for (result, tail) in [("unit", "observed;"), ("u16", "observed")] {
                 let text = format!("%%start
 struct Pair {{ u16 left; u16 right; }}
-unit() examine = fn {{
+{result}() examine = fn {{
     {declaration}
     *u16 held = &{borrowed};
     {sibling} = 3;
     u16 observed = *held;
-    observed;
+    {tail}
 }};
 %%end");
                 let source = SourceIdentity::new("p".into(), "local".into(), "projected.w".into(), "r1".into());
@@ -1781,6 +1805,7 @@ unit() examine = fn {{
                 assert_eq!(actual, definitive(&mut incumbent));
                 assert!(actual.is_empty(), "{actual:?}");
                 assert!(counts[8] > 0, "the existing transfer must use the location-sensitive stage: {counts:?}");
+                }
             }
         }
     }
