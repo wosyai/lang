@@ -929,6 +929,83 @@ fn persist_cst(
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Default)]
+struct CstPrettyFormatter {
+    depth: usize,
+    has_value: bool,
+    spaces: Vec<u8>,
+}
+
+#[cfg(target_os = "linux")]
+impl CstPrettyFormatter {
+    fn indent(&mut self, writer: &mut (impl Write + ?Sized)) -> std::io::Result<()> {
+        let count = self.depth * 2;
+        if count > self.spaces.len() {
+            self.spaces.resize(count, b' ');
+        }
+        writer.write_all(&self.spaces[..count])
+    }
+
+    fn open(&mut self, writer: &mut (impl Write + ?Sized), token: &[u8]) -> std::io::Result<()> {
+        self.depth += 1;
+        self.has_value = false;
+        writer.write_all(token)
+    }
+
+    fn close(&mut self, writer: &mut (impl Write + ?Sized), token: &[u8]) -> std::io::Result<()> {
+        self.depth -= 1;
+        if self.has_value {
+            writer.write_all(b"\n")?;
+            self.indent(writer)?;
+        }
+        writer.write_all(token)
+    }
+}
+
+// Match serde_json's two-space pretty output, writing the indentation for each line
+// in one call instead of one call per level. Scalar formatting remains serde_json's.
+#[cfg(target_os = "linux")]
+impl serde_json::ser::Formatter for CstPrettyFormatter {
+    fn begin_array<W: Write + ?Sized>(&mut self, writer: &mut W) -> std::io::Result<()> {
+        self.open(writer, b"[")
+    }
+
+    fn end_array<W: Write + ?Sized>(&mut self, writer: &mut W) -> std::io::Result<()> {
+        self.close(writer, b"]")
+    }
+
+    fn begin_object<W: Write + ?Sized>(&mut self, writer: &mut W) -> std::io::Result<()> {
+        self.open(writer, b"{")
+    }
+
+    fn end_object<W: Write + ?Sized>(&mut self, writer: &mut W) -> std::io::Result<()> {
+        self.close(writer, b"}")
+    }
+
+    fn begin_array_value<W: Write + ?Sized>(&mut self, writer: &mut W, first: bool) -> std::io::Result<()> {
+        writer.write_all(if first { b"\n" } else { b",\n" })?;
+        self.indent(writer)
+    }
+
+    fn end_array_value<W: Write + ?Sized>(&mut self, _writer: &mut W) -> std::io::Result<()> {
+        self.has_value = true;
+        Ok(())
+    }
+
+    fn begin_object_key<W: Write + ?Sized>(&mut self, writer: &mut W, first: bool) -> std::io::Result<()> {
+        self.begin_array_value(writer, first)
+    }
+
+    fn begin_object_value<W: Write + ?Sized>(&mut self, writer: &mut W) -> std::io::Result<()> {
+        writer.write_all(b": ")
+    }
+
+    fn end_object_value<W: Write + ?Sized>(&mut self, writer: &mut W) -> std::io::Result<()> {
+        self.end_array_value(writer)
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn publish_cst_snapshot(
     path: &std::path::Path,
     snapshot: &impl serde::Serialize,
@@ -946,7 +1023,9 @@ fn publish_cst_snapshot(
     };
     let result = (|| {
         let mut writer = BufWriter::new(file);
-        serde_json::to_writer_pretty(&mut writer, snapshot)
+        snapshot.serialize(&mut serde_json::Serializer::with_formatter(
+            &mut writer, CstPrettyFormatter::default(),
+        ))
             .map_err(|error| error.to_string())?;
         writer.flush().map_err(|error| error.to_string())?;
         match fs::symlink_metadata(path) {
