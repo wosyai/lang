@@ -3,7 +3,10 @@
 typedef unsigned long long u64;
 static unsigned char pool[17];
 static unsigned issued, released;
-#if defined(CONDITIONAL)
+#if defined(RECURSIVE)
+static const unsigned sizes[] = {4, 3, 2, 1, 2, 3};
+enum { extra = 4 };
+#elif defined(CONDITIONAL)
 static const unsigned sizes[] = {1, 4, 2, 3};
 enum { extra = 2 };
 #elif defined(MIXED)
