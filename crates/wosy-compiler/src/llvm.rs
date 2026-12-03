@@ -6725,21 +6725,24 @@ fn materialize_assignment_values<'ctx, 'module, 'expected>(
                 // value. Do not materialize it through a legacy pointer slot.
                 value
             } else {
+                let owner = match &value {
+                    EmitValue::Basic(value) => state.checked_alias_values.get(value).copied(),
+                    _ => None,
+                };
                 let temporary = entry_storage_alloca(context, state, &ty, "assignment_value")?;
                 store_value(context, state, temporary, &ty, value)?;
                 if matches!(ty, ScalarType::Struct(_) | ScalarType::Array { .. }) {
                     EmitValue::Basic(temporary.into())
                 } else {
-                    EmitValue::Basic(
-                        state
-                            .builder
-                            .build_load(
-                                basic_type(context, &ty, state.target_layout)?,
-                                temporary,
-                                "assignment_value",
-                            )
-                            .map_err(builder_error)?,
-                    )
+                    let staged = state.builder.build_load(
+                        basic_type(context, &ty, state.target_layout)?,
+                        temporary,
+                        "assignment_value",
+                    ).map_err(builder_error)?;
+                    if let Some(owner) = owner {
+                        state.checked_alias_values.insert(staged, owner);
+                    }
+                    EmitValue::Basic(staged)
                 }
             };
             values.push(AssignmentValue {
