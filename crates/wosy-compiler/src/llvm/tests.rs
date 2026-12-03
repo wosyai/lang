@@ -12794,7 +12794,7 @@ u64() three = fn() {
 };
 if (two() != 2 || three() != 3) { core.system_panic(); };
 %%end";
-    let mixed = text.replace("if (two()", "unit(u64) ordinary = fn(count) { u8[count] array; array = relay(array); }; ordinary(1);\nif (two()");
+    let mixed = text.replace("if (two()", "unit(u64) ordinary = fn(count) { u8[count] array; array = relay(array); array = relay(array); if (core.array_len(&array) != count) { core.system_panic(); }; }; ordinary(1);\nif (two()");
     for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         for (closed, text) in [(true, text), (false, mixed.as_str())] {
             let prepared = prepare_initializer_test(text, layout);
