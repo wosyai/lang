@@ -2025,6 +2025,55 @@ fn framed_prepare_delta_never_selects_a_workspace_or_acknowledges_a_forged_reply
         assert!(matches!(reply, Ok(PendingBasePublication::Applied(receipt)) if receipt.binding.proposed == edit.root));
         assert_eq!(cli.acknowledged_build_source("app").unwrap().unwrap().root, edit.root);
         assert!(store.snapshot(edit.root).unwrap().is_some());
+        let current = cli.acknowledged_build_source("app").unwrap().unwrap();
+        fs::write(workspace.0.join("main.w"), INPUT.replace("first", "committed but not selected")).unwrap();
+        let old_attempt = cli.stage("app").unwrap();
+        let attempt = old_attempt.pending.unwrap();
+
+        // An authenticated predecessor absent from the daemon returns a
+        // correlated replay request, not an acknowledgement or a command
+        // that implicitly lets this peer publish any other root.
+        let empty = Arc::new(SourceStore::open(&outside.0.join("fixture-empty"), 8 << 20).unwrap());
+        let empty_owner = storage(&empty);
+        let (client_side, server_side) = UnixStream::pair().unwrap();
+        let (reply, served) = tokio::join!(
+            cli.publish_pending_base_over_selected_connection("app", attempt, client_side, BuildSessionCommandId(10), window),
+            empty_owner.serve_selected_prepare_base_delta(server_side, current.clone(), limits(), window));
+        served.unwrap();
+        assert!(matches!(reply, Ok(PendingBasePublication::PredecessorMissing)));
+        assert!(empty.snapshot(old_attempt.root).unwrap().is_none());
+        assert_eq!(cli.acknowledged_build_source("app").unwrap().unwrap(), current);
+        drop(empty_owner);
+        Arc::into_inner(empty).unwrap().close().await.unwrap();
+
+        let (client_side, mut response_relay) = UnixStream::pair().unwrap();
+        let (mut request_relay, server_side) = UnixStream::pair().unwrap();
+        let mut concurrent = client(&workspace.0);
+        let relay = async {
+            let frame = SessionFrameReader::default()
+                .read::<_, PrepareBaseDeltaRequest>(&mut response_relay).await.unwrap().unwrap();
+            let frame = encode_session_frame(&frame).unwrap();
+            assert!(write_encoded_session_frame(&mut request_relay, &frame, || true).await.unwrap());
+            let response = SessionFrameReader::default()
+                .read::<_, PrepareBaseDeltaReply>(&mut request_relay).await.unwrap().unwrap();
+            assert!(matches!(response.outcome, PrepareBaseDeltaOutcome::Prepared { .. }));
+            // Changing the local pending attempt after daemon commit but
+            // before receipt delivery must not apply even a genuine reply.
+            assert!(store.snapshot(old_attempt.root).unwrap().is_some());
+            assert_eq!(concurrent.acknowledged_build_source("app").unwrap().unwrap(), current);
+            fs::write(workspace.0.join("main.w"), INPUT.replace("first", "newer pending attempt")).unwrap();
+            let newer = concurrent.stage("app").unwrap();
+            assert_ne!(newer.root, old_attempt.root);
+            let frame = encode_session_frame(&response).unwrap();
+            assert!(write_encoded_session_frame(&mut response_relay, &frame, || true).await.unwrap());
+        };
+        let (stale, served, ()) = tokio::join!(
+            cli.publish_pending_base_over_selected_connection("app", attempt, client_side, BuildSessionCommandId(11), window),
+            worker.serve_selected_prepare_base_delta(server_side, current.clone(), limits(), window),
+            relay);
+        served.unwrap();
+        assert!(matches!(stale, Ok(PendingBasePublication::StaleAttempt)));
+        assert_eq!(cli.acknowledged_build_source("app").unwrap().unwrap(), current);
         drop(worker);
         Arc::into_inner(store).unwrap().close().await.unwrap();
     });
