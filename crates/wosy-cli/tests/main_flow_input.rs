@@ -1522,3 +1522,98 @@ fn check_projection_alone_is_durable_across_an_owner_restart_and_exact_epoch() {
         Arc::into_inner(store).unwrap().close().await.unwrap();
     });
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn fixture_provider_resumes_only_authenticated_partial_support_after_reopening() {
+    // This fixture exercises Dev6 custody, not Dev3 proof semantics. A cold
+    // invocation emits an opaque continuation; a warm call relocates it to
+    // the new authored root before producing a result.
+    struct ContinuationFixture {
+        cold: Arc<AtomicUsize>,
+        warm: Arc<AtomicUsize>,
+        epoch: u8,
+        proof: u8,
+    }
+
+    impl EmbeddedMainFlowChecker for ContinuationFixture {
+        type Report = String;
+        fn semantic_epoch(&self) -> MainFlowSemanticEpoch { epoch(self.epoch) }
+        fn partial_proof_context(&self, _: &MainFlowSourceInput) -> Option<NodeId> {
+            Some(NodeId([self.proof; 32]))
+        }
+        fn encode_partial(&self, report: &String) -> Result<Option<Vec<u8>>, CheckError> {
+            assert_eq!(report, "opaque state");
+            Ok(Some(report.as_bytes().to_vec()))
+        }
+        fn decode_partial(&self, _: &MainFlowSourceInput, bytes: &[u8]) -> Result<Option<String>, CheckError> {
+            assert_eq!(bytes, b"opaque state");
+            Ok(Some("opaque state".into()))
+        }
+        fn evaluate(&self, input: &MainFlowSourceInput, prior: Option<&String>)
+            -> Result<MainFlowEvaluation<String>, CheckError> {
+            if let Some(prior) = prior {
+                assert_eq!(prior, "opaque state");
+                self.warm.fetch_add(1, Ordering::SeqCst);
+                Ok(MainFlowEvaluation::Complete(input.source().revision.clone()))
+            } else {
+                self.cold.fetch_add(1, Ordering::SeqCst);
+                Ok(MainFlowEvaluation::Partial("opaque state".into()))
+            }
+        }
+    }
+
+    let project = project();
+    let path = project.0.join("check-partials-store");
+    let cold = Arc::new(AtomicUsize::new(0));
+    let warm = Arc::new(AtomicUsize::new(0));
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let mut client = client(&project.0);
+        let gate = |store: &Arc<SourceStore>, epoch, proof| Arc::new(MainFlowCheckCoordinator::new(
+            storage(store), ContinuationFixture { cold: Arc::clone(&cold), warm: Arc::clone(&warm), epoch, proof }));
+        let execute = |owner: Arc<MainFlowCheckCoordinator<ContinuationFixture>>, source, profile: &'static str| async move {
+            let MainFlowInputPreparation::Ready(input) = owner.prepare_input(source, profile.into(), None, deadline().into()).await.unwrap()
+                else { panic!("fixture must admit selected source"); };
+            let revision = input.source().revision.clone();
+            let wosy_daemon::MainFlowCheck::Evaluated(report) = owner.check(input, deadline().into()).await.unwrap()
+                else { panic!("fixture must evaluate"); };
+            (report, revision)
+        };
+
+        let store = Arc::new(SourceStore::open(&path, 8 << 20).unwrap());
+        select(&mut client, &store).await;
+        let old = client.acknowledged_build_source("app").unwrap().unwrap();
+        let (first, _) = execute(gate(&store, 71, 42), old.clone(), "dev").await;
+        assert_eq!(first.completion(), MainFlowCheckCompletion::Partial);
+        assert_eq!(first.origin(), MainFlowCheckOrigin::Derived);
+        Arc::into_inner(store).unwrap().close().await.unwrap();
+
+        let store = Arc::new(SourceStore::open(&path, 8 << 20).unwrap());
+        let comment = INPUT.replace("café ☕", "relocated comment");
+        fs::write(project.0.join("main.w"), &comment).unwrap();
+        select(&mut client, &store).await;
+        let edited = client.acknowledged_build_source("app").unwrap().unwrap();
+        assert_ne!(old.root, edited.root);
+        let (same, revision) = execute(gate(&store, 71, 42), edited.clone(), "dev").await;
+        assert_eq!(same.completion(), MainFlowCheckCompletion::Complete);
+        assert_eq!(same.origin(), MainFlowCheckOrigin::Resumed);
+        assert_eq!(same.root(), edited.root);
+        assert_eq!(same.report(), &revision);
+
+        for (epoch, proof, profile) in [(72, 42, "dev"), (71, 43, "dev"), (71, 42, "wasm")] {
+            let (result, _) = execute(gate(&store, epoch, proof), edited.clone(), profile).await;
+            assert_eq!(result.completion(), MainFlowCheckCompletion::Partial);
+            assert_eq!(result.origin(), MainFlowCheckOrigin::Derived);
+        }
+
+        fs::write(project.0.join("main.w"), comment.replace("\"first\"", "\"different effect\"")).unwrap();
+        select(&mut client, &store).await;
+        let executable_edit = client.acknowledged_build_source("app").unwrap().unwrap();
+        let (changed, _) = execute(gate(&store, 71, 42), executable_edit, "dev").await;
+        assert_eq!(changed.completion(), MainFlowCheckCompletion::Partial);
+        assert_eq!(changed.origin(), MainFlowCheckOrigin::Derived);
+        assert_eq!(cold.load(Ordering::SeqCst), 5);
+        assert_eq!(warm.load(Ordering::SeqCst), 1);
+    });
+}
