@@ -2155,3 +2155,24 @@ fn diagnostic_job_requires_exact_current_lease_and_fresh_admission_after_owner_r
         Arc::into_inner(store).unwrap().close().await.unwrap();
     });
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "writes the explicit temporary fixture consumed by daemon restart tests"]
+fn seed_selected_cst_for_daemon_recovery_fixture() {
+    let fixture = PathBuf::from(std::env::var_os("WOSY_RECOVERY_FIXTURE_DIR").expect("disposable fixture"));
+    assert!(fixture.starts_with(std::env::temp_dir()));
+    let workspace = fixture.join("project");
+    let destination = fixture.join("catalog");
+    assert!(!destination.exists(), "fixture must not overwrite an existing store");
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let mut client = client(&workspace);
+        let store = SourceStore::open(&destination, 8 << 20).unwrap();
+        select(&mut client, &store).await;
+        let selected = client.acknowledged_build_source("app").unwrap().unwrap();
+        assert!(store.snapshot(selected.root).unwrap().is_some());
+        println!("RECOVERY_FIXTURE_ROOT={}", selected.root.hex());
+        store.close().await.unwrap();
+    });
+}
