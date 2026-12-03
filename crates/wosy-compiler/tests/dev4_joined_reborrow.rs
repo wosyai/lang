@@ -1322,3 +1322,45 @@ fn joined_reader_wrapper_is_grounded_across_exact_module_declarations() {
                 .is_some_and(|label| label.span.range.start == reborrow)), "{target}: {:?}", build.diagnostics());
     }
 }
+
+#[test]
+fn eager_primitive_keeps_live_sibling_loan_build_contract() {
+    let safe = r#"%%start
+struct copy Pair { u16 left; u16 right; }
+u16() inspect = fn {
+    Pair owner = { .left = 7; .right = 9; };
+    *u16 held = &owner.left;
+    u16 term = 1;
+    u16 sum = term + (term + 1);
+    owner.right = sum;
+    u16 observed = *held;
+    observed + owner.right
+};
+if (inspect() != 10) { core.system_panic(); };
+%%end"#;
+    let conflict = safe.replace("owner.right = sum;", "owner.left = sum;");
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        for (text, valid) in [(safe, true), (conflict.as_str(), false)] {
+            let source = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
+            let parsed = parse_source(source.clone(), text.to_owned(), &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            let single = derive_scalar_program_with_layout(&parsed.result, layout);
+            let project = validate_scalar_project(ScalarProject::new(
+                vec![ScalarModule::from_program(single.program.clone(), Vec::new())], vec![source],
+            ));
+            if valid {
+                assert!(single.diagnostics.is_empty(), "{:?}", single.diagnostics);
+                assert!(project.diagnostics.is_empty(), "{:?}", project.diagnostics);
+                emit_scalar_llvm(&single).expect("ordinary standalone LLVM");
+                emit_scalar_project_llvm(&project).expect("ordinary project LLVM");
+            } else {
+                let issuance = text.find("&owner.left").expect("loan introduction") as u32;
+                for diagnostics in [&single.diagnostics, &project.diagnostics] {
+                    assert!(diagnostics.iter().any(|issue| issue.code == "B0003"
+                        && issue.labels.iter().skip(1).any(|label| label.span.range.start == issuance)),
+                        "{diagnostics:?}");
+                }
+            }
+        }
+    }
+}
