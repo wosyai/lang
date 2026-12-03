@@ -214,6 +214,11 @@ impl SourceStore {
         }
         let marker = tx.get(&key(SNAPSHOT_ROOTS, owner))?.ok_or("retired Check partial owner")?;
         super::check_source_marker(owner, &marker)?;
+        let root = read_verified_node_with(&tx, owner, |_| Ok(()))?;
+        let support = source_preparation_parts(&root).ok_or("malformed Check partial owner")?;
+        if node.children != [support.config, support.executable, support.dependencies] {
+            return Err("Check partial support differs from its recorded derivation".into());
+        }
         Ok(Some(partial.bytes))
     }
 

@@ -45,6 +45,17 @@ pub trait EmbeddedMainFlowChecker: Send + Sync + 'static {
     /// lifetime of the coordinator, like the embedded semantic epoch.
     fn accepts_local_graphs(&self) -> bool { false }
 
+    /// Versioned proof context for an annotation-independent continuation.
+    /// Opting in promises that the payload contains no stale authored
+    /// positions and can be decoded relative to the newly selected input.
+    fn partial_proof_context(&self, _input: &MainFlowSourceInput) -> Option<NodeId> { None }
+
+    fn encode_partial(&self, _report: &Self::Report) -> Result<Option<Vec<u8>>> { Ok(None) }
+
+    fn decode_partial(&self, _input: &MainFlowSourceInput, _bytes: &[u8]) -> Result<Option<Self::Report>> {
+        Ok(None)
+    }
+
     fn evaluate(
         &self, input: &MainFlowSourceInput, previous: Option<&Self::Report>,
     ) -> Result<MainFlowEvaluation<Self::Report>>;
@@ -493,12 +504,51 @@ impl<C: EmbeddedMainFlowChecker> MainFlowCheckCoordinator<C> {
             Some(Lookup::Evaluate(previous)) => previous,
             None => return Ok(MainFlowCheck::Unavailable),
         };
-        let origin = if previous.is_some() { MainFlowCheckOrigin::Resumed } else { MainFlowCheckOrigin::Derived };
         let owner = Arc::clone(&self);
-        let evaluated = phases.run(move |_| {
-            if !owner.accepts_epoch(key.epoch) { return Ok(MainFlowEvaluation::Unavailable); }
-            owner.checker.evaluate(&input, previous.as_deref())
+        let selected = Arc::clone(&input);
+        let (origin, evaluated, continuation) = phases.run(move |store| {
+            if !owner.accepts_epoch(key.epoch) {
+                return Ok((MainFlowCheckOrigin::Derived, MainFlowEvaluation::Unavailable, None));
+            }
+            let proof = owner.checker.partial_proof_context(&selected);
+            let previous = match (previous, proof) {
+                (None, Some(proof)) => match store.find_check_partial(&selected, key.epoch, proof)? {
+                    Some(bytes) => owner.checker.decode_partial(&selected, &bytes)?.map(Arc::new),
+                    None => None,
+                },
+                (previous, _) => previous,
+            };
+            let origin = if previous.is_some() { MainFlowCheckOrigin::Resumed } else { MainFlowCheckOrigin::Derived };
+            let evaluated = owner.checker.evaluate(&selected, previous.as_deref())?;
+            let continuation = match (proof, &evaluated) {
+                (Some(proof), MainFlowEvaluation::Partial(report)) if owner.accepts_epoch(key.epoch) => {
+                    match owner.checker.encode_partial(report)? {
+                        Some(bytes) => store.stage_check_partial(&selected, key.epoch, proof, bytes)?,
+                        None => None,
+                    }
+                }
+                _ => None,
+            };
+            Ok((origin, evaluated, continuation))
         }).await?;
+        if let Some(crate::semantic_snapshot::IndependentCheckPlan { mut tx, _source, .. }) = continuation {
+            use std::{future::{Future, poll_fn}, task::Poll};
+            let mut commit = std::pin::pin!(tx.commit());
+            let mut started = false;
+            let result = poll_fn(|cx| {
+                if started { return commit.as_mut().poll(cx).map(Some); }
+                if phases.check_active().is_err() { return Poll::Ready(None); }
+                self.with_current(key.epoch, |_| {
+                    started = true;
+                    commit.as_mut().poll(cx).map(Some)
+                }).unwrap_or(Poll::Ready(None))
+            }).await;
+            match result {
+                Some(Ok(())) | Some(Err(surrealkv::Error::TransactionWriteConflict)) => (),
+                Some(Err(error)) => return Err(error.into()),
+                None => return Ok(MainFlowCheck::Unavailable),
+            }
+        }
         let (completion, report) = match evaluated {
             MainFlowEvaluation::Complete(report) => (MainFlowCheckCompletion::Complete, report),
             MainFlowEvaluation::Partial(report) => (MainFlowCheckCompletion::Partial, report),
