@@ -12,7 +12,9 @@ pub use comptime_result::{verify_observed_artifact_scalar, ComptimeIdentityError
 mod source_delta;
 pub use source_delta::{
     partition_cst_files, BaseCstProposal, BaseCstProposalBinding, CstAddition, CstDelta,
+    PrepareBaseDeltaCut, PrepareBaseDeltaOutcome, PrepareBaseDeltaReply, PrepareBaseDeltaRequest,
     SourceDeltaCommit, SourceDeltaPublication, SourceIndexAddition, BASE_CST_DELTA_VERSION,
+    PREPARE_BASE_DELTA_VERSION,
 };
 
 mod build_diagnostics;

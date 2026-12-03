@@ -1,6 +1,6 @@
 //! Client-owned, selected-predecessor base CST delta. A proposal does not
 //! confer a daemon lease, prepare compile-time IR, or publish a snapshot.
-use super::{BuildSourceSelection, FileEntry, FileKey, Kind, Node, NodeId};
+use super::{BuildSessionCommandId, BuildSourceSelection, FileEntry, FileKey, Kind, Node, NodeId};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -41,6 +41,66 @@ pub struct BaseCstProposal {
     pub attempt: i64,
     pub files: Vec<CstDelta>,
     pub source_index: Vec<SourceIndexAddition>,
+}
+
+/// Versioned base-CST portion of PrepareDelta. Workspace/target authority
+/// is supplied by the selected transport owner, not by a frame.
+pub const PREPARE_BASE_DELTA_VERSION: u16 = 1;
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrepareBaseDeltaRequest {
+    pub version: u16,
+    pub id: BuildSessionCommandId,
+    pub proposal: BaseCstProposal,
+}
+
+/// Correlation data only. An echoed command/attempt is not a lease, a
+/// source selection, or a semantic snapshot. The client must separately
+/// attest its connection and retain its own selected/pending CAS cut.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrepareBaseDeltaCut {
+    pub id: BuildSessionCommandId,
+    pub base: NodeId,
+    pub root: NodeId,
+    pub attempt: i64,
+}
+
+impl PrepareBaseDeltaRequest {
+    pub fn cut(&self) -> PrepareBaseDeltaCut {
+        PrepareBaseDeltaCut { id: self.id, base: self.proposal.base, root: self.proposal.root,
+            attempt: self.proposal.attempt }
+    }
+}
+
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrepareBaseDeltaReply {
+    pub version: u16,
+    pub cut: PrepareBaseDeltaCut,
+    pub outcome: PrepareBaseDeltaOutcome,
+}
+
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PrepareBaseDeltaOutcome {
+    /// Visible immutable base source only. No semantic phase or configured
+    /// tool has run, and no durable snapshot pin is implied.
+    Prepared { validated_files: usize, written_records: usize, already_present: bool, conflicts: usize },
+    /// The exact predecessor is absent. New replay/authorization must not
+    /// be inferred from this reply, which contains only the refused cut.
+    ReplayRequired,
+}
+
+impl PrepareBaseDeltaReply {
+    /// Check the exact reply against independently held client correlation.
+    /// ASCII/JSON/Serde validity and a matching cut do not authenticate a peer.
+    pub fn matches(&self, expected: PrepareBaseDeltaCut, held: &BaseCstProposalBinding) -> bool {
+        self.version == PREPARE_BASE_DELTA_VERSION && self.cut == expected
+            && self.cut.base == held.selected.root && self.cut.root == held.proposed
+            && self.cut.attempt == held.attempt
+    }
 }
 
 /// A change in file provenance: each root identifies the authored CST,
