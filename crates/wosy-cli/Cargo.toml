@@ -19,6 +19,7 @@ toml_edit = { workspace = true, optional = true }
 wosy-compiler.workspace = true
 wosy-project.workspace = true
 wosy-syntax.workspace = true
+wosy-stdlib-source.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1.1.4", features = ["fs"], optional = true }

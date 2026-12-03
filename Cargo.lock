@@ -788,6 +788,7 @@ dependencies = [
  "toml_edit",
  "wosy-compiler",
  "wosy-project",
+ "wosy-stdlib-source",
  "wosy-syntax",
 ]
 

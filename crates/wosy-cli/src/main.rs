@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use wosy_compiler::{
     analyze_scalar_build, emit_scalar_build_project_artifact_llvm,
     emit_scalar_build_single_module_artifact_llvm, emit_scalar_build_wasm_root_exports_artifact_llvm,
-    parse_source_with_snapshot, prepare_scalar_project, publication, serialize_publication, LlvmPartition, ParseOutput,
+    parse_source_with_snapshot, prepare_scalar_project, prepare_scalar_release_project, publication, serialize_publication, LlvmPartition, ParseOutput,
     ScalarPreparationInputs, ScalarTargetLayout,
 };
 #[cfg(feature = "internal-checker")]
@@ -428,6 +428,11 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
         .source_observations
         .iter()
         .map(|observation| {
+            let linked = release_access_observation()?;
+            if observation.source.project == linked.source.project {
+                return (observation.source == linked.source).then_some(linked)
+                    .ok_or_else(|| "unknown toolchain source observation".to_owned());
+            }
             let content_revision = if let Some((package, checkout)) =
                 configuration.git_package(&observation.source.package)?
             {
@@ -848,7 +853,7 @@ fn compile_project_with_persistence(
         .map_err(|failure| failure.report("build"))?;
     #[cfg(test)]
     routing_observations::record(|counts| counts.preparations += 1);
-    let prepared = prepare_scalar_project(
+    let prepared = prepare_scalar_release_project(
         declarations,
         initialization_order,
         ScalarPreparationInputs { target_layout },
@@ -878,15 +883,33 @@ fn compile_project_with_persistence(
         routing_observations::record(|counts| counts.project_emissions += 1);
         emit_scalar_build_project_artifact_llvm(&validation)?
     };
-    let source_observations = graph
+    let mut source_observations = graph
         .nodes
         .into_iter()
         .map(|node| SourceObservation {
             source: node.source,
             content_revision: node.content_revision,
         })
-        .collect();
+        .collect::<Vec<_>>();
+    if let Some(source) = prepared.checked_access_source() {
+        let linked = release_access_observation()?;
+        if source != &compiler_source_identity(&linked.source, &linked.content_revision) {
+            return Err("release checked-access source identity changed during preparation".to_owned());
+        }
+        source_observations.push(linked);
+    }
     Ok((llvm, source_observations))
+}
+
+fn release_access_observation() -> Result<SourceObservation, String> {
+    let access = wosy_stdlib_source::CheckedAccessComponent::linked();
+    Ok(SourceObservation {
+        source: wosy_project::SourceIdentity::new(
+            access.project().to_owned(), access.package().to_owned(),
+            PackageRelativePath::new(access.path().into())?,
+        ),
+        content_revision: wosy_project::ContentRevision(access.revision().to_owned()),
+    })
 }
 
 fn scalar_target_layout(layout: wosy_project::TargetLayout) -> ScalarTargetLayout {
