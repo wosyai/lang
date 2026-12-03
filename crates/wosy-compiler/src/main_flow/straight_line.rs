@@ -193,7 +193,7 @@ impl StraightLineCheck {
         };
         let lexical_name=|frame:FunctionKey,expression:&Expr| -> Result<crate::ReferenceBindingId,Fault>{
             let nodes=&closed_functions.get(&frame).ok_or("missing prepared Check body for a lexical value")?.2;
-            let Some(crate::scalar::reference::PlainNameIdentity::Lexical(identity))=nodes.plain_name(expression)
+            let Some(identity)=nodes.checked_lexical_use(expression)
                 else {return Err("unsupported prepared callable name (expected lexical storage)".into());};
             Ok(identity.clone())
         };

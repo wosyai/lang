@@ -2390,3 +2390,44 @@ bool(bool) dormant = fn(input) {{
     check(Some("--dependencies"),22,b"alternatedormant");
     check(None,0,b"");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn check_uses_canonical_local_occurrences_in_called_and_dormant_typed_bodies() {
+    let project=project();
+    let text=r#"%%start
+bool(bool) inner = fn(flag) {
+    bool local = !flag;
+    core.require(local, { .stdout = "inner"; .stderr = ""; .code = 23; .files = []; });
+    local
+};
+bool(bool) outer = fn(flag) {
+    bool local = inner(flag);
+    core.require(local, { .stdout = "outer"; .stderr = ""; .code = 27; .files = []; });
+    local
+};
+bool(bool) dormant = fn(flag) {
+    bool local = !flag;
+    core.require(local, { .stdout = "dormant"; .stderr = ""; .code = 31; .files = []; });
+    local
+};
+bool called = outer(true);
+%%end"#;
+    let check=|source:&str, scope, code, stdout:&[u8]| {
+        fs::write(project.0.join("main.w"),source).unwrap();
+        for profile in ["dev","wasm"] {
+            let mut args=vec!["check","--profile",profile];
+            args.extend(scope);
+            let output=std::process::Command::new(env!("CARGO_BIN_EXE_wosy")).current_dir(&project.0)
+                .args(&args).output().unwrap();
+            assert_eq!(output.status.code(),Some(code),"{args:?}: {}",String::from_utf8_lossy(&output.stderr));
+            assert_eq!(output.stdout,stdout);
+        }
+    };
+    check(text,None,23,b"innerouterdormant");
+    check(text,Some("--main-flow-only"),23,b"innerouter");
+    let passed=text.replace("outer(true)","outer(false)");
+    check(&passed,Some("--main-flow-only"),0,b"");
+    check(&passed,None,31,b"dormant");
+    check(&text.replace("bool local = !flag","bool local = 9"),None,1,b"");
+}

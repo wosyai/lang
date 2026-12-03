@@ -965,6 +965,11 @@ impl<'a> CallableBodyCallNodes<'a> {
         ),&slot.ty))
     }
 
+    pub(crate) fn checked_lexical_use(&self,value:&ScalarExpression)->Option<&'a crate::scalar::ReferenceBindingId>{
+        let PlainNameIdentity::Lexical(identity)=self.plain_name(value)? else {return None;};
+        Some(identity)
+    }
+
     pub(crate) fn plain_name(&self, value: &ScalarExpression) -> Option<&'a PlainNameIdentity> {
         let ordinal = *self
             .proof_nodes
