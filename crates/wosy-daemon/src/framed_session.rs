@@ -709,6 +709,119 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a disposable store with an acknowledged source fixture"]
+    fn expired_cold_replay_does_not_publish_before_a_fresh_authenticated_open() {
+        use std::sync::{atomic::{AtomicUsize, Ordering}, Mutex};
+        let (path, selected, _) = fixture();
+        let cold_path = path.with_extension("cold-cut-fixture");
+        let lifetime = Duration::from_secs(10);
+        let start_recovery = || Request::StartRecoverable { version: BUILD_RECONCILIATION_VERSION };
+        let limits = BaseCstAdmissionLimits {
+            records: usize::MAX, record_bytes: usize::MAX, graph_edges: usize::MAX,
+            expanded_record_bytes: usize::MAX, cst_occurrences: usize::MAX, cst_depth: usize::MAX,
+            authored_bytes: usize::MAX,
+        };
+        let runtime = Builder::new_current_thread().enable_time().build().unwrap();
+        runtime.block_on(async {
+            let warm = SourceStore::open(&path, 8 << 20).unwrap();
+            let root = selected.root;
+            let replay = {
+                let (tx, _source) = warm.begin_source_read(root).unwrap().unwrap();
+                let mut pending = vec![root];
+                let mut replay = Delta::default();
+                while let Some(id) = pending.pop() {
+                    if replay.nodes.contains_key(&id) { continue; }
+                    let node = crate::read_verified_node_with(&tx, id, |_| Ok(())).unwrap();
+                    pending.extend_from_slice(&node.children);
+                    replay.nodes.insert(id, node.encode());
+                }
+                replay
+            };
+            warm.close().await.unwrap();
+            let duplicate = Delta { nodes: replay.nodes.clone() };
+
+            let cold = Arc::new(SourceStore::open(&cold_path, 8 << 20).unwrap());
+            let one = NonZeroUsize::MIN;
+            let mut worker = SourceStorageWorker::new(Arc::clone(&cold), Handle::current(), one, one, one).unwrap();
+            let (mut client, stream) = io::duplex(256);
+            let (probe, ()) = tokio::join!(
+                worker.serve_recoverable_build_session(stream, selected.clone(), None, limits, lifetime),
+                async {
+                    send_request(&mut client, 70, start_recovery()).await;
+                    let mut frames = SessionFrameReader::default();
+                    assert!(matches!(receive(&mut client, &mut frames, 70).await,
+                        Reply::ReplayRequired { source_root, .. } if source_root == root));
+                    assert!(frames.read::<_, BuildSessionResponse<Diagnostic>>(&mut client).await.unwrap().is_none());
+                },
+            );
+            assert_eq!(probe.unwrap(), BuildSessionEnd::ReplayRequired);
+            assert!(cold.snapshot(root).unwrap().is_none());
+
+            let phases = AtomicUsize::new(0);
+            let (enter, waiting) = tokio::sync::oneshot::channel();
+            let (drain, blocked) = mpsc::channel::<()>();
+            let registration = Mutex::new(Some((enter, blocked)));
+            worker.after_cancellable_phase(move || {
+                if phases.fetch_add(1, Ordering::SeqCst) == 1 {
+                    // Canonical delta has been verified and a write staged.
+                    // Do not expose the transaction to the commit until
+                    // after the original absolute opening cut has elapsed.
+                    let (enter, blocked) = registration.lock().unwrap().take().unwrap();
+                    enter.send(()).unwrap();
+                    blocked.recv_timeout(Duration::from_secs(10)).unwrap();
+                }
+            });
+            let (mut client, stream) = io::duplex(256);
+            let (expired, ()) = tokio::time::timeout(lifetime, async {
+                tokio::join!(
+                    worker.serve_recoverable_build_session(stream, selected.clone(), Some(replay), limits, Duration::from_secs(1)),
+                    async {
+                        send_request(&mut client, 71, start_recovery()).await;
+                        waiting.await.unwrap();
+                        assert!(SessionFrameReader::default().read::<_, BuildSessionResponse<Diagnostic>>(&mut client)
+                            .await.unwrap().is_none());
+                    },
+                )
+            }).await.unwrap();
+            assert_eq!(expired.unwrap(), BuildSessionEnd::Expired);
+            assert!(cold.snapshot(root).unwrap().is_none());
+            assert!(matches!(worker.try_slot(), Err(StorageAdmissionError::Busy)));
+            drain.send(()).unwrap();
+            tokio::time::timeout(lifetime, async {
+                loop {
+                    if let Ok(slot) = worker.try_slot() { drop(slot); break; }
+                    tokio::task::yield_now().await;
+                }
+            }).await.unwrap();
+            assert!(cold.snapshot(root).unwrap().is_none());
+            assert_eq!(cold.diagnostic_job_rows(root).unwrap(), 0);
+            drop(worker);
+            Arc::into_inner(cold).unwrap().close().await.unwrap();
+
+            let cold = Arc::new(SourceStore::open(&cold_path, 8 << 20).unwrap());
+            assert!(cold.snapshot(root).unwrap().is_none());
+            let worker = SourceStorageWorker::new(Arc::clone(&cold), Handle::current(), one, one, one).unwrap();
+            let (mut client, stream) = io::duplex(256);
+            let (restored, ()) = tokio::join!(
+                worker.serve_recoverable_build_session(stream, selected, Some(duplicate), limits, lifetime),
+                async {
+                    send_request(&mut client, 72, start_recovery()).await;
+                    let mut frames = SessionFrameReader::default();
+                    assert!(matches!(receive(&mut client, &mut frames, 72).await,
+                        Reply::RecoverableStarted { source_root, .. } if source_root == root));
+                    send_request(&mut client, 73, Request::Disconnect).await;
+                    assert!(matches!(receive(&mut client, &mut frames, 73).await, Reply::Closed));
+                },
+            );
+            assert_eq!(restored.unwrap(), BuildSessionEnd::Disconnected);
+            assert!(cold.snapshot(root).unwrap().is_some());
+            assert_eq!(cold.diagnostic_job_rows(root).unwrap(), 0);
+            drop(worker);
+            Arc::into_inner(cold).unwrap().close().await.unwrap();
+        });
+    }
+
+    #[test]
     #[ignore = "requires a disposable store with two admitted source fixture roots"]
     fn framed_lifecycle_releases_session_without_aborting_running_work() {
         let (path, selection, scope) = fixture();
