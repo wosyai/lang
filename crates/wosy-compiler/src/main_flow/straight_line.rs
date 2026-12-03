@@ -58,22 +58,28 @@ impl NativeMainFlowChecker for StraightLineCheck {
         for item in &checked.project().modules[0].items {
             let ScalarItem::Function(function) = item else { continue };
             let ScalarType::Callable { parameters, outputs } = &function.signature else { return Err("expected Check function signature".into()); };
-            if !parameters.is_empty() || !function.generic_parameters.is_empty() || !function.overload_arms.is_empty()
+            if parameters.iter().any(|ty| *ty!=ScalarType::Bool) || !function.generic_parameters.is_empty() || !function.overload_arms.is_empty()
                 || outputs.outputs.len()!=1 || outputs.outputs[0].ty!=ScalarType::Bool || function.body.unsafe_context
                 || function.body.items.len() != 1 || function.body.terminated_items.as_slice() != [false]
             { return Err("unsupported Check function body or signature".into()); }
-            let [Expr::Boolean {value,..}] = function.body.expressions.as_slice() else {
+            let [body] = function.body.expressions.as_slice() else {
                 return Err("Check function must have a single closed bool return".into());
             };
-            closed_functions.insert((function.name_span.start,function.name_span.end),*value);
+            // Validate the closed expression shape without executing a call or publishing effects.
+            let typing_locals: BTreeMap<_,_> = function.parameters.iter().map(|name| (name.as_str(), false)).collect();
+            closed_bool(body, &typing_locals, &|_,_| Err("Check function body contains a nested call".into()))?;
+            closed_functions.insert((function.name_span.start,function.name_span.end),(&function.parameters,body));
         }
-        let evaluate_call = |expression:&Expr| -> Result<bool,Fault> {
+        let evaluate_call = |expression:&Expr, arguments:&[bool]| -> Result<bool,Fault> {
             let call=facts.checked_direct_call(expression).map_err(|e| format!("Check call resolution: {e:?}"))?;
-            if call.declaration.source != cst.source || !call.parameters.is_empty()
+            if call.declaration.source != cst.source || call.parameters.len()!=arguments.len() || call.parameters.iter().any(|ty| *ty != ScalarType::Bool)
                 || call.outputs.len()!=1 || call.outputs[0].ty!=ScalarType::Bool
             { return Err("unsupported Check call target".into()); }
             let span=call.declaration.range;
-            closed_functions.get(&(span.start,span.end)).copied().ok_or_else(|| "unsupported prepared Check declaration".into())
+            let (parameters,body) = closed_functions.get(&(span.start,span.end)).copied().ok_or("unsupported prepared Check declaration")?;
+            if parameters.len() != arguments.len() { return Err("Check declaration arity mismatch".into()); }
+            let locals = parameters.iter().map(String::as_str).zip(arguments.iter().copied()).collect();
+            closed_bool(body,&locals,&|_,_| Err("Check function body contains a nested call".into()))
         };
         for item in &checked.project().modules[0].items {
             if matches!(item,ScalarItem::Function(_)) {continue;}
@@ -119,14 +125,23 @@ impl NativeMainFlowChecker for StraightLineCheck {
 
 // Lower and evaluate pure closed boolean operators with an explicit stack.
 // Both operands must still type as bool even when one operand decides the value.
-fn closed_bool(expression:&Expr,locals:&BTreeMap<&str,bool>, evaluate_call:&impl Fn(&Expr)->Result<bool,Fault>)->Result<bool,Fault> {
+fn closed_bool(expression:&Expr,locals:&BTreeMap<&str,bool>, evaluate_call:&impl Fn(&Expr,&[bool])->Result<bool,Fault>)->Result<bool,Fault> {
     use crate::scalar::{BinaryOperator as B,UnaryOperator as U};
-    enum Step<'a> { Visit(&'a Expr), Not, Binary(&'a B) }
+    enum Step<'a> { Visit(&'a Expr), Not, Binary(&'a B), Call(&'a Expr,usize) }
     let mut agenda=vec![Step::Visit(expression)];
     let mut values=Vec::new();
     while let Some(step)=agenda.pop() {
         match step {
-            Step::Visit(call @ Expr::Call{..})=>values.push(evaluate_call(call)?),
+            Step::Visit(call @ Expr::Call{arguments,..})=>{
+                agenda.push(Step::Call(call,arguments.len()));
+                agenda.extend(arguments.iter().rev().map(Step::Visit));
+            }
+            Step::Call(call,arity)=>{
+                let start=values.len().checked_sub(arity).ok_or("missing typed call argument")?;
+                let value=evaluate_call(call,&values[start..])?;
+                values.truncate(start);
+                values.push(value);
+            }
             Step::Visit(Expr::Name{name,..})=>values.push(*locals.get(name.as_str()).ok_or("unknown Check boolean binding")?),
             Step::Visit(Expr::Boolean{value,..})=>values.push(*value),
             Step::Visit(Expr::Unary{operator:U::LogicalNot,operand,..})=>{agenda.push(Step::Not);agenda.push(Step::Visit(operand));}
