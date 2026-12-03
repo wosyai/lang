@@ -10229,11 +10229,16 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                     };
                     #[cfg(feature = "internal-checker")]
                     if let Some((source, trace)) = &roots.startup_trace {
-                        let ordinary_bool = trace.borrow().admits_typed_ordinary_startup()
-                            && matches!(structure.checker_ordinary_booleans.get(condition),
-                                Some(super::reference::CheckerOrdinaryBoolean::Binding(_)));
+                        // The same typed comparison already split the exact
+                        // row. Admit its source event only if exactly one
+                        // successor is reachable; effectful guards still need
+                        // their own authenticated execution route.
+                        let ordinary_exact_guard = trace.borrow().admits_typed_ordinary_startup()
+                            && (matches!(structure.checker_ordinary_booleans.get(condition),
+                                Some(super::reference::CheckerOrdinaryBoolean::Binding(_)))
+                                || structure.checker_ordinary_integer_comparisons.contains_key(condition));
                         if evaluated_guard.1.is_some()
-                            || !(ordinary_bool || matches!(structure.checker_branches.get(condition),
+                            || !(ordinary_exact_guard || matches!(structure.checker_branches.get(condition),
                                 Some(CheckerPredicate::Boolean(_) | CheckerPredicate::Integer(_))))
                             || yes.is_unreachable() == no.is_unreachable()
                         { return None; }
@@ -10336,11 +10341,16 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                     };
                     #[cfg(feature = "internal-checker")]
                     if let Some((source, trace)) = &roots.startup_trace {
-                        let ordinary_bool = trace.borrow().admits_typed_ordinary_startup()
-                            && matches!(structure.checker_ordinary_booleans.get(condition),
-                                Some(super::reference::CheckerOrdinaryBoolean::Binding(_)));
+                        // The same typed comparison already split the exact
+                        // row. Admit its source event only if exactly one
+                        // successor is reachable; effectful guards still need
+                        // their own authenticated execution route.
+                        let ordinary_exact_guard = trace.borrow().admits_typed_ordinary_startup()
+                            && (matches!(structure.checker_ordinary_booleans.get(condition),
+                                Some(super::reference::CheckerOrdinaryBoolean::Binding(_)))
+                                || structure.checker_ordinary_integer_comparisons.contains_key(condition));
                         if evaluated_guard.1.is_some()
-                            || !(ordinary_bool || matches!(structure.checker_branches.get(condition),
+                            || !(ordinary_exact_guard || matches!(structure.checker_branches.get(condition),
                                 Some(CheckerPredicate::Boolean(_) | CheckerPredicate::Integer(_))))
                             || yes.is_unreachable() == no.is_unreachable()
                         { return None; }
