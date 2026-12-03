@@ -59,7 +59,7 @@ pub fn prepare_wasip1_comptime_inputs(
     root: &Path, selection: Wasip1ComptimeInputSelection<'_>,
 ) -> Result<(PreparedSources, PreparedWasip1ComptimeInputs), String> {
     let (prepared, files, _, attachment) =
-        prepare_from_observation(root, Some(selection.target), None, None, None, None, Some(selection))
+        prepare_from_observation(root, Some(selection.target), None, None, None, None, Some(selection), false)
             .map_err(|error| match error {
                 ObservationError::Source(message) => message,
                 ObservationError::LiveRead(_) | ObservationError::Changed =>
