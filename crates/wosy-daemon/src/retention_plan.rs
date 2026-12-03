@@ -1063,6 +1063,29 @@ impl SourceStore {
             Ok(())
         })?;
 
+        // Partial attachments are roots only under their published owner.
+        // The support children were visited by the owning source closure;
+        // this reachability pass accounts for their separately indexed state.
+        rows(&tx, super::semantic_snapshot::CHECK_PARTIAL_BY_OWNER, |catalog, value| {
+            let (source, id, node) = super::semantic_snapshot::inspect_partial_attachment(&tx, true, catalog, value)?;
+            if !published.contains(&source) { return Err("Check partial outlived its source index".into()); }
+            let classes = if candidates.contains(&source) { CANDIDATE } else { PROTECTED };
+            if let Some(existing) = marks.nodes.get_mut(&id) {
+                existing.classes |= classes;
+            } else {
+                if marks.nodes.len() >= limit { return Err("source retention plan exceeded node budget".into()); }
+                marks.nodes.insert(id, Mark { classes, graph_classes: [0; 2],
+                    encoded_bytes: node.encoded_len(), is_projection: false });
+            }
+            framed_hash(&mut epoch, catalog);
+            framed_hash(&mut epoch, value);
+            Ok(())
+        })?;
+        rows(&tx, super::semantic_snapshot::CHECK_PARTIAL_BY_SUPPORT, |catalog, value| {
+            let _ = super::semantic_snapshot::inspect_partial_attachment(&tx, false, catalog, value)?;
+            Ok(())
+        })?;
+
         let mut report = SourceRetentionPlan {
             protection_epoch: NodeId(*epoch.finalize().as_bytes()),
             nominated_roots: nominated.len(),

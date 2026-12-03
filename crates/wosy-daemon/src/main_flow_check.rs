@@ -542,29 +542,53 @@ impl<C: EmbeddedMainFlowChecker> MainFlowCheckCoordinator<C> {
                 store.find_check_partials(&selected,
                     modules.iter().chain(coarse.iter().filter(|_| read_coarse)))?
             } else { Vec::new() };
-            let previous = if read_coarse {
-                match retained.pop().flatten() {
-                    Some(bytes) => owner.checker.decode_partial(&selected, &bytes)?.map(Arc::new),
-                    None => None,
-                }
-            } else { previous };
+            let coarse_checkpoint = if read_coarse { retained.pop().flatten() } else { None };
+            let previous = match (&coarse_checkpoint, previous) {
+                (Some(prior), None) => owner.checker.decode_partial(&selected, &prior.bytes)?.map(Arc::new),
+                (_, previous) => previous,
+            };
+            let (inherited_modules, retained): (Vec<_>, Vec<_>) = retained.into_iter()
+                .map(|state| match state {
+                    Some(state) => (state.inherited, Some(state.bytes)),
+                    None => (false, None),
+                }).unzip();
             let origin = if previous.is_some() || retained.iter().any(Option::is_some) {
                 MainFlowCheckOrigin::Resumed
             } else { MainFlowCheckOrigin::Derived };
             let evaluated = owner.checker.evaluate_with_module_partials(&selected, previous.as_deref(), &retained)?;
             let continuation = match &evaluated {
-                MainFlowEvaluation::Partial(report) if owner.accepts_epoch(key.epoch) => {
+                MainFlowEvaluation::Partial(_) | MainFlowEvaluation::Complete(_) if owner.accepts_epoch(key.epoch) => {
                     let mut artifacts = Vec::new();
+                    let partial_report = match &evaluated {
+                        MainFlowEvaluation::Partial(report) => Some(report),
+                        _ => None,
+                    };
                     if let Some(coarse) = coarse {
-                        if let Some(bytes) = owner.checker.encode_partial(report)? {
-                            artifacts.push((coarse, bytes));
+                        let next = match partial_report {
+                            Some(report) => owner.checker.encode_partial(report)?,
+                            None => None,
+                        };
+                        if let Some(bytes) = next {
+                            artifacts.push((coarse, bytes, false));
+                        } else if let Some(prior) = coarse_checkpoint.filter(|prior| prior.inherited && previous.is_some()) {
+                            artifacts.push((coarse, prior.bytes, true));
                         }
                     }
                     let mut modules = modules.into_iter().map(Some).collect::<Vec<_>>();
-                    for (index, payload) in owner.checker.encode_module_partials(report)? {
-                        let support = modules.get_mut(index).and_then(Option::take)
-                            .ok_or("invalid or duplicate module continuation index")?;
-                        artifacts.push((support, payload));
+                    if let Some(report) = partial_report {
+                        for (index, payload) in owner.checker.encode_module_partials(report)? {
+                            let support = modules.get_mut(index).and_then(Option::take)
+                                .ok_or("invalid or duplicate module continuation index")?;
+                            artifacts.push((support, payload, false));
+                        }
+                    }
+                    // A compatible checkpoint already used by this selected
+                    // root should survive retirement of its original author.
+                    // Never overwrite a more recent result in the new owner.
+                    for ((support, inherited), bytes) in modules.into_iter().zip(inherited_modules).zip(retained) {
+                        if let (Some(support), true, Some(bytes)) = (support, inherited, bytes) {
+                            artifacts.push((support, bytes, true));
+                        }
                     }
                     store.stage_check_partials(&selected, artifacts)?
                 }
