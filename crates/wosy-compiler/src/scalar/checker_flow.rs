@@ -5176,12 +5176,14 @@ pub(super) use super::analysis_budget::{charge_call_work, MAX_ACTUAL_CALL_DEPTH}
 #[cfg(test)]
 pub(super) use super::analysis_budget::FORMER_TRANSFER_CEILING;
 
+#[derive(Debug, PartialEq, Eq)]
 pub(super) struct IntegerReturnPartition {
     span: super::ByteSpan,
     input: Rc<IntegerSet>,
     output: IntegerPartitionOutput,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum IntegerPartitionOutput {
     Singleton(Rc<IntegerSet>),
     InputAlias,
@@ -5192,10 +5194,21 @@ enum IntegerPartitionOutput {
 // the original input partition, so refining a returned value can refine
 // another view of that same activation, but never a separate ABI call.
 #[cfg(feature = "internal-checker")]
+#[derive(Debug)]
 pub(super) struct InitializerIntegerView {
     domain: Rc<std::cell::RefCell<IntegerSet>>,
     pieces: Vec<IntegerReturnPartition>,
 }
+
+#[cfg(feature = "internal-checker")]
+impl PartialEq for InitializerIntegerView {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.domain, &other.domain) && self.pieces == other.pieces
+    }
+}
+
+#[cfg(feature = "internal-checker")]
+impl Eq for InitializerIntegerView {}
 
 #[cfg(feature = "internal-checker")]
 impl InitializerIntegerView {
