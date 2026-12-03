@@ -2176,3 +2176,59 @@ fn seed_selected_cst_for_daemon_recovery_fixture() {
         store.close().await.unwrap();
     });
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn diagnostic_owner_recovers_after_unclean_exit_without_reusing_lease_epoch() {
+    const CHILD: &str = "WOSY_TEST_DISPOSABLE_DIAGNOSTIC_EXIT";
+    const EXIT_AFTER_ADMISSION: i32 = 79;
+    let runtime = || tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let time = Duration::from_secs(10);
+    if let Some(path) = std::env::var_os(CHILD).map(PathBuf::from) {
+        runtime().block_on(async {
+            let client = client(&path);
+            let selected = client.acknowledged_build_source("app").unwrap().unwrap();
+            let store = Arc::new(SourceStore::open(&path.join("store"), 8 << 20).unwrap());
+            let worker = storage(&store);
+            let session = worker.open_build_diagnostics(selected, time).await.unwrap().unwrap();
+            let job = session.begin_diagnostic_job("dev".into()).await.unwrap().unwrap();
+            assert!(session.begin_diagnostic_job("dev".into()).await.unwrap().is_none());
+            fs::write(path.join("owner-epoch"), job.owner_epoch().to_string()).unwrap();
+            // This test child owns only the disposable store. Skip all Rust
+            // destructors, including session release and graceful tree close.
+            std::process::exit(EXIT_AFTER_ADMISSION);
+        });
+        unreachable!();
+    }
+
+    let workspace = project();
+    let path = workspace.0.join("store");
+    let selected = runtime().block_on(async {
+        let mut cli = client(&workspace.0);
+        let store = SourceStore::open(&path, 8 << 20).unwrap();
+        select(&mut cli, &store).await;
+        let selected = cli.acknowledged_build_source("app").unwrap().unwrap();
+        store.close().await.unwrap();
+        selected
+    });
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "diagnostic_owner_recovers_after_unclean_exit_without_reusing_lease_epoch"])
+        .env(CHILD, &workspace.0).output().unwrap();
+    assert_eq!(child.status.code(), Some(EXIT_AFTER_ADMISSION),
+        "child did not reach the committed admission: {}", String::from_utf8_lossy(&child.stderr));
+    let previous: u64 = fs::read_to_string(workspace.0.join("owner-epoch")).unwrap().parse().unwrap();
+
+    runtime().block_on(async {
+        let store = Arc::new(SourceStore::open(&path, 8 << 20).unwrap());
+        let worker = storage(&store);
+        let session = worker.open_build_diagnostics(selected.clone(), time).await.unwrap().unwrap();
+        let job = session.begin_diagnostic_job("dev".into()).await.unwrap().unwrap();
+        assert_eq!(job.source_root(), selected.root);
+        assert_eq!(job.owner_epoch(), previous + 1);
+        assert!(session.release_diagnostic_job(job).await.unwrap());
+        session.release();
+        drop(worker);
+        Arc::into_inner(store).unwrap().close().await.unwrap();
+    });
+    assert!(!workspace.0.join(".wosy/artifacts").exists());
+}
