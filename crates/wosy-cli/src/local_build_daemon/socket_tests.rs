@@ -192,7 +192,7 @@ async fn run() {
         |selection, replay| {
             assert_eq!(&selection, current.selection());
             assert!(replay.is_none(), "an old generation may not submit a replay");
-            std::future::ready(Ok(once.take().expect("no second cold connection")));
+            std::future::ready(Ok(once.take().expect("no second cold connection")))
         }));
     assert!(poll_fn(|context| Poll::Ready(request.as_mut().poll(context).is_pending())).await);
     let previous = fs::read(&entry).unwrap();
