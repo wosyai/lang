@@ -45,6 +45,12 @@ def main():
                 ):
                     (src / "main.w").write_text(MAIN.format(namespace=namespace, goal=reached))
                     (src / "dormant.w").write_text(DORMANT.format(goal=dormant))
+                    actual = subprocess.run([binary, "check", "--main-flow-only"],
+                                            cwd=root, capture_output=True, timeout=15)
+                    has_reached_failure = reached == "out != 3"
+                    assert actual.returncode == int(has_reached_failure), (layout, namespace, reached, actual)
+                    assert (b"call returned 3" in actual.stderr) == has_reached_failure, actual
+                    assert b"src/dormant.w" not in actual.stderr, actual
                     for flags in ((), ("--max-errors", "2"), ("--all-errors",)):
                         result = subprocess.run([binary, "check", *flags],
                                                 cwd=root, capture_output=True, timeout=15)
