@@ -1675,3 +1675,23 @@ fn standalone_check_returns_from_nested_prepared_calls_without_losing_caller_bin
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn standalone_check_selects_reachable_recursive_branch_and_preserves_effects() {
+    let project=project();
+    let source=INPUT.replace("core.require(false,", "core.require(decide(false),")
+        .replace("%%start\n","%%start\nbool(bool) decide = fn(done) { if (done) { false } else { decide(true) } };\n");
+    for profile in ["dev","wasm"] {
+        for (text,status) in [(source.clone(),19),
+            (source.replace("{ false }","{ true }"),0),
+            (source.replace("decide(true)","decide(false)"),1)] {
+            fs::write(project.0.join("main.w"),text).unwrap();
+            let output=std::process::Command::new(env!("CARGO_BIN_EXE_wosy")).current_dir(&project.0)
+                .args(["check","--main-flow-only","--all-errors","--profile",profile]).output().unwrap();
+            assert_eq!(output.status.code(),Some(status),"{}",String::from_utf8_lossy(&output.stderr));
+            assert_eq!(output.stdout,if status==19 {b"first".as_slice()} else {b""});
+            if status==1 { assert!(String::from_utf8_lossy(&output.stderr).contains("repeated the same concrete input")); }
+        }
+    }
+}

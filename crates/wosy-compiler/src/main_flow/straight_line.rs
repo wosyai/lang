@@ -138,7 +138,7 @@ struct CallBody<'a> { key:FunctionKey, parameters:&'a [String], body:&'a Expr }
 fn closed_bool<'a>(expression:&'a Expr, locals:&BTreeMap<&'a str,bool>,
     resolve_call:&impl Fn(&'a Expr, Option<FunctionKey>,usize)->Result<CallBody<'a>,Fault>) -> Result<bool,Fault> {
     use crate::scalar::{BinaryOperator as B,UnaryOperator as U};
-    enum Step<'a> { Visit(&'a Expr), Not, Binary(&'a B), Call(&'a Expr,usize), Return(usize) }
+    enum Step<'a> { Visit(&'a Expr), Not, Binary(&'a B), Call(&'a Expr,usize), Return(usize), Choose(&'a Expr,&'a Expr) }
     let mut agenda=vec![Step::Visit(expression)];
     let mut values=Vec::new();
     let mut frames=vec![(None, locals.clone(), Vec::new())];
@@ -164,6 +164,23 @@ fn closed_bool<'a>(expression:&'a Expr, locals:&BTreeMap<&'a str,bool>,
                 let (key,_,arguments)=frames.pop().ok_or("missing Check return frame")?;
                 active.remove(&(key.ok_or("cannot return from the source root")?,arguments));
                 if values.len()!=start+1 { return Err("invalid checked return stack".into()); }
+            }
+            Step::Visit(Expr::If{condition,then_branch,else_branch,..})=>{
+                let [ScalarBlockItem::Expression(yes)]=then_branch.items.as_slice() else {
+                    return Err("unsupported checked true branch body".into());
+                };
+                let [ScalarBlockItem::Expression(no)]=else_branch.items.as_slice() else {
+                    return Err("unsupported checked false branch body".into());
+                };
+                if then_branch.unsafe_context || else_branch.unsafe_context
+                    || then_branch.terminated_items.as_slice()!=[false]
+                    || else_branch.terminated_items.as_slice()!=[false]
+                { return Err("expected checked boolean value in both branches".into()); }
+                agenda.extend([Step::Choose(yes,no),Step::Visit(condition)]);
+            }
+            Step::Choose(yes,no)=>{
+                let condition=values.pop().ok_or("missing checked branch condition")?;
+                agenda.push(Step::Visit(if condition {yes} else {no}));
             }
             Step::Visit(Expr::Name{name,..})=>values.push(*frames.last().and_then(|frame|frame.1.get(name.as_str())).ok_or("unknown Check boolean binding")?),
             Step::Visit(Expr::Boolean{value,..})=>values.push(*value),
