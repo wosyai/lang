@@ -5,9 +5,10 @@ use crate::scalar::ScalarType;
 use crate::scalar::{derive_scalar_declarations_from_cst, ScalarBlockItem, ScalarExpression as Expr, ScalarItem};
 use wosy_syntax::{ByteSpan, SyntaxKind};
 
-pub struct StraightLineCheck { image: [u8; 32], package: bool }
+pub struct StraightLineCheck { image: [u8; 32], package: bool, dependencies:bool }
 impl StraightLineCheck {
-    pub fn new(image: [u8; 32]) -> Self { Self { image, package:false } }
+    pub fn new(image: [u8; 32]) -> Self { Self { image, package:false, dependencies:false } }
+    pub fn including_dependencies(mut self)->Self {self.package=true;self.dependencies=true;self}
     pub fn including_package(mut self, package:bool)->Self { self.package=package; self }
 }
 
@@ -26,11 +27,60 @@ impl NativeMainFlowChecker for StraightLineCheck {
     type Evidence = Vec<(SourceSpan,u64)>;
     fn accepts_graph(&self)->bool {true}
     fn accepts_locked_git_graph(&self)->bool {true}
+    fn accepts_dependency_roots(&self)->bool {self.dependencies}
     fn version(&self) -> NativeMainFlowVersion {
-        NativeMainFlowVersion { image: self.image, semantics: if self.package { *b"WOSY package obligation rules v1" } else { *b"WOSY literal obligation rules v1" }, evidence_schema: *b"WOSY Check scalar witness ABI v2" }
+        NativeMainFlowVersion { image: self.image, semantics: if self.dependencies { *b"WOSY dependency Check roots v001" } else if self.package { *b"WOSY package obligation rules v1" } else { *b"WOSY literal obligation rules v1" }, evidence_schema: *b"WOSY Check scalar witness ABI v2" }
     }
     fn check(&self, source: &NativeMainFlowSource, _: Option<&NativeCheckReport<Self::Evidence>>) -> Result<NativeCheckProgress<Self::Evidence>, Fault> {
-        let cst = source.canonical();
+        if source.dependency_roots.is_some()!=self.dependencies {
+            return Err("Check evaluator scope does not match authenticated source".into());
+        }
+        let graph=std::iter::once((&source.parsed,&source.entry_bindings))
+            .chain(source.graph.iter().map(|(source,bindings)|(source,bindings))).collect::<Vec<_>>();
+        let mut scopes=vec![vec![0]];
+        let mut packages=BTreeMap::<_,Vec<_>>::new();
+        for &index in source.dependency_roots.iter().flatten() {
+            packages.entry(&graph[index].0.result().source.package).or_default().push(index);
+        }
+        scopes.extend(packages.into_values());
+        let index=graph.iter().enumerate().map(|(index,(parse,_))|(&parse.result().source,index))
+            .collect::<std::collections::HashMap<_,_>>();
+        let mut output=Vec::new();
+        for roots in scopes {
+            let mut members=std::collections::BTreeSet::new();
+            let mut pending=roots.clone();
+            while let Some(proposed)=pending.pop(){
+                if !members.insert(proposed){continue;}
+                for edge in graph[proposed].1 {
+                    pending.push(*index.get(&edge.target).ok_or("authenticated namespace target missing")?);
+                }
+            }
+            let members=members.into_iter().collect::<Vec<_>>();
+            let initialized=source.initialization_order.iter().filter(|key|index.get(key)
+                .is_some_and(|index|members.binary_search(index).is_ok())).cloned().collect();
+            let prepared=members.iter().map(|member|graph[*member]).collect::<Vec<_>>();
+            let roots=roots.iter().map(|root|members.binary_search(root).expect("admitted root selected")).collect::<Vec<_>>();
+            match self.check_package(&prepared,&roots,initialized,source.layout())? {
+                NativeCheckProgress::Complete(report)=>output.extend(report.0),
+                other=>return Ok(other),
+            }
+        }
+        let mut seen=std::collections::BTreeSet::new();
+        output.retain(|entry| match entry {
+            NativeCheckEntry::Effects {origin,..}=>seen.insert((origin.clone(),false)),
+            NativeCheckEntry::Evidence {origin,..}=>seen.insert((origin.clone(),true)),
+            NativeCheckEntry::Diagnostic(_)=>true,
+        });
+        Ok(NativeCheckProgress::Complete(NativeCheckReport::from_ordered(output)))
+    }
+}
+
+impl StraightLineCheck {
+    fn check_package(
+        &self, authored:&[(&wosy_syntax::FreshParseResult,&Vec<crate::ScalarNamespaceBinding>)],
+        roots:&[usize], initialization_order:Vec<SourceIdentity>, layout:ScalarTargetLayout,
+    )->Result<NativeCheckProgress<Vec<(SourceSpan,u64)>>,Fault>{
+        let cst = authored[roots[0]].0.result().canonical_cst();
         let root = cst.root.children().find(|n| n.kind()==SyntaxKind::Root).ok_or("missing source root")?;
         let mut count = 0;
         for node in root.children() {
@@ -43,19 +93,19 @@ impl NativeMainFlowChecker for StraightLineCheck {
         }
         let declarations = derive_scalar_declarations_from_cst(cst);
         if declarations.items().len()!=count { return Err("Check lowering did not cover every authored item".into()) }
-        let mut graph=vec![(declarations,source.entry_bindings.clone())];
-        for (authored,edges) in &source.graph {
+        let mut graph=Vec::with_capacity(authored.len());
+        for (authored,edges) in authored {
             let root=authored.result().canonical_root.root.children().find(|node|node.kind()==SyntaxKind::Root).ok_or("missing imported source root")?;
             if root.children().any(|node| !match node.kind() {
                 SyntaxKind::BoundaryStart|SyntaxKind::BoundaryEnd|SyntaxKind::TypedComment|SyntaxKind::FunctionDecl|SyntaxKind::NamespaceDecl|SyntaxKind::BindingDecl|SyntaxKind::ExternDecl=>true,
                 SyntaxKind::Item=>node.children().all(|item|matches!(item.kind(),SyntaxKind::FunctionDecl|SyntaxKind::NamespaceDecl|SyntaxKind::TopLevelItem|SyntaxKind::BindingDecl|SyntaxKind::ExternDecl)),
                 _=>false,
             }) {return Err("unsupported initializer or declaration in imported Check module".into());}
-            graph.push((derive_scalar_declarations_from_cst(&authored.result().canonical_root),edges.clone()));
+            graph.push((derive_scalar_declarations_from_cst(&authored.result().canonical_root),(*edges).clone()));
         }
         let checked = crate::prepare_scalar_project(
-            graph, source.initialization_order.clone(),
-            crate::ScalarPreparationInputs { target_layout: source.layout() },
+            graph, initialization_order,
+            crate::ScalarPreparationInputs { target_layout: layout },
         );
         let checked = match checked {
             Ok(checked) => checked,
@@ -67,7 +117,7 @@ impl NativeMainFlowChecker for StraightLineCheck {
         let owner = |module:usize,range:ByteSpan| SourceSpan::new(modules[module].source.clone(),range);
         let facts:Vec<_>=(0..modules.len()).map(|module|checked.initializer_facts(module))
             .collect::<Result<_,_>>().map_err(|e|format!("Check initialization facts: {e:?}"))?;
-        let order=initializer_items(modules)?;
+        let order=initializer_items(modules,roots)?;
         let mut closed_functions = BTreeMap::new();
         let mut package_roots=Vec::new();
         let reached=std::cell::RefCell::new(std::collections::BTreeSet::new());
@@ -282,13 +332,14 @@ fn merge_obligation(
 
 /// Use verified typed namespace edges at their authored occurrence. Do not
 /// initialize a dependency before statements that precede its first import.
-fn initializer_items(modules:&[crate::ScalarModule])->Result<Vec<(usize,&ScalarItem)>,Fault>{
-    let mut seen=std::collections::BTreeSet::from([0]);
-    let mut agenda=vec![(0usize,0usize)];
+fn initializer_items<'a>(modules:&'a [crate::ScalarModule],roots:&[usize])->Result<Vec<(usize,&'a ScalarItem)>,Fault>{
+    let mut seen=std::collections::BTreeSet::new();
+    let mut agenda=roots.iter().rev().map(|root|(*root,0usize,true)).collect::<Vec<_>>();
     let mut schedule=Vec::new();
-    while let Some((module,index))=agenda.pop(){
+    while let Some((module,index,root))=agenda.pop(){
+        if root&&!seen.insert(module){continue;}
         let Some(item)=modules[module].items.get(index) else {continue;};
-        agenda.push((module,index+1));
+        agenda.push((module,index+1,false));
         match item {
             ScalarItem::Namespace(namespace)=>{
                 let edge=modules[module].namespace_bindings.iter()
@@ -296,7 +347,7 @@ fn initializer_items(modules:&[crate::ScalarModule])->Result<Vec<(usize,&ScalarI
                     .ok_or("missing prepared initializer namespace occurrence")?;
                 let target=modules.iter().position(|module|module.source==edge.target)
                     .ok_or("prepared initializer namespace points outside selected graph")?;
-                if seen.insert(target){agenda.push((target,0));}
+                if seen.insert(target){agenda.push((target,0,false));}
             }
             ScalarItem::Function(_)|ScalarItem::Extern(_)=>{},
             _=>schedule.push((module,item)),

@@ -46,6 +46,8 @@ impl<C: NativeMainFlowChecker> EmbeddedMainFlowChecker for NativeMainFlowBinding
     fn accepts_local_graphs(&self)->bool {self.checker.accepts_graph()}
     fn accepts_locked_git_graphs(&self)->bool {self.checker.accepts_locked_git_graph()}
 
+    fn accepts_dependency_roots(&self)->bool {self.checker.accepts_dependency_roots()}
+
     fn evaluate(
         &self, input: &MainFlowSourceInput, previous: Option<&Self::Report>,
     ) -> Result<MainFlowEvaluation<Self::Report>> {
@@ -62,7 +64,7 @@ impl<C: NativeMainFlowChecker> EmbeddedMainFlowChecker for NativeMainFlowBinding
                     span:wosy_syntax::ByteSpan::new(edge.import().span.start,edge.import().span.end),
                 }).collect(),
             }).collect();
-            NativeMainFlowSource::verify_graph(authored,input.categories(),input.shape().0,input.profile(),layout)
+            NativeMainFlowSource::verify_graph_with_dependencies(authored,input.categories(),input.shape().0,input.profile(),layout,input.dependency_roots())
         } else {
             NativeMainFlowSource::verify(input.source(),input.text(),input.categories(),input.shape().0,input.profile(),layout)
         };
