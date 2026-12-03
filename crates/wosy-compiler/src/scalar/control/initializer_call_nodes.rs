@@ -551,6 +551,14 @@ impl<'a> InitializerFacts<'a> {
             .ok_or(InitializerFactsError::Malformed("initializer occurrence"))
     }
 
+    pub(crate) fn checked_initializer_obligation(&self, expression:&ScalarExpression) -> Result<CoreOperationId,InitializerFactsError> {
+        let ordinal=self.expression(expression)?;
+        match self.topology.call_targets.get(&ordinal) {
+            Some(ModuleInitializationCallTarget::Core(operation @ (CoreOperationId::Require|CoreOperationId::Narrow)))=>Ok(*operation),
+            _=>Err(InitializerFactsError::Unsupported("initializer call is not a canonical Check obligation")),
+        }
+    }
+
     pub(crate) fn checked_bool_module_member(&self, expression:&ScalarExpression) -> Result<&'a SourceSpan,InitializerFactsError> {
         let ordinal=self.expression(expression)?;
         if *self.checked_expression_type(expression)?!=ScalarType::Bool {

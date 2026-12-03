@@ -64,7 +64,6 @@ impl NativeMainFlowChecker for StraightLineCheck {
         };
         let modules=&checked.project().modules;
         let owner = |module:usize,range:ByteSpan| SourceSpan::new(modules[module].source.clone(),range);
-        let loc = |range:ByteSpan| owner(0,range);
         let facts:Vec<_>=(0..modules.len()).map(|module|checked.initializer_facts(module))
             .collect::<Result<_,_>>().map_err(|e|format!("Check initialization facts: {e:?}"))?;
         let order:Vec<_>=checked.project().initialization_order.iter().map(|source|
@@ -189,9 +188,10 @@ impl NativeMainFlowChecker for StraightLineCheck {
                 locals.insert(binding.name.as_str(), value);
                 continue;
             }
-            let ScalarItem::Executable(ScalarBlockItem::Expression(Expr::Call { receiver, name, arguments, type_arguments, span, .. })) = item else { return Err("expected a Check obligation".into()) };
-            if receiver.as_deref()!=Some("core") || !type_arguments.is_empty() { return Err("Check call lowering not implemented".into()) }
-            let kind = check_builtin(receiver.as_deref(), name).ok_or("Check builtin not implemented")?;
+            let ScalarItem::Executable(ScalarBlockItem::Expression(expression @ Expr::Call { arguments, type_arguments, span, .. })) = item else { return Err("expected a Check obligation".into()) };
+            if !type_arguments.is_empty() { return Err("generic Check call lowering not implemented".into()) }
+            let kind=facts[initializer].checked_initializer_obligation(expression)
+                .map_err(|error|format!("prepared initializer obligation: {error:?}"))?;
             let [condition, Expr::StructLiteral {fields,..}] = arguments.as_slice() else { return Err("require expects a predicate and effect record; nonliteral lowering not implemented".into()) };
             let Some(predicate)=closed_bool(condition, &locals,&resolve_call, &numeric_live, &mut cuts, &mut call_values, None, &mut called_observations,
                         &|expr| {
