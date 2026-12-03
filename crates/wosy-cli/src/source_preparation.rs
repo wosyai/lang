@@ -610,7 +610,7 @@ mod dependency_check_preparation_tests {
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::create_dir_all(dependency.join("src")).unwrap();
         std::fs::write(root.join("src/main.w"), "").unwrap();
-        std::fs::write(root.join("wosy.toml"), "[package]\nname = \"app\"\ndefault_target = \"app\"\n[dependencies.library]\npath = \"../library\"\n[builders]\n[runners]\n[targets.app]\nroot = \"src/main.w\"\n[targets.app.artifacts]\n[targets.app.profiles]\n").unwrap();
+        std::fs::write(root.join("wosy.toml"), "[package]\nname = \"app\"\ndefault_target = \"app\"\n[comments]\ncategories = []\n[dependencies.library]\npath = \"../library\"\n[builders]\n[runners]\n[targets.app]\nroot = \"src/main.w\"\n[targets.app.artifacts]\n[targets.app.profiles]\n").unwrap();
         std::fs::write(dependency.join("wosy.toml"), "[package]\nname = \"library\"\nsource_root = \"src\"\n").unwrap();
         let dormant = dependency.join("src/dormant.w");
         std::fs::write(&dormant, "").unwrap();
