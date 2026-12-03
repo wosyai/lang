@@ -2211,6 +2211,14 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                     InitializerValue::PassiveFloat { _atom: atom }
                 },
                 #[cfg(feature = "internal-checker")]
+                (ScalarType::F64, ScalarExpression::Call { arguments, .. }) if COLLECT => {
+                    let bits = try_indexed_f64_initializer(
+                        actual, topology, source, outputs.primary, arguments, visits,
+                        storage, projected_storage, failures, frame.passive_generation,
+                    )?;
+                    InitializerValue::PassiveFloat { _atom: ranked_float::Atom::Double(bits) }
+                },
+                #[cfg(feature = "internal-checker")]
                 (ty, _) if passive_import.is_some() => {
                     let (value,depth) = passive_import.ok_or(ProjectCheck::Unsupported)?;
                     InitializerValue::PassiveAggregate { ty,generation:frame.passive_generation,depth,value }
@@ -2509,6 +2517,78 @@ impl<'a> PreparedScalarGetter<'a> {
         let ObservedExactValue::Boolean(value) = result else { return None; };
         Some(ObservedExactValue::Boolean(!value))
     }
+}
+
+#[cfg(feature = "internal-checker")]
+fn try_indexed_f64_initializer(
+    actual: &mut CheckedCalls<'_, impl ActualIntegerObserver>,
+    topology: &ModuleInitializationTopology,
+    source: &SourceIdentity,
+    site: OccurrenceOrdinal,
+    arguments: &[ScalarExpression],
+    visits: &[InitializationVisit],
+    initialized: &HashMap<ByteSpan, InitializerValue<'_>>,
+    storage: &mut super::checker_flow::ProjectedStorage,
+    failures: &mut Option<&mut OrderedFailures>,
+    generation: usize,
+) -> Result<u64, ProjectCheck> {
+    use super::reference::{OccurrenceEdge, OccurrenceNode, OccurrenceParent};
+    let Some(ModuleInitializationCallTarget::Direct { declaration, concrete: ConcreteCallSelection::Declaration }) =
+        topology.call_targets.get(&site) else { return Err(ProjectCheck::Unsupported); };
+    if &declaration.source != source
+        || actual.initializer_proof_site(topology, source, site, failures.as_deref()).is_some()
+    { return Err(ProjectCheck::Unsupported); }
+    let signature = topology.checked_call_signatures.get(&site).ok_or(ProjectCheck::Unsupported)?;
+    if !matches!(signature.outputs.outputs.as_slice(), [out] if out.ty == ScalarType::F64)
+        || signature.parameters.len() != arguments.len()
+    { return Err(ProjectCheck::Unsupported); }
+    let (target, _, _, _) = actual.validated_direct_body(&topology.structure, site, source, declaration.range)?;
+    let body = actual.calls.function_body(target.0, target.1, None).ok_or(ProjectCheck::Unsupported)?;
+    if !body.call_occurrences.is_empty() || !body.structure.checker_directives.is_empty()
+        || visits.get(target.0) != Some(&InitializationVisit::Started)
+    { return Err(ProjectCheck::Unsupported); }
+    let effects = failures.as_deref_mut().ok_or(ProjectCheck::Unsupported)?;
+    let args = arguments.iter().zip(&signature.parameters).enumerate().map(|(position,(syntax,ty))| {
+        let OccurrenceNode::Expression(at) = *topology.structure.edges.get(&(
+            OccurrenceParent::Expression(site), OccurrenceEdge::CallArgument(position)))? else { return None; };
+        if topology.structure.checked_types.expressions.get(&at)? != ty { return None; }
+        match ty {
+            ScalarType::F64 => {
+                let (ranked_float::Atom::Double(bits), cost) =
+                    prepared_closed_float_initializer(syntax,at,&topology.structure,ty)
+                    .or_else(|| current_passive_float_projection(topology,initialized,at,syntax,ty,generation))?
+                else { return None; };
+                super::checker_flow::charge_call_work(&mut effects.passive_literal_work,cost)?;
+                Some(ObservedExactValue::F64(bits))
+            }
+            ty if is_integer_type(ty) => {
+                let n = initialized_integer_argument(topology,initialized,at,ty).cloned()
+                    .or_else(||super::checker_flow::startup_checked_integer_constant(
+                        syntax,at,&topology.structure,ty,&mut effects.passive_literal_work).map(Cow::into_owned))?;
+                Some(ObservedExactValue::Integer(ty.clone(),n))
+            }
+            _ => None,
+        }
+    }).collect::<Option<Vec<_>>>().ok_or(ProjectCheck::Unsupported)?;
+    let mut next = storage.clone();
+    let mut dispatch = stateful_provider::Dispatch::default();
+    let (Some(ObservedExactValue::F64(bits)), _, work, None) =
+        stateful_provider::run(actual.project,actual.calls,target,args,&mut next,false,&mut dispatch,
+            &HashMap::new(),visits,false,&std::cell::Cell::new(false),|row,cell,ty| {
+                if &cell.declaration.source != source || *ty != ScalarType::F64
+                    || !row.has_observed_aggregate(&cell.declaration) { return None; }
+                if let Some(bits) = row.observed_f64_array_element(cell) {
+                    return Some((ObservedExactValue::F64(bits),1));
+                }
+                observed_passive_array_element(initialized.get(&cell.declaration.range)?,&cell.indices,ty,None)
+            },|_,_,_|None).ok_or(ProjectCheck::Unsupported)?
+        else { return Err(ProjectCheck::Unsupported); };
+    if dispatch.take_stop().is_some() { return Err(ProjectCheck::Unsupported); }
+    super::checker_flow::charge_call_work(&mut effects.passive_literal_work,work)
+        .ok_or(ProjectCheck::Unsupported)?;
+    *storage = next;
+    actual.note_reached(target);
+    Ok(bits)
 }
 
 #[cfg(feature = "internal-checker")]
