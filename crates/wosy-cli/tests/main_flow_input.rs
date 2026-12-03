@@ -1716,3 +1716,120 @@ fn fixture_module_continuation_batch_keeps_only_unaffected_dependency_closure() 
             "--exact", "--nocapture"]).output().unwrap();
     assert!(child.status.success(), "child process: {}", String::from_utf8_lossy(&child.stderr));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn partial_batch_is_not_visible_while_collecting_or_after_epoch_abort() {
+    use wosy_daemon::MainFlowCheck;
+    type Report = (bool, Vec<Option<Vec<u8>>>);
+    struct BatchFixture {
+        policy: Arc<AtomicUsize>,
+        mode: Mode,
+    }
+    enum Mode {
+        Pause(std::sync::Mutex<std::sync::mpsc::Receiver<()>>, Arc<tokio::sync::Notify>),
+        InvalidBatch,
+        Write,
+        Read,
+    }
+    impl EmbeddedMainFlowChecker for BatchFixture {
+        type Report = Report;
+        fn semantic_epoch(&self) -> MainFlowSemanticEpoch { epoch(self.policy.load(Ordering::SeqCst) as u8) }
+        fn accepts_local_graphs(&self) -> bool { true }
+        fn partial_proof_context(&self, _: &MainFlowSourceInput) -> Option<NodeId> { Some(NodeId([13; 32])) }
+        fn partial_module_proofs(&self, input: &MainFlowSourceInput) -> Vec<(usize, NodeId)> {
+            assert_eq!(input.modules().unwrap().len(), 2);
+            vec![(1, NodeId([14; 32]))]
+        }
+        fn decode_partial(&self, _: &MainFlowSourceInput, bytes: &[u8]) -> Result<Option<Report>, CheckError> {
+            assert_eq!(bytes, b"coarse");
+            Ok(Some((true, Vec::new())))
+        }
+        fn encode_partial(&self, _: &Report) -> Result<Option<Vec<u8>>, CheckError> {
+            Ok((!matches!(self.mode, Mode::Read)).then(|| b"coarse".to_vec()))
+        }
+        fn encode_module_partials(&self, _: &Report) -> Result<Vec<(usize, Vec<u8>)>, CheckError> {
+            match &self.mode {
+                Mode::Pause(release, entered) => {
+                    entered.notify_one();
+                    release.lock().unwrap().recv_timeout(Duration::from_secs(5))?;
+                    Ok(vec![(0, b"module".to_vec())])
+                }
+                Mode::InvalidBatch => Ok(vec![(0, b"module".to_vec()), (0, b"duplicate".to_vec())]),
+                Mode::Write => Ok(vec![(0, b"module".to_vec())]),
+                Mode::Read => Ok(Vec::new()),
+            }
+        }
+        fn evaluate(&self, _: &MainFlowSourceInput, _: Option<&Report>) -> Result<MainFlowEvaluation<Report>, CheckError> {
+            panic!("fixture must observe the combined batch")
+        }
+        fn evaluate_with_module_partials(&self, _: &MainFlowSourceInput, prior: Option<&Report>,
+            entries: &[Option<Vec<u8>>]) -> Result<MainFlowEvaluation<Report>, CheckError> {
+            Ok(MainFlowEvaluation::Partial((prior.is_some(), entries.to_vec())))
+        }
+    }
+
+    let project = project();
+    fs::write(project.0.join("main.w"), "%%start\nd = namespace app \"dependency.w\";\ni32 x = d.value;\n%%end\n").unwrap();
+    fs::write(project.0.join("dependency.w"), "%%start\ni32 value = 1;\n%%end\n").unwrap();
+    let path = project.0.join("atomic-batch-store");
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let mut client = client(&project.0);
+        let store = Arc::new(SourceStore::open(&path, 8 << 20).unwrap());
+        select(&mut client, &store).await;
+        let source = client.acknowledged_build_source("app").unwrap().unwrap();
+        let policy = Arc::new(AtomicUsize::new(71));
+        let coordinator = |store: &Arc<SourceStore>, policy: &Arc<AtomicUsize>, mode| {
+            Arc::new(MainFlowCheckCoordinator::new(storage(store),
+                BatchFixture { policy: Arc::clone(policy), mode }))
+        };
+        let prepared = |owner: Arc<MainFlowCheckCoordinator<BatchFixture>>, source, profile: &'static str| async move {
+            let MainFlowInputPreparation::Ready(input) = owner.prepare_input(source, profile.into(), None, deadline().into()).await.unwrap()
+                else { panic!("batch fixture source was refused"); };
+            input
+        };
+        let check = |owner: Arc<MainFlowCheckCoordinator<BatchFixture>>, source| async {
+            let input = prepared(Arc::clone(&owner), source, "dev").await;
+            owner.check(input, deadline().into()).await
+        };
+        let cold = |outcome: MainFlowCheck<Report>| {
+            let MainFlowCheck::Evaluated(report) = outcome else { panic!("fixture was not evaluated"); };
+            assert_eq!(report.origin(), MainFlowCheckOrigin::Derived);
+            assert_eq!(report.report(), &(false, vec![None]));
+        };
+        let mixed = coordinator(&store, &policy, Mode::InvalidBatch);
+        assert!(matches!(check(mixed, source.clone()).await, Err(error)
+            if error.to_string().contains("duplicate module continuation index")));
+        cold(check(coordinator(&store, &policy, Mode::Read), source.clone()).await.unwrap());
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let (release, receive) = std::sync::mpsc::channel();
+        let writer = coordinator(&store, &policy, Mode::Pause(std::sync::Mutex::new(receive), Arc::clone(&entered)));
+        let first = prepared(Arc::clone(&writer), source.clone(), "dev").await;
+        let other = prepared(Arc::clone(&writer), source.clone(), "wasm").await;
+        let active = {
+            let writer = Arc::clone(&writer);
+            tokio::spawn(async move { writer.check(first, deadline().into()).await })
+        };
+        tokio::time::timeout(Duration::from_secs(5), entered.notified()).await.unwrap();
+        cold(check(coordinator(&store, &policy, Mode::Read), source.clone()).await.unwrap());
+        policy.store(72, Ordering::SeqCst);
+        assert!(matches!(writer.check(other, deadline().into()).await.unwrap(), MainFlowCheck::Unavailable));
+        policy.store(71, Ordering::SeqCst);
+        release.send(()).unwrap();
+        assert!(matches!(active.await.unwrap().unwrap(), MainFlowCheck::Unavailable));
+        drop(writer);
+
+        Arc::into_inner(store).unwrap().close().await.unwrap();
+        let store = Arc::new(SourceStore::open(&path, 8 << 20).unwrap());
+        cold(check(coordinator(&store, &policy, Mode::Read), source.clone()).await.unwrap());
+        cold(check(coordinator(&store, &policy, Mode::Write), source.clone()).await.unwrap());
+        let MainFlowCheck::Evaluated(hit) =
+            check(coordinator(&store, &policy, Mode::Read), source).await.unwrap()
+            else { panic!("committed batch should resume"); };
+        assert_eq!(hit.origin(), MainFlowCheckOrigin::Resumed);
+        assert_eq!(hit.report(), &(true, vec![Some(b"module".to_vec())]));
+        Arc::into_inner(store).unwrap().close().await.unwrap();
+    });
+}
