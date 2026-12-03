@@ -653,6 +653,18 @@ main_artifact = "main"
         assert_ne!(ordinary.root, scoped.root);
         assert_eq!(ordinary_files.len(), 1);
         assert_eq!(scoped_files.len(), 2);
+        use crate::{source_state::SqliteSourceState, source_recovery::ClientSourceLimits};
+        let limits = ClientSourceLimits { nodes: usize::MAX, encoded_bytes: usize::MAX };
+        let mut ordinary_client = SqliteSourceState::open(&root, limits).unwrap();
+        let mut scoped_client = SqliteSourceState::open_dependency_check(&root, limits).unwrap();
+        let ordinary_stage = ordinary_client.stage("app").unwrap();
+        let scoped_stage = scoped_client.stage("app").unwrap();
+        assert_eq!(ordinary_stage.root, ordinary.root);
+        assert_eq!(scoped_stage.root, scoped.root);
+        assert!(ordinary_client.acknowledge("app", ordinary_stage.pending.unwrap()).unwrap());
+        assert!(scoped_client.acknowledge("app", scoped_stage.pending.unwrap()).unwrap());
+        assert_eq!(ordinary_client.selection("app").unwrap().selected, Some(ordinary.root));
+        assert_eq!(scoped_client.selection("app").unwrap().selected, Some(scoped.root));
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         runtime.block_on(async {
             let store = wosy_daemon::SourceStore::open(&fixture.join("daemon"), 8 << 20).unwrap();
@@ -687,6 +699,15 @@ main_artifact = "main"
         assert!(verify_live_source_with_scope(&root, "app", &scoped_files, scoped.root, reader(), false, true).unwrap().is_none());
         let (updated, _) = prepare_with_scope(&root, None, Some(&scoped_files), true).unwrap();
         assert_ne!(updated.root, scoped.root);
+        drop(scoped_client);
+        let mut reopened = SqliteSourceState::open_dependency_check(&root, limits).unwrap();
+        let changed = reopened.stage("app").unwrap();
+        assert_eq!(changed.root, updated.root);
+        assert!(reopened.acknowledge("app", changed.pending.unwrap()).unwrap());
+        let unchanged = ordinary_client.stage("app").unwrap();
+        assert_eq!(unchanged.root, ordinary.root);
+        assert!(unchanged.pending.is_none());
+        drop((ordinary_client, reopened));
         std::fs::remove_dir_all(fixture).unwrap();
     }
 }
