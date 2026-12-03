@@ -1893,3 +1893,63 @@ fn partial_batch_is_not_visible_while_collecting_or_after_epoch_abort() {
         Arc::into_inner(store).unwrap().close().await.unwrap();
     });
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn shared_source_store_interns_executables_without_sharing_workspace_authority() {
+    // Validate the single-tree prerequisite for a persistent daemon. These
+    // are two independent SQLite clients and one in-process store, not a
+    // listener or two processes claiming shared daemon ownership.
+    let first = project();
+    let second = project();
+    let storage = project();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        use wosy_cli::local_build_daemon::establish_local_build_source;
+        let path = storage.0.join("shared-source-store");
+        let store = Arc::new(SourceStore::open(&path, 8 << 20).unwrap());
+        let mut left = client(&first.0);
+        let mut right = client(&second.0);
+
+        assert!(establish_local_build_source(&mut left, &store, "app").await.unwrap());
+        let selected_left = left.acknowledged_build_source("app").unwrap().unwrap();
+        assert!(right.acknowledged_build_source("app").unwrap().is_none());
+        assert!(establish_local_build_source(&mut right, &store, "app").await.unwrap());
+        let selected_right = right.acknowledged_build_source("app").unwrap().unwrap();
+        assert_ne!(selected_left.project, selected_right.project);
+        assert_ne!(selected_left.root, selected_right.root);
+        let executable = {
+            let left = store.snapshot(selected_left.root).unwrap().unwrap();
+            let right = store.snapshot(selected_right.root).unwrap().unwrap();
+            assert_eq!(left.executable, right.executable, "canonical executable reused across workspace owners");
+            left.executable
+        };
+
+        for selected in [&selected_left, &selected_right] {
+            let MainFlowInputPreparation::Ready(input) =
+                store.prepare_common_main_flow_source(selected, "dev", None).unwrap()
+                else { panic!("each owner can select its own authored root"); };
+            assert_eq!(input.selection().project, selected.project);
+        }
+        let forged = wosy_protocol::BuildSourceSelection {
+            root: selected_right.root, ..selected_left.clone()
+        };
+        assert!(matches!(store.prepare_common_main_flow_source(&forged, "dev", None).unwrap(),
+            MainFlowInputPreparation::Refused(MainFlowInputRefusal::SourceUnavailable)));
+        assert!(store.withdraw_inactive_source_markers(&selected_left, &[selected_right.root]).await.is_err());
+
+        fs::write(first.0.join("main.w"), INPUT.replace("first", "only left changed")).unwrap();
+        assert!(establish_local_build_source(&mut left, &store, "app").await.unwrap());
+        let modified = left.acknowledged_build_source("app").unwrap().unwrap();
+        assert_ne!(modified.root, selected_left.root);
+        assert_eq!(right.acknowledged_build_source("app").unwrap().unwrap(), selected_right);
+        assert_ne!(store.snapshot(modified.root).unwrap().unwrap().executable, executable);
+        assert_eq!(store.snapshot(selected_right.root).unwrap().unwrap().executable, executable);
+        Arc::into_inner(store).unwrap().close().await.unwrap();
+
+        let recovered = SourceStore::open(&path, 8 << 20).unwrap();
+        assert!(recovered.snapshot(modified.root).unwrap().is_some());
+        assert_eq!(recovered.snapshot(selected_right.root).unwrap().unwrap().executable, executable);
+        recovered.close().await.unwrap();
+    });
+}
