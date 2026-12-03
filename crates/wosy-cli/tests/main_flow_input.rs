@@ -2145,7 +2145,8 @@ fn diagnostic_job_requires_exact_current_lease_and_fresh_admission_after_owner_r
             .expect("successful canonical dispatch released its job row");
         assert!(live.release_diagnostic_job(after).await.unwrap());
 
-        let expired = worker.open_build_diagnostics(selected, Duration::ZERO).await.unwrap().unwrap();
+        let expired = worker.open_build_diagnostics(selected, Duration::from_micros(500)).await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await;
         let rejected = expired.dispatch(request()).await.unwrap_err();
         assert!(rejected.to_string().contains("expired"));
         expired.release();
