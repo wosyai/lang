@@ -120,7 +120,7 @@ where E:Send+Sync+serde::Serialize+serde::de::DeserializeOwned+'static,
                 }
             }
             let (store,coordinator)=open(&self.custody,(self.make_checker)())?;
-            let capture=capture_check_input(args,&self.root,&coordinator,self.limits,deadline,None).await;
+            let capture=capture_check_input(args,&self.root,&coordinator,self.limits,deadline,None,false).await;
             let epoch=coordinator.epoch();
             let current=coordinator.accepts_epoch(epoch);
             drop(coordinator);
@@ -251,7 +251,7 @@ where E:Send+Sync+serde::Serialize+serde::de::DeserializeOwned+'static,
     let custody=SourceStoreCustody::try_acquire(&root)?.ok_or("Check store is already reserved")?;
     timeout_at(deadline,async{
         let (store,coordinator)=open(&custody,make_checker())?;
-        let capture=capture_check_input(args.clone(),&root,&coordinator,limits,deadline,None).await;
+        let capture=capture_check_input(args.clone(),&root,&coordinator,limits,deadline,None,false).await;
         let epoch=coordinator.epoch();
         if !coordinator.accepts_epoch(epoch){return Err("parent Check epoch retired".into())}
         drop(coordinator);
