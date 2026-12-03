@@ -613,6 +613,14 @@ impl SourceStore {
         self.lease_build_source_policy(selection, Some(lifetime), start_deadline, hard_deadline, inspect)
     }
 
+    /// A one-shot Check delivery holds the source until its absolute cutoff.
+    /// It has no refresh interval and must not reconstruct a maximal Instant.
+    pub(super) fn lease_check_source_until(
+        &self, selection: BuildSourceSelection, deadline: Instant,
+    ) -> Result<Option<SourceLease>> {
+        self.lease_build_source_policy(selection, None, Some(deadline), Some(deadline), |_, _, _| Ok(()))
+    }
+
     /// This adapter owns the store and drops its session on return. It is not
     /// a grant for a socket peer or a way to extend existing timed sessions.
     pub(super) fn lease_process_build_source(&self, selection: BuildSourceSelection) -> Result<Option<SourceLease>> {

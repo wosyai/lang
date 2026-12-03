@@ -212,9 +212,8 @@ async fn publish_pending_check<C:EmbeddedMainFlowChecker>(
             authored_bytes: limits.encoded_bytes,
         };
         let pending = client.publish_local_proposal(binding, proposal, |binding, proposal| async move {
-            let lifetime = deadline.checked_duration_since(Instant::now()).filter(|value| !value.is_zero())
-                .ok_or("Check invocation deadline elapsed")?;
-            let reply = coordinator.publish_check_source_delta(binding, proposal, admission, lifetime).await?;
+            if Instant::now() >= deadline { return Err("Check invocation deadline elapsed".into()); }
+            let reply = coordinator.publish_check_source_delta(binding, proposal, admission, deadline.into_std()).await?;
             if Instant::now() >= deadline { return Err("Check invocation deadline elapsed".into()); }
             Ok(reply)
         }).await;

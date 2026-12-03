@@ -739,6 +739,7 @@ pub(super) enum AdmissionLease {
 }
 
 enum PublicationLease {
+    CheckUntil(std::time::Instant),
     Open(Duration),
     Process,
     Prepared { lease: Arc<SourceLease>, read: SourceRead, grammar: VerifiedFileGrammar },
@@ -762,6 +763,13 @@ impl SourceStorageWorker {
         limits: BaseCstAdmissionLimits, lifetime: Duration,
     ) -> Result<SourceDeltaPublication> {
         Ok(self.publish_base_source(binding, Arc::new(proposal), limits, PublicationLease::Open(lifetime)).await?.source)
+    }
+
+    pub(super) async fn publish_check_base_source_until(
+        &self, binding: BaseCstProposalBinding, proposal: BaseCstProposal,
+        limits: BaseCstAdmissionLimits, deadline: std::time::Instant,
+    ) -> Result<SourceDeltaPublication> {
+        Ok(self.publish_base_source(binding, Arc::new(proposal), limits, PublicationLease::CheckUntil(deadline)).await?.source)
     }
 
     /// Admit the canonical source delta for the local caller that owns the
@@ -800,6 +808,15 @@ impl SourceStorageWorker {
                 PublicationLease::Open(lifetime) => {
                     let selected = binding.selected.clone();
                     let Some(lease) = worker.phase(None, move |store| store.lease_build_source(selected, lifetime)).await? else {
+                        return Ok(PreparedSourcePublication {
+                            source: SourceDeltaPublication::PredecessorMissing, authored_reparsed_files: 0,
+                        });
+                    };
+                    (Arc::new(lease), None, None)
+                }
+                PublicationLease::CheckUntil(deadline) => {
+                    let selected = binding.selected.clone();
+                    let Some(lease) = worker.phase(None, move |store| store.lease_check_source_until(selected, deadline)).await? else {
                         return Ok(PreparedSourcePublication {
                             source: SourceDeltaPublication::PredecessorMissing, authored_reparsed_files: 0,
                         });
