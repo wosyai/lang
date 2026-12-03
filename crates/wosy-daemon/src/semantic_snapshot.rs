@@ -240,6 +240,28 @@ pub(super) fn retire_typed_comptime(tx: &mut Transaction, source: NodeId) -> Res
 
 #[cfg(target_os = "linux")]
 impl SourceStore {
+    pub(super) fn retained_typed_comptime_count(&self, lease: &SourceLease) -> Result<Option<usize>> {
+        let grant = lease.grant();
+        let Some((tx, _owner)) = self.begin_leased_source(grant, surrealkv::Mode::ReadOnly)?
+            else { return Ok(None); };
+        let prefix = key(TYPED_COMPTIME_BY_SOURCE, grant.root);
+        let mut rows = tx.range(prefix.as_slice(), [TYPED_COMPTIME_BY_SOURCE + 1].as_slice())?;
+        rows.seek_first()?;
+        let mut count = 0;
+        while rows.valid() && rows.key().user_key().starts_with(&prefix) {
+            let value = rows.value_ref()?;
+            let id = NodeId(value.as_ref().try_into().map_err(|_| "invalid typed comptime index")?);
+            let stored = read_verified_node_with(&tx, id, |_| Ok(()))?;
+            if rows.key().user_key().get(prefix.len()..) != Some(id.0.as_slice())
+                || stored.kind != Kind::SemanticComptime || stored.children != [grant.root] {
+                return Err("typed comptime readback differs from its authored root".into());
+            }
+            count += 1;
+            rows.next()?;
+        }
+        Ok(lease.finish_current(|| count))
+    }
+
     pub(super) async fn retain_exact_typed_comptime(&self, lease: &SourceLease, data: Vec<u8>)
         -> Result<Option<bool>> {
         use std::{future::{poll_fn, Future}, task::Poll};

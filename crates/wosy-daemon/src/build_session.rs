@@ -132,6 +132,11 @@ impl SelectedComptimeContinuation<'_> {
 
 #[cfg(target_os = "linux")]
 impl SelectedPairComptimeOwner<'_> {
+    /// Rooted diagnostic census of exact historical records, not a reuse probe.
+    pub fn retained_evidence_count(&self) -> Result<Option<usize>> {
+        self.store.retained_typed_comptime_count(self.lease)
+    }
+
     /// Keep an exact historical record only after the caller has reobserved
     /// its selected source and watches. A previous record never substitutes
     /// for the just-completed execution.

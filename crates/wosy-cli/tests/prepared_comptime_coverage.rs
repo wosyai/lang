@@ -1442,7 +1442,8 @@ u32 different = solve(7, 13);
 "#).unwrap();
 
     tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(async {
-        let store = Arc::new(SourceStore::open(&fixture.0.join("selected-cas"), 8 << 20).unwrap());
+        let store_path = fixture.0.join("selected-cas");
+        let store = Arc::new(SourceStore::open(&store_path, 8 << 20).unwrap());
         let one = NonZeroUsize::new(1).unwrap();
         let worker = SourceStorageWorker::new(Arc::clone(&store), tokio::runtime::Handle::current(), one, one, one).unwrap();
         let mut client = SqliteSourceState::open(&project, CLIENT).unwrap();
@@ -1471,6 +1472,7 @@ u32 different = solve(7, 13);
         let SelectedPairComptimePreparation::Ready(owner) =
             session.prepare_unique_selected_pair_wasip1("dev".into(), LIMITS, 1 << 20, 11).await.unwrap()
             else { panic!("first committed exact source should admit its unique bounded pair plan"); };
+        assert_eq!(owner.retained_evidence_count().unwrap(), Some(0));
         let plan = owner.plan().expect("same live selected lease");
         assert_eq!(plan.source_root(), first.root);
         assert_eq!(plan.target(), "app");
@@ -1497,7 +1499,20 @@ u32 different = solve(7, 13);
             assert_eq!(selected.runtime(), wosy_compiler::core_runtime("llvm", "wasm-wasip1").unwrap());
             assert_eq!(fs::read_dir(&stage).unwrap().count(), 0);
             assert!(!project.join("artifact").exists());
+            assert_eq!(owner.retained_evidence_count().unwrap(), Some(1));
         }
+        drop(owner);
+        drop(session);
+        drop(worker);
+        Arc::try_unwrap(store).ok().unwrap().close().await.unwrap();
+        let store = Arc::new(SourceStore::open(&store_path, 8 << 20).unwrap());
+        let worker = SourceStorageWorker::new(Arc::clone(&store), tokio::runtime::Handle::current(), one, one, one).unwrap();
+        let old = client.acknowledged_build_source("app").unwrap().unwrap();
+        let session = worker.open_process_comptime(old.clone()).await.unwrap().unwrap();
+        let SelectedPairComptimePreparation::Ready(owner) =
+            session.prepare_unique_selected_pair_wasip1("dev".into(), LIMITS, 1 << 20, 11).await.unwrap()
+            else { panic!("reopened exact source must have its owned pair"); };
+        assert_eq!(owner.retained_evidence_count().unwrap(), Some(usize::from(run_tools)));
         drop(owner);
         drop(session);
         fs::write(project.join("main.w"), r#"%%start
@@ -1515,6 +1530,10 @@ u32 result = solve(7, 37);
         assert!(matches!(session.prepare_unique_selected_pair_wasip1("dev".into(), LIMITS, 1 << 20, 11).await.unwrap(),
             SelectedPairComptimePreparation::Refused(RootedClosedComptimeRefusal::MultipleComptimeSites)));
         drop(session);
+        let current = client.acknowledged_build_source("app").unwrap().unwrap();
+        assert_ne!(current.root, old.root);
+        assert_eq!(store.withdraw_inactive_source_markers(&current, &[old.root]).await.unwrap(), Some(vec![old.root]));
+        assert!(worker.open_process_comptime(old).await.unwrap().is_none());
         drop(worker);
         Arc::try_unwrap(store).ok().unwrap().close().await.unwrap();
     });
