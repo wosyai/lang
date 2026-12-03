@@ -2554,7 +2554,7 @@ fn try_indexed_f64_initializer(
     { return Err(ProjectCheck::Unsupported); }
     // Only the observed F64 indexed delta can survive this initializer.
     // Other module effects must use their own authenticated settlement path.
-    if body.assignments.values().any(|group| group.destinations().iter().any(|dst|
+    if body.assignments.values().any(|group| group.destinations().any(|dst|
         !matches!(body.prepared_direct_destination(dst.destination),
             Some(super::reference::DirectDestinationIdentity::Existing(_)))
         && !(matches!(dst.replacement, super::control::AssignmentReplacement::Resolved(ScalarType::F64))
