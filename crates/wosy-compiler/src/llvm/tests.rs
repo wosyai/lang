@@ -3465,7 +3465,7 @@ fn lowers_nested_project_conditionals_with_runtime_array_operations() {
     let program = scalar.program;
     let validation = validate_scalar_project(ScalarProject::new(
         vec![ScalarModule::new(source.clone(), program.items, Vec::new())],
-        vec![source],
+        vec![source.clone()],
     ));
     assert!(
         validation.diagnostics.is_empty(),
@@ -3473,15 +3473,20 @@ fn lowers_nested_project_conditionals_with_runtime_array_operations() {
         validation.diagnostics
     );
 
+    let linked = crate::PreparedScalarProject::new_with_linked_access(validation.project.clone()).unwrap();
+    let helper = project_function_name(linked.checked_access_source().unwrap(), "check_index_in_extent");
     let llvm = emit_scalar_project_llvm(&validation)
         .expect("project nested conditional LLVM")
         .to_text();
-    assert!(
-        llvm.lines().filter(|line| line.contains("br i1 ")).count() >= 3,
-        "{llvm}"
-    );
-    assert!(llvm.contains("store i8 1"), "{llvm}");
-    assert!(llvm.contains("getelementptr inbounds i8"), "{llvm}");
+    let caller = self_tail_test_body(&llvm, "i32", &project_function_name(&source, "count"));
+    assert!(caller.lines().filter(|line| line.contains("br i1 ")).count() >= 3, "{caller}");
+    let length = length_loaded_for_runtime_array(caller);
+    let check = format!("call void @{helper}(i64 0, i64 {length})");
+    let guard = caller.find(&check).unwrap();
+    let address = caller.find("getelementptr i8, ptr %allocation, i32 0").unwrap();
+    let store = caller.find("store i8 1").unwrap();
+    assert!(guard < address && address < store, "{caller}");
+    assert_eq!(caller.matches(&check).count(), 1, "{caller}");
 }
 
 #[test]
@@ -7282,6 +7287,8 @@ fn releases_same_named_top_level_runtime_arrays_per_project_module() {
             "{:?}",
             validation.diagnostics
         );
+        let linked = crate::PreparedScalarProject::new_with_linked_access(validation.project.clone()).unwrap();
+        let helper = project_function_name(linked.checked_access_source().unwrap(), "check_index_in_extent");
         let text = emit_scalar_project_llvm(&validation)
             .expect("project runtime-array LLVM")
             .to_text();
@@ -7311,11 +7318,22 @@ fn releases_same_named_top_level_runtime_arrays_per_project_module() {
                 .split("}")
                 .next()
                 .expect("read function body");
-            let load = body
-                .find(&format!("load ptr, ptr @{global}"))
-                .expect("global pointer load");
-            let gep = body.find("getelementptr inbounds i8").expect("indexed GEP");
-            assert!(load < gep, "{body}");
+            let (load, backing) = body.lines().enumerate().find_map(|(line, text)| {
+                let (ssa, operand) = text.trim().split_once(" = load ptr, ptr ")?;
+                operand.starts_with(&format!("@{global},")).then_some((line, ssa))
+            }).expect("own module backing load");
+            let (extent_load, extent) = body.lines().enumerate().find_map(|(line, text)| {
+                let (ssa, operand) = text.trim().split_once(" = load i64, ptr ")?;
+                operand.starts_with(&format!("@{global}.runtime_extent,")).then_some((line, ssa))
+            }).expect("own module extent load");
+            let guard = body.lines().position(|line| line.contains(
+                &format!("call void @{helper}(i64 0, i64 {extent})"),
+            )).expect("authenticated count check");
+            let offset = if layout == ScalarTargetLayout::WASM32 { "i32" } else { "i64" };
+            let gep = body.lines().position(|line| line.contains(" getelementptr ")
+                && line.contains(&format!("i8, ptr {backing}, {offset} 0")))
+                .expect("indexed address from own module backing");
+            assert!(load < guard && extent_load < guard && guard < gep, "{body}");
             assert!(text.contains(&format!("store i8 {value}")), "{text}");
         }
     }
