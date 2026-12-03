@@ -18,6 +18,7 @@ def main():
         src = root / "src"
         src.mkdir()
         for layout in ("native", "wasm-wasip1"):
+            (src / "parallel.w").unlink(missing_ok=True)
             (root / "wosy.toml").write_text(template.replace('output = "native"', f'output = "{layout}"'))
             for direct in ("", 'lib=namespace app "leaf.w"; i8 root_result=lib.echo(5);'):
                 (src / "main.w").write_text(f'%%start middle=namespace app "middle.w"; {direct} %%end')
