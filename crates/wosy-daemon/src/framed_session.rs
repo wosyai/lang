@@ -74,6 +74,42 @@ enum Completed {
 }
 
 impl SourceStorageWorker {
+    /// One base PrepareDelta exchange on a connection whose authenticated
+    /// owner has independently authorized this predecessor. The frame
+    /// cannot choose a workspace, target, or session root. This adapter
+    /// adds no listener/activation policy and cannot acknowledge SQLite.
+    pub async fn serve_selected_prepare_base_delta<T: AsyncRead + AsyncWrite + Unpin>(
+        &self, mut stream: T, selected: BuildSourceSelection, limits: BaseCstAdmissionLimits,
+        lifetime: Duration,
+    ) -> Result<()> {
+        use wosy_protocol::{PrepareBaseDeltaOutcome, PrepareBaseDeltaReply, PrepareBaseDeltaRequest,
+            SourceDeltaPublication, PREPARE_BASE_DELTA_VERSION};
+        let deadline = TokioInstant::now().checked_add(lifetime).ok_or("PrepareDelta deadline overflow")?;
+        tokio::time::timeout_at(deadline, async {
+            let Some(request) = SessionFrameReader::default().read::<_, PrepareBaseDeltaRequest>(&mut stream).await?
+                else { return Ok(()); };
+            if request.version != PREPARE_BASE_DELTA_VERSION || request.proposal.base != selected.root {
+                return Err("PrepareDelta differs from its selected predecessor or protocol".into());
+            }
+            let cut = request.cut();
+            let binding = BaseCstProposalBinding { selected, proposed: cut.root, attempt: cut.attempt };
+            let outcome = match self.publish_bound_base_source(binding, request.proposal, limits,
+                deadline.saturating_duration_since(TokioInstant::now())).await? {
+                SourceDeltaPublication::PredecessorMissing => PrepareBaseDeltaOutcome::ReplayRequired,
+                SourceDeltaPublication::Committed(receipt) => PrepareBaseDeltaOutcome::Prepared {
+                    validated_files: receipt.validated_files, written_records: receipt.written_records,
+                    already_present: receipt.already_present, conflicts: receipt.conflicts,
+                },
+            };
+            let reply = PrepareBaseDeltaReply { version: PREPARE_BASE_DELTA_VERSION, cut, outcome };
+            let frame = encode_session_frame(&reply)?;
+            if !write_encoded_session_frame(&mut stream, &frame, || TokioInstant::now() < deadline).await? {
+                return Err("PrepareDelta delivery expired".into());
+            }
+            Ok(())
+        }).await?
+    }
+
     /// Serve one host-selected connection on a Tokio runtime with its time
     /// driver enabled. The adapter supplies the acknowledged selection;
     /// wire commands never change roots. This does not provide a listener.
