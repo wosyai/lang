@@ -2184,6 +2184,8 @@ struct IntegerRow {
     observed_float_writes: StorageDelta<ReferenceBindingId, projected_f32::ExactF32>,
     #[cfg(feature = "internal-checker")]
     closed_radix: Option<Rc<ClosedRadixAxes>>,
+    #[cfg(feature = "internal-checker")]
+    runtime_array_extents: Option<Rc<HashMap<ReferenceBindingId, Rc<IntegerSet>>>>,
 }
 
 impl IntegerRow {
@@ -2198,6 +2200,8 @@ impl IntegerRow {
         observed_float_writes: StorageDelta::default(),
         #[cfg(feature = "internal-checker")]
         closed_radix: None,
+        #[cfg(feature = "internal-checker")]
+        runtime_array_extents: None,
     } }
 
     #[cfg(feature = "internal-checker")]
@@ -2226,7 +2230,7 @@ impl IntegerRow {
 
     fn has_projected_storage(&self) -> bool {
         #[cfg(feature = "internal-checker")]
-        { self.storage.is_some() }
+        { self.storage.is_some() || self.runtime_array_extents.is_some() }
         #[cfg(not(feature = "internal-checker"))]
         { false }
     }
@@ -10980,6 +10984,52 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                 path = path.overwrite(axis, value, preserve_entry);
             }
             BlockItemKind::Binding(ref binding) => {
+                #[cfg(feature = "internal-checker")]
+                if let Some((owner, length)) = structure.checker_runtime_array_lengths.get(&(block, item.position)) {
+                    use super::reference::PlainNameIdentity;
+                    let literal = structure.checker_integer_literals.get(length)
+                        .map(|value| Rc::new(IntegerSet::singleton(value)));
+                    let lexical = match calls.prepared_plain_name(*length) {
+                        Some(PlainNameIdentity::Lexical(binding)) => {
+                            let (axis, ty) = roots.lookup(binding)?;
+                            if *ty != ScalarType::U64 { return None; }
+                            Some(axis)
+                        }
+                        _ => None,
+                    };
+                    for row in &mut path.0 {
+                        let extent = match (&literal, lexical) {
+                            (Some(value), _) => Rc::clone(value),
+                            (None, Some(axis)) if row.affine.is_none() && !row.has_closed_radix() => {
+                                let value = row.get(axis)?;
+                                value.singleton_value()?;
+                                Rc::clone(value)
+                            }
+                            _ => return None,
+                        };
+                        let extents = row.runtime_array_extents.get_or_insert_with(|| Rc::new(HashMap::new()));
+                        if Rc::make_mut(extents).insert(owner.clone(), extent).is_some() { return None; }
+                    }
+                    continue;
+                }
+                #[cfg(feature = "internal-checker")]
+                if let BindingInitialization::Outputs(outputs) = &binding.initialization {
+                    if let Some(extent) = calls.array_extent_operand(outputs.primary) {
+                        use super::reference::PreparedArrayExtent;
+                        let [receiver] = binding.receivers() else { return None; };
+                        if receiver.ty != ScalarType::U64 || !outputs.secondary.is_empty() { return None; }
+                        let identity = structure.projected_integer_locals.get(&(block, item.position))?;
+                        for row in &mut path.0 {
+                            let value = match extent {
+                                PreparedArrayExtent::Fixed(value) => Rc::new(IntegerSet::singleton(&BigInt::from(value))),
+                                PreparedArrayExtent::Runtime(owner) => Rc::clone(row.runtime_array_extents.as_ref()?.get(owner)?),
+                            };
+                            row.cells.push(value);
+                        }
+                        roots.add(identity, &receiver.ty);
+                        continue;
+                    }
+                }
                 #[cfg(feature = "internal-checker")]
                 if roots.observed_float_field_read.is_some() {
                     if let Some(id) = structure.projected_f32_locals.get(&(block, item.position)) {

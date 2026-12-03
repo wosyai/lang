@@ -6480,6 +6480,8 @@ pub(super) struct OccurrenceStructure {
     #[cfg(any(test, feature = "internal-checker"))]
     pub(super) checker_integer_locals: HashMap<(BlockOrdinal, usize), ReferenceBindingId>,
     #[cfg(feature = "internal-checker")]
+    pub(super) checker_runtime_array_lengths: HashMap<(BlockOrdinal, usize), (ReferenceBindingId, OccurrenceOrdinal)>,
+    #[cfg(feature = "internal-checker")]
     pub(super) checker_ordinary_directive_calls: HashMap<OccurrenceOrdinal, CheckerOrdinaryDirectiveCall>,
     #[cfg(feature = "internal-checker")]
     pub(super) checker_completed_return_comparisons: HashMap<OccurrenceOrdinal, CheckerCompletedReturnComparison>,
@@ -6733,6 +6735,8 @@ impl OccurrenceStructure {
             checker_direct_targets: HashMap::new(),
             #[cfg(any(test, feature = "internal-checker"))]
             checker_integer_locals: HashMap::new(),
+            #[cfg(feature = "internal-checker")]
+            checker_runtime_array_lengths: HashMap::new(),
             #[cfg(feature = "internal-checker")]
             checker_snapshot_locals: HashMap::new(),
             #[cfg(feature = "internal-checker")]
@@ -7031,7 +7035,38 @@ pub(crate) struct SharedCheckedReadShape<'a> {
     pub(crate) result: &'a ScalarType,
 }
 
+#[cfg(feature = "internal-checker")]
+pub(super) enum PreparedArrayExtent<'a> {
+    Fixed(u64),
+    Runtime(&'a ReferenceBindingId),
+}
+
 impl FunctionCallSites {
+    #[cfg(feature = "internal-checker")]
+    pub(super) fn array_extent_operand(&self, call: OccurrenceOrdinal) -> Option<PreparedArrayExtent<'_>> {
+        if !matches!(self.resolved_call_site(call)?.target,
+            ResolvedCallTarget::Core(CoreOperationId::ArrayLen))
+            || self.structure.checked_types.expressions.get(&call)? != &ScalarType::U64
+        { return None; }
+        let edges = &self.structure.edges;
+        let OccurrenceNode::Expression(argument) = *edges.get(&(
+            OccurrenceParent::Expression(call), OccurrenceEdge::CallArgument(0)))?
+        else { return None; };
+        let ScalarType::CheckedReference { inner, .. } = self.structure.checked_types.expressions.get(&argument)?
+        else { return None; };
+        let OccurrenceNode::Place(base) = *edges.get(&(
+            OccurrenceParent::Expression(argument), OccurrenceEdge::ExpressionPlace))?
+        else { return None; };
+        if self.structure.checked_types.places.get(&base)? != inner.as_ref() { return None; }
+        let NamedPlaceRootFacts::Prepared(roots) = &self.named_place_roots else { return None; };
+        let NamedPlaceRootIdentity::Lexical(binding) = roots.get(&base)? else { return None; };
+        match inner.as_ref() {
+            ScalarType::Array { length, .. } => Some(PreparedArrayExtent::Fixed(*length)),
+            ScalarType::RuntimeArray { .. } => Some(PreparedArrayExtent::Runtime(binding)),
+            _ => None,
+        }
+    }
+
     #[cfg(feature = "internal-checker")]
     #[allow(dead_code)] // Consumed when the ordinary walker installs implicit helper activations.
     pub(super) fn checked_access_operands(&self, place: OccurrenceOrdinal) -> Option<CheckedAccessOperands> {
@@ -10745,6 +10780,24 @@ impl StructuralWalker<'_, '_> {
                     block_span,
                     introduced_by_assignment: false,
                 };
+                #[cfg(feature = "internal-checker")]
+                if let (WalkMode::Callable(callable), BindingInitialization::Allocation { lengths })
+                    = (&self.mode, &initialization)
+                {
+                    if self.occurrence_typing.checker_directives_enabled()
+                        && matches!(receiver.ty, ScalarType::RuntimeArray { .. })
+                        && binding.receivers.len() == 1
+                    {
+                        if let [length] = lengths.as_slice() {
+                            if length.position == 0 && length.ty == ScalarType::U64 {
+                                let resolver = callable.target_resolver;
+                                let id = lexical.reference_id(resolver.source, resolver.function_span);
+                                self.structure.checker_runtime_array_lengths
+                                    .insert((position.block, position.item), (id, length.expression));
+                            }
+                        }
+                    }
+                }
                 #[cfg(any(test, feature = "internal-checker"))]
                 if let Some((callable, from_call, contextual_read)) = checker_local.take() {
                     let binding = lexical.reference_id(callable.source, callable.function_span);
