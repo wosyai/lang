@@ -55,6 +55,9 @@ pub struct SourceStorageWorker {
 }
 
 impl SourceStorageWorker {
+    #[cfg(target_os = "linux")]
+    pub(super) fn owned_source_store(&self) -> &SourceStore { self.store.as_ref() }
+
     pub fn new(
         store: Arc<SourceStore>, runtime: Handle, slots: NonZeroUsize,
         selection_limit: NonZeroUsize, census_limit: NonZeroUsize,

@@ -599,7 +599,7 @@ impl BuildDiagnosticSession<'_> {
                 let execution_seal = wosy_project::packages::PreparedComptimeExecutionSeal::fresh();
                 match plan {
                     RootedSelectedComptime::Pair(plan) => SelectedComptimePreparation::Pair(SelectedPairComptimeOwner {
-                        lease: self.lease.as_ref(), store: self.worker.store.as_ref(), configuration_inputs, plan, execution_seal,
+                        lease: self.lease.as_ref(), store: self.worker.owned_source_store(), configuration_inputs, plan, execution_seal,
                     }),
                     RootedSelectedComptime::Ordered(plan) => SelectedComptimePreparation::Ordered(SelectedOrderedComptimeOwner {
                         lease: self.lease.as_ref(), configuration_inputs, plan, execution_seal,
@@ -620,7 +620,7 @@ impl BuildDiagnosticSession<'_> {
             Ok((configuration_inputs, plan)) => {
                 self.lease.finish_current(|| ()).ok_or("selected comptime source lease expired")?;
                 SelectedPairComptimePreparation::Ready(SelectedPairComptimeOwner {
-                    lease: self.lease.as_ref(), store: self.worker.store.as_ref(), configuration_inputs, plan,
+                    lease: self.lease.as_ref(), store: self.worker.owned_source_store(), configuration_inputs, plan,
                     execution_seal: wosy_project::packages::PreparedComptimeExecutionSeal::fresh(),
                 })
             }
