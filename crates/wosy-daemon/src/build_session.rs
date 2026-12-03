@@ -59,7 +59,8 @@ pub struct SelectedPairComptimeEmission {
 #[cfg(target_os = "linux")]
 pub struct SelectedComptimeContinuation<'a> {
     lease: &'a SourceLease,
-    independent_export_inputs: Option<(NodeId, [u8; 32], NodeId)>,
+    independent_export_inputs: Option<(NodeId, [u8; 32])>,
+    result_members: NodeId,
     observed_evaluators: Vec<wosy_project::ObservedArtifactEvaluator>,
     source_root: NodeId,
     result_root: wosy_protocol::ComptimeResultRoot,
@@ -79,7 +80,7 @@ impl SelectedComptimeContinuation<'_> {
     /// and currently executed result members. Only the restricted
     /// dependency-free explicit export emitter can issue this projection.
     pub fn independent_export_inputs(&self) -> Option<(NodeId, [u8; 32], NodeId)> {
-        self.independent_export_inputs
+        self.independent_export_inputs.map(|(authored, emitter)| (authored, emitter, self.result_members))
     }
 
     pub fn is_live(&self) -> bool { self.lease.finish_current(|| ()).is_some() }
@@ -125,6 +126,7 @@ impl SelectedPairComptimeOwner<'_> {
         Ok(self.lease.finish_current(|| SelectedComptimeContinuation {
             lease: self.lease, source_root: plan.source_root(), result_root: decoded.root, compiler_image: plan.compiler_image(),
             independent_export_inputs: None,
+            result_members: decoded.members,
             observed_evaluators: decoded.observed_evaluators,
             emit: Box::new(move || output.emit_ordinary_startup(&decoded.values)
                 .map_err(|error| format!("ordinary comptime continuation rejected: {error:?}").into())),
@@ -165,11 +167,12 @@ impl SelectedExportedComptimeOwner<'_> {
         )?;
         let independent_export_inputs = plan.evaluator.selected_compiler_inputs().ok().map(|material| {
             let partition = blake3::derive_key("Wosy typed selected comptime export emitter inputs v1", &material);
-            (plan.authored_cst(), partition, decoded.members)
+            (plan.authored_cst(), partition)
         });
         Ok(self.lease.finish_current(|| SelectedComptimeContinuation {
             lease: self.lease, source_root: plan.source_root(), result_root: decoded.root, compiler_image: plan.compiler_image(),
             independent_export_inputs,
+            result_members: decoded.members,
             observed_evaluators: decoded.observed_evaluators,
             emit: Box::new(move || plan.evaluator.emit(&decoded.values)
                 .map_err(|error| format!("selected comptime export continuation rejected: {error:?}").into())),
@@ -212,12 +215,13 @@ impl SelectedOrderedComptimeOwner<'_> {
             identities.push(identity);
             values.push(value);
         }
-        let result_root = wosy_protocol::ComptimeResultRoot::identify(
+        let (result_root, result_members) = wosy_protocol::ComptimeResultRoot::identify_with_members(
             plan.source_root(), plan.target(), plan.profile(), identities,
         )?;
         Ok(self.lease.finish_current(|| SelectedComptimeContinuation {
             lease: self.lease, source_root: plan.source_root(), result_root, compiler_image: plan.compiler_image(),
             independent_export_inputs: None,
+            result_members,
             observed_evaluators: observations,
             emit: Box::new(move || plan.evaluator.emit_with_values(values)
                 .map_err(|error| format!("ordered comptime continuation rejected: {error:?}").into())),
