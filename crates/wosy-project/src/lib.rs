@@ -323,33 +323,33 @@ pub fn load_reachable_source_graph(
     root: SourceNodeInput,
     available: Vec<SourceNodeInput>,
 ) -> Result<SourceGraph, GraphLoadError> {
-    let root_key = source_key(&root.source);
-    let root_span = SourceSpan {
-        source: root.source.clone(),
-        range: ByteSpan::new(0, 0),
-    };
-    let mut sources = BTreeMap::new();
-    sources.insert(root_key.clone(), root);
-    for source in available {
-        sources.insert(source_key(&source.source), source);
-    }
+    load_source_graph_with_roots(packages, root, Vec::new(), available)
+}
 
-    let mut graph = SourceGraph {
-        nodes: Vec::new(),
-        initialization_order: Vec::new(),
-    };
-    let mut node_by_path = HashMap::new();
-    let mut stack = Vec::new();
-    visit_source(
-        packages,
-        &root_key,
-        &sources,
-        &mut graph,
-        &mut node_by_path,
-        &mut stack,
-        &root_span,
-        &root_key.2,
-    )?;
+/// Resolve one canonical module graph for a primary root and additional
+/// exact authored roots. Each additional root uses the ordinary import
+/// resolver, shares module identity and is not an artificial namespace edge.
+pub fn load_source_graph_with_roots(
+    packages:&NamespacePackages<'_>, primary:SourceNodeInput, additional:Vec<SourceNodeInput>,
+    available:Vec<SourceNodeInput>,
+)->Result<SourceGraph,GraphLoadError>{
+    let mut root_keys=Vec::with_capacity(1+additional.len());
+    let mut sources=BTreeMap::new();
+    for root in std::iter::once(primary).chain(additional) {
+        let key=source_key(&root.source);
+        root_keys.push(key.clone());
+        sources.insert(key,root);
+    }
+    for source in available {
+        sources.insert(source_key(&source.source),source);
+    }
+    let mut graph=SourceGraph{nodes:Vec::new(),initialization_order:Vec::new()};
+    let mut node_by_path=HashMap::new();
+    let mut stack=Vec::new();
+    for key in root_keys {
+        let root_span=SourceSpan{source:sources[&key].source.clone(),range:ByteSpan::new(0,0)};
+        visit_source(packages,&key,&sources,&mut graph,&mut node_by_path,&mut stack,&root_span,&key.2)?;
+    }
     Ok(graph)
 }
 
@@ -1746,6 +1746,19 @@ mod tests {
             .nodes
             .iter()
             .all(|node| node.dfs_state == DfsState::Complete));
+    }
+
+    #[test]
+    fn additional_unimported_roots_share_the_canonical_graph_without_synthetic_edges() {
+        let packages=NamespacePackages{root_name:"app",root_source:None,dependencies:&BTreeMap::new()};
+        let main=source("src/main.w",vec![edge("src/main.w","src/common.w","first")]);
+        let package_root=source("src/dormant.w",vec![edge("src/dormant.w","src/common.w","second")]);
+        let graph=load_source_graph_with_roots(&packages,main,vec![package_root],vec![source("src/common.w",vec![])]).unwrap();
+        assert_eq!(graph.nodes.len(),3);
+        assert_eq!(graph.nodes[0].namespace_edges.len(),1);
+        assert_eq!(graph.nodes[2].namespace_edges.len(),1);
+        assert_eq!(graph.nodes[0].namespace_edges[0].target,graph.nodes[2].namespace_edges[0].target);
+        assert_eq!(graph.nodes[2].source.path.as_path(),std::path::Path::new("src/dormant.w"));
     }
 
     #[test]
