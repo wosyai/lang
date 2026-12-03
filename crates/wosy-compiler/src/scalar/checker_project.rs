@@ -2085,7 +2085,7 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
             let passive_float = passive_receiver.and_then(|receiver|
                 prepared_closed_float_initializer(&binding.value,outputs.primary,structure,&receiver.ty)
                     .or_else(|| current_passive_float_projection(topology,storage,outputs.primary,&binding.value,
-                        &receiver.ty,frame.passive_generation)));
+                        &receiver.ty,frame.passive_generation,source,projected_storage)));
             #[cfg(feature = "internal-checker")]
             let passive_integer = passive_receiver.filter(|receiver| is_integer_type(&receiver.ty)).and_then(|receiver|
                 failures.as_deref_mut().and_then(|effects| super::checker_flow::startup_checked_integer_constant(
@@ -2136,7 +2136,16 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                 )
             });
             #[cfg(feature = "internal-checker")]
-            if !passive_literal && !passive_scalar && passive_return.is_none() && passive_import.is_none() {
+            let observed_f64_return = if let (Some(receiver), ScalarExpression::Call { arguments, .. }) =
+                (passive_receiver, &binding.value)
+            {
+                if receiver.ty == ScalarType::F64 && passive_float.is_none() {
+                    Some(try_indexed_f64_initializer(actual, topology, source, outputs.primary, arguments, visits,
+                        storage, projected_storage, failures, frame.passive_generation)?)
+                } else { None }
+            } else { None };
+            #[cfg(feature = "internal-checker")]
+            if !passive_literal && !passive_scalar && observed_f64_return.is_none() && passive_return.is_none() && passive_import.is_none() {
                 frame.passive_generation = generation + 1;
                 // Namespace completion alone does not guarantee a value is
                 // unchanged across a later executable initializer.
@@ -2146,7 +2155,7 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
             }
             #[cfg(feature = "internal-checker")]
             if startup_trace_requested(failures) && !passive_literal && passive_return.is_none() && passive_import.is_none()
-                && passive_float.is_none() && passive_integer.is_none() && passive_enum.is_none()
+                && passive_float.is_none() && observed_f64_return.is_none() && passive_integer.is_none() && passive_enum.is_none()
                 && passive_boolean.is_none() && !matches!(binding.value, ScalarExpression::Boolean { .. } | ScalarExpression::Char { .. })
                 && !(matches!(binding.value, ScalarExpression::If { .. }) && startup_ordinary_scalars_requested(failures))
                 && !(matches!(binding.value, ScalarExpression::Call { .. }) && failures.as_ref()
@@ -2211,13 +2220,9 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                     InitializerValue::PassiveFloat { _atom: atom }
                 },
                 #[cfg(feature = "internal-checker")]
-                (ScalarType::F64, ScalarExpression::Call { arguments, .. }) if COLLECT => {
-                    let bits = try_indexed_f64_initializer(
-                        actual, topology, source, outputs.primary, arguments, visits,
-                        storage, projected_storage, failures, frame.passive_generation,
-                    )?;
-                    InitializerValue::PassiveFloat { _atom: ranked_float::Atom::Double(bits) }
-                },
+                (ScalarType::F64, _) if observed_f64_return.is_some() =>
+                    InitializerValue::PassiveFloat { _atom: ranked_float::Atom::Double(
+                        observed_f64_return.ok_or(ProjectCheck::Unsupported)?) },
                 #[cfg(feature = "internal-checker")]
                 (ty, _) if passive_import.is_some() => {
                     let (value,depth) = passive_import.ok_or(ProjectCheck::Unsupported)?;
@@ -2547,6 +2552,15 @@ fn try_indexed_f64_initializer(
     if !body.call_occurrences.is_empty() || !body.structure.checker_directives.is_empty()
         || visits.get(target.0) != Some(&InitializationVisit::Started)
     { return Err(ProjectCheck::Unsupported); }
+    // Only the observed F64 indexed delta can survive this initializer.
+    // Other module effects must use their own authenticated settlement path.
+    if body.assignments.values().any(|group| group.destinations().iter().any(|dst|
+        !matches!(body.prepared_direct_destination(dst.destination),
+            Some(super::reference::DirectDestinationIdentity::Existing(_)))
+        && !(matches!(dst.replacement, super::control::AssignmentReplacement::Resolved(ScalarType::F64))
+            && super::checker_flow::observed_f32_array::typed_provider_place(
+                body, dst.destination, &ScalarType::F64).is_some())))
+    { return Err(ProjectCheck::Unsupported); }
     let effects = failures.as_deref_mut().ok_or(ProjectCheck::Unsupported)?;
     let args = arguments.iter().zip(&signature.parameters).enumerate().map(|(position,(syntax,ty))| {
         let OccurrenceNode::Expression(at) = *topology.structure.edges.get(&(
@@ -2556,7 +2570,7 @@ fn try_indexed_f64_initializer(
             ScalarType::F64 => {
                 let (ranked_float::Atom::Double(bits), cost) =
                     prepared_closed_float_initializer(syntax,at,&topology.structure,ty)
-                    .or_else(|| current_passive_float_projection(topology,initialized,at,syntax,ty,generation))?
+                    .or_else(|| current_passive_float_projection(topology,initialized,at,syntax,ty,generation,source,storage))?
                 else { return None; };
                 super::checker_flow::charge_call_work(&mut effects.passive_literal_work,cost)?;
                 Some(ObservedExactValue::F64(bits))
@@ -3889,6 +3903,7 @@ fn prepared_closed_float_initializer(
 fn current_passive_float_projection(
     topology:&ModuleInitializationTopology,storage:&HashMap<ByteSpan,InitializerValue<'_>>,
     expression:OccurrenceOrdinal,syntax:&ScalarExpression,expected:&ScalarType,generation:usize,
+    source:&SourceIdentity,projected:&super::checker_flow::ProjectedStorage,
 )->Option<(ranked_float::Atom,usize)> {
     use super::reference::{OccurrenceEdge,OccurrenceNode,OccurrenceParent};
     use super::control::InitializationMember;
@@ -3946,6 +3961,15 @@ fn current_passive_float_projection(
     let value=storage.get(&span)?;
     if !matches!(value,InitializerValue::PassiveAggregate {generation:actual,..} if *actual==generation)
     {return None;}
+    if *expected==ScalarType::F64 && field.is_none() && !indices.is_empty() {
+        let cell=super::checker_flow::observed_f32_array::Cell {
+            declaration:wosy_syntax::SourceSpan::new(source.clone(),span),
+            indices:indices.clone().into_boxed_slice(),
+        };
+        if let Some(bits)=projected.observed_f64_array_element(&cell) {
+            return Some((ranked_float::Atom::Double(bits),indices.len().checked_add(1)?));
+        }
+    }
     let (atom,work)=observed_passive_array_element(value,&indices,expected,field)?;
     match atom {
         ObservedExactValue::F32(value)=>Some((ranked_float::Atom::Single(value.0),work)),
