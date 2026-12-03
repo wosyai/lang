@@ -13185,7 +13185,15 @@ fn prepare_configured_ordered_check<const LOCAL_CATALOGS: bool>(
     dormant: Vec<ScalarProofDeclarations>,
 ) -> Result<PreparedConfiguredCheck, ProjectCheck> {
     let dormant = if scope == ScalarCheckerScope::CurrentPackage { dormant } else { Vec::new() };
-    if proofs.is_empty() && dormant.is_empty() {
+    // The configured loader may wrap every module in a catalog even
+    // when there are no authored proofs. This is the ordinary checker
+    // owner; a transport wrapper does not authorize a different evaluator.
+    if dormant.is_empty() && declarations.len().checked_add(proofs.len()) == Some(initialization_order.len())
+        && proofs.iter().all(|(catalog, _)| catalog.definitions.is_empty()
+            && catalog.contextual_proofs.is_empty() && !catalog.configured_contextual_root)
+    {
+        let mut declarations = declarations;
+        declarations.extend(proofs.into_iter().map(|(catalog, namespaces)| (catalog.declarations, namespaces)));
         let (prepared, startup_count) = prepare_checked_package_scope(
             declarations, initialization_order, Vec::new(), inputs, scope,
         )?;
