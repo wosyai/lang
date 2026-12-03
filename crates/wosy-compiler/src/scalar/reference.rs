@@ -7378,12 +7378,16 @@ impl ProjectCallSiteResults {
             || (!dormant.is_empty() && (rank_self.is_some() || forwarder.is_some()))
             || dormant.iter().any(|source| sources.contains(source)
                 || (source.package == caller.package && source.project != caller.project))
-            || sources.iter().any(|source| source.project != caller.project || source.package != caller.package)
+            || (dormant.is_empty() && sources.iter().any(|source|
+                source.project != caller.project || source.package != caller.package))
         { return None; }
         let source_set = sources.iter().copied().collect::<HashSet<_>>();
         if source_set.len() != sources.len() { return None; }
         let mut startup_uses = declarations.into_iter().map(|(owner, span)| ((owner, span), Vec::new()))
             .collect::<HashMap<_, _>>();
+        if startup_uses.keys().any(|(owner, _)| owner.project != caller.project || owner.package != caller.package) {
+            return None;
+        }
         if rank_self.is_some_and(|(owner, _, span)| !source_set.contains(owner) || !startup_uses.contains_key(&(owner, span))) {
             return None;
         }
