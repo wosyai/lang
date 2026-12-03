@@ -12183,7 +12183,16 @@ impl<'a> ExactCallCursor<'a> {
     }
 
     pub(super) fn new(calls: &'a FunctionCallSites, exact: &[&BigInt], expected: &ScalarType) -> Option<Self> {
-        Self::with_row(calls, expected, exact_integer_entry_row(exact), None)
+        #[allow(unused_mut)]
+        let mut cursor = Self::with_row(calls, expected, exact_integer_entry_row(exact), None)?;
+        #[cfg(feature = "internal-checker")]
+        if calls.structure.has_ordinary_predicates() {
+            // The actual tuple is already present on entry; lexical
+            // comparisons must use that same frame and its normal predicate
+            // partition, not require a separate proof/observation profile.
+            cursor.roots.ordinary_comparison_work = Some(0);
+        }
+        Some(cursor)
     }
 
     pub(super) fn arbitrary_root(calls: &'a FunctionCallSites, expected: &ScalarType) -> Option<Self> {
