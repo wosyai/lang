@@ -7111,7 +7111,10 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             { return Err(ProjectCheck::Unsupported); }
             let snapshot_candidate = search.proof_free_scalar_initializers && caller == &owner.source
                 && *expected == ScalarType::Unit && !body.structure.checker_selected_snapshots.is_empty();
-            let matches_plain_snapshot = snapshot_candidate && closed_affine_snapshot_history(body);
+            let linked_fixed_snapshot = self.project.modules.last()
+                .is_some_and(|module| is_linked_access_source(&module.source)) && has_prepared_fixed_read_contract(body);
+            let matches_plain_snapshot = snapshot_candidate
+                && closed_snapshot_history(body, linked_fixed_snapshot);
             let plain_unit_tree = search.proof_free_scalar_initializers && *expected == ScalarType::Unit
                 && !body.call_occurrences.is_empty() && closed_actual_unit_history_frame(body);
             let ordinary_qualified = search.proof_free_scalar_initializers
@@ -14622,6 +14625,11 @@ fn witness_history_directives(body: &FunctionCallSites, compound: bool) -> bool 
 
 #[cfg(feature = "internal-checker")]
 fn closed_affine_snapshot_history(body: &FunctionCallSites) -> bool {
+    closed_snapshot_history(body, false)
+}
+
+#[cfg(feature = "internal-checker")]
+fn closed_snapshot_history(body: &FunctionCallSites, linked_fixed_read: bool) -> bool {
     use super::checker_directive::{CheckerSnapshotNode, CheckerStateSelection, CheckerStateType};
     use super::reference::{CheckerOrdinaryScalarLocalKind, CheckerSnapshotReadIndex};
     let structure = &body.structure;
@@ -14635,12 +14643,17 @@ fn closed_affine_snapshot_history(body: &FunctionCallSites) -> bool {
         && !structure.checker_selected_snapshots.is_empty()
         && structure.checker_selected_snapshots.iter().all(|key|
             structure.checker_snapshot_locals.get(key).is_some_and(|shape|
-                matches!(&shape.root, CheckerSnapshotNode::Nominal { .. })
+                (matches!(&shape.root, CheckerSnapshotNode::Nominal { .. })
+                    || (linked_fixed_read && matches!(&shape.root, CheckerSnapshotNode::Array(..))))
                 && shape.leaves.iter().all(|leaf| is_integer_type(&leaf.ty))))
-        && structure.checker_selected_snapshots.iter().any(|key|
-            structure.checker_snapshot_locals.get(key).is_some_and(|shape| shape.has_affine_leaf))
+        && (linked_fixed_read || structure.checker_selected_snapshots.iter().any(|key|
+            structure.checker_snapshot_locals.get(key).is_some_and(|shape| shape.has_affine_leaf)))
         && structure.checker_ordinary_scalar_locals.values().all(|local|
-            matches!(&local.kind, CheckerOrdinaryScalarLocalKind::SnapshotRead { index: CheckerSnapshotReadIndex::Leaf(_), .. }))
+            matches!(&local.kind, CheckerOrdinaryScalarLocalKind::SnapshotRead { index: CheckerSnapshotReadIndex::Leaf(_), .. })
+            || (linked_fixed_read && matches!(&local.kind, CheckerOrdinaryScalarLocalKind::SnapshotRead {
+                index: CheckerSnapshotReadIndex::ArrayPath(_), .. })
+                && body.fixed_index_read_shape(local.source).is_some_and(|shape|
+                    body.checked_access_operands(shape.place).is_some())))
         && body.assignments.keys().all(|&(block, item)| {
             super::checker_flow::checked_scalar_assignment(body, super::control::BlockPosition { block, item })
                 .is_some_and(|(_, ty, rhs, destination)| is_integer_type(ty)
