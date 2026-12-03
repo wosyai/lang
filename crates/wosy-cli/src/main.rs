@@ -1365,7 +1365,10 @@ fn standalone_check() -> Result<u8,Box<dyn std::error::Error+Send+Sync>> {
         let custody=SourceStoreCustody::try_acquire(&root)?.ok_or("project source store is busy")?;
         let store=Arc::new(custody.open_store()?);
         let worker=Arc::new(wosy_daemon::SourceStorageWorker::new(store.clone(),tokio::runtime::Handle::current(),NonZeroUsize::MIN,NonZeroUsize::MAX,NonZeroUsize::MAX)?);
-        let checker=worker.attach_native_main_flow(wosy_compiler::StraightLineCheck);
+        // Hash the executable actually running, not argv[0] or a mutable path.
+        let mut image=blake3::Hasher::new();
+        std::io::copy(&mut fs::File::open("/proc/self/exe")?,&mut image)?;
+        let checker=worker.attach_native_main_flow(wosy_compiler::StraightLineCheck::new(*image.finalize().as_bytes()));
         // An interactive Check has no time budget. Transport still takes an
         // Instant, so select the latest representable whole-second instant.
         let now=std::time::Instant::now();

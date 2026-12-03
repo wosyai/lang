@@ -3,12 +3,22 @@ use super::*;
 use crate::scalar::{derive_scalar_declarations_from_cst, ScalarBlockItem, ScalarExpression as Expr, ScalarItem};
 use wosy_syntax::{ByteSpan, SyntaxKind};
 
-pub struct StraightLineCheck;
+pub struct StraightLineCheck { image: [u8; 32] }
+impl StraightLineCheck {
+    pub fn new(image: [u8; 32]) -> Self { Self { image } }
+}
+
+// Only main-flow calls with no authored imports, namespace, shadowing
+// declaration, or alternative overload are admitted by this lowering.
+enum TypedObligation {
+    Require { predicate: bool, origin: SourceSpan, output: DeferredCheckEffects },
+}
+
 type Fault = Box<dyn std::error::Error + Send + Sync>;
 impl NativeMainFlowChecker for StraightLineCheck {
     type Evidence = ();
     fn version(&self) -> NativeMainFlowVersion {
-        NativeMainFlowVersion { image: [1;32], semantics: [1;32], evidence_schema: [0;32] }
+        NativeMainFlowVersion { image: self.image, semantics: *b"WOSY literal obligation rules v1", evidence_schema: *b"WOSY deferred check effect ABI 1" }
     }
     fn check(&self, source: &NativeMainFlowSource, _: Option<&NativeCheckReport<()>>) -> Result<NativeCheckProgress<()>, Fault> {
         let cst = source.canonical();
@@ -24,7 +34,7 @@ impl NativeMainFlowChecker for StraightLineCheck {
         let declarations = derive_scalar_declarations_from_cst(cst);
         if declarations.items().len()!=count { return Err("Check lowering did not cover every authored item".into()) }
         let loc = |range: ByteSpan| SourceSpan::new(cst.source.clone(),range);
-        let mut entries = Vec::new();
+        let mut program = Vec::new();
         for item in declarations.items() {
             let ScalarItem::Executable(ScalarBlockItem::Expression(Expr::Call { receiver, name, arguments, type_arguments, span, .. })) = item else { return Err("expected a Check obligation".into()) };
             if receiver.as_deref()!=Some("core") || name!="require" || !type_arguments.is_empty() { return Err("Check call lowering not implemented".into()) }
@@ -34,14 +44,18 @@ impl NativeMainFlowChecker for StraightLineCheck {
                 match (field.name.as_ref(), &field.value) {
                     ("stdout",Expr::Utf8{value,span}) if stdout.is_none() => stdout=Some((value.clone(),loc(*span))),
                     ("stderr",Expr::Utf8{value,span}) if stderr.is_none() => stderr=Some((value.clone(),loc(*span))),
-                    ("code",Expr::Integer{value,span}) if code.is_none() => code=Some((value.clone(),loc(*span))),
+                    ("code",Expr::Integer{value,span}) if code.is_none() => code=Some((u8::try_from(value).map_err(|_|"Check status outside byte range")?,loc(*span))),
                     ("files",Expr::ArrayLiteral{elements,span}) if files.is_none() => files=Some((text_files(elements,&loc)?,loc(*span))),
                     _ => return Err(format!("unhandled, duplicate or mistyped Check effect {}",field.name).into()),
                 }
             }
             let ((stdout,out),(stderr,err),(code,status),(files,file))=(stdout.ok_or("missing stdout")?,stderr.ok_or("missing stderr")?,code.ok_or("missing code")?,files.ok_or("missing files")?);
-            if !value { entries.push(NativeCheckEntry::Effects { origin:loc(*span), deferred:DeferredCheckEffects {stdout,stderr,code,files,stdout_span:Some(out),stderr_span:Some(err),code_span:Some(status),files_span:Some(file)} }); }
+            program.push(TypedObligation::Require { predicate:*value, origin:loc(*span), output:DeferredCheckEffects {stdout,stderr,code:code.into(),files,stdout_span:Some(out),stderr_span:Some(err),code_span:Some(status),files_span:Some(file)} });
         }
+        let entries=program.into_iter().filter_map(|obligation| match obligation {
+            TypedObligation::Require { predicate:true,.. }=>None,
+            TypedObligation::Require { predicate:false,origin,output }=>Some(NativeCheckEntry::Effects {origin,deferred:output}),
+        }).collect();
         Ok(NativeCheckProgress::Complete(NativeCheckReport::from_ordered(entries)))
     }
 }
@@ -76,7 +90,7 @@ mod tests {
                 let fresh=wosy_syntax::parse_with_snapshot(owner.clone(),text.clone(),&[]);
                 let shape=wosy_syntax::main_flow_semantic_shape(&fresh).unwrap();
                 let source=NativeMainFlowSource { parsed:fresh, layout:target, profile:"test".into(), categories:Box::default(), shape };
-                let NativeCheckProgress::Complete(report)=StraightLineCheck.check(&source,None).unwrap() else {panic!("missing verdict")};
+                let NativeCheckProgress::Complete(report)=StraightLineCheck::new([0;32]).check(&source,None).unwrap() else {panic!("missing verdict")};
                 assert!(source.admits(&report));
                 assert_eq!(report.ordered().len(),expected);
                 if expected!=0 { let NativeCheckEntry::Effects { deferred,.. }=&report.ordered()[0] else {panic!("no effects")}; assert_eq!(deferred.stdout,b"observed"); assert_eq!(deferred.code,19.into()); }

@@ -1547,6 +1547,19 @@ fn standalone_check_writes_only_the_authored_failed_obligations_text_file() {
     let result=std::process::Command::new(env!("CARGO_BIN_EXE_wosy")).current_dir(&project.0)
         .args(["check","--main-flow-only","--all-errors"]).output().unwrap();
     assert_eq!(result.status.code(),Some(19),"{}",String::from_utf8_lossy(&result.stderr));
-    assert_eq!(fs::read(project.0.join("check.txt")).unwrap(),"café".as_bytes());
-    assert!(!project.0.join("skip.txt").exists());
+    assert_eq!(fs::read(project.0.join(".wosy/outputs/check/check.txt")).unwrap(),"café".as_bytes());
+    assert!(!project.0.join(".wosy/outputs/check/skip.txt").exists());
+}
+
+#[cfg(target_os="linux")]
+#[test]
+fn standalone_check_types_unreachable_output_before_publishing_any_effects() {
+    let project=project();
+    let text=INPUT.replace(".code = 0;",".code = 256;");
+    fs::write(project.0.join("main.w"),text).unwrap();
+    let result=std::process::Command::new(env!("CARGO_BIN_EXE_wosy")).current_dir(&project.0)
+        .args(["check","--main-flow-only","--all-errors"]).output().unwrap();
+    assert!(!result.status.success());
+    assert!(result.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("status outside byte range"));
 }
