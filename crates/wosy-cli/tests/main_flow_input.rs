@@ -2267,3 +2267,49 @@ fn diagnostic_owner_recovers_after_unclean_exit_without_reusing_lease_epoch() {
     });
     assert!(!workspace.0.join(".wosy/artifacts").exists());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn rooted_compiler_analysis_reuses_exact_dependency_closure_after_reopen() {
+    use wosy_daemon::BuildAnalysisOrigin;
+    let workspace = project();
+    for (file, source) in [
+        ("main.w", "%%start\nd = namespace app \"dependency.w\";\ni32 x = d.value;\n%%end\n"),
+        ("dependency.w", "%%start\nl = namespace app \"leaf.w\";\ni32 value = l.value;\n%%end\n"),
+        ("leaf.w", "%%start\ni32 value = 7;\n%%end\n"),
+    ] {
+        fs::write(workspace.0.join(file), source).unwrap();
+    }
+    let path = workspace.0.join("internal-analysis");
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        let mut client = client(&workspace.0);
+        let store = SourceStore::open(&path, 8 << 20).unwrap();
+        select(&mut client, &store).await;
+        let initial = client.acknowledged_build_source("app").unwrap().unwrap();
+        let cold = store.rooted_prepared_project(initial.root, "dev").await.unwrap().unwrap()
+            .build_analysis().await.unwrap();
+        assert_eq!(cold.origin, BuildAnalysisOrigin::Derived);
+        assert!(cold.receipt_written);
+        store.close().await.unwrap();
+
+        let store = SourceStore::open(&path, 8 << 20).unwrap();
+        let warm = store.rooted_prepared_project(initial.root, "dev").await.unwrap().unwrap()
+            .build_analysis().await.unwrap();
+        assert_eq!(warm.origin, BuildAnalysisOrigin::Stored);
+        assert_eq!(warm.key, cold.key);
+        assert_eq!(warm.diagnostics, cold.diagnostics);
+        assert!(!warm.receipt_written);
+
+        fs::write(workspace.0.join("leaf.w"), "%%start\ni32 value = 91;\n%%end\n").unwrap();
+        select(&mut client, &store).await;
+        let changed = client.acknowledged_build_source("app").unwrap().unwrap();
+        assert_ne!(changed.root, initial.root);
+        let after_edit = store.rooted_prepared_project(changed.root, "dev").await.unwrap().unwrap()
+            .build_analysis().await.unwrap();
+        assert_eq!(after_edit.origin, BuildAnalysisOrigin::Derived);
+        assert_ne!(after_edit.key, cold.key);
+        assert!(after_edit.receipt_written);
+        store.close().await.unwrap();
+    });
+    assert!(!workspace.0.join(".wosy/artifacts").exists());
+}
