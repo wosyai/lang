@@ -123,8 +123,9 @@ impl SourceLease {
             return false;
         }
         let Some(lifetime) = self.lifetime else { return true; };
+        let lifetime=self.hard_deadline.map_or(lifetime, |cutoff| lifetime.min(cutoff.saturating_duration_since(now)));
         let Some(next) = now.checked_add(lifetime) else { return false; };
-        *expires = Some(self.hard_deadline.map_or(next, |cutoff| cutoff.min(next)));
+        *expires = Some(next);
         true
     }
 }
@@ -645,8 +646,13 @@ impl SourceStore {
             if start_deadline.is_some_and(|deadline| now >= deadline) {
                 return Err(BuildRequestRejection::Expired.into());
             }
-            let expires = lifetime.map(|duration| now.checked_add(duration)
-                .ok_or("Build diagnostic lease expiry is out of range")).transpose()?;
+            let expires = lifetime.map(|duration| {
+                // Clamp before adding: computing the unconstrained expiry
+                // first can overflow after scheduling delays even though a
+                // representable absolute cutoff was already supplied.
+                let duration=hard_deadline.map_or(duration, |cutoff| duration.min(cutoff.saturating_duration_since(now)));
+                now.checked_add(duration).ok_or("Build diagnostic lease expiry is out of range")
+            }).transpose()?;
             reads.sessions.retain(|_, (_, expires)| expires.is_none_or(|deadline| deadline > now));
             if reads.sessions.len() == MAX_BUILD_SESSIONS { return Err("Build diagnostic session quota exceeded".into()); }
             let id = reads.next_session.checked_add(1).ok_or("Build diagnostic lease IDs exhausted")?;
