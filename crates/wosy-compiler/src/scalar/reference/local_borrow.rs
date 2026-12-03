@@ -2145,6 +2145,59 @@ unit() examine = fn {
     }
 
     #[test]
+    fn authored_imported_leaf_uses_only_the_selected_declaration_effect() {
+        let app = SourceIdentity::new("p".into(), "local".into(), "src/main.w".into(), "r1".into());
+        let library = SourceIdentity::new("p".into(), "local".into(), "src/reader.w".into(), "r1".into());
+        let decoy = SourceIdentity::new("p".into(), "local".into(), "src/decoy.w".into(), "r1".into());
+        let text = "%%start
+reader = namespace package \"src/reader.w\";
+struct Pair { u16 left; u16 right; }
+unit() examine = fn {
+    Pair owner = { .left = 7; .right = 9; };
+    *u16 held = &owner.left;
+    owner.right = 3;
+    u16 observed = reader.read(held);
+    observed;
+};
+%%end";
+        let leaf = "%%start\nu16(*u16) read = fn(view) { *view };\n%%end";
+        let not_certified = leaf.replace("{ *view }", "{ u16 observed = *view; observed }");
+        let overlapping = text.replace("owner.right = 3", "owner.left = 3");
+        let declarations = |source: &SourceIdentity, text: &str| {
+            let parsed = crate::parse_source(source.clone(), text.to_owned(), &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            derive_scalar_declarations_from_cst(parsed.result.canonical_cst())
+        };
+        for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            for (program, body, alternate, stage, valid) in [
+                (text, leaf, not_certified.as_str(), true, true),
+                (text, not_certified.as_str(), leaf, false, true),
+                (overlapping.as_str(), leaf, not_certified.as_str(), true, false),
+            ] {
+                let root = declarations(&app, program);
+                let namespace = root.namespaces().next().unwrap();
+                let bindings = vec![crate::ScalarNamespaceBinding { binding: namespace.binding.clone(),
+                    target: library.clone(), span: namespace.span }];
+                let prepared = crate::prepare_scalar_project(vec![
+                    (root, bindings), (declarations(&library, body), vec![]),
+                    (declarations(&decoy, alternate), vec![]),
+                ], vec![app.clone(), library.clone(), decoy.clone()], crate::ScalarPreparationInputs { target_layout })
+                    .unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+                COUNTS.with(|counts| counts.set([0; 9]));
+                let build = crate::analyze_scalar_build(&prepared);
+                let counts = COUNTS.with(|counts| counts.get());
+                assert_eq!(counts[8] > 0, stage, "{counts:?}");
+                if valid {
+                    assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+                } else {
+                    assert!(build.diagnostics().iter().any(|issue| issue.code == "B0003"),
+                        "{:?}", build.diagnostics());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn authored_bounded_recursive_reader_preserves_scalar_call_loan() {
         let text = "%%start
 struct Pair { u16 left; u16 right; }

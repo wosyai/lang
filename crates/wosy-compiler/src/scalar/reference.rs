@@ -2874,15 +2874,16 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     target: target @ ResolvedCallTarget::ModuleCallable { source, .. },
                     argument_points, output: 0, ..
                 }) = (&mut self.local_borrow, &call) {
-                    // An exact effect body and the later checked output edge
-                    // are both needed. A return contract alone grants no call effects.
-                    if source == &self.source && !calls.declared_unsafe_calls.contains(&ordinal.0) {
+                    // A return contract alone grants no call effects. The resolved
+                    // declaration/effect pairing is also exact for a certified import.
+                    let same_module = source == &self.source;
+                    if !calls.declared_unsafe_calls.contains(&ordinal.0) {
                         if let Some(effect) = shared_scalar_read_effect(
                             &self.source, calls, ordinal, target, self.shared_scalar_read_effects,
                         ) {
                             let call_point = CfgPointId(self.cfg.points.len());
                             if let [argument] = argument_points.as_slice() {
-                                if checked_call_output && effect.returns_formal && !effect.joined_only
+                                if same_module && checked_call_output && effect.returns_formal && !effect.joined_only
                                     && effect.parameter == 0
                                 {
                                     author.prepare_shared_identity(call_point, *argument);
@@ -2890,9 +2891,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             }
                             // A certified direct reader is at least as precise here as
                             // a relay already grounded in that exact scalar effect.
-                            let local_scalar_read = !effect.returns_formal
-                                && (!effect.joined_only || effect.staged_local_forward);
-                            if !checked_call_output && local_scalar_read
+                            let certified_scalar_read = !effect.returns_formal
+                                && (!effect.joined_only || (same_module && effect.staged_local_forward));
+                            if !checked_call_output && certified_scalar_read
                                 && argument_points.len() == effect.parameter + 1
                             {
                                 if let Some((read, true, _, false)) = read_effect_argument {
