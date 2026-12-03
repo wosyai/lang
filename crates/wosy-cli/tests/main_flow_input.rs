@@ -1629,7 +1629,7 @@ fn fixture_module_continuation_batch_keeps_only_unaffected_dependency_closure() 
         fn partial_module_proofs(&self, input: &MainFlowSourceInput) -> Vec<(usize, NodeId)> {
             let modules = input.modules().expect("admitted fixture graph");
             ["left.w", "right.w"].into_iter().map(|name| {
-                let index = modules.iter().position(|m| m.source().path.as_path() == Path::new(name))
+                let index = modules.iter().position(|m| m.source().path == name)
                     .expect("fixture module");
                 (index, NodeId([27; 32]))
             }).collect()
@@ -1649,6 +1649,37 @@ fn fixture_module_continuation_batch_keeps_only_unaffected_dependency_closure() 
         }
     }
 
+    async fn execute(store: &Arc<SourceStore>, selection: wosy_protocol::BuildSourceSelection,
+        profile: &str) -> (MainFlowCheckOrigin, Vec<Option<Vec<u8>>>) {
+        let owner = Arc::new(MainFlowCheckCoordinator::new(storage(store), ModuleFixture));
+        let MainFlowInputPreparation::Ready(input) =
+            owner.prepare_input(selection, profile.into(), None, deadline().into()).await.unwrap()
+            else { panic!("fixture graph should be selected"); };
+        let wosy_daemon::MainFlowCheck::Evaluated(report) = owner.check(input, deadline().into()).await.unwrap()
+            else { panic!("fixture should evaluate"); };
+        assert_eq!(report.completion(), MainFlowCheckCompletion::Partial);
+        (report.origin(), report.report().clone())
+    }
+
+    const CHILD_SOURCE: &str = "WOSY_DEV6_MODULE_CUSTODY_FIXTURE_PROJECT";
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    if let Some(source) = std::env::var_os(CHILD_SOURCE) {
+        let source = PathBuf::from(source);
+        runtime.block_on(async {
+            let client = client(&source);
+            let store = Arc::new(SourceStore::open(&source.join("module-partial-store"), 8 << 20).unwrap());
+            let second = client.acknowledged_build_source("app").unwrap().unwrap();
+            assert_eq!(execute(&store, second.clone(), "dev").await,
+                (MainFlowCheckOrigin::Resumed, vec![None, Some(vec![42])]),
+                "transitive leaf edit invalidates only left, although left source is unchanged");
+            assert_eq!(execute(&store, second, "wasm").await,
+                (MainFlowCheckOrigin::Derived, vec![None, None]),
+                "different target profile cannot resume either entry");
+            Arc::into_inner(store).unwrap().close().await.unwrap();
+        });
+        return;
+    }
+
     let project = project();
     let source = &project.0;
     for (name, text) in [
@@ -1658,20 +1689,8 @@ fn fixture_module_continuation_batch_keeps_only_unaffected_dependency_closure() 
         ("leaf.w", "%%start\ni32 value = 1;\n%%end\n"),
     ] { fs::write(source.join(name), text).unwrap(); }
     let db = source.join("module-partial-store");
-    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+    runtime.block_on(async {
         let mut client = client(source);
-        let execute = |store: &Arc<SourceStore>, selection, profile: &'static str| {
-            let owner = Arc::new(MainFlowCheckCoordinator::new(storage(store), ModuleFixture));
-            async move {
-                let MainFlowInputPreparation::Ready(input) =
-                    owner.prepare_input(selection, profile.into(), None, deadline().into()).await.unwrap()
-                    else { panic!("fixture graph should be selected"); };
-                let wosy_daemon::MainFlowCheck::Evaluated(report) = owner.check(input, deadline().into()).await.unwrap()
-                    else { panic!("fixture should evaluate"); };
-                assert_eq!(report.completion(), MainFlowCheckCompletion::Partial);
-                (report.origin(), report.report().clone())
-            }
-        };
 
         let store = Arc::new(SourceStore::open(&db, 8 << 20).unwrap());
         select(&mut client, &store).await;
@@ -1689,11 +1708,11 @@ fn fixture_module_continuation_batch_keeps_only_unaffected_dependency_closure() 
         select(&mut client, &store).await;
         let second = client.acknowledged_build_source("app").unwrap().unwrap();
         assert_ne!(second.root, first.root);
-        assert_eq!(execute(&store, second.clone(), "dev").await,
-            (MainFlowCheckOrigin::Resumed, vec![None, Some(vec![42])]),
-            "transitive leaf edit invalidates only left, although left source is unchanged");
-        assert_eq!(execute(&store, second, "wasm").await,
-            (MainFlowCheckOrigin::Derived, vec![None, None]),
-            "different target profile cannot resume either entry");
+        Arc::into_inner(store).unwrap().close().await.unwrap();
     });
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .env(CHILD_SOURCE, source)
+        .args(["fixture_module_continuation_batch_keeps_only_unaffected_dependency_closure",
+            "--exact", "--nocapture"]).output().unwrap();
+    assert!(child.status.success(), "child process: {}", String::from_utf8_lossy(&child.stderr));
 }
