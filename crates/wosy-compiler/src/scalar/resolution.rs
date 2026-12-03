@@ -295,6 +295,59 @@ fn authored_bodies(function: &mut ScalarFunction) -> &mut [ScalarFunction] {
     }
 }
 
+/// One binding map per resolver traversal. Child scopes log only writes, including
+/// repeated shadowing of the same name; unwinding restores the exact parent map.
+struct PlaceScope {
+    bindings: BTreeMap<String, ScalarType>,
+    undo: Vec<(String, Option<ScalarType>)>,
+}
+
+impl PlaceScope {
+    fn new(bindings: BTreeMap<String, ScalarType>) -> Self {
+        Self { bindings, undo: Vec::new() }
+    }
+    fn insert(&mut self, name: String, ty: ScalarType) {
+        let previous = self.bindings.insert(name.clone(), ty);
+        self.undo.push((name, previous));
+    }
+    fn nested(&mut self, visit: impl FnOnce(&mut Self)) {
+        let mark = self.undo.len();
+        visit(self);
+        while self.undo.len() > mark {
+            let (name, previous) = self.undo.pop().expect("scope journal entry");
+            if let Some(ty) = previous {
+                self.bindings.insert(name, ty);
+            } else {
+                self.bindings.remove(&name);
+            }
+        }
+    }
+}
+
+impl std::ops::Deref for PlaceScope {
+    type Target = BTreeMap<String, ScalarType>;
+    fn deref(&self) -> &Self::Target { &self.bindings }
+}
+
+#[cfg(test)]
+#[test]
+fn nested_place_scope_restores_shadowing_and_branch_locals() {
+    let outer = BTreeMap::from([("global".to_owned(), ScalarType::Bool)]);
+    let mut scope = PlaceScope::new(outer.clone());
+    scope.nested(|scope| {
+        scope.insert("global".to_owned(), ScalarType::Error);
+        scope.nested(|scope| {
+            scope.insert("global".to_owned(), ScalarType::Bool);
+            scope.insert("temporary".to_owned(), ScalarType::Error);
+            scope.insert("global".to_owned(), ScalarType::Error);
+        });
+        assert_eq!(scope.get("global"), Some(&ScalarType::Error));
+        assert!(!scope.contains_key("temporary"));
+    });
+    assert_eq!(scope.bindings, outer);
+    assert!(scope.undo.is_empty());
+}
+
 pub(super) fn resolve_program_places(
     program: &mut ScalarProgram,
     overloads: &ScalarTypingView<'_>,
@@ -335,12 +388,13 @@ pub(super) fn resolve_program_places(
             _ => None,
         })
         .collect::<BTreeMap<_, _>>();
+    let mut scope = PlaceScope::new(declarations);
     for item in &mut program.items {
         match item {
             ScalarItem::Binding(binding) => {
                 resolve_expression_places(
                     &mut binding.value,
-                    &declarations,
+                    &mut scope,
                     &context,
                     &names,
                     false,
@@ -350,7 +404,7 @@ pub(super) fn resolve_program_places(
                 for initializer in secondary_binding_initializers_mut(binding) {
                     resolve_expression_places(
                         initializer,
-                        &declarations,
+                        &mut scope,
                         &context,
                         &names,
                         false,
@@ -361,33 +415,34 @@ pub(super) fn resolve_program_places(
             }
             ScalarItem::Function(function) => {
                 for function in authored_bodies(function) {
-                    let mut scope = declarations.clone();
-                    if let ScalarType::Callable { parameters, .. } = &function.signature {
-                        for (name, ty) in function.parameters.iter().zip(parameters) {
-                            scope.insert(name.clone(), ty.clone());
+                    scope.nested(|scope| {
+                        if let ScalarType::Callable { parameters, .. } = &function.signature {
+                            for (name, ty) in function.parameters.iter().zip(parameters) {
+                                scope.insert(name.clone(), ty.clone());
+                            }
                         }
-                    }
-                    resolve_block_places(
-                        &mut function.body,
-                        &mut scope,
-                        &context,
-                        &names,
-                        false,
-                        overloads,
-                        owners,
-                    );
+                        resolve_block_places(
+                            &mut function.body,
+                            scope,
+                            &context,
+                            &names,
+                            false,
+                            overloads,
+                            owners,
+                        );
+                    });
                 }
             }
             ScalarItem::Executable(item) => {
-                resolve_item_places(
+                scope.nested(|scope| resolve_item_places(
                     item,
-                    &mut declarations.clone(),
+                    scope,
                     &context,
                     &names,
                     false,
                     overloads,
                     owners,
-                );
+                ));
             }
             ScalarItem::Extern(_) | ScalarItem::Namespace(_) => {}
         }
@@ -396,7 +451,7 @@ pub(super) fn resolve_program_places(
 
 fn resolve_item_places(
     item: &mut ScalarBlockItem,
-    scope: &mut BTreeMap<String, ScalarType>,
+    scope: &mut PlaceScope,
     program: &ScalarProgramTyping<'_>,
     names: &BTreeMap<String, ScalarType>,
     unsafe_context: bool,
@@ -476,7 +531,7 @@ fn resolve_item_places(
 
 fn resolve_block_places(
     block: &mut ScalarBlock,
-    scope: &mut BTreeMap<String, ScalarType>,
+    scope: &mut PlaceScope,
     program: &ScalarProgramTyping<'_>,
     names: &BTreeMap<String, ScalarType>,
     unsafe_context: bool,
@@ -510,7 +565,7 @@ fn resolve_block_places(
 
 fn resolve_expression_places(
     expression: &mut ScalarExpression,
-    scope: &BTreeMap<String, ScalarType>,
+    scope: &mut PlaceScope,
     program: &ScalarProgramTyping<'_>,
     names: &BTreeMap<String, ScalarType>,
     unsafe_context: bool,
@@ -636,26 +691,24 @@ fn resolve_expression_places(
                 overloads,
                 owners,
             );
-            let mut then_scope = scope.clone();
-            resolve_block_places(
+            scope.nested(|scope| resolve_block_places(
                 then_branch,
-                &mut then_scope,
+                scope,
                 program,
                 names,
                 unsafe_context,
                 overloads,
                 owners,
-            );
-            let mut else_scope = scope.clone();
-            resolve_block_places(
+            ));
+            scope.nested(|scope| resolve_block_places(
                 else_branch,
-                &mut else_scope,
+                scope,
                 program,
                 names,
                 unsafe_context,
                 overloads,
                 owners,
-            );
+            ));
         }
         ScalarExpression::UnitIf {
             condition,
@@ -671,28 +724,26 @@ fn resolve_expression_places(
                 overloads,
                 owners,
             );
-            let mut then_scope = scope.clone();
-            resolve_block_places(
+            scope.nested(|scope| resolve_block_places(
                 then_branch,
-                &mut then_scope,
+                scope,
                 program,
                 names,
                 unsafe_context,
                 overloads,
                 owners,
-            );
+            ));
         }
         ScalarExpression::Block(block) => {
-            let mut scope = scope.clone();
-            resolve_block_places(
+            scope.nested(|scope| resolve_block_places(
                 block,
-                &mut scope,
+                scope,
                 program,
                 names,
                 unsafe_context,
                 overloads,
                 owners,
-            );
+            ));
         }
         ScalarExpression::Member {
             receiver,
@@ -725,7 +776,7 @@ fn resolve_expression_places(
 
 fn resolve_place(
     place: &mut ScalarPlace,
-    scope: &BTreeMap<String, ScalarType>,
+    scope: &mut PlaceScope,
     program: &ScalarProgramTyping<'_>,
     names: &BTreeMap<String, ScalarType>,
     unsafe_context: bool,
@@ -1185,12 +1236,13 @@ pub(super) fn resolve_module_places(
             _ => None,
         })
         .collect::<BTreeMap<_, _>>();
+    let mut scope = PlaceScope::new(bindings);
     for item in items {
         match item {
             ScalarItem::Binding(binding) => {
                 resolve_expression_module_places(
                     &mut binding.value,
-                    &bindings,
+                    &mut scope,
                     module,
                     modules,
                     &names,
@@ -1203,7 +1255,7 @@ pub(super) fn resolve_module_places(
                 for initializer in secondary_binding_initializers_mut(binding) {
                     resolve_expression_module_places(
                         initializer,
-                        &bindings,
+                        &mut scope,
                         module,
                         modules,
                         &names,
@@ -1217,15 +1269,32 @@ pub(super) fn resolve_module_places(
             }
             ScalarItem::Function(function) => {
                 for function in authored_bodies(function) {
-                    let mut scope = bindings.clone();
-                    if let ScalarType::Callable { parameters, .. } = &function.signature {
-                        for (name, ty) in function.parameters.iter().zip(parameters) {
-                            scope.insert(name.clone(), ty.clone());
+                    scope.nested(|scope| {
+                        if let ScalarType::Callable { parameters, .. } = &function.signature {
+                            for (name, ty) in function.parameters.iter().zip(parameters) {
+                                scope.insert(name.clone(), ty.clone());
+                            }
                         }
-                    }
-                    resolve_block_module_places(
-                        &mut function.body,
-                        &mut scope,
+                        resolve_block_module_places(
+                            &mut function.body,
+                            scope,
+                            module,
+                            modules,
+                            &names,
+                            false,
+                            declarations,
+                            current_module,
+                            overloads,
+                            owners,
+                        );
+                    });
+                }
+            }
+            ScalarItem::Executable(item) => {
+                scope.nested(|scope| {
+                    resolve_item_module_places(
+                        item,
+                        scope,
                         module,
                         modules,
                         &names,
@@ -1235,22 +1304,7 @@ pub(super) fn resolve_module_places(
                         overloads,
                         owners,
                     );
-                }
-            }
-            ScalarItem::Executable(item) => {
-                let mut scope = bindings.clone();
-                resolve_item_module_places(
-                    item,
-                    &mut scope,
-                    module,
-                    modules,
-                    &names,
-                    false,
-                    declarations,
-                    current_module,
-                    overloads,
-                    owners,
-                );
+                });
             }
             ScalarItem::Extern(_) | ScalarItem::Namespace(_) => {}
         }
@@ -1259,7 +1313,7 @@ pub(super) fn resolve_module_places(
 
 fn resolve_item_module_places(
     item: &mut ScalarBlockItem,
-    scope: &mut BTreeMap<String, ScalarType>,
+    scope: &mut PlaceScope,
     module: &ScalarModuleTyping<'_>,
     modules: &[ScalarModuleTyping<'_>],
     names: &BTreeMap<String, ScalarType>,
@@ -1360,7 +1414,7 @@ fn resolve_item_module_places(
 
 fn resolve_block_module_places(
     block: &mut ScalarBlock,
-    scope: &mut BTreeMap<String, ScalarType>,
+    scope: &mut PlaceScope,
     module: &ScalarModuleTyping<'_>,
     modules: &[ScalarModuleTyping<'_>],
     names: &BTreeMap<String, ScalarType>,
@@ -1403,7 +1457,7 @@ fn resolve_block_module_places(
 
 fn resolve_expression_module_places(
     expression: &mut ScalarExpression,
-    scope: &BTreeMap<String, ScalarType>,
+    scope: &mut PlaceScope,
     module: &ScalarModuleTyping<'_>,
     modules: &[ScalarModuleTyping<'_>],
     names: &BTreeMap<String, ScalarType>,
@@ -1564,10 +1618,9 @@ fn resolve_expression_module_places(
                 overloads,
                 owners,
             );
-            let mut then_scope = scope.clone();
-            resolve_block_module_places(
+            scope.nested(|scope| resolve_block_module_places(
                 then_branch,
-                &mut then_scope,
+                scope,
                 module,
                 modules,
                 names,
@@ -1576,11 +1629,10 @@ fn resolve_expression_module_places(
                 current_module,
                 overloads,
                 owners,
-            );
-            let mut else_scope = scope.clone();
-            resolve_block_module_places(
+            ));
+            scope.nested(|scope| resolve_block_module_places(
                 else_branch,
-                &mut else_scope,
+                scope,
                 module,
                 modules,
                 names,
@@ -1589,7 +1641,7 @@ fn resolve_expression_module_places(
                 current_module,
                 overloads,
                 owners,
-            );
+            ));
         }
         ScalarExpression::UnitIf {
             condition,
@@ -1608,10 +1660,9 @@ fn resolve_expression_module_places(
                 overloads,
                 owners,
             );
-            let mut then_scope = scope.clone();
-            resolve_block_module_places(
+            scope.nested(|scope| resolve_block_module_places(
                 then_branch,
-                &mut then_scope,
+                scope,
                 module,
                 modules,
                 names,
@@ -1620,13 +1671,12 @@ fn resolve_expression_module_places(
                 current_module,
                 overloads,
                 owners,
-            );
+            ));
         }
         ScalarExpression::Block(block) => {
-            let mut scope = scope.clone();
-            resolve_block_module_places(
+            scope.nested(|scope| resolve_block_module_places(
                 block,
-                &mut scope,
+                scope,
                 module,
                 modules,
                 names,
@@ -1635,7 +1685,7 @@ fn resolve_expression_module_places(
                 current_module,
                 overloads,
                 owners,
-            );
+            ));
         }
         ScalarExpression::Member {
             receiver,
@@ -1695,7 +1745,7 @@ pub(super) fn enum_member_in_module(
 
 fn resolve_module_place(
     place: &mut ScalarPlace,
-    scope: &BTreeMap<String, ScalarType>,
+    scope: &mut PlaceScope,
     module: &ScalarModuleTyping<'_>,
     modules: &[ScalarModuleTyping<'_>],
     names: &BTreeMap<String, ScalarType>,
