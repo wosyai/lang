@@ -408,6 +408,22 @@ pub struct ReferenceFlowPoint {
     pub successors: Vec<CfgPointId>,
 }
 
+impl ReferenceFlowPoint {
+    /// A typed installation of both values for exact lexical allocations,
+    /// not an inferred extent of an arbitrary overwrite.
+    pub(crate) fn has_local_replacement_pair(
+        &self,
+        candidates: &[InvalidationCandidate],
+        allocations: &BTreeSet<ReferenceBindingId>,
+        effect_calls: &HashMap<CfgPointId, usize>,
+    ) -> bool {
+        matches!(&self.kind, CfgPointKind::Invalidate {
+            operation: CoreOperationId::Rebind, inputs: InvalidationInputs::Rebind { .. }, ..
+        }) && effect_calls.contains_key(&self.id) && !candidates.is_empty()
+            && candidates.iter().all(|candidate| allocations.contains(&candidate.place.binding))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
 pub struct ReferenceOriginId(pub usize);
 

@@ -11550,6 +11550,7 @@ struct ReferenceTransferCfg<'a> {
     facts: &'a mut Vec<ReferenceOrigin>,
     provisional_origin_index: Option<&'a mut ReferenceOriginIndex>,
     allocations: &'a BTreeSet<ReferenceBindingId>,
+    checked_effect_calls: &'a HashMap<CfgPointId, usize>,
     runtime_array_read_sites: Option<&'a mut HashMap<CfgPointId, RuntimeArrayReadSite>>,
     runtime_array_children: &'a mut [RuntimeArrayChildSite],
     runtime_array_exclusive: Option<&'a mut HashMap<CfgPointId, RuntimeArrayExclusiveSite>>,
@@ -11605,6 +11606,7 @@ impl<'a> ReferenceTransferCfg<'a> {
             facts: &mut cfg.facts,
             provisional_origin_index: None,
             allocations: &cfg.allocations,
+            checked_effect_calls: &cfg.checked_effect_calls,
             runtime_array_read_sites: (!cfg.runtime_array_read_sites.is_empty()).then_some(&mut cfg.runtime_array_read_sites),
             runtime_array_children: &mut cfg.runtime_array_child_sites,
             runtime_array_exclusive: (!cfg.runtime_array_exclusive_sites.is_empty()).then_some(&mut cfg.runtime_array_exclusive_sites),
@@ -14133,12 +14135,21 @@ fn transfer_reference_facts(
                 }
             }
             if let CfgPointKind::Invalidate { operation, candidates, .. } = &point.kind {
+                let paired_replacement = point.has_local_replacement_pair(
+                    candidates, cfg.allocations, cfg.checked_effect_calls,
+                );
                 for candidate in candidates {
+                    // Replacing the allocation affects its full old loan
+                    // cohort, not only the element used to identify it.
+                    let mut place = candidate.place.clone();
+                    if paired_replacement {
+                        place.projections.clear();
+                    }
                     let origins = conflicting_live_loan(
                         &liveness, &cfg.facts,
                         &state,
                         id,
-                        &candidate.place,
+                        &place,
                         LoanAccess::Through(candidate.origin),
                     );
                     if !origins.is_empty() {
@@ -14150,7 +14161,11 @@ fn transfer_reference_facts(
                 }
                 for binding in candidates.iter().map(|candidate| &candidate.place.binding) {
                     if cfg.array_length_owners.is_some_and(|owners| owners.contains(binding)) {
-                        state.replaced_array_extents.insert(binding.clone());
+                        if paired_replacement {
+                            state.replaced_array_extents.remove(binding);
+                        } else {
+                            state.replaced_array_extents.insert(binding.clone());
+                        }
                     }
                     match operation {
                         CoreOperationId::Invalidate => {
@@ -14162,29 +14177,34 @@ fn transfer_reference_facts(
                         _ => unreachable!("resolved invalidation operation"),
                     }
                 }
-                for origins in state.bindings.values_mut() {
-                    origins.retain(|origin| {
-                        let place = match &cfg.facts[origin.0] {
-                            ReferenceOrigin::Fresh { loan, .. }
-                            | ReferenceOrigin::BorrowedFrom { loan, .. } => &loan.origin_place,
-                            ReferenceOrigin::Null { .. } | ReferenceOrigin::Invalid { .. } => {
-                                return true;
-                            }
-                        };
-                        !candidates.iter().any(|candidate| {
-                            place.binding == candidate.place.binding
-                                && place.projections.starts_with(&candidate.place.projections)
-                        })
+                if paired_replacement {
+                    retire_allocation_loans(&mut state, &cfg.facts,
+                        |owner| candidates.iter().any(|candidate| &candidate.place.binding == owner));
+                } else {
+                    for origins in state.bindings.values_mut() {
+                        origins.retain(|origin| {
+                            let place = match &cfg.facts[origin.0] {
+                                ReferenceOrigin::Fresh { loan, .. }
+                                | ReferenceOrigin::BorrowedFrom { loan, .. } => &loan.origin_place,
+                                ReferenceOrigin::Null { .. } | ReferenceOrigin::Invalid { .. } => {
+                                    return true;
+                                }
+                            };
+                            !candidates.iter().any(|candidate| {
+                                place.binding == candidate.place.binding
+                                    && place.projections.starts_with(&candidate.place.projections)
+                            })
+                        });
+                    }
+                    state.projected.retain(|known| {
+                        !candidates
+                            .iter()
+                            .any(|candidate| reference_places_overlap(&known.place, &candidate.place))
+                            && (candidates.is_empty() || !known.refers_to_owner(&cfg.facts, |binding| {
+                                candidates.iter().any(|candidate| &candidate.place.binding == binding)
+                            }))
                     });
                 }
-                state.projected.retain(|known| {
-                    !candidates
-                        .iter()
-                        .any(|candidate| reference_places_overlap(&known.place, &candidate.place))
-                        && (candidates.is_empty() || !known.refers_to_owner(&cfg.facts, |binding| {
-                            candidates.iter().any(|candidate| &candidate.place.binding == binding)
-                        }))
-                });
             }
             if let CfgPointKind::Release {
                 target: ReleaseTarget::Checked { address_span, candidates, .. },
@@ -21672,6 +21692,7 @@ fn derive_function_specialized_copy_policies<'a>(
                     facts: &mut facts,
                     provisional_origin_index: None,
                     allocations: &template_cfg.allocations,
+                    checked_effect_calls: &template_cfg.checked_effect_calls,
                     runtime_array_read_sites: None,
                     runtime_array_children: &mut [],
                     runtime_array_exclusive: None,

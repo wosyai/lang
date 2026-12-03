@@ -580,16 +580,11 @@ fn runtime_allocation_access<'ctx>(
                     mutable.insert(key(candidate.place.declaration_span));
                 }
             }
-            CfgPointKind::Invalidate { candidates, operation, inputs, .. } => {
-                // Rebind supplies a replacement pair as part of the exact
-                // checked event. The unsafe author warrants the storage;
-                // this does not carry the constructor's signed layout proof.
+            CfgPointKind::Invalidate { candidates, .. } => {
+                // This pair does not carry the constructor's signed promise.
                 let managed_replacement = checked_access && body_nodes.is_some()
-                    && *operation == CoreOperationId::Rebind
-                    && matches!(inputs, InvalidationInputs::Rebind { .. })
-                    && reference_cfg.checked_effect_calls.contains_key(&point.id)
-                    && !candidates.is_empty()
-                    && candidates.iter().all(|candidate| reference_cfg.allocations.contains(&candidate.place.binding));
+                    && point.has_local_replacement_pair(candidates, &reference_cfg.allocations,
+                        &reference_cfg.checked_effect_calls);
                 for candidate in candidates {
                     let id = key(candidate.place.declaration_span);
                     mutable.insert(id);
