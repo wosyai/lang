@@ -1106,3 +1106,66 @@ Report result = comptime prepare {
 #[cfg(target_os = "linux")]
 #[path = "closed_comptime_staging/result_root_fixture.rs"]
 mod result_root_fixture;
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires clang, lli, wasm-ld, python3 and wasmtime on PATH"]
+fn real_signed_array_copy_uses_authored_value_on_native_and_wasi() {
+    use std::process::Command;
+    use wosy_cli::comptime_fragment::{
+        prepare_project_comptime_stdout_evaluator, prepare_project_comptime_wasip1_stdout_evaluator,
+    };
+    let fixture = Fixture::new();
+    let project = fixture.project();
+    let source = project.join("src/main.w");
+    let authored = "%%start\ni32[2] result = comptime prepare { i32[2] original = [-17, 23]; i32[2] copied = original; copied };\n%%end\n";
+    fs::write(&source, authored).unwrap();
+    let checked = |output: std::process::Output| {
+        assert!(output.status.success(), "status {}: {}", output.status, String::from_utf8_lossy(&output.stderr));
+        output.stdout
+    };
+    let native = prepare_project_comptime_stdout_evaluator(
+        &project, "app", "override", "prepare", ScalarTargetLayout::NATIVE64,
+    ).unwrap();
+    let mut ir = Vec::new();
+    native.write_evaluator_ir(&mut ir, usize::MAX).unwrap();
+    ir.extend_from_slice(br#"
+define i32 @signed_array_receipt() {
+entry:
+  %pair = call [2 x i32] @evaluate()
+  %a = extractvalue [2 x i32] %pair, 0
+  %b = extractvalue [2 x i32] %pair, 1
+  %x = icmp eq i32 %a, -17
+  %y = icmp eq i32 %b, 23
+  %both = and i1 %x, %y
+  %status = select i1 %both, i32 0, i32 1
+  ret i32 %status
+}
+"#);
+    let native_ir = project.join("native.ll");
+    fs::write(&native_ir, &ir).unwrap();
+    checked(Command::new("lli").arg("--entry-function=signed_array_receipt").arg(&native_ir).output().unwrap());
+
+    fixture.manifest(&MANIFEST.replace("output = \"native\"", "output = \"wasm-wasip1\""));
+    let wasi = prepare_project_comptime_wasip1_stdout_evaluator(
+        &project, "app", "override", "prepare", authored.len(), 256,
+    ).unwrap();
+    let out = project.join("signed-array");
+    fs::create_dir(&out).unwrap();
+    let ll = out.join("out.ll");
+    wasi.write_evaluator_ir(&mut fs::File::create(&ll).unwrap(), usize::MAX).unwrap();
+    let module = out.join("out.wasm");
+    let manifest = out.join("manifest.json");
+    fs::write(&manifest, serde_json::to_vec(&serde_json::json!({"executable": &module})).unwrap()).unwrap();
+    let script = project.join("pair.py");
+    fs::write(&script, include_str!("fixtures/ordinary_wasip1_pair.py")).unwrap();
+    checked(Command::new("python3").arg(script).arg("build").arg(ll).arg(out).arg(manifest).output().unwrap());
+    let terminal = Command::new("wasmtime").args(["run", "-C", "cache=n"]).arg(module).output().unwrap();
+    assert!(wasi.read_stdout(terminal.status, &terminal.stdout, 256).is_ok());
+    assert_eq!(checked(terminal), b"[-17,23]\n");
+    let wrong = authored.replace("i32[2] copied", "bool[2] copied");
+    fs::write(source, &wrong).unwrap();
+    assert!(matches!(prepare_project_comptime_wasip1_stdout_evaluator(
+        &project, "app", "override", "prepare", wrong.len(), 256,
+    ), Err(ClosedComptimePlanError::Fragment(wosy_compiler::ClosedComptimeRejection::OrdinaryDiagnostics(ds))) if !ds.is_empty()));
+}

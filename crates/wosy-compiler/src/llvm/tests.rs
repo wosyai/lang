@@ -8447,7 +8447,7 @@ fn emits_fixed_array_callable_transport_with_typed_address_storage() {
         .expect("fixed array callable LLVM")
         .to_text();
     let transport = text
-        .split("define ptr @transport(ptr %bytes)")
+        .split("define [2 x i8] @transport(ptr %bytes)")
         .nth(1)
         .expect("transport function");
     let run = text
@@ -8465,8 +8465,9 @@ fn emits_fixed_array_callable_transport_with_typed_address_storage() {
         .expect("second element");
     assert!(first < second, "{run}");
     assert!(run.contains("%bytes = alloca [2 x i8]"), "{run}");
-    assert!(run.contains("call ptr @transport(ptr %bytes)"), "{run}");
-    assert!(transport.contains("ret ptr %bytes"), "{transport}");
+    assert!(run.contains("call [2 x i8] @transport(ptr %bytes)"), "{run}");
+    assert!(transport.contains("load [2 x i8], ptr %bytes"), "{transport}");
+    assert!(transport.contains("ret [2 x i8]"), "{transport}");
 }
 
 #[test]

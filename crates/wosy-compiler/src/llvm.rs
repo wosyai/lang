@@ -1913,9 +1913,18 @@ impl<'a> InlineResultShapes<'a> {
     ) -> Result<Option<BasicTypeEnum<'ctx>>, String> {
         let ScalarType::Callable { outputs, .. } = signature else { return Ok(None); };
         let [output] = outputs.outputs.as_slice() else { return Ok(None); };
-        let ScalarType::Struct(id) = &output.ty else { return Ok(None); };
-        let decl = self.definitions.get(id).ok_or_else(|| format!("unknown LLVM struct {}", id.index))?;
-        if decl.copy_policy != crate::scalar::CopyPolicy::Copy { return Ok(None); }
+        match &output.ty {
+            ScalarType::Struct(id) => {
+                let decl = self.definitions.get(id).ok_or_else(|| format!("unknown LLVM struct {}", id.index))?;
+                if decl.copy_policy != crate::scalar::CopyPolicy::Copy { return Ok(None); }
+            }
+            // Fixed arrays of plain copy elements must outlive callee locals,
+            // exactly like the same array embedded in a copy struct.
+            ScalarType::Array { .. } => {
+                if !self.fixed_inline(&output.ty, &mut self.fixed.borrow_mut()) { return Ok(None); }
+            }
+            _ => return Ok(None),
+        }
         if !self.fixed_inline(&output.ty, &mut self.fixed.borrow_mut()) {
             return Err("copy struct result lacks a supported fixed inline data layout".into());
         }
