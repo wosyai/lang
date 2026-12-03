@@ -10050,8 +10050,8 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                         let ordinary = roots.ordinary_comparison_work.is_some()
                             && trace.borrow().admits_typed_ordinary_startup()
                             && directive.operation == CheckerOperation::Require
-                            && path.0.len() == 1
-                            && path.0[0].iter().all(|domain| domain.singleton_value().is_some())
+                            && (roots.linked_access_body || (path.0.len() == 1
+                                && path.0[0].iter().all(|domain| domain.singleton_value().is_some())))
                             && exact_startup_ordinary_atom(structure, expression);
                         if evaluated_guard.1.is_some() || !(ordinary ||
                             matches!(directive.predicate, Some(CheckerPredicate::Boolean(_) | CheckerPredicate::Integer(_))))
