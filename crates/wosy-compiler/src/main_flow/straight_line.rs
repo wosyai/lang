@@ -32,8 +32,8 @@ impl NativeMainFlowChecker for StraightLineCheck {
         let mut count = 0;
         for node in root.children() {
             match node.kind() {
-                SyntaxKind::Item if node.children().all(|item| matches!(item.kind(),SyntaxKind::TopLevelItem|SyntaxKind::BindingDecl)) => count += 1,
-                SyntaxKind::BindingDecl => count += 1,
+                SyntaxKind::Item if node.children().all(|item| matches!(item.kind(),SyntaxKind::TopLevelItem|SyntaxKind::BindingDecl|SyntaxKind::FunctionDecl)) => count += 1,
+                SyntaxKind::BindingDecl | SyntaxKind::FunctionDecl => count += 1,
                 SyntaxKind::BoundaryStart | SyntaxKind::BoundaryEnd | SyntaxKind::TypedComment => (),
                 _ => return Err(format!("Check lowering not implemented for {:?}",node.kind()).into()),
             }
@@ -53,7 +53,30 @@ impl NativeMainFlowChecker for StraightLineCheck {
         let loc = |range: ByteSpan| SourceSpan::new(cst.source.clone(),range);
         let mut program = Vec::new();
         let mut locals = BTreeMap::new();
+        let facts = checked.initializer_facts(0).map_err(|e| format!("Check initialization facts: {e:?}"))?;
+        let mut closed_functions = BTreeMap::new();
         for item in &checked.project().modules[0].items {
+            let ScalarItem::Function(function) = item else { continue };
+            let ScalarType::Callable { parameters, outputs } = &function.signature else { return Err("expected Check function signature".into()); };
+            if !parameters.is_empty() || !function.generic_parameters.is_empty() || !function.overload_arms.is_empty()
+                || outputs.outputs.len()!=1 || outputs.outputs[0].ty!=ScalarType::Bool || function.body.unsafe_context
+                || !function.body.items.is_empty()
+            { return Err("unsupported Check function body or signature".into()); }
+            let [Expr::Boolean {value,..}] = function.body.expressions.as_slice() else {
+                return Err("Check function must have a single closed bool return".into());
+            };
+            closed_functions.insert((function.name_span.start,function.name_span.end),*value);
+        }
+        let evaluate_call = |expression:&Expr| -> Result<bool,Fault> {
+            let call=facts.checked_direct_call(expression).map_err(|e| format!("Check call resolution: {e:?}"))?;
+            if call.declaration.source != cst.source || !call.parameters.is_empty()
+                || call.outputs.len()!=1 || call.outputs[0].ty!=ScalarType::Bool
+            { return Err("unsupported Check call target".into()); }
+            let span=call.declaration.range;
+            closed_functions.get(&(span.start,span.end)).copied().ok_or_else(|| "unsupported prepared Check declaration".into())
+        };
+        for item in &checked.project().modules[0].items {
+            if matches!(item,ScalarItem::Function(_)) {continue;}
             if let ScalarItem::Binding(binding) = item {
                 if binding.is_allocation || binding.receivers.len() != 1
                     || !matches!(binding.declared_type, ScalarType::Bool)
@@ -61,7 +84,7 @@ impl NativeMainFlowChecker for StraightLineCheck {
                 {
                     return Err("unsupported or duplicate Check binding".into());
                 }
-                let value = closed_bool(&binding.value, &locals)?;
+                let value = closed_bool(&binding.value, &locals,&evaluate_call)?;
                 locals.insert(binding.name.as_str(), value);
                 continue;
             }
@@ -69,7 +92,7 @@ impl NativeMainFlowChecker for StraightLineCheck {
             if receiver.as_deref()!=Some("core") || !type_arguments.is_empty() { return Err("Check call lowering not implemented".into()) }
             let kind = check_builtin(receiver.as_deref(), name).ok_or("Check builtin not implemented")?;
             let [condition, Expr::StructLiteral {fields,..}] = arguments.as_slice() else { return Err("require expects a predicate and effect record; nonliteral lowering not implemented".into()) };
-            let predicate=closed_bool(condition, &locals)?;
+            let predicate=closed_bool(condition, &locals,&evaluate_call)?;
             let (mut stdout,mut stderr,mut code,mut files)=(None,None,None,None);
             for field in fields {
                 match (field.name.as_ref(), &field.value) {
@@ -96,13 +119,14 @@ impl NativeMainFlowChecker for StraightLineCheck {
 
 // Lower and evaluate pure closed boolean operators with an explicit stack.
 // Both operands must still type as bool even when one operand decides the value.
-fn closed_bool(expression:&Expr,locals:&BTreeMap<&str,bool>)->Result<bool,Fault> {
+fn closed_bool(expression:&Expr,locals:&BTreeMap<&str,bool>, evaluate_call:&impl Fn(&Expr)->Result<bool,Fault>)->Result<bool,Fault> {
     use crate::scalar::{BinaryOperator as B,UnaryOperator as U};
     enum Step<'a> { Visit(&'a Expr), Not, Binary(&'a B) }
     let mut agenda=vec![Step::Visit(expression)];
     let mut values=Vec::new();
     while let Some(step)=agenda.pop() {
         match step {
+            Step::Visit(call @ Expr::Call{..})=>values.push(evaluate_call(call)?),
             Step::Visit(Expr::Name{name,..})=>values.push(*locals.get(name.as_str()).ok_or("unknown Check boolean binding")?),
             Step::Visit(Expr::Boolean{value,..})=>values.push(*value),
             Step::Visit(Expr::Unary{operator:U::LogicalNot,operand,..})=>{agenda.push(Step::Not);agenda.push(Step::Visit(operand));}

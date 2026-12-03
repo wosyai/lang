@@ -53,6 +53,13 @@ pub fn main_flow_semantic_shape(fresh: &FreshParseResult) -> Option<[u8; 32]> {
             (true, Kind::ReceiverList) => 28,
             (true, Kind::Receiver) => 29,
             (true, Kind::OutputList) => 30,
+            (true, Kind::FunctionDecl) => 31,
+            (true, Kind::CallableType) => 32,
+            (true, Kind::Parameters) => 33,
+            (true, Kind::Block) => 34,
+            (true, Kind::FinalOutputList) => 35,
+            (true, Kind::CallableOutput) => 36,
+            (true, Kind::BlockItem) => 37,
             _ => return None,
         };
         let range = occurrence.text_range();
