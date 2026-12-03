@@ -16146,7 +16146,12 @@ fn run_private_named_after_startup(
         return run_private_citation_catalog(owner, scope, cap, &plans);
     }
     let ordinary_relations = !qualified && expected.is_none() && arrays.is_empty() && ranked.is_none();
-    let root_relations = expected.is_none() && arrays.is_empty() && ranked.is_none();
+    let automatic_relations = expected.is_none() && arrays.is_empty() && ranked.is_none();
+    let qualified_unary_relation = |plan: &PlannedModuleProof<'_>| {
+        automatic_relations && plan.proof_source != root && ordinals.contains_key(plan.proof_source)
+            && matches!(&plan.typed.goal, TypedProofGoal::Literal { .. })
+            && qualified_integer_proof_leaf(plan.typed.body, plan.typed.result_type)
+    };
     let mut binary_bare = Vec::new();
     let mut targets = HashMap::with_capacity(plans.len());
     let mut shared_bare_targets = HashSet::new();
@@ -16159,7 +16164,8 @@ fn run_private_named_after_startup(
         // root's unary relation still observes its real startup invocation;
         // unrelated initialized modules do not change that typed entry.
         let plain_unary = (ordinary_relations || dormant_targets.contains(&plan.target)
-            || (root_relations && plan.proof_source == root)) && unary_bound;
+            || (automatic_relations && plan.proof_source == root)
+            || qualified_unary_relation(plan)) && unary_bound;
         let binary_entry = ordinary_relations && plan.proof_source == root && matches!(&plan.typed.goal,
             TypedProofGoal::EntryComparison { slot, .. } if matches!(body.boundary.parameters.as_slice(), [first, second]
                 if is_integer_type(&first.ty) && is_integer_type(&second.ty))
@@ -16260,7 +16266,8 @@ fn run_private_named_after_startup(
             && !binary_bare.contains(&plan.target) {
             return Err(ProjectCheck::Unsupported);
         }
-        reached_scalar_relation |= (ordinary_relations || (root_relations && plan.proof_source == root))
+        reached_scalar_relation |= (ordinary_relations || (automatic_relations && plan.proof_source == root)
+            || qualified_unary_relation(plan))
             && (shared_bare_targets.contains(&plan.target)
                 || !matches!(&plan.typed.goal, TypedProofGoal::Literal { operator: BinaryOperator::Equal, .. }));
         if enrolled.insert(plan.target) {
