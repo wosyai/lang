@@ -5609,40 +5609,43 @@ fn emits_guard_for_direct_pointer_cast_dereference_in_single_file_and_project() 
 
         let validation = validate_scalar_project(ScalarProject::new(
             vec![ScalarModule::from_program(program.program, Vec::new())],
-            vec![source],
+            vec![source.clone()],
         ));
         assert!(
             validation.diagnostics.is_empty(),
             "{:?}",
             validation.diagnostics
         );
+        let linked = crate::PreparedScalarProject::new_with_linked_access(validation.project.clone()).unwrap();
+        let helper = project_function_name(linked.checked_access_source().unwrap(), "check_non_null_address");
         let project = emit_scalar_project_llvm(&validation)
             .expect("project direct pointer cast dereference LLVM")
             .to_text();
-        assert!(
-            project.contains("deref_is_null"),
-            "{destination}: {project}"
-        );
-        assert!(
-            project.contains("deref_null_panic"),
-            "{destination}: {project}"
-        );
-        assert!(
-            project.contains("deref_null_continue"),
-            "{destination}: {project}"
-        );
-        assert!(
-            project.contains("call void @__wosy_core_system_panic()"),
-            "{destination}: {project}"
-        );
-        assert!(project.contains("inttoptr"), "{destination}: {project}");
-        assert!(project.contains("load i8"), "{destination}: {project}");
+        let caller = self_tail_test_body(&project, "i8", &project_function_name(&source, "read"));
+        let helper_call = format!("call void @{helper}(");
+        let guard = caller.find(&helper_call).unwrap_or_else(|| panic!("{destination}: {caller}"));
+        let conversion = caller.find("inttoptr").unwrap_or_else(|| panic!("{destination}: {caller}"));
+        let load = caller.find("load i8").unwrap_or_else(|| panic!("{destination}: {caller}"));
+        assert!(guard < conversion && conversion < load, "{destination}: {caller}");
+        assert_eq!(caller.matches(&helper_call).count(), 1, "{destination}: {caller}");
+        let checked_operand = caller[guard + helper_call.len()..].lines().next().unwrap()
+            .strip_suffix(')').unwrap();
+        assert!(checked_operand.starts_with("i32 %"), "{destination}: {caller}");
+        assert!(caller[conversion..].starts_with(&format!("inttoptr {checked_operand} to ptr")),
+            "{destination}: {caller}");
+        assert!(!caller.contains("deref_null"), "{destination}: {caller}");
         if field {
-            assert!(
-                project.contains("getelementptr inbounds"),
-                "{destination}: {project}"
-            );
+            let field = caller.find("getelementptr inbounds").unwrap();
+            assert!(conversion < field && field < load, "{destination}: {caller}");
         }
+        let check = self_tail_test_body(&project, "void", &helper);
+        let condition = check.lines().find(|line| line.contains("icmp eq i32") && line.ends_with(", 0"))
+            .and_then(|line| line.trim().split_once(" = ")).unwrap().0;
+        assert!(check.contains(&format!("br i1 {condition}, label %if.then, label %if.merge")), "{check}");
+        let (_, then_body) = check.split_once("\nif.then:").unwrap();
+        let (trap, success) = then_body.split_once("\nif.merge:").unwrap();
+        assert!(trap.contains("call void @__wosy_core_system_panic("), "{check}");
+        assert!(success.contains("ret void") && !success.contains("system_panic"), "{check}");
     }
 }
 
