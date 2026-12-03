@@ -9246,6 +9246,61 @@ fn declared_local_loan(origin: &ReferenceOrigin) -> Option<&ReferenceLoanId> {
     }
 }
 
+// Certify an otherwise unobservable fresh scalar address whose sole carried
+// use is the direct checked result. LLVM's existing fresh-return path
+// materializes a nullable owned result from the frame storage. This does not
+// extend a general loan, a projected loan, or an ordinary non-return use.
+fn terminal_scalar_materializations(
+    cfg: &ScalarReferenceCfg,
+    candidates: &BTreeSet<ReferenceOriginId>,
+    raw_addresses: &[(CfgPointId, Option<ReferenceBindingId>)],
+) -> BTreeSet<(CfgPointId, ReferenceOriginId)> {
+    let mut result = BTreeSet::new();
+    if candidates.is_empty() { return result; }
+    let mut returns = cfg.points.iter().filter_map(|point| match point.kind {
+        CfgPointKind::ReturnOutput { output: 0, value_point, checked: true } => Some(value_point),
+        _ => None,
+    });
+    let Some(read) = returns.next() else { return result };
+    if returns.next().is_some() { return result; }
+    let CfgPointKind::Read { binding: holder } = &cfg.points[read.0].kind else { return result };
+    // No observation of pointer identity, call, dereference or reborrow can
+    // take this holder along a different route before materialization.
+    if cfg.points.iter().any(|point| match &point.kind {
+        CfgPointKind::Read { binding } => binding == holder && point.id != read,
+        CfgPointKind::Borrow { place, .. } => &place.binding == holder,
+        _ => false,
+    }) { return result; }
+    for &origin in candidates {
+        let Some(loan) = declared_local_loan(&cfg.facts[origin.0]) else { continue };
+        let owner = &loan.origin_place.binding;
+        if raw_addresses.iter().any(|(_, root)| root.as_ref().is_none_or(|root| root == owner || root == holder)) {
+            continue;
+        }
+        let mut issue = None;
+        let mut unique = true;
+        for point in &cfg.points {
+            if let CfgPointKind::Borrow { place, loan: actual } = &point.kind {
+                if &place.binding == owner {
+                    if actual == loan && issue.replace(point.id).is_none() { continue; }
+                    unique = false;
+                    break;
+                }
+            }
+        }
+        if !unique { continue; }
+        let Some(issue) = issue else { continue };
+        let [install] = cfg.points[issue.0].successors.as_slice() else { continue };
+        if matches!(&cfg.points[install.0].kind,
+            CfgPointKind::Assign { target, rhs_point, .. } if &target.binding == holder
+                && target.projections.is_empty() && *rhs_point == issue)
+        {
+            result.insert((read, origin));
+        }
+    }
+    result
+}
+
 fn expired_local_loan_at(origin: &ReferenceOrigin, use_site: &SourceSpan) -> Option<SourceSpan> {
     let loan = declared_local_loan(origin)?;
     let owner = &loan.origin_place.binding;
@@ -11486,6 +11541,7 @@ struct ReferenceTransferCfg<'a> {
     checked_block_values: &'a [(CfgPointId, CfgPointId)],
     array_length_owners: Option<&'a HashSet<ReferenceBindingId>>,
     fixed_module_extent_arguments: Option<&'a HashSet<CfgPointId>>,
+    terminal_scalar_materializations: Option<&'a BTreeSet<(CfgPointId, ReferenceOriginId)>>,
     pending_rebound_extents: Option<&'a BTreeSet<CfgPointId>>,
     pending_returned_extent: Option<CfgPointId>,
     widened_rebind_points: Option<&'a HashSet<CfgPointId>>,
@@ -11538,6 +11594,7 @@ impl<'a> ReferenceTransferCfg<'a> {
             runtime_array_exclusive: (!cfg.runtime_array_exclusive_sites.is_empty()).then_some(&mut cfg.runtime_array_exclusive_sites),
             checked_join_values: proof.map_or(&[], |proof| &proof.checked_join_values),
             checked_block_values: proof.map_or(&[], |proof| &proof.checked_block_values),
+            terminal_scalar_materializations: proof.map(|proof| &proof.terminal_scalar_materializations),
             pending_rebound_extents: proof.map(|proof| &proof.pending_rebound_extents),
             pending_returned_extent: proof.and_then(|proof| proof.pending_returned_extent),
             widened_rebind_points: proof.and_then(|proof| proof.widened_rebind_points.as_ref()),
@@ -14716,7 +14773,12 @@ fn transfer_reference_facts(
                         }) {
                             Some(origins) => {
                                 if let Some(expired) = origins.iter().find_map(|origin|
-                                    expired_local_loan_at(&cfg.facts[origin.0], &point.source_span))
+                                    if cfg.terminal_scalar_materializations.is_some_and(|receipts|
+                                        receipts.contains(&(id, *origin))) {
+                                        None
+                                    } else {
+                                        expired_local_loan_at(&cfg.facts[origin.0], &point.source_span)
+                                    })
                                 {
                                     errors.push(ReferenceAnalysisError::ConflictingPlace {
                                         source_span: point.source_span.clone(),
@@ -21599,6 +21661,7 @@ fn derive_function_specialized_copy_policies<'a>(
                     runtime_array_exclusive: None,
                     checked_join_values: &template_result.proof_points.checked_join_values,
                     checked_block_values: &template_result.proof_points.checked_block_values,
+                    terminal_scalar_materializations: Some(&template_result.proof_points.terminal_scalar_materializations),
                     pending_rebound_extents: Some(&template_result.proof_points.pending_rebound_extents),
                     pending_returned_extent: template_result.proof_points.pending_returned_extent,
                     widened_rebind_points: template_result.proof_points.widened_rebind_points.as_ref(),
@@ -22373,6 +22436,10 @@ fn build_function_reference_cfg(
             &builder.proof_points, builder.structs).map(Box::new);
     }
     if has_flow {
+        if builder.independent_checked_query {
+            builder.proof_points.terminal_scalar_materializations = terminal_scalar_materializations(
+                &builder.cfg, &builder.checked_result_origins, &builder.proof_points.raw_address_exposures);
+        }
         let observations = builder.aggregate_facts.rebound_extent_dependencies(
             &builder.cfg, &builder.proof_points.array_length_owners);
         for (point, occurrence, dependencies) in observations {
