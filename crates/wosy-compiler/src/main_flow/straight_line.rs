@@ -22,11 +22,11 @@ struct TypedObligation { kind: ObligationKind, predicate: bool, origin: SourceSp
 
 type Fault = Box<dyn std::error::Error + Send + Sync>;
 impl NativeMainFlowChecker for StraightLineCheck {
-    type Evidence = ();
+    type Evidence = Vec<(String,bool)>;
     fn version(&self) -> NativeMainFlowVersion {
-        NativeMainFlowVersion { image: self.image, semantics: *b"WOSY literal obligation rules v1", evidence_schema: *b"WOSY deferred check effect ABI 1" }
+        NativeMainFlowVersion { image: self.image, semantics: *b"WOSY literal obligation rules v1", evidence_schema: *b"WOSY Check bool witness schema 1" }
     }
-    fn check(&self, source: &NativeMainFlowSource, _: Option<&NativeCheckReport<()>>) -> Result<NativeCheckProgress<()>, Fault> {
+    fn check(&self, source: &NativeMainFlowSource, _: Option<&NativeCheckReport<Self::Evidence>>) -> Result<NativeCheckProgress<Self::Evidence>, Fault> {
         let cst = source.canonical();
         let root = cst.root.children().find(|n| n.kind()==SyntaxKind::Root).ok_or("missing source root")?;
         let mut count = 0;
@@ -92,7 +92,7 @@ impl NativeMainFlowChecker for StraightLineCheck {
             _=>None,
         }).collect();
         let mut choices=vec![false;symbolic_inputs.len()];
-        let mut results=BTreeMap::<(u32,u32),(TypedObligation,bool)>::new();
+        let mut results=BTreeMap::<(u32,u32),(TypedObligation,bool,Option<Self::Evidence>)>::new();
         loop {
         let values:BTreeMap<_,_>=symbolic_inputs.iter().copied().zip(choices.iter().copied()).collect();
         let mut locals=BTreeMap::new();
@@ -127,7 +127,8 @@ impl NativeMainFlowChecker for StraightLineCheck {
             }
             let ((stdout,out),(stderr,err),(code,status),(files,file))=(stdout.ok_or("missing stdout")?,stderr.ok_or("missing stderr")?,code.ok_or("missing code")?,files.ok_or("missing files")?);
             let obligation=TypedObligation { kind,predicate, origin:loc(*span), output:DeferredCheckEffects {stdout,stderr,code:code.into(),files,stdout_span:Some(out),stderr_span:Some(err),code_span:Some(status),files_span:Some(file)} };
-            let row=results.entry((span.start,span.end)).or_insert((obligation,false));
+            let row=results.entry((span.start,span.end)).or_insert((obligation,false,None));
+            if !predicate && row.2.is_none() { row.2=Some(values.iter().map(|(name,value)| ((*name).to_owned(),*value)).collect()); }
             row.0.predicate &= predicate;
             row.1 |= predicate;
             if matches!(kind,ObligationKind::Narrow) && !predicate {break;}
@@ -137,10 +138,17 @@ impl NativeMainFlowChecker for StraightLineCheck {
         choices[..next].fill(false);
         choices[next]=true;
         }
-        let entries=results.into_values().filter_map(|(obligation,any_true)| {
+        let entries=results.into_values().flat_map(|(obligation,any_true,witness)| {
             let report=match obligation.kind {ObligationKind::Require=>!obligation.predicate,
                 ObligationKind::Narrow=>!any_true, _=>false};
-            report.then_some(NativeCheckEntry::Effects {origin:obligation.origin,deferred:obligation.output})
+            let mut entries=Vec::new();
+            if report {
+                if let Some(owned)=witness.filter(|witness|!witness.is_empty()) {
+                    entries.push(NativeCheckEntry::Evidence { origin:obligation.origin.clone(), owned });
+                }
+                entries.push(NativeCheckEntry::Effects {origin:obligation.origin,deferred:obligation.output});
+            }
+            entries
         }).collect();
         Ok(NativeCheckProgress::Complete(NativeCheckReport::from_ordered(entries)))
     }

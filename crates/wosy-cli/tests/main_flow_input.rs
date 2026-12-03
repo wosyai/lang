@@ -1712,3 +1712,23 @@ fn standalone_check_quantifies_a_typed_external_boolean_without_executing_it() {
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn standalone_check_narrow_filters_symbolic_outcome_without_reporting_if_any_world_survives() {
+    let project=project();
+    let source=INPUT.replace("%%start\n","%%start\nbridge = extern wasm \"probe\" { bool() sample; };\nbool decision = bridge.sample();\n")
+        .replace("core.require(true,", "core.narrow(decision,")
+        .replace(".code = 0;", ".code = 29;")
+        .replace("core.require(false,", "core.require(decision,");
+    for profile in ["dev","wasm"] {
+        for (text,status) in [(source.clone(),0),(source.replace("core.narrow(decision,","core.narrow(decision != decision,"),29)] {
+            fs::write(project.0.join("main.w"),text).unwrap();
+            let output=std::process::Command::new(env!("CARGO_BIN_EXE_wosy")).current_dir(&project.0)
+                .args(["check","--main-flow-only","--all-errors","--profile",profile]).output().unwrap();
+            assert_eq!(output.status.code(),Some(status),"{}",String::from_utf8_lossy(&output.stderr));
+            assert!(output.stdout.is_empty());
+            assert!(output.stderr.is_empty());
+        }
+    }
+}
