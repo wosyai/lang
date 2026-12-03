@@ -214,26 +214,30 @@ impl SelectedArtifactGeneration {
         read_compiler_partition_key(&self._directory)
     }
 
-    /// A stored receipt is evidence only when both the input key and the
-    /// exact local executable bytes still match. No receipt means no reuse.
-    pub fn matches_cache_receipt(&self, key: &blake3::Hash) -> io::Result<bool> {
-        let Some(mut receipt) = self._directory.source(Path::new(CACHE_RECEIPT)).map_err(io::Error::other)? else {
-            return Ok(false);
-        };
+    /// Hold a cache candidate only if a controlled producer recorded an
+    /// independently recomputed key and the committed output still matches.
+    /// The caller supplies provenance and current source authority: a receipt
+    /// authenticates neither a toolchain nor a workspace selection.
+    #[doc(hidden)]
+    pub fn hold_for_cached_build(&self, key: &blake3::Hash) -> io::Result<Option<HeldSelectedArtifactRun<'_>>> {
+        let Some(expected) = &self.manifest.committed_builder_output else { return Ok(None); };
+        let Some(mut receipt) = self._directory.source(Path::new(CACHE_RECEIPT)).map_err(io::Error::other)?
+            else { return Ok(None); };
         let metadata = receipt.metadata()?;
         if metadata.uid() != owner() || metadata.nlink() != 1 || metadata.len() != 64 {
-            return Ok(false);
+            return Ok(None);
         }
         let mut bytes = [0; 64];
         receipt.read_exact(&mut bytes)?;
-        if &bytes[..32] != key.as_bytes() { return Ok(false); }
-        let Some(binary) = self._directory.source(Path::new(OUTPUT)).map_err(io::Error::other)? else {
-            return Ok(false);
-        };
-        let metadata = binary.metadata()?;
-        if metadata.uid() != owner() || metadata.nlink() != 1 { return Ok(false); }
-        let digest = blake3::Hasher::new().update_reader(binary)?.finalize();
-        Ok(&bytes[32..] == digest.as_bytes())
+        let digest = blake3::Hash::from_hex(&expected.blake3).map_err(io::Error::other)?;
+        if &bytes[..32] != key.as_bytes() || &bytes[32..] != digest.as_bytes() { return Ok(None); }
+        // Verify the output and committed generation manifest under shared custody.
+        self.hold_for_run().map(Some)
+    }
+
+    /// A persisted receipt without owned output custody cannot authorize reuse.
+    pub fn matches_cache_receipt(&self, key: &blake3::Hash) -> io::Result<bool> {
+        self.hold_for_cached_build(key).map(|held| held.is_some())
     }
 
     /// Reserve the exact selected directory and verify outputs once just
