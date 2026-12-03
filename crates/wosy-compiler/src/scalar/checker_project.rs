@@ -33435,6 +33435,33 @@ core.require(false, {leaf_output});
 
     #[cfg(feature = "internal-checker")]
     #[test]
+    fn linked_fixed_contract_refutes_in_the_hypothetical_cursor_without_a_memory_operation() {
+        for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            let (helper, types, _) = super::super::static_calls::load_linked_access_component(
+                wosy_stdlib_source::CheckedAccessComponent::linked(), target_layout, true,
+            ).unwrap();
+            let (_, calls) = prepare_project_occurrences((helper, types), &[]).unwrap();
+            let callee = calls.function_body(0, 1, None).unwrap();
+            let boundary = BigInt::from(2u8);
+            // This invokes only the scalar specification in Check. There
+            // is no array, pointer, memory operation, Build, or host call.
+            let mut cursor = ExactCallCursor::new(callee, &[&boundary, &boundary], &ScalarType::Unit).unwrap();
+            cursor.mark_linked_access_body();
+            let mut failures = Vec::new();
+            let result = cursor.advance::<true>(callee, None, false, false, false, false,
+                &mut |failure| failures.push(failure));
+            assert!(matches!(result, Some(ExactCallProgress::Done {
+                active: true, result: ActualCallResult::EmptyUnit,
+            })));
+            assert_eq!(failures.len(), 1);
+            let directive = &callee.structure.checker_directives[&failures[0].directive];
+            assert!(matches!(directive.output.code_value, CheckerCode::Literal(1)));
+            assert_eq!(directive.output.stderr_bytes, b"index is outside the array");
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
     fn linked_fixed_read_activates_exactly_once_and_only_on_a_reached_guarded_path() {
         let template = r#"%%start
             unit(u64) inspect = fn(index) {
