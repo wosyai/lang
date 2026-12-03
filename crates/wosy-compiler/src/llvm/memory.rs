@@ -580,7 +580,7 @@ fn check_release_fixed_index<'ctx>(
     index: inkwell::values::IntValue<'ctx>, length: u64,
 ) -> Result<(), String> {
     let (bytes, _) = allocation_layout(array, state.layouts, state.target_layout)?;
-    let bits = u32::from(state.target_layout.pointer_size).checked_mul(8)
+    let bits = u32::try_from(state.target_layout.pointer_size).ok().and_then(|size| size.checked_mul(8))
         .ok_or("unsupported fixed-array pointer width")?;
     let max_offset = (1u64.checked_shl(bits.checked_sub(1).ok_or("zero pointer width")?)
         .ok_or("unsupported fixed-array pointer width")?) - 1;
@@ -599,7 +599,7 @@ fn index_has_raw_root(state: &EmitState<'_, '_>, mut place: &crate::ScalarPlace)
     loop {
         match place {
             crate::ScalarPlace::Field { base, .. } | crate::ScalarPlace::Index { base, .. } => place = base,
-            crate::ScalarPlace::Name { .. } => return false,
+            crate::ScalarPlace::Name { .. } | crate::ScalarPlace::Contextual { .. } => return false,
             crate::ScalarPlace::Dereference { pointer, .. } => return match pointer.as_ref() {
                 ScalarExpression::Name { name, .. } => state.storage.get(name).map(|(_, ty)| ty)
                     .or_else(|| state.globals.get(name).map(|(_, ty)| ty))

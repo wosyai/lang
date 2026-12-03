@@ -526,7 +526,7 @@ impl<'a> ScalarInferenceBuilder<'a> {
                 ScalarPlace::Dereference { pointer, .. } => return self.occurrences.expressions
                     .get(&std::ptr::from_ref(pointer.as_ref()))
                     .is_some_and(|entry| matches!(entry.ty, ScalarType::RawPointer(_))),
-                ScalarPlace::Name { .. } => return false,
+                ScalarPlace::Name { .. } | ScalarPlace::Contextual { .. } => return false,
             }
         }
     }
