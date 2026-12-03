@@ -1358,7 +1358,7 @@ mod tests {
 #[cfg(target_os="linux")]
 fn standalone_check() -> Result<u8,Box<dyn std::error::Error+Send+Sync>> {
     use std::{sync::Arc,num::NonZeroUsize,time::Duration};
-    use wosy_cli::{embedded_check::run_explicit_check,local_build_daemon::SourceStoreCustody,source_recovery::ClientSourceLimits};
+    use wosy_cli::{embedded_check::run_retained_native_check,local_build_daemon::SourceStoreCustody,source_recovery::ClientSourceLimits};
     let runtime=tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     runtime.block_on(async {
         let root=discover_root(&env::current_dir()?)?.canonicalize()?;
@@ -1375,7 +1375,7 @@ fn standalone_check() -> Result<u8,Box<dyn std::error::Error+Send+Sync>> {
         let (mut lo,mut hi)=(0u64,u64::MAX);
         while lo<hi { let mid=lo+(hi-lo)/2+1; if now.checked_add(Duration::from_secs(mid)).is_some(){lo=mid}else{hi=mid-1} }
         let deadline=tokio::time::Instant::from_std(now+Duration::from_secs(lo));
-        let result=run_explicit_check(env::args_os(),&root,&checker,ClientSourceLimits{nodes:usize::MAX,encoded_bytes:usize::MAX},deadline,&mut std::io::stdout(),&mut std::io::stderr()).await;
+        let result=run_retained_native_check(env::args_os(),&root,&checker,ClientSourceLimits{nodes:usize::MAX,encoded_bytes:usize::MAX},deadline,&mut std::io::stdout(),&mut std::io::stderr()).await.map(|(status,_)|status);
         drop(checker);drop(worker);
         Arc::into_inner(store).ok_or("Check store is still referenced")?.close().await?;
         drop(custody);

@@ -57,6 +57,28 @@ where C:EmbeddedMainFlowChecker<Report=NativeCheckReport<E>>, E:Send+Sync+'stati
     prepare_explicit_check(args,start,coordinator,limits,deadline,None).await?.publish(stdout,stderr)
 }
 
+/// The ordinary native command binds a complete durable verdict to the
+/// current authored selection and checker epoch. Delivery is still per
+/// invocation: a proof cache hit never grants authority to publish effects.
+#[cfg(target_os="linux")]
+pub async fn run_retained_native_check<E,C>(
+    args:impl IntoIterator<Item=impl Into<std::ffi::OsString>+Clone>,
+    start:&Path, coordinator:&Arc<MainFlowCheckCoordinator<C>>,
+    limits:ClientSourceLimits, deadline:Instant,
+    stdout:&mut impl Write, stderr:&mut impl Write,
+)->Result<(u8,bool)>
+where C:EmbeddedMainFlowChecker<Report=NativeCheckReport<E>>,
+      E:Send+Sync+serde::Serialize+serde::de::DeserializeOwned+'static {
+    let captured=capture_check_input(args,start,coordinator,limits,deadline,None).await?;
+    let selected=captured.owner.shared_input();
+    let epoch=coordinator.epoch();
+    let Some((_,report,reused))=coordinator.retain_independent_check(selected,deadline.into_std()).await? else {
+        return Err("no current complete retained Check verdict".into());
+    };
+    let status=captured.preflight(coordinator,ObservedReport::Retained{epoch,report})?.publish(stdout,stderr)?;
+    Ok((status,reused))
+}
+
 /// Sequential opt-in command session for an explicitly injected checker.
 /// The previous selected input is an accelerator only; it carries no delivery authority.
 pub struct ExplicitCheckSession<E:Send+Sync+'static,C:EmbeddedMainFlowChecker<Report=NativeCheckReport<E>>> {
@@ -245,13 +267,15 @@ enum ObservedReport<E>{
     Local(CurrentMainFlowCheck<NativeCheckReport<E>>),
     #[cfg(target_os="linux")]
     Socket{epoch:wosy_daemon::MainFlowSemanticEpoch,report:NativeCheckReport<E>},
+    #[cfg(target_os="linux")]
+    Retained{epoch:wosy_daemon::MainFlowSemanticEpoch,report:Arc<NativeCheckReport<E>>},
 }
 impl<E> ObservedReport<E>{
     fn epoch(&self)->wosy_daemon::MainFlowSemanticEpoch{
         match self{
             Self::Local(result)=>result.checked().epoch(),
             #[cfg(target_os="linux")]
-            Self::Socket{epoch,..}=>*epoch,
+            Self::Socket{epoch,..}|Self::Retained{epoch,..}=>*epoch,
         }
     }
     fn report(&self)->&NativeCheckReport<E>{
@@ -259,6 +283,8 @@ impl<E> ObservedReport<E>{
             Self::Local(result)=>result.checked().report(),
             #[cfg(target_os="linux")]
             Self::Socket{report,..}=>report,
+            #[cfg(target_os="linux")]
+            Self::Retained{report,..}=>report,
         }
     }
 }
@@ -281,7 +307,7 @@ impl CapturedCheck{
         #[cfg(not(target_os="linux"))]
         let this=self;
         #[cfg(target_os="linux")]
-        if matches!(&result,ObservedReport::Socket{..})
+        if matches!(&result,ObservedReport::Socket{..}|ObservedReport::Retained{..})
             && (!this.owner.is_current_live(&mut this.client,this.deadline,this.max_authored_source_bytes)?
                 || !coordinator.accepts_epoch(result.epoch())){
             return Err("Check response is no longer current".into());
