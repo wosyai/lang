@@ -12795,8 +12795,9 @@ u64() three = fn() {
 if (two() != 2 || three() != 3) { core.system_panic(); };
 %%end";
     let mixed = text.replace("if (two()", "unit(u64) ordinary = fn(count) { u8[count] array; array = relay(array); array = relay(array); if (core.array_len(&array) != count) { core.system_panic(); }; }; ordinary(1);\nif (two()");
+    let conditional = text.replace("if (two()", "u64(u64, bool) switched = fn(count, selected) { u8[count] array; if (selected) { array = relay(array); if (core.array_len(&array) != count) { core.system_panic(); }; } else { array = relay(array); array = relay(array); if (core.array_len(&array) != count) { core.system_panic(); }; }; core.array_len(&array) };\nif (switched(1, true) != 1 || switched(1, false) != 1) { core.system_panic(); };\nif (two()");
     for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
-        for (closed, text) in [(true, text), (false, mixed.as_str())] {
+        for (case, text) in [("", text), ("-mixed", mixed.as_str()), ("-conditional", conditional.as_str())] {
             let prepared = prepare_initializer_test(text, layout);
             let checked = analyze_scalar_build(&prepared);
             assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
@@ -12846,7 +12847,7 @@ if (two() != 2 || three() != 3) { core.system_panic(); };
                 if let Some(out) = std::env::var_os("WOSY_FIXED_OWNING_ARGUMENT_IR_DIR") {
                     let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
                     let route = if project { "project" } else { "standalone" };
-                    let route = if closed {route.to_string()} else {format!("{route}-mixed")};
+                    let route = format!("{route}{case}");
                     let controlled = llvm.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
                     assert_ne!(controlled, llvm);
                     std::fs::write(std::path::PathBuf::from(out).join(format!("{target}-{route}-control.ll")), controlled).unwrap();
