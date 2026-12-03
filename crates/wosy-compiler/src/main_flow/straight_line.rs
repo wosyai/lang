@@ -60,7 +60,7 @@ impl NativeMainFlowChecker for StraightLineCheck {
             let ScalarType::Callable { parameters, outputs } = &function.signature else { return Err("expected Check function signature".into()); };
             if !parameters.is_empty() || !function.generic_parameters.is_empty() || !function.overload_arms.is_empty()
                 || outputs.outputs.len()!=1 || outputs.outputs[0].ty!=ScalarType::Bool || function.body.unsafe_context
-                || !function.body.items.is_empty()
+                || function.body.items.len() != 1 || function.body.terminated_items.as_slice() != [false]
             { return Err("unsupported Check function body or signature".into()); }
             let [Expr::Boolean {value,..}] = function.body.expressions.as_slice() else {
                 return Err("Check function must have a single closed bool return".into());

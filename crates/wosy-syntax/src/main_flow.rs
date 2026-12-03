@@ -60,6 +60,7 @@ pub fn main_flow_semantic_shape(fresh: &FreshParseResult) -> Option<[u8; 32]> {
             (true, Kind::FinalOutputList) => 35,
             (true, Kind::CallableOutput) => 36,
             (true, Kind::BlockItem) => 37,
+            (true, Kind::Punctuation) => 38,
             _ => return None,
         };
         let range = occurrence.text_range();
