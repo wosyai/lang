@@ -22,9 +22,9 @@ struct TypedObligation { kind: ObligationKind, predicate: bool, origin: SourceSp
 
 type Fault = Box<dyn std::error::Error + Send + Sync>;
 impl NativeMainFlowChecker for StraightLineCheck {
-    type Evidence = Vec<(String,u64)>;
+    type Evidence = Vec<(SourceSpan,u64)>;
     fn version(&self) -> NativeMainFlowVersion {
-        NativeMainFlowVersion { image: self.image, semantics: *b"WOSY literal obligation rules v1", evidence_schema: *b"WOSY Check scalar witness ABI v1" }
+        NativeMainFlowVersion { image: self.image, semantics: *b"WOSY literal obligation rules v1", evidence_schema: *b"WOSY Check scalar witness ABI v2" }
     }
     fn check(&self, source: &NativeMainFlowSource, _: Option<&NativeCheckReport<Self::Evidence>>) -> Result<NativeCheckProgress<Self::Evidence>, Fault> {
         let cst = source.canonical();
@@ -96,6 +96,10 @@ impl NativeMainFlowChecker for StraightLineCheck {
                 && facts.checked_external_scalar(&binding.value,&ScalarType::U32) => Some(binding.name.as_str()),
             _=>None,
         }).collect();
+        let origins:BTreeMap<_,_>=items.iter().filter_map(|item| match item {
+            ScalarItem::Binding(binding) => Some((binding.name.as_str(),loc(binding.name_span))),
+            _=>None,
+        }).collect();
         let mut cuts=std::collections::BTreeSet::from([0u32]);
         let mut tested_worlds=std::collections::BTreeSet::new();
         let mut choices=vec![false;symbolic_inputs.len()];
@@ -150,8 +154,8 @@ impl NativeMainFlowChecker for StraightLineCheck {
             let ((stdout,out),(stderr,err),(code,status),(files,file))=(stdout.ok_or("missing stdout")?,stderr.ok_or("missing stderr")?,code.ok_or("missing code")?,files.ok_or("missing files")?);
             let obligation=TypedObligation { kind,predicate, origin:loc(*span), output:DeferredCheckEffects {stdout,stderr,code:code.into(),files,stdout_span:Some(out),stderr_span:Some(err),code_span:Some(status),files_span:Some(file)} };
             let row=results.entry((span.start,span.end)).or_insert((obligation,false,None));
-            if !predicate && row.2.is_none() { row.2=Some(values.iter().map(|(name,value)| ((*name).to_owned(),u64::from(*value)))
-                .chain(numeric_live.iter().map(|(&name,&sample)|(name.to_owned(),u64::from(sample)))).collect()); }
+            if !predicate && row.2.is_none() { row.2=Some(values.iter().filter(|(name,_)|locals.contains_key(**name)).map(|(name,value)| (origins[name].clone(),u64::from(*value)))
+                .chain(numeric_live.iter().map(|(name,&sample)|(origins[name].clone(),u64::from(sample)))).collect()); }
             row.0.predicate &= predicate;
             row.1 |= predicate;
             if matches!(kind,ObligationKind::Narrow) && !predicate {break;}
@@ -396,6 +400,31 @@ fn output_files(elements:&[Expr],loc:&impl Fn(wosy_syntax::ByteSpan)->SourceSpan
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn numeric_snapshot_retains_source_owned_witness_and_one_world_per_order() {
+        let cuts=std::collections::BTreeSet::from([0]);
+        assert_eq!(ordered_worlds(&cuts,3).collect::<std::collections::BTreeSet<_>>().len(),13);
+        let text=r#"%%start
+bridge = extern wasm "probe" { u32() sample; };
+u32 first = bridge.sample();
+u32 second = bridge.sample();
+core.require(first <= second, { .stdout = ""; .stderr = ""; .code = 19; .files = []; });
+%%end"#;
+        for layout in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
+            let owner=SourceIdentity::new("p".into(),"p".into(),"main.w".into(),"fixture".into());
+            let parsed=wosy_syntax::parse_with_snapshot(owner.clone(),text.to_owned(),&[]);
+            let shape=wosy_syntax::main_flow_semantic_shape(&parsed).unwrap();
+            let source=NativeMainFlowSource{parsed,layout,profile:"test".into(),categories:Box::default(),shape};
+            let NativeCheckProgress::Complete(report)=StraightLineCheck::new([0;32]).check(&source,None).unwrap() else {panic!("missing verdict")};
+            let [NativeCheckEntry::Evidence{owned,..},NativeCheckEntry::Effects{..}]=report.ordered() else {panic!("expected one authored counterexample")};
+            let witness:BTreeMap<_,_>=owned.iter().map(|(span,value)| {
+                assert_eq!(span.source,owner);
+                (&text[span.range.start as usize..span.range.end as usize],*value)
+            }).collect();
+            assert_eq!(witness,BTreeMap::from([("first",1),("second",0)]));
+        }
+    }
+
     #[test]
     fn actual_authored_obligations() {
         for target in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
