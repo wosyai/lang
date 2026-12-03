@@ -67,11 +67,7 @@ impl NativeMainFlowChecker for StraightLineCheck {
         let owner = |module:usize,range:ByteSpan| SourceSpan::new(modules[module].source.clone(),range);
         let facts:Vec<_>=(0..modules.len()).map(|module|checked.initializer_facts(module))
             .collect::<Result<_,_>>().map_err(|e|format!("Check initialization facts: {e:?}"))?;
-        let order:Vec<_>=checked.project().initialization_order.iter().map(|source|
-            modules.iter().position(|module|&module.source==source).ok_or("missing prepared initialization module"))
-            .collect::<Result<_,_>>()?;
-        let mut ranks=vec![0;modules.len()];
-        for (rank,&module) in order.iter().enumerate(){ranks[module]=rank;}
+        let order=initializer_items(modules)?;
         let mut closed_functions = BTreeMap::new();
         let mut package_roots=Vec::new();
         let reached=std::cell::RefCell::new(std::collections::BTreeSet::new());
@@ -142,7 +138,7 @@ impl NativeMainFlowChecker for StraightLineCheck {
         let mut cuts=std::collections::BTreeSet::from([0u32]);
         let mut tested_worlds=std::collections::BTreeSet::new();
         let mut choices=vec![false;symbolic_inputs.len()];
-        let mut results=BTreeMap::<(usize,u32,u32),(TypedObligation,bool,Option<Self::Evidence>)>::new();
+        let mut results=BTreeMap::<(usize,u32,u32),ObservedObligation>::new();
         let mut call_values=BTreeMap::new();
         loop {
         let before=cuts.len();
@@ -153,75 +149,64 @@ impl NativeMainFlowChecker for StraightLineCheck {
         loop {
         let values:BTreeMap<_,_>=symbolic_inputs.iter().copied().zip(choices.iter().copied()).collect();
         let mut initialized=std::collections::HashMap::new();
-        let mut accepted_witnesses=Vec::new();
-        for &initializer in &order {
-        let loc=|span|owner(initializer,span);
-        let resolve_call=|expr:&Expr,frame,arity|evaluate_call(initializer,expr,frame,arity);
-        let mut pruned=false;
-        let mut locals=BTreeMap::new();
-        let mut numeric_live=BTreeMap::new();
-        let mut called_observations=Vec::new();
-        for item in &modules[initializer].items {
-            if matches!(item,ScalarItem::Function(_)|ScalarItem::Extern(_)|ScalarItem::Namespace(_)) {continue;}
-            if let ScalarItem::Binding(binding) = item {
-                if let Some(&sample)=world.get(&(initializer,binding.name.as_str())).filter(|_|binding.declared_type==ScalarType::U32) {
-                    if numeric_live.contains_key(binding.name.as_str()) || binding.is_allocation || binding.receivers.len()!=1 || locals.contains_key(binding.name.as_str()) {
-                        return Err("invalid symbolic numeric binding".into());
+        let mut witness=BTreeMap::new();
+        let mut locals_by_module=vec![BTreeMap::new();modules.len()];
+        let mut numeric_by_module=vec![BTreeMap::new();modules.len()];
+        for (position,&(initializer,item)) in order.iter().enumerate() {
+            let loc=|span|owner(initializer,span);
+            let resolve_call=|expr:&Expr,frame,arity|evaluate_call(initializer,expr,frame,arity);
+            let locals=&mut locals_by_module[initializer];
+            let numeric_live=&mut numeric_by_module[initializer];
+            let mut called_observations=Vec::new();
+            let resolve_member=|expr| {
+                let declaration=facts[initializer].checked_bool_module_member(expr)
+                    .map_err(|e|format!("prepared Check member: {e:?}"))?;
+                initialized.get(declaration).copied().ok_or_else(||"module binding is not yet initialized".into())
+            };
+            let (result,outer)=match item {
+                ScalarItem::Binding(binding)=>{
+                    let key=(initializer,binding.name.as_str());
+                    if let Some(&sample)=world.get(&key).filter(|_|binding.declared_type==ScalarType::U32) {
+                        if numeric_live.contains_key(binding.name.as_str())||binding.is_allocation||binding.receivers.len()!=1||locals.contains_key(binding.name.as_str()){
+                            return Err("invalid symbolic numeric binding".into());
+                        }
+                        numeric_live.insert(binding.name.as_str(),sample);
+                        witness.insert(key,(origins[&key].clone(),u64::from(sample)));
+                        continue;
                     }
-                    numeric_live.insert(binding.name.as_str(),sample);
-                    continue;
+                    if binding.is_allocation||binding.receivers.len()!=1||binding.declared_type!=ScalarType::Bool
+                        ||binding.name=="core"||world.contains_key(&key)||locals.contains_key(binding.name.as_str()){
+                        return Err("unsupported or duplicate Check binding".into());
+                    }
+                    let value=if let Some(value)=values.get(&key){Some(*value)}else{
+                        closed_bool(&binding.value,locals,&resolve_call,numeric_live,&mut cuts,&mut call_values,None,&mut called_observations,&resolve_member)?
+                    };
+                    if let Some(value)=value {
+                        initialized.insert(loc(binding.name_span),value);
+                        locals.insert(binding.name.as_str(),value);
+                        if values.contains_key(&key){witness.insert(key,(origins[&key].clone(),u64::from(value)));}
+                    }
+                    (value,None)
                 }
-                if binding.is_allocation || binding.receivers.len() != 1
-                    || !matches!(binding.declared_type, ScalarType::Bool)
-                    || binding.name == "core" || world.contains_key(&(initializer,binding.name.as_str())) || locals.contains_key(binding.name.as_str())
-                {
-                    return Err("unsupported or duplicate Check binding".into());
+                ScalarItem::Executable(ScalarBlockItem::Expression(expression @ Expr::Call{arguments,type_arguments,span,..}))=>{
+                    if !type_arguments.is_empty(){return Err("generic Check call lowering not implemented".into());}
+                    let kind=facts[initializer].checked_initializer_obligation(expression)
+                        .map_err(|error|format!("prepared initializer obligation: {error:?}"))?;
+                    let [condition,Expr::StructLiteral{fields,..}]=arguments.as_slice() else {return Err("expected checked initializer predicate and output".into());};
+                    let value=closed_bool(condition,locals,&resolve_call,numeric_live,&mut cuts,&mut call_values,None,&mut called_observations,&resolve_member)?;
+                    (value,value.map(|v|(initializer,kind,*span,fields.as_slice(),v)))
                 }
-                let value = if let Some(value)=values.get(&(initializer,binding.name.as_str())) {Some(*value)}
-                    else {closed_bool(&binding.value, &locals,&resolve_call, &numeric_live, &mut cuts, &mut call_values, None, &mut called_observations,
-                        &|expr| {
-                            let declaration=facts[initializer].checked_bool_module_member(expr)
-                                .map_err(|e|format!("prepared Check member: {e:?}"))?;
-                            initialized.get(declaration).copied().ok_or_else(||"module binding is not yet initialized".into())
-                        })?};
-                let Some(value)=value else {pruned=true;break;};
-                initialized.insert(loc(binding.name_span),value);
-                locals.insert(binding.name.as_str(), value);
-                continue;
+                _=>return Err("expected a checked initializer statement".into()),
+            };
+            let mut pruned=result.is_none();
+            for (sequence,(module,kind,span,fields,verdict)) in called_observations.into_iter().chain(outer).enumerate(){
+                if matches!(kind,ObligationKind::Narrow)&&!verdict{pruned=true;}
+                let loc=|span|owner(module,span);
+                merge_obligation(&mut results,(module,span.start,span.end),(position,sequence),
+                    TypedObligation{kind,predicate:verdict,origin:loc(span),output:lower_effects(fields,&loc)?},
+                    ||witness.values().cloned().collect());
             }
-            let ScalarItem::Executable(ScalarBlockItem::Expression(expression @ Expr::Call { arguments, type_arguments, span, .. })) = item else { return Err("expected a Check obligation".into()) };
-            if !type_arguments.is_empty() { return Err("generic Check call lowering not implemented".into()) }
-            let kind=facts[initializer].checked_initializer_obligation(expression)
-                .map_err(|error|format!("prepared initializer obligation: {error:?}"))?;
-            let [condition, Expr::StructLiteral {fields,..}] = arguments.as_slice() else { return Err("require expects a predicate and effect record; nonliteral lowering not implemented".into()) };
-            let Some(predicate)=closed_bool(condition, &locals,&resolve_call, &numeric_live, &mut cuts, &mut call_values, None, &mut called_observations,
-                        &|expr| {
-                            let declaration=facts[initializer].checked_bool_module_member(expr)
-                                .map_err(|e|format!("prepared Check member: {e:?}"))?;
-                            initialized.get(declaration).copied().ok_or_else(||"module binding is not yet initialized".into())
-                        })? else {pruned=true;break;};
-            let obligation=TypedObligation { kind,predicate, origin:loc(*span), output:lower_effects(fields,&loc)? };
-            let row=results.entry((ranks[initializer],span.start,span.end)).or_insert((obligation,false,None));
-            if !predicate && row.2.is_none() { row.2=Some(accepted_witnesses.iter().cloned().chain(values.iter().filter(|((module,name),_)|*module==initializer&&locals.contains_key(name)).map(|(key,value)| (origins[key].clone(),u64::from(*value))))
-                .chain(numeric_live.iter().map(|(&name,&sample)|(origins[&(initializer,name)].clone(),u64::from(sample)))).collect()); }
-            row.0.predicate &= predicate;
-            row.1 |= predicate;
-            if matches!(kind,ObligationKind::Narrow) && !predicate {pruned=true;break;}
-        }
-        accepted_witnesses.extend(values.iter().filter(|((module,name),_)|*module==initializer&&locals.contains_key(name))
-            .map(|(key,value)|(origins[key].clone(),u64::from(*value))));
-        accepted_witnesses.extend(numeric_live.iter().map(|(&name,&sample)|(origins[&(initializer,name)].clone(),u64::from(sample))));
-        for (module,kind,span,fields,verdict) in called_observations {
-            let loc=|span|owner(module,span);
-            let obligation=TypedObligation{kind,predicate:verdict,origin:loc(span),output:lower_effects(fields,&loc)?};
-            let row=results.entry((ranks[module],span.start,span.end)).or_insert((obligation,false,None));
-            row.0.predicate &= verdict;
-            row.1 |= verdict;
-            if !verdict && row.2.is_none() {
-                row.2=Some(accepted_witnesses.clone());
-            }
-        }
-        if pruned {break;}
+            if pruned{break;}
         }
         // Exhaust the exact finite boolean universe without an integer-width ceiling.
         let Some(next)=choices.iter().position(|choice| !choice) else {break};
@@ -234,7 +219,7 @@ impl NativeMainFlowChecker for StraightLineCheck {
         }
         if self.package {
             let main_reached=reached.borrow().clone();
-            for (module,function) in package_roots {
+            for (root_pos,(module,function)) in package_roots.into_iter().enumerate() {
                 let key=(module,function.name_span.start,function.name_span.end);
                 if main_reached.contains(&key) {continue;}
                 let (parameters,tail,_,prefix)=closed_functions.get(&key).ok_or("missing prepared package root")?;
@@ -243,16 +228,12 @@ impl NativeMainFlowChecker for StraightLineCheck {
                     let locals:BTreeMap<_,_>=parameters.iter().map(String::as_str).zip(symbolic.iter().copied()).collect();
                     let mut observations=Vec::new();
                     closed_bool(tail,&locals,&|expr,frame,arity|evaluate_call(module,expr,frame,arity),&BTreeMap::new(),&mut cuts,&mut call_values,Some((key,prefix)),&mut observations,&|_|Err("external member in symbolic function root unsupported".into()))?;
-                    for (observation_module,kind,span,fields,verdict) in observations {
+                    for (sequence,(observation_module,kind,span,fields,verdict)) in observations.into_iter().enumerate() {
                         let loc=|span|owner(observation_module,span);
-                        let obligation=TypedObligation{kind,predicate:verdict,origin:loc(span),output:lower_effects(fields,&loc)?};
-                        let row=results.entry((ranks[observation_module],span.start,span.end)).or_insert((obligation,false,None));
-                        row.0.predicate &= verdict;
-                        row.1 |= verdict;
-                        if !verdict && row.2.is_none() {
-                            row.2=Some(function.parameter_spans.iter().zip(&symbolic)
+                        merge_obligation(&mut results,(observation_module,span.start,span.end),(order.len()+root_pos,sequence),
+                            TypedObligation{kind,predicate:verdict,origin:loc(span),output:lower_effects(fields,&loc)?},
+                            ||function.parameter_spans.iter().zip(&symbolic)
                                 .map(|(span,value)|(owner(module,*span),u64::from(*value))).collect());
-                        }
                     }
                     let Some(next)=symbolic.iter().position(|x| !x) else {break};
                     symbolic[..next].fill(false);
@@ -260,7 +241,9 @@ impl NativeMainFlowChecker for StraightLineCheck {
                 }
             }
         }
-        let entries=results.into_values().flat_map(|(obligation,any_true,witness)| {
+        let mut observed:Vec<_>=results.into_iter().collect();
+        observed.sort_by_key(|(key,row)|(row.order,*key));
+        let entries=observed.into_iter().flat_map(|(_,ObservedObligation{obligation,any_true,witness,..})| {
             let report=match obligation.kind {ObligationKind::Require=>!obligation.predicate,
                 ObligationKind::Narrow=>!any_true, _=>false};
             let mut entries=Vec::new();
@@ -278,6 +261,50 @@ impl NativeMainFlowChecker for StraightLineCheck {
 
 // Lower and evaluate pure closed boolean operators with an explicit stack.
 // Both operands must still type as bool even when one operand decides the value.
+struct ObservedObligation {
+    obligation:TypedObligation,
+    any_true:bool,
+    witness:Option<Vec<(SourceSpan,u64)>>,
+    order:(usize,usize),
+}
+
+fn merge_obligation(
+    rows:&mut BTreeMap<(usize,u32,u32),ObservedObligation>,key:(usize,u32,u32),order:(usize,usize),
+    obligation:TypedObligation,witness:impl FnOnce()->Vec<(SourceSpan,u64)>,
+) {
+    let predicate=obligation.predicate;
+    let row=rows.entry(key).or_insert(ObservedObligation{obligation,any_true:false,witness:None,order});
+    row.order=row.order.min(order);
+    row.obligation.predicate&=predicate;
+    row.any_true|=predicate;
+    if !predicate&&row.witness.is_none(){row.witness=Some(witness());}
+}
+
+/// Use verified typed namespace edges at their authored occurrence. Do not
+/// initialize a dependency before statements that precede its first import.
+fn initializer_items(modules:&[crate::ScalarModule])->Result<Vec<(usize,&ScalarItem)>,Fault>{
+    let mut seen=std::collections::BTreeSet::from([0]);
+    let mut agenda=vec![(0usize,0usize)];
+    let mut schedule=Vec::new();
+    while let Some((module,index))=agenda.pop(){
+        let Some(item)=modules[module].items.get(index) else {continue;};
+        agenda.push((module,index+1));
+        match item {
+            ScalarItem::Namespace(namespace)=>{
+                let edge=modules[module].namespace_bindings.iter()
+                    .find(|edge| edge.span==namespace.span&&edge.binding==namespace.binding)
+                    .ok_or("missing prepared initializer namespace occurrence")?;
+                let target=modules.iter().position(|module|module.source==edge.target)
+                    .ok_or("prepared initializer namespace points outside selected graph")?;
+                if seen.insert(target){agenda.push((target,0));}
+            }
+            ScalarItem::Function(_)|ScalarItem::Extern(_)=>{},
+            _=>schedule.push((module,item)),
+        }
+    }
+    Ok(schedule)
+}
+
 fn lower_effects(fields:&[crate::ScalarStructLiteralField],loc:&impl Fn(ByteSpan)->SourceSpan)->Result<DeferredCheckEffects,Fault> {
             let (mut stdout,mut stderr,mut code,mut files)=(None,None,None,None);
             for field in fields {
