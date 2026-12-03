@@ -7193,7 +7193,8 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 || ordered.startup_site_source != Some(caller)
                 || !ordered.startup_site.is_some_and(|site|
                     std::ptr::eq(&site.topology.structure, structure) && site.occurrence == call)
-                || (!matches_plain_scalar && !matches_plain_snapshot && !matches_context_entry && !matches_pointee_entry && !body.checker_named_route_frame()) || (!matches_ranked && !matches_cited && !matches_context_entry && !matches_pointee_entry && !matches_plain_scalar && !plain_scalar_wrapper && !plain_unit_tree && (!body.call_occurrences.is_empty()
+                || (!matches_plain_scalar && !matches_plain_snapshot && !matches_context_entry && !matches_pointee_entry
+                    && !closed_array_extent_history(body) && !body.checker_named_route_frame()) || (!matches_ranked && !matches_cited && !matches_context_entry && !matches_pointee_entry && !matches_plain_scalar && !plain_scalar_wrapper && !plain_unit_tree && (!body.call_occurrences.is_empty()
                     || !body.structure.checker_direct_targets.is_empty()))
                 || (!matches_plain_snapshot && !body.structure.checker_selected_snapshots.is_empty())
                 || !body.structure.module_storage_uses.is_empty()
@@ -15236,7 +15237,19 @@ fn closed_callable_history_shape(body: &FunctionCallSites, actual: bool) -> bool
 }
 
 #[cfg(feature = "internal-checker")]
+fn closed_array_extent_history(body: &FunctionCallSites) -> bool {
+    !body.structure.checker_runtime_array_lengths.is_empty() && body.checker_returns_unit()
+        && body.boundary.parameters.iter().all(|parameter| is_integer_type(&parameter.ty))
+        && body.arms.is_empty() && body.allocation_length_calls.is_empty() && body.callable_escapes.is_empty()
+        && !body.structure.has_ordinary_contextual_places() && body.structure.module_storage_uses.is_empty()
+        && body.structure.blocks.iter().all(|block| !block.unsafe_context)
+        && !body.call_occurrences.is_empty()
+        && body.call_occurrences.iter().all(|site| body.array_extent_operand(site.ordinal).is_some())
+}
+
+#[cfg(feature = "internal-checker")]
 fn closed_actual_unit_history_frame(body: &FunctionCallSites) -> bool {
+    if closed_array_extent_history(body) { return true; }
     !body.structure.has_ordinary_contextual_places()
         // The ordinary exact cursor decides branch reachability, not
         // this structural admission. It never executes a host operation.
