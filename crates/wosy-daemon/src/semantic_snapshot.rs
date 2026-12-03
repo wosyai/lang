@@ -210,6 +210,75 @@ fn intern(tx: &mut Transaction, id: NodeId, node: &Node) -> Result<()> {
     Ok(())
 }
 
+// A retained evaluator result is history, not a complete semantic snapshot
+// or permission to skip the external tools.
+const TYPED_COMPTIME_BY_SOURCE: u8 = 24;
+
+pub(super) fn retire_typed_comptime(tx: &mut Transaction, source: NodeId) -> Result<()> {
+    let prefix = key(TYPED_COMPTIME_BY_SOURCE, source);
+    let mut stale = Vec::new();
+    {
+        let mut rows = tx.range(prefix.as_slice(), [TYPED_COMPTIME_BY_SOURCE + 1].as_slice())?;
+        rows.seek_first()?;
+        while rows.valid() && rows.key().user_key().starts_with(&prefix) {
+            let value = rows.value_ref()?;
+            let id = NodeId(value.as_ref().try_into().map_err(|_| "invalid typed comptime index")?);
+            stale.push((rows.key().user_key().to_vec(), id));
+            rows.next()?;
+        }
+    }
+    for (index, id) in stale {
+        let stored = read_verified_node_with(tx, id, |_| Ok(()))?;
+        if stored.kind != Kind::SemanticComptime || stored.children != [source] {
+            return Err("typed comptime index differs from its authored root".into());
+        }
+        delete_semantic_node(tx, id, &stored)?;
+        tx.delete(&index)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+impl SourceStore {
+    pub(super) async fn retain_exact_typed_comptime(&self, lease: &SourceLease, data: Vec<u8>)
+        -> Result<Option<bool>> {
+        use std::{future::{poll_fn, Future}, task::Poll};
+        let grant = lease.grant();
+        let node = Node { kind: Kind::SemanticComptime, data, children: vec![grant.root] };
+        let id = Node::id(&node.encode());
+        let mut index = key(TYPED_COMPTIME_BY_SOURCE, grant.root).to_vec();
+        index.extend_from_slice(&id.0);
+        loop {
+            let Some((mut tx, _owner)) = self.begin_leased_source(grant, surrealkv::Mode::ReadWrite)?
+                else { return Ok(None); };
+            if let Some(indexed) = tx.get(&index)? {
+                if indexed.as_slice() != id.0
+                    || read_verified_node_with(&tx, id, |_| Ok(()))?.encode() != node.encode() {
+                    return Err("retained typed comptime evidence differs from its exact identity".into());
+                }
+                return Ok(lease.finish_current(|| true));
+            }
+            tx.set_durability(Durability::Immediate);
+            intern(&mut tx, id, &node)?;
+            tx.set(&index, &id.0)?;
+            let mut commit = std::pin::pin!(tx.commit());
+            let mut started = false;
+            let committed = poll_fn(|context| {
+                if started { return commit.as_mut().poll(context).map(Some); }
+                lease.finish_current(|| {
+                    started = true;
+                    commit.as_mut().poll(context).map(Some)
+                }).unwrap_or(Poll::Ready(None))
+            }).await;
+            match committed {
+                Some(Err(surrealkv::Error::TransactionWriteConflict)) => continue,
+                Some(result) => { result?; return Ok(lease.finish_current(|| false)); }
+                None => return Ok(None),
+            }
+        }
+    }
+}
+
 fn child(tx: &mut Transaction, source: NodeId, kind: Kind, data: Vec<u8>) -> Result<NodeId> {
     let node = Node { kind, data, children: vec![source] };
     let id = Node::id(&node.encode());
