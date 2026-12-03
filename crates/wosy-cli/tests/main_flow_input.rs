@@ -1563,6 +1563,7 @@ fn fixture_provider_resumes_only_authenticated_partial_support_after_reopening()
         }
     }
 
+    let other_project = project();
     let project = project();
     let path = project.0.join("check-partials-store");
     let cold = Arc::new(AtomicUsize::new(0));
@@ -1615,6 +1616,28 @@ fn fixture_provider_resumes_only_authenticated_partial_support_after_reopening()
         assert_eq!(changed.origin(), MainFlowCheckOrigin::Derived);
         assert_eq!(cold.load(Ordering::SeqCst), 5);
         assert_eq!(warm.load(Ordering::SeqCst), 1);
+
+        // Same provider epoch, proof, profile and executable input are not
+        // sufficient to route another project's retained continuation.
+        fs::write(other_project.0.join("main.w"),
+            fs::read(project.0.join("main.w")).unwrap()).unwrap();
+        let mut other_client = self::client(&other_project.0);
+        select(&mut other_client, &store).await;
+        let other = other_client.acknowledged_build_source("app").unwrap().unwrap();
+        assert_ne!(other.project, executable_edit.project);
+        assert_ne!(other.root, executable_edit.root);
+        assert_eq!(store.snapshot(other.root).unwrap().unwrap().executable,
+            store.snapshot(executable_edit.root).unwrap().unwrap().executable);
+        let (cold_other, _) = execute(gate(&store, 71, 42), other.clone(), "dev").await;
+        assert_eq!(cold_other.origin(), MainFlowCheckOrigin::Derived);
+        assert_eq!(cold_other.completion(), MainFlowCheckCompletion::Partial);
+        let (warm_other, revision) = execute(gate(&store, 71, 42), other.clone(), "dev").await;
+        assert_eq!(warm_other.origin(), MainFlowCheckOrigin::Resumed);
+        assert_eq!(warm_other.root(), other.root);
+        assert_eq!(warm_other.report(), &revision);
+        let (warm_original, _) = execute(gate(&store, 71, 42), executable_edit.clone(), "dev").await;
+        assert_eq!(warm_original.origin(), MainFlowCheckOrigin::Resumed);
+        assert_eq!(warm_original.root(), executable_edit.root);
     });
 }
 
