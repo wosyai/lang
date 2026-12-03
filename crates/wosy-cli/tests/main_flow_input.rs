@@ -2095,3 +2095,33 @@ core.require(remote.ready, { .stdout = "locked-negative"; .stderr = ""; .code = 
     assert_ne!(fs::read(project.0.join("wosy.lock")).unwrap(),lock);
     check(0,b"");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn imported_initializers_execute_at_first_import_not_before_root_statements() {
+    let project=project();
+    let root=r#"%%start
+core.require(false, { .stdout = "before"; .stderr = ""; .code = 17; .files = []; });
+first = namespace app "child.w";
+bool observed = first.ready;
+again = namespace app "child.w";
+core.require(observed || again.ready, { .stdout = "after"; .stderr = ""; .code = 31; .files = []; });
+%%end"#;
+    let child=r#"%%start
+bool ready = false;
+core.require(ready, { .stdout = "import"; .stderr = ""; .code = 23; .files = []; });
+%%end"#;
+    fs::write(project.0.join("child.w"),child).unwrap();
+    for profile in ["dev","wasm"] {
+        for mode in [None,Some("--main-flow-only")] {
+            for (text,status,stdout) in [(root.to_owned(),17,b"beforeimportafter".as_slice()),
+                (root.replace("core.require(false,","core.narrow(false,"),17,b"before".as_slice())] {
+                fs::write(project.0.join("main.w"),text).unwrap();
+                let output=std::process::Command::new(env!("CARGO_BIN_EXE_wosy")).current_dir(&project.0)
+                    .args(["check","--profile",profile]).args(mode).output().unwrap();
+                assert_eq!(output.status.code(),Some(status),"{}",String::from_utf8_lossy(&output.stderr));
+                assert_eq!(output.stdout,stdout);
+            }
+        }
+    }
+}
