@@ -11267,9 +11267,11 @@ read(1);
         let prepared = prepare_initializer_test(text, layout);
         let project = validate_scalar_project(prepared.project().clone());
         assert!(project.diagnostics.is_empty(), "{:?}", project.diagnostics);
+        let linked = crate::PreparedScalarProject::new_with_linked_access(project.project.clone()).unwrap();
+        let helper = project_function_name(linked.checked_access_source().unwrap(), "check_index_in_extent");
         let llvm = emit_scalar_project_llvm(&project).unwrap().to_text();
-        assert!(llvm.lines().any(|line| line.contains("call void")
-            && line.contains("check_index_in_extent") && line.contains("i64 2")), "{llvm}");
+        assert!(llvm.lines().any(|line| line.contains(&format!("call void @{helper}("))
+            && line.contains("i64 2")), "{llvm}");
         assert!(!llvm.contains("array_index_out_of_bounds"), "{llvm}");
     }
 }
