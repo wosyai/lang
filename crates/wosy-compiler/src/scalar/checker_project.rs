@@ -33621,16 +33621,15 @@ core.require(false, {leaf_output});
                 %%end"#);
                 for capped in [false, true] {
                     let src = source("src/main.w", comparison);
-                    let catalog = crate::parse_proof_source(src.clone(), text.clone(), &[]).ok().unwrap().1;
                     let prepared = prepare_loaded_scalar_ordered_local_proof_contexts(
-                        vec![(declarations(&src, &text), Vec::new())], [(catalog, Vec::new())],
+                        vec![(declarations(&src, &text), Vec::new())], [],
                         vec![src], ScalarPreparationInputs { target_layout }, ScalarCheckerScope::CurrentPackage, Vec::new(),
-                    ).unwrap();
+                    ).unwrap_or_else(|error| panic!("prepare {comparison} capped={capped}: {error:?}"));
                     LINKED_FIXED_READ_ACTIVATIONS.with(|count| count.set(0));
                     let receipt = if capped {
-                        prepared.run_private_authored_root(std::num::NonZeroUsize::MIN).unwrap().0
+                        prepared.run_private_authored_root(std::num::NonZeroUsize::MIN).unwrap_or_else(|error| panic!("capped {comparison}: {error:?}")).0
                     } else {
-                        prepared.run().unwrap()
+                        prepared.run().unwrap_or_else(|error| panic!("all {comparison}: {error:?}"))
                     };
                     assert_eq!(receipt.directives.len(), failures);
                     assert_eq!(LINKED_FIXED_READ_ACTIVATIONS.with(std::cell::Cell::get), activations);
