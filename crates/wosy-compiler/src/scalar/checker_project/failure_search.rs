@@ -270,6 +270,24 @@ impl StartUpSearch {
         self.select(FailurePath { steps, directive })
     }
 
+    pub(super) fn admit_checked_occurrence(
+        &mut self, declaration: SourceSpan, linked_site: Option<SourceSpan>, directive: SourceSpan,
+    ) -> Option<Admission> {
+        // The shared independent cursor has already produced this
+        // refutation and its typed witness. Only select the structural
+        // diagnostic identity: a source requirement, or an authenticated
+        // access occurrence entering the original sealed stdlib requirement.
+        let mut steps = vec![PathStep::CallableRoot(declaration.clone())];
+        match linked_site {
+            Some(site) if site.source == declaration.source && super::is_linked_access_source(&directive.source) =>
+                steps.push(PathStep::Call(site)),
+            None if directive.source == declaration.source => {}
+            _ => return None,
+        }
+        super::super::checker_flow::charge_call_work(&mut self.work, steps.len().checked_add(1)?)?;
+        self.select(FailurePath { steps, directive })
+    }
+
     fn select(&mut self, path: FailurePath) -> Option<Admission> {
         if self.remaining == 0 { return None; }
         #[cfg(test)]

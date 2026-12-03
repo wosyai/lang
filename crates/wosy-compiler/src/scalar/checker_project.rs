@@ -5990,6 +5990,16 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             };
             #[cfg(not(feature = "internal-checker"))]
             let active_collection = collection;
+            #[cfg(feature = "internal-checker")]
+            let linked_parent_site = match frames.last().and_then(|frame| frame.target) {
+                Some((_, _, ExactCallEffect::CheckedFixedRead { place, .. }, _)) => {
+                    let parent = frames.get(frames.len().checked_sub(2).ok_or(ProjectCheck::Unsupported)?)
+                        .ok_or(ProjectCheck::Unsupported)?;
+                    let span = parent.body.occurrences.get(place.0).ok_or(ProjectCheck::MissingRootOccurrences)?.span;
+                    Some(wosy_syntax::SourceSpan::new(parent.source.clone(), span))
+                }
+                _ => None,
+            };
             let frame = frames.last_mut().ok_or(ProjectCheck::Unsupported)?;
             #[cfg(feature = "internal-checker")]
             let ordinary_named = NAMED && frame.named_nested_scalars;
@@ -6044,6 +6054,11 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                             Some(failure_search::Admission::Selected | failure_search::Admission::SelectedAndStop) => {},
                             None => { trace.invalidate(); return; }
                         }
+                    }
+                    #[cfg(feature = "internal-checker")]
+                    if let Some(site) = &linked_parent_site {
+                        let index = effects.records.len();
+                        effects.linked_checked_origins.insert(index, site.clone());
                     }
                     effects.push_callable(body, source, failure);
                 }
@@ -8193,6 +8208,8 @@ struct OrderedFailures {
     mixed_proof_order: Option<MixedProofOrder>,
     #[cfg(feature = "internal-checker")]
     snapshot_records: Vec<usize>,
+    #[cfg(feature = "internal-checker")]
+    linked_checked_origins: HashMap<usize, wosy_syntax::SourceSpan>,
     #[cfg(feature = "internal-checker")]
     entry_evidence: Option<Box<ScalarOrderedEntryEvidence>>,
 }
@@ -14369,6 +14386,12 @@ fn plan_closed_authored_roots(
             continue;
         }
         let symbolic_initialized = module < startup_count && !owner.may_enter_independently((module,item));
+        if owns_independent_linked_read(project, body) {
+            // Route planning certifies identity and shape only. Both output
+            // policies still execute the same typed activation.
+            callable_roots.push((module, item));
+            continue;
+        }
         if allow_startup_scalars && (finite_float_pairs::Plan::new(project,calls,body).is_some()
             || mixed_guard_plan(project, calls, (module, item), body, symbolic_initialized).is_some()
             // Only terminal read identities, dimensions and types enter this
@@ -15665,6 +15688,27 @@ fn collect_unreached_authored_paths(
         let graph = ClosedAuthoredHistories { project, calls, visits: symbolic_visits, work: &work,
             observed: &nested_active, record: &record, callbacks:owner.callable_value_graph() };
         let body = calls.function_body(ordinal, item, None).ok_or(ProjectCheck::Unsupported)?;
+        if owns_independent_linked_read(project, body) {
+            let mut local = OrderedFailures::default();
+            active |= check_independent_linked_read(owner, (ordinal, item), &mut local)?;
+            local.finalize_selected_outputs(false)?;
+            for (index, record) in local.records.into_iter().enumerate() {
+                let origin = local.linked_checked_origins.remove(&index);
+                let directive = wosy_syntax::SourceSpan::new(record.source.clone(), record.directive);
+                let mut pair = selected.borrow_mut();
+                let admission = pair.0.admit_checked_occurrence(declaration.clone(), origin, directive)
+                    .ok_or(ProjectCheck::Unsupported)?;
+                if !matches!(admission, failure_search::Admission::Duplicate) {
+                    pair.1.records.push(record);
+                }
+                if matches!(admission, failure_search::Admission::SelectedAndStop) {
+                    completion = StartupAuthoredCompletion::LimitReached;
+                    break;
+                }
+            }
+            if completion == StartupAuthoredCompletion::LimitReached { break; }
+            continue;
+        }
         if ranked_roots.contains(&(ordinal,item)) {
             if let Some(plan)=range_envelopes::ranked_scalar_failure_depths(project,calls,(ordinal,item)) {
                 let mut pair=selected.borrow_mut();
