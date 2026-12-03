@@ -54,6 +54,42 @@ impl GitDirectory {
         }
     }
 
+    /// Enumerate authored modules from the pinned directory, retaining the
+    /// exact file handles that supplied their identities.
+    pub(crate) fn authored_sources(
+        &self,
+        prefix: &Path,
+    ) -> Result<Vec<(PathBuf, File)>, String> {
+        let directory = if prefix == Path::new(".") {
+            self.clone()
+        } else {
+            self.directory(prefix)?.ok_or_else(|| format!("missing source root {}", prefix.display()))?
+        };
+        let relative = if prefix == Path::new(".") { PathBuf::new() } else { prefix.to_owned() };
+        let mut pending = vec![(relative, directory)];
+        let mut sources = Vec::new();
+        while let Some((parent, directory)) = pending.pop() {
+            for name in directory.entries().map_err(|error| describe(&parent, error))? {
+                // The Git administration directory is not authored source.
+                if name == ".git" { continue; }
+                let child = parent.join(&name);
+                let file = directory.open(Path::new(&name))?
+                    .ok_or_else(|| format!("source inventory changed at {}", child.display()))?;
+                let metadata = file.metadata().map_err(|error| describe(&child, error))?;
+                if metadata.is_dir() {
+                    pending.push((child, Self::new(file)?));
+                } else if child.extension().is_some_and(|extension| extension == "w") {
+                    if !metadata.is_file() {
+                        return Err(format!("authored source {} must be a regular file", child.display()));
+                    }
+                    sources.push((child, file));
+                }
+            }
+        }
+        sources.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        Ok(sources)
+    }
+
     /// Open an editable source without following links. The caller reads this
     /// exact opened handle; it must not reopen the path by name.
     pub fn source(&self, relative: &Path) -> Result<Option<File>, String> {

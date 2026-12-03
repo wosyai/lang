@@ -633,6 +633,52 @@ impl ProjectConfiguration {
         Ok(Some((package, checkout)))
     }
 
+    /// Authored source roots for every canonically resolved dependency,
+    /// including packages not named by an import in the selected target.
+    /// Git source handles come from the verified checkout, not its path.
+    pub fn resolved_dependency_sources(
+        &self,
+    ) -> Result<Vec<(SourceIdentity, Option<fs::File>)>, String> {
+        let mut sources = Vec::new();
+        for (name, package) in &self.resolved_packages {
+            let mut paths = if let Some((_, checkout)) = self.git_package(name)? {
+                checkout.authored_sources(&package.source_root)?
+                    .into_iter().map(|(path, file)| (path, Some(file))).collect::<Vec<_>>()
+            } else {
+                let mut paths = Vec::new();
+                let mut pending = vec![package.source_root.clone()];
+                while let Some(parent) = pending.pop() {
+                    let entries = fs::read_dir(package.project_root.join(&parent))
+                        .map_err(|error| format!("cannot list source root of package {name} at {}: {error}", parent.display()))?;
+                    for entry in entries {
+                        let entry = entry.map_err(|error| error.to_string())?;
+                        if entry.file_name() == ".git" { continue; }
+                        let child = parent.join(entry.file_name());
+                        let kind = entry.file_type().map_err(|error| error.to_string())?;
+                        if kind.is_dir() {
+                            pending.push(child);
+                        } else if child.extension().is_some_and(|extension| extension == "w") {
+                            if !kind.is_file() {
+                                return Err(format!("authored source of package {name} at {} must be a regular file", child.display()));
+                            }
+                            paths.push((child, None));
+                        }
+                    }
+                }
+                paths
+            };
+            paths.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+            for (path, file) in paths {
+                let normalized = path.strip_prefix(".").unwrap_or(&path);
+                sources.push((SourceIdentity::new(
+                    package.identity.project.clone(), name.clone(),
+                    PackageRelativePath::new(normalized.to_owned())?,
+                ), file));
+            }
+        }
+        Ok(sources)
+    }
+
     pub fn resolve_target(&self, target: Option<&str>) -> Result<String, String> {
         let target = target.unwrap_or(self.default_target.as_str());
         self.target_config(target)?;
