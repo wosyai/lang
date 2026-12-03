@@ -622,6 +622,20 @@ mod dependency_check_preparation_tests {
         assert_ne!(ordinary.root, scoped.root);
         assert_eq!(ordinary_files.len(), 1);
         assert_eq!(scoped_files.len(), 2);
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let store = wosy_daemon::SourceStore::open(&fixture.join("daemon"), 8 << 20).unwrap();
+            store.publish(ordinary.root, &ordinary.delta).await.unwrap();
+            store.publish(scoped.root, &scoped.delta).await.unwrap();
+            assert!(store.snapshot(scoped.root).unwrap().is_some());
+            let selection = wosy_protocol::BuildSourceSelection {
+                project: root.canonicalize().unwrap().to_str().unwrap().to_owned(),
+                target: "app".into(), root: scoped.root,
+            };
+            assert!(matches!(store.prepare_common_main_flow_source(&selection, "dev", None).unwrap(),
+                wosy_daemon::MainFlowInputPreparation::Refused(wosy_daemon::MainFlowInputRefusal::OutsideCommonScope)));
+            store.close().await.unwrap();
+        });
         let reader = || LiveSourceReader::new(usize::MAX, None);
         assert!(verify_live_source_with_scope(&root, "app", &scoped_files, scoped.root, reader(), false, true).unwrap().is_some());
         assert!(verify_live_source_with_scope(&root, "app", &scoped_files, scoped.root, reader(), false, false).unwrap().is_none());
