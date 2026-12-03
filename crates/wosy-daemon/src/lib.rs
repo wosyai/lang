@@ -60,6 +60,8 @@ pub use native_diagnostics::{NativeKnownDiagnostics, NativeKnownExecutableInputs
 mod grammar_receipts;
 mod installed_git_scope;
 mod derivation_image;
+mod diagnostic_jobs;
+pub use diagnostic_jobs::LeasedDiagnosticJob;
 #[cfg(target_os = "linux")]
 pub use derivation_image::current_compiler_runtime_fingerprint;
 mod pins;
@@ -123,6 +125,7 @@ pub use storage_worker::{RetentionRead, RetentionReadJob, SourceStorageWorker, S
 pub use wosy_protocol::{BuildAnalysisOrigin, BuildAnalysisPhase};
 
 pub struct SourceStore {
+    diagnostic_job_epoch: tokio::sync::OnceCell<u64>,
     tree: Tree,
     blobs: PathBuf,
     base_flights: base_declarations::Flights,
@@ -173,6 +176,7 @@ impl SourceStore {
             .build()?;
         Ok(Self {
             tree, blobs: dir.join("cas"), base_flights: Default::default(),
+            diagnostic_job_epoch: Default::default(),
             project_commit: Default::default(),
             prepared_projects: Default::default(), source_reads: Default::default(),
             grammar_receipts: Default::default(),
