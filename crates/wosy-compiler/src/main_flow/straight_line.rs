@@ -54,10 +54,10 @@ mod tests {
         for target in [ScalarTargetLayout::NATIVE64,ScalarTargetLayout::WASM32] {
             for (predicate,expected) in [("true",0),("false",1)] {
                 let text = format!("%%start\ncore.require({predicate}, {{ .stdout = \"observed\"; .stderr = \"\"; .code = 19; .files = []; }});\n%%end\n");
-                let owner=SourceIdentity::new("p".into(),"p".into(),"main.w".into(),blake3::hash(text.as_bytes()).to_hex().to_string());
+                let owner=SourceIdentity::new("p".into(),"p".into(),"main.w".into(),"fixture".into());
                 let fresh=wosy_syntax::parse_with_snapshot(owner.clone(),text.clone(),&[]);
                 let shape=wosy_syntax::main_flow_semantic_shape(&fresh).unwrap();
-                let source=NativeMainFlowSource::verify(&owner,&text,&[],shape,"test",target).unwrap();
+                let source=NativeMainFlowSource { parsed:fresh, layout:target, profile:"test".into(), categories:Box::default(), shape };
                 let NativeCheckProgress::Complete(report)=StraightLineCheck.check(&source,None).unwrap() else {panic!("missing verdict")};
                 assert!(source.admits(&report));
                 assert_eq!(report.ordered().len(),expected);

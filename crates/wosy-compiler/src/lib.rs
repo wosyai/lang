@@ -7,7 +7,7 @@ use wosy_syntax::{
 
 mod scalar;
 mod main_flow;
-pub use main_flow::{DeferredCheckEffects, DeferredCheckFile, NativeCheckEntry, NativeCheckProgress, NativeCheckReport, NativeMainFlowChecker, NativeMainFlowSource, NativeMainFlowVersion};
+pub use main_flow::{StraightLineCheck, DeferredCheckEffects, DeferredCheckFile, NativeCheckEntry, NativeCheckProgress, NativeCheckReport, NativeMainFlowChecker, NativeMainFlowSource, NativeMainFlowVersion};
 pub use llvm::{
     emit_scalar_build_project_artifact_llvm, emit_scalar_build_project_llvm,
     emit_scalar_build_project_llvm_text, emit_scalar_build_single_module_artifact_llvm,
