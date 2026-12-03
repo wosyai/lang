@@ -37,7 +37,7 @@ impl Job {
         // Operational flight identity. Canonical diagnostic evidence remains
         // in the existing compiler receipt graph, not in the job row.
         let mut hash = blake3::Hasher::new_derive_key("Wosy leased Build diagnostic job v1");
-        serde_json::to_writer(&mut hash, self)?;
+        serde_json::to_writer(&mut hash, &(&self.profile, self.compiler, self.epoch, self.lease))?;
         let mut index = [0; 65];
         index[..33].copy_from_slice(&key(DIAGNOSTIC_JOBS, self.root));
         index[33..].copy_from_slice(hash.finalize().as_bytes());
@@ -80,7 +80,9 @@ impl LeasedDiagnosticJob {
     }
 }
 
-pub(super) fn retire_diagnostic_jobs(tx: &mut Transaction, root: NodeId) -> Result<()> {
+fn remove_diagnostic_jobs_if(
+    tx: &mut Transaction, root: NodeId, mut remove: impl FnMut(&Job) -> bool,
+) -> Result<()> {
     let prefix = key(DIAGNOSTIC_JOBS, root);
     let mut retired = Vec::new();
     {
@@ -90,16 +92,25 @@ pub(super) fn retire_diagnostic_jobs(tx: &mut Transaction, root: NodeId) -> Resu
             let row = scan.key();
             let index = row.user_key();
             if !index.starts_with(&prefix) { break; }
-            let job: Job = serde_json::from_slice(scan.value_ref()?.as_ref())?;
+            let value = scan.value_ref()?;
+            let job: Job = serde_json::from_slice(value.as_ref())?;
             if job.root != root || job.key()?.as_slice() != index {
                 return Err("invalid diagnostic job retirement index".into());
             }
-            retired.push(index.to_vec());
+            if remove(&job) { retired.push((index.to_vec(), value.as_ref().to_vec())); }
             scan.next()?;
         }
     }
-    for index in retired { tx.delete(&index)?; }
+    for (index, previous) in retired {
+        if tx.get_for_update(&index)?.as_deref() == Some(previous.as_slice()) {
+            tx.delete(&index)?;
+        }
+    }
     Ok(())
+}
+
+pub(super) fn retire_diagnostic_jobs(tx: &mut Transaction, root: NodeId) -> Result<()> {
+    remove_diagnostic_jobs_if(tx, root, |_| true)
 }
 
 impl SourceStore {
@@ -169,6 +180,8 @@ impl QueryWorker {
             if tx.get_for_update(&EPOCH)?.as_deref() != Some(epoch.to_be_bytes().as_slice()) {
                 return Err("diagnostic job belongs to a different store epoch".into());
             }
+            remove_diagnostic_jobs_if(&mut tx, grant.root, |old| old.epoch != epoch
+                || !store.diagnostic_job_lease_live(old.root, old.lease))?;
             let index = job.key()?;
             if tx.get_for_update(&index)?.is_some() { return Ok(None); }
             tx.set(&index, &serde_json::to_vec(&job)?)?;

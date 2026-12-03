@@ -675,6 +675,14 @@ impl SourceStore {
         self.snapshot_with_read(grant.root, tx, read)
     }
 
+    // Lease ordinals never repeat within one store runtime. Once this
+    // predicate is false for an admitted job, that lease cannot revive.
+    pub(super) fn diagnostic_job_lease_live(&self, root: NodeId, ordinal: u64) -> bool {
+        let reads = self.source_reads.0.lock().expect("source reader registry");
+        reads.sessions.get(&ordinal).is_some_and(|(owned, expiry)| *owned == root
+            && expiry.is_none_or(|cutoff| Instant::now() < cutoff))
+    }
+
     pub(super) fn begin_leased_source(
         &self, grant: LeaseGrant, mode: Mode,
     ) -> Result<Option<(Transaction, SourceRead)>> {
