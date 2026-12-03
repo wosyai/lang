@@ -2442,7 +2442,7 @@ bool(bool) gate = fn(flag) {
     flag
 };
 bool(bool) choose = fn(flag) {
-    if gate(flag) {
+    if (gate(flag)) {
         bool local = !flag;
         core.require(local, { .stdout = "then"; .stderr = ""; .code = 23; .files = []; });
         local

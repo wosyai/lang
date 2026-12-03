@@ -30,7 +30,7 @@ impl NativeMainFlowChecker for StraightLineCheck {
     fn accepts_dependency_roots(&self)->bool {self.dependencies}
     fn accepts_primary_roots(&self)->bool {self.package}
     fn version(&self) -> NativeMainFlowVersion {
-        NativeMainFlowVersion { image: self.image, semantics: if self.dependencies { *b"WOSY dependency Check roots v001" } else if self.package { *b"WOSY package obligation rules v1" } else { *b"WOSY literal obligation rules v1" }, evidence_schema: *b"WOSY Check scalar witness ABI v2" }
+        NativeMainFlowVersion { image: self.image, semantics: if self.dependencies { *b"WOSY dependency Check roots v002" } else if self.package { *b"WOSY package obligation rules v2" } else { *b"WOSY literal obligation rules v2" }, evidence_schema: *b"WOSY Check scalar witness ABI v2" }
     }
     fn check(&self, source: &NativeMainFlowSource, _: Option<&NativeCheckReport<Self::Evidence>>) -> Result<NativeCheckProgress<Self::Evidence>, Fault> {
         if source.dependency_roots.is_some()!=self.dependencies || source.primary_roots.is_some()!=self.package {
