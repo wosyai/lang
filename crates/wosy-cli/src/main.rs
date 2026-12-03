@@ -874,7 +874,7 @@ fn compile_project_with_persistence(
         let entry = graph.nodes.first().ok_or_else(|| "project root source is missing".to_owned())?;
         let source = compiler_source_identity(&entry.source, &entry.content_revision);
         emit_scalar_build_wasm_root_exports_artifact_llvm(&validation, &source, exports)?
-    } else if graph.nodes.len() == 1 {
+    } else if prepared.project().modules.len() == 1 {
         #[cfg(test)]
         routing_observations::record(|counts| counts.single_module_emissions += 1);
         emit_scalar_build_single_module_artifact_llvm(&validation)?
