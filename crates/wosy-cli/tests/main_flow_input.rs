@@ -1953,3 +1953,79 @@ fn shared_source_store_interns_executables_without_sharing_workspace_authority()
         recovered.close().await.unwrap();
     });
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn framed_prepare_delta_never_selects_a_workspace_or_acknowledges_a_forged_reply() {
+    use tokio::net::UnixStream;
+    use wosy_cli::source_state::PendingBasePublication;
+    use wosy_daemon::BaseCstAdmissionLimits;
+    use wosy_protocol::{encode_session_frame, write_encoded_session_frame, BuildSessionCommandId,
+        PrepareBaseDeltaOutcome, PrepareBaseDeltaReply, PrepareBaseDeltaRequest, SessionFrameReader,
+        PREPARE_BASE_DELTA_VERSION};
+
+    let workspace = project();
+    let outside = project();
+    let limits = || BaseCstAdmissionLimits {
+        records: usize::MAX, record_bytes: usize::MAX, graph_edges: usize::MAX,
+        expanded_record_bytes: usize::MAX, cst_occurrences: usize::MAX, cst_depth: usize::MAX,
+        authored_bytes: usize::MAX,
+    };
+    let window = Duration::from_secs(5);
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        let store = Arc::new(SourceStore::open(&outside.0.join("fixture-daemon"), 8 << 20).unwrap());
+        let mut cli = client(&workspace.0);
+        select(&mut cli, &store).await;
+        let old = cli.acknowledged_build_source("app").unwrap().unwrap();
+        fs::write(workspace.0.join("main.w"), INPUT.replace("first", "framed update")).unwrap();
+        let edit = cli.stage("app").unwrap();
+        let pending = edit.pending.unwrap();
+        assert!(store.snapshot(edit.root).unwrap().is_none());
+
+        // Use the actual compiler frames over connected Linux sockets. The
+        // fixture explicitly grants the server scope, not the peer's payload.
+        let (client, server) = UnixStream::pair().unwrap();
+        let worker = storage(&store);
+        let foreign = wosy_protocol::BuildSourceSelection {
+            project: outside.0.to_str().unwrap().into(), ..old.clone()
+        };
+        let (reply, served) = tokio::join!(
+            cli.publish_pending_base_over_selected_connection("app", pending, client, BuildSessionCommandId(7), window),
+            worker.serve_selected_prepare_base_delta(server, foreign, limits(), window));
+        assert!(served.is_err() || matches!(reply, Ok(PendingBasePublication::PredecessorMissing)));
+        assert!(!matches!(reply, Ok(PendingBasePublication::Applied(_))));
+        assert_eq!(cli.acknowledged_build_source("app").unwrap().unwrap(), old);
+        assert!(store.snapshot(edit.root).unwrap().is_none());
+
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let forge = async move {
+            let request = SessionFrameReader::default().read::<_, PrepareBaseDeltaRequest>(&mut server).await.unwrap().unwrap();
+            let mut cut = request.cut();
+            cut.id = BuildSessionCommandId(cut.id.0 + 1);
+            let bytes = encode_session_frame(&PrepareBaseDeltaReply {
+                version: PREPARE_BASE_DELTA_VERSION, cut,
+                outcome: PrepareBaseDeltaOutcome::Prepared {
+                    validated_files: 0, written_records: 0, already_present: true, conflicts: 0,
+                },
+            }).unwrap();
+            assert!(write_encoded_session_frame(&mut server, &bytes, || true).await.unwrap());
+        };
+        let (reply, ()) = tokio::join!(
+            cli.publish_pending_base_over_selected_connection("app", pending, client, BuildSessionCommandId(8), window),
+            forge);
+        assert!(matches!(reply, Err(error) if error.to_string().contains("differs from pending source cut")));
+        assert_eq!(cli.acknowledged_build_source("app").unwrap().unwrap(), old);
+        assert!(store.snapshot(edit.root).unwrap().is_none());
+
+        let (client, server) = UnixStream::pair().unwrap();
+        let (reply, served) = tokio::join!(
+            cli.publish_pending_base_over_selected_connection("app", pending, client, BuildSessionCommandId(9), window),
+            worker.serve_selected_prepare_base_delta(server, old.clone(), limits(), window));
+        served.unwrap();
+        assert!(matches!(reply, Ok(PendingBasePublication::Applied(receipt)) if receipt.binding.proposed == edit.root));
+        assert_eq!(cli.acknowledged_build_source("app").unwrap().unwrap().root, edit.root);
+        assert!(store.snapshot(edit.root).unwrap().is_some());
+        drop(worker);
+        Arc::into_inner(store).unwrap().close().await.unwrap();
+    });
+}
