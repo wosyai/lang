@@ -91,42 +91,54 @@ impl NativeMainFlowChecker for StraightLineCheck {
             ScalarItem::Binding(binding) if facts.checked_external_scalar(&binding.value,&ScalarType::Bool) => Some(binding.name.as_str()),
             _=>None,
         }).collect();
-        let mut numeric=items.iter().filter_map(|item| match item {
+        let numeric_names:Vec<_>=items.iter().filter_map(|item| match item {
             ScalarItem::Binding(binding) if binding.declared_type==ScalarType::U32
                 && facts.checked_external_scalar(&binding.value,&ScalarType::U32) => Some(binding.name.as_str()),
             _=>None,
-        });
-        let numeric_name=numeric.next();
-        if numeric.next().is_some() { return Err("multiple symbolic numeric Check sources not implemented".into()); }
+        }).collect();
         let mut cuts=std::collections::BTreeSet::from([0u32]);
-        let mut tested_cuts=std::collections::BTreeSet::new();
+        let mut tested_worlds=std::collections::BTreeSet::new();
         let mut choices=vec![false;symbolic_inputs.len()];
         let mut results=BTreeMap::<(u32,u32),(TypedObligation,bool,Option<Self::Evidence>)>::new();
-        while let Some(sample)=cuts.difference(&tested_cuts).next().copied() {
-        tested_cuts.insert(sample);
+        loop {
+        // A half-open region needs at most one representative per input:
+        // every order/equality pattern among the inputs embeds into those
+        // representatives. Literal cuts are shared so their truth is exact.
+        let mut representatives=Vec::new();
+        let mut boundaries=cuts.iter().copied().peekable();
+        while let Some(lower)=boundaries.next() {
+            let upper=boundaries.peek().map_or(u64::from(u32::MAX)+1,|x|u64::from(*x));
+            representatives.extend((u64::from(lower)..upper).take(numeric_names.len().max(1)).map(|x|x as u32));
+        }
+        let before=cuts.len();
+        let mut indexes=vec![0;numeric_names.len()];
+        loop {
+        let samples:Vec<_>=indexes.iter().map(|&i| representatives[i]).collect();
+        if tested_worlds.insert(samples.clone()) {
+        let world:BTreeMap<_,_>=numeric_names.iter().copied().zip(samples).collect();
         choices.fill(false);
         loop {
         let values:BTreeMap<_,_>=symbolic_inputs.iter().copied().zip(choices.iter().copied()).collect();
         let mut locals=BTreeMap::new();
-        let mut numeric_live=false;
+        let mut numeric_live=BTreeMap::new();
         for item in &checked.project().modules[0].items {
             if matches!(item,ScalarItem::Function(_)|ScalarItem::Extern(_)) {continue;}
             if let ScalarItem::Binding(binding) = item {
-                if numeric_name==Some(binding.name.as_str()) && binding.declared_type==ScalarType::U32 {
-                    if numeric_live || binding.is_allocation || binding.receivers.len()!=1 || locals.contains_key(binding.name.as_str()) {
+                if let Some(&sample)=world.get(binding.name.as_str()).filter(|_|binding.declared_type==ScalarType::U32) {
+                    if numeric_live.contains_key(binding.name.as_str()) || binding.is_allocation || binding.receivers.len()!=1 || locals.contains_key(binding.name.as_str()) {
                         return Err("invalid symbolic numeric binding".into());
                     }
-                    numeric_live=true;
+                    numeric_live.insert(binding.name.as_str(),sample);
                     continue;
                 }
                 if binding.is_allocation || binding.receivers.len() != 1
                     || !matches!(binding.declared_type, ScalarType::Bool)
-                    || binding.name == "core" || numeric_name==Some(binding.name.as_str()) || locals.contains_key(binding.name.as_str())
+                    || binding.name == "core" || world.contains_key(binding.name.as_str()) || locals.contains_key(binding.name.as_str())
                 {
                     return Err("unsupported or duplicate Check binding".into());
                 }
                 let value = if let Some(value)=values.get(binding.name.as_str()) {*value}
-                    else {closed_bool(&binding.value, &locals,&evaluate_call, numeric_name.filter(|_|numeric_live).map(|name|(name,sample)), &mut cuts)?};
+                    else {closed_bool(&binding.value, &locals,&evaluate_call, &numeric_live, &mut cuts)?};
                 locals.insert(binding.name.as_str(), value);
                 continue;
             }
@@ -134,7 +146,7 @@ impl NativeMainFlowChecker for StraightLineCheck {
             if receiver.as_deref()!=Some("core") || !type_arguments.is_empty() { return Err("Check call lowering not implemented".into()) }
             let kind = check_builtin(receiver.as_deref(), name).ok_or("Check builtin not implemented")?;
             let [condition, Expr::StructLiteral {fields,..}] = arguments.as_slice() else { return Err("require expects a predicate and effect record; nonliteral lowering not implemented".into()) };
-            let predicate=closed_bool(condition, &locals,&evaluate_call, numeric_name.filter(|_|numeric_live).map(|name|(name,sample)), &mut cuts)?;
+            let predicate=closed_bool(condition, &locals,&evaluate_call, &numeric_live, &mut cuts)?;
             let (mut stdout,mut stderr,mut code,mut files)=(None,None,None,None);
             for field in fields {
                 match (field.name.as_ref(), &field.value) {
@@ -149,7 +161,7 @@ impl NativeMainFlowChecker for StraightLineCheck {
             let obligation=TypedObligation { kind,predicate, origin:loc(*span), output:DeferredCheckEffects {stdout,stderr,code:code.into(),files,stdout_span:Some(out),stderr_span:Some(err),code_span:Some(status),files_span:Some(file)} };
             let row=results.entry((span.start,span.end)).or_insert((obligation,false,None));
             if !predicate && row.2.is_none() { row.2=Some(values.iter().map(|(name,value)| ((*name).to_owned(),u64::from(*value)))
-                .chain(numeric_name.filter(|_|numeric_live).map(|name|(name.to_owned(),u64::from(sample)))).collect()); }
+                .chain(numeric_live.iter().map(|(&name,&sample)|(name.to_owned(),u64::from(sample)))).collect()); }
             row.0.predicate &= predicate;
             row.1 |= predicate;
             if matches!(kind,ObligationKind::Narrow) && !predicate {break;}
@@ -159,6 +171,12 @@ impl NativeMainFlowChecker for StraightLineCheck {
         choices[..next].fill(false);
         choices[next]=true;
         }
+        }
+        let Some(next)=indexes.iter().position(|&i| i+1<representatives.len()) else {break};
+        indexes[..next].fill(0);
+        indexes[next]+=1;
+        }
+        if cuts.len()==before {break;}
         }
         let entries=results.into_values().flat_map(|(obligation,any_true,witness)| {
             let report=match obligation.kind {ObligationKind::Require=>!obligation.predicate,
@@ -182,7 +200,7 @@ type FunctionKey = (u32,u32);
 struct CallBody<'a> { key:FunctionKey, parameters:&'a [String], body:&'a Expr }
 
 fn closed_bool<'a>(expression:&'a Expr, locals:&BTreeMap<&'a str,bool>,
-    resolve_call:&impl Fn(&'a Expr, Option<FunctionKey>,usize)->Result<CallBody<'a>,Fault>, numeric:Option<(&str,u32)>, cuts:&mut std::collections::BTreeSet<u32>) -> Result<bool,Fault> {
+    resolve_call:&impl Fn(&'a Expr, Option<FunctionKey>,usize)->Result<CallBody<'a>,Fault>, numeric:&BTreeMap<&str,u32>, cuts:&mut std::collections::BTreeSet<u32>) -> Result<bool,Fault> {
     use crate::scalar::{BinaryOperator as B,UnaryOperator as U};
     enum Step<'a> { Visit(&'a Expr), Not, Binary(&'a B), Call(&'a Expr,usize), Return(usize), Choose(&'a Expr,&'a Expr) }
     let mut agenda=vec![Step::Visit(expression)];
@@ -235,17 +253,20 @@ fn closed_bool<'a>(expression:&'a Expr, locals:&BTreeMap<&'a str,bool>,
                 // Source-only scalar binding. A function parameter with the same spelling
                 // is a different value and never reads this partition.
                 let relation = if frames.len()==1 {
-                    numeric.and_then(|(name,sample)| match (left.as_ref(),right.as_ref()) {
-                        (Expr::Name{name:actual,..}, Expr::Integer{value,..}) if actual==name => Some((sample,value,false)),
-                        (Expr::Integer{value,..},Expr::Name{name:actual,..}) if actual==name => Some((sample,value,true)),
+                    match (left.as_ref(),right.as_ref()) {
+                        (Expr::Name{name:l,..},Expr::Name{name:r,..}) =>
+                            numeric.get(l.as_str()).zip(numeric.get(r.as_str())).map(|(&l,&r)|(l,r)),
+                        (Expr::Name{name,..}, Expr::Integer{value,..}) | (Expr::Integer{value,..},Expr::Name{name,..}) =>
+                            if let Some(&sample)=numeric.get(name.as_str()) {
+                                let threshold=u32::try_from(value).map_err(|_|"Check u32 threshold outside its type")?;
+                                cuts.insert(threshold);
+                                if let Some(after)=threshold.checked_add(1) {cuts.insert(after);}
+                                Some(if matches!(left.as_ref(),Expr::Integer{..}) {(threshold,sample)} else {(sample,threshold)})
+                            } else {None},
                         _=>None,
-                    })
+                    }
                 } else {None};
-                if let Some((sample,value,reversed))=relation {
-                    let threshold=u32::try_from(value).map_err(|_|"Check u32 threshold outside its type")?;
-                    cuts.insert(threshold);
-                    if let Some(after)=threshold.checked_add(1) {cuts.insert(after);}
-                    let (l,r)=if reversed {(threshold,sample)} else {(sample,threshold)};
+                if let Some((l,r))=relation {
                     values.push(match operator {
                         B::Equal=>l==r,B::NotEqual=>l!=r,B::Less=>l<r,B::LessEqual=>l<=r,
                         B::Greater=>l>r,B::GreaterEqual=>l>=r,

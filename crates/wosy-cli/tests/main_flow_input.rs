@@ -1749,3 +1749,20 @@ fn standalone_check_partitions_symbolic_u32_by_authored_thresholds() {
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn standalone_check_preserves_two_symbolic_u32_orderings_inside_one_partition() {
+    let project=project();
+    let source=INPUT.replace("%%start\n","%%start\nbridge = extern wasm \"probe\" { u32() sample; };\nu32 first = bridge.sample();\nu32 second = bridge.sample();\n")
+        .replace("core.require(false,", "core.require(first < second || first >= second,");
+    for profile in ["dev","wasm"] {
+        for (text,status) in [(source.clone(),0),(source.replace("first >= second","first == second"),19)] {
+            fs::write(project.0.join("main.w"),text).unwrap();
+            let output=std::process::Command::new(env!("CARGO_BIN_EXE_wosy")).current_dir(&project.0)
+                .args(["check","--main-flow-only","--all-errors","--profile",profile]).output().unwrap();
+            assert_eq!(output.status.code(),Some(status),"{}",String::from_utf8_lossy(&output.stderr));
+            assert_eq!(output.stdout,if status==19 {b"first".as_slice()} else {b""});
+        }
+    }
+}
