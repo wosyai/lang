@@ -1536,3 +1536,17 @@ fn standalone_check_emits_only_authored_failure_effects_without_building() {
         assert!(!project.0.join(".wosy/artifacts").exists());
     }
 }
+
+#[cfg(target_os="linux")]
+#[test]
+fn standalone_check_writes_only_the_authored_failed_obligations_text_file() {
+    let project=project();
+    let text=INPUT.replacen(".files = []",r#".files = [{ .path = "skip.txt"; .text = "no"; }]"#,1)
+        .replace(".files = []",r#".files = [{ .path = "check.txt"; .text = "café"; }]"#);
+    fs::write(project.0.join("main.w"),text).unwrap();
+    let result=std::process::Command::new(env!("CARGO_BIN_EXE_wosy")).current_dir(&project.0)
+        .args(["check","--main-flow-only","--all-errors"]).output().unwrap();
+    assert_eq!(result.status.code(),Some(19),"{}",String::from_utf8_lossy(&result.stderr));
+    assert_eq!(fs::read(project.0.join("check.txt")).unwrap(),"café".as_bytes());
+    assert!(!project.0.join("skip.txt").exists());
+}

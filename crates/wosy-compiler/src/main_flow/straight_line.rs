@@ -35,15 +35,33 @@ impl NativeMainFlowChecker for StraightLineCheck {
                     ("stdout",Expr::Utf8{value,span}) if stdout.is_none() => stdout=Some((value.clone(),loc(*span))),
                     ("stderr",Expr::Utf8{value,span}) if stderr.is_none() => stderr=Some((value.clone(),loc(*span))),
                     ("code",Expr::Integer{value,span}) if code.is_none() => code=Some((value.clone(),loc(*span))),
-                    ("files",Expr::ArrayLiteral{elements,span}) if elements.is_empty() && files.is_none() => files=Some(loc(*span)),
+                    ("files",Expr::ArrayLiteral{elements,span}) if files.is_none() => files=Some((text_files(elements,&loc)?,loc(*span))),
                     _ => return Err(format!("unhandled, duplicate or mistyped Check effect {}",field.name).into()),
                 }
             }
-            let ((stdout,out),(stderr,err),(code,status),file)=(stdout.ok_or("missing stdout")?,stderr.ok_or("missing stderr")?,code.ok_or("missing code")?,files.ok_or("missing files")?);
-            if !value { entries.push(NativeCheckEntry::Effects { origin:loc(*span), deferred:DeferredCheckEffects {stdout,stderr,code,files:vec![],stdout_span:Some(out),stderr_span:Some(err),code_span:Some(status),files_span:Some(file)} }); }
+            let ((stdout,out),(stderr,err),(code,status),(files,file))=(stdout.ok_or("missing stdout")?,stderr.ok_or("missing stderr")?,code.ok_or("missing code")?,files.ok_or("missing files")?);
+            if !value { entries.push(NativeCheckEntry::Effects { origin:loc(*span), deferred:DeferredCheckEffects {stdout,stderr,code,files,stdout_span:Some(out),stderr_span:Some(err),code_span:Some(status),files_span:Some(file)} }); }
         }
         Ok(NativeCheckProgress::Complete(NativeCheckReport::from_ordered(entries)))
     }
+}
+
+fn text_files(elements:&[Expr],loc:&impl Fn(wosy_syntax::ByteSpan)->SourceSpan)->Result<Vec<DeferredCheckFile>,Fault>{
+    elements.iter().map(|element| {
+        let Expr::StructLiteral {fields,..}=element else {return Err("Check file requires an output record".into())};
+        let (mut path,mut text)=(None,None);
+        for field in fields {
+            match (field.name.as_ref(),&field.value) {
+                ("path",Expr::Utf8{value,span}) if path.is_none()=>path=Some((String::from_utf8(value.clone())?,loc(*span))),
+                ("text",Expr::Utf8{value,span}) if text.is_none()=>text=Some((value.clone(),loc(*span))),
+                ("state",_)=>return Err("structured Check state lowering not implemented".into()),
+                _=>return Err("duplicate, mistyped, or unknown Check file field".into()),
+            }
+        }
+        let (path,path_span)=path.ok_or("missing file path")?;
+        let (bytes,bytes_span)=text.ok_or("missing file text")?;
+        Ok(DeferredCheckFile {path,bytes,path_span:Some(path_span),bytes_span:Some(bytes_span)})
+    }).collect()
 }
 
 #[cfg(test)]
