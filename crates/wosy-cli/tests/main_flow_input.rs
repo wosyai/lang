@@ -1728,8 +1728,10 @@ fn partial_batch_is_not_visible_while_collecting_or_after_epoch_abort() {
     }
     enum Mode {
         Pause(std::sync::Mutex<std::sync::mpsc::Receiver<()>>, Arc<tokio::sync::Notify>),
+        PauseRead(std::sync::Mutex<std::sync::mpsc::Receiver<()>>, Arc<tokio::sync::Notify>),
         InvalidBatch,
         Write,
+        Replace,
         Read,
     }
     impl EmbeddedMainFlowChecker for BatchFixture {
@@ -1742,11 +1744,20 @@ fn partial_batch_is_not_visible_while_collecting_or_after_epoch_abort() {
             vec![(1, NodeId([14; 32]))]
         }
         fn decode_partial(&self, _: &MainFlowSourceInput, bytes: &[u8]) -> Result<Option<Report>, CheckError> {
-            assert_eq!(bytes, b"coarse");
+            assert!(bytes == b"coarse" || bytes == b"replacement coarse");
+            if let Mode::PauseRead(release, entered) = &self.mode {
+                assert_eq!(bytes, b"coarse");
+                entered.notify_one();
+                release.lock().unwrap().recv_timeout(Duration::from_secs(5))?;
+            }
             Ok(Some((true, Vec::new())))
         }
         fn encode_partial(&self, _: &Report) -> Result<Option<Vec<u8>>, CheckError> {
-            Ok((!matches!(self.mode, Mode::Read)).then(|| b"coarse".to_vec()))
+            Ok(match self.mode {
+                Mode::Read | Mode::PauseRead(..) => None,
+                Mode::Replace => Some(b"replacement coarse".to_vec()),
+                _ => Some(b"coarse".to_vec()),
+            })
         }
         fn encode_module_partials(&self, _: &Report) -> Result<Vec<(usize, Vec<u8>)>, CheckError> {
             match &self.mode {
@@ -1757,7 +1768,8 @@ fn partial_batch_is_not_visible_while_collecting_or_after_epoch_abort() {
                 }
                 Mode::InvalidBatch => Ok(vec![(0, b"module".to_vec()), (0, b"duplicate".to_vec())]),
                 Mode::Write => Ok(vec![(0, b"module".to_vec())]),
-                Mode::Read => Ok(Vec::new()),
+                Mode::Replace => Ok(vec![(0, b"replacement module".to_vec())]),
+                Mode::Read | Mode::PauseRead(..) => Ok(Vec::new()),
             }
         }
         fn evaluate(&self, _: &MainFlowSourceInput, _: Option<&Report>) -> Result<MainFlowEvaluation<Report>, CheckError> {
@@ -1826,10 +1838,28 @@ fn partial_batch_is_not_visible_while_collecting_or_after_epoch_abort() {
         cold(check(coordinator(&store, &policy, Mode::Read), source.clone()).await.unwrap());
         cold(check(coordinator(&store, &policy, Mode::Write), source.clone()).await.unwrap());
         let MainFlowCheck::Evaluated(hit) =
-            check(coordinator(&store, &policy, Mode::Read), source).await.unwrap()
+            check(coordinator(&store, &policy, Mode::Read), source.clone()).await.unwrap()
             else { panic!("committed batch should resume"); };
         assert_eq!(hit.origin(), MainFlowCheckOrigin::Resumed);
         assert_eq!(hit.report(), &(true, vec![Some(b"module".to_vec())]));
+
+        // The reader decodes the old coarse bytes while a different,
+        // live coordinator commits new coarse and module bytes. Reading
+        // scopes in separate transactions would return a mixed batch.
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let (release, receive) = std::sync::mpsc::channel();
+        let reader = coordinator(&store, &policy, Mode::PauseRead(std::sync::Mutex::new(receive), Arc::clone(&entered)));
+        let reading = prepared(Arc::clone(&reader), source.clone(), "dev").await;
+        let parked = tokio::spawn(async move { reader.check(reading, deadline().into()).await });
+        tokio::time::timeout(Duration::from_secs(5), entered.notified()).await.unwrap();
+        check(coordinator(&store, &policy, Mode::Replace), source.clone()).await.unwrap();
+        release.send(()).unwrap();
+        let MainFlowCheck::Evaluated(old) = parked.await.unwrap().unwrap()
+            else { panic!("parked reader must finish"); };
+        assert_eq!(old.report(), &(true, vec![Some(b"module".to_vec())]));
+        let MainFlowCheck::Evaluated(new) = check(coordinator(&store, &policy, Mode::Read), source).await.unwrap()
+            else { panic!("fresh reader must see replacement batch"); };
+        assert_eq!(new.report(), &(true, vec![Some(b"replacement module".to_vec())]));
         Arc::into_inner(store).unwrap().close().await.unwrap();
     });
 }
