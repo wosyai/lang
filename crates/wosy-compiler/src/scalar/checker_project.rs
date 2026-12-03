@@ -33462,6 +33462,31 @@ core.require(false, {leaf_output});
 
     #[cfg(feature = "internal-checker")]
     #[test]
+    fn linked_fixed_contract_preserves_the_passing_projection_without_any_memory_access() {
+        use super::super::symbolic_integer::IntegerSet;
+        for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            let (helper, types, _) = super::super::static_calls::load_linked_access_component(
+                wosy_stdlib_source::CheckedAccessComponent::linked(), layout, true,
+            ).unwrap();
+            let (_, calls) = prepare_project_occurrences((helper, types), &[]).unwrap();
+            let function = calls.function_body(0, 1, None).unwrap();
+            for (upper, expected_failures) in [(1u8, 0), (2, 1)] {
+                let domain = Rc::new(IntegerSet::closed_interval(0.into(), upper.into()).unwrap());
+                let mut cursor = ExactCallCursor::linked_fixed_index(function, domain, &2.into()).unwrap();
+                let mut failures = Vec::new();
+                let result = cursor.advance::<true>(function, None, false, false, false, false,
+                    &mut |failure| failures.push(failure));
+                let Some(ExactCallProgress::Done {
+                    active: true, result: ActualCallResult::ProjectedUnit(survivors),
+                }) = result else { panic!("expected the original helper's passing domain"); };
+                assert_eq!(*survivors, IntegerSet::closed_interval(0.into(), 1.into()).unwrap());
+                assert_eq!(failures.len(), expected_failures);
+            }
+        }
+    }
+
+    #[cfg(feature = "internal-checker")]
+    #[test]
     fn linked_fixed_read_activates_exactly_once_and_only_on_a_reached_guarded_path() {
         let template = r#"%%start
             unit(u64) inspect = fn(index) {
