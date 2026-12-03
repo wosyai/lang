@@ -338,6 +338,67 @@ pub(super) fn prepare_project_occurrences(
     Ok((project, calls))
 }
 
+/// Attach the single toolchain-authenticated source before sealing a
+/// project's occurrence graph. No user expressions or proof results are
+/// supplied by the leaf and neither access predicate is duplicated here.
+fn attach_linked_access_component(
+    mut validation: ScalarProjectValidation,
+    mut occurrence_typing: Vec<PreparationOccurrenceTyping>,
+    input: wosy_stdlib_source::CheckedAccessComponent,
+    target_layout: ScalarTargetLayout,
+) -> Result<((ScalarProjectValidation, Vec<PreparationOccurrenceTyping>), Option<CheckedAccessDeclarations>), ScalarProjectPreparationRejection> {
+    if !validation.diagnostics.is_empty()
+        || !occurrence_typing.iter().any(PreparationOccurrenceTyping::needs_checked_access)
+    {
+        return Ok(((validation, occurrence_typing), None));
+    }
+    let source = SourceIdentity::new(
+        input.project().to_owned(), input.package().to_owned(),
+        input.path().to_owned(), input.revision().to_owned(),
+    );
+    if validation.project.modules.iter().any(|module| module.source == source) {
+        return Err(access_component_rejection(validation));
+    }
+    let (fresh, diagnostics) = crate::parse_source_with_snapshot(source.clone(), input.text().to_owned(), &[]);
+    if !diagnostics.is_empty() {
+        validation.diagnostics = diagnostics;
+        return Err(ScalarProjectPreparationRejection::extraction_or_typing(validation));
+    }
+    let declarations = derive_scalar_declarations_from_cst(fresh.result().canonical_cst());
+    if !declarations.diagnostics.is_empty() {
+        validation.diagnostics = declarations.diagnostics;
+        return Err(ScalarProjectPreparationRejection::extraction_or_typing(validation));
+    }
+    let mut module = ScalarModule::new(source.clone(), declarations.items, Vec::new());
+    module.structs = declarations.structs;
+    module.enums = declarations.enums;
+    module.target_layout = target_layout;
+    module.layouts = ScalarTargetLayouts::new(target_layout);
+    let (helper, typed) = typecheck_scalar_project_with_occurrences(
+        ScalarProject::new(vec![module], vec![source.clone()]),
+    );
+    if !helper.diagnostics.is_empty() {
+        return Err(ScalarProjectPreparationRejection::extraction_or_typing(helper));
+    }
+    let Some(checked_access) = helper.project.modules.first().and_then(CheckedAccessDeclarations::seal) else {
+        return Err(access_component_rejection(validation));
+    };
+    validation.project.modules.extend(helper.project.modules);
+    validation.project.initialization_order.push(source);
+    occurrence_typing.extend(typed);
+    Ok(((validation, occurrence_typing), Some(checked_access)))
+}
+
+fn access_component_rejection(mut validation: ScalarProjectValidation) -> ScalarProjectPreparationRejection {
+    validation.diagnostics.push(crate::Diagnostic {
+        code: "B0003".to_owned(),
+        severity: crate::DiagnosticSeverity::Error,
+        message: "invalid release checked-access component".to_owned(),
+        labels: Vec::new(), notes: Vec::new(),
+    });
+    ScalarProjectPreparationRejection::extraction_or_typing(validation)
+}
+
 impl PreparedScalarProject {
     #[cfg(test)]
     pub(super) fn function_calls(
@@ -359,67 +420,21 @@ impl PreparedScalarProject {
     }
 
     pub(super) fn from_canonical_typing_with_release(
-        (mut validation, mut occurrence_typing): (ScalarProjectValidation, Vec<PreparationOccurrenceTyping>),
+        typed: (ScalarProjectValidation, Vec<PreparationOccurrenceTyping>),
         release: Option<(wosy_stdlib_source::CheckedAccessComponent, ScalarTargetLayout)>,
     ) -> Result<Self, ScalarProjectPreparationRejection> {
         let require_release_checked_access = release.is_some();
-        let mut checked_access = None;
-        if let Some((input, target_layout)) = release.filter(|_| validation.diagnostics.is_empty()
-            && occurrence_typing.iter().any(PreparationOccurrenceTyping::needs_checked_access))
-        {
-            let source = SourceIdentity::new(
-                input.project().to_owned(), input.package().to_owned(),
-                input.path().to_owned(), input.revision().to_owned(),
-            );
-            if validation.project.modules.iter().any(|module| module.source == source) {
-                return Err(Self::access_rejection(validation));
-            }
-            let (fresh, diagnostics) = crate::parse_source_with_snapshot(source.clone(), input.text().to_owned(), &[]);
-            if !diagnostics.is_empty() {
-                validation.diagnostics = diagnostics;
-                return Err(ScalarProjectPreparationRejection::extraction_or_typing(validation));
-            }
-            let declarations = derive_scalar_declarations_from_cst(fresh.result().canonical_cst());
-            if !declarations.diagnostics.is_empty() {
-                validation.diagnostics = declarations.diagnostics;
-                return Err(ScalarProjectPreparationRejection::extraction_or_typing(validation));
-            }
-            let mut module = ScalarModule::new(source.clone(), declarations.items, Vec::new());
-            module.structs = declarations.structs;
-            module.enums = declarations.enums;
-            module.target_layout = target_layout;
-            module.layouts = ScalarTargetLayouts::new(target_layout);
-            // Type only the independent helper leaf. User types and
-            // ownership are not recomputed or supplied by another route.
-            let (helper, typed) = typecheck_scalar_project_with_occurrences(
-                ScalarProject::new(vec![module], vec![source.clone()]),
-            );
-            if !helper.diagnostics.is_empty() {
-                return Err(ScalarProjectPreparationRejection::extraction_or_typing(helper));
-            }
-            checked_access = helper.project.modules.first().and_then(CheckedAccessDeclarations::seal);
-            if checked_access.is_none() {
-                return Err(Self::access_rejection(validation));
-            }
-            validation.project.modules.extend(helper.project.modules);
-            validation.project.initialization_order.push(source);
-            occurrence_typing.extend(typed);
-        }
+        let (typed, checked_access) = match release {
+            Some((input, target_layout)) => attach_linked_access_component(
+                typed.0, typed.1, input, target_layout,
+            )?,
+            None => (typed, None),
+        };
         let (project, calls) = prepare_project_occurrences(
-            (validation, occurrence_typing),
+            typed,
             #[cfg(any(test, feature = "internal-checker"))] &[],
         )?;
         Ok(Self { project, calls, checked_access, require_release_checked_access })
-    }
-
-    fn access_rejection(mut validation: ScalarProjectValidation) -> ScalarProjectPreparationRejection {
-        validation.diagnostics.push(crate::Diagnostic {
-            code: "B0003".to_owned(),
-            severity: crate::DiagnosticSeverity::Error,
-            message: "invalid release checked-access component".to_owned(),
-            labels: Vec::new(), notes: Vec::new(),
-        });
-        ScalarProjectPreparationRejection::extraction_or_typing(validation)
     }
 
     pub(crate) fn requires_release_checked_access(&self) -> bool {
