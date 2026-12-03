@@ -988,12 +988,16 @@ i64 extended = core.int_extend<i64>(echo(55));
 }
 
 #[test]
-fn prepared_initializer_preserves_unsupported_indirect_call_diagnostics() {
+fn prepared_initializer_rejects_a_callable_alias_that_lost_its_prepared_value() {
     let text = "%%start\ni32() direct = fn { 11 };\ni32() indirect = direct;\ni32 result = indirect();\n%%end";
     for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         let prepared = prepare_initializer_test(text, layout);
         let build = analyze_scalar_build(&prepared);
         assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        let region = prepared.initialization_region(0).unwrap();
+        for accepted in emit_initializer_test_input(&build, prepared.project(), region) {
+            assert!(accepted.is_ok(), "{layout:?}: {accepted:?}");
+        }
         let mut project = prepared.project().clone();
         let module = &mut project.modules[0];
         let ScalarItem::Binding(binding) = &mut module.items[1] else {
@@ -1005,20 +1009,13 @@ fn prepared_initializer_preserves_unsupported_indirect_call_diagnostics() {
             value: 0.into(),
             span: binding.span,
         };
-        let [single, project] = emit_initializer_test_input(
-            &build,
-            &project,
-            prepared.initialization_region(0).unwrap(),
-        );
-        assert_eq!(single.err().unwrap(), "unknown LLVM callable indirect",);
-        let source = &prepared.project().modules[0].source;
-        assert_eq!(
-            project.err().unwrap(),
-            format!(
-                "unknown LLVM callable {}",
-                project_function_name(source, "indirect")
-            ),
-        );
+        for rejected in emit_initializer_test_input(&build, &project, region) {
+            assert_eq!(
+                rejected.unwrap_err(),
+                "module scalar alias lost its prepared function value",
+                "{layout:?}",
+            );
+        }
     }
 }
 
