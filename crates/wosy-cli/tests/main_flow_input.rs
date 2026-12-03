@@ -1789,7 +1789,7 @@ fn partial_batch_is_not_visible_while_collecting_or_after_epoch_abort() {
                 else { panic!("batch fixture source was refused"); };
             input
         };
-        let check = |owner: Arc<MainFlowCheckCoordinator<BatchFixture>>, source| async {
+        let check = |owner: Arc<MainFlowCheckCoordinator<BatchFixture>>, source| async move {
             let input = prepared(Arc::clone(&owner), source, "dev").await;
             owner.check(input, deadline().into()).await
         };
