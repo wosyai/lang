@@ -6,7 +6,7 @@ use super::{
     storage_worker::QueryWorker,
     BaseCstAdmissionLimits, PublishReport, Result, SourceStorageWorker, SourceStore, SNAPSHOT_ROOTS,
 };
-use std::sync::Arc;
+use std::{future::{poll_fn, Future}, sync::Arc, task::Poll};
 use surrealkv::{Durability, Mode, Transaction};
 use wosy_protocol::{source_preparation_parts, BuildSourceSelection, Delta, Kind, Node, NodeId, SourceConfig,
     SourcePreparationParts};
@@ -59,7 +59,20 @@ pub(super) async fn reconcile_on_worker(
             Plan::ReplayRequired => return Ok(SourceReconciliation::ReplayRequired { root }),
             Plan::Write { transaction, report, validated_files, grammar } => (transaction, report, validated_files, grammar),
         };
-        match transaction.commit().await {
+        // If the trusted observer vanished or this absolute opening cut
+        // expired, never start publishing a staged replay. Once the commit
+        // begins, drain the atomic source transaction normally; later
+        // lease admission still requires a live authorized connection.
+        let mut commit = std::pin::pin!(transaction.commit());
+        let mut started = false;
+        let commit = poll_fn(|cx| {
+            if !started {
+                if let Err(error) = worker.check_active() { return Poll::Ready(Err(error)); }
+                started = true;
+            }
+            commit.as_mut().poll(cx).map(Ok)
+        }).await?;
+        match commit {
             Ok(()) => {
                 worker.store.grammar_receipts.accept(grammar);
                 return Ok(SourceReconciliation::Restored { root, report, validated_files, conflicts });

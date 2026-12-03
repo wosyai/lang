@@ -302,7 +302,9 @@ impl SourceStorageWorker {
     ) -> Result<BuildSourceOpening<'_>> {
         let slot = self.try_slot()?;
         let root = selected.root;
-        let outcome = self.spawn_reserved_query(slot, None, move |worker| async move {
+        let cutoff = start_deadline.into_iter().chain(hard_deadline).min();
+        let (_observer, cancellation) = QueryCancellation::observe_before(cutoff);
+        let outcome = self.spawn_reserved_query(slot, Some(cancellation), move |worker| async move {
             let selected = Arc::new(selected);
             let initial = Arc::clone(&selected);
             if let Some(lease) = worker.phase(None, move |store| {
