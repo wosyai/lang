@@ -6289,6 +6289,7 @@ pub(super) enum CheckerOrdinaryScalarLocalKind {
     Conditional,
     EnumMatch { transfer: super::runtime_enum_match::MatchTransfer<ReferenceBindingId>, qualified_prefix: bool },
     BoolLiteral(bool),
+    BoolComparison(CheckerOrdinaryIntegerComparison),
     BoolCall(OccurrenceOrdinal),
     Arithmetic { operator: BinaryOperator, operands: [CheckerOrdinaryIntegerOperand; 2] },
 }
@@ -8161,21 +8162,8 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
     ) -> Option<CheckerOrdinaryIntegerComparison> {
         let WalkMode::Callable(callable) = &self.mode else { return None; };
         let (relation, operands, ty, contextual) = if let Some(condition) = condition {
-            // Normal branches already walked their children and transferred
-            // checked types/identities into the occurrence tables.
-            let ScalarExpression::Binary { operator, .. } = expression else { return None; };
-            let relation = super::symbolic_integer::IntegerRelation::from_operator(operator)?;
             let PlainNameFacts::Prepared(identities) = &self.plain_names else { return None; };
-            let lexical = |edge| {
-                let OccurrenceNode::Expression(operand) = self.structure.edges.get(&(OccurrenceParent::Expression(condition), edge))?
-                    else { return None; };
-                let PlainNameIdentity::Lexical(id) = identities.get(operand)? else { return None; };
-                Some((id, self.structure.checked_types.expressions.get(operand)?))
-            };
-            let (left, left_ty) = lexical(OccurrenceEdge::BinaryLeft)?;
-            let (right, right_ty) = lexical(OccurrenceEdge::BinaryRight)?;
-            if left_ty != right_ty || !is_integer_type(left_ty) { return None; }
-            (relation, [left.clone(), right.clone()], left_ty.clone(), false)
+            return self.prepared_lexical_comparison(expression, condition, identities);
         } else {
             // Canonical directive conditions are elided from the occurrence
             // tree; resolve their checked operands once in the current scope.
@@ -8196,6 +8184,33 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
         };
         Some(CheckerOrdinaryIntegerComparison { operands, ty, relation, contextual })
 
+    }
+
+    /// This projection is shared by branch conditions and by Boolean
+    /// locals computed from the same two typed lexical operands.
+    #[cfg(feature = "internal-checker")]
+    fn prepared_lexical_comparison(
+        &self, expression: &ScalarExpression, occurrence: OccurrenceOrdinal,
+        identities: &HashMap<OccurrenceOrdinal, PlainNameIdentity>,
+    ) -> Option<CheckerOrdinaryIntegerComparison> {
+        let ScalarExpression::Binary { operator, .. } = expression else { return None; };
+        let relation = super::symbolic_integer::IntegerRelation::from_operator(operator)?;
+        let lexical = |edge| {
+            let OccurrenceNode::Expression(operand) =
+                self.structure.edges.get(&(OccurrenceParent::Expression(occurrence), edge))?
+            else { return None; };
+            let PlainNameIdentity::Lexical(id) = identities.get(operand)? else { return None; };
+            Some((id, self.structure.checked_types.expressions.get(operand)?))
+        };
+        let (left, left_ty) = lexical(OccurrenceEdge::BinaryLeft)?;
+        let (right, right_ty) = lexical(OccurrenceEdge::BinaryRight)?;
+        if left_ty != right_ty || !is_integer_type(left_ty) { return None; }
+        Some(CheckerOrdinaryIntegerComparison {
+            operands: [left.clone(), right.clone()],
+            ty: left_ty.clone(),
+            relation,
+            contextual: false,
+        })
     }
 
     #[cfg(feature = "internal-checker")]
@@ -9304,6 +9319,9 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
         if *ty == ScalarType::Bool {
             if let ScalarExpression::Boolean { value, .. } = expression {
                 return Some(CheckerOrdinaryScalarLocalKind::BoolLiteral(*value));
+            }
+            if let Some(comparison) = self.prepared_lexical_comparison(expression, source, names) {
+                return Some(CheckerOrdinaryScalarLocalKind::BoolComparison(comparison));
             }
             return self.ordinary_bool_call(expression, source).map(CheckerOrdinaryScalarLocalKind::BoolCall);
         }

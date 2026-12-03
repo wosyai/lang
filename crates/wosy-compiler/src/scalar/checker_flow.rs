@@ -11495,8 +11495,12 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                         }
                     });
                 #[cfg(feature = "internal-checker")]
+                let ordinary_bool_comparison = roots.ordinary_comparison_work.is_some()
+                    && structure.checker_ordinary_scalar_locals.get(&(block, item.position)).is_some_and(|origin|
+                        matches!(&origin.kind, super::reference::CheckerOrdinaryScalarLocalKind::BoolComparison(_)));
+                #[cfg(feature = "internal-checker")]
                 if roots.allow_ordinary_integer_locals || exact_imported_match || history_match
-                    || history_snapshot_read || history_exact_integer {
+                    || history_snapshot_read || history_exact_integer || ordinary_bool_comparison {
                     if let Some(origin) = structure.checker_ordinary_scalar_locals.get(&(block, item.position)) {
                         let [receiver] = binding.receivers() else { return None; };
                         let BindingInitialization::Outputs(outputs) = &binding.initialization else { return None; };
@@ -11585,6 +11589,17 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                                 return Some(IntegerControl::PendingCall(ExactCallEffect::Scalar {
                                     call: *call, binding: Some(&origin.binding), ty: &receiver.ty,
                                 }));
+                            }
+                            super::reference::CheckerOrdinaryScalarLocalKind::BoolComparison(comparison) => {
+                                if receiver.ty != ScalarType::Bool { return None; }
+                                let axes = prepared_comparison_axes(roots, comparison)?;
+                                let work = roots.ordinary_comparison_work.as_mut()?;
+                                let [mut false_rows, mut true_rows] =
+                                    path.ordinary_comparison(axes, comparison.relation, [true, true], work)?;
+                                false_rows.append_local(IntegerSet::singleton(&BigInt::from(0u8)));
+                                true_rows.append_local(IntegerSet::singleton(&BigInt::from(1u8)));
+                                false_rows.0.extend(true_rows.0);
+                                path = false_rows;
                             }
                             super::reference::CheckerOrdinaryScalarLocalKind::BoolLiteral(value) => {
                                 if receiver.ty != ScalarType::Bool { return None; }
