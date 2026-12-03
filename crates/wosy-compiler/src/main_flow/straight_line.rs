@@ -1,5 +1,7 @@
 //! Source-owned lowering of unconditional, literal Check obligations.
 use super::*;
+use std::collections::BTreeMap;
+use crate::scalar::ScalarType;
 use crate::scalar::{derive_scalar_declarations_from_cst, ScalarBlockItem, ScalarExpression as Expr, ScalarItem};
 use wosy_syntax::{ByteSpan, SyntaxKind};
 
@@ -26,7 +28,8 @@ impl NativeMainFlowChecker for StraightLineCheck {
         let mut count = 0;
         for node in root.children() {
             match node.kind() {
-                SyntaxKind::Item if node.children().all(|item| item.kind()==SyntaxKind::TopLevelItem) => count += 1,
+                SyntaxKind::Item if node.children().all(|item| matches!(item.kind(),SyntaxKind::TopLevelItem|SyntaxKind::BindingDecl)) => count += 1,
+                SyntaxKind::BindingDecl => count += 1,
                 SyntaxKind::BoundaryStart | SyntaxKind::BoundaryEnd | SyntaxKind::TypedComment => (),
                 _ => return Err(format!("Check lowering not implemented for {:?}",node.kind()).into()),
             }
@@ -35,7 +38,19 @@ impl NativeMainFlowChecker for StraightLineCheck {
         if declarations.items().len()!=count { return Err("Check lowering did not cover every authored item".into()) }
         let loc = |range: ByteSpan| SourceSpan::new(cst.source.clone(),range);
         let mut program = Vec::new();
+        let mut locals = BTreeMap::new();
         for item in declarations.items() {
+            if let ScalarItem::Binding(binding) = item {
+                if binding.is_allocation || binding.receivers.len() != 1
+                    || !matches!(binding.declared_type, ScalarType::Bool)
+                    || binding.name == "core" || locals.contains_key(binding.name.as_str())
+                {
+                    return Err("unsupported or duplicate Check binding".into());
+                }
+                let value = closed_bool(&binding.value, &locals)?;
+                locals.insert(binding.name.as_str(), value);
+                continue;
+            }
             let ScalarItem::Executable(ScalarBlockItem::Expression(Expr::Call { receiver, name, arguments, type_arguments, span, .. })) = item else { return Err("expected a Check obligation".into()) };
             if receiver.as_deref()!=Some("core") || !type_arguments.is_empty() { return Err("Check call lowering not implemented".into()) }
             let kind=match name.as_str() {
@@ -43,7 +58,7 @@ impl NativeMainFlowChecker for StraightLineCheck {
                 _=>return Err("Check builtin not implemented".into()),
             };
             let [condition, Expr::StructLiteral {fields,..}] = arguments.as_slice() else { return Err("require expects a predicate and effect record; nonliteral lowering not implemented".into()) };
-            let predicate=closed_bool(condition)?;
+            let predicate=closed_bool(condition, &locals)?;
             let (mut stdout,mut stderr,mut code,mut files)=(None,None,None,None);
             for field in fields {
                 match (field.name.as_ref(), &field.value) {
@@ -70,13 +85,14 @@ impl NativeMainFlowChecker for StraightLineCheck {
 
 // Lower and evaluate pure closed boolean operators with an explicit stack.
 // Both operands must still type as bool even when one operand decides the value.
-fn closed_bool(expression:&Expr)->Result<bool,Fault> {
+fn closed_bool(expression:&Expr,locals:&BTreeMap<&str,bool>)->Result<bool,Fault> {
     use crate::scalar::{BinaryOperator as B,UnaryOperator as U};
     enum Step<'a> { Visit(&'a Expr), Not, Binary(&'a B) }
     let mut agenda=vec![Step::Visit(expression)];
     let mut values=Vec::new();
     while let Some(step)=agenda.pop() {
         match step {
+            Step::Visit(Expr::Name{name,..})=>values.push(*locals.get(name.as_str()).ok_or("unknown Check boolean binding")?),
             Step::Visit(Expr::Boolean{value,..})=>values.push(*value),
             Step::Visit(Expr::Unary{operator:U::LogicalNot,operand,..})=>{agenda.push(Step::Not);agenda.push(Step::Visit(operand));}
             Step::Visit(Expr::Binary{operator,left,right,..}) if matches!(operator,B::And|B::Or|B::Equal|B::NotEqual)=>{

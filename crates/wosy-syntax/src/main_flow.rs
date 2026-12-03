@@ -47,6 +47,12 @@ pub fn main_flow_semantic_shape(fresh: &FreshParseResult) -> Option<[u8; 32]> {
             (true, Kind::Unary) => 22,
             (true, Kind::Parenthesized) => 23,
             (false, Kind::Operator) => 24,
+            (true, Kind::BindingDecl) => 25,
+            (true, Kind::TypeSpec) => 26,
+            (false, Kind::TypeName) => 27,
+            (true, Kind::ReceiverList) => 28,
+            (true, Kind::Receiver) => 29,
+            (true, Kind::OutputList) => 30,
             _ => return None,
         };
         let range = occurrence.text_range();

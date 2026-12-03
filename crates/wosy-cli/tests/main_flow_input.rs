@@ -1576,3 +1576,18 @@ fn standalone_closed_bool_narrow_reports_once_and_removes_following_unreachable_
     assert_eq!(result.status.code(),Some(23),"{}",String::from_utf8_lossy(&result.stderr));
     assert_eq!(result.stdout,b"narrow");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn standalone_check_reads_typed_boolean_binding_and_rejects_invalid_initializer() {
+    let project = project();
+    let source = INPUT.replace("core.require(true", "bool decision = false;\ncore.require(decision")
+        .replace(".code = 0;", ".code = 27;");
+    for (text, code) in [(source.clone(), 27), (source.replace("= false;", "= 42;"), 1)] {
+        fs::write(project.0.join("main.w"), text).unwrap();
+        let result = std::process::Command::new(env!("CARGO_BIN_EXE_wosy"))
+            .current_dir(&project.0).args(["check", "--main-flow-only", "--all-errors"]).output().unwrap();
+        assert_eq!(result.status.code(), Some(code), "{}", String::from_utf8_lossy(&result.stderr));
+        if code == 1 { assert!(result.stdout.is_empty()); }
+    }
+}
