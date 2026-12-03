@@ -2079,3 +2079,50 @@ fn framed_prepare_delta_never_selects_a_workspace_or_acknowledges_a_forged_reply
         Arc::into_inner(store).unwrap().close().await.unwrap();
     });
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn diagnostic_job_requires_exact_current_lease_and_fresh_admission_after_owner_restart() {
+    let workspace = project();
+    let path = workspace.0.join("diagnostic-job-store");
+    let time = Duration::from_secs(10);
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        let mut cli = client(&workspace.0);
+        let store = Arc::new(SourceStore::open(&path, 8 << 20).unwrap());
+        select(&mut cli, &store).await;
+        let selected = cli.acknowledged_build_source("app").unwrap().unwrap();
+        let worker = storage(&store);
+        let owner = worker.open_build_diagnostics(selected.clone(), time).await.unwrap().unwrap();
+        let other = worker.open_build_diagnostics(selected.clone(), time).await.unwrap().unwrap();
+        assert!(owner.begin_diagnostic_job("wrong-profile".into()).await.unwrap().is_none());
+
+        let wrong_release = owner.begin_diagnostic_job("dev".into()).await.unwrap().unwrap();
+        assert_eq!(wrong_release.source_root(), selected.root);
+        assert_eq!(wrong_release.profile(), "dev");
+        let epoch = wrong_release.owner_epoch();
+        assert!(owner.begin_diagnostic_job("dev".into()).await.unwrap().is_none());
+        assert!(!other.release_diagnostic_job(wrong_release).await.unwrap());
+        assert!(owner.begin_diagnostic_job("dev".into()).await.unwrap().is_none());
+
+        let complete = other.begin_diagnostic_job("wasm".into()).await.unwrap().unwrap();
+        assert_eq!(complete.owner_epoch(), epoch);
+        assert!(other.release_diagnostic_job(complete).await.unwrap());
+        let abandoned = other.begin_diagnostic_job("wasm".into()).await.unwrap().unwrap();
+        owner.release();
+        other.release();
+        drop(worker);
+        Arc::into_inner(store).unwrap().close().await.unwrap();
+
+        let store = Arc::new(SourceStore::open(&path, 8 << 20).unwrap());
+        let worker = storage(&store);
+        let live = worker.open_build_diagnostics(selected.clone(), time).await.unwrap().unwrap();
+        assert!(!live.release_diagnostic_job(abandoned).await.unwrap());
+        let new = live.begin_diagnostic_job("dev".into()).await.unwrap().unwrap();
+        assert_eq!(new.source_root(), selected.root);
+        assert!(new.owner_epoch() > epoch, "a new owner does not inherit old lease ordinals");
+        assert!(live.release_diagnostic_job(new).await.unwrap());
+        live.release();
+        drop(worker);
+        Arc::into_inner(store).unwrap().close().await.unwrap();
+    });
+}
