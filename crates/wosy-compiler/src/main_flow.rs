@@ -128,3 +128,6 @@ pub trait NativeMainFlowChecker: Send + Sync + 'static {
         &self, source: &NativeMainFlowSource, previous: Option<&NativeCheckReport<Self::Evidence>>,
     ) -> Result<NativeCheckProgress<Self::Evidence>, Box<dyn std::error::Error + Send + Sync>>;
 }
+
+mod straight_line;
+pub use straight_line::StraightLineCheck;
