@@ -2284,3 +2284,54 @@ core.require(r.ready, { .stdout = "exact-right"; .stderr = ""; .code = 41; .file
     fs::write(project.0.join("right/code/same.w"),"%%start\nbool ready = true;\n%%end").unwrap();
     check(0,b"");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn default_check_analyzes_unimported_primary_functions_without_initializing_their_modules() {
+    let project = project();
+    let src = project.0.join("src");
+    let dep = project.0.join("local");
+    fs::create_dir_all(&src).unwrap();
+    fs::create_dir_all(dep.join("src")).unwrap();
+    fs::write(project.0.join("wosy.toml"), format!("{}\n[dependencies.local]\npath = \"local\"\n",
+        MANIFEST.replace("default_target = \"app\"", "default_target = \"app\"\nsource_root = \"src\"")
+            .replace("root = \"main.w\"", "root = \"src/main.w\""))).unwrap();
+    fs::write(dep.join("wosy.toml"),"[package]\nname = \"local\"\nsource_root = \"src\"\n").unwrap();
+    let dormant = |value, label, code| format!(r#"%%start
+bool(bool) dormant = fn(flag) {{
+    core.require({value}, {{ .stdout = "{label}"; .stderr = ""; .code = {code}; .files = []; }});
+    flag
+}};
+%%end"#);
+    let main = r#"%%start
+core.require(false, { .stdout = "main"; .stderr = ""; .code = 17; .files = []; });
+%%end"#;
+    fs::write(src.join("main.w"),main).unwrap();
+    fs::write(dep.join("src/unused.w"),dormant("flag","dependency",31)).unwrap();
+    let ignored_init=r#"core.require(false, { .stdout = "unexpected-init"; .stderr = ""; .code = 55; .files = []; });"#;
+    let file=src.join("dormant.w");
+    let check=|scope,code,stdout:&[u8]| {
+        for profile in ["dev","wasm"] {
+            let mut args=vec!["check","--profile",profile];
+            args.extend(scope);
+            let output=std::process::Command::new(env!("CARGO_BIN_EXE_wosy"))
+                .current_dir(&project.0).args(&args).output().unwrap();
+            assert_eq!(output.status.code(),Some(code),"{args:?}: {}",String::from_utf8_lossy(&output.stderr));
+            assert_eq!(output.stdout,stdout,"{args:?}");
+        }
+    };
+    check(None,17,b"main");
+    let primary=|value| dormant(value,"primary",29).replace("%%end",&format!("{ignored_init}\n%%end"));
+    fs::write(&file,primary("flag")).unwrap();
+    check(None,17,b"mainprimary");
+    check(Some("--main-flow-only"),17,b"main");
+    check(Some("--dependencies"),17,b"mainprimarydependency");
+    check(None,17,b"mainprimary");
+    fs::write(&file,primary("true")).unwrap();
+    check(None,17,b"main");
+    check(Some("--dependencies"),17,b"maindependency");
+    fs::write(src.join("main.w"),main.replace("require(false","require(true")).unwrap();
+    check(None,0,b"");
+    check(Some("--main-flow-only"),0,b"");
+    check(Some("--dependencies"),31,b"dependency");
+}
