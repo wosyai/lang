@@ -703,6 +703,32 @@ fn check_cap_process_preserves_the_existing_declared_dormant_fallback_proof() {
 }
 
 #[test]
+fn exact_integer_helper_uses_the_same_checker_with_or_without_reporting_cap() {
+    let component = include_str!("../../../stdlib/src/checked_access.w");
+    let helper = component.strip_suffix("%%end\n").expect("linked component fence");
+    let direct_call = format!("{helper}check_index_in_extent(1, 3);\n%%end");
+    // This negative is an ordinary arithmetic assertion, not a memory
+    // access or an execution of either helper's runtime panic branch.
+    let pure_refutation = r#"%%start
+        unit(u64,u64) compare = fn(left,right) {
+            bool less = left < right;
+            core.require(!less, {.stdout="";.stderr="pure relation was refuted";.code=67;.files=[];});
+        };
+        compare(1,3);
+    %%end"#;
+    for layout in ["native", "wasm-wasip1"] {
+        let valid = Fixture::new();
+        valid.package("", layout, "dev", "", &direct_call);
+        let refuted = Fixture::new();
+        refuted.package("", layout, "dev", "", pure_refutation);
+        for mode in [&["--main-flow-only"][..], &["--main-flow-only", "--all-errors"][..]] {
+            assert_terminal(&valid.run(mode), 0, b"", b"");
+            assert_terminal(&refuted.run(mode), 67, b"", b"pure relation was refuted");
+        }
+    }
+}
+
+#[test]
 fn check_cap_stops_after_an_authored_path_before_a_real_qualified_call() {
     let main=r#"%%start
         core.require(false,{.stdout="";.stderr="early ordinary path";.code=82;.files=[];});
