@@ -1853,7 +1853,14 @@ fn ordinary_cli_verdict_survives_process_exit_but_not_revision_profile_or_compil
     let image=*digest.finalize().as_bytes();
     let runtime=tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     let observe=|profile:&str,image:[u8;32]| runtime.block_on(async {
-        let custody=SourceStoreCustody::try_acquire(&project.0).unwrap().unwrap();
+        let lease_deadline=deadline();
+        let custody=loop {
+            if let Some(custody)=SourceStoreCustody::try_acquire(&project.0).unwrap(){break custody;}
+            assert!(Instant::now()<lease_deadline,"test project reservation did not close");
+            // A concurrent harness fork can briefly hold the inherited
+            // close-on-exec descriptor, unlike ordinary sequential commands.
+            tokio::task::yield_now().await;
+        };
         let store=Arc::new(custody.open_store().unwrap());
         let worker=storage(&store);
         let coordinator=worker.attach_native_main_flow(wosy_compiler::StraightLineCheck::new(image));
