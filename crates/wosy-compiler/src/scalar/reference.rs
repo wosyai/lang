@@ -4980,12 +4980,10 @@ impl<'a> ReferenceFlowBuilder<'a> {
             // The holder points to an aggregate; the selected field, not
             // the pointee structure, determines whether this read carries a loan.
             if checked_pointee && !reads_checked_value
-                && matches!(proof_place.as_ref(), ScalarPlace::Field {
-                    base, field: ScalarFieldReference::Resolved(_), ..
-                } if matches!(base.as_ref(), ScalarPlace::Dereference { .. }))
+                && local_borrow::fixed_parent_projection(place)
                 && self.call_sites.structure.checked_types.places.get(&ordinal).is_some_and(aggregate::ordinary_value)
             {
-                author.prepare_scalar_field_read(CfgPointId(self.cfg.points.len()));
+                author.prepare_scalar_projected_read(CfgPointId(self.cfg.points.len()));
             }
         }
         let event = CfgPointKind::ReadPlace {

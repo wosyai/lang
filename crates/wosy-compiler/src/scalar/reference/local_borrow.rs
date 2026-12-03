@@ -109,7 +109,7 @@ pub(crate) struct Author {
     pending_scalar_read: Option<(CfgPointId, CfgPointId, usize)>,
     prepared_projected_write: Option<CfgPointId>,
     prepared_scalar_binary: Option<CfgPointId>,
-    prepared_scalar_field_read: Option<CfgPointId>,
+    prepared_scalar_projected_read: Option<CfgPointId>,
     holders: BTreeMap<ReferenceBindingId, Holder>,
     owners: HashMap<ReferenceBindingId, usize>,
     authored_roots: HashSet<ReferenceBindingId>,
@@ -136,7 +136,7 @@ fn direct_root_for_summary(place: &ReferencePlaceId) -> bool {
         || (place.projections.is_empty() && matches!(&place.place, ScalarPlace::Name { .. }))
 }
 
-fn fixed_parent_projection(place: &ScalarPlace) -> bool {
+pub(super) fn fixed_parent_projection(place: &ScalarPlace) -> bool {
     matches!(place,
         ScalarPlace::Field { base, field: ScalarFieldReference::Resolved(_), .. }
             if matches!(base.as_ref(), ScalarPlace::Dereference { pointer, .. }
@@ -172,7 +172,7 @@ impl Author {
         let scalar_read = self.pending_scalar_read.take();
         let projected_write = self.prepared_projected_write.take();
         let scalar_binary = self.prepared_scalar_binary.take();
-        let scalar_field_read = self.prepared_scalar_field_read.take();
+        let scalar_projected_read = self.prepared_scalar_projected_read.take();
         // A typed ordinary result carries no checked holder. The root lifetime
         // still ends at ScopeExit; a terminal Return may only follow that exit.
         if matches!(kind, CfgPointKind::Return) {
@@ -266,23 +266,26 @@ impl Author {
                                 if aggregate_parent_type(inner))
                             && self.holders.get(binding).is_some_and(|holder| holder.writes.len() == 1)),
             CfgPointKind::ReadPlace {
-                place: ScalarPlace::Field { base, field: ScalarFieldReference::Resolved(field), .. },
-                pointer_point: Some(pointer), candidates, reads_origin: false, ..
-            } if scalar_field_read == Some(id) => {
-                if !candidates.is_empty()
-                    || !matches!(base.as_ref(), ScalarPlace::Dereference { pointer, .. }
-                        if matches!(pointer.as_ref(), ScalarExpression::Name { .. }))
+                place, pointer_point: Some(pointer), candidates, reads_origin: false, ..
+            } if scalar_projected_read == Some(id) => {
+                if !candidates.is_empty() || !fixed_parent_projection(place)
                     || self.last_holder_read != Some(*pointer)
-                    || pointer.0.checked_add(1) != Some(id.0)
                 {
                     return false;
                 }
                 let Some(ReferenceFlowPoint { kind: CfgPointKind::Read { binding }, scope: read_scope, .. }) =
                     points.get(pointer.0) else { return false };
-                if *read_scope != scope
-                    || !matches!(types.get(binding), Some(ScalarType::CheckedReference { inner, .. })
-                        if matches!(inner.as_ref(), ScalarType::Struct(id) if *id == field.structure))
-                {
+                let Some(ScalarType::CheckedReference { inner, .. }) = types.get(binding)
+                    else { return false };
+                if *read_scope != scope || !match (place, inner.as_ref()) {
+                    (ScalarPlace::Field { field: ScalarFieldReference::Resolved(field), .. }, ScalarType::Struct(structure)) =>
+                        *structure == field.structure && pointer.0.checked_add(1) == Some(id.0),
+                    (ScalarPlace::Index { index, .. }, ScalarType::Array { element, .. }) =>
+                        aggregate::ordinary_value(element) && pointer.0.checked_add(2) == Some(id.0)
+                        && points.last().is_some_and(|point| point.scope == scope
+                            && matches!(&point.kind, CfgPointKind::Evaluate(actual) if actual == index.as_ref())),
+                    _ => false,
+                } {
                     return false;
                 }
                 let arm = self.arm();
@@ -388,8 +391,8 @@ impl Author {
         }
     }
 
-    pub(super) fn prepare_scalar_field_read(&mut self, at: CfgPointId) {
-        self.prepared_scalar_field_read = Some(at);
+    pub(super) fn prepare_scalar_projected_read(&mut self, at: CfgPointId) {
+        self.prepared_scalar_projected_read = Some(at);
     }
 
     pub(super) fn prepare_scalar_binary(&mut self, at: CfgPointId) {
@@ -1986,7 +1989,10 @@ unit() examine = fn {
     independent;
 };
 %%end";
-        for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let indexed_read = text.replace("u16 independent = 13;", "u16 independent = (*parent)[1];");
+        for (layout, text) in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32]
+            .into_iter().flat_map(|layout| [text, indexed_read.as_str()].map(move |text| (layout, text)))
+        {
             let source = SourceIdentity::new("p".into(), "local".into(), "index-child.w".into(), "r1".into());
             let parsed = crate::parse_source(source, text.into(), &[]);
             assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
