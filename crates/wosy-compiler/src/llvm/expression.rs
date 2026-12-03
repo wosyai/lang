@@ -265,6 +265,9 @@ pub(super) fn emit_expression<'ctx, 'module>(
             if receiver == Some("core") && name == "free" {
                 return emit_core_free(context, state, arguments);
             }
+            if receiver == Some("core") && name == "array_len" {
+                return emit_local_array_length(context, state, arguments);
+            }
             if receiver == Some("core") && name == "system_panic" {
                 return emit_core_system_panic(context, state, arguments);
             }
@@ -498,6 +501,9 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
             }
             if receiver == Some("core") && name == "free" {
                 return emit_core_free_project(context, state, arguments, module, modules);
+            }
+            if receiver == Some("core") && name == "array_len" {
+                return emit_local_array_length(context, state, arguments);
             }
             if receiver == Some("core") && name == "system_panic" {
                 return emit_core_system_panic(context, state, arguments);
@@ -869,6 +875,31 @@ fn emit_call<'ctx, 'module>(
         .map(|(argument, parameter)| emit_typed_expression(context, state, argument, parameter))
         .collect::<Result<Vec<_>, _>>()?;
     emit_call_values(context, state, &target, values)
+}
+
+fn emit_local_array_length<'ctx>(
+    context: &'ctx Context,
+    state: &EmitState<'ctx, '_>,
+    arguments: &[ScalarExpression],
+) -> Result<EmitValue<'ctx>, String> {
+    let [ScalarExpression::CheckedAddress { place, .. }] = arguments else {
+        return Err("array_len needs a prepared array owner for this reference".to_owned());
+    };
+    let crate::ScalarPlace::Name { name, .. } = place.as_ref() else {
+        return Err("array_len needs a prepared direct array owner".to_owned());
+    };
+    let (_, ty) = state.storage.get(name).ok_or_else(|| format!("array_len cannot resolve {name}"))?;
+    let value = match ty {
+        ScalarType::Array { length, .. } => context.i64_type().const_int(*length, false),
+        ScalarType::RuntimeArray { .. } => {
+            let slot = *state.runtime_array_lengths.get(name)
+                .ok_or_else(|| format!("array_len cannot resolve the extent slot of {name}"))?;
+            state.builder.build_load(context.i64_type(), slot, "observed_array_extent")
+                .map_err(builder_error)?.into_int_value()
+        }
+        _ => return Err(format!("array_len owner {name} has no array extent")),
+    };
+    Ok(EmitValue::Basic(value.into()))
 }
 
 fn allocation_root_name(place: &crate::ScalarPlace) -> Result<&str, String> {
