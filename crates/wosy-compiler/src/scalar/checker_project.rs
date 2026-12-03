@@ -33455,8 +33455,8 @@ core.require(false, {leaf_output});
             })));
             assert_eq!(failures.len(), 1);
             let directive = &callee.structure.checker_directives[&failures[0].directive];
-            assert!(matches!(directive.output.code_value, CheckerCode::Literal(1)));
-            assert_eq!(directive.output.stderr_bytes, b"index is outside the array");
+            assert!(matches!(&directive.output.code_value, CheckerCode::Literal(code) if code == &BigInt::from(1u8)));
+            assert_eq!(directive.output.stderr_bytes.as_ref(), b"index is outside the array");
         }
     }
 
