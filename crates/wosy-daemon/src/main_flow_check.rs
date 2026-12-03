@@ -284,7 +284,7 @@ impl<C: EmbeddedMainFlowChecker> MainFlowCheckCoordinator<C> {
         // Hold an authored source lease, not a diagnostic Build session.
         // The caller's cutoff also limits the lifetime of the retained query.
         let Some(lease) = self.storage.spawn_reserved(slot, move |store| {
-            store.lease_build_source_with_cutoff(exact, remaining, Some(deadline), Some(deadline))
+            store.lease_check_source_until(exact, deadline)
         }).await?? else { return Ok(None); };
         let scope = wosy_protocol::SemanticSnapshotScope {
             authored: source.root, project: source.project.clone(), target: source.target.clone(),
