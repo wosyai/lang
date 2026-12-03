@@ -103,6 +103,40 @@ impl SqliteSourceState {
         self.publish_local_proposal(binding, proposal, publish).await
     }
 
+    /// Publish through an already authenticated, exact pending-source
+    /// connection supplied by the local transport owner. No URI, workspace,
+    /// or daemon discovery occurs here. Only the original local SQLite
+    /// compare-and-set can select a remotely prepared source root.
+    #[doc(hidden)]
+    pub async fn publish_pending_base_over_selected_connection<T>(
+        &mut self, target: &str, attempt: SourceAttempt, mut stream: T,
+        command: wosy_protocol::BuildSessionCommandId, lifetime: std::time::Duration,
+    ) -> Result<PendingBasePublication>
+    where T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin {
+        use wosy_protocol::{encode_session_frame, write_encoded_session_frame, PrepareBaseDeltaOutcome,
+            PrepareBaseDeltaReply, PrepareBaseDeltaRequest, SessionFrameReader, PREPARE_BASE_DELTA_VERSION};
+        let deadline = tokio::time::Instant::now().checked_add(lifetime).ok_or("PrepareDelta deadline overflow")?;
+        tokio::time::timeout_at(deadline, self.publish_pending_base(target, attempt, move |binding, proposal| async move {
+            let request = PrepareBaseDeltaRequest { version: PREPARE_BASE_DELTA_VERSION, id: command, proposal };
+            let cut = request.cut();
+            let frame = encode_session_frame(&request)?;
+            if !write_encoded_session_frame(&mut stream, &frame, || tokio::time::Instant::now() < deadline).await? {
+                return Err("PrepareDelta request expired".into());
+            }
+            let reply = SessionFrameReader::default().read::<_, PrepareBaseDeltaReply>(&mut stream).await?
+                .ok_or("PrepareDelta connection closed before its reply")?;
+            if !reply.matches(cut, &binding) { return Err("PrepareDelta reply differs from pending source cut".into()); }
+            if tokio::time::Instant::now() >= deadline { return Err("PrepareDelta reply expired".into()); }
+            Ok(match reply.outcome {
+                PrepareBaseDeltaOutcome::ReplayRequired => SourceDeltaPublication::PredecessorMissing,
+                PrepareBaseDeltaOutcome::Prepared { validated_files, written_records, already_present, conflicts } =>
+                    SourceDeltaPublication::Committed(wosy_protocol::SourceDeltaCommit {
+                        binding, validated_files, written_records, already_present, conflicts,
+                    }),
+            })
+        })).await?
+    }
+
     /// Consume the proposal already produced by this local observation.
     /// It must still match the exact selected/pending SQLite pair.
     pub(crate) async fn publish_local_proposal<F, Reply>(
