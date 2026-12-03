@@ -12,14 +12,10 @@ impl StraightLineCheck {
 
 // Only main-flow calls with no authored imports, namespace, shadowing
 // declaration, or alternative overload are admitted by this lowering.
-#[derive(Clone,Copy)]
-pub(crate) enum ObligationKind { Require, Narrow }
+use crate::scalar::CoreOperationId as ObligationKind;
 pub(crate) fn check_builtin(receiver: Option<&str>, name: &str) -> Option<ObligationKind> {
-    match (receiver, name) {
-        (Some("core"), "require") => Some(ObligationKind::Require),
-        (Some("core"), "narrow") => Some(ObligationKind::Narrow),
-        _ => None,
-    }
+    if receiver != Some("core") { return None; }
+    ObligationKind::from_name(name).filter(|id| matches!(id, ObligationKind::Require | ObligationKind::Narrow))
 }
 
 struct TypedObligation { kind: ObligationKind, predicate: bool, origin: SourceSpan, output: DeferredCheckEffects }

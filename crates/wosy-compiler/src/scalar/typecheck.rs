@@ -3770,6 +3770,7 @@ fn check_expression_type_in_module(
                     module, modules, diagnostics, unsafe_context, overloads, inference,
                 );
                 expect_module_type(module, &ScalarType::Bool, &actual, *span, diagnostics);
+                inference.record_core_call_signature(expression, vec![ScalarType::Bool], &ScalarType::Unit, *span);
                 return ScalarType::Unit;
             }
             if receiver.as_deref() == Some("core") && name == "this_artifact_id" {

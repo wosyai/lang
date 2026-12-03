@@ -132,4 +132,4 @@ pub trait NativeMainFlowChecker: Send + Sync + 'static {
 mod straight_line;
 pub use straight_line::StraightLineCheck;
 
-pub(crate) use straight_line::{check_builtin, ObligationKind};
+pub(crate) use straight_line::check_builtin;

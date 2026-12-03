@@ -244,6 +244,9 @@ pub(super) fn emit_expression<'ctx, 'module>(
             if uses_invalidation_event(state, &selected, *span)? {
                 return emit_core_invalidation(context, state, *span, arguments, None);
             }
+            if crate::main_flow::check_builtin(receiver, name).is_some() {
+                return Ok(EmitValue::Unit);
+            }
             if receiver == Some("core") && name == "alloc" {
                 return emit_core_alloc(context, state, arguments);
             }
@@ -475,6 +478,9 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
                     arguments,
                     Some(ProjectCallScope { module, modules }),
                 );
+            }
+            if crate::main_flow::check_builtin(receiver, name).is_some() {
+                return Ok(EmitValue::Unit);
             }
             if receiver == Some("core") && name == "alloc" {
                 return emit_core_alloc_project(context, state, arguments, module, modules);
@@ -733,6 +739,8 @@ fn initializer_core_name(operation: CoreOperationId) -> &'static str {
         Rebind => "rebind",
         SystemPanic => "system_panic",
         ThisArtifactId => "this_artifact_id",
+        Require => "require",
+        Narrow => "narrow",
         DeclareArtifact => "declare_artifact",
         IntTrunc => "int_trunc",
         IntExtend => "int_extend",

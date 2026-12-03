@@ -425,6 +425,8 @@ pub enum CoreOperationId {
     SystemPanic,
     ThisArtifactId,
     DeclareArtifact,
+    Require,
+    Narrow,
     IntTrunc,
     IntExtend,
     UintToFloat,
@@ -440,7 +442,7 @@ pub enum CoreOperationId {
 }
 
 impl CoreOperationId {
-    fn from_name(name: &str) -> Option<Self> {
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
         Some(match name {
             "alloc" => Self::Alloc,
             "free" => Self::Free,
@@ -448,6 +450,8 @@ impl CoreOperationId {
             "rebind" => Self::Rebind,
             "system_panic" => Self::SystemPanic,
             "this_artifact_id" => Self::ThisArtifactId,
+            "require" => Self::Require,
+            "narrow" => Self::Narrow,
             "declare_artifact" => Self::DeclareArtifact,
             "int_trunc" => Self::IntTrunc,
             "int_extend" => Self::IntExtend,
