@@ -101,6 +101,7 @@ pub enum Kind {
     SemanticComptime,
     SemanticBuild,
     SemanticCheck,
+    SemanticCheckPartial,
 }
 
 impl Kind {
@@ -110,7 +111,7 @@ impl Kind {
             Token, Syntax, Annotations, File, ExecutableFile, AnnotationFile, Executables,
             AnnotationTree, Dependencies, Module, Config, SourcePreparation, NamespaceFacts,
             BaseDeclarations, ModuleDeclarations, BuildDiagnosticReceipt, SavedBuildDiagnostic,
-            SemanticSnapshot, SemanticComptime, SemanticBuild, SemanticCheck,
+            SemanticSnapshot, SemanticComptime, SemanticBuild, SemanticCheck, SemanticCheckPartial,
         ];
         tags.get(tag.checked_sub(1)? as usize).copied()
     }

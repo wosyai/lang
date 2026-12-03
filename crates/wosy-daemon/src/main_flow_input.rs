@@ -28,6 +28,7 @@ pub struct MainFlowSourceInput {
     layout: TargetLayout,
     categories: Vec<String>,
     identity: NodeId,
+    checkpoint_support: [NodeId; 3],
     authored: AuthoredInput,
     authored_policy: Option<(NodeId, NodeId)>,
     graph_parses: usize,
@@ -100,6 +101,11 @@ impl MainFlowSourceInput {
         }
     }
     pub fn identity(&self) -> NodeId { self.identity }
+
+    // Exact config, executable and dependency projections, in canonical
+    // source-root order. The annotation projection is intentionally absent:
+    // only a provider that can relocate evidence may opt into this support.
+    pub(super) fn checkpoint_support(&self) -> [NodeId; 3] { self.checkpoint_support }
 }
 
 impl SourceStore {
@@ -132,6 +138,7 @@ impl SourceStore {
             return Ok(Refused(OutsideCommonScope));
         }
         let layout = artifact.target_layout()?;
+        let checkpoint_support = [view.config, view.executable, view.dependencies];
         if let Some(prior) = prior.filter(|prior| &prior.selection == selected && prior.profile == profile && prior.modules().is_some() == graph) {
             return Ok(Ready(Arc::clone(prior)));
         }
@@ -202,6 +209,7 @@ impl SourceStore {
             return Ok(Ready(Arc::new(MainFlowSourceInput {
                 selection: selected.clone(), profile: profile.to_owned(), layout,
                 categories: config.parser.categories, identity: NodeId(*identity.finalize().as_bytes()),
+                checkpoint_support,
                 authored: AuthoredInput::LocalGraph(modules.into_boxed_slice()),
                 authored_policy: Some(policy), graph_parses,
             })));
@@ -225,6 +233,7 @@ impl SourceStore {
         Ok(Ready(Arc::new(MainFlowSourceInput {
             selection: selected.clone(), profile: profile.to_owned(), layout,
             categories: config.parser.categories, identity: NodeId(*identity.finalize().as_bytes()),
+                checkpoint_support,
             authored: AuthoredInput::Root { source: authored.cst.source, text: fresh.into_result().text, shape },
             authored_policy: None, graph_parses: 0,
         })))
