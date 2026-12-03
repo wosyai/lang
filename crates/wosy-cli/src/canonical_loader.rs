@@ -3,7 +3,7 @@ use std::fs;
 use std::io::Read;
 use wosy_compiler::{derive_scalar_declarations_from_cst, parse_source_with_snapshot, ScalarNamespaceBinding};
 use wosy_project::{
-    load_reachable_source_graph, ContentRevision, NamespaceEdgeInput, NamespacePackages, PackageRelativePath,
+    ContentRevision, NamespaceEdgeInput, NamespacePackages, PackageRelativePath,
     ProjectConfiguration, ProjectContext, SourceIdentity as ProjectSourceIdentity, SourceNodeInput,
     SourceSpan as ProjectSourceSpan,
 };
@@ -328,6 +328,27 @@ pub(crate) fn load_canonical_project_inputs(
         checkout.source(root_path.as_path())?.ok_or_else(|| "managed Git primary source is missing".to_owned())
     }).transpose()?;
     let mut pending = VecDeque::from([(project.package.as_str(), root_path, root_file)]);
+    #[cfg(feature = "internal-checker")]
+    let dormant_roots = match &purpose {
+        CanonicalLoadPurpose::PackageProofs(sources, _) => {
+            let mut paths: Vec<_> = sources.iter().cloned().collect();
+            paths.sort_unstable();
+            let mut roots = Vec::with_capacity(paths.len());
+            for path in paths {
+                if !discovered.get_mut(project.package.as_str()).unwrap().insert(path.clone()) {
+                    continue;
+                }
+                let checked_source = own_checkout.map(|checkout| {
+                    checkout.source(path.as_path())?.ok_or_else(||
+                        format!("missing declared Git source {}", path.as_path().display()))
+                }).transpose()?;
+                roots.push(ProjectSourceIdentity::new(root_project.clone(),project.package.clone(),path.clone()));
+                pending.push_back((project.package.as_str(),path,checked_source));
+            }
+            roots
+        }
+        _ => Vec::new(),
+    };
     let mut root_node = None;
     let mut nodes = Vec::new();
     let mut declarations_by_path = BTreeMap::new();
@@ -472,7 +493,11 @@ pub(crate) fn load_canonical_project_inputs(
     drop((discovered, pending));
 
     let root_node = root_node.ok_or_else(|| "project root source is missing".to_owned())?;
-    let graph = match load_reachable_source_graph(&packages, root_node, nodes) {
+    #[cfg(feature = "internal-checker")]
+    let graph = wosy_project::load_source_graph_with_dormant_roots(&packages, root_node, nodes, &dormant_roots);
+    #[cfg(not(feature = "internal-checker"))]
+    let graph = wosy_project::load_reachable_source_graph(&packages, root_node, nodes);
+    let graph = match graph {
         Ok(graph) => graph,
         Err(error) => return Err(CanonicalLoadFailure::Graph { error, texts }),
     };
