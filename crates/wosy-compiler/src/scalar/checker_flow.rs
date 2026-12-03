@@ -12194,7 +12194,8 @@ impl<'a> ExactCallCursor<'a> {
     ) -> Option<()> {
         if self.roots.startup_trace.is_some()
             || self.tail.is_some_and(|ty| !(is_integer_type(ty) || (allow_exact_bool && *ty == ScalarType::Bool)))
-            || self.projected_slot.is_some() || self.projected_pair.is_some()
+            || (self.projected_slot.is_some() && !self.roots.linked_access_body)
+            || self.projected_pair.is_some()
         { return None; }
         self.roots.startup_trace = Some((source, trace));
         Some(())
@@ -12591,7 +12592,7 @@ impl<'a> ExactCallCursor<'a> {
     #[cfg(feature = "internal-checker")]
     pub(super) fn fixed_read_arguments(
         &self, calls: &FunctionCallSites, place: OccurrenceOrdinal, read: OccurrenceOrdinal,
-    ) -> Option<(BigInt, BigInt)> {
+    ) -> Option<(usize, Rc<IntegerSet>, BigInt)> {
         use super::reference::CheckedAccessOperands;
         if self.roots.checked_read_resume != Some(CheckedReadResume::Pending { place, read }) {
             return None;
@@ -12602,26 +12603,45 @@ impl<'a> ExactCallCursor<'a> {
         if shape.place != place || shape.base != base || shape.index != index {
             return None;
         }
-        let value = self.contextual_singleton(shape.index_binding, &ScalarType::U64)?;
-        Some((value.clone(), BigInt::from(extent)))
+        let (axis, ty) = self.roots.lookup(shape.index_binding)?;
+        if *ty != ScalarType::U64 || self.block.path.0.iter().any(|row| row.affine.is_some()) { return None; }
+        Some((axis, self.block.path.project_axis(axis)?, BigInt::from(extent)))
+    }
+
+    #[cfg(feature = "internal-checker")]
+    pub(super) fn linked_fixed_index(calls: &'a FunctionCallSites, index: Rc<IntegerSet>, extent: &BigInt) -> Option<Self> {
+        let mut cursor = if let Some(value) = index.singleton_value() {
+            Self::new(calls, &[value, extent], &ScalarType::Unit)?
+        } else {
+            let row = IntegerRow::new(vec![index, Rc::new(IntegerSet::singleton(extent))]);
+            Self::with_row(calls, &ScalarType::Unit, row, Some(0))?
+        };
+        cursor.roots.ordinary_comparison_work = Some(0);
+        cursor.mark_linked_access_body();
+        Some(cursor)
     }
 
     pub(super) fn resume(&mut self, effect: ExactCallEffect<'a>, caller_axis: Option<usize>, result: ActualCallResult) -> Option<()> {
         match (effect, result) {
             #[cfg(feature = "internal-checker")]
-            (ExactCallEffect::CheckedFixedRead { place, read }, ActualCallResult::Unit) => {
-                if caller_axis.is_some()
-                    || self.roots.checked_read_resume != Some(CheckedReadResume::Pending { place, read })
-                { return None; }
+            (ExactCallEffect::CheckedFixedRead { place, read }, result) => {
+                let axis = caller_axis?;
+                if self.roots.checked_read_resume != Some(CheckedReadResume::Pending { place, read }) {
+                    return None;
+                }
+                match result {
+                    ActualCallResult::Unit => {}
+                    ActualCallResult::ProjectedUnit(survivors) => {
+                        self.block.path.restrict_axis(axis, &survivors);
+                    }
+                    ActualCallResult::EmptyUnit => {
+                        self.roots.checked_read_resume = None;
+                        self.block.path = IntegerInputs::default();
+                        return Some(());
+                    }
+                    _ => return None,
+                }
                 self.roots.checked_read_resume = Some(CheckedReadResume::Returned { place, read });
-            }
-            #[cfg(feature = "internal-checker")]
-            (ExactCallEffect::CheckedFixedRead { place, read }, ActualCallResult::EmptyUnit) => {
-                if caller_axis.is_some()
-                    || self.roots.checked_read_resume != Some(CheckedReadResume::Pending { place, read })
-                { return None; }
-                self.roots.checked_read_resume = None;
-                self.block.path = IntegerInputs::default();
             }
             #[cfg(feature = "internal-checker")]
             (ExactCallEffect::TailInteger { ty, .. }, ActualCallResult::PartitionedInteger(pieces))

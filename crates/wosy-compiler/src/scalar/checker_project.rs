@@ -6037,7 +6037,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 ExactCallProgress::Pending(call) => {
                     #[cfg(feature = "internal-checker")]
                     if let ExactCallEffect::CheckedFixedRead { place, read } = call {
-                        let (index, extent) = frame.cursor.fixed_read_arguments(body, place, read)
+                        let (axis, index, extent) = frame.cursor.fixed_read_arguments(body, place, read)
                             .ok_or(ProjectCheck::Unsupported)?;
                         let (module, owner) = self.project.modules.iter().enumerate()
                             .find(|(_, module)| is_linked_access_source(&module.source))
@@ -6047,9 +6047,8 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                         let target = (module, 1);
                         let callee = self.calls.function_body(module, 1, None)
                             .ok_or(ProjectCheck::MissingRootOccurrences)?;
-                        let mut cursor = ExactCallCursor::new(callee, &[&index, &extent], &ScalarType::Unit)
+                        let mut cursor = ExactCallCursor::linked_fixed_index(callee, index, &extent)
                             .ok_or(ProjectCheck::Unsupported)?;
-                        cursor.mark_linked_access_body();
                         let trace = active_collection.and_then(|ordered| ordered.failures.borrow().startup_search.clone());
                         if let Some(trace) = &trace {
                             let span = body.occurrences.get(place.0).ok_or(ProjectCheck::MissingRootOccurrences)?.span;
@@ -6064,7 +6063,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                             body: callee, source: &owner.source, cursor, entry: None, followed_self_edge: false,
                             callback_route: None, named_site: None, named_nested_scalars: false, plain_unit_frame: trace.is_some(),
                             contextual_origin: None, contextual_explicit: None, verified_contextual_result: None,
-                            target: Some((target, true, call, None)),
+                            target: Some((target, true, call, Some(axis))),
                         });
                         continue;
                     }
@@ -6381,6 +6380,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                             && self.enrolled_citation_helper(&trace_state, collection, parent.body, effect.occurrence(), target);
                         let eligible_return = if plain_unit_return {
                             matches!(&result, ActualCallResult::Unit)
+                                || (is_linked_access_source(completed.source) && matches!(&result, ActualCallResult::ProjectedUnit(_)))
                         } else {
                             (qualified_scalar || cited_helper || trace_state.ranked_target == Some(target))
                                 && matches!(&result, ActualCallResult::Integer(_))
