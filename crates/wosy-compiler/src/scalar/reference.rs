@@ -2268,7 +2268,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 && [left_ordinal, right_ordinal].iter().all(|ordinal|
                     calls.structure.checked_types.expressions.get(ordinal).is_some_and(aggregate::ordinary_value))
             {
-                author.prepare_scalar_binary(CfgPointId(self.cfg.points.len()));
+                author.prepare_scalar_operation(CfgPointId(self.cfg.points.len()));
             }
         }
         let point = self.point(CfgPointKind::Evaluate(expression.clone()), expression_span(expression), scope, BTreeSet::new());
@@ -3034,7 +3034,17 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 Ok(ReferenceValue::Other)
             }
             ScalarExpression::Unary { operand, .. } => {
+                let input = self.expression_ordinal(parent, OccurrenceEdge::UnaryOperand);
+                let before = self.cursor;
                 self.expression_child(operand, scope, parent, OccurrenceEdge::UnaryOperand)?;
+                if let (Some(author), Some(input_point)) = (&mut self.local_borrow, self.cursor) {
+                    if Some(input_point) != before && self.cfg.points[input_point.0].scope == scope
+                        && [input, ordinal].iter().all(|occurrence|
+                            calls.structure.checked_types.expressions.get(occurrence).is_some_and(aggregate::ordinary_value))
+                    {
+                        author.prepare_scalar_operation(CfgPointId(self.cfg.points.len()));
+                    }
+                }
                 self.point(
                     CfgPointKind::Evaluate(expression.clone()),
                     span,

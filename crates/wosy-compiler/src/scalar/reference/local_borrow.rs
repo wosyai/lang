@@ -108,7 +108,7 @@ pub(crate) struct Author {
     identity_calls: Vec<(CfgPointId, CfgPointId)>,
     pending_scalar_read: Option<(CfgPointId, CfgPointId, usize)>,
     prepared_projected_write: Option<CfgPointId>,
-    prepared_scalar_binary: Option<CfgPointId>,
+    prepared_scalar_operation: Option<CfgPointId>,
     prepared_scalar_projected_read: Option<CfgPointId>,
     holders: BTreeMap<ReferenceBindingId, Holder>,
     owners: HashMap<ReferenceBindingId, usize>,
@@ -171,7 +171,7 @@ impl Author {
         let child_hint = self.prepared_child.take();
         let scalar_read = self.pending_scalar_read.take();
         let projected_write = self.prepared_projected_write.take();
-        let scalar_binary = self.prepared_scalar_binary.take();
+        let scalar_operation = self.prepared_scalar_operation.take();
         let scalar_projected_read = self.prepared_scalar_projected_read.take();
         // A typed ordinary result carries no checked holder. The root lifetime
         // still ends at ScopeExit; a terminal Return may only follow that exit.
@@ -213,7 +213,8 @@ impl Author {
                     && *value_point < id && self.pending_loan.is_none(),
             CfgPointKind::Evaluate(ScalarExpression::CheckedAddress { .. })
                 if self.deferred_child.is_some_and(|receipt| receipt.child == id) => true,
-            CfgPointKind::Evaluate(ScalarExpression::Binary { .. }) if scalar_binary == Some(id) => true,
+            CfgPointKind::Evaluate(ScalarExpression::Binary { .. } | ScalarExpression::Unary { .. })
+                if scalar_operation == Some(id) => true,
             CfgPointKind::Evaluate(expression) => {
                 if !scalar_literal_tree(expression) { return false; }
                 if matches!(expression, ScalarExpression::ArrayLiteral { .. } | ScalarExpression::StructLiteral { .. }) {
@@ -395,8 +396,8 @@ impl Author {
         self.prepared_scalar_projected_read = Some(at);
     }
 
-    pub(super) fn prepare_scalar_binary(&mut self, at: CfgPointId) {
-        self.prepared_scalar_binary = Some(at);
+    pub(super) fn prepare_scalar_operation(&mut self, at: CfgPointId) {
+        self.prepared_scalar_operation = Some(at);
     }
 
     pub(super) fn prepare_projected_write(&mut self, at: CfgPointId) {
@@ -1798,6 +1799,7 @@ pub(super) mod tests {
                 for (result, tail, scalar) in [
                     ("unit", "observed;", ""), ("u16", "observed", ""),
                     ("u16", "observed", "u16 term = 1; u16 sum = term + (term + 1); sum;"),
+                    ("u16", "observed", "i16 term = 1; i16 negated = -term; negated; u16 bits = 1; u16 flipped = ~bits; flipped; bool off = false; bool on = !off; on;"),
                 ] {
                 let text = format!("%%start
 struct Pair {{ u16 left; u16 right; }}
