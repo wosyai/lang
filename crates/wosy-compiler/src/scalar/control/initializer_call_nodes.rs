@@ -285,6 +285,51 @@ pub(crate) struct InitializerBindingOutput<'a> {
     pub(crate) route: InitializerOutputRoute,
 }
 
+pub(crate) struct CheckedBooleanBlock<'a> {
+    pub(crate) statements: &'a [ScalarBlockItem],
+    pub(crate) output: &'a ScalarExpression,
+}
+
+pub(crate) struct CheckedBooleanConditional<'a> {
+    pub(crate) condition: &'a ScalarExpression,
+    pub(crate) yes: CheckedBooleanBlock<'a>,
+    pub(crate) no: CheckedBooleanBlock<'a>,
+}
+
+impl CallableProofNodes<'_> {
+    fn checked_boolean_block<'a>(
+        &self, structure:&OccurrenceStructure, block:&'a ScalarBlock, expected:BlockOrdinal,
+    )->Option<CheckedBooleanBlock<'a>> {
+        if self.blocks.get(&std::ptr::from_ref(block))!=Some(&expected) || block.unsafe_context {return None;}
+        let prepared=structure.blocks.get(expected.0)?;
+        let mut outputs=prepared.final_outputs();
+        let slot=outputs.next()?;
+        if slot.output!=0 || outputs.next().is_some() || slot.item+1!=block.items.len() {return None;}
+        let ScalarBlockItem::Expression(output)=&block.items[slot.item] else {return None;};
+        if self.expressions.get(&std::ptr::from_ref(output))!=Some(&slot.expression) ||
+            structure.checked_types.expressions.get(&slot.expression)!=Some(&ScalarType::Bool) {return None;}
+        Some(CheckedBooleanBlock {statements:&block.items[..slot.item],output})
+    }
+
+    fn checked_boolean_conditional<'a>(
+        &self, structure:&OccurrenceStructure,
+        regions:&HashMap<OccurrenceOrdinal,super::ConditionalRegion>,
+        value:&'a ScalarExpression,
+    )->Option<CheckedBooleanConditional<'a>> {
+        let expression=*self.expressions.get(&std::ptr::from_ref(value))?;
+        let super::ConditionalRegion::Value {condition,then_block,else_block,resume,..}=regions.get(&expression)? else {return None;};
+        let ScalarExpression::If {condition:authored,then_branch,else_branch,..}=value else {return None;};
+        if *resume!=expression || self.expressions.get(&std::ptr::from_ref(authored.as_ref()))!=Some(condition)
+            || structure.checked_types.expressions.get(condition)!=Some(&ScalarType::Bool)
+            || structure.checked_types.expressions.get(&expression)!=Some(&ScalarType::Bool) {return None;}
+        Some(CheckedBooleanConditional {
+            condition:authored,
+            yes:self.checked_boolean_block(structure,then_branch,*then_block)?,
+            no:self.checked_boolean_block(structure,else_branch,*else_block)?,
+        })
+    }
+}
+
 #[allow(dead_code)]
 impl<'a> InitializerFacts<'a> {
     pub(in crate::scalar) fn bind(
@@ -318,6 +363,10 @@ impl<'a> InitializerFacts<'a> {
             topology,
             nodes,
         })
+    }
+
+    pub(crate) fn checked_boolean_conditional<'b>(&self, value:&'b ScalarExpression)->Option<CheckedBooleanConditional<'b>>{
+        self.nodes.checked_boolean_conditional(&self.topology.structure,&self.topology.conditionals,value)
     }
 
     fn root_binding_item(&self, binding: &ScalarBinding) -> Result<usize, InitializerFactsError> {
@@ -930,6 +979,18 @@ impl<'a> CallableBodyCallNodes<'a> {
             .structure
             .literal_fields
             .get(ordinal)
+    }
+
+    pub(crate) fn checked_boolean_return<'b>(&self, body:&'b ScalarBlock)->Option<CheckedBooleanBlock<'b>> {
+        let calls=self.proof_nodes.calls?;
+        let types=&calls.boundary.root_outputs;
+        if types.len()!=1 || types[0].output!=0 || types[0].ty!=ScalarType::Bool {return None;}
+        self.proof_nodes.checked_boolean_block(&calls.structure,body,calls.structure.root)
+    }
+
+    pub(crate) fn checked_boolean_conditional<'b>(&self, value:&'b ScalarExpression)->Option<CheckedBooleanConditional<'b>>{
+        let calls=self.proof_nodes.calls?;
+        self.proof_nodes.checked_boolean_conditional(&calls.structure,&calls.conditionals,value)
     }
 
     /// The ordinary callable topology already owns the formal occurrence.
