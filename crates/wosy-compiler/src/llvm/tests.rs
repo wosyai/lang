@@ -12876,6 +12876,43 @@ if (two() != 2 || three() != 3) { core.system_panic(); };
 }
 
 #[test]
+fn fixed_copy_move_access_preserves_logical_bounds() {
+    let text = "%%start
+u8[](u8[]) identity = fn(values) { values };
+u8[](u8[]) relay = fn(values) { identity(values) };
+u8(u64) pick = fn(index) {
+    u8[2] fixed = [11, 13];
+    u8[] output = relay(fixed);
+    output[index]
+};
+pick(1);
+%%end";
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let source = SourceIdentity::new("project".into(), "package".into(), "src/pick.w".into(), "r1".into());
+        let parsed = parse_source(source.clone(), text.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = crate::prepare_scalar_project_with_access(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
+            vec![source], ScalarPreparationInputs { target_layout: layout },
+            Some(wosy_stdlib_source::CheckedAccessComponent::linked()),
+        ).unwrap_or_else(|e| panic!("{:?}", e.diagnostics));
+        let checked = analyze_scalar_build(&prepared);
+        assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
+        for (route, emitted) in [("standalone", emit_scalar_build_single_module_llvm(&checked)), ("project", emit_scalar_build_project_llvm(&checked))] {
+            let llvm = emitted.unwrap().to_text();
+            let ctx = Context::create();
+            let buf = inkwell::memory_buffer::MemoryBuffer::create_from_memory_range_copy(llvm.as_bytes(), "logical bounds");
+            ctx.create_module_from_ir(buf).unwrap().verify().unwrap();
+            if let Some(out) = std::env::var_os("WOSY_FIXED_OWNING_ARGUMENT_IR_DIR") {
+                let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
+                let ir = llvm.replacen("define i32 @main(", "define i32 @wosy_authored_main(", 1);
+                std::fs::write(std::path::PathBuf::from(out).join(format!("{target}-{route}-bounds.ll")), ir).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
 fn widened_join_replaces_only_after_selected_pair_is_constructed() {
     use inkwell::{memory_buffer::MemoryBuffer, values::{CallSiteValue, InstructionOpcode, PhiValue}};
     let text = "%%start
