@@ -600,6 +600,33 @@ fn validate_snapshot(tx: &mut Transaction, root: NodeId, report: &mut PublishRep
     }).map(|_| ())
 }
 
+/// The roster is part of the source digest. Confirm its canonical form
+/// and package authority before admitting additional source closures. Exact
+/// live inventory equality is checked by the owning CLI during observation.
+fn validated_dependency_roots(config: &SourceConfig) -> Result<&[FileKey]> {
+    let Some(roots) = &config.dependency_check_roots else { return Ok(&[]) };
+    if roots.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return Err("dependency Check roots must be strictly sorted".into());
+    }
+    for root in roots {
+        check_path(&root.path)?;
+        if root.package == config.entry.package {
+            return Err("dependency Check root belongs to the primary package".into());
+        }
+        let namespace = config.namespaces.get(&root.package).ok_or("unknown dependency Check root namespace")?;
+        let base = namespace.source_root.as_ref().ok_or("dependency Check namespace has no source root")?;
+        let relative = if base.as_path() == std::path::Path::new(".") {
+            root.path.as_path()
+        } else {
+            root.path.as_path().strip_prefix(base.as_path()).map_err(|_| "dependency Check root is outside its package source root")?
+        };
+        if relative.extension().is_none_or(|extension| extension != "w") {
+            return Err("dependency Check root is not authored Wosy source".into());
+        }
+    }
+    Ok(roots)
+}
+
 fn validate_snapshot_with(
     tx: &mut Transaction, root: NodeId, check_scope: impl FnOnce(&SourceConfig) -> Result<()>,
     mut check_file: impl FnMut(&mut Transaction, &FileEntry, &[String]) -> Result<()>,
@@ -626,6 +653,7 @@ fn validate_snapshot_with(
     let policy = config.parser.id();
     let mut reachable = BTreeSet::new();
     let mut pending = vec![config.entry.clone()];
+    pending.extend(validated_dependency_roots(&config)?.iter().cloned());
     while let Some(key) = pending.pop() {
         if !reachable.insert(key.clone()) {
             continue;

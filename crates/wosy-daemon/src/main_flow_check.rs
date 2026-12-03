@@ -222,7 +222,7 @@ impl<C: EmbeddedMainFlowChecker> MainFlowCheckCoordinator<C> {
         let (_observer, cancellation) = QueryCancellation::observe_before(Some(deadline));
         self.storage.spawn_reserved_query(slot, Some(cancellation), move |worker| async move {
             worker.phase(None, move |store| {
-                store.prepare_main_flow_source(&selection, &profile, prior.as_ref(), local_graphs, locked_git_graphs)
+                store.prepare_main_flow_source(&selection, &profile, prior.as_ref(), local_graphs, locked_git_graphs, false)
             }).await
         }).await?
     }
@@ -299,7 +299,7 @@ impl<C: EmbeddedMainFlowChecker> MainFlowCheckCoordinator<C> {
         let historical = self.storage.spawn_reserved(open, move |store| -> Result<_> {
             // A cached report must pass the same current authored/profile/
             // graph admission as a cold Check, not just match a stored key.
-            match store.prepare_main_flow_source(expected.selection(), expected.profile(), Some(&expected), local_graphs, locked_git_graphs)? {
+            match store.prepare_main_flow_source(expected.selection(), expected.profile(), Some(&expected), local_graphs, locked_git_graphs, false)? {
                 MainFlowInputPreparation::Ready(current) if Arc::ptr_eq(&current, &expected) => {
                     Ok(Some(store.find_independent_check::<C::Report>(grant, &lookup, epoch, input)?))
                 }
@@ -470,7 +470,7 @@ impl<C: EmbeddedMainFlowChecker> MainFlowCheckCoordinator<C> {
                 return Ok(Err(MainFlowInputRefusal::SourceUnavailable));
             };
             drop(tx);
-            match store.prepare_main_flow_source(basis.selection(), basis.profile(), Some(&basis), local_graphs, locked_git_graphs)? {
+            match store.prepare_main_flow_source(basis.selection(), basis.profile(), Some(&basis), local_graphs, locked_git_graphs, false)? {
                 MainFlowInputPreparation::Ready(current) if Arc::ptr_eq(&basis, &current) => Ok(Ok(read)),
                 MainFlowInputPreparation::Ready(_) => Ok(Err(MainFlowInputRefusal::UnverifiedGrammar)),
                 MainFlowInputPreparation::Refused(reason) => Ok(Err(reason)),
