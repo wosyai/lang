@@ -1913,7 +1913,8 @@ fn walk_prepared_initialization<'a, Observer: ActualIntegerObserver, const COLLE
         project, calls, &ordinals, &mut visits, &mut actual, root, &mut failures,
         #[cfg(feature = "internal-checker")] &mut completed_passive,
         #[cfg(feature = "internal-checker")] &mut completed_arrays,
-        #[cfg(feature = "internal-checker")] &mut projected_storage);
+        #[cfg(feature = "internal-checker")] &mut projected_storage,
+        #[cfg(feature = "internal-checker")] prepared.has_outside_dispatch());
     #[cfg(feature = "internal-checker")]
     if outcome.is_ok() {
         if let Some(tap) = failures.as_ref().and_then(|effects| effects.mixed_startup.as_ref()) {
@@ -1942,6 +1943,7 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
     #[cfg(feature = "internal-checker")] completed_passive: &mut CompletedPassiveStorage<'a>,
     #[cfg(feature = "internal-checker")] completed_arrays: &mut CompletedPassiveStorage<'a>,
     #[cfg(feature = "internal-checker")] projected_storage: &mut super::checker_flow::ProjectedStorage,
+    #[cfg(feature = "internal-checker")] outside_dispatch: bool,
 ) -> Result<StartupLane, ProjectCheck> {
     struct Frame<'a> {
         ordinal: usize,
@@ -2089,7 +2091,11 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                     // No implementation to evaluate. Resolve the already
                     // typed ABI call, but take its result from the complete
                     // scalar domain, never from an invented host contract.
-                    if &declaration.source != source || !matches!(binding.value, ScalarExpression::Call { .. }) {
+                    // A host that can reenter this artifact also needs the
+                    // existing independent-entry/effect analysis; this
+                    // scalar transfer supplies no such memory evidence.
+                    if outside_dispatch || &declaration.source != source
+                        || !matches!(binding.value, ScalarExpression::Call { .. }) {
                         return Err(ProjectCheck::Unsupported);
                     }
                     let signature = topology.checked_call_signatures.get(&outputs.primary)
@@ -3179,8 +3185,8 @@ fn check_initializer_step<const COLLECT: bool, const PRIVATE_NESTED_SCALAR: bool
         #[cfg(feature = "internal-checker")]
         let symbolic = split_symbolic_initializer_integer(predicate, storage);
         #[cfg(feature = "internal-checker")]
-        let (passing, failing) = if let Some((_, _, _, accepted, rejected)) = &symbolic {
-            (!accepted.is_empty(), !rejected.is_empty())
+        let (passing, failing) = if let Some(split) = &symbolic {
+            (!split.accepted.is_empty(), !split.rejected.is_empty())
         } else {
             let value = evaluate_initializer_predicate(predicate, storage, allow_authored_startup)
                 .ok_or(ProjectCheck::Unsupported)?;
@@ -3194,8 +3200,8 @@ fn check_initializer_step<const COLLECT: bool, const PRIVATE_NESTED_SCALAR: bool
         };
         #[cfg(feature = "internal-checker")]
         if directive.operation == CheckerOperation::Narrow && passing {
-            if let Some((_, _, domain, accepted, _)) = &symbolic {
-                *domain.borrow_mut() = accepted.clone();
+            if let Some(split) = &symbolic {
+                *split.domain.borrow_mut() = split.accepted.clone();
             }
         }
         #[cfg(feature = "internal-checker")]
@@ -3229,17 +3235,17 @@ fn check_initializer_step<const COLLECT: bool, const PRIVATE_NESTED_SCALAR: bool
                 }
             } else { false };
             #[cfg(feature = "internal-checker")]
-            if let Some((binding, ty, _, _, rejected)) = symbolic {
+            if let Some(split) = symbolic {
                 if startup_values { return Err(ProjectCheck::Unsupported); }
-                let point = rejected.intervals().next().ok_or(ProjectCheck::Unsupported)?.0.clone();
+                let point = split.rejected.intervals().next().ok_or(ProjectCheck::Unsupported)?.0.clone();
                 let root = topology.structure.blocks.get(topology.structure.root.0)
                     .ok_or(ProjectCheck::MissingRootOccurrences)?.span;
                 let binding = ReferenceBindingId {
-                    source: source.clone(), function_span: root, declaration_span: binding,
+                    source: source.clone(), function_span: root, declaration_span: split.binding,
                     block_span: root, kind: super::ReferenceBindingKind::Declared,
                 };
                 effects.push(source, directive, span, IntegerInputs::entry_point(&[point]),
-                    vec![(binding, ty.clone())], Vec::new());
+                    vec![(binding, split.ty.clone())], Vec::new());
             } else if startup_values {
                 // Resolve before recording, so a rejected/missing startup
                 // value neither clones an unchecked payload nor leaves a
@@ -4482,12 +4488,21 @@ fn initialized_integer_argument<'a>(
 }
 
 #[cfg(feature = "internal-checker")]
+struct SymbolicInitializerSplit<'a> {
+    binding: ByteSpan,
+    ty: &'a ScalarType,
+    domain: &'a RefCell<IntegerSet>,
+    accepted: IntegerSet,
+    rejected: IntegerSet,
+}
+
+#[cfg(feature = "internal-checker")]
 fn split_symbolic_initializer_integer<'a>(
-    predicate: &InitializerPredicate, storage: &'a HashMap<ByteSpan, InitializerValue<'_>>,
-) -> Option<(ByteSpan, &'a ScalarType, &'a RefCell<IntegerSet>, IntegerSet, IntegerSet)> {
+    predicate: &'a InitializerPredicate, storage: &'a HashMap<ByteSpan, InitializerValue<'_>>,
+) -> Option<SymbolicInitializerSplit<'a>> {
     use InitializerIntegerOperand::{Literal, Storage};
     let InitializerPredicate::IntegerComparison { relation, operands } = predicate else { return None; };
-    let operand = |other| match other {
+    let operand = |other: &'a InitializerIntegerOperand| match other {
         Literal(value) => Some(value),
         Storage(span) => match storage.get(span)? {
             InitializerValue::Integer { value, .. } => Some(value.as_ref()),
@@ -4499,7 +4514,7 @@ fn split_symbolic_initializer_integer<'a>(
         if let Storage(binding) = symbolic {
             if let Some(InitializerValue::SymbolicInteger { ty, domain }) = storage.get(binding) {
                 let (accepted, rejected) = domain.borrow().split_relation(relation, operand(exact)?);
-                return Some((*binding, ty, domain, accepted, rejected));
+                return Some(SymbolicInitializerSplit { binding: *binding, ty, domain, accepted, rejected });
             }
         }
     }
