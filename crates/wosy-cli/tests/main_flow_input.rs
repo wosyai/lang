@@ -2000,3 +2000,40 @@ bool(bool) dormant = fn(flag) {
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn imported_initializers_execute_once_in_prepared_dependency_order_and_recheck_on_edit() {
+    let project=project();
+    fs::write(project.0.join("main.w"),r#"%%start
+middle = namespace app "middle.w";
+core.require(middle.ready, { .stdout = "root"; .stderr = ""; .code = 31; .files = []; });
+%%end"#).unwrap();
+    fs::write(project.0.join("middle.w"),r#"%%start
+leaf = namespace app "leaf.w";
+bool ready = leaf.ready;
+core.require(ready, { .stdout = "middle"; .stderr = ""; .code = 29; .files = []; });
+%%end"#).unwrap();
+    let leaf=r#"%%start
+bool ready = false;
+core.require(ready, { .stdout = "leaf"; .stderr = ""; .code = 23; .files = []; });
+%%end"#;
+    for profile in ["dev","wasm"] {
+        for mode in [None,Some("--main-flow-only")] {
+            let path=project.0.join("leaf.w");
+            for (source,code,stdout) in [(leaf.to_owned(),23,b"leafmiddleroot".as_slice()),
+                (leaf.replace("= false","= true"),0,b"".as_slice()),
+                (leaf.replace("= false","= 42"),1,b"".as_slice())] {
+                fs::write(&path,source).unwrap();
+                for _ in 0..2 {
+                    let mut cmd=std::process::Command::new(env!("CARGO_BIN_EXE_wosy"));
+                    cmd.current_dir(&project.0).args(["check","--profile",profile]).args(mode);
+                    let output=cmd.output().unwrap();
+                    assert_eq!(output.status.code(),Some(code),"{}",String::from_utf8_lossy(&output.stderr));
+                    assert_eq!(output.stdout,stdout);
+                    if code==1 {assert!(String::from_utf8_lossy(&output.stderr).contains("leaf.w"));}
+                }
+            }
+        }
+    }
+}
