@@ -2387,6 +2387,61 @@ unit() examine = fn {
     }
 
     #[test]
+    fn authored_imported_identity_keeps_its_actual_caller_loan() {
+        let source = |path: &str| SourceIdentity::new("p".into(), "local".into(), path.into(), "r1".into());
+        let app = source("src/main.w");
+        let identity = source("src/identity.w");
+        let decoy = source("src/decoy.w");
+        let text = "%%start
+bridge = namespace package \"src/identity.w\";
+unit() examine = fn {
+    u8 value = 7;
+    u8 unrelated = 9;
+    *u8 held = bridge.forward(&value);
+    unrelated = 3;
+    u8 observed = *held;
+    unrelated;
+    observed;
+};
+%%end";
+        let overlap = text.replace("unrelated = 3;", "value = 3;");
+        let direct = "%%start\n*u8(*u8) forward = fn(input) { input };\n%%end";
+        let wrapper = "%%start\n*u8(*u8) leaf = fn(input) { input };\n*u8(*u8) forward = fn(input) { leaf(input) };\n%%end";
+        let decl = |source: &SourceIdentity, text: &str| {
+            let parsed = crate::parse_source(source.clone(), text.to_owned(), &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            derive_scalar_declarations_from_cst(parsed.result.canonical_cst())
+        };
+        for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            for (program, imported, staged, valid) in [
+                (text, direct, true, true), (overlap.as_str(), direct, true, false),
+                (text, wrapper, false, true),
+            ] {
+                let root = decl(&app, program);
+                let namespace = root.namespaces().next().unwrap();
+                let bindings = vec![crate::ScalarNamespaceBinding {
+                    binding: namespace.binding.clone(), target: identity.clone(), span: namespace.span,
+                }];
+                let prepared = crate::prepare_scalar_project(vec![
+                    (root, bindings), (decl(&identity, imported), vec![]), (decl(&decoy, direct), vec![]),
+                ], vec![app.clone(), identity.clone(), decoy.clone()], crate::ScalarPreparationInputs { target_layout })
+                    .unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+                ADMITTED_IDENTITY_REPLAYS.with(|count| count.set(0));
+                let build = crate::analyze_scalar_build(&prepared);
+                assert_eq!(ADMITTED_IDENTITY_REPLAYS.with(|count| count.get()) > 0, staged);
+                if valid {
+                    assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+                } else {
+                    let actual_borrow = program.find("&value").unwrap() as u32;
+                    assert!(build.diagnostics().iter().any(|issue| issue.code == "B0003"
+                        && issue.labels.iter().skip(1).any(|label| label.span.range.start == actual_borrow)),
+                        "{:?}", build.diagnostics());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn authored_nested_shared_identity_call_keeps_actual_issue_and_requires_resolved_edge() {
         let text = "%%start
 *u8(*u8) forward = fn(input) { input };

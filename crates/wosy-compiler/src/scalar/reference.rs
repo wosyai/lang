@@ -2883,7 +2883,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         ) {
                             let call_point = CfgPointId(self.cfg.points.len());
                             if let [argument] = argument_points.as_slice() {
-                                if same_module && checked_call_output && effect.returns_formal && !effect.joined_only
+                                if checked_call_output && effect.returns_formal && !effect.joined_only
                                     && effect.parameter == 0
                                 {
                                     author.prepare_shared_identity(call_point, *argument);
