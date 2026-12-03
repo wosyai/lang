@@ -2335,3 +2335,58 @@ core.require(false, { .stdout = "main"; .stderr = ""; .code = 17; .files = []; }
     check(Some("--main-flow-only"),0,b"");
     check(Some("--dependencies"),31,b"dependency");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn dependency_check_initializes_only_each_selected_own_target() {
+    let project=project();
+    let dep=project.0.join("application-dependency");
+    let library=project.0.join("library-dependency");
+    fs::create_dir_all(dep.join("src")).unwrap();
+    fs::create_dir_all(library.join("src")).unwrap();
+    fs::write(project.0.join("wosy.toml"),format!("{MANIFEST}\n[dependencies.a_dep]\npath = \"application-dependency\"\n[dependencies.z_lib]\npath = \"library-dependency\"\n")).unwrap();
+    fs::write(project.0.join("main.w"),"%%start\nbool ready = true;\n%%end").unwrap();
+    let manifest=r#"[package]
+name = "a_dep"
+source_root = "src"
+default_target = "active"
+[targets.active]
+root = "launcher.w"
+[targets.alternate]
+root = "src/not-selected.w"
+"#;
+    fs::write(dep.join("wosy.toml"),manifest).unwrap();
+    fs::write(library.join("wosy.toml"),"[package]\nname = \"z_lib\"\nsource_root = \"src\"\n").unwrap();
+    let failure=|label,code| format!(r#"core.require(false, {{ .stdout = "{label}"; .stderr = ""; .code = {code}; .files = []; }});"#);
+    fs::write(dep.join("launcher.w"),format!(r#"%%start
+{}
+shared = namespace a_dep "shared.w";
+core.require(shared.ready, {{ .stdout = "after"; .stderr = ""; .code = 21; .files = []; }});
+%%end"#,failure("entry",19))).unwrap();
+    fs::write(dep.join("src/shared.w"),format!("%%start\nbool ready = false;\n{}\n%%end",failure("import",20))).unwrap();
+    fs::write(dep.join("src/not-selected.w"),format!(r#"%%start
+{}
+bool(bool) dormant = fn(input) {{
+    core.require(input, {{ .stdout = "dormant"; .stderr = ""; .code = 23; .files = []; }});
+    input
+}};
+%%end"#,failure("alternate",22))).unwrap();
+    fs::write(library.join("src/library.w"),format!("%%start\n{}\n%%end",failure("no-library-entry",31))).unwrap();
+    let check=|scope,code,stdout:&[u8]| {
+        for profile in ["dev","wasm"] {
+            let mut args=vec!["check","--profile",profile];
+            args.extend(scope);
+            let output=std::process::Command::new(env!("CARGO_BIN_EXE_wosy"))
+                .current_dir(&project.0).args(&args).output().unwrap();
+            assert_eq!(output.status.code(),Some(code),"{args:?}: {}",String::from_utf8_lossy(&output.stderr));
+            assert_eq!(output.stdout,stdout,"{args:?}");
+        }
+    };
+    check(None,0,b"");
+    check(Some("--main-flow-only"),0,b"");
+    check(Some("--dependencies"),19,b"entryimportafterdormant");
+    check(Some("--dependencies"),19,b"entryimportafterdormant");
+    fs::write(dep.join("wosy.toml"),manifest.replace("default_target = \"active\"","default_target = \"alternate\"")).unwrap();
+    check(Some("--dependencies"),22,b"alternatedormant");
+    check(None,0,b"");
+}

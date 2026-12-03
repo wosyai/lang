@@ -234,7 +234,7 @@ pub(crate) fn load_with_dependency_roots<E: From<String>, S>(
                 roots.push(source.clone());
             }
         }
-        roots.sort_unstable();
+        roots.sort_unstable_by(|left,right| (&left.package,&left.path).cmp(&(&right.package,&right.path)));
         Some(roots)
     } else { None };
     let mut nodes = Vec::new();
