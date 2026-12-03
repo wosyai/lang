@@ -809,3 +809,40 @@ fn other_catalog_components(
     }
     Ok(protected)
 }
+
+#[cfg(test)]
+mod partial_owner_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn each_owner_and_roster_is_verified_once_even_with_many_partial_states() {
+        let id = |n| NodeId([n; 32]);
+        let modules = (1..=64).map(id).collect::<Vec<_>>();
+        let root = |roster| Node {
+            kind: Kind::SourcePreparation,
+            data: wosy_protocol::source_preparation_schema().to_vec(),
+            children: vec![id(90), id(91), id(92), roster, id(93)],
+        };
+        let row = |children| Node { kind: Kind::Dependencies, data: Vec::new(), children };
+        let graph = BTreeMap::from([
+            (id(70), root(id(71))), (id(71), row(modules.clone())),
+            (id(80), root(id(81))), (id(81), row(vec![id(1)])),
+        ]);
+        let mut reads = BTreeMap::new();
+        let mut read = |node| -> Result<Node> {
+            *reads.entry(node).or_insert(0) += 1;
+            graph.get(&node).cloned().ok_or("unknown fixture node".into())
+        };
+        let mut owner = PartialOwners::default();
+        owner.verify(id(70), Kind::SemanticCheckPartial, &[id(90), id(91), id(71)], &mut read).unwrap();
+        for _ in 0..4 {
+            for &module in &modules {
+                owner.verify(id(70), Kind::SemanticCheckModulePartial, &[id(90), module], &mut read).unwrap();
+            }
+        }
+        owner.verify(id(80), Kind::SemanticCheckModulePartial, &[id(90), id(1)], &mut read).unwrap();
+        assert!(owner.verify(id(80), Kind::SemanticCheckModulePartial, &[id(90), id(2)], &mut read).is_err());
+        assert_eq!(reads, BTreeMap::from([(id(70), 1), (id(71), 1), (id(80), 1), (id(81), 1)]));
+    }
+}
