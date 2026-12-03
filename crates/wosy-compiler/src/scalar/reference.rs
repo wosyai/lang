@@ -4974,6 +4974,18 @@ impl<'a> ReferenceFlowBuilder<'a> {
             _ if pointer_point.is_none() => vec![self.assignment_place(proof_place.as_ref(), span)?],
             _ => Vec::new(),
         };
+        if let (Some(author), CheckedReadSource::Place(ordinal), Some(_)) =
+            (&mut self.local_borrow, source, pointer_point)
+        {
+            if checked_pointee && !reads_checked_value && !reads_checked_aggregate
+                && matches!(proof_place.as_ref(), ScalarPlace::Field {
+                    base, field: ScalarFieldReference::Resolved(_), ..
+                } if matches!(base.as_ref(), ScalarPlace::Dereference { .. }))
+                && self.call_sites.structure.checked_types.places.get(&ordinal).is_some_and(aggregate::ordinary_value)
+            {
+                author.prepare_scalar_field_read(CfgPointId(self.cfg.points.len()));
+            }
+        }
         let event = CfgPointKind::ReadPlace {
             place: proof_place.into_owned(),
             pointer_point,
