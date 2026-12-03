@@ -706,7 +706,7 @@ bool(bool) dormant = fn(flag) {
                 let wosy_daemon::MainFlowInputPreparation::Ready(input)=checker.prepare_input(
                     selection.clone(),profile.into(),None,deadline).await.unwrap() else {panic!("missing package input")};
                 for expected in [MainFlowCheckOrigin::Derived,MainFlowCheckOrigin::Reused] {
-                    let MainFlowCheck::Ready(result)=checker.check(input.clone(),deadline).await.unwrap()
+                    let MainFlowCheck::Evaluated(result)=checker.check(input.clone(),deadline).await.unwrap()
                         else {panic!("missing package verdict")};
                     assert_eq!(result.origin(),expected);
                     let effects=result.report().ordered().iter().filter_map(|entry|match entry {
