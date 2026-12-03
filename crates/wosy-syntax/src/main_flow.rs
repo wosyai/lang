@@ -1,7 +1,8 @@
 //! Shared semantic-grammar contract for authored MainFlow queries.
 use super::{FreshParseResult, SourceIdentity, SyntaxKind as Kind};
 
-pub const MAIN_FLOW_SOURCE_CONTRACT: &str = "Wosy common MainFlowOnly semantic occurrences v2";
+// Append only: existing role streams keep their published shape receipts.
+pub const MAIN_FLOW_SOURCE_CONTRACT: &str = "Wosy common MainFlowOnly semantic occurrences v1";
 
 // The tag alphabet is semantic, not SyntaxKind's discriminants or Debug
 // spellings. Each receiver must explicitly bind its parser's node AND token
