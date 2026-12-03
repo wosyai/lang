@@ -2883,8 +2883,10 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         ) {
                             let call_point = CfgPointId(self.cfg.points.len());
                             if let [argument] = argument_points.as_slice() {
-                                if checked_call_output && effect.returns_formal && !effect.joined_only
-                                    && effect.parameter == 0
+                                // Returned-formal effects are exact direct identities
+                                // or declaration chains grounded in such an identity.
+                                // Replay still requires the resolved caller-argument edge.
+                                if checked_call_output && effect.returns_formal && effect.parameter == 0
                                 {
                                     author.prepare_shared_identity(call_point, *argument);
                                 }

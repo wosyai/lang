@@ -2407,6 +2407,7 @@ unit() examine = fn {
         let overlap = text.replace("unrelated = 3;", "value = 3;");
         let direct = "%%start\n*u8(*u8) forward = fn(input) { input };\n%%end";
         let wrapper = "%%start\n*u8(*u8) leaf = fn(input) { input };\n*u8(*u8) forward = fn(input) { leaf(input) };\n%%end";
+        let unclassified = direct.replace("{ input }", "{ *u8 copied = input; copied }");
         let decl = |source: &SourceIdentity, text: &str| {
             let parsed = crate::parse_source(source.clone(), text.to_owned(), &[]);
             assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
@@ -2415,7 +2416,7 @@ unit() examine = fn {
         for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
             for (program, imported, staged, valid) in [
                 (text, direct, true, true), (overlap.as_str(), direct, true, false),
-                (text, wrapper, false, true),
+                (text, wrapper, true, true), (text, unclassified.as_str(), false, true),
             ] {
                 let root = decl(&app, program);
                 let namespace = root.namespaces().next().unwrap();
@@ -2520,7 +2521,7 @@ unit(bool, bool) examine = fn(a, b) {
             ADMITTED_IDENTITY_REPLAYS.with(|count| count.set(0));
             let validated = derive_scalar_program_with_layout(&wrapper.result, layout);
             assert!(validated.diagnostics.is_empty(), "{:?}", validated.diagnostics);
-            assert_eq!(ADMITTED_IDENTITY_REPLAYS.with(|count| count.get()), 0, "forwarding wrapper is not an authored pure leaf");
+            assert!(ADMITTED_IDENTITY_REPLAYS.with(|count| count.get()) > 0, "grounded wrapper must replay the same resolved caller argument");
         }
     }
 
