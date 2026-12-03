@@ -33347,6 +33347,10 @@ core.require(false, {leaf_output});
                     Some(&super::super::inference::CheckedAccessKind::FixedIndex { extent: 2 }),
                 );
                 assert_eq!(body.structure.checked_access.len(), 1);
+                assert_eq!(body.checked_access_operands(shape.place),
+                    Some(super::super::reference::CheckedAccessOperands::FixedIndex {
+                        base: shape.base, index: shape.index, extent: 2,
+                    }));
                 (0, item, observed)
             }).collect::<Vec<_>>();
             let (outcome, result) = prepared::check_ordinary_package_with_fixed_index_observations(&project, &requests);

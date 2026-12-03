@@ -6995,6 +6995,17 @@ struct ContextualCallPlace {
     ty: ScalarType,
 }
 
+/// Operands recorded by the canonical typed place walk. The base is the
+/// actual place in the caller frame, never an extent independently re-read
+/// from another array. The source contract, not this shape, gives meaning
+/// to the bounds and null requirements.
+#[cfg(feature = "internal-checker")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CheckedAccessOperands {
+    FixedIndex { base: OccurrenceOrdinal, index: OccurrenceOrdinal, extent: u64 },
+    NonNull { pointer: OccurrenceOrdinal },
+}
+
 /// Structural access candidate, not evidence that any check can be omitted.
 #[derive(Debug, PartialEq)]
 pub(crate) struct FixedIndexReadShape<'a> {
@@ -7020,6 +7031,31 @@ pub(crate) struct SharedCheckedReadShape<'a> {
 }
 
 impl FunctionCallSites {
+    #[cfg(feature = "internal-checker")]
+    #[allow(dead_code)] // Consumed when the ordinary walker installs implicit helper activations.
+    pub(super) fn checked_access_operands(&self, place: OccurrenceOrdinal) -> Option<CheckedAccessOperands> {
+        let get = |edge| self.structure.edges.get(&(OccurrenceParent::Place(place), edge)).copied();
+        let checked = &self.structure.checked_types;
+        match *self.structure.checked_access.get(&place)? {
+            CheckedAccessKind::FixedIndex { extent } => {
+                let OccurrenceNode::Place(base) = get(OccurrenceEdge::PlaceBase)? else { return None; };
+                let OccurrenceNode::Expression(index) = get(OccurrenceEdge::PlaceIndex)? else { return None; };
+                let ScalarType::Array { length, .. } = checked.places.get(&base)? else { return None; };
+                if *length != extent || checked.expressions.get(&index)? != &ScalarType::U64 {
+                    return None;
+                }
+                Some(CheckedAccessOperands::FixedIndex { base, index, extent })
+            }
+            CheckedAccessKind::NonNull => {
+                let OccurrenceNode::Expression(pointer) = get(OccurrenceEdge::DereferencePointer)? else { return None; };
+                if !matches!(checked.expressions.get(&pointer)?, ScalarType::CheckedReference { .. }) {
+                    return None;
+                }
+                Some(CheckedAccessOperands::NonNull { pointer })
+            }
+        }
+    }
+
     #[allow(dead_code)] // Structural handoff only; no guard control.
     pub(super) fn shared_checked_read_shape(&self, read: OccurrenceOrdinal) -> Option<SharedCheckedReadShape<'_>> {
         let edges = &self.structure.edges;
