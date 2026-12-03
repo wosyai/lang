@@ -33319,6 +33319,12 @@ core.require(false, {leaf_output});
                     .filter(|local| body.fixed_index_read_shape(local.source).is_some());
                 let observed = reads.next().unwrap().source;
                 assert!(reads.next().is_none());
+                let shape = body.fixed_index_read_shape(observed).unwrap();
+                assert_eq!(
+                    body.structure.checked_access.get(&shape.place),
+                    Some(&super::super::inference::CheckedAccessKind::FixedIndex { extent: 2 }),
+                );
+                assert_eq!(body.structure.checked_access.len(), 1);
                 (0, item, observed)
             }).collect::<Vec<_>>();
             let (outcome, result) = prepared::check_ordinary_package_with_fixed_index_observations(&project, &requests);
