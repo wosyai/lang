@@ -816,6 +816,7 @@ impl SourceStore {
                 return Err("retirement candidate has contradictory source publication state".into());
             }
             super::semantic_snapshot::retire_independent_checks(&mut tx, root)?;
+            super::semantic_snapshot::retire_check_partials(&mut tx, root)?;
             tx.set(&retired, &root.0)?;
             tx.delete(&key(SNAPSHOT_ROOTS, root))?;
         }

@@ -16,6 +16,75 @@ const SEMANTIC_QUERIES: u8 = 17;
 // Source-attached queries are evictable with their exact authored root and
 // are not durable pins. The key permits a bounded prefix scan for retirement.
 pub(super) const INDEPENDENT_CHECKS: u8 = 19;
+const CHECK_PARTIAL_BY_SUPPORT: u8 = 20;
+const CHECK_PARTIAL_BY_OWNER: u8 = 21;
+
+#[derive(Serialize, Deserialize)]
+struct PartialCheckProjection {
+    support_key: NodeId,
+    owner: NodeId,
+    bytes: Vec<u8>,
+}
+
+fn partial_context(input: &super::MainFlowSourceInput, epoch: super::MainFlowSemanticEpoch,
+    proof: NodeId) -> Result<NodeId> {
+    let mut hash = blake3::Hasher::new_derive_key("Wosy Check partial support v1");
+    for component in input.checkpoint_support() {
+        hash.update(&component.0);
+    }
+    hash.update(&epoch.checker_image.0).update(&epoch.semantic_policy.0)
+        .update(&epoch.result_schema.0).update(&proof.0)
+        .update(&input.layout().pointer_size.to_be_bytes())
+        .update(&input.layout().pointer_alignment.to_be_bytes());
+    serde_json::to_writer(&mut hash, &(&input.selection().project, &input.selection().target, input.profile()))?;
+    Ok(NodeId(*hash.finalize().as_bytes()))
+}
+
+fn partial_index(namespace: u8, first: NodeId, last: NodeId) -> [u8; 65] {
+    let mut index = [0; 65];
+    index[..33].copy_from_slice(&key(namespace, first));
+    index[33..].copy_from_slice(&last.0);
+    index
+}
+
+fn read_partial_projection(tx: &Transaction, pointer: &[u8], support_key: NodeId,
+    owner: NodeId) -> Result<(NodeId, Node, PartialCheckProjection)> {
+    let id = NodeId(pointer.try_into().map_err(|_| "invalid Check partial index pointer")?);
+    let node = read_verified_node_with(tx, id, |_| Ok(()))?;
+    if node.kind != Kind::SemanticCheckPartial { return Err("invalid Check partial projection".into()); }
+    let record: PartialCheckProjection = serde_json::from_slice(&node.data)?;
+    if record.owner != owner || record.support_key != support_key {
+        return Err("Check partial projection index mismatch".into());
+    }
+    Ok((id, node, record))
+}
+
+pub(super) fn retire_check_partials(tx: &mut Transaction, owner: NodeId) -> Result<()> {
+    let prefix = key(CHECK_PARTIAL_BY_OWNER, owner);
+    let mut removals = Vec::new();
+    {
+        let mut rows = tx.range(prefix.as_slice(), [CHECK_PARTIAL_BY_OWNER + 1].as_slice())?;
+        rows.seek_first()?;
+        while rows.valid() && rows.key().user_key().starts_with(&prefix) {
+            let row = rows.key();
+            let support_key = NodeId(row.user_key()[33..].try_into().map_err(|_| "invalid Check partial owner index")?);
+            let value = rows.value_ref()?;
+            let (id, node, _) = read_partial_projection(tx, value.as_ref(), support_key, owner)?;
+            removals.push((support_key, id, node));
+            rows.next()?;
+        }
+    }
+    for (support_key, id, node) in removals {
+        let reverse = partial_index(CHECK_PARTIAL_BY_SUPPORT, support_key, owner);
+        if tx.get_for_update(&reverse)?.as_deref() != Some(id.0.as_slice()) {
+            return Err("Check partial reverse index mismatch".into());
+        }
+        tx.delete(&reverse)?;
+        tx.delete(&partial_index(CHECK_PARTIAL_BY_OWNER, owner, support_key))?;
+        delete_semantic_node(tx, id, &node)?;
+    }
+    Ok(())
+}
 
 pub(super) fn independent_check_prefix(root: NodeId) -> [u8; 33] {
     key(INDEPENDENT_CHECKS, root)
@@ -124,6 +193,70 @@ pub(super) struct IndependentCheckPlan {
 }
 
 impl SourceStore {
+    pub(super) fn find_check_partial(
+        &self, input: &super::MainFlowSourceInput, epoch: super::MainFlowSemanticEpoch,
+        proof: NodeId,
+    ) -> Result<Option<Vec<u8>>> {
+        let support_key = partial_context(input, epoch, proof)?;
+        let Some((tx, _read)) = self.begin_source_read(input.selection().root)? else { return Ok(None); };
+        let prefix = key(CHECK_PARTIAL_BY_SUPPORT, support_key);
+        let mut rows = tx.range(prefix.as_slice(), [CHECK_PARTIAL_BY_SUPPORT + 1].as_slice())?;
+        rows.seek_first()?;
+        if !rows.valid() || !rows.key().user_key().starts_with(&prefix) { return Ok(None); }
+        let row = rows.key();
+        let owner = NodeId(row.user_key()[33..].try_into().map_err(|_| "invalid Check partial support index")?);
+        let value = rows.value_ref()?;
+        let (id, node, partial) = read_partial_projection(&tx, value.as_ref(), support_key, owner)?;
+        if tx.get(&partial_index(CHECK_PARTIAL_BY_OWNER, owner, support_key))?.as_deref() != Some(id.0.as_slice())
+            || node.children != input.checkpoint_support()
+        {
+            return Err("Check partial was not derived from selected support".into());
+        }
+        let marker = tx.get(&key(SNAPSHOT_ROOTS, owner))?.ok_or("retired Check partial owner")?;
+        super::check_source_marker(owner, &marker)?;
+        Ok(Some(partial.bytes))
+    }
+
+    pub(super) fn stage_check_partial(
+        &self, input: &super::MainFlowSourceInput, epoch: super::MainFlowSemanticEpoch,
+        proof: NodeId, bytes: Vec<u8>,
+    ) -> Result<Option<IndependentCheckPlan>> {
+        let owner = input.selection().root;
+        let support_key = partial_context(input, epoch, proof)?;
+        let Some((read, source)) = self.begin_source_read(owner)? else { return Ok(None); };
+        let parent = read_verified_node_with(&read, owner, |_| Ok(()))?;
+        let parts = source_preparation_parts(&parent).ok_or("invalid authored Check partial owner")?;
+        let children = input.checkpoint_support();
+        if children != [parts.config, parts.executable, parts.dependencies] {
+            return Err("invalid selected Check partial support".into());
+        }
+        drop(read);
+        let mut tx = self.tree.begin()?;
+        tx.set_durability(Durability::Immediate);
+        let Some(marker) = tx.get_for_update(&key(SNAPSHOT_ROOTS, owner))? else { return Ok(None); };
+        super::check_source_marker(owner, &marker)?;
+        let node = Node {
+            kind: Kind::SemanticCheckPartial,
+            data: serde_json::to_vec(&PartialCheckProjection { support_key, owner, bytes })?,
+            children: children.into(),
+        };
+        let id = Node::id(&node.encode());
+        let reverse = partial_index(CHECK_PARTIAL_BY_SUPPORT, support_key, owner);
+        let primary = partial_index(CHECK_PARTIAL_BY_OWNER, owner, support_key);
+        let old = tx.get_for_update(&primary)?;
+        if old != tx.get_for_update(&reverse)? { return Err("Check partial index mismatch".into()); }
+        if old.as_deref() == Some(id.0.as_slice()) { return Ok(None); }
+        if let Some(old) = old {
+            let (old, projection, _) = read_partial_projection(&tx, &old, support_key, owner)?;
+            delete_semantic_node(&mut tx, old, &projection)?;
+        }
+        intern(&mut tx, id, &node)?;
+        tx.set(&primary, &id.0)?;
+        tx.set(&reverse, &id.0)?;
+        self.tree.flush_wal(true)?;
+        Ok(Some(IndependentCheckPlan { id, tx, _source: source }))
+    }
+
     /// A complete packet shares the exact historical Check component format,
     /// but needs no Build, builder, IR, or durable multi-query SnapshotRoot.
     pub(super) fn stage_independent_check(
