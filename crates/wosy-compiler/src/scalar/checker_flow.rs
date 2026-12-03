@@ -2704,6 +2704,10 @@ struct IntegerRoots<'a> {
     ready_unit_arguments: std::collections::VecDeque<(usize, ComputedUnitOperands)>,
     reached_obligation: bool,
     proof_reflexive_branches: bool,
+    #[cfg(feature = "internal-checker")]
+    checked_read_resume: Option<CheckedReadResume>,
+    #[cfg(feature = "internal-checker")]
+    linked_checked_reads: bool,
 }
 
 impl<'a> IntegerRoots<'a> {
@@ -11555,6 +11559,23 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                                         path.append_ordinary_copy(axis, roots)?;
                                     }
                                     CheckerSnapshotReadIndex::ArrayPath(prepared) => {
+                                        if SUSPEND_CALL && roots.linked_checked_reads {
+                                            let read = origin.source;
+                                            let shape = calls.fixed_index_read_shape(read)?;
+                                            let place = shape.place;
+                                            match roots.checked_read_resume.take() {
+                                                Some(CheckedReadResume::Returned { place: resumed_place, read: resumed_read })
+                                                    if (resumed_place, resumed_read) == (place, read) => {}
+                                                None => {
+                                                    roots.checked_read_resume = Some(CheckedReadResume::Pending { place, read });
+                                                    *cursor = IntegerBlockCursor {
+                                                        block, next: next.checked_sub(1)?, depth, path, branches, terminal, guard,
+                                                    };
+                                                    return Some(IntegerControl::PendingCall(ExactCallEffect::CheckedFixedRead { place, read }));
+                                                }
+                                                _ => return None,
+                                            }
+                                        }
                                         charge_call_work(roots.ordinary_local_work.get_or_insert(0), prepared.len().saturating_add(1))?;
                                         let mut steps = Vec::with_capacity(prepared.len());
                                         for step in prepared.iter() {
@@ -11740,12 +11761,24 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
     }
 }
 
+/// A policy invocation borrows the reached caller point. Pending and
+/// returned are disjoint; only the ordinary child-return edge can release
+/// the original read's continuation.
+#[cfg(feature = "internal-checker")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CheckedReadResume {
+    Pending { place: OccurrenceOrdinal, read: OccurrenceOrdinal },
+    Returned { place: OccurrenceOrdinal, read: OccurrenceOrdinal },
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum ExactCallEffect<'a> {
     Unit(OccurrenceOrdinal),
     Scalar { call: OccurrenceOrdinal, binding: Option<&'a ReferenceBindingId>, ty: &'a ScalarType },
     #[cfg(feature = "internal-checker")]
     TailInteger { call: OccurrenceOrdinal, ty: &'a ScalarType },
+    #[cfg(feature = "internal-checker")]
+    CheckedFixedRead { place: OccurrenceOrdinal, read: OccurrenceOrdinal },
 }
 
 impl ExactCallEffect<'_> {
@@ -11754,6 +11787,8 @@ impl ExactCallEffect<'_> {
             Self::Unit(call) | Self::Scalar { call, .. } => call,
             #[cfg(feature = "internal-checker")]
             Self::TailInteger { call, .. } => call,
+            #[cfg(feature = "internal-checker")]
+            Self::CheckedFixedRead { place, .. } => place,
         }
     }
 
@@ -11763,6 +11798,8 @@ impl ExactCallEffect<'_> {
             Self::Scalar { ty, .. } => ty,
             #[cfg(feature = "internal-checker")]
             Self::TailInteger { ty, .. } => ty,
+            #[cfg(feature = "internal-checker")]
+            Self::CheckedFixedRead { .. } => &ScalarType::Unit,
         }
     }
 }
@@ -12521,8 +12558,46 @@ impl<'a> ExactCallCursor<'a> {
         Some(())
     }
 
+    #[cfg(feature = "internal-checker")]
+    pub(super) fn use_linked_checked_reads(&mut self) {
+        self.roots.linked_checked_reads = true;
+    }
+
+    #[cfg(feature = "internal-checker")]
+    pub(super) fn fixed_read_arguments(
+        &self, calls: &FunctionCallSites, place: OccurrenceOrdinal, read: OccurrenceOrdinal,
+    ) -> Option<(BigInt, BigInt)> {
+        use super::reference::CheckedAccessOperands;
+        if self.roots.checked_read_resume != Some(CheckedReadResume::Pending { place, read }) {
+            return None;
+        }
+        let shape = calls.fixed_index_read_shape(read)?;
+        let CheckedAccessOperands::FixedIndex { base, index, extent } = calls.checked_access_operands(place)?
+            else { return None; };
+        if shape.place != place || shape.base != base || shape.index != index {
+            return None;
+        }
+        let value = self.contextual_singleton(shape.index_binding, &ScalarType::U64)?;
+        Some((value.clone(), BigInt::from(extent)))
+    }
+
     pub(super) fn resume(&mut self, effect: ExactCallEffect<'a>, caller_axis: Option<usize>, result: ActualCallResult) -> Option<()> {
         match (effect, result) {
+            #[cfg(feature = "internal-checker")]
+            (ExactCallEffect::CheckedFixedRead { place, read }, ActualCallResult::Unit) => {
+                if caller_axis.is_some()
+                    || self.roots.checked_read_resume != Some(CheckedReadResume::Pending { place, read })
+                { return None; }
+                self.roots.checked_read_resume = Some(CheckedReadResume::Returned { place, read });
+            }
+            #[cfg(feature = "internal-checker")]
+            (ExactCallEffect::CheckedFixedRead { place, read }, ActualCallResult::EmptyUnit) => {
+                if caller_axis.is_some()
+                    || self.roots.checked_read_resume != Some(CheckedReadResume::Pending { place, read })
+                { return None; }
+                self.roots.checked_read_resume = None;
+                self.block.path = IntegerInputs::default();
+            }
             #[cfg(feature = "internal-checker")]
             (ExactCallEffect::TailInteger { ty, .. }, ActualCallResult::PartitionedInteger(pieces))
                 if caller_axis.is_some() && self.tail == Some(ty) && self.roots.allow_real_integer_tail_call
