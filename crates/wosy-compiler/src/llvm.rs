@@ -359,14 +359,7 @@ struct EmitState<'ctx, 'module> {
 
     runtime_array_live: BTreeMap<String, PointerValue<'ctx>>,
     mutable_runtime_allocations: BTreeSet<(u32, u32)>,
-    invalidations: BTreeMap<
-        (u32, u32),
-        (
-            CoreOperationId,
-            Vec<InvalidationCandidate>,
-            InvalidationInputs,
-        ),
-    >,
+    invalidations: BTreeMap<CheckedEffectSite, CheckedEffect>,
     automatic_return_result_owners: BTreeMap<String, ScalarAutomaticReturnResult>,
     globals: &'module GlobalNames<'ctx, 'module>,
     all_globals: &'module BTreeMap<String, GlobalStorage<'ctx>>,
@@ -671,19 +664,28 @@ fn runtime_allocation_access<'ctx>(
     (mutable, indexed, borrowed, portable)
 }
 
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum CheckedEffectSite {
+    Occurrence(usize),
+    LegacySpan(u32, u32),
+}
+
+type CheckedEffect = (CoreOperationId, Vec<InvalidationCandidate>, InvalidationInputs);
+
+impl EmitState<'_, '_> {
+    fn checked_effect(&self, expression: &ScalarExpression, span: wosy_syntax::ByteSpan) -> Option<&CheckedEffect> {
+        let site = match self.body_call_nodes {
+            Some(nodes) => CheckedEffectSite::Occurrence(nodes.expression_ordinal(expression)?),
+            None => CheckedEffectSite::LegacySpan(span.start, span.end),
+        };
+        self.invalidations.get(&site)
+    }
+}
+
 fn resolved_invalidations(
     reference_cfg: &ScalarReferenceCfg,
-) -> Result<
-    BTreeMap<
-        (u32, u32),
-        (
-            CoreOperationId,
-            Vec<InvalidationCandidate>,
-            InvalidationInputs,
-        ),
-    >,
-    String,
-> {
+    prepared: bool,
+) -> Result<BTreeMap<CheckedEffectSite, CheckedEffect>, String> {
     let mut events = BTreeMap::new();
     for point in &reference_cfg.points {
         let (operation, candidates, inputs) = match &point.kind {
@@ -698,20 +700,26 @@ fn resolved_invalidations(
             } => (CoreOperationId::Free, candidates, InvalidationInputs::Free),
             _ => continue,
         };
-        if !reference_cfg.points.iter().any(|call| {
-            call.source_span == point.source_span && matches!(&call.kind,
-                CfgPointKind::Call { target: ResolvedCallTarget::Core(target), .. } if *target == operation)
-        }) {
-            return Err("core invalidation lacks a resolved call target".to_owned());
-        }
+        let site = if prepared {
+            let occurrence = *reference_cfg.checked_effect_calls.get(&point.id)
+                .ok_or("checked allocation effect lacks its typed callable occurrence")?;
+            CheckedEffectSite::Occurrence(occurrence)
+        } else {
+            if !reference_cfg.points.iter().any(|call| {
+                call.source_span == point.source_span && matches!(&call.kind,
+                    CfgPointKind::Call { target: ResolvedCallTarget::Core(target), .. } if *target == operation)
+            }) {
+                return Err("core invalidation lacks a resolved call target".to_owned());
+            }
+            let range = point.source_span.range;
+            CheckedEffectSite::LegacySpan(range.start, range.end)
+        };
         if candidates.is_empty() {
             return Err("core invalidation lacks a resolved allocation place".to_owned());
         }
-        let range = point.source_span.range;
-        events.insert(
-            (range.start, range.end),
-            (operation, candidates.clone(), inputs),
-        );
+        if events.insert(site, (operation, candidates.clone(), inputs)).is_some() {
+            return Err("duplicate checked allocation effect for one callable site".to_owned());
+        }
     }
     Ok(events)
 }
@@ -3794,7 +3802,7 @@ fn emit_function<'ctx, 'module>(
         observed_runtime_allocations: reference_cfg.observed_runtime_allocations.clone(),
         runtime_array_live: BTreeMap::new(),
         mutable_runtime_allocations,
-        invalidations: resolved_invalidations(reference_cfg)?,
+        invalidations: resolved_invalidations(reference_cfg, body_call_nodes.is_some())?,
         automatic_return_result_owners: BTreeMap::new(),
         globals: &names.globals,
         all_globals: globals,
@@ -4211,7 +4219,7 @@ fn emit_project_function<'ctx, 'module>(
         observed_runtime_allocations: reference_cfg.observed_runtime_allocations.clone(),
         runtime_array_live: BTreeMap::new(),
         mutable_runtime_allocations,
-        invalidations: resolved_invalidations(reference_cfg)?,
+        invalidations: resolved_invalidations(reference_cfg, body_call_nodes.is_some())?,
         automatic_return_result_owners: BTreeMap::new(),
         globals: &names.globals,
         all_globals: globals,

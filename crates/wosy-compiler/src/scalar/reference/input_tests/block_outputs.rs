@@ -41,6 +41,7 @@ fn checked_tail_conditional_publishes_one_producer_with_ordered_outputs() {
         overload_arms: Vec::new(),
         reference_cfg: ScalarReferenceCfg {
             primary_call_points: HashMap::new(),
+            checked_effect_calls: HashMap::new(),
             runtime_array_read_sites: HashMap::new(),
             runtime_array_child_sites: Vec::new(),
             runtime_array_exclusive_sites: HashMap::new(),
@@ -223,6 +224,7 @@ fn check_detached_tail_conditional(text: &str, check: impl Fn(&ScalarReferenceCf
             overload_arms: Vec::new(),
             reference_cfg: ScalarReferenceCfg {
                 primary_call_points: HashMap::new(),
+                checked_effect_calls: HashMap::new(),
                 runtime_array_read_sites: HashMap::new(),
                 runtime_array_child_sites: Vec::new(),
                 runtime_array_exclusive_sites: HashMap::new(),

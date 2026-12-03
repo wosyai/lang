@@ -659,6 +659,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             origin_index: ReferenceOriginIndex::default(),
             cfg: ScalarReferenceCfg {
                 primary_call_points: HashMap::new(),
+                checked_effect_calls: HashMap::new(),
                 runtime_array_read_sites: HashMap::new(),
                 runtime_array_child_sites: Vec::new(),
                 runtime_array_exclusive_sites: HashMap::new(),
@@ -2592,7 +2593,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         },
                         _ => unreachable!("invalidation operation"),
                     };
-                    self.point(
+                    let effect = self.point(
                         CfgPointKind::Invalidate {
                             address_point,
                             candidates: Vec::new(),
@@ -2607,6 +2608,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         scope,
                         BTreeSet::new(),
                     );
+                    self.cfg.checked_effect_calls.insert(effect, ordinal.0);
                 }
                 if target == ResolvedCallTarget::Core(CoreOperationId::Free) {
                     if let Some(address_point) = checked_release_address {
@@ -2625,6 +2627,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             scope,
                             BTreeSet::new(),
                         );
+                        self.cfg.checked_effect_calls.insert(release, ordinal.0);
                         if matches!(arguments.as_slice(), [ScalarExpression::CheckedAddress { .. }])
                             && self.proof_points.indexed_owner_borrows.contains_key(&address_point)
                         {
@@ -22980,7 +22983,7 @@ u64(u64,u64) inspect = fn(first, second) {
             ],
             initial_points: Vec::new(), allocations: BTreeSet::new(), facts: Vec::new(),
             specialized_policies: Vec::new(), guarded_scalar_allocation: None,
-            observed_runtime_allocations: None, primary_call_points: HashMap::new(),
+            observed_runtime_allocations: None, primary_call_points: HashMap::new(), checked_effect_calls: HashMap::new(),
             runtime_array_read_sites: HashMap::new(), runtime_array_child_sites: Vec::new(),
             runtime_array_exclusive_sites: HashMap::new(), runtime_array_field_sites: HashMap::new(),
             raw_indexed_array_roots: Default::default(),

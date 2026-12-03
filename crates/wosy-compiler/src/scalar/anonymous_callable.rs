@@ -780,7 +780,8 @@ fn check_isolated_arm_with_declarations(
         reference_cfg: ScalarReferenceCfg {
             facts: Vec::new(), points: Vec::new(), initial_points: Vec::new(), allocations: BTreeSet::new(),
             specialized_policies: Vec::new(), observed_runtime_allocations: None, guarded_scalar_allocation: None,
-            primary_call_points: HashMap::new(), runtime_array_read_sites: HashMap::new(),
+            primary_call_points: HashMap::new(),
+            checked_effect_calls: HashMap::new(), runtime_array_read_sites: HashMap::new(),
             runtime_array_child_sites: Vec::new(), runtime_array_exclusive_sites: HashMap::new(),
             runtime_array_field_sites: HashMap::new(),
             raw_indexed_array_roots: Default::default(),

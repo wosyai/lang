@@ -1066,7 +1066,7 @@ pub(super) fn release_indexed_root<'ctx>(
         mutability, .. }] = arguments.as_slice()
         else { return Err("indexed array release lost its exact owner".into()); };
     if !matches!(nodes.target(expression)?, crate::scalar::ResolvedCallTarget::Core(CoreOperationId::Free))
-        || !matches!(state.invalidations.get(&(span.start, span.end)),
+        || !matches!(state.checked_effect(expression, *span),
             Some((CoreOperationId::Free, candidates, crate::scalar::InvalidationInputs::Free)) if candidates.len() == 1)
         || nodes.expression_ordinal(address) != Some(release.address)
         || nodes.place_ordinal(place) != Some(release.place) || *mutability != release.mode
@@ -1123,7 +1123,7 @@ pub(super) fn release_indexed_child<'ctx>(
         else { return Err("indexed child release lost its exact checked field".into()); };
     let projection = release.projection();
     if !matches!(nodes.target(expression)?, crate::scalar::ResolvedCallTarget::Core(CoreOperationId::Free))
-        || !matches!(state.invalidations.get(&(span.start, span.end)),
+        || !matches!(state.checked_effect(expression, *span),
             Some((CoreOperationId::Free, candidates, crate::scalar::InvalidationInputs::Free)) if candidates.len() == 1)
         || nodes.expression_ordinal(address) != Some(release.address)
         || *mutability != release.mode || !matches_borrow_path(nodes, place, &projection)

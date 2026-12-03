@@ -708,6 +708,8 @@ pub struct ScalarReferenceCfg {
     #[serde(skip)]
     pub(crate) primary_call_points: HashMap<reference::OccurrenceOrdinal, CfgPointId>,
     #[serde(skip)]
+    pub(crate) checked_effect_calls: HashMap<CfgPointId, usize>,
+    #[serde(skip)]
     pub(crate) runtime_array_read_sites: HashMap<CfgPointId, RuntimeArrayReadSite>,
     #[serde(skip)]
     pub(crate) runtime_array_child_sites: Vec<RuntimeArrayChildSite>,
@@ -752,6 +754,7 @@ impl ScalarReferenceCfg {
             observed_runtime_allocations: None,
             guarded_scalar_allocation: None,
             primary_call_points: HashMap::new(),
+            checked_effect_calls: HashMap::new(),
             runtime_array_read_sites: HashMap::new(),
             runtime_array_child_sites: Vec::new(),
             runtime_array_exclusive_sites: HashMap::new(),
@@ -4191,6 +4194,7 @@ fn derive_function(node: &CstNode) -> ScalarFunction {
         overload_arms: Vec::new(),
         reference_cfg: ScalarReferenceCfg {
             primary_call_points: HashMap::new(),
+            checked_effect_calls: HashMap::new(),
             runtime_array_read_sites: HashMap::new(),
             runtime_array_child_sites: Vec::new(),
             runtime_array_exclusive_sites: HashMap::new(),
@@ -4300,6 +4304,7 @@ fn derive_overload(node: &CstNode) -> ScalarFunction {
                 overload_arms: Vec::new(),
                 reference_cfg: ScalarReferenceCfg {
                     primary_call_points: HashMap::new(),
+                    checked_effect_calls: HashMap::new(),
                     runtime_array_read_sites: HashMap::new(),
                     runtime_array_child_sites: Vec::new(),
                     runtime_array_exclusive_sites: HashMap::new(),
@@ -4335,6 +4340,7 @@ fn derive_overload(node: &CstNode) -> ScalarFunction {
         overload_arms: arms,
         reference_cfg: ScalarReferenceCfg {
             primary_call_points: HashMap::new(),
+            checked_effect_calls: HashMap::new(),
             runtime_array_read_sites: HashMap::new(),
             runtime_array_child_sites: Vec::new(),
             runtime_array_exclusive_sites: HashMap::new(),

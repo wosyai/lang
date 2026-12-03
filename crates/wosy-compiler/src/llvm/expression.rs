@@ -254,8 +254,8 @@ pub(super) fn emit_expression<'ctx, 'module>(
             if emit_module_array_effect(context, state, &selected, arguments, None)? {
                 return Ok(EmitValue::Unit);
             }
-            if uses_invalidation_event(state, &selected, *span)? {
-                return emit_core_invalidation(context, state, *span, arguments, None);
+            if uses_invalidation_event(state, &selected, expression, *span)? {
+                return emit_core_invalidation(context, state, expression, *span, arguments, None);
             }
             if receiver == Some("core") && name == "alloc" {
                 return emit_core_alloc(context, state, arguments);
@@ -516,10 +516,11 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
                 || super::projected_owner::release_indexed_child(context, state, expression)? {
                 return Ok(EmitValue::Unit);
             }
-            if uses_invalidation_event(state, &selected, *span)? {
+            if uses_invalidation_event(state, &selected, expression, *span)? {
                 return emit_core_invalidation(
                     context,
                     state,
+                    expression,
                     *span,
                     arguments,
                     Some(ProjectCallScope { module, modules }),
@@ -1468,9 +1469,10 @@ fn emit_module_array_effect<'ctx, 'module>(
 fn uses_invalidation_event(
     state: &EmitState<'_, '_>,
     selected: &Option<PreparedCall<'_>>,
+    expression: &ScalarExpression,
     span: wosy_syntax::ByteSpan,
 ) -> Result<bool, String> {
-    let Some((operation, _, _)) = state.invalidations.get(&(span.start, span.end)) else {
+    let Some((operation, _, _)) = state.checked_effect(expression, span) else {
         return Ok(false);
     };
     if let Some(PreparedCall::Core(selected)) = selected {
@@ -1484,13 +1486,13 @@ fn uses_invalidation_event(
 fn emit_core_invalidation<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
+    expression: &ScalarExpression,
     span: wosy_syntax::ByteSpan,
     arguments: &[ScalarExpression],
     project: Option<ProjectCallScope<'_>>,
 ) -> Result<EmitValue<'ctx>, String> {
     let (operation, candidates, inputs) = state
-        .invalidations
-        .get(&(span.start, span.end))
+        .checked_effect(expression, span)
         .cloned()
         .ok_or_else(|| "core invalidation lacks a typed CFG event".to_owned())?;
     if operation == CoreOperationId::Free
