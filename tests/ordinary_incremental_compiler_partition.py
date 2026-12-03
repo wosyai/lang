@@ -142,12 +142,13 @@ main_artifact = "main"
     assert selected_source() == (edited, edit_generation)
     assert not invoke("run", True, "verify")
 
-    # Reverting bytes creates another generation and cannot use the changed
-    # generation's partition, even though it recovers the initial digest.
+    # Reverting bytes creates a new source generation. It may reuse only the
+    # original authenticated compiler partition, not the edited partition or
+    # the opaque builder's binary.
     source.write_text(original)
     reverted_msg = invoke("build", True)
-    assert "compared over local Unix socket for app:dev" in reverted_msg, reverted_msg
-    assert "reused compiler LLVM" not in reverted_msg, reverted_msg
+    assert "reused compiler LLVM" in reverted_msg, reverted_msg
+    assert "compared over local Unix socket for app:dev" not in reverted_msg, reverted_msg
     reverted, revert_generation = selected_source()
     assert revert_generation > edit_generation and reverted != edited
     assert reverted == initial[0]
@@ -163,7 +164,7 @@ main_artifact = "main"
     assert len(invocations) == 12
     comparisons = sum("compared over local Unix socket" in message for _, message in build_messages)
     reuses = sum("reused compiler LLVM" in message for _, message in build_messages)
-    assert (comparisons, reuses) == (6, 4)
+    assert (comparisons, reuses) == (5, 5)
     print(json.dumps({"fresh_socket_comparisons": comparisons, "retained_llvm_hits": reuses,
         "configured_builds": len(invocations), "ordinary_default_builds": sum(not opt for opt, _ in build_messages),
         "guarded_fallback_builds": sum("requires a project-owned source store" in message for _, message in build_messages),
