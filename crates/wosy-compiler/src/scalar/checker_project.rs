@@ -2082,6 +2082,31 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                 _ => None,
             };
             #[cfg(feature = "internal-checker")]
+            let external_integer = match (passive_receiver, topology.call_targets.get(&outputs.primary)) {
+                (Some(receiver), Some(ModuleInitializationCallTarget::Extern(declaration)))
+                    if is_integer_type(&receiver.ty) =>
+                {
+                    // No implementation to evaluate. Resolve the already
+                    // typed ABI call, but take its result from the complete
+                    // scalar domain, never from an invented host contract.
+                    if &declaration.source != source || !matches!(binding.value, ScalarExpression::Call { .. }) {
+                        return Err(ProjectCheck::Unsupported);
+                    }
+                    let signature = topology.checked_call_signatures.get(&outputs.primary)
+                        .ok_or(ProjectCheck::MissingRootOccurrences)?;
+                    if !matches!(signature.outputs.outputs.as_slice(), [output] if output.ty == receiver.ty)
+                        || signature.parameters.iter().enumerate().any(|(index, parameter)|
+                            exact_typed_call_argument_at(structure, outputs.primary, index, false,
+                                |at, ty| initialized_scalar_initializer_argument(topology, storage, at, ty))
+                                .is_none_or(|(ty, value)| ty != parameter || !integer_literal_fits_type(value, ty)))
+                    {
+                        return Err(ProjectCheck::Unsupported);
+                    }
+                    Some(IntegerSet::from_type(&receiver.ty).ok_or(ProjectCheck::Unsupported)?)
+                }
+                _ => None,
+            };
+            #[cfg(feature = "internal-checker")]
             let passive_float = passive_receiver.and_then(|receiver|
                 prepared_closed_float_initializer(&binding.value,outputs.primary,structure,&receiver.ty)
                     .or_else(|| current_passive_float_projection(topology,storage,outputs.primary,&binding.value,
@@ -2155,7 +2180,7 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
             }
             #[cfg(feature = "internal-checker")]
             if startup_trace_requested(failures) && !passive_literal && passive_return.is_none() && passive_import.is_none()
-                && passive_float.is_none() && observed_f64_return.is_none() && passive_integer.is_none() && passive_enum.is_none()
+                && external_integer.is_none() && passive_float.is_none() && observed_f64_return.is_none() && passive_integer.is_none() && passive_enum.is_none()
                 && passive_boolean.is_none() && !matches!(binding.value, ScalarExpression::Boolean { .. } | ScalarExpression::Char { .. })
                 && !(matches!(binding.value, ScalarExpression::If { .. }) && startup_ordinary_scalars_requested(failures))
                 && !(matches!(binding.value, ScalarExpression::Call { .. }) && failures.as_ref()
@@ -2202,6 +2227,18 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                 return Err(ProjectCheck::Unsupported);
             }
             let value = match (&receiver.ty, &binding.value) {
+                #[cfg(feature = "internal-checker")]
+                (ty, _) if external_integer.is_some() => {
+                    if let Some(trace) = failures.as_deref().and_then(|effects| effects.startup_search.as_ref()) {
+                        let span = topology.occurrences.get(outputs.primary.0)
+                            .ok_or(ProjectCheck::MissingRootOccurrences)?.span;
+                        let occurrence = wosy_syntax::SourceSpan::new(source.clone(), span);
+                        let mut trace = trace.borrow_mut();
+                        trace.append(failure_search::PathStep::Call(occurrence.clone())).ok_or(ProjectCheck::Unsupported)?;
+                        trace.append(failure_search::PathStep::Return(occurrence)).ok_or(ProjectCheck::Unsupported)?;
+                    }
+                    InitializerValue::SymbolicInteger { ty, domain: RefCell::new(external_integer.ok_or(ProjectCheck::Unsupported)?) }
+                }
                 (ScalarType::Bool, ScalarExpression::Boolean { value, .. }) => InitializerValue::Boolean(*value),
                 #[cfg(feature = "internal-checker")]
                 (ScalarType::Enum(_), _) if passive_enum.is_some() => {
@@ -3139,17 +3176,38 @@ fn check_initializer_step<const COLLECT: bool, const PRIVATE_NESTED_SCALAR: bool
         {
             return Ok(InitializerStep::Continue);
         }
-        let value = evaluate_initializer_predicate(predicate, storage, allow_authored_startup).ok_or(ProjectCheck::Unsupported)?;
+        #[cfg(feature = "internal-checker")]
+        let symbolic = split_symbolic_initializer_integer(predicate, storage);
+        #[cfg(feature = "internal-checker")]
+        let (passing, failing) = if let Some((_, _, _, accepted, rejected)) = &symbolic {
+            (!accepted.is_empty(), !rejected.is_empty())
+        } else {
+            let value = evaluate_initializer_predicate(predicate, storage, allow_authored_startup)
+                .ok_or(ProjectCheck::Unsupported)?;
+            (value, !value)
+        };
+        #[cfg(not(feature = "internal-checker"))]
+        let (passing, failing) = {
+            let value = evaluate_initializer_predicate(predicate, storage, allow_authored_startup)
+                .ok_or(ProjectCheck::Unsupported)?;
+            (value, !value)
+        };
+        #[cfg(feature = "internal-checker")]
+        if directive.operation == CheckerOperation::Narrow && passing {
+            if let Some((_, _, domain, accepted, _)) = &symbolic {
+                *domain.borrow_mut() = accepted.clone();
+            }
+        }
         #[cfg(feature = "internal-checker")]
         if proof_only {
-            return Ok(if directive.operation == CheckerOperation::Require || value {
+            return Ok(if directive.operation == CheckerOperation::Require || passing {
                 InitializerStep::Continue
             } else {
                 InitializerStep::Empty
             });
         }
         actual.had_obligations = true;
-        if directive.operation.rejects(value, !value) {
+        if directive.operation.rejects(passing, failing) {
             let span = topology.occurrences.get(expression.0).ok_or(ProjectCheck::MissingRootOccurrences)?.span;
             #[cfg(feature = "internal-checker")]
             let startup_values = directive.output.has_module_values;
@@ -3171,7 +3229,18 @@ fn check_initializer_step<const COLLECT: bool, const PRIVATE_NESTED_SCALAR: bool
                 }
             } else { false };
             #[cfg(feature = "internal-checker")]
-            if startup_values {
+            if let Some((binding, ty, _, _, rejected)) = symbolic {
+                if startup_values { return Err(ProjectCheck::Unsupported); }
+                let point = rejected.intervals().next().ok_or(ProjectCheck::Unsupported)?.0.clone();
+                let root = topology.structure.blocks.get(topology.structure.root.0)
+                    .ok_or(ProjectCheck::MissingRootOccurrences)?.span;
+                let binding = ReferenceBindingId {
+                    source: source.clone(), function_span: root, declaration_span: binding,
+                    block_span: root, kind: super::ReferenceBindingKind::Declared,
+                };
+                effects.push(source, directive, span, IntegerInputs::entry_point(&[point]),
+                    vec![(binding, ty.clone())], Vec::new());
+            } else if startup_values {
                 // Resolve before recording, so a rejected/missing startup
                 // value neither clones an unchecked payload nor leaves a
                 // partially rendered record in the ordered ledger.
@@ -3786,6 +3855,8 @@ enum InitializerValue<'a> {
     #[cfg(feature = "internal-checker")]
     Character(BigInt),
     Integer { ty: &'a ScalarType, value: Cow<'a, BigInt> },
+    #[cfg(feature = "internal-checker")]
+    SymbolicInteger { ty: &'a ScalarType, domain: RefCell<IntegerSet> },
     #[cfg(feature = "internal-checker")]
     FixedArray { ty: &'a ScalarType, cells: Vec<BigInt> },
     #[cfg(feature = "internal-checker")]
@@ -4408,6 +4479,31 @@ fn initialized_integer_argument<'a>(
         return None;
     };
     (*ty == argument_type).then_some(value.as_ref())
+}
+
+#[cfg(feature = "internal-checker")]
+fn split_symbolic_initializer_integer<'a>(
+    predicate: &InitializerPredicate, storage: &'a HashMap<ByteSpan, InitializerValue<'_>>,
+) -> Option<(ByteSpan, &'a ScalarType, &'a RefCell<IntegerSet>, IntegerSet, IntegerSet)> {
+    use InitializerIntegerOperand::{Literal, Storage};
+    let InitializerPredicate::IntegerComparison { relation, operands } = predicate else { return None; };
+    let operand = |other| match other {
+        Literal(value) => Some(value),
+        Storage(span) => match storage.get(span)? {
+            InitializerValue::Integer { value, .. } => Some(value.as_ref()),
+            _ => None,
+        },
+    };
+    let [left, right] = operands.as_ref();
+    for (symbolic, exact, relation) in [(left, right, *relation), (right, left, relation.reversed())] {
+        if let Storage(binding) = symbolic {
+            if let Some(InitializerValue::SymbolicInteger { ty, domain }) = storage.get(binding) {
+                let (accepted, rejected) = domain.borrow().split_relation(relation, operand(exact)?);
+                return Some((*binding, ty, domain, accepted, rejected));
+            }
+        }
+    }
+    None
 }
 
 fn evaluate_initializer_predicate(
