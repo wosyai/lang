@@ -2172,7 +2172,7 @@ bool(bool) dormant = fn(flag) {{
     let check = |scope, code, stdout: &[u8], files: &[&str]| {
         for profile in ["dev","wasm"] {
             for name in ["local","remote"] {
-                let file=project.0.join(format!("{name}.txt"));
+                let file=project.0.join(format!(".wosy/outputs/check/{name}.txt"));
                 if file.is_file() { fs::remove_file(file).unwrap(); }
             }
             let mut args=vec!["check","--profile",profile];
@@ -2181,7 +2181,7 @@ bool(bool) dormant = fn(flag) {{
             assert_eq!(output.status.code(),Some(code),"{args:?}: {}",String::from_utf8_lossy(&output.stderr));
             assert_eq!(output.stdout,stdout,"{args:?}");
             for name in ["local","remote"] {
-                let file=project.0.join(format!("{name}.txt"));
+                let file=project.0.join(format!(".wosy/outputs/check/{name}.txt"));
                 if files.contains(&name) { assert_eq!(fs::read_to_string(file).unwrap(),name); }
                 else { assert!(!file.exists()); }
             }
