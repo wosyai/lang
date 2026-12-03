@@ -1695,3 +1695,20 @@ fn standalone_check_selects_reachable_recursive_branch_and_preserves_effects() {
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn standalone_check_quantifies_a_typed_external_boolean_without_executing_it() {
+    let project=project();
+    let source=INPUT.replace("%%start\n","%%start\nbridge = extern wasm \"probe\" { bool() sample; };\nbool decision = bridge.sample();\n")
+        .replace("core.require(false,", "core.require(decision == decision,");
+    for profile in ["dev","wasm"] {
+        for (text,status) in [(source.clone(),0),(source.replace("decision == decision","decision"),19)] {
+            fs::write(project.0.join("main.w"),text).unwrap();
+            let output=std::process::Command::new(env!("CARGO_BIN_EXE_wosy")).current_dir(&project.0)
+                .args(["check","--main-flow-only","--all-errors","--profile",profile]).output().unwrap();
+            assert_eq!(output.status.code(),Some(status),"{}",String::from_utf8_lossy(&output.stderr));
+            assert_eq!(output.stdout,if status==19 {b"first".as_slice()} else {b""});
+        }
+    }
+}

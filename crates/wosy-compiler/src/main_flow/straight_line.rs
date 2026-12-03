@@ -32,8 +32,8 @@ impl NativeMainFlowChecker for StraightLineCheck {
         let mut count = 0;
         for node in root.children() {
             match node.kind() {
-                SyntaxKind::Item if node.children().all(|item| matches!(item.kind(),SyntaxKind::TopLevelItem|SyntaxKind::BindingDecl|SyntaxKind::FunctionDecl)) => count += 1,
-                SyntaxKind::BindingDecl | SyntaxKind::FunctionDecl => count += 1,
+                SyntaxKind::Item if node.children().all(|item| matches!(item.kind(),SyntaxKind::TopLevelItem|SyntaxKind::BindingDecl|SyntaxKind::FunctionDecl|SyntaxKind::ExternDecl)) => count += 1,
+                SyntaxKind::BindingDecl | SyntaxKind::FunctionDecl | SyntaxKind::ExternDecl => count += 1,
                 SyntaxKind::BoundaryStart | SyntaxKind::BoundaryEnd | SyntaxKind::TypedComment => (),
                 _ => return Err(format!("Check lowering not implemented for {:?}",node.kind()).into()),
             }
@@ -51,8 +51,6 @@ impl NativeMainFlowChecker for StraightLineCheck {
             ))),
         };
         let loc = |range: ByteSpan| SourceSpan::new(cst.source.clone(),range);
-        let mut program = Vec::new();
-        let mut locals = BTreeMap::new();
         let facts = checked.initializer_facts(0).map_err(|e| format!("Check initialization facts: {e:?}"))?;
         let mut closed_functions = BTreeMap::new();
         for (index,item) in checked.project().modules[0].items.iter().enumerate() {
@@ -88,8 +86,18 @@ impl NativeMainFlowChecker for StraightLineCheck {
             if parameters.len() != arity { return Err("Check declaration arity mismatch".into()); }
             Ok(CallBody { key, parameters, body })
         };
+        let items=&checked.project().modules[0].items;
+        let symbolic_inputs: Vec<_> = items.iter().filter_map(|item| match item {
+            ScalarItem::Binding(binding) if facts.checked_external_bool(&binding.value) => Some(binding.name.as_str()),
+            _=>None,
+        }).collect();
+        let mut choices=vec![false;symbolic_inputs.len()];
+        let mut results=BTreeMap::<(u32,u32),(TypedObligation,bool)>::new();
+        loop {
+        let values:BTreeMap<_,_>=symbolic_inputs.iter().copied().zip(choices.iter().copied()).collect();
+        let mut locals=BTreeMap::new();
         for item in &checked.project().modules[0].items {
-            if matches!(item,ScalarItem::Function(_)) {continue;}
+            if matches!(item,ScalarItem::Function(_)|ScalarItem::Extern(_)) {continue;}
             if let ScalarItem::Binding(binding) = item {
                 if binding.is_allocation || binding.receivers.len() != 1
                     || !matches!(binding.declared_type, ScalarType::Bool)
@@ -97,7 +105,8 @@ impl NativeMainFlowChecker for StraightLineCheck {
                 {
                     return Err("unsupported or duplicate Check binding".into());
                 }
-                let value = closed_bool(&binding.value, &locals,&evaluate_call)?;
+                let value = if let Some(value)=values.get(binding.name.as_str()) {*value}
+                    else {closed_bool(&binding.value, &locals,&evaluate_call)?};
                 locals.insert(binding.name.as_str(), value);
                 continue;
             }
@@ -117,15 +126,22 @@ impl NativeMainFlowChecker for StraightLineCheck {
                 }
             }
             let ((stdout,out),(stderr,err),(code,status),(files,file))=(stdout.ok_or("missing stdout")?,stderr.ok_or("missing stderr")?,code.ok_or("missing code")?,files.ok_or("missing files")?);
-            program.push(TypedObligation { kind,predicate, origin:loc(*span), output:DeferredCheckEffects {stdout,stderr,code:code.into(),files,stdout_span:Some(out),stderr_span:Some(err),code_span:Some(status),files_span:Some(file)} });
+            let obligation=TypedObligation { kind,predicate, origin:loc(*span), output:DeferredCheckEffects {stdout,stderr,code:code.into(),files,stdout_span:Some(out),stderr_span:Some(err),code_span:Some(status),files_span:Some(file)} };
+            let row=results.entry((span.start,span.end)).or_insert((obligation,false));
+            row.0.predicate &= predicate;
+            row.1 |= predicate;
+            if matches!(kind,ObligationKind::Narrow) && !predicate {break;}
         }
-        let mut entries=Vec::new();
-        for TypedObligation {kind,predicate,origin,output} in program {
-            if !predicate {
-                entries.push(NativeCheckEntry::Effects {origin,deferred:output});
-                if matches!(kind,ObligationKind::Narrow) {break}
-            }
+        // Exhaust the exact finite boolean universe without an integer-width ceiling.
+        let Some(next)=choices.iter().position(|choice| !choice) else {break};
+        choices[..next].fill(false);
+        choices[next]=true;
         }
+        let entries=results.into_values().filter_map(|(obligation,any_true)| {
+            let report=match obligation.kind {ObligationKind::Require=>!obligation.predicate,
+                ObligationKind::Narrow=>!any_true, _=>false};
+            report.then_some(NativeCheckEntry::Effects {origin:obligation.origin,deferred:obligation.output})
+        }).collect();
         Ok(NativeCheckProgress::Complete(NativeCheckReport::from_ordered(entries)))
     }
 }

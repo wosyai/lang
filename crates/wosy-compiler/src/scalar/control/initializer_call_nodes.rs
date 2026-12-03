@@ -551,6 +551,14 @@ impl<'a> InitializerFacts<'a> {
             .ok_or(InitializerFactsError::Malformed("initializer occurrence"))
     }
 
+    pub(crate) fn checked_external_bool(&self, expression:&ScalarExpression) -> bool {
+        let Ok(ordinal)=self.expression(expression) else { return false; };
+        let Some(ModuleInitializationCallTarget::Extern(_))=self.topology.call_targets.get(&ordinal) else { return false; };
+        let Some(signature)=self.topology.checked_call_signatures.get(&ordinal) else { return false; };
+        signature.parameters.is_empty() && signature.outputs.outputs.len()==1
+            && signature.outputs.outputs[0].ty==ScalarType::Bool
+    }
+
     pub(crate) fn checked_direct_call(
         &self,
         expression: &ScalarExpression,
