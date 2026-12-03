@@ -44,6 +44,38 @@ fn prepare_initializer_test(
 }
 
 #[test]
+fn ordinary_borrowed_call_records_the_selected_formal_without_changing_abi() {
+    let text = "%%start
+*u8(bool, *u8) relay = fn(select, input) { if (select) { input } else { input } };
+u8(*u8) observe = fn(input) {
+    *u8 returned = relay(true, input);
+    *returned
+};
+%%end";
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, layout);
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        let module = &prepared.project().modules[0];
+        let ScalarItem::Function(function) = &module.items[1] else { panic!("observer") };
+        let [ScalarBlockItem::LocalBinding(local), ..] = function.body.items.as_slice()
+            else { panic!("original observer binding") };
+        let nodes = build.bind_original_project_body(0, 1, function).unwrap();
+        let ordinal = nodes.expression_ordinal(&local.value).unwrap();
+        let cfg = build.reference_cfg(0, 1, None).unwrap();
+        assert_eq!(cfg.checked_return_formals.len(), 1);
+        assert_eq!(cfg.checked_return_formals.get(&ordinal), Some(&1));
+
+        let llvm = emit_scalar_build_project_llvm(&build).unwrap().to_text();
+        let relay = project_function_name(&module.source, "relay");
+        let width = if layout == ScalarTargetLayout::NATIVE64 { "i64" } else { "i32" };
+        let definition = self_tail_test_body(&llvm, width, &relay);
+        let (arguments, _) = definition.split_once(") {").unwrap();
+        assert_eq!(arguments, format!("i1 %select, {width} %input"), "{definition}");
+    }
+}
+
+#[test]
 fn storage_scope_undo_restores_shadowed_bindings_and_removes_locals() {
     let context = Context::create();
     let module = context.create_module("storage_scope");
