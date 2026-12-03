@@ -1385,6 +1385,7 @@ pub(super) struct AggregateFlowResult {
     literal_array_unknown: bool,
     pub(super) literal_array_index_required: Option<ReturnedArrayIndex>,
     pub(super) literal_array_extent_required: Option<OccurrenceOrdinal>,
+    pub(super) literal_array_extent_owner: Option<ByteSpan>,
     literal_array_join: LiteralArrayJoin,
     pub(super) checked_backing_forward_candidate: Option<(OccurrenceOrdinal, CfgPointId, CfgPointId)>,
     pub(super) checked_backing_forward: Option<(OccurrenceOrdinal, CfgPointId)>,
@@ -3581,6 +3582,7 @@ pub(crate) struct ClosedBody {
     pub(crate) local_array_failure: Option<ClosedLocalArrayRelease>,
     pub(crate) literal_array: Option<ClosedLiteralArray>,
     pub(crate) replacement_extent_observation: Option<usize>,
+    pub(crate) observed_rebound_owner: Option<ByteSpan>,
     pub(crate) array_descriptor_return: bool,
     pub(crate) projected_array_return: Option<crate::scalar::control::ClosedProjectedOwner>,
     pub(crate) projected_tree: Option<crate::scalar::control::ClosedProjectedOwner>,
@@ -8249,8 +8251,9 @@ fn seal_array_descriptor_identities(
     for (&caller, body) in bodies {
         let Some(facts) = body.facts else { continue };
         if !body.is_monomorphic || caller.2.is_some() { continue; }
-        let observation = observations.get(&caller).copied();
         for (call, binding, destination) in facts.array_rebinds.values() {
+            let observation = observations.get(&caller).copied().filter(|_|
+                facts.literal_array_extent_owner == Some(binding.declaration_span));
             let Some(&(ordinal, moved, ref source)) = facts.array_calls.get(call) else { continue };
             let points = &body.cfg.initial_points;
             let Some(target) = target_body(declarations, body.cfg, *call).filter(|target| routes.contains_key(target))
@@ -8304,6 +8307,7 @@ fn seal_array_descriptor_identities(
                         plan.array_descriptor_rebinds.insert(call, (binding, place));
                         if let Some(observation) = observation {
                             plan.replacement_extent_observation = Some(observation);
+                            plan.observed_rebound_owner = Some(binding);
                         }
                     }
                     OwningDescriptorDestination::Local { declaration: receiver, replace } => {

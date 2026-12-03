@@ -22743,8 +22743,16 @@ fn build_function_reference_cfg(
     aggregate.borrowed_extent_call = builder.aggregate_facts.borrowed_extent_call;
     aggregate.borrowed_extent_forward = builder.aggregate_facts.borrowed_extent_forward;
     aggregate.array_formal_extent_required = !builder.aggregate_facts.array_formal_extent_borrows.is_empty();
-    aggregate.literal_array_extent_required = builder.aggregate_facts.literal_array_extent_output
-        .map(|(_, occurrence)| occurrence);
+    if let Some((point, occurrence)) = builder.aggregate_facts.literal_array_extent_output {
+        let CfgPointKind::Call { argument_points, .. } = &builder.cfg.points[point.0].kind
+            else { unreachable!("prepared extent observation is a call") };
+        let [borrow] = argument_points.as_slice()
+            else { unreachable!("prepared extent observation has one reference") };
+        let CfgPointKind::Borrow { place, .. } = &builder.cfg.points[borrow.0].kind
+            else { unreachable!("prepared extent reference borrows its owner") };
+        aggregate.literal_array_extent_required = Some(occurrence);
+        aggregate.literal_array_extent_owner = Some(place.binding.declaration_span);
+    }
     aggregate.literal_array_index_required = builder.aggregate_facts.literal_array_index_output;
     aggregate.grouped_scratch_extent = !aggregate.array_returns.is_empty() && !aggregate.array_invalid
         && aggregate::grouped_scratch_extent_proof(

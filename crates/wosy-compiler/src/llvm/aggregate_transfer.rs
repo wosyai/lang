@@ -1460,9 +1460,12 @@ pub(super) fn check_replacement_extent_observation(
     let Some(aggregate) = &state.aggregate else { return Ok(()) };
     let Some(expected) = aggregate.plan.replacement_extent_observation else { return Ok(()) };
     if state.body_call_nodes.and_then(|nodes| nodes.expression_ordinal(expression)) == Some(expected)
-        && if aggregate.plan.array_descriptor_rebinds.is_empty() {
+        && if let Some(owner) = aggregate.plan.observed_rebound_owner {
+            aggregate.plan.array_descriptor_rebinds.iter().any(|(call, (decl, _))|
+                *decl == owner && !aggregate.array_descriptor_rebound.contains(call))
+        } else {
             !matches!(aggregate.literal_array_receipt, LiteralArrayReceipt::Fresh { joined_storage: None, .. })
-        } else { aggregate.array_descriptor_rebound.is_empty() }
+        }
     {
         return Err("returned extent observation must follow its sealed replacement".into());
     }
