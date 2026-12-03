@@ -2120,7 +2120,35 @@ fn diagnostic_job_requires_exact_current_lease_and_fresh_admission_after_owner_r
         let new = live.begin_diagnostic_job("dev".into()).await.unwrap().unwrap();
         assert_eq!(new.source_root(), selected.root);
         assert!(new.owner_epoch() > epoch, "a new owner does not inherit old lease ordinals");
+        let request = || wosy_protocol::BuildDiagnosticRequest::BuildDiagnostics {
+            version: wosy_protocol::BUILD_DIAGNOSTIC_VERSION,
+            profile: "dev".into(),
+        };
+        let duplicate = live.dispatch(request()).await.unwrap_err();
+        assert!(matches!(duplicate.downcast_ref::<wosy_daemon::StorageAdmissionError>(),
+            Some(wosy_daemon::StorageAdmissionError::Busy)));
+        assert!(live.begin_diagnostic_job("dev".into()).await.unwrap().is_none(),
+            "the duplicate may not clear the running owner's row");
         assert!(live.release_diagnostic_job(new).await.unwrap());
+        let first = live.dispatch(request()).await.unwrap();
+        let second = live.dispatch(request()).await.unwrap();
+        let receipt = |response| {
+            let wosy_protocol::BuildDiagnosticResponse::BuildDiagnostics {
+                source_root, profile, receipt, diagnostics, ..
+            } = response;
+            assert_eq!(source_root, selected.root);
+            assert_eq!(profile, "dev");
+            (receipt, diagnostics)
+        };
+        assert_eq!(receipt(first), receipt(second), "existing canonical diagnostic receipt is unchanged");
+        let after = live.begin_diagnostic_job("dev".into()).await.unwrap()
+            .expect("successful canonical dispatch released its job row");
+        assert!(live.release_diagnostic_job(after).await.unwrap());
+
+        let expired = worker.open_build_diagnostics(selected, Duration::ZERO).await.unwrap().unwrap();
+        let rejected = expired.dispatch(request()).await.unwrap_err();
+        assert!(rejected.to_string().contains("expired"));
+        expired.release();
         live.release();
         drop(worker);
         Arc::into_inner(store).unwrap().close().await.unwrap();
