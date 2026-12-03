@@ -5357,7 +5357,9 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                     && !body.structure.checker_has_bool_contextual_declaration
             } else {
                 is_integer_type(expected)
-                    && matches!(signature.parameters.as_slice(), [parameter] if is_integer_type(parameter))
+                    // Arity is not an authority boundary: the exact typed
+                    // arguments and frame slots are matched at activation.
+                    && signature.parameters.iter().all(is_integer_type)
                     && !body.structure.checker_has_nonsimple_directive
             };
             ACTUAL_STARTUP && Observer::EXACT_COMPLETED_NAMESPACE_SCALAR_RETURNS
