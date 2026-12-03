@@ -1473,6 +1473,25 @@ fn uses_invalidation_event(
     span: wosy_syntax::ByteSpan,
 ) -> Result<bool, String> {
     let Some((operation, _, _)) = state.checked_effect(expression, span) else {
+        // A prepared checked effect cannot enter the raw free path merely
+        // because its canonical receipt was lost during lowering.
+        if let (Some(nodes), Some(PreparedCall::Core(operation))) = (state.body_call_nodes, selected) {
+            match operation {
+                CoreOperationId::Invalidate | CoreOperationId::Rebind =>
+                    return Err("checked allocation effect lost its canonical occurrence".into()),
+                CoreOperationId::Free => {
+                    let ScalarExpression::Call { arguments, .. } = expression else {
+                        return Err("prepared core free lost its invocation".into());
+                    };
+                    if !matches!(arguments.as_slice(), [argument]
+                        if matches!(nodes.checked_expression_type(argument), Some(ScalarType::RawPointer(_))))
+                    {
+                        return Err("checked release lost its canonical occurrence".into());
+                    }
+                }
+                _ => {}
+            }
+        }
         return Ok(false);
     };
     if let Some(PreparedCall::Core(selected)) = selected {
