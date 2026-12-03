@@ -4762,3 +4762,33 @@ fn whole_package_keeps_division_and_remainder_correlated() {
         }
     }
 }
+
+#[test]
+fn declared_package_checked_snapshot_reads_group_the_same_real_refutations() {
+    let root = |name: &str, predicate: &str, stderr: &str, code: u8| format!(r#"
+        unit(u64) {name} = fn(index) {{
+            i8[2] pair = [3,9];
+            if (index < 2) {{
+                i8 selected = pair[index];
+                core.require({predicate}, {{.stdout="";.stderr="{stderr}";.code={code};.files=[];}});
+            }};
+        }};
+    "#);
+    for layout in ["native", "wasm-wasip1"] {
+        let fixture = Fixture::new();
+        let safe = root("safe", "selected > 0", "should not appear", 66);
+        fixture.package("", layout, "dev", "", &format!("%%start {safe} %%end"));
+        for flags in [vec!["--declared-package"], vec!["--declared-package", "--all-errors"]] {
+            assert_terminal(&fixture.run(&flags), 0, b"", b"");
+        }
+        // Both reads remain guarded. The negative is a deliberately incorrect
+        // value assertion, never a failed access, and neither function is run.
+        let first = root("first", "selected == 3", "first value", 67);
+        let second = root("second", "selected == 9", "second value", 68);
+        fixture.package("", layout, "dev", "", &format!("%%start {safe} {first} {second} %%end"));
+        assert_terminal(&fixture.run(&["--declared-package"]), 67, b"", b"first value");
+        assert_terminal(&fixture.run(&["--declared-package", "--all-errors"]), 67, b"", b"first valuesecond value");
+        assert_terminal(&fixture.run(&["--declared-package", "--max-errors", "2"]), 67, b"", b"first valuesecond value");
+        assert_terminal(&fixture.run(&["--main-flow-only"]), 0, b"", b"");
+    }
+}
