@@ -6,7 +6,7 @@ use crate::source_recovery::{
 };
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Statement, TransactionBehavior};
 use std::path::{Path, PathBuf};
-use wosy_protocol::{
+use wosy_protocol::{CheckRootScope,
     retained_source_preparation_metadata, source_preparation_parts, CstKindEncoding,
     Delta, FileEntry, FileKey, Kind, Node, NodeId, SourceConfig,
 };
@@ -45,7 +45,7 @@ pub struct SqliteSourceState {
     project: PathBuf,
     db: Connection,
     limits: ClientSourceLimits,
-    dependencies: bool,
+    check_scope: CheckRootScope,
 }
 
 enum SourceHeaderRead {
@@ -150,20 +150,20 @@ impl SqliteSourceState {
     /// SQLite rollback journals. It does not promise power-loss recovery on
     /// arbitrary filesystem or storage configurations.
     pub fn open(project: &Path, limits: ClientSourceLimits) -> Result<Self> {
-        Self::open_scope(project, limits, false)
+        Self::open_scope(project, limits, CheckRootScope::MainFlow)
     }
 
     #[doc(hidden)]
     pub fn open_dependency_check(project: &Path, limits: ClientSourceLimits) -> Result<Self> {
-        Self::open_scope(project, limits, true)
+        Self::open_scope(project, limits, CheckRootScope::Dependencies)
     }
 
-    fn open_scope(project: &Path, limits: ClientSourceLimits, dependencies: bool) -> Result<Self> {
+    pub(crate) fn open_scope(project: &Path, limits: ClientSourceLimits, check_scope: CheckRootScope) -> Result<Self> {
         let project = project.canonicalize()?;
         let working = project.join(".wosy");
         let cst = working.join("cst");
-        let database = working.join(if dependencies { "client-dependency-check.sqlite" } else { "client.sqlite" });
-        let content = cst.join(if dependencies { "dependency-check-nodes.sqlite" } else { "nodes.sqlite" });
+        let database = working.join(match check_scope {CheckRootScope::MainFlow=>"client.sqlite",CheckRootScope::Package=>"client-package-check.sqlite",CheckRootScope::Dependencies=>"client-dependency-check.sqlite"});
+        let content = cst.join(match check_scope {CheckRootScope::MainFlow=>"nodes.sqlite",CheckRootScope::Package=>"package-check-nodes.sqlite",CheckRootScope::Dependencies=>"dependency-check-nodes.sqlite"});
         let location = SqliteLocation::prepare(&working, &cst, [&database, &content])?;
         let mut db = Connection::open_with_flags(&database, OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
         db.execute("ATTACH DATABASE ?1 AS cst", [content.to_str().ok_or("CST path is not UTF-8")?])?;
@@ -244,7 +244,7 @@ impl SqliteSourceState {
             )?;
         }
         tx.commit()?;
-        Ok(Self { project, db, limits, dependencies })
+        Ok(Self { project, db, limits, check_scope })
     }
 
     pub fn selection(&self, target: &str) -> Result<SourceSelection> {
@@ -274,7 +274,7 @@ impl SqliteSourceState {
     }
 
     fn observe_complete(&self, target: &str, storage_reads: usize) -> Result<Observation> {
-        let source = RetainedSources::observe_scope(&self.project, Some(target), self.limits, self.dependencies)?;
+        let source = RetainedSources::observe_scope(&self.project, Some(target), self.limits, self.check_scope)?;
         let usage_to_record = Some(source.usage());
         Ok(Observation {
             source: source.into_prepared(), usage_to_record, storage_reads,
@@ -494,13 +494,13 @@ impl SqliteSourceState {
             drop((read, config, entries));
             return self.observe_complete(target, storage_reads);
         }
-        if config.dependency_check_roots.is_some() != self.dependencies {
+        if !config.matches_check_scope(self.check_scope) {
             return Err("retained source does not match Check selection scope".into());
         }
         let budget = load_usage(&self.db, root)?;
         if let Some(usage) = budget { usage.admit(self.limits)?; }
         let files = read.file_index(&config, entries)?;
-        let (mut source, current) = prepare_with_scope(&self.project, Some(target), Some(&files), self.dependencies)?;
+        let (mut source, current) = prepare_with_scope(&self.project, Some(target), Some(&files), self.check_scope)?;
         // An unchanged observation only compares the selected root. An
         // attempt to use or publish canonical bytes must still visit the
         // complete hash-checked closure, regardless of this budget receipt.

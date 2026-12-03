@@ -1,5 +1,6 @@
 //! Prepare base source for the incremental store. Build and Check do not use
 //! this primitive yet. The resolver and parser are the ordinary compiler paths.
+use wosy_protocol::CheckRootScope;
 use crate::{artifact_inputs::{project_configuration_identity, ObservedBuilderBasis}, project_sources::{self, LiveSourceReader}};
 use rowan::{NodeOrToken, WalkEvent};
 use std::collections::BTreeMap;
@@ -263,7 +264,7 @@ pub fn prepare_comptime_watches(
     root: &Path, target: &str, profile: &str, owner: &str, id: &str, limits: ComptimeWatchLimits,
 ) -> Result<(PreparedSources, PreparedComptimeWatches), String> {
     let selected = WatchSelection { profile, owner: Some(owner), id, limits, site: None, input: None };
-    match prepare_from_observation(root, Some(target), None, None, None, Some(selected), None, false) {
+    match prepare_from_observation(root, Some(target), None, None, None, Some(selected), None, CheckRootScope::MainFlow) {
         Ok((prepared, _, _, Some(ComptimeAttachment::Watches(watches)))) => Ok((prepared, watches)),
         Ok(_) => unreachable!("successful selection produces watch observation"),
         Err(ObservationError::Source(error)) => Err(error),
@@ -285,7 +286,7 @@ pub fn prepare_closed_comptime_input_facts(
             selected_profile: None, observed: None,
         }),
     };
-    match prepare_from_observation(root, Some(scope.target), None, None, None, Some(selected), None, false) {
+    match prepare_from_observation(root, Some(scope.target), None, None, None, Some(selected), None, CheckRootScope::MainFlow) {
         Ok((prepared, _, _, Some(ComptimeAttachment::Closed(facts)))) => Ok((prepared, facts)),
         Ok(_) => unreachable!("successful attachment produces closed input facts"),
         Err(ObservationError::Source(error)) => Err(error),
@@ -331,7 +332,7 @@ fn prepare_startup_comptime_inputs(
             kind, layout: scope.evaluator_layout, ir_limit: scope.max_ir_bytes, selected_profile: None, observed: None,
         }),
     };
-    match prepare_from_observation(root, Some(scope.target), None, None, None, Some(selected), None, false) {
+    match prepare_from_observation(root, Some(scope.target), None, None, None, Some(selected), None, CheckRootScope::MainFlow) {
         Ok((prepared, _, _, Some(facts))) => Ok((prepared, facts)),
         Ok(_) => unreachable!("successful startup observation produces input facts"),
         Err(ObservationError::Source(error)) => Err(error),
@@ -347,9 +348,9 @@ pub(crate) fn prepare_with_files(
 }
 
 pub(crate) fn prepare_with_scope(
-    root: &Path, target: Option<&str>, base: Option<&Files>, dependencies: bool,
+    root: &Path, target: Option<&str>, base: Option<&Files>, scope: CheckRootScope,
 ) -> Result<(PreparedSources, Files), String> {
-    match prepare_from_observation(root, target, base, None, None, None, None, dependencies) {
+    match prepare_from_observation(root, target, base, None, None, None, None, scope) {
         Ok((prepared, files, _, _)) => Ok((prepared, files)),
         Err(ObservationError::Source(error)) => Err(error),
         Err(ObservationError::LiveRead(_)) => unreachable!("fresh preparation uses the ordinary reader"),
@@ -367,14 +368,14 @@ pub(crate) fn verify_live_source(
     root: &Path, target: &str, base: &Files, selected: NodeId, reader: LiveSourceReader,
     observe_builder: bool,
 ) -> Result<Option<LiveSourceVerification>, Box<dyn std::error::Error + Send + Sync>> {
-    verify_live_source_with_scope(root, target, base, selected, reader, observe_builder, false)
+    verify_live_source_with_scope(root, target, base, selected, reader, observe_builder, CheckRootScope::MainFlow)
 }
 
 pub(crate) fn verify_live_source_with_scope(
     root: &Path, target: &str, base: &Files, selected: NodeId, reader: LiveSourceReader,
-    observe_builder: bool, dependencies: bool,
+    observe_builder: bool, scope: CheckRootScope,
 ) -> Result<Option<LiveSourceVerification>, Box<dyn std::error::Error + Send + Sync>> {
-    match prepare_from_observation(root, Some(target), Some(base), Some(reader), observe_builder.then_some(selected), None, None, dependencies) {
+    match prepare_from_observation(root, Some(target), Some(base), Some(reader), observe_builder.then_some(selected), None, None, scope) {
         Ok((observed, _, builder, _)) if observed.root == selected => Ok(Some(LiveSourceVerification { builder })),
         Ok(_) | Err(ObservationError::Changed) => Ok(None),
         Err(ObservationError::Source(error)) => Err(error.into()),
@@ -399,7 +400,7 @@ impl From<&str> for ObservationError {
 fn prepare_from_observation(
     root: &Path, target: Option<&str>, base: Option<&Files>, mut live: Option<LiveSourceReader>,
     builder_source: Option<NodeId>, mut watch: Option<WatchSelection<'_>>,
-    wasip1: Option<Wasip1ComptimeInputSelection<'_>>, dependencies: bool,
+    wasip1: Option<Wasip1ComptimeInputSelection<'_>>, scope: CheckRootScope,
 ) -> Result<(PreparedSources, Files, Option<ObservedBuilderBasis>, Option<ComptimeAttachment>), ObservationError> {
     let check_time = |live: &Option<LiveSourceReader>| {
         live.as_ref().map_or(Ok(()), LiveSourceReader::check_time).map_err(ObservationError::LiveRead)
@@ -468,7 +469,7 @@ fn prepare_from_observation(
     let mut wasm_fresh = wasip1.map(|_| BTreeMap::new());
     let mut wasm_remaining = wasip1.map(|selection| selection.max_authored_source_bytes);
     let singleton = watch.as_ref().is_some_and(|selection| selection.owner.is_none());
-    let graph = project_sources::load_with_dependency_roots(&project, &ctx, &cfg, dependencies, |path, opened| match live.as_mut() {
+    let graph = project_sources::load_with_dependency_roots(&project, &ctx, &cfg, scope, |path, opened| match live.as_mut() {
         Some(reader) => reader.observe(path, opened).map(|id| (id, None)).map_err(ObservationError::LiveRead),
         None if wasm_remaining.is_some() => {
             #[cfg(target_os = "linux")]
@@ -519,7 +520,7 @@ fn prepare_from_observation(
         Ok(imports)
     });
     check_time(&live)?;
-    let (graph, dependency_roots) = graph.map_err(|error| match error {
+    let (graph, roster) = graph.map_err(|error| match error {
         crate::project_sources::Error::Observe(error) => error,
         crate::project_sources::Error::Graph(error) => ObservationError::Source(format!("{error:?}")),
     })?;
@@ -543,7 +544,8 @@ fn prepare_from_observation(
     }).collect();
     let config = SourceConfig {
         entry: FileKey::from(&graph.nodes[0].source), namespaces, target, inputs, parser, profiles, artifact_variants,
-        dependency_check_roots: dependency_roots.map(|roots| roots.iter().map(FileKey::from).collect()),
+        dependency_check_roots: roster.dependencies.map(|roots| roots.iter().map(FileKey::from).collect()),
+        package_check_roots: roster.primary.map(|roots| roots.iter().map(FileKey::from).collect()),
     };
     let schema = config.schema();
     let config = delta.add(Kind::Config, json(&config), vec![]);
@@ -654,8 +656,8 @@ bool(bool) dormant = fn(flag) {
 };
 %%end"#;
         std::fs::write(&dormant, failure).unwrap();
-        let (ordinary, ordinary_files) = prepare_with_scope(&root, None, None, false).unwrap();
-        let (scoped, scoped_files) = prepare_with_scope(&root, None, None, true).unwrap();
+        let (ordinary, ordinary_files) = prepare_with_scope(&root, None, None, CheckRootScope::MainFlow).unwrap();
+        let (scoped, scoped_files) = prepare_with_scope(&root, None, None, CheckRootScope::Dependencies).unwrap();
         assert_ne!(ordinary.root, scoped.root);
         assert_eq!(ordinary_files.len(), 1);
         assert_eq!(scoped_files.len(), 2);
@@ -723,13 +725,13 @@ bool(bool) dormant = fn(flag) {
             store.close().await.unwrap();
         });
         let reader = || LiveSourceReader::new(usize::MAX, None);
-        assert!(verify_live_source_with_scope(&root, "app", &scoped_files, scoped.root, reader(), false, true).unwrap().is_some());
-        assert!(verify_live_source_with_scope(&root, "app", &scoped_files, scoped.root, reader(), false, false).unwrap().is_none());
+        assert!(verify_live_source_with_scope(&root, "app", &scoped_files, scoped.root, reader(), false, CheckRootScope::Dependencies).unwrap().is_some());
+        assert!(verify_live_source_with_scope(&root, "app", &scoped_files, scoped.root, reader(), false, CheckRootScope::MainFlow).unwrap().is_none());
 
         std::fs::write(&dormant, "%%start\nbool ready = false;\n%%end").unwrap();
-        assert!(verify_live_source_with_scope(&root, "app", &ordinary_files, ordinary.root, reader(), false, false).unwrap().is_some());
-        assert!(verify_live_source_with_scope(&root, "app", &scoped_files, scoped.root, reader(), false, true).unwrap().is_none());
-        let (updated, _) = prepare_with_scope(&root, None, Some(&scoped_files), true).unwrap();
+        assert!(verify_live_source_with_scope(&root, "app", &ordinary_files, ordinary.root, reader(), false, CheckRootScope::MainFlow).unwrap().is_some());
+        assert!(verify_live_source_with_scope(&root, "app", &scoped_files, scoped.root, reader(), false, CheckRootScope::Dependencies).unwrap().is_none());
+        let (updated, _) = prepare_with_scope(&root, None, Some(&scoped_files), CheckRootScope::Dependencies).unwrap();
         assert_ne!(updated.root, scoped.root);
         drop(scoped_client);
         let mut reopened = SqliteSourceState::open_dependency_check(&root, limits).unwrap();

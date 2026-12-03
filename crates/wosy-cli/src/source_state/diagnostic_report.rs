@@ -582,7 +582,7 @@ impl SqliteSourceState {
                 Ok(())
             });
             let (config, entries) = Self::header_using(&self.project, target, selected.root, &mut record)?;
-            if config.dependency_check_roots.is_some() != self.dependencies {
+            if !config.matches_check_scope(self.check_scope) {
                 return Err("live source does not match Check selection scope".into());
             }
             let profile_selected = config.profiles.contains_key(profile);
@@ -593,7 +593,7 @@ impl SqliteSourceState {
         };
         require_diagnostic_time(deadline)?;
         let probe = verify_live_source_with_scope(&self.project, target, &files, selected.root,
-            LiveSourceReader::new(max_authored_source_bytes, deadline), observe_builder && profile_selected, self.dependencies);
+            LiveSourceReader::new(max_authored_source_bytes, deadline), observe_builder && profile_selected, self.check_scope);
         require_diagnostic_time(deadline)?;
         let Some(verified) = probe? else { return Ok(Err(Outcome::WorkspaceChanged)); };
         if !captured.is_current(self)? { return Ok(Err(Outcome::StaleSelection)); }

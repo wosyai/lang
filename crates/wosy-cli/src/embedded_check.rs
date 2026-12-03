@@ -335,7 +335,9 @@ async fn capture_check_input<C:EmbeddedMainFlowChecker>(
     // Reject a nonselected profile without accepting an unrelated source.
     config.artifact_profile(&target,&profile)?;
     let max_authored_source_bytes=limits.encoded_bytes;
-    let mut client=if dependencies {SqliteSourceState::open_dependency_check(&root,limits)?} else {SqliteSourceState::open(&root,limits)?};
+    use wosy_protocol::CheckRootScope;
+    let scope=if dependencies {CheckRootScope::Dependencies} else if main_flow_only {CheckRootScope::MainFlow} else {CheckRootScope::Package};
+    let mut client=SqliteSourceState::open_scope(&root,limits,scope)?;
     if let Some(attempt)=client.selection(&target)?.pending {
         let proposal = if client.pending_has_current_predecessor(&target, attempt)? {
             let Some(bound) = client.proposal_if_current(&target, attempt)? else {

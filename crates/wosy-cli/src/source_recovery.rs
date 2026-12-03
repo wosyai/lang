@@ -129,13 +129,13 @@ impl RetainedSources {
     pub fn observe(
         project: &Path, target: Option<&str>, limits: ClientSourceLimits,
     ) -> Result<Self, ClientSourceError> {
-        Self::observe_scope(project, target, limits, false)
+        Self::observe_scope(project, target, limits, wosy_protocol::CheckRootScope::MainFlow)
     }
 
     pub(crate) fn observe_scope(
-        project: &Path, target: Option<&str>, limits: ClientSourceLimits, dependencies: bool,
+        project: &Path, target: Option<&str>, limits: ClientSourceLimits, scope: wosy_protocol::CheckRootScope,
     ) -> Result<Self, ClientSourceError> {
-        let (mut current, files) = prepare_with_scope(project, target, None, dependencies).map_err(ClientSourceError::Observe)?;
+        let (mut current, files) = prepare_with_scope(project, target, None, scope).map_err(ClientSourceError::Observe)?;
         let closure = reachable(current.root, &current.delta, None, limits)?;
         current.delta.nodes.retain(|id, _| closure.nodes.contains(id));
         Ok(Self { current, files, usage: closure.usage(), limits })

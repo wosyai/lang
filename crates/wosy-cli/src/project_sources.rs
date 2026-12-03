@@ -10,7 +10,7 @@ use wosy_project::{
     NamespacePackages, PackageRelativePath, ProjectConfiguration, ProjectContext, SourceGraph,
     SourceIdentity, SourceNodeInput, SourceObservation, SourceSpan,
 };
-use wosy_protocol::Import;
+use wosy_protocol::{CheckRootScope, Import};
 
 /// Preserve the ordinary graph's first-discovery provenance ordering.
 pub fn observations(graph: SourceGraph) -> Vec<SourceObservation> {
@@ -174,7 +174,12 @@ pub(crate) fn load_with_reader<E: From<String>, S>(
     read: impl FnMut(&Path, Option<fs::File>) -> Result<(ContentRevision, S), E>,
     observe: impl FnMut(&SourceIdentity, &ContentRevision, S) -> Result<Vec<Import>, E>,
 ) -> Result<SourceGraph, Error<E>> {
-    load_with_dependency_roots(root, project, configuration, false, read, observe).map(|(graph, _)| graph)
+    load_with_dependency_roots(root, project, configuration, CheckRootScope::MainFlow, read, observe).map(|(graph, _)| graph)
+}
+
+pub(crate) struct CheckRootRoster {
+    pub primary: Option<Vec<SourceIdentity>>,
+    pub dependencies: Option<Vec<SourceIdentity>>,
 }
 
 /// Select extra authored roots from the resolved package set without
@@ -183,10 +188,10 @@ pub(crate) fn load_with_dependency_roots<E: From<String>, S>(
     root: &Path,
     project: &ProjectContext,
     configuration: &ProjectConfiguration,
-    dependencies: bool,
+    scope: CheckRootScope,
     mut read: impl FnMut(&Path, Option<fs::File>) -> Result<(ContentRevision, S), E>,
     mut observe: impl FnMut(&SourceIdentity, &ContentRevision, S) -> Result<Vec<Import>, E>,
-) -> Result<(SourceGraph, Option<Vec<SourceIdentity>>), Error<E>> {
+) -> Result<(SourceGraph, CheckRootRoster), Error<E>> {
     let root_path = PackageRelativePath::new(project.source_root.clone())?;
     let root_project = root.to_string_lossy().into_owned();
     let packages = NamespacePackages {
@@ -199,15 +204,24 @@ pub(crate) fn load_with_dependency_roots<E: From<String>, S>(
         HashSet::from([root_path.clone()]),
     )]);
     let mut pending = VecDeque::from([(project.package.clone(), root_path, None::<fs::File>)]);
-    let roster = if dependencies {
-        let mut roster = Vec::new();
-        for (source, opened) in configuration.resolved_dependency_sources()? {
-            if discovered.entry(source.package.clone()).or_default().insert(source.path.clone()) {
-                pending.push_back((source.package.clone(), source.path.clone(), opened));
-            }
-            roster.push(source);
+    let mut enqueue = |source: &SourceIdentity, opened| {
+        if discovered.entry(source.package.clone()).or_default().insert(source.path.clone()) {
+            pending.push_back((source.package.clone(), source.path.clone(), opened));
         }
-        Some(roster)
+    };
+    let primary = if scope.primary() {
+        let roots = configuration.primary_package_sources(root, project)?.into_iter()
+            .filter(|source| source.path.as_path() != project.source_root.as_path()).collect::<Vec<_>>();
+        for source in &roots { enqueue(source, None); }
+        Some(roots)
+    } else { None };
+    let dependencies = if scope.dependencies() {
+        let mut roots = Vec::new();
+        for (source, opened) in configuration.resolved_dependency_sources()? {
+            enqueue(&source, opened);
+            roots.push(source);
+        }
+        Some(roots)
     } else { None };
     let mut nodes = Vec::new();
 
@@ -262,18 +276,13 @@ pub(crate) fn load_with_dependency_roots<E: From<String>, S>(
     }
     let mut nodes = nodes.into_iter();
     let entry = nodes.next().ok_or_else(|| "project root source is missing".to_owned())?;
-    let (additional, available) = match &roster {
-        Some(roots) => {
-            let mut remaining: HashMap<_, _> = nodes.map(|node| (node.source.clone(), node)).collect();
-            let additional = roots.iter().map(|root| remaining.remove(root)
-                .ok_or_else(|| format!("resolved source {} was not observed", root.path.as_path().display())))
-                .collect::<Result<_, _>>()?;
-            (additional, remaining.into_values().collect())
-        }
-        None => (Vec::new(), nodes.collect()),
-    };
+    let mut remaining: HashMap<_, _> = nodes.map(|node| (node.source.clone(), node)).collect();
+    let additional = primary.iter().chain(&dependencies).flatten().map(|root| remaining.remove(root)
+        .ok_or_else(|| format!("resolved source {} was not observed", root.path.as_path().display())))
+        .collect::<Result<_, _>>()?;
+    let available=remaining.into_values().collect();
     load_source_graph_with_roots(&packages, entry, additional, available)
-        .map(|graph| (graph, roster)).map_err(Error::Graph)
+        .map(|graph| (graph, CheckRootRoster {primary, dependencies})).map_err(Error::Graph)
 }
 
 

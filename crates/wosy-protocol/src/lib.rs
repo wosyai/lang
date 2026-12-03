@@ -457,6 +457,17 @@ pub struct NamedSourceArtifact {
     pub profile: ArtifactProfile,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CheckRootScope {
+    MainFlow,
+    Package,
+    Dependencies,
+}
+impl CheckRootScope {
+    pub fn primary(self) -> bool { self != Self::MainFlow }
+    pub fn dependencies(self) -> bool { self == Self::Dependencies }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceConfig {
@@ -467,6 +478,8 @@ pub struct SourceConfig {
     /// incumbent source envelope. A selected empty roster is not absence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dependency_check_roots: Option<Vec<FileKey>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_check_roots: Option<Vec<FileKey>>,
     pub inputs: NodeId,
     pub parser: ParserPolicy,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -478,6 +491,11 @@ pub struct SourceConfig {
 }
 
 impl SourceConfig {
+    pub fn matches_check_scope(&self, scope: CheckRootScope) -> bool {
+        self.package_check_roots.is_some() == scope.primary()
+            && self.dependency_check_roots.is_some() == scope.dependencies()
+    }
+
     fn envelope(&self) -> SourcePreparationEnvelope {
         if self.namespaces.values().any(|ns| ns.git.is_some()) {
             SourcePreparationEnvelope::InstalledGit
@@ -505,6 +523,7 @@ mod source_envelope_tests {
             })]),
             target: "app".into(),
             dependency_check_roots: None,
+            package_check_roots: None,
             inputs: NodeId([2; 32]),
             parser: ParserPolicy { schema: NodeId(*parser), categories: vec!["WHY".into()] },
             profiles: BTreeMap::new(),
