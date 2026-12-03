@@ -606,6 +606,11 @@ pub(super) fn place_pointer<'ctx, 'module>(
                 crate::ScalarPlace::Name { name, .. } if state.storage.get(name)
                     .and_then(|(slot, _)| state.local_runtime_extents.get(slot))
                     .is_some_and(|(_, extent, checked)| *checked && matches!(extent, LocalRuntimeExtent::OwningFormal(_))));
+            let replacement_slot = runtime_extent.is_some() && matches!(base.as_ref(),
+                crate::ScalarPlace::Name { name, .. } if state.storage.get(name)
+                    .and_then(|(slot, _)| state.local_runtime_extents.get(slot))
+                    .is_some_and(|(_, extent, checked)| *checked
+                        && matches!(extent, LocalRuntimeExtent::ManagedReplacementLengthSlot(_))));
             let checked_lexical_descriptor = local_extent.is_some_and(|(_, extent, _)| matches!(extent,
                 LocalRuntimeExtent::OrdinaryDescriptor { .. } | LocalRuntimeExtent::WidenedLiteral { .. }));
             let runtime_offset = matches!(base_type, ScalarType::RuntimeArray { .. }).then(||
@@ -680,14 +685,15 @@ pub(super) fn place_pointer<'ctx, 'module>(
                 }
                 let element = storage_type(context, &element, state.layouts, state.target_layout)?;
                 let index = if guarded_extent.is_some() || checked_lexical_descriptor
-                    || borrowed_extent.is_some() || root_extent.is_some() || portable_wasm_offset
+                    || borrowed_extent.is_some() || root_extent.is_some() || portable_wasm_offset || replacement_slot
                 {
                     array_address_index(context, state, index)?
                 } else { index };
-                if portable_wasm_offset {
-                    // The paired standard allocation and checked index give
-                    // a valid unsigned byte range. The typed GEP keeps pointer
-                    // derivation but makes no signed wasm32 offset promise.
+                if portable_wasm_offset || replacement_slot {
+                    // A checked index is still relative to the current
+                    // backing and length. A replacement only has the raw
+                    // author's storage contract, not a signed constructor
+                    // address promise.
                     return unsafe { state.builder.build_gep(element, base_pointer, &[index], "array_element") }
                         .map_err(builder_error);
                 }
@@ -1163,6 +1169,7 @@ fn capture_paired_runtime_extent<'ctx>(
         }
         LocalRuntimeExtent::SealedPhaseConstruction { length_slot, .. }
         | LocalRuntimeExtent::ManagedLengthSlot(length_slot)
+        | LocalRuntimeExtent::ManagedReplacementLengthSlot(length_slot)
             if state.runtime_array_allocations.get(name) == Some(&false)
                 && state.runtime_array_lengths.get(name) == Some(length_slot)
                 && (!for_index || loaded_from_slot(address, *storage)) =>

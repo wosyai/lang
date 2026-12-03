@@ -243,6 +243,7 @@ enum LocalRuntimeExtent<'ctx> {
     },
     OwningFormal(inkwell::values::IntValue<'ctx>),
     ManagedLengthSlot(PointerValue<'ctx>),
+    ManagedReplacementLengthSlot(PointerValue<'ctx>),
     SealedPhaseConstruction {
         length: inkwell::values::IntValue<'ctx>,
         signed: memory::SignedRuntimeAddressDomain,
@@ -359,6 +360,7 @@ struct EmitState<'ctx, 'module> {
 
     runtime_array_live: BTreeMap<String, PointerValue<'ctx>>,
     mutable_runtime_allocations: BTreeSet<(u32, u32)>,
+    replaceable_runtime_allocations: BTreeSet<(u32, u32)>,
     invalidations: BTreeMap<CheckedEffectSite, CheckedEffect>,
     checked_alias_values: HashMap<BasicValueEnum<'ctx>, PointerValue<'ctx>>,
     checked_alias_slots: HashMap<PointerValue<'ctx>, PointerValue<'ctx>>,
@@ -406,6 +408,7 @@ fn portable_lexical_runtime_body(
 
 type RuntimeAllocationAccess<'ctx> = (
     BTreeSet<(u32, u32)>, BTreeSet<(u32, u32)>, RuntimeBorrowIndex<'ctx>, BTreeSet<(u32, u32)>,
+    BTreeSet<(u32, u32)>,
 );
 
 fn portable_runtime_plan_allows_plain_storage(plan: &crate::scalar::ClosedBody) -> bool {
@@ -425,6 +428,7 @@ fn runtime_allocation_access<'ctx>(
     let mut mutable = BTreeSet::new();
     let mut indexed = BTreeSet::new();
     let mut unproved_writes = BTreeSet::new();
+    let mut replaceable = BTreeSet::new();
     let mut not_portable = std::collections::HashSet::new();
     let key = |span: wosy_syntax::ByteSpan| (span.start, span.end);
     let mut reborrows = portable_body.then(|| portable_reborrow::Census::new(reference_cfg)).flatten();
@@ -576,11 +580,22 @@ fn runtime_allocation_access<'ctx>(
                     mutable.insert(key(candidate.place.declaration_span));
                 }
             }
-            CfgPointKind::Invalidate { candidates, .. } => {
+            CfgPointKind::Invalidate { candidates, operation, inputs, .. } => {
+                // Rebind supplies a replacement pair as part of the exact
+                // checked event. The unsafe author warrants the storage;
+                // this does not carry the constructor's signed layout proof.
+                let managed_replacement = checked_access && body_nodes.is_some()
+                    && *operation == CoreOperationId::Rebind
+                    && matches!(inputs, InvalidationInputs::Rebind { .. })
+                    && reference_cfg.checked_effect_calls.contains_key(&point.id)
+                    && !candidates.is_empty()
+                    && candidates.iter().all(|candidate| reference_cfg.allocations.contains(&candidate.place.binding));
                 for candidate in candidates {
                     let id = key(candidate.place.declaration_span);
                     mutable.insert(id);
-                    if checked_access && reference_cfg.allocations.contains(&candidate.place.binding) {
+                    if managed_replacement {
+                        replaceable.insert(id);
+                    } else if checked_access && reference_cfg.allocations.contains(&candidate.place.binding) {
                         unproved_writes.insert(id);
                     }
                 }
@@ -664,7 +679,7 @@ fn runtime_allocation_access<'ctx>(
     let portable = if portable_body {
         indexed.iter().copied().filter(|key| !mutable.contains(key) && !not_portable.contains(key)).collect()
     } else { BTreeSet::new() };
-    (mutable, indexed, borrowed, portable)
+    (mutable, indexed, borrowed, portable, replaceable)
 }
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
@@ -3249,7 +3264,9 @@ fn store_runtime_allocation<'ctx, 'module>(
     if tracked_extent {
         let phase_root = state.aggregate.as_ref().is_some_and(|aggregate|
             aggregate.plan().private_runtime_phase_owners.contains(&declaration));
-        let extent = if phase_root {
+        let extent = if checked_extent && state.replaceable_runtime_allocations.contains(&declaration) {
+            LocalRuntimeExtent::ManagedReplacementLengthSlot(length_slot)
+        } else if phase_root {
             let signed = allocation.signed.filter(|signed| checked_extent
                 && signed.matches_consumer(state.target_layout, element))
                 .ok_or("sealed private phase root lacks signed construction")?;
@@ -3754,7 +3771,7 @@ fn emit_function<'ctx, 'module>(
     let joined_bindings = joined_return_binding_types(function, &branch_return_outputs)?;
     let joined_assignment_owners =
         joined_assignment_owners(function.span, reference_cfg, &joined_bindings)?;
-    let (mutable_runtime_allocations, indexed_runtime_allocations, runtime_borrow_index, portable_runtime_allocations) =
+    let (mutable_runtime_allocations, indexed_runtime_allocations, runtime_borrow_index, portable_runtime_allocations, replaceable_runtime_allocations) =
         runtime_allocation_access(reference_cfg, body_call_nodes, aggregate_plan, None, require_release_checked_access,
             portable_lexical_runtime_body(target_layout, require_release_checked_access, function, reference_cfg), false);
     let mut state = EmitState {
@@ -3811,6 +3828,7 @@ fn emit_function<'ctx, 'module>(
         observed_runtime_allocations: reference_cfg.observed_runtime_allocations.clone(),
         runtime_array_live: BTreeMap::new(),
         mutable_runtime_allocations,
+        replaceable_runtime_allocations,
         invalidations: resolved_invalidations(reference_cfg, body_call_nodes.is_some())?,
         checked_alias_values: HashMap::new(),
         checked_alias_slots: HashMap::new(),
@@ -4051,6 +4069,7 @@ fn emit_main<'ctx, 'module>(
         observed_runtime_allocations: None,
         runtime_array_live: BTreeMap::new(),
         mutable_runtime_allocations: BTreeSet::new(),
+        replaceable_runtime_allocations: BTreeSet::new(),
         invalidations: BTreeMap::new(),
         checked_alias_values: HashMap::new(),
         checked_alias_slots: HashMap::new(),
@@ -4175,7 +4194,7 @@ fn emit_project_function<'ctx, 'module>(
     let joined_bindings = joined_return_binding_types(function, &branch_return_outputs)?;
     let joined_assignment_owners =
         joined_assignment_owners(function.span, reference_cfg, &joined_bindings)?;
-    let (mutable_runtime_allocations, indexed_runtime_allocations, runtime_borrow_index, portable_runtime_allocations) =
+    let (mutable_runtime_allocations, indexed_runtime_allocations, runtime_borrow_index, portable_runtime_allocations, replaceable_runtime_allocations) =
         planned_runtime_access.filter(|_| projected.as_ref().is_none_or(|plan| plan.indexed_release_points.is_empty() && plan.indexed_root_release_points.is_empty()))
             .unwrap_or_else(|| runtime_allocation_access(reference_cfg, body_call_nodes, aggregate_plan, projected.as_ref(),
             project_names.require_release_checked_access,
@@ -4234,6 +4253,7 @@ fn emit_project_function<'ctx, 'module>(
         observed_runtime_allocations: reference_cfg.observed_runtime_allocations.clone(),
         runtime_array_live: BTreeMap::new(),
         mutable_runtime_allocations,
+        replaceable_runtime_allocations,
         invalidations: resolved_invalidations(reference_cfg, body_call_nodes.is_some())?,
         checked_alias_values: HashMap::new(),
         checked_alias_slots: HashMap::new(),
@@ -4478,6 +4498,7 @@ fn emit_project_main<'ctx, 'module>(
         observed_runtime_allocations: None,
         runtime_array_live: BTreeMap::new(),
         mutable_runtime_allocations: BTreeSet::new(),
+        replaceable_runtime_allocations: BTreeSet::new(),
         invalidations: BTreeMap::new(),
         checked_alias_values: HashMap::new(),
         checked_alias_slots: HashMap::new(),

@@ -1342,7 +1342,7 @@ fn checked_address_owner_slot<'ctx>(
     let Some(NamedPlaceRootIdentity::Lexical(owner)) = state.body_call_nodes
         .and_then(|nodes| nodes.named_place_root(place)) else { return Ok(None); };
     if !state.invalidations.values().any(|(op, candidates, _)| {
-        matches!(op, CoreOperationId::Free | CoreOperationId::Invalidate)
+        matches!(op, CoreOperationId::Free | CoreOperationId::Invalidate | CoreOperationId::Rebind)
             && candidates.iter().any(|candidate| &candidate.place.binding == owner)
             && candidates.iter().any(|candidate| &candidate.place.binding != owner)
     }) { return Ok(None); }
@@ -1377,7 +1377,6 @@ fn core_effect_owners<'ctx, 'module>(
     address: inkwell::values::IntValue<'ctx>,
     candidates: &[InvalidationCandidate],
     project: Option<ProjectCallScope<'_>>,
-    carry_owner: bool,
 ) -> Result<Vec<(String, inkwell::values::IntValue<'ctx>)>, String> {
     let distinct = candidates
         .iter()
@@ -1387,7 +1386,7 @@ fn core_effect_owners<'ctx, 'module>(
     let mut owners = BTreeMap::new();
     for candidate in candidates {
         let name = allocation_root_name(&candidate.place.place)?.to_owned();
-        let selected = if multiple && carry_owner && state.body_call_nodes.is_some() {
+        let selected = if multiple && state.body_call_nodes.is_some() {
             let owner = *state.checked_alias_values.get(&address.into())
                 .ok_or("joined checked address lacks its runtime allocation identity")?;
             let slot = *state.checked_alias_backings.get(&candidate.place.binding)
@@ -1587,7 +1586,7 @@ fn emit_core_invalidation<'ctx, 'module>(
         if !matches!(inputs, InvalidationInputs::Invalidate) {
             return Err("inconsistent core.invalidate inputs".to_owned());
         }
-        let owners = core_effect_owners(context, state, address, &candidates, project, true)?;
+        let owners = core_effect_owners(context, state, address, &candidates, project)?;
         let multiple = owners.len() > 1;
         for (name, selected) in owners {
             let live = *state
@@ -1644,7 +1643,7 @@ fn emit_core_invalidation<'ctx, 'module>(
             .module
             .get_function(CORE_FREE_SYMBOL)
             .ok_or_else(|| "core free runtime declaration is missing".to_owned())?;
-        let owners = core_effect_owners(context, state, address, &candidates, project, true)?;
+        let owners = core_effect_owners(context, state, address, &candidates, project)?;
         let multiple = owners.len() > 1;
         for (name, selected) in owners {
             let (slot, ty) = state
@@ -1773,7 +1772,7 @@ fn emit_core_invalidation<'ctx, 'module>(
             "rebound_address",
         )
         .map_err(builder_error)?;
-    let owners = core_effect_owners(context, state, address, &candidates, project, false)?;
+    let owners = core_effect_owners(context, state, address, &candidates, project)?;
     let multiple = owners.len() > 1;
     for (name, selected) in owners {
         let (slot, ty) = state
