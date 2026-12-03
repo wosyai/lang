@@ -1,6 +1,6 @@
 //! Project-local source selection and recovery. Compiler queries and the
 //! public current.json view are not stored here.
-use crate::source_preparation::{prepare_with_files, Files, PreparedSources};
+use crate::source_preparation::{prepare_with_scope, Files, PreparedSources};
 use crate::source_recovery::{
     sparse_delta, trace_reachable, ClientSourceLimits, ClientSourceUsage, Closure, RetainedSources,
 };
@@ -45,6 +45,7 @@ pub struct SqliteSourceState {
     project: PathBuf,
     db: Connection,
     limits: ClientSourceLimits,
+    dependencies: bool,
 }
 
 enum SourceHeaderRead {
@@ -149,11 +150,20 @@ impl SqliteSourceState {
     /// SQLite rollback journals. It does not promise power-loss recovery on
     /// arbitrary filesystem or storage configurations.
     pub fn open(project: &Path, limits: ClientSourceLimits) -> Result<Self> {
+        Self::open_scope(project, limits, false)
+    }
+
+    #[doc(hidden)]
+    pub fn open_dependency_check(project: &Path, limits: ClientSourceLimits) -> Result<Self> {
+        Self::open_scope(project, limits, true)
+    }
+
+    fn open_scope(project: &Path, limits: ClientSourceLimits, dependencies: bool) -> Result<Self> {
         let project = project.canonicalize()?;
         let working = project.join(".wosy");
         let cst = working.join("cst");
-        let database = working.join("client.sqlite");
-        let content = cst.join("nodes.sqlite");
+        let database = working.join(if dependencies { "client-dependency-check.sqlite" } else { "client.sqlite" });
+        let content = cst.join(if dependencies { "dependency-check-nodes.sqlite" } else { "nodes.sqlite" });
         let location = SqliteLocation::prepare(&working, &cst, [&database, &content])?;
         let mut db = Connection::open_with_flags(&database, OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
         db.execute("ATTACH DATABASE ?1 AS cst", [content.to_str().ok_or("CST path is not UTF-8")?])?;
@@ -234,7 +244,7 @@ impl SqliteSourceState {
             )?;
         }
         tx.commit()?;
-        Ok(Self { project, db, limits })
+        Ok(Self { project, db, limits, dependencies })
     }
 
     pub fn selection(&self, target: &str) -> Result<SourceSelection> {
@@ -264,7 +274,7 @@ impl SqliteSourceState {
     }
 
     fn observe_complete(&self, target: &str, storage_reads: usize) -> Result<Observation> {
-        let source = RetainedSources::observe(&self.project, Some(target), self.limits)?;
+        let source = RetainedSources::observe_scope(&self.project, Some(target), self.limits, self.dependencies)?;
         let usage_to_record = Some(source.usage());
         Ok(Observation {
             source: source.into_prepared(), usage_to_record, storage_reads,
@@ -484,10 +494,13 @@ impl SqliteSourceState {
             drop((read, config, entries));
             return self.observe_complete(target, storage_reads);
         }
+        if config.dependency_check_roots.is_some() != self.dependencies {
+            return Err("retained source does not match Check selection scope".into());
+        }
         let budget = load_usage(&self.db, root)?;
         if let Some(usage) = budget { usage.admit(self.limits)?; }
         let files = read.file_index(&config, entries)?;
-        let (mut source, current) = prepare_with_files(&self.project, Some(target), Some(&files))?;
+        let (mut source, current) = prepare_with_scope(&self.project, Some(target), Some(&files), self.dependencies)?;
         // An unchanged observation only compares the selected root. An
         // attempt to use or publish canonical bytes must still visit the
         // complete hash-checked closure, regardless of this budget receipt.

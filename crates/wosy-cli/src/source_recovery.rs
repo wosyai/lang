@@ -1,6 +1,6 @@
 //! Retain one selected source generation in a live client. No workspace
 //! persistence, derived compiler cache, or transport is owned here.
-use crate::source_preparation::{prepare_with_files, Files, PreparedSources};
+use crate::source_preparation::{prepare_with_files, prepare_with_scope, Files, PreparedSources};
 use std::collections::HashSet;
 use std::fmt;
 use std::path::Path;
@@ -129,7 +129,13 @@ impl RetainedSources {
     pub fn observe(
         project: &Path, target: Option<&str>, limits: ClientSourceLimits,
     ) -> Result<Self, ClientSourceError> {
-        let (mut current, files) = prepare_with_files(project, target, None).map_err(ClientSourceError::Observe)?;
+        Self::observe_scope(project, target, limits, false)
+    }
+
+    pub(crate) fn observe_scope(
+        project: &Path, target: Option<&str>, limits: ClientSourceLimits, dependencies: bool,
+    ) -> Result<Self, ClientSourceError> {
+        let (mut current, files) = prepare_with_scope(project, target, None, dependencies).map_err(ClientSourceError::Observe)?;
         let closure = reachable(current.root, &current.delta, None, limits)?;
         current.delta.nodes.retain(|id, _| closure.nodes.contains(id));
         Ok(Self { current, files, usage: closure.usage(), limits })

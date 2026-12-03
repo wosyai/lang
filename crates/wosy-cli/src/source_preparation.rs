@@ -346,7 +346,7 @@ pub(crate) fn prepare_with_files(
     prepare_with_scope(root, target, base, false)
 }
 
-fn prepare_with_scope(
+pub(crate) fn prepare_with_scope(
     root: &Path, target: Option<&str>, base: Option<&Files>, dependencies: bool,
 ) -> Result<(PreparedSources, Files), String> {
     match prepare_from_observation(root, target, base, None, None, None, None, dependencies) {
@@ -370,7 +370,7 @@ pub(crate) fn verify_live_source(
     verify_live_source_with_scope(root, target, base, selected, reader, observe_builder, false)
 }
 
-fn verify_live_source_with_scope(
+pub(crate) fn verify_live_source_with_scope(
     root: &Path, target: &str, base: &Files, selected: NodeId, reader: LiveSourceReader,
     observe_builder: bool, dependencies: bool,
 ) -> Result<Option<LiveSourceVerification>, Box<dyn std::error::Error + Send + Sync>> {

@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     artifact_inputs::{checked_typed_artifact_compiler_identity, expected_artifact_compiler_identity, revalidated_artifact_compiler_identity, pending_builder_inputs, BuilderInputPaths, ObservedBuilderBasis, PendingBuilderInputs},
-    project_sources::LiveSourceReader, source_preparation::verify_live_source,
+    project_sources::LiveSourceReader, source_preparation::verify_live_source_with_scope,
 };
 use codespan_reporting::term::termcolor::WriteColor;
 use rusqlite::TransactionBehavior;
@@ -582,6 +582,9 @@ impl SqliteSourceState {
                 Ok(())
             });
             let (config, entries) = Self::header_using(&self.project, target, selected.root, &mut record)?;
+            if config.dependency_check_roots.is_some() != self.dependencies {
+                return Err("live source does not match Check selection scope".into());
+            }
             let profile_selected = config.profiles.contains_key(profile);
             let files = StoredNodes::file_index_using(&config, entries, record)?;
             drop(read);
@@ -589,8 +592,8 @@ impl SqliteSourceState {
             (files, profile_selected)
         };
         require_diagnostic_time(deadline)?;
-        let probe = verify_live_source(&self.project, target, &files, selected.root,
-            LiveSourceReader::new(max_authored_source_bytes, deadline), observe_builder && profile_selected);
+        let probe = verify_live_source_with_scope(&self.project, target, &files, selected.root,
+            LiveSourceReader::new(max_authored_source_bytes, deadline), observe_builder && profile_selected, self.dependencies);
         require_diagnostic_time(deadline)?;
         let Some(verified) = probe? else { return Ok(Err(Outcome::WorkspaceChanged)); };
         if !captured.is_current(self)? { return Ok(Err(Outcome::StaleSelection)); }
