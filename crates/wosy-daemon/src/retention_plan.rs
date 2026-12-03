@@ -817,6 +817,7 @@ impl SourceStore {
             }
             super::semantic_snapshot::retire_independent_checks(&mut tx, root)?;
             super::semantic_snapshot::retire_check_partials(&mut tx, root)?;
+            super::diagnostic_jobs::retire_diagnostic_jobs(&mut tx, root)?;
             tx.set(&retired, &root.0)?;
             tx.delete(&key(SNAPSHOT_ROOTS, root))?;
         }

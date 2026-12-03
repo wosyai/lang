@@ -6,7 +6,7 @@ use super::{
     Result, SourceStore, SNAPSHOT_ROOTS,
 };
 use serde::{Deserialize, Serialize};
-use std::{future::{poll_fn, Future}, sync::Arc, task::Poll};
+use std::{future::{poll_fn, Future}, sync::{Arc, Weak}, task::Poll};
 use surrealkv::{Durability, LSMIterator, Mode, Transaction};
 use wosy_protocol::NodeId;
 
@@ -33,12 +33,15 @@ enum Priority { Requested }
 enum Status { Running }
 
 impl Job {
-    fn key(&self) -> Result<[u8; 33]> {
+    fn key(&self) -> Result<[u8; 65]> {
         // Operational flight identity. Canonical diagnostic evidence remains
         // in the existing compiler receipt graph, not in the job row.
         let mut hash = blake3::Hasher::new_derive_key("Wosy leased Build diagnostic job v1");
         serde_json::to_writer(&mut hash, self)?;
-        Ok(key(DIAGNOSTIC_JOBS, NodeId(*hash.finalize().as_bytes())))
+        let mut index = [0; 65];
+        index[..33].copy_from_slice(&key(DIAGNOSTIC_JOBS, self.root));
+        index[33..].copy_from_slice(hash.finalize().as_bytes());
+        Ok(index)
     }
 }
 
@@ -46,14 +49,16 @@ pub struct LeasedDiagnosticJob {
     job: Job,
     // Keep only a borrow-like owner in Rust. Recording the job row does
     // not create a second daemon lease or issue another capability.
-    lease: Arc<SourceLease>,
+    lease: Weak<SourceLease>,
 }
 
 impl LeasedDiagnosticJob {
     pub fn source_root(&self) -> NodeId { self.job.root }
     pub fn profile(&self) -> &str { &self.job.profile }
     pub fn owner_epoch(&self) -> u64 { self.job.epoch }
-    pub(super) fn belongs_to(&self, lease: &Arc<SourceLease>) -> bool { Arc::ptr_eq(&self.lease, lease) }
+    pub(super) fn belongs_to(&self, lease: &Arc<SourceLease>) -> bool {
+        Weak::ptr_eq(&self.lease, &Arc::downgrade(lease))
+    }
 
     pub(super) async fn release(self, worker: &QueryWorker) -> Result<bool> {
         if worker.store.diagnostic_job_epoch.get() != Some(&self.job.epoch) { return Ok(false); }
@@ -73,6 +78,28 @@ impl LeasedDiagnosticJob {
             Err(error) => Err(error.into()),
         }
     }
+}
+
+pub(super) fn retire_diagnostic_jobs(tx: &mut Transaction, root: NodeId) -> Result<()> {
+    let prefix = key(DIAGNOSTIC_JOBS, root);
+    let mut retired = Vec::new();
+    {
+        let mut scan = tx.range(prefix.as_slice(), [DIAGNOSTIC_JOBS + 1].as_slice())?;
+        scan.seek_first()?;
+        while scan.valid() {
+            let row = scan.key();
+            let index = row.user_key();
+            if !index.starts_with(&prefix) { break; }
+            let job: Job = serde_json::from_slice(scan.value_ref()?.as_ref())?;
+            if job.root != root || job.key()?.as_slice() != index {
+                return Err("invalid diagnostic job retirement index".into());
+            }
+            retired.push(index.to_vec());
+            scan.next()?;
+        }
+    }
+    for index in retired { tx.delete(&index)?; }
+    Ok(())
 }
 
 impl SourceStore {
@@ -159,7 +186,7 @@ impl QueryWorker {
             }).unwrap_or(Poll::Ready(None))
         }).await;
         match confirmed {
-            Some(Ok(())) => Ok(lease.finish_current(|| LeasedDiagnosticJob { job, lease: Arc::clone(&lease) })),
+            Some(Ok(())) => Ok(lease.finish_current(|| LeasedDiagnosticJob { job, lease: Arc::downgrade(&lease) })),
             Some(Err(surrealkv::Error::TransactionWriteConflict)) | None => Ok(None),
             Some(Err(error)) => Err(error.into()),
         }

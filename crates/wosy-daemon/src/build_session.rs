@@ -332,6 +332,30 @@ impl SourceStorageWorker {
 }
 
 impl BuildDiagnosticSession<'_> {
+    /// Reserve the existing requested diagnostic projection under this
+    /// live lease. Admission is not permission to schedule from a disk
+    /// row, and does not run Build or a configured tool.
+    #[doc(hidden)]
+    pub async fn begin_diagnostic_job(&self, profile: String) -> Result<Option<super::LeasedDiagnosticJob>> {
+        let slot = self.worker.try_slot()?;
+        let lease = Arc::clone(&self.lease);
+        let (_observer, cancellation) = QueryCancellation::observe_before(lease.hard_deadline());
+        self.worker.spawn_reserved_query(slot, Some(cancellation), move |worker| async move {
+            worker.begin_diagnostic_job(lease, profile).await
+        }).await?
+    }
+
+    /// Remove exactly this operation's running marker. A job from another
+    /// session or a previous daemon lifetime cannot release a new owner.
+    #[doc(hidden)]
+    pub async fn release_diagnostic_job(&self, job: super::LeasedDiagnosticJob) -> Result<bool> {
+        if !job.belongs_to(&self.lease) { return Ok(false); }
+        let slot = self.worker.try_slot()?;
+        self.worker.spawn_reserved_query(slot, None, move |worker| async move {
+            job.release(&worker).await
+        }).await?
+    }
+
     pub(super) async fn stage_semantic_snapshot(
         &self, scope: wosy_protocol::SemanticSnapshotScope, build: super::RootedLlvmPartition,
         check: super::semantic_snapshot::CompleteCheck,
