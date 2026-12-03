@@ -3459,22 +3459,42 @@ pub(crate) fn prepare_internal_contextual_runtime(
 }
 
 pub fn prepare_scalar_project(
+    declarations: Vec<(ScalarSourceDeclarations, Vec<ScalarNamespaceBinding>)>,
+    initialization_order: Vec<SourceIdentity>,
+    inputs: ScalarPreparationInputs,
+) -> Result<PreparedScalarProject, ScalarProjectPreparationRejection> {
+    prepare_scalar_project_with_access_policy(declarations, initialization_order, inputs, None)
+}
+
+pub fn prepare_scalar_release_project(
+    declarations: Vec<(ScalarSourceDeclarations, Vec<ScalarNamespaceBinding>)>,
+    initialization_order: Vec<SourceIdentity>,
+    inputs: ScalarPreparationInputs,
+) -> Result<PreparedScalarProject, ScalarProjectPreparationRejection> {
+    let release = wosy_stdlib_source::CheckedAccessComponent::linked();
+    prepare_scalar_project_with_access_policy(declarations, initialization_order, inputs, Some(release))
+}
+
+fn prepare_scalar_project_with_access_policy(
     mut declarations: Vec<(ScalarSourceDeclarations, Vec<ScalarNamespaceBinding>)>,
     initialization_order: Vec<SourceIdentity>,
     inputs: ScalarPreparationInputs,
+    release: Option<wosy_stdlib_source::CheckedAccessComponent>,
 ) -> Result<PreparedScalarProject, ScalarProjectPreparationRejection> {
     let build_proofs = declarations.iter_mut().filter_map(|(module, _)| {
         (!module.build_proofs.is_empty()).then(|| (module.source.clone(), std::mem::take(&mut module.build_proofs)))
     }).collect::<HashMap<_, _>>();
+    let layout = inputs.target_layout;
     let project = project_from_declarations(declarations, initialization_order, inputs)?;
-    if build_proofs.is_empty() {
-        PreparedScalarProject::new(project)
+    let typed = if build_proofs.is_empty() {
+        typecheck_scalar_project_with_occurrences(project)
     } else {
-        PreparedScalarProject::from_canonical_typing(typecheck_scalar_project_with_build_proofs(
+        typecheck_scalar_project_with_build_proofs(
             project, PreparedContextualFormals::default(), &build_proofs,
             #[cfg(any(test, feature = "internal-checker"))] false,
-        ))
-    }
+        )
+    };
+    PreparedScalarProject::from_canonical_typing_with_release(typed, release.map(|release| (release, layout)))
 }
 
 fn project_from_declarations(
