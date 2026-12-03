@@ -11032,7 +11032,8 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                     if let Some((place, _, _)) = calls.runtime_index_read_shape(outputs.primary) {
                         let [receiver] = binding.receivers() else { return None; };
                         if !SUSPEND_CALL || !roots.linked_checked_reads || !outputs.secondary.is_empty()
-                            || !is_integer_type(&receiver.ty)
+                            || !is_integer_type(&receiver.ty) || !calls.assignments.is_empty()
+                            || calls.call_occurrences.iter().any(|site| calls.array_extent_operand(site.ordinal).is_none())
                         { return None; }
                         let read = outputs.primary;
                         match roots.checked_read_resume.take() {

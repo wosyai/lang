@@ -885,7 +885,7 @@ fn emit_local_array_length<'ctx>(
     let [ScalarExpression::CheckedAddress { place, .. }] = arguments else {
         return Err("array_len needs a prepared array owner for this reference".to_owned());
     };
-    let crate::ScalarPlace::Name { name, .. } = place.as_ref() else {
+    let crate::ScalarPlace::Name { name, .. } = place else {
         return Err("array_len needs a prepared direct array owner".to_owned());
     };
     let (_, ty) = state.storage.get(name).ok_or_else(|| format!("array_len cannot resolve {name}"))?;
