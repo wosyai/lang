@@ -774,6 +774,29 @@ fn literal_float_values<'ctx>(
     }).collect()
 }
 
+fn literal_integer_array<'ctx>(
+    context: &'ctx Context,
+    ty: &ScalarType,
+    elements: &[ScalarExpression],
+) -> Option<inkwell::values::ArrayValue<'ctx>> {
+    if elements.is_empty() || integer_width(ty).is_none() {
+        return None;
+    }
+    let values = elements.iter().map(|expr| match expr {
+        ScalarExpression::Integer { value, .. } => integer_constant(context, ty, value).ok(),
+        ScalarExpression::Unary {
+            operator: crate::scalar::UnaryOperator::Negate, operand, ..
+        } => match operand.as_ref() {
+            ScalarExpression::Integer { value, .. } => {
+                Some(integer_constant(context, ty, value).ok()?.const_neg())
+            }
+            _ => None,
+        },
+        _ => None,
+    }).collect::<Option<Vec<_>>>()?;
+    Some(values[0].get_type().const_array(&values))
+}
+
 pub(super) fn emit_array_literal<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
@@ -793,9 +816,12 @@ pub(super) fn emit_array_literal<'ctx, 'module>(
         storage_type_and_alignment(context, expected, state.layouts, state.target_layout)?;
     let destination = entry_alloca(state, storage, "array_literal")?;
     align_storage_alloca(destination, alignment)?;
-    if let Some(values) = literal_float_values(context, element, elements) {
-        let initializer = values[0].get_type().const_array(&values);
-        let literal = state.module.add_global(initializer.get_type(), None, "wosy_float_array_data");
+    let initializer = literal_float_values(context, element, elements)
+        .map(|values| (values[0].get_type().const_array(&values), "wosy_float_array_data"))
+        .or_else(|| literal_integer_array(context, element, elements)
+            .map(|values| (values, "wosy_integer_array_data")));
+    if let Some((initializer, data_name)) = initializer {
+        let literal = state.module.add_global(initializer.get_type(), None, data_name);
         literal.set_linkage(Linkage::Private);
         literal.set_constant(true);
         literal.set_initializer(&initializer);
