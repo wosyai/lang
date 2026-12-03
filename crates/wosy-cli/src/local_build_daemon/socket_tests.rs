@@ -178,6 +178,44 @@ async fn run() {
     assert_eq!(closed.unwrap(), BuildSessionEnd::Disconnected);
     assert!(matches!(result.unwrap(), AcknowledgedOrdinaryLlvm::StaleSelection));
     drop(request);
+
+    // Cold reconnect: the same digest is selected again while the client
+    // waits for ReplayRequired. A challenge for the previous generation
+    // must not reach replay admission or mutate the reopened tree.
+    let cold = Arc::new(SourceStore::open(&scratch.0.join("cold-aba"), 8 << 20).unwrap());
+    let cold_worker = SourceStorageWorker::new(
+        Arc::clone(&cold), tokio::runtime::Handle::current(), one, one, one,
+    ).unwrap();
+    let (client_end, server_end) = UnixStream::pair().unwrap();
+    let mut once = Some(client_end);
+    let mut request = Box::pin(client.live_ordinary_llvm("app", "dev", BUDGET, LIMITS.authored_bytes, WIDTH,
+        |selection, replay| {
+            assert_eq!(&selection, current.selection());
+            assert!(replay.is_none(), "an old generation may not submit a replay");
+            std::future::ready(Ok(once.take().expect("no second cold connection")));
+        }));
+    assert!(poll_fn(|context| Poll::Ready(request.as_mut().poll(context).is_pending())).await);
+    let previous = fs::read(&entry).unwrap();
+    fs::write(&entry, "%%start\ni32 answer = 96;\n%%end\n").unwrap();
+    assert!(establish_local_build_source(&mut writer, &store, "app").await.unwrap());
+    let middle = writer.capture_acknowledged_source("app").unwrap().unwrap();
+    assert_ne!(middle.selection(), current.selection());
+    fs::write(&entry, previous).unwrap();
+    assert!(establish_local_build_source(&mut writer, &store, "app").await.unwrap());
+    let next = writer.capture_acknowledged_source("app").unwrap().unwrap();
+    assert_eq!(next.selection(), current.selection());
+    assert!(next.generation() > current.generation());
+
+    let (closed, result) = tokio::join!(cold_worker.serve_scoped_ordinary_llvm_session(
+        server_end, current.selection().clone(), None, "dev".into(), LIMITS, WIDTH,
+        (Instant::now() + BUDGET).into_std(),
+    ), request.as_mut());
+    assert_eq!(closed.unwrap(), BuildSessionEnd::ReplayRequired);
+    assert!(matches!(result.unwrap(), AcknowledgedOrdinaryLlvm::StaleSelection));
+    drop(request);
+    assert!(cold.snapshot(current.selection().root).unwrap().is_none());
+    drop(cold_worker);
+    Arc::into_inner(cold).unwrap_or_else(|| panic!("cold worker retained the store")).close().await.unwrap();
     assert!(!project.join(".wosy/artifacts").exists());
     drop(worker);
     Arc::into_inner(store).unwrap_or_else(|| panic!("socket worker retained the store")).close().await.unwrap();
