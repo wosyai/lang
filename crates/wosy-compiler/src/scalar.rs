@@ -147,7 +147,8 @@ fn copy_policy_with(
         ScalarType::Named { name, .. } if generic_parameters.contains(name) => {
             Ok(CopyPolicy::Deferred)
         }
-        ScalarType::Named { .. } | ScalarType::Qualified { .. } | ScalarType::Error => {
+        ScalarType::Named { .. } | ScalarType::Qualified { .. } | ScalarType::Error
+        | ScalarType::CheckOutput | ScalarType::CheckTextFile | ScalarType::CheckUtf8 => {
             Err(ty.clone())
         }
     }
@@ -989,6 +990,9 @@ enum ScalarExpressionIdentity {
 
 #[derive(Clone, Debug, PartialEq)]
 enum ScalarTypeIdentity {
+    CheckOutput,
+    CheckTextFile,
+    CheckUtf8,
     Unit,
     Bool,
     I8,
@@ -1207,6 +1211,9 @@ fn scalar_type_identity(ty: &ScalarType) -> ScalarTypeIdentity {
             ScalarTypeIdentity::RuntimeArray(Box::new(scalar_type_identity(element)))
         }
         ScalarType::Error => ScalarTypeIdentity::Error,
+        ScalarType::CheckOutput => ScalarTypeIdentity::CheckOutput,
+        ScalarType::CheckTextFile => ScalarTypeIdentity::CheckTextFile,
+        ScalarType::CheckUtf8 => ScalarTypeIdentity::CheckUtf8,
     }
 }
 

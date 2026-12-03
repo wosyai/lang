@@ -3773,7 +3773,7 @@ fn check_expression_type_in_module(
                 if let Err(error) = crate::main_flow::type_check_output(output,
                     |value, ty| inference.record_expression_type(value, ty, true))
                 {
-                    diagnostics.push(module_diagnostic(module, "B0004", error.to_string(), span_of(output)));
+                    diagnostics.push(module_diagnostic(module, "B0004", &error.to_string(), span_of(output)));
                     return ScalarType::Error;
                 }
                 inference.record_core_call_signature(expression, vec![ScalarType::Bool, ScalarType::CheckOutput], &ScalarType::Unit, *span);

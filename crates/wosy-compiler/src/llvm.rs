@@ -5472,6 +5472,9 @@ fn generic_type_name(ty: &ScalarType) -> String {
         ScalarType::Struct(id) => llvm_nominal_type_name("struct", &id.source, id.index),
         ScalarType::Enum(id) => llvm_nominal_type_name("enum", &id.source, id.index),
         ScalarType::Error => "error".into(),
+        ScalarType::CheckOutput => "check-output".into(),
+        ScalarType::CheckTextFile => "check-text-file".into(),
+        ScalarType::CheckUtf8 => "check-utf8".into(),
     }
 }
 
