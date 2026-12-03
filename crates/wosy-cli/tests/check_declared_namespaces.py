@@ -61,7 +61,7 @@ def main():
                                            capture_output=True, timeout=15)
                     assert named.returncode == code and not named.stdout, named
                     if code:
-                        assert b"src/leaf.w" in named.stderr and b"returned 7" in named.stderr, named
+                        assert b"src/leaf.w" in named.stderr and b"symbolic call can return 7" in named.stderr, named
                     else:
                         assert not named.stderr, named
                 actual = subprocess.run([binary, "check", "--main-flow-only"], cwd=root,
