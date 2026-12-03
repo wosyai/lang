@@ -100,20 +100,10 @@ impl NativeMainFlowChecker for StraightLineCheck {
         let mut tested_worlds=std::collections::BTreeSet::new();
         let mut choices=vec![false;symbolic_inputs.len()];
         let mut results=BTreeMap::<(u32,u32),(TypedObligation,bool,Option<Self::Evidence>)>::new();
+        let mut call_values=BTreeMap::new();
         loop {
-        // A half-open region needs at most one representative per input:
-        // every order/equality pattern among the inputs embeds into those
-        // representatives. Literal cuts are shared so their truth is exact.
-        let mut representatives=Vec::new();
-        let mut boundaries=cuts.iter().copied().peekable();
-        while let Some(lower)=boundaries.next() {
-            let upper=boundaries.peek().map_or(u64::from(u32::MAX)+1,|x|u64::from(*x));
-            representatives.extend((u64::from(lower)..upper).take(numeric_names.len().max(1)).map(|x|x as u32));
-        }
         let before=cuts.len();
-        let mut indexes=vec![0;numeric_names.len()];
-        loop {
-        let samples:Vec<_>=indexes.iter().map(|&i| representatives[i]).collect();
+        for samples in ordered_worlds(&cuts,numeric_names.len()) {
         if tested_worlds.insert(samples.clone()) {
         let world:BTreeMap<_,_>=numeric_names.iter().copied().zip(samples).collect();
         choices.fill(false);
@@ -138,7 +128,7 @@ impl NativeMainFlowChecker for StraightLineCheck {
                     return Err("unsupported or duplicate Check binding".into());
                 }
                 let value = if let Some(value)=values.get(binding.name.as_str()) {*value}
-                    else {closed_bool(&binding.value, &locals,&evaluate_call, &numeric_live, &mut cuts)?};
+                    else {closed_bool(&binding.value, &locals,&evaluate_call, &numeric_live, &mut cuts, &mut call_values)?};
                 locals.insert(binding.name.as_str(), value);
                 continue;
             }
@@ -146,7 +136,7 @@ impl NativeMainFlowChecker for StraightLineCheck {
             if receiver.as_deref()!=Some("core") || !type_arguments.is_empty() { return Err("Check call lowering not implemented".into()) }
             let kind = check_builtin(receiver.as_deref(), name).ok_or("Check builtin not implemented")?;
             let [condition, Expr::StructLiteral {fields,..}] = arguments.as_slice() else { return Err("require expects a predicate and effect record; nonliteral lowering not implemented".into()) };
-            let predicate=closed_bool(condition, &locals,&evaluate_call, &numeric_live, &mut cuts)?;
+            let predicate=closed_bool(condition, &locals,&evaluate_call, &numeric_live, &mut cuts, &mut call_values)?;
             let (mut stdout,mut stderr,mut code,mut files)=(None,None,None,None);
             for field in fields {
                 match (field.name.as_ref(), &field.value) {
@@ -172,9 +162,6 @@ impl NativeMainFlowChecker for StraightLineCheck {
         choices[next]=true;
         }
         }
-        let Some(next)=indexes.iter().position(|&i| i+1<representatives.len()) else {break};
-        indexes[..next].fill(0);
-        indexes[next]+=1;
         }
         if cuts.len()==before {break;}
         }
@@ -196,11 +183,51 @@ impl NativeMainFlowChecker for StraightLineCheck {
 
 // Lower and evaluate pure closed boolean operators with an explicit stack.
 // Both operands must still type as bool even when one operand decides the value.
+/// Each region stores the ordered equality classes of inputs assigned to
+/// it. Extend by tying with an existing class or inserting a new rank,
+/// never by shifting a set of representatives inside the same region.
+fn ordered_worlds(cuts:&std::collections::BTreeSet<u32>, input_count:usize) -> impl Iterator<Item=Vec<u32>> {
+    let mut bounds=cuts.iter().copied().peekable();
+    let mut regions=Vec::new();
+    while let Some(lower)=bounds.next() {
+        let upper=bounds.peek().map_or(1u64<<32,|x|u64::from(*x));
+        regions.push((lower,upper-u64::from(lower)));
+    }
+    let mut stack=vec![(Vec::<(usize,u32)>::new(),vec![0u64;regions.len()])];
+    std::iter::from_fn(move || {
+        while let Some((assigned,occupied))=stack.pop() {
+            if assigned.len()==input_count {
+                return Some(assigned.iter().map(|&(region,rank)|regions[region].0+rank).collect());
+            }
+            for (region,&(_,width)) in regions.iter().enumerate().rev() {
+                let count=occupied[region];
+                if count<width {
+                    for rank in (0..=count).rev() {
+                        let rank=rank as u32;
+                        let mut new=assigned.clone();
+                        for (r,k) in &mut new {if *r==region && *k>=rank {*k+=1;}}
+                        new.push((region,rank));
+                        let mut used=occupied.clone();
+                        used[region]+=1;
+                        stack.push((new,used));
+                    }
+                }
+                for rank in (0..count).rev() {
+                    let mut new=assigned.clone();
+                    new.push((region,rank as u32));
+                    stack.push((new,occupied.clone()));
+                }
+            }
+        }
+        None
+    })
+}
+
 type FunctionKey = (u32,u32);
 struct CallBody<'a> { key:FunctionKey, parameters:&'a [String], body:&'a Expr }
 
 fn closed_bool<'a>(expression:&'a Expr, locals:&BTreeMap<&'a str,bool>,
-    resolve_call:&impl Fn(&'a Expr, Option<FunctionKey>,usize)->Result<CallBody<'a>,Fault>, numeric:&BTreeMap<&str,u32>, cuts:&mut std::collections::BTreeSet<u32>) -> Result<bool,Fault> {
+    resolve_call:&impl Fn(&'a Expr, Option<FunctionKey>,usize)->Result<CallBody<'a>,Fault>, numeric:&BTreeMap<&str,u32>, cuts:&mut std::collections::BTreeSet<u32>, call_values:&mut BTreeMap<(FunctionKey,Vec<bool>),bool>) -> Result<bool,Fault> {
     use crate::scalar::{BinaryOperator as B,UnaryOperator as U};
     enum Step<'a> { Visit(&'a Expr), Not, Binary(&'a B), Call(&'a Expr,usize), Return(usize), Choose(&'a Expr,&'a Expr) }
     let mut agenda=vec![Step::Visit(expression)];
@@ -217,7 +244,12 @@ fn closed_bool<'a>(expression:&'a Expr, locals:&BTreeMap<&'a str,bool>,
                 let start=values.len().checked_sub(arity).ok_or("missing typed call argument")?;
                 let body=resolve_call(call,frames.last().ok_or("missing Check caller")?.0,arity)?;
                 let arguments=values.split_off(start);
-                if !active.insert((body.key,arguments.clone())) {
+                let invocation=(body.key,arguments.clone());
+                if let Some(value)=call_values.get(&invocation).copied() {
+                    values.push(value);
+                    continue;
+                }
+                if !active.insert(invocation) {
                     return Err("recursive Check call repeated the same concrete input; recursive analysis is not implemented".into());
                 }
                 let locals=body.parameters.iter().map(String::as_str).zip(arguments.iter().copied()).collect();
@@ -226,8 +258,10 @@ fn closed_bool<'a>(expression:&'a Expr, locals:&BTreeMap<&'a str,bool>,
             }
             Step::Return(start)=>{
                 let (key,_,arguments)=frames.pop().ok_or("missing Check return frame")?;
-                active.remove(&(key.ok_or("cannot return from the source root")?,arguments));
+                let invocation=(key.ok_or("cannot return from the source root")?,arguments);
+                active.remove(&invocation);
                 if values.len()!=start+1 { return Err("invalid checked return stack".into()); }
+                call_values.insert(invocation,values[start]);
             }
             Step::Visit(Expr::If{condition,then_branch,else_branch,..})=>{
                 let [ScalarBlockItem::Expression(yes)]=then_branch.items.as_slice() else {

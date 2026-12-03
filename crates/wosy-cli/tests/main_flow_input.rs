@@ -1766,3 +1766,23 @@ fn standalone_check_preserves_two_symbolic_u32_orderings_inside_one_partition() 
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn standalone_check_reuses_nested_boolean_constraints_across_order_equivalent_numeric_paths() {
+    let project=project();
+    let source=INPUT.replace("%%start\n","%%start\nbridge = extern wasm \"probe\" { u32() sample; };\nu32 first = bridge.sample();\nu32 second = bridge.sample();\nu32 third = bridge.sample();\nbool(bool) echo = fn(raw) { raw };\nbool(bool) route = fn(bit) { echo(bit) };\n")
+        .replace("core.require(false,", "core.require(route(first < second) || route(first >= second),")
+        .replace("%%end",r#"core.require(route(second < third) || route(second >= third), { .stdout = "second"; .stderr = ""; .code = 29; .files = []; });
+%%end"#);
+    for profile in ["dev","wasm"] {
+        for (text,status,stdout) in [(source.clone(),0,b"".as_slice()),
+            (source.replace("first >= second","first == second").replace("second >= third","second == third"),19,b"firstsecond".as_slice())] {
+            fs::write(project.0.join("main.w"),text).unwrap();
+            let output=std::process::Command::new(env!("CARGO_BIN_EXE_wosy")).current_dir(&project.0)
+                .args(["check","--main-flow-only","--all-errors","--profile",profile]).output().unwrap();
+            assert_eq!(output.status.code(),Some(status),"{}",String::from_utf8_lossy(&output.stderr));
+            assert_eq!(output.stdout,stdout);
+        }
+    }
+}
