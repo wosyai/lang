@@ -84,7 +84,7 @@ pub fn verify_main_flow_source(
 }
 
 /// Named graph role alphabet shared with explicitly linked evaluators.
-pub const LOCAL_MAIN_FLOW_ROLES: &str = "Wosy local MainFlow graph roles v1";
+pub const LOCAL_MAIN_FLOW_ROLES: &str = "Wosy local MainFlow graph roles v2";
 
 /// Compare across parser builds without transferring parser-specific IDs.
 pub fn local_main_flow_role_stamp(root: &super::CstNode, authored: &str) -> Option<[u8; 32]> {
@@ -105,7 +105,7 @@ pub fn local_main_flow_role_stamp(root: &super::CstNode, authored: &str) -> Opti
             Kind::TypedComment=>"typed-comment",Kind::LineEnding=>"newline",Kind::Whitespace=>"space",
             Kind::Punctuation=>"punct",Kind::Identifier=>"identifier",Kind::String=>"string",
             Kind::Integer=>"int",Kind::Boolean=>"bool",Kind::NamespaceDecl=>"namespace",
-            Kind::BindingDecl=>"binding",Kind::TypeSpec=>"type-spec",Kind::TypeName=>"type-name",
+            Kind::BindingDecl=>"binding",Kind::LocalBinding=>"local-binding",Kind::TypeSpec=>"type-spec",Kind::TypeName=>"type-name",
             Kind::ReceiverList=>"receivers",Kind::Receiver=>"receiver",Kind::OutputList=>"outputs",
             Kind::QualifiedMember=>"qualified-member",Kind::FieldAccess=>"field-access",
             Kind::Binary=>"binary",Kind::Unary=>"unary",Kind::Operator=>"operator",
