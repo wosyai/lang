@@ -1387,7 +1387,7 @@ pub(super) struct AggregateFlowResult {
     pub(super) literal_array_index_required: Option<ReturnedArrayIndex>,
     pub(super) literal_array_extent_required: Option<OccurrenceOrdinal>,
     pub(super) literal_array_extent_owner: Option<ByteSpan>,
-    pub(super) rebound_extent_dependencies: BTreeMap<OccurrenceOrdinal, BTreeSet<usize>>,
+    pub(super) rebound_extent_dependencies: BTreeMap<usize, BTreeSet<usize>>,
     literal_array_join: LiteralArrayJoin,
     pub(super) checked_backing_forward_candidate: Option<(OccurrenceOrdinal, CfgPointId, CfgPointId)>,
     pub(super) checked_backing_forward: Option<(OccurrenceOrdinal, CfgPointId)>,

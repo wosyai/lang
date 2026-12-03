@@ -2886,7 +2886,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     }
                 }
                 let id = self.point_with_origins(call, span, scope, cast_origins.clone());
-                if target == ResolvedCallTarget::Core(CoreOperationId::ArrayLen) {
+                if matches!(&self.cfg.points[id.0].kind, CfgPointKind::Call { target: ResolvedCallTarget::Core(CoreOperationId::ArrayLen), .. }) {
                     self.aggregate_facts.array_length_calls.insert(id, ordinal);
                 }
                 if let Some(release) = indexed_release {
@@ -22377,7 +22377,7 @@ fn build_function_reference_cfg(
             &builder.cfg, &builder.proof_points.array_length_owners);
         for (point, occurrence, dependencies) in observations {
             builder.proof_points.pending_rebound_extents.insert(point);
-            aggregate.rebound_extent_dependencies.insert(occurrence, dependencies);
+            aggregate.rebound_extent_dependencies.insert(occurrence.0, dependencies);
         }
         builder.cfg.initial_points = builder.cfg.points.clone();
         if let Some((Some(moved), Some(call))) = builder.formal_forward_shape {
