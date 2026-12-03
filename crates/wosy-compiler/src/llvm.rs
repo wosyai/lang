@@ -571,24 +571,16 @@ fn runtime_allocation_access<'ctx>(
                 // Do not promote the containing allocation to a mutable
                 // pointer slot or invalidate its original signed extent.
             }
-            CfgPointKind::Release { target: ReleaseTarget::Checked { address_point, candidates, .. } }
-                if matches!(candidates.as_slice(), [candidate]
-                    if reference_cfg.allocations.contains(&candidate.place.binding)
-                        && candidate.place.projections.is_empty()
-                        && matches!(reference_cfg.points.get(address_point.0).map(|point| &point.kind),
-                            Some(CfgPointKind::Borrow { place, loan }) if place.binding == candidate.place.binding
-                                && place.projections.is_empty() && loan.parent.is_none()
-                                && matches!(&place.place, crate::ScalarPlace::Name { .. }))) =>
-            {
-                // A direct release needs a live slot for cleanup. It installs
-                // no replacement backing, and Build already checks which
-                // access paths reach the released state.
-                mutable.insert(key(candidates[0].place.declaration_span));
+            CfgPointKind::Release { target: ReleaseTarget::Checked { candidates, .. } }
+            | CfgPointKind::Invalidate { operation: CoreOperationId::Invalidate, candidates, .. } => {
+                // Both exact typed effects consume liveness without installing
+                // a different backing or extent. Retain the constructor pair
+                // for uses that the checked CFG admits before retirement.
+                for candidate in candidates {
+                    mutable.insert(key(candidate.place.declaration_span));
+                }
             }
-            CfgPointKind::Release {
-                target: ReleaseTarget::Checked { candidates, .. },
-            }
-            | CfgPointKind::Invalidate { candidates, .. } => {
+            CfgPointKind::Invalidate { candidates, .. } => {
                 for candidate in candidates {
                     let id = key(candidate.place.declaration_span);
                     mutable.insert(id);

@@ -1164,7 +1164,8 @@ fn capture_paired_runtime_extent<'ctx>(
         LocalRuntimeExtent::SealedPhaseConstruction { length_slot, .. }
         | LocalRuntimeExtent::ManagedLengthSlot(length_slot)
             if state.runtime_array_allocations.get(name) == Some(&false)
-                && state.runtime_array_lengths.get(name) == Some(length_slot) =>
+                && state.runtime_array_lengths.get(name) == Some(length_slot)
+                && (!for_index || loaded_from_slot(address, *storage)) =>
             state.builder.build_load(context.i64_type(), *length_slot, "runtime_extent")
                 .map(|length| Some(length.into_int_value())).map_err(builder_error),
         _ => Err("indexed runtime allocation lost its sealed extent identity".to_owned()),
