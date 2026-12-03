@@ -7361,7 +7361,7 @@ impl ProjectCallSiteResults {
         rank_self: Option<(&'a SourceIdentity, usize, ByteSpan)>,
         forwarder: Option<(usize, OccurrenceOrdinal)>,
     ) -> Option<HashMap<(&'a SourceIdentity, ByteSpan), Vec<OccurrenceOrdinal>>> {
-        self.owned_startup_callable_uses_with_dormant(caller, sources, declarations, rank_self, forwarder, None)
+        self.owned_startup_callable_uses_with_dormant(caller, sources, declarations, rank_self, forwarder, &[])
     }
 
     #[cfg(feature = "internal-checker")]
@@ -7370,14 +7370,14 @@ impl ProjectCallSiteResults {
         declarations: impl IntoIterator<Item = (&'a SourceIdentity, ByteSpan)>,
         rank_self: Option<(&'a SourceIdentity, usize, ByteSpan)>,
         forwarder: Option<(usize, OccurrenceOrdinal)>,
-        dormant: Option<&SourceIdentity>,
+        dormant: &[&SourceIdentity],
     ) -> Option<HashMap<(&'a SourceIdentity, ByteSpan), Vec<OccurrenceOrdinal>>> {
         if forwarder.is_some() && (sources.len() != 2 || rank_self.is_none()) { return None; }
-        if sources.is_empty() || self.modules.len() != sources.len().checked_add(usize::from(dormant.is_some()))?
+        if sources.is_empty() || self.modules.len() != sources.len().checked_add(dormant.len())?
             || sources.first().copied() != Some(caller)
-            || dormant.is_some_and(|source| sources.len() != 1 || sources.contains(&source)
-                || source.project != caller.project || source.package != caller.package
-                || rank_self.is_some() || forwarder.is_some())
+            || (!dormant.is_empty() && (rank_self.is_some() || forwarder.is_some()))
+            || dormant.iter().any(|source| sources.contains(source)
+                || (source.package == caller.package && source.project != caller.project))
             || sources.iter().any(|source| source.project != caller.project || source.package != caller.package)
         { return None; }
         let source_set = sources.iter().copied().collect::<HashSet<_>>();
@@ -7394,14 +7394,16 @@ impl ProjectCallSiteResults {
                 if uses.contains_key(&(source, *declaration_span)));
         let mut work = 0;
         use super::checker_flow::charge_call_work;
-        let mut saw_dormant = false;
+        let allowed_dormant=dormant.iter().copied().collect::<HashSet<_>>();
+        if allowed_dormant.len()!=dormant.len() {return None;}
+        let mut saw_dormant=HashSet::with_capacity(dormant.len());
         let mut dormant_has_authored_callable = false;
         let mut omitted_dormant_lexical_edge = false;
         for module in &self.modules {
             let module = module.as_ref().ok()?;
             let is_dormant = !source_set.contains(&module.initialization.source);
             if is_dormant {
-                if dormant != Some(&module.initialization.source) || std::mem::replace(&mut saw_dormant, true) {
+                if !allowed_dormant.contains(&module.initialization.source) || !saw_dormant.insert(&module.initialization.source) {
                     return None;
                 }
             }
@@ -7467,7 +7469,7 @@ impl ProjectCallSiteResults {
                 }
             }
         }
-        if saw_dormant != dormant.is_some()
+        if saw_dormant != allowed_dormant
             || (omitted_dormant_lexical_edge && dormant_has_authored_callable)
         { return None; }
         Some(startup_uses)

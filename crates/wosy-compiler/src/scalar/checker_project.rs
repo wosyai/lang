@@ -16052,7 +16052,7 @@ fn run_private_named_after_startup(
     let has_dormant = !dormant.is_empty();
     if startup_count == 0
         || (wide_bare && expected.is_some())
-        || (has_dormant && (startup_count != 1 || dormant.len() != 1
+        || (has_dormant && (startup_count != 1
             || scope != ScalarCheckerScope::CurrentPackage || expected.is_some()))
     { return Err(ProjectCheck::Unsupported); }
     let (root, ordinals) = package_startup_order(project, startup)?;
@@ -16067,7 +16067,7 @@ fn run_private_named_after_startup(
     for (proof_source, catalog) in catalogs {
         super::checker_flow::charge_call_work(&mut catalog_work, catalog.definitions.len()).ok_or(ProjectCheck::Unsupported)?;
         let is_provider = proof_source != root && ordinals.contains_key(proof_source);
-        let local_dormant = dormant.first().is_some_and(|module| &module.source == proof_source);
+        let local_dormant = dormant.iter().any(|module| &module.source == proof_source);
         if (proof_source != &owner.source && !is_provider && !local_dormant) || proof_source.project != owner.source.project
             || proof_source.package != owner.source.package
         { return Err(ProjectCheck::Unsupported); }
@@ -16126,18 +16126,17 @@ fn run_private_named_after_startup(
             plans.push(plan);
         }
     }
-    let mut dormant_target = None;
+    let mut dormant_targets = HashSet::new();
     if has_dormant {
-        let mut selected = plans.iter().filter(|plan| !ordinals.contains_key(plan.proof_source));
-        let plan = selected.next().ok_or(ProjectCheck::Unsupported)?;
-        if selected.next().is_some() || !plans.iter().any(|plan| plan.proof_source == root)
-            || !arrays.is_empty() || ranked.is_some()
-            || !matches!(&plan.typed.goal, TypedProofGoal::Literal { .. })
-            || !plan.has_no_authored_steps()
-            || !matches!(plan.typed.body.boundary.parameters.as_slice(), [entry] if &entry.ty == plan.typed.result_type)
-            || !qualified_integer_proof_leaf(plan.typed.body, plan.typed.result_type)
-        { return Err(ProjectCheck::Unsupported); }
-        dormant_target = Some(plan.target);
+        for plan in plans.iter().filter(|plan| !ordinals.contains_key(plan.proof_source)) {
+            if !arrays.is_empty() || ranked.is_some()
+                || !matches!(&plan.typed.goal, TypedProofGoal::Literal { .. })
+                || !plan.has_no_authored_steps()
+                || !matches!(plan.typed.body.boundary.parameters.as_slice(), [entry] if &entry.ty == plan.typed.result_type)
+                || !qualified_integer_proof_leaf(plan.typed.body, plan.typed.result_type)
+            { return Err(ProjectCheck::Unsupported); }
+            dormant_targets.insert(plan.target);
+        }
     }
     if plans.iter().any(|plan| plan.public_calling_citation().is_some()) {
         if qualified || expected.is_some() || !arrays.is_empty() || ranked.is_some() || has_dormant {
@@ -16218,14 +16217,15 @@ fn run_private_named_after_startup(
         } else { None }
     } else { None };
     let sources = project.initialization_order.iter().collect::<Vec<_>>();
+    let dormant_sources=dormant.iter().map(|module|&module.source).collect::<Vec<_>>();
     let incoming = calls.owned_startup_callable_uses_with_dormant(root, &sources,
         plans.iter().chain(ranked.iter())
             .map(|plan| (plan.proof_source, plan.function.name_span))
             .chain(forwarder.iter().map(|(_, span, _)| (root, *span))),
         ranked.as_ref().map(|plan| (plan.proof_source, plan.target.1, plan.function.name_span)),
-        forwarder.map(|(wrapper, _, site)| (wrapper.1, site)), dormant.first().map(|module| &module.source))
+        forwarder.map(|(wrapper, _, site)| (wrapper.1, site)), &dormant_sources)
         .ok_or(ProjectCheck::Unsupported)?;
-    if let Some(plan) = plans.iter().find(|plan| dormant_target == Some(plan.target)) {
+    for plan in plans.iter().filter(|plan| dormant_targets.contains(&plan.target)) {
         if !incoming.get(&(plan.proof_source, plan.function.name_span)).is_some_and(Vec::is_empty) {
             return Err(ProjectCheck::Unsupported);
         }
@@ -16244,7 +16244,7 @@ fn run_private_named_after_startup(
     let mut reached_scalar_relation = false;
     let mut activation_count = 0usize;
     for plan in &plans {
-        if dormant_target == Some(plan.target) { continue; }
+        if dormant_targets.contains(&plan.target) { continue; }
         let sites = incoming.get(&(plan.proof_source, plan.function.name_span)).ok_or(ProjectCheck::Unsupported)?;
         if sites.is_empty() { continue; }
         // This trace currently records scalar returns. Do not let a
