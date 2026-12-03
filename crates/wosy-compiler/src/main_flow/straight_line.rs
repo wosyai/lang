@@ -121,6 +121,43 @@ fn closed_bool(expression:&Expr,locals:&BTreeMap<&str,bool>)->Result<bool,Fault>
     values.pop().ok_or_else(||"missing Check truth value".into())
 }
 
+/// Resolve contextual shapes and all authored child expressions before emitting
+/// any checked-occurrence receipt. None of these types has a runtime value.
+pub(crate) fn type_check_output(record: &Expr, mut record_type: impl FnMut(&Expr, &ScalarType)) -> Result<(), Fault> {
+    fn collect<'a>(value: &'a Expr, file: bool, rows: &mut Vec<(&'a Expr, ScalarType)>) -> Result<(), Fault> {
+        let Expr::StructLiteral { fields, .. } = value else { return Err("expected Check output record".into()); };
+        let mut labels = std::collections::BTreeSet::new();
+        for field in fields {
+            let label = field.name.as_ref();
+            if !labels.insert(label) { return Err("duplicate Check output field".into()); }
+            let expression = &field.value;
+            let ty = match (file, label, expression) {
+                (false, "stdout" | "stderr", Expr::Utf8 { .. }) |
+                (true, "path" | "text", Expr::Utf8 { .. }) => ScalarType::CheckUtf8,
+                (false, "code", Expr::Integer { value, .. }) => {
+                    u8::try_from(value).map_err(|_| "Check status outside byte range")?;
+                    ScalarType::U8
+                }
+                (false, "files", Expr::ArrayLiteral { elements, span }) => {
+                    for element in elements { collect(element, true, rows)?; }
+                    ScalarType::Array { element: Box::new(ScalarType::CheckTextFile),
+                        length: elements.len().try_into()?, length_span: *span, span: *span }
+                }
+                _ => return Err(format!("unknown, unimplemented or mistyped Check output field {label}").into()),
+            };
+            rows.push((expression, ty));
+        }
+        let required: &[&str] = if file { &["path", "text"] } else { &["stdout", "stderr", "code", "files"] };
+        if !required.iter().all(|name| labels.contains(name)) { return Err("missing required Check output field".into()); }
+        rows.push((value, if file { ScalarType::CheckTextFile } else { ScalarType::CheckOutput }));
+        Ok(())
+    }
+    let mut rows = Vec::new();
+    collect(record, false, &mut rows)?;
+    for (expression, ty) in rows { record_type(expression, &ty); }
+    Ok(())
+}
+
 fn text_files(elements:&[Expr],loc:&impl Fn(wosy_syntax::ByteSpan)->SourceSpan)->Result<Vec<DeferredCheckFile>,Fault>{
     elements.iter().map(|element| {
         let Expr::StructLiteral {fields,..}=element else {return Err("Check file requires an output record".into())};

@@ -3761,7 +3761,7 @@ fn check_expression_type_in_module(
             ..
         } => {
             if crate::main_flow::check_builtin(receiver.as_deref(), name).is_some() {
-                let [predicate, ScalarExpression::StructLiteral { .. }] = arguments.as_slice() else {
+                let [predicate, output @ ScalarExpression::StructLiteral { .. }] = arguments.as_slice() else {
                     diagnostics.push(module_diagnostic(module, "B0004", "Check builtin requires a boolean predicate and an output record", *span));
                     return ScalarType::Error;
                 };
@@ -3770,7 +3770,13 @@ fn check_expression_type_in_module(
                     module, modules, diagnostics, unsafe_context, overloads, inference,
                 );
                 expect_module_type(module, &ScalarType::Bool, &actual, *span, diagnostics);
-                inference.record_core_call_signature(expression, vec![ScalarType::Bool], &ScalarType::Unit, *span);
+                if let Err(error) = crate::main_flow::type_check_output(output,
+                    |value, ty| inference.record_expression_type(value, ty, true))
+                {
+                    diagnostics.push(module_diagnostic(module, "B0004", error.to_string(), span_of(output)));
+                    return ScalarType::Error;
+                }
+                inference.record_core_call_signature(expression, vec![ScalarType::Bool, ScalarType::CheckOutput], &ScalarType::Unit, *span);
                 return ScalarType::Unit;
             }
             if receiver.as_deref() == Some("core") && name == "this_artifact_id" {

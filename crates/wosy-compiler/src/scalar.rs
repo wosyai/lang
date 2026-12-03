@@ -30,6 +30,9 @@ pub enum ScalarType {
     F64,
     Char,
     ArtifactId,
+    CheckOutput,
+    CheckTextFile,
+    CheckUtf8,
     RawPointer(Box<ScalarType>),
     CheckedReference {
         mutability: ScalarReferenceMutability,

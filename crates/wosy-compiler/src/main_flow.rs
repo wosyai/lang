@@ -133,3 +133,5 @@ mod straight_line;
 pub use straight_line::StraightLineCheck;
 
 pub(crate) use straight_line::check_builtin;
+
+pub(crate) use straight_line::type_check_output;
