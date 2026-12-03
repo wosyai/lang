@@ -2061,6 +2061,28 @@ mod tests {
     }
 
     #[test]
+    fn primary_inventory_finds_dormant_sources_but_not_nested_or_installed_packages() {
+        let root = dependency_test_root();
+        let manifest = dependency_project_manifest("[dependencies.nested]\npath = \"nested\"");
+        fs::create_dir_all(root.join("src/nested")).unwrap();
+        fs::create_dir_all(root.join("nested/src")).unwrap();
+        fs::create_dir_all(root.join("deps/installed")).unwrap();
+        fs::create_dir_all(root.join(".wosy")).unwrap();
+        fs::write(root.join("wosy.toml"), manifest).unwrap();
+        fs::write(root.join("nested/wosy.toml"), "[package]\nname = \"nested\"\nsource_root = \"src\"\n").unwrap();
+        for path in ["src/main.w", "src/nested/dormant.w", "nested/src/foreign.w", "deps/installed/stale.w", ".wosy/cache.w"] {
+            fs::write(root.join(path), "").unwrap();
+        }
+        let configuration = ProjectConfiguration::load(&root).unwrap();
+        let roots = configuration.primary_package_sources(&root).unwrap();
+        assert_eq!(roots.iter().map(|file| {
+            assert_eq!(file.package, "app");
+            assert_eq!(Path::new(&file.project), root);
+            file.path.as_path()
+        }).collect::<Vec<_>>(), [Path::new("src/main.w"), Path::new("src/nested/dormant.w")]);
+    }
+
+    #[test]
     fn resolved_sources_include_unimported_nested_module_only_inside_source_root() {
         let fixture = dependency_test_root();
         let project = fixture.join("app");
