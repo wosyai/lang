@@ -6369,7 +6369,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             if let Some(ty) = self.binding_types.get(binding) {
                 if let Some(author) = &mut self.local_borrow {
                     if allocation || (matches!(ty, ScalarType::CheckedReference { .. })
-                        && (receiver != 0 || !author.bind(binding, bind, initializer)))
+                        && (receiver != 0 || !author.bind(binding, bind, initializer, self.cfg.points[bind.0].scope)))
                     {
                         self.local_borrow = None;
                     }

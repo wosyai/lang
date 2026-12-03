@@ -17,6 +17,7 @@ struct Holder {
     writes: Vec<Install>,
     reads: Vec<CfgPointId>,
     arms: Option<Box<ArmRuns>>,
+    lexical: Option<(ReferenceScopeId, Option<CfgPointId>)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -224,13 +225,13 @@ impl Author {
             }
             CfgPointKind::Bind { binding } => match types.get(binding) {
                 Some(ScalarType::CheckedReference { inner, .. }) =>
-                    scope == ReferenceScopeId(0) && (aggregate::ordinary_value(inner)
-                        || (aggregate_parent_type(inner) && self.pending_loan.is_some_and(|pending|
+                    (aggregate::ordinary_value(inner) && (scope == ReferenceScopeId(0) || self.arm().is_some()))
+                        || (scope == ReferenceScopeId(0) && aggregate_parent_type(inner) && self.pending_loan.is_some_and(|pending|
                             matches!(points.get(pending.issued.0).map(|point| &point.kind),
                                 Some(CfgPointKind::Borrow { place, loan }) if loan.parent.is_none()
                                     && place.projections.is_empty()
                                     && types.get(&place.binding).is_some_and(|root| aggregate_parent_type(root)
-                                        && scalar_type_equal(root, inner.as_ref())))))),
+                                        && scalar_type_equal(root, inner.as_ref()))))),
                 Some(ty) => {
                     let aggregate = matches!(ty, ScalarType::Struct(_) | ScalarType::Array { .. })
                         && self.last_literal_aggregate.is_some_and(|value| value.0.checked_add(1) == Some(id.0));
@@ -305,6 +306,9 @@ impl Author {
                 Some(ScalarType::CheckedReference { .. }) => {
                     let arm = self.arm();
                     let Some(holder) = self.holders.get_mut(binding) else { return false };
+                    if holder.lexical.is_some_and(|(bound_scope, exit)| bound_scope != scope || exit.is_some()) {
+                        return false;
+                    }
                     holder.record_read(id, arm);
                     self.last_holder_read = Some(id);
                     true
@@ -461,15 +465,22 @@ impl Author {
 
     pub(super) fn bind(
         &mut self, binding: &ReferenceBindingId, version: CfgPointId, rhs: Option<CfgPointId>,
+        scope: ReferenceScopeId,
     ) -> bool {
         let Some(loan) = self.pending_loan.take() else { return false };
         let Some(producer) = self.pending_rhs.take() else { return false };
         if rhs != Some(producer) || producer.0 + 1 != version.0 || self.holders.contains_key(binding) {
             return false;
         }
-        self.holders.insert(binding.clone(), Holder {
-            writes: vec![Install { version, loan }], ..Holder::default()
-        });
+        let mut holder = Holder::default();
+        if scope != ReferenceScopeId(0) {
+            let Some(arm) = self.arm() else { return false };
+            holder.lexical = Some((scope, None));
+            holder.record_install(Install { version, loan }, Some(arm));
+        } else {
+            holder.writes.push(Install { version, loan });
+        }
+        self.holders.insert(binding.clone(), holder);
         true
     }
 
@@ -478,7 +489,7 @@ impl Author {
         let arm = self.arm();
         let Some(holder) = self.holders.get_mut(binding) else { return false };
         let Some(producer) = self.pending_rhs.take() else { return false };
-        if rhs != producer || producer.0 + 1 != version.0 {
+        if holder.lexical.is_some() || rhs != producer || producer.0 + 1 != version.0 {
             return false;
         }
         holder.record_install(Install { version, loan }, arm);
@@ -497,13 +508,23 @@ impl Author {
             return false;
         }
         if scope == ReferenceScopeId(0) {
-            if self.holders.keys().chain(self.owners.keys()).any(|binding| !leaving.contains(binding)) {
+            if self.holders.iter().any(|(binding, holder)| match holder.lexical {
+                None => !leaving.contains(binding),
+                Some((_, exit)) => exit.is_none() || leaving.contains(binding),
+            }) || self.owners.keys().any(|binding| !leaving.contains(binding)) {
                 return false;
             }
             self.root_exit = Some(point);
             true
         } else {
-            !leaving.iter().any(|binding| self.holders.contains_key(binding) || self.owners.contains_key(binding))
+            for binding in leaving.iter() {
+                if self.owners.contains_key(binding) { return false; }
+                if let Some(holder) = self.holders.get_mut(binding) {
+                    let Some((declared, exit)) = &mut holder.lexical else { return false };
+                    if *declared != scope || exit.replace(point).is_some() { return false; }
+                }
+            }
+            true
         }
     }
 
@@ -564,10 +585,12 @@ impl Author {
         let mut holders = Vec::with_capacity(self.holders.len());
         for (_, holder) in self.holders {
             let Some(&last_read) = holder.reads.last() else { continue };
+            let retirement = holder.lexical.and_then(|(_, exit)| exit).unwrap_or(exit);
+            if last_read >= retirement { return None; }
             let mut live = Vec::new();
             let (_, mut write_arms) = holder.arm_runs();
             if !write_arms.is_empty() {
-                let mut retirement = exit;
+                let mut retirement = retirement;
                 for (index, install) in holder.writes.iter().enumerate().rev() {
                     while write_arms.last().is_some_and(|run| run.start > index) {
                         write_arms = &write_arms[..write_arms.len() - 1];
@@ -584,7 +607,7 @@ impl Author {
                 let start = CfgPointId(holder.writes[0].version.0 + 1);
                 if start < last_read { live.push(Interval { start, end: last_read }); }
             } else {
-                holder.live_linear_leases(exit, |loan, interval| {
+                holder.live_linear_leases(retirement, |loan, interval| {
                     owners[loan.owner].active[usize::from(loan.mutable)].push(interval);
                     live.push(interval);
                 });
@@ -1787,6 +1810,58 @@ pub(super) mod tests {
         assert!(!staged.iter().any(|error| matches!(error,
             ReferenceAnalysisError::ConflictingPlace { source_span, .. }
                 if source_span.range == ByteSpan::new(8, 9))));
+    }
+
+    #[test]
+    fn authored_branch_local_holder_keeps_loan_only_within_its_exact_scope() {
+        let text = "%%start
+struct Pair { u16 left; u16 right; }
+unit(bool) examine = fn(choose) {
+    Pair owner = { .left = 7; .right = 9; };
+    if (choose) {
+        *u16 held = &owner.left;
+        owner.right = 3;
+        u16 observed = *held;
+        observed;
+    } else { owner.left = 4; };
+    owner.left = 5;
+};
+%%end";
+        let reversed = text.replace("if (choose) {", "if (choose) { owner.left = 4; } else {")
+            .replace("} else { owner.left = 4; };", "};");
+        for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            for safe in [text, reversed.as_str()] {
+                let conflict = safe.replace("owner.right = 3", "owner.left = 3");
+                for (program, expected_error) in [(safe, false), (conflict.as_str(), true)] {
+                    let source = SourceIdentity::new("p".into(), "local".into(), "branch-holder.w".into(), "r1".into());
+                    let parsed = crate::parse_source(source, program.into(), &[]);
+                    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+                    let decl = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+                    let (typed, occurrences) = typecheck_scalar_program_with_occurrences(decl, layout);
+                    assert!(typed.diagnostics.is_empty(), "{:?}", typed.diagnostics);
+                    let program = typed.program;
+                    let calls = resolve_program_call_sites_with_occurrences(&program, occurrences).unwrap();
+                    let prepared = || {
+                        let (result, _) = derive_module_reference_origins(
+                            &program.source, &program.items, &calls, &program.structs, &program.enums, false,
+                        );
+                        result.into_iter().next().unwrap().1
+                    };
+                    let mut staged = prepared();
+                    let mut incumbent = prepared();
+                    incumbent.proof_points.local_borrow = None;
+                    let sealed = staged.proof_points.local_borrow.as_ref().expect("authored branch-local holder");
+                    let [local] = sealed.holders.as_slice() else { panic!("expected the single branch holder"); };
+                    let (_, Some(exit)) = local.holder.lexical.expect("branch-local holder scope") else { panic!("scope exit"); };
+                    assert!(matches!(staged.cfg.initial_points[exit.0].kind, CfgPointKind::ScopeExit));
+                    COUNTS.with(|counts| counts.set([0; 9]));
+                    let actual = definitive(&mut staged);
+                    assert_eq!(actual, definitive(&mut incumbent));
+                    assert_eq!(actual.iter().any(|issue| matches!(issue, ReferenceAnalysisError::ConflictingPlace { .. })), expected_error);
+                    assert!(COUNTS.with(|counts| counts.get()[8] > 0), "must refine the candidate in the live arm");
+                }
+            }
+        }
     }
 
     #[test]
