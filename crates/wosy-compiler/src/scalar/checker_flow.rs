@@ -8303,7 +8303,7 @@ fn run_integer_callable<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool,
         allow_ordinary_contextual_places: (Authored::ALLOW_ORDINARY_INTEGER_LOCALS || authored_return.allows_context_history())
             && calls.structure.has_ordinary_contextual_places(),
         #[cfg(feature = "internal-checker")]
-        ordinary_comparison_work: ((exact_arguments.is_some() || Authored::ALLOW_ORDINARY_INTEGER_LOCALS
+        ordinary_comparison_work: ((Authored::ALLOW_ORDINARY_INTEGER_LOCALS
             || authored_return.discards_closed_float_output() || authored_return.mixed_guard_plan().is_some()
             || authored_return.allows_imported_condition_comparisons())
             && calls.structure.has_ordinary_predicates()).then_some(0),
