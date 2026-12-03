@@ -139,9 +139,6 @@ impl StraightLineCheck {
                 return Err("Check function must have a single closed bool return".into());
             };
             if function.body.terminated_items.last()!=Some(&false) {return Err("missing Check function result".into());}
-            if function.body.terminated_items[..prefix.len()].iter().any(|item| !item) {
-                return Err("untagged prepared statement in Check function".into());
-            }
             let nodes=checked.bind_callable_body_call_nodes(module,index,None,&function.body)?;
             let formals=(0..parameters.len()).map(|ordinal| {
                 let (identity,ty)=nodes.checked_formal_identity(ordinal).ok_or("missing prepared Check formal")?;
@@ -157,6 +154,9 @@ impl StraightLineCheck {
                         instructions.push(PreparedBodyStep::Install(identity,&binding.value));
                     }
                     ScalarBlockItem::Expression(expression @ Expr::Call {arguments,span,..})=>{
+                        if nodes.final_output(expression).is_some() {
+                            return Err("Check body obligation unexpectedly owns a final output".into());
+                        }
                         let crate::scalar::ResolvedCallTarget::Core(kind @ (ObligationKind::Require|ObligationKind::Narrow)) = nodes.target(expression)?
                             else {return Err("prepared Check obligation has a non-core destination".into());};
                         let [condition,Expr::StructLiteral { fields,.. }]=arguments.as_slice()
