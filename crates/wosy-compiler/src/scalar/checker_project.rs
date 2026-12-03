@@ -2163,7 +2163,7 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                     .is_some_and(|search| {
                         let search = search.borrow();
                         search.has_bare_startup || search.ranked_target.is_some() || search.proof_free_scalar_initializers
-                            || (search.owns_initialization(source) && search.required_sites.get(&outputs.primary)
+                            || (search.owns_initialization(source) && search.required_site(source, outputs.primary)
                                 .is_some_and(|(_, role)| *role == failure_search::StartupProofRole::Cited))
                             || (COLLECT && actual.can_initialize_fixed_arrays()
                                 && search.has_aggregate_site(source, outputs.primary))
@@ -2293,7 +2293,7 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                     )? else { return Err(ProjectCheck::Unsupported); };
                     if let Some(trace) = &trace {
                         let mut trace = trace.borrow_mut();
-                        let (_, role) = trace.required_sites.remove(&outputs.primary).ok_or(ProjectCheck::Unsupported)?;
+                        let (_, role) = trace.take_required_site(source, outputs.primary).ok_or(ProjectCheck::Unsupported)?;
                         if role != failure_search::StartupProofRole::Aggregate { return Err(ProjectCheck::Unsupported); }
                         let span = topology.occurrences.get(outputs.primary.0).ok_or(ProjectCheck::MissingRootOccurrences)?.span;
                         trace.append(failure_search::PathStep::Return(
@@ -3707,7 +3707,7 @@ fn run_initializer_call<'a, Observer: ActualIntegerObserver>(
             ordered.failures.borrow().startup_search.as_ref().is_some_and(|search| {
                 let search = search.borrow();
                 search.owns_initialization(caller) && search.wide_rank_recipe.as_ref().is_some_and(|recipe| recipe.target == *target || recipe.forwarder.is_some_and(|(wrapper, _)| wrapper == *target))
-                    && search.required_sites.get(&occurrence) == Some(&(*target, failure_search::StartupProofRole::Ranked))
+                    && search.required_site(caller, occurrence) == Some(&(*target, failure_search::StartupProofRole::Ranked))
             })));
     #[cfg(feature = "internal-checker")]
     let prepared_forwarder = wide_rank && collection.is_some_and(|(_, ordered)|
@@ -5709,8 +5709,9 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
         &self, trace: &failure_search::StartUpSearch, collection: Option<OrderedCallCollection<'_, '_>>,
         parent: &FunctionCallSites, site: OccurrenceOrdinal, child: PreparedCallable,
     ) -> bool {
-        let Some(initializer) = collection.and_then(|ordered| ordered.scalar_initializer) else { return false; };
-        let Some(&(caller, failure_search::StartupProofRole::Cited)) = trace.required_sites.get(&initializer.occurrence)
+        let Some((source, initializer)) = collection.and_then(|ordered|
+            ordered.startup_site_source.zip(ordered.scalar_initializer)) else { return false; };
+        let Some(&(caller, failure_search::StartupProofRole::Cited)) = trace.required_site(source, initializer.occurrence)
             else { return false; };
         trace.cited_routes.get(&caller) == Some(&(site, child))
             && self.calls.function_body(caller.0, caller.1, None).is_some_and(|original| std::ptr::eq(original, parent))
@@ -6454,7 +6455,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             let startup = ordered.startup_site_source?;
             (matches!(effect, ExactCallEffect::TailInteger { .. }) && !NAMED && occurrence == call
                 && recipe.target == target && parent.source == startup && trace.owns_initialization(startup)
-                && trace.required_sites.get(&outer.occurrence) == Some(&(wrapper, failure_search::StartupProofRole::Ranked))
+                && trace.required_site(startup, outer.occurrence) == Some(&(wrapper, failure_search::StartupProofRole::Ranked))
                 && self.calls.function_body(wrapper.0, wrapper.1, None).is_some_and(|actual| std::ptr::eq(actual, caller))
                 && completed_namespace_owner(startup, &owner.source, target.0, ordered.visits))
                 .then(|| Rc::clone(recipe))
@@ -6814,7 +6815,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             let effects = ordered.failures.borrow();
             let mut search = effects.startup_search.as_ref().ok_or(ProjectCheck::Unsupported)?.borrow_mut();
             use failure_search::StartupProofRole::{Aggregate, Bare, Cited, Ranked};
-            let pending = search.required_sites.get(&call).filter(|_| search.owns_initialization(caller));
+            let pending = search.required_site(caller, call);
             let matches_aggregate = pending == Some(&(target, Aggregate))
                 && matches!(expected, ScalarType::Array { .. })
                 && self.observer.watches_fixed_array(target) && proof_site.is_some()
@@ -7171,7 +7172,8 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             let proof_only = trace.proof_only_continuation() && trace.pending_named_startup_observation();
             use failure_search::StartupProofRole::{Bare, Cited, Ranked};
             let role = if startup_ranked { Ranked } else if startup_cited { Cited } else if startup_named { Bare } else { return Err(ProjectCheck::Unsupported); };
-            if trace.required_sites.remove(&site.occurrence) != Some((target, role)) {
+            let caller = ordered.startup_site_source.ok_or(ProjectCheck::Unsupported)?;
+            if trace.take_required_site(caller, site.occurrence) != Some((target, role)) {
                 return Err(ProjectCheck::Unsupported);
             }
             if startup_cited {
@@ -15122,21 +15124,24 @@ fn run_startup_authored_path(
     owner: &PreparedCheckerProject, cap: Option<std::num::NonZeroUsize>, named: &[(PreparedCallable, &[OccurrenceOrdinal])], qualified: bool, callable_roots: &[PreparedCallable], proof_free_scalars: Option<&[PreparedCallable]>, ranked: Option<(PreparedCallable, &[OccurrenceOrdinal])>, retain_single_bare: bool, wide_rank: Option<Rc<ranked::CappedTailRecipe>>,
 ) -> Result<(Vec<ScalarOrderedCheckerFailure>, StartupAuthoredCompletion, failure_search::StartUpSearch, bool), ProjectCheck> {
     run_startup_authored_path_with_binary(owner, cap, named, qualified, callable_roots, proof_free_scalars,
-        ranked, retain_single_bare, wide_rank, &[], false, false)
+        ranked, retain_single_bare, wide_rank, &[], false, false, &[])
 }
 
 #[cfg(feature = "internal-checker")]
 fn run_startup_authored_path_with_binary(
     owner: &PreparedCheckerProject, cap: Option<std::num::NonZeroUsize>, named: &[(PreparedCallable, &[OccurrenceOrdinal])], qualified: bool, callable_roots: &[PreparedCallable], proof_free_scalars: Option<&[PreparedCallable]>, ranked: Option<(PreparedCallable, &[OccurrenceOrdinal])>, retain_single_bare: bool, wide_rank: Option<Rc<ranked::CappedTailRecipe>>, binary_bare: &[PreparedCallable], allow_dormant: bool, stop_after_qualified_authored_limit: bool,
+    source_named: &[(PreparedCallable, &[(&SourceIdentity, OccurrenceOrdinal)])],
 ) -> Result<(Vec<ScalarOrderedCheckerFailure>, StartupAuthoredCompletion, failure_search::StartUpSearch, bool), ProjectCheck> {
     let (project, _) = owner.parts();
     let count = if proof_free_scalars.is_some() || qualified { project.initialization_order.len() }
         else { 1 };
-    if wide_rank.as_ref().is_some_and(|recipe| !named.is_empty() || (qualified && count != 2)
+    let has_bare_calls = !named.is_empty() || !source_named.is_empty();
+    if wide_rank.as_ref().is_some_and(|recipe| has_bare_calls || (qualified && count != 2)
         || ranked.is_none_or(|(target, _)| target != recipe.target))
-        || (!named.is_empty() && project.modules.len() != count && !allow_dormant)
+        || (has_bare_calls && project.modules.len() != count && !allow_dormant)
         || named.iter().any(|(_, sites)| sites.is_empty())
-        || ranked.is_some_and(|(_, sites)| sites.is_empty() || named.len() > 1 || (qualified && !named.is_empty()))
+        || source_named.iter().any(|(_, sites)| sites.is_empty())
+        || ranked.is_some_and(|(_, sites)| sites.is_empty() || named.len() + source_named.len() > 1 || (qualified && has_bare_calls))
     {
         return Err(ProjectCheck::Unsupported);
     }
@@ -15153,8 +15158,9 @@ fn run_startup_authored_path_with_binary(
     search.named_cross_source = qualified;
     search.ranked_target = ranked.map(|(target, _)| target);
     search.wide_rank_recipe = wide_rank;
-    let bare_activations = named.iter().try_fold(0usize, |total, (_, sites)| total.checked_add(sites.len()))
-        .ok_or(ProjectCheck::Unsupported)?;
+    let bare_activations = named.iter().map(|(_, sites)| sites.len())
+        .chain(source_named.iter().map(|(_, sites)| sites.len()))
+        .try_fold(0usize, usize::checked_add).ok_or(ProjectCheck::Unsupported)?;
     search.metered_frames = bare_activations > 1 || ranked.is_some_and(|(_, sites)| sites.len() > 1);
     search.retain_after_cutoff = !stop_after_qualified_authored_limit
         && (cap.is_none() || bare_activations > 1 || ranked.is_some() || retain_single_bare);
@@ -15162,6 +15168,10 @@ fn run_startup_authored_path_with_binary(
     search.binary_bare.extend(binary_bare.iter().copied());
     for &(target, sites) in named {
         search.enroll_proof_sites(target, Bare, sites).ok_or(ProjectCheck::Unsupported)?;
+    }
+    for &(target, sites) in source_named {
+        if sites.iter().any(|(source, _)| !ordinals.contains_key(source)) { return Err(ProjectCheck::Unsupported); }
+        search.enroll_source_proof_sites(target, Bare, sites.iter().copied()).ok_or(ProjectCheck::Unsupported)?;
     }
     if let Some((target, sites)) = ranked {
         let start = search.wide_rank_recipe.as_ref().and_then(|recipe| recipe.forwarder).map_or(target, |(wrapper, _)| wrapper);
@@ -15175,7 +15185,7 @@ fn run_startup_authored_path_with_binary(
         .map_err(|_| ProjectCheck::Unsupported)?.into_inner();
     let selected_qualified_prefix = stop_after_qualified_authored_limit && search.remaining() == 0
         && matches!(outcome, Err(ProjectCheck::StartupAuthoredLimitReached));
-    if search.invalid() || (!selected_qualified_prefix && !search.required_sites.is_empty())
+    if search.invalid() || (!selected_qualified_prefix && search.pending_proof_sites())
         || search.pending_wide_forward.is_some()
     { return Err(ProjectCheck::Unsupported); }
     let (completion, active) = match outcome {
@@ -15867,7 +15877,7 @@ fn run_private_mixed_root_context(
     let mut trace = Rc::try_unwrap(effects.startup_search.take().ok_or(ProjectCheck::Unsupported)?)
         .map_err(|_| ProjectCheck::Unsupported)?.into_inner();
     let completed = trace.mixed_context.take().ok_or(ProjectCheck::Unsupported)?;
-    if trace.invalid() || !completed.finished || !completed.returned_context || !completed.pending_leaves.is_empty() || !trace.required_sites.is_empty()
+    if trace.invalid() || !completed.finished || !completed.returned_context || !completed.pending_leaves.is_empty() || trace.pending_proof_sites()
         || trace.named_observations.len() != observation_count || effects.has_authored_state || effects.has_selected_code
         || !effects.snapshot_records.is_empty() || cap.map_or(0, std::num::NonZeroUsize::get).checked_sub(trace.remaining()) != Some(effects.records.len())
     { return Err(ProjectCheck::Unsupported); }
@@ -15888,7 +15898,7 @@ fn run_private_mixed_root_context(
     let mut slots = completed.refuted_after_named.into_iter().peekable();
     for (index, observed) in std::mem::take(&mut trace.named_observations).into_iter().enumerate() {
         while slots.next_if_eq(&index).is_some() { order.push(observer.diagnostics.len()); }
-        observe_capped_bare_receipt(&mut observer, &mut trace, &required, root, observed)?;
+        observe_capped_bare_receipt(&mut observer, &mut trace, &required, Some(root), observed)?;
     }
     while slots.next_if_eq(&observation_count).is_some() { order.push(observer.diagnostics.len()); }
     if slots.next().is_some() || !observer.complete(&required) { return Err(ProjectCheck::Unsupported); }
@@ -15999,7 +16009,7 @@ fn run_private_citation_catalog(
     );
     let trace = Rc::try_unwrap(effects.startup_search.take().ok_or(ProjectCheck::Unsupported)?)
         .map_err(|_| ProjectCheck::Unsupported)?.into_inner();
-    if trace.invalid() || !trace.required_sites.is_empty() || !evidence.observed.complete(&required)
+    if trace.invalid() || trace.pending_proof_sites() || !evidence.observed.complete(&required)
         || cap.map_or(0, std::num::NonZeroUsize::get).checked_sub(trace.remaining()) != Some(effects.records.len())
         || effects.has_authored_state || effects.has_selected_code || !effects.snapshot_records.is_empty()
     { return Err(ProjectCheck::Unsupported); }
@@ -16230,12 +16240,13 @@ fn run_private_named_after_startup(
     } else { None };
     let sources = project.initialization_order.iter().collect::<Vec<_>>();
     let dormant_sources=dormant.iter().map(|module|&module.source).collect::<Vec<_>>();
-    let incoming = calls.owned_startup_callable_uses_with_dormant(root, &sources,
+    let incoming = calls.owned_startup_callable_uses_by_source(root, &sources,
         plans.iter().chain(ranked.iter())
             .map(|plan| (plan.proof_source, plan.function.name_span))
             .chain(forwarder.iter().map(|(_, span, _)| (root, *span))),
         ranked.as_ref().map(|plan| (plan.proof_source, plan.target.1, plan.function.name_span)),
-        forwarder.map(|(wrapper, _, site)| (wrapper.1, site)), &dormant_sources)
+        forwarder.map(|(wrapper, _, site)| (wrapper.1, site)), &dormant_sources,
+        expected.is_none() && ranked.is_none())
         .ok_or(ProjectCheck::Unsupported)?;
     for plan in plans.iter().filter(|plan| dormant_targets.contains(&plan.target)) {
         if !incoming.get(&(plan.proof_source, plan.function.name_span)).is_some_and(Vec::is_empty) {
@@ -16249,6 +16260,11 @@ fn run_private_named_after_startup(
         if !direct_ranked_sites.is_empty() || sites.is_empty() { return Err(ProjectCheck::Unsupported); }
         sites.as_slice()
     } else { direct_ranked_sites };
+    let ranked_sites = ranked_sites.iter().map(|&(source, site)| {
+        if source != root { return Err(ProjectCheck::Unsupported); }
+        Ok(site)
+    }).collect::<Result<Vec<_>, _>>()?;
+    let ranked_sites = ranked_sites.as_slice();
     let reached_rank = !ranked_sites.is_empty();
     if reached_rank && ranked_requires_equality { return Err(ProjectCheck::Unsupported); }
     let mut invoked = Vec::new();
@@ -16259,6 +16275,13 @@ fn run_private_named_after_startup(
         if dormant_targets.contains(&plan.target) { continue; }
         let sites = incoming.get(&(plan.proof_source, plan.function.name_span)).ok_or(ProjectCheck::Unsupported)?;
         if sites.is_empty() { continue; }
+        // The additional init owners are admitted only for the same
+        // closed unary proof body, never for legacy compound routes.
+        if sites.iter().any(|(source, _)| *source != root)
+            && (!matches!(plan.typed.body.boundary.parameters.as_slice(), [parameter]
+                    if &parameter.ty == plan.typed.result_type)
+                || !qualified_integer_proof_leaf(plan.typed.body, plan.typed.result_type))
+        { return Err(ProjectCheck::Unsupported); }
         // This trace currently records scalar returns. Do not let a
         // dormant proof replace an actual pair-return call.
         if plan.typed.is_result_pair() { return Err(ProjectCheck::Unsupported); }
@@ -16330,9 +16353,9 @@ fn run_private_named_after_startup(
     // a prerequisite for reporting the complete, authenticated prefix.
     let stop_after_qualified_authored_limit = expected.is_none() && cap.is_some()
         && mode == StartupNamedMode::Qualified;
-    let (records, end, mut trace, mut active) = run_startup_authored_path_with_binary(&owner.prepared, cap, &invoked, qualified,
+    let (records, end, mut trace, mut active) = run_startup_authored_path_with_binary(&owner.prepared, cap, &[], qualified,
         authored, None, verified_rank.as_ref().map(|rank| (rank.target, ranked_sites)), reached_scalar_relation, wide_rank, &binary_bare, has_dormant,
-        stop_after_qualified_authored_limit)?;
+        stop_after_qualified_authored_limit, &invoked)?;
     if stop_after_qualified_authored_limit && end == StartupAuthoredCompletion::LimitReached {
         return Ok((MainFlowProofReceipt {
             active, directives: records, diagnostics: Vec::new(), contextual_diagnostic: None,
@@ -16364,6 +16387,8 @@ fn run_private_named_after_startup(
     }
     let mut effects = OrderedFailures { records, ..OrderedFailures::default() };
     if trace.named_observations.len() != activation_count { return Err(ProjectCheck::Unsupported); }
+    // The execution already consumed the exact (origin, occurrence,
+    // target, role). Only those authenticated receipts can reach replay.
     let invoked = invoked.into_iter().map(|(target, _)| target).collect::<HashSet<_>>();
     if let Some(observer) = &mut observer {
         if !shared_bare_targets.is_empty() {
@@ -16386,15 +16411,15 @@ fn run_private_named_after_startup(
                     trace.charge_formal_replay(1, cost).ok_or(ProjectCheck::Unsupported)?;
                     publish_capped_bare_observation(observer, observed);
                 } else {
-                    observe_capped_bare_receipt(observer, &mut trace, &invoked, &owner.source, observed)?;
+                    observe_capped_bare_receipt(observer, &mut trace, &invoked, None, observed)?;
                 }
             }
             if !observer.complete(&invoked) { return Err(ProjectCheck::Unsupported); }
         } else if invoked.len() <= 1 && (activation_count <= 1 || plans.len() == 1) {
-            observe_capped_bare_receipts(observer, &mut trace, invoked.iter().copied().next(), &owner.source)?;
+            observe_capped_bare_receipts(observer, &mut trace, invoked.iter().copied().next())?;
         } else {
             for observed in std::mem::take(&mut trace.named_observations) {
-                observe_capped_bare_receipt(observer, &mut trace, &invoked, &owner.source, observed)?;
+                observe_capped_bare_receipt(observer, &mut trace, &invoked, None, observed)?;
             }
             if !observer.complete(&invoked) { return Err(ProjectCheck::Unsupported); }
         }
@@ -16537,12 +16562,12 @@ fn check_capped_ranked_receipts(
 #[cfg(feature = "internal-checker")]
 fn observe_capped_bare_receipt(
     observer: &mut MainFlowProofObserver<'_>, trace: &mut failure_search::StartUpSearch,
-    invoked: &HashSet<PreparedCallable>, root: &SourceIdentity, observed: failure_search::StartupProofObservation,
+    invoked: &HashSet<PreparedCallable>, root: Option<&SourceIdentity>, observed: failure_search::StartupProofObservation,
 ) -> Result<(), ProjectCheck> {
     let group = if observer.first.0 == observed.target { &observer.first.1 }
         else { observer.other.get(&observed.target).ok_or(ProjectCheck::Unsupported)? };
     let MainFlowProofCases::Bare { first, rest } = &group.cases else { return Err(ProjectCheck::Unsupported); };
-    if !rest.is_empty() || &observed.site.source != root || !invoked.contains(&observed.target) {
+    if !rest.is_empty() || root.is_some_and(|root| &observed.site.source != root) || !invoked.contains(&observed.target) {
         return Err(ProjectCheck::Unsupported);
     }
     trace.charge_formal_replay(1, first.guard.activation_replay_work().ok_or(ProjectCheck::Unsupported)?)
@@ -16569,7 +16594,7 @@ fn publish_capped_bare_observation(observer: &mut MainFlowProofObserver<'_>, obs
 #[cfg(feature = "internal-checker")]
 fn observe_capped_bare_receipts(
     observer: &mut MainFlowProofObserver<'_>, trace: &mut failure_search::StartUpSearch,
-    invoked: Option<PreparedCallable>, root: &SourceIdentity,
+    invoked: Option<PreparedCallable>,
 ) -> Result<(), ProjectCheck> {
     // Generalized recollection multiplies the guard work by the number of
     // observed activations. Charge the full upper bound before testing any
@@ -16584,7 +16609,6 @@ fn observe_capped_bare_receipts(
             .ok_or(ProjectCheck::Unsupported)?).ok_or(ProjectCheck::Unsupported)?;
     }
     for observed in std::mem::take(&mut trace.named_observations) {
-        if &observed.site.source != root { return Err(ProjectCheck::Unsupported); }
         if invoked != Some(observed.target) { return Err(ProjectCheck::Unsupported); }
         publish_capped_bare_observation(observer, observed);
     }

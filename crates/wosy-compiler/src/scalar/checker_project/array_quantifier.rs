@@ -571,7 +571,7 @@ impl<'a> Cohort<'a> {
         );
         let mut trace = Rc::try_unwrap(effects.startup_search.take().ok_or(ProjectCheck::Unsupported)?)
             .map_err(|_| ProjectCheck::Unsupported)?.into_inner();
-        if trace.invalid() || !trace.required_sites.is_empty() || evidence.seen != reached_arrays
+        if trace.invalid() || trace.pending_proof_sites() || evidence.seen != reached_arrays
             || effects.has_authored_state || effects.has_selected_code || !effects.snapshot_records.is_empty()
             || cap.map_or(0, std::num::NonZeroUsize::get).checked_sub(trace.remaining()) != Some(effects.records.len())
         { return Err(ProjectCheck::Unsupported); }

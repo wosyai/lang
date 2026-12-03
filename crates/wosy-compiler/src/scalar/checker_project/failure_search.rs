@@ -138,7 +138,7 @@ pub(in super::super) struct StartUpSearch {
     pub(super) binary_bare: HashSet<PreparedCallable>,
     pub(super) named_cross_source: bool,
     pub(super) named_observations: Vec<StartupProofObservation>,
-    pub(super) required_sites: HashMap<OccurrenceOrdinal, (PreparedCallable, StartupProofRole)>,
+    required_sites: HashMap<SourceIdentity, HashMap<OccurrenceOrdinal, (PreparedCallable, StartupProofRole)>>,
     pub(super) retain_after_cutoff: bool,
     finish_dormant_startup: bool,
     pub(super) metered_frames: bool,
@@ -284,17 +284,39 @@ impl StartUpSearch {
     pub(super) fn remaining(&self) -> usize { self.remaining }
     pub(super) fn invalidate(&mut self) { self.invalid = true; }
     pub(super) fn enroll_proof_sites(&mut self, target: PreparedCallable, role: StartupProofRole, sites: &[OccurrenceOrdinal]) -> Option<()> {
+        let Some(PathStep::Startup(root)) = self.prefix.first() else { return None; };
+        let root = root.clone();
+        self.enroll_source_proof_sites(target, role, sites.iter().map(|site| (&root, *site)))
+    }
+
+    pub(super) fn enroll_source_proof_sites<'a>(&mut self, target: PreparedCallable, role: StartupProofRole,
+        sites: impl ExactSizeIterator<Item = (&'a SourceIdentity, OccurrenceOrdinal)>) -> Option<()> {
         super::super::checker_flow::charge_call_work(&mut self.work, sites.len())?;
         // At least one actual observation means the existing required-site
         // continuation, not the dormant-only lane, owns the stopping point.
-        if !sites.is_empty() {
+        if sites.len() != 0 {
             self.finish_dormant_startup = false;
             self.has_bare_startup |= role == StartupProofRole::Bare;
         }
-        for &site in sites {
-            if self.required_sites.insert(site, (target, role)).is_some() { return None; }
+        for (source, site) in sites {
+            if self.required_sites.entry(source.clone()).or_default().insert(site, (target, role)).is_some() { return None; }
         }
         Some(())
+    }
+
+    pub(super) fn required_site(&self, source: &SourceIdentity, site: OccurrenceOrdinal) -> Option<&(PreparedCallable, StartupProofRole)> {
+        self.required_sites.get(source)?.get(&site)
+    }
+
+    pub(super) fn take_required_site(&mut self, source: &SourceIdentity, site: OccurrenceOrdinal) -> Option<(PreparedCallable, StartupProofRole)> {
+        let sites = self.required_sites.get_mut(source)?;
+        let record = sites.remove(&site)?;
+        if sites.is_empty() { self.required_sites.remove(source); }
+        Some(record)
+    }
+
+    pub(super) fn pending_proof_sites(&self) -> bool {
+        !self.required_sites.is_empty()
     }
 
     pub(super) fn charge_plain_history_frame(&mut self, body: &super::FunctionCallSites) -> Option<()> {
@@ -316,13 +338,12 @@ impl StartUpSearch {
     }
 
     pub(super) fn allows_qualified_scalar_proof(&self, caller: &SourceIdentity, site: OccurrenceOrdinal, target: (usize, usize)) -> bool {
-        self.named_cross_source && self.owns_initialization(caller)
-            && matches!(self.required_sites.get(&site),
+        self.named_cross_source && matches!(self.required_site(caller, site),
                 Some((prepared, StartupProofRole::Bare | StartupProofRole::Ranked)) if *prepared == target)
     }
 
     pub(super) fn has_aggregate_site(&self, caller: &SourceIdentity, site: OccurrenceOrdinal) -> bool {
-        self.owns_initialization(caller) && self.required_sites.get(&site).is_some_and(|(_, role)| *role == StartupProofRole::Aggregate)
+        self.required_site(caller, site).is_some_and(|(_, role)| *role == StartupProofRole::Aggregate)
     }
 
     pub(super) fn owns_initialization(&self, source: &SourceIdentity) -> bool {

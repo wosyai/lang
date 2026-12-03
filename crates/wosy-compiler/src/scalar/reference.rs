@@ -7361,17 +7361,18 @@ impl ProjectCallSiteResults {
         rank_self: Option<(&'a SourceIdentity, usize, ByteSpan)>,
         forwarder: Option<(usize, OccurrenceOrdinal)>,
     ) -> Option<HashMap<(&'a SourceIdentity, ByteSpan), Vec<OccurrenceOrdinal>>> {
-        self.owned_startup_callable_uses_with_dormant(caller, sources, declarations, rank_self, forwarder, &[])
+        Some(self.owned_startup_callable_uses_by_source(caller, sources, declarations, rank_self, forwarder, &[], false)?
+            .into_iter().map(|(target, sites)| (target, sites.into_iter().map(|(_, site)| site).collect())).collect())
     }
 
     #[cfg(feature = "internal-checker")]
-    pub(super) fn owned_startup_callable_uses_with_dormant<'a>(
+    pub(super) fn owned_startup_callable_uses_by_source<'a>(
         &'a self, caller: &SourceIdentity, sources: &[&SourceIdentity],
         declarations: impl IntoIterator<Item = (&'a SourceIdentity, ByteSpan)>,
         rank_self: Option<(&'a SourceIdentity, usize, ByteSpan)>,
         forwarder: Option<(usize, OccurrenceOrdinal)>,
-        dormant: &[&SourceIdentity],
-    ) -> Option<HashMap<(&'a SourceIdentity, ByteSpan), Vec<OccurrenceOrdinal>>> {
+        dormant: &[&SourceIdentity], allow_initialized_callers: bool,
+    ) -> Option<HashMap<(&'a SourceIdentity, ByteSpan), Vec<(&'a SourceIdentity, OccurrenceOrdinal)>>> {
         if forwarder.is_some() && (sources.len() != 2 || rank_self.is_none()) { return None; }
         if sources.is_empty() || self.modules.len() != sources.len().checked_add(dormant.len())?
             || sources.first().copied() != Some(caller)
@@ -7424,8 +7425,11 @@ impl ProjectCallSiteResults {
                         if is_dormant && declaration.source == module.initialization.source
                             && *concrete == ConcreteCallSelection::Declaration
                         { continue; }
-                        if &module.initialization.source != caller || *concrete != ConcreteCallSelection::Declaration { return None; }
-                        startup_uses.get_mut(&(&declaration.source, declaration.range))?.push(site);
+                        let origin = &module.initialization.source;
+                        let canonical_caller = origin == caller || (allow_initialized_callers && origin != &declaration.source
+                            && source_set.contains(origin) && origin.project == caller.project && origin.package == caller.package);
+                        if !canonical_caller || *concrete != ConcreteCallSelection::Declaration { return None; }
+                        startup_uses.get_mut(&(&declaration.source, declaration.range))?.push((origin, site));
                     }
                     ModuleInitializationCallTarget::Generic { declaration, .. }
                         | ModuleInitializationCallTarget::CallableBinding(declaration) if candidate(declaration, &startup_uses) => return None,
