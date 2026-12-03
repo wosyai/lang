@@ -36,10 +36,10 @@ enum PairedCommand {
         #[arg(long,default_value="dev")]
         profile:String,
         /// Required: this embedding does not advertise CurrentPackage.
-        #[arg(long,required=true)]
+        #[arg(long)]
         main_flow_only:bool,
         /// Required: the paired provider enumerates the full selected flow.
-        #[arg(long,required=true)]
+        #[arg(long)]
         all_errors:bool,
     },
 }
@@ -69,11 +69,7 @@ pub async fn run_retained_native_check<E,C>(
 )->Result<(u8,bool)>
 where C:EmbeddedMainFlowChecker<Report=NativeCheckReport<E>>,
       E:Send+Sync+serde::Serialize+serde::de::DeserializeOwned+'static {
-    let mut args:Vec<std::ffi::OsString>=args.into_iter().map(Into::into).collect();
-    for compatibility_flag in ["--main-flow-only","--all-errors"] {
-        if !args.iter().any(|arg|arg==compatibility_flag) { args.push(compatibility_flag.into()); }
-    }
-    let captured=capture_check_input(args,start,coordinator,limits,deadline,None).await?;
+    let captured=capture_check_input(args,start,coordinator,limits,deadline,None,true).await?;
     let selected=captured.owner.shared_input();
     let epoch=coordinator.epoch();
     let Some((_,report,reused))=coordinator.retain_independent_check(selected,deadline.into_std()).await? else {
@@ -134,7 +130,7 @@ where E:Send+Sync+serde::Serialize+serde::de::DeserializeOwned+'static,
         project:&Path, limits:ClientSourceLimits, deadline:Instant, scoped_retention:bool,
     )->Result<SessionCheckDelivery<'_,E,C>>{
         let captured=capture_check_input(args,project,&self.coordinator,limits,deadline,
-            self.previous.as_ref()).await?;
+            self.previous.as_ref(),false).await?;
         let epoch=self.coordinator.epoch();
         let input=captured.owner.shared_input();
         let retention=scoped_retention.then(||{
@@ -214,7 +210,7 @@ pub async fn prepare_explicit_check<'a,E,C>(
     limits:ClientSourceLimits, deadline:Instant, prior:Option<&SelectedMainFlowInput>,
 )->Result<PendingCheckDelivery<'a,E,C>>
 where C:EmbeddedMainFlowChecker<Report=NativeCheckReport<E>>, E:Send+Sync+'static {
-    let mut captured=capture_check_input(args,start,coordinator,limits,deadline,prior).await?;
+    let mut captured=capture_check_input(args,start,coordinator,limits,deadline,prior,false).await?;
     let SelectedMainFlowCheck::Evaluated(result)=captured.owner.check(
         &mut captured.client,Some(coordinator),deadline,captured.max_authored_source_bytes,
     ).await? else {return Err("no current complete Check verdict".into())};
@@ -325,9 +321,12 @@ impl CapturedCheck{
 async fn capture_check_input<C:EmbeddedMainFlowChecker>(
     args:impl IntoIterator<Item=impl Into<std::ffi::OsString>+Clone>,
     start:&Path, coordinator:&Arc<MainFlowCheckCoordinator<C>>, limits:ClientSourceLimits,
-    deadline:Instant, prior:Option<&SelectedMainFlowInput>,
+    deadline:Instant, prior:Option<&SelectedMainFlowInput>, ordinary:bool,
 )->Result<CapturedCheck>{
-    let PairedCommand::Check{target,profile,..}=PairedArgs::try_parse_from(args)?.command;
+    let PairedCommand::Check{target,profile,main_flow_only,all_errors}=PairedArgs::try_parse_from(args)?.command;
+    if !ordinary && !(main_flow_only && all_errors) {
+        return Err("embedded Check requires --main-flow-only --all-errors".into());
+    }
     if Instant::now()>=deadline{return Err("Check invocation deadline elapsed".into())}
     let root=wosy_project::discover_root(start)?.canonicalize()?;
     let config=wosy_project::ProjectConfiguration::load(&root)?;

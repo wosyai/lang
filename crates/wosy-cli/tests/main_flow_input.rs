@@ -1884,3 +1884,34 @@ fn ordinary_cli_verdict_survives_process_exit_but_not_revision_profile_or_compil
     assert_eq!(observe("dev",image),(19,true,b"updated".to_vec()));
     assert!(!project.0.join(".wosy/artifacts").exists());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn default_check_analyzes_dormant_typed_function_and_retains_distinct_scoped_verdicts() {
+    let project=project();
+    let text=r#"%%start
+bool(bool) dormant = fn(flag) {
+    core.require(flag, { .stdout = "package-only"; .stderr = ""; .code = 23; .files = []; });
+    flag
+};
+%%end"#;
+    let path=project.0.join("main.w");
+    let check=|profile,main_only,code,stdout:&[u8]| {
+        let mut cmd=std::process::Command::new(env!("CARGO_BIN_EXE_wosy"));
+        cmd.current_dir(&project.0).args(["check","--profile",profile]);
+        if main_only {cmd.arg("--main-flow-only");}
+        let output=cmd.output().unwrap();
+        assert_eq!(output.status.code(),Some(code),"{}",String::from_utf8_lossy(&output.stderr));
+        assert_eq!(output.stdout,stdout);
+    };
+    for profile in ["dev","wasm"] {
+        fs::write(&path,text).unwrap();
+        check(profile,true,0,b"");
+        check(profile,false,23,b"package-only");
+        check(profile,false,23,b"package-only");
+        check(profile,true,0,b"");
+        fs::write(&path,text.replace("core.require(flag,","core.require(flag == flag,")).unwrap();
+        check(profile,false,0,b"");
+        check(profile,true,0,b"");
+    }
+}
