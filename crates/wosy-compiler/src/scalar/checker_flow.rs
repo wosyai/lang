@@ -2708,6 +2708,8 @@ struct IntegerRoots<'a> {
     checked_read_resume: Option<CheckedReadResume>,
     #[cfg(feature = "internal-checker")]
     linked_checked_reads: bool,
+    #[cfg(feature = "internal-checker")]
+    linked_access_body: bool,
 }
 
 impl<'a> IntegerRoots<'a> {
@@ -9786,6 +9788,19 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
             PROJECTED_ITEM_VISITS.with(|count| count.set(count.get()+1));
         }
         next += 1;
+        #[cfg(feature = "internal-checker")]
+        if roots.linked_access_body {
+            if let BlockItemKind::Evaluation { expression } = item.kind {
+                if matches!(calls.resolved_call_site(expression).map(|call| &call.target),
+                    Some(super::ResolvedCallTarget::Core(super::CoreOperationId::SystemPanic)))
+                {
+                    // A reached trap ends this actual Check row. Never
+                    // invoke runtime/host code or return permission to read.
+                    path = IntegerInputs::default();
+                    continue;
+                }
+            }
+        }
         let tail = if branches.is_empty() { root_tail } else { None };
         // A closed contextual owner may retain a required proof observation
         // after the authored search has stopped. A Require cannot change the
@@ -11495,7 +11510,10 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                 let history_snapshot_read = roots.allow_snapshot_history
                     && structure.checker_ordinary_scalar_locals.get(&(block, item.position)).is_some_and(|origin|
                         matches!(&origin.kind, super::reference::CheckerOrdinaryScalarLocalKind::SnapshotRead {
-                            index: super::reference::CheckerSnapshotReadIndex::Leaf(_), .. }));
+                            index: super::reference::CheckerSnapshotReadIndex::Leaf(_), .. })
+                        || (roots.linked_checked_reads && calls.fixed_index_read_shape(origin.source).is_some()
+                            && matches!(&origin.kind, super::reference::CheckerOrdinaryScalarLocalKind::SnapshotRead {
+                                index: super::reference::CheckerSnapshotReadIndex::ArrayPath(_), .. })));
                 #[cfg(feature = "internal-checker")]
                 let history_exact_integer = roots.callable_history.is_some()
                     && !roots.allow_ordinary_integer_locals
@@ -11559,9 +11577,10 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                                         path.append_ordinary_copy(axis, roots)?;
                                     }
                                     CheckerSnapshotReadIndex::ArrayPath(prepared) => {
-                                        if SUSPEND_CALL && roots.linked_checked_reads {
+                                        if let Some(shape) = (SUSPEND_CALL && roots.linked_checked_reads)
+                                            .then(|| calls.fixed_index_read_shape(origin.source)).flatten()
+                                        {
                                             let read = origin.source;
-                                            let shape = calls.fixed_index_read_shape(read)?;
                                             let place = shape.place;
                                             match roots.checked_read_resume.take() {
                                                 Some(CheckedReadResume::Returned { place: resumed_place, read: resumed_read })
@@ -12561,6 +12580,12 @@ impl<'a> ExactCallCursor<'a> {
     #[cfg(feature = "internal-checker")]
     pub(super) fn use_linked_checked_reads(&mut self) {
         self.roots.linked_checked_reads = true;
+        self.roots.allow_snapshot_history = true;
+    }
+
+    #[cfg(feature = "internal-checker")]
+    pub(super) fn mark_linked_access_body(&mut self) {
+        self.roots.linked_access_body = true;
     }
 
     #[cfg(feature = "internal-checker")]

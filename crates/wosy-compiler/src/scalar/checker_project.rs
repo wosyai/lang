@@ -453,14 +453,13 @@ fn is_linked_access_source(source: &SourceIdentity) -> bool {
 
 fn has_callable_obligations(body: &FunctionCallSites) -> bool {
     !body.structure.checker_directives.is_empty() || body.arms.iter().any(has_callable_obligations)
-        || {
-            #[cfg(feature = "internal-checker")]
-            { body.structure.checker_ordinary_scalar_locals.values().any(|local|
-                body.fixed_index_read_shape(local.source).is_some_and(|shape|
-                    body.structure.checked_access.contains_key(&shape.place))) }
-            #[cfg(not(feature = "internal-checker"))]
-            { false }
-        }
+}
+
+#[cfg(feature = "internal-checker")]
+fn has_prepared_fixed_read_contract(body: &FunctionCallSites) -> bool {
+    body.structure.checker_ordinary_scalar_locals.values().any(|local|
+        body.fixed_index_read_shape(local.source).is_some_and(|shape|
+            body.structure.checked_access.contains_key(&shape.place)))
 }
 
 #[cfg(test)]
@@ -1118,7 +1117,13 @@ fn package_obligation_roots(
         for (item, declaration) in source_module.items.iter().enumerate() {
             if matches!(declaration, ScalarItem::Function(_)) {
                 let body = calls.function_body(module, item, None).ok_or(ProjectCheck::MissingRootOccurrences)?;
-                if has_callable_obligations(body) {
+                let mut has_obligation = has_callable_obligations(body);
+                #[cfg(feature = "internal-checker")]
+                {
+                    has_obligation |= has_prepared_fixed_read_contract(body)
+                        && project.modules.iter().any(|module| is_linked_access_source(&module.source));
+                }
+                if has_obligation {
                     potential_obligations = true;
                     if is_current_symbolic_package {
                         authored_roots.entry(module).or_default().push(item);
@@ -6039,6 +6044,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                             .ok_or(ProjectCheck::MissingRootOccurrences)?;
                         let mut cursor = ExactCallCursor::new(callee, &[&index, &extent], &ScalarType::Unit)
                             .ok_or(ProjectCheck::Unsupported)?;
+                        cursor.mark_linked_access_body();
                         let trace = active_collection.and_then(|ordered| ordered.failures.borrow().startup_search.clone());
                         if let Some(trace) = &trace {
                             let span = body.occurrences.get(place.0).ok_or(ProjectCheck::MissingRootOccurrences)?.span;
@@ -8018,12 +8024,13 @@ mod prepared {
         initialization_order: Vec<SourceIdentity>,
         inputs: ScalarPreparationInputs,
     ) -> Result<PreparedCheckerProject, ProjectCheck> {
+        let target_layout = inputs.target_layout;
         let project = project_from_declarations(declarations, initialization_order, inputs)
             .map_err(|rejected| ProjectCheck::Invalid(rejected.into_inspection().diagnostics))?;
         let (validation, occurrences) = typecheck_scalar_project_in_mode(project, true);
         let (typed, _) = super::super::static_calls::attach_linked_access_component(
             validation, occurrences, wosy_stdlib_source::CheckedAccessComponent::linked(),
-            inputs.target_layout, true,
+            target_layout, true,
         ).map_err(|rejected| ProjectCheck::Invalid(rejected.into_inspection().diagnostics))?;
         let (project, calls) = prepare_project_occurrences(typed, &[])
             .map_err(|rejected| ProjectCheck::Invalid(rejected.into_inspection().diagnostics))?;
