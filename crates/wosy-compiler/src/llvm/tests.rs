@@ -11258,6 +11258,23 @@ if (observed(4) != 5 || observed(8) != 9 || fixed() != 2 || observed_before_rele
 }
 
 #[test]
+fn compatibility_project_checked_access_uses_the_linked_stdlib() {
+    let text = "%%start
+u8(u64) read = fn(index) { u8[2] values = [7, 9]; values[index] };
+read(1);
+%%end";
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, layout);
+        let project = validate_scalar_project(prepared.project().clone());
+        assert!(project.diagnostics.is_empty(), "{:?}", project.diagnostics);
+        let llvm = emit_scalar_project_llvm(&project).unwrap().to_text();
+        assert!(llvm.lines().any(|line| line.contains("call void")
+            && line.contains("check_index_in_extent") && line.contains("i64 2")), "{llvm}");
+        assert!(!llvm.contains("array_index_out_of_bounds"), "{llvm}");
+    }
+}
+
+#[test]
 fn checked_terminal_result_materializes_unexposed_branch_scalar() {
     let word = "%%start
 *f32(bool) parse = fn(success) {

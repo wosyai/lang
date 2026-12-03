@@ -1416,12 +1416,20 @@ pub fn emit_scalar_project_llvm(
     if !validation.diagnostics.is_empty() {
         return Err("cannot emit LLVM for an invalid scalar project".into());
     }
-    let prepared = crate::PreparedScalarProject::new(validation.project.clone())
+    let prepared = crate::PreparedScalarProject::new_with_linked_access(validation.project.clone())
         .map_err(|_| "cannot emit LLVM for an invalid scalar project".to_owned())?;
     let build = crate::analyze_scalar_build(&prepared);
+    // The compatibility symbol table is still sufficient for projects whose
+    // typed operations do not require the checked-access component. If it
+    // does, use the exact same resolved helpers and checked places as Build.
+    let policy = if prepared.checked_access().is_some() {
+        EmissionPolicy::Prepared
+    } else {
+        EmissionPolicy::RawCompatibility
+    };
     emit_scalar_build_project_with_policy(
         &build,
-        EmissionPolicy::RawCompatibility,
+        policy,
         PartitionMetadata::Full,
         None,
     )

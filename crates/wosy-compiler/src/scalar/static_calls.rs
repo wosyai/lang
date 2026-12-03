@@ -234,6 +234,12 @@ impl PreparedScalarProject {
         Self::new_with_access(project, None)
     }
 
+    pub(crate) fn new_with_linked_access(project: ScalarProject) -> Result<Self, ScalarProjectPreparationRejection> {
+        let layout = project.modules.first().map(|module| module.target_layout)
+            .unwrap_or(ScalarTargetLayout::NATIVE64);
+        Self::new_with_access(project, Some((wosy_stdlib_source::CheckedAccessComponent::linked(), layout)))
+    }
+
     pub(super) fn new_with_access(
         project: ScalarProject,
         access: Option<(wosy_stdlib_source::CheckedAccessComponent, ScalarTargetLayout)>,
