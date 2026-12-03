@@ -16,8 +16,8 @@ const SEMANTIC_QUERIES: u8 = 17;
 // Source-attached queries are evictable with their exact authored root and
 // are not durable pins. The key permits a bounded prefix scan for retirement.
 pub(super) const INDEPENDENT_CHECKS: u8 = 19;
-const CHECK_PARTIAL_BY_SUPPORT: u8 = 20;
-const CHECK_PARTIAL_BY_OWNER: u8 = 21;
+pub(super) const CHECK_PARTIAL_BY_SUPPORT: u8 = 20;
+pub(super) const CHECK_PARTIAL_BY_OWNER: u8 = 21;
 
 #[derive(Serialize, Deserialize)]
 struct PartialCheckProjection {
@@ -59,6 +59,25 @@ fn read_partial_projection(tx: &Transaction, pointer: &[u8], support_key: NodeId
         return Err("Check partial projection index mismatch".into());
     }
     Ok((id, node, record))
+}
+
+pub(super) fn inspect_partial_attachment(
+    tx: &Transaction, forward: bool, index: &[u8], pointer: &[u8],
+) -> Result<(NodeId, NodeId, Node)> {
+    let [_, first @ ..] = index else { return Err("empty Check partial index".into()); };
+    let [left, right] = first.chunks(32).collect::<Vec<_>>().try_into()
+        .map_err(|_| "malformed Check partial index")?;
+    let left = NodeId(left.try_into().map_err(|_| "invalid Check partial index prefix")?);
+    let right = NodeId(right.try_into().map_err(|_| "invalid Check partial index suffix")?);
+    let (owner, support) = if forward { (left, right) } else { (right, left) };
+    let reciprocal = if forward { partial_index(CHECK_PARTIAL_BY_SUPPORT, support, owner) }
+        else { partial_index(CHECK_PARTIAL_BY_OWNER, owner, support) };
+    if tx.get(&reciprocal)?.as_deref() != Some(pointer) {
+        return Err("Check partial attachment index is not reciprocal".into());
+    }
+    let (id, node, _) = read_partial_projection(tx, pointer, support, owner)?;
+    PartialSupport { kind: node.kind, key: support, children: node.children.clone() }.verify_owner(tx, owner)?;
+    Ok((owner, id, node))
 }
 
 pub(super) fn retire_check_partials(tx: &mut Transaction, owner: NodeId) -> Result<()> {
@@ -194,6 +213,11 @@ pub(super) struct IndependentCheckPlan {
     pub(super) _source: super::retention_plan::SourceRead,
 }
 
+pub(super) struct RetainedPartial {
+    pub(super) inherited: bool,
+    pub(super) bytes: Vec<u8>,
+}
+
 pub(super) struct PartialSupport {
     kind: Kind,
     key: NodeId,
@@ -246,22 +270,27 @@ impl SourceStore {
     pub(super) fn find_check_partials<'a>(
         &self, input: &super::MainFlowSourceInput,
         proofs: impl IntoIterator<Item = &'a PartialSupport>,
-    ) -> Result<Vec<Option<Vec<u8>>>> {
+    ) -> Result<Vec<Option<RetainedPartial>>> {
         let root = input.selection().root;
         let Some((tx, _read)) = self.begin_source_read(root)? else {
             return Ok(proofs.into_iter().map(|_| None).collect());
         };
         proofs.into_iter().map(|proof| {
             proof.verify_owner(&tx, root)?;
-            let prefix = key(CHECK_PARTIAL_BY_SUPPORT, proof.key);
-            let mut rows = tx.range(prefix.as_slice(), [CHECK_PARTIAL_BY_SUPPORT + 1].as_slice())?;
-            rows.seek_first()?;
-            if !rows.valid() || !rows.key().user_key().starts_with(&prefix) { return Ok(None); }
-            let row = rows.key();
-            let owner = NodeId(row.user_key()[33..].try_into().map_err(|_| "invalid Check partial support index")?);
-            let value = rows.value_ref()?;
-            let (id, node, partial) = read_partial_projection(&tx, value.as_ref(), proof.key, owner)?;
+            let (owner, bytes) = if let Some(bytes) = tx.get(&partial_index(CHECK_PARTIAL_BY_OWNER, root, proof.key))? {
+                (root, bytes.to_vec())
+            } else {
+                let prefix = key(CHECK_PARTIAL_BY_SUPPORT, proof.key);
+                let mut rows = tx.range(prefix.as_slice(), [CHECK_PARTIAL_BY_SUPPORT + 1].as_slice())?;
+                rows.seek_first()?;
+                if !rows.valid() || !rows.key().user_key().starts_with(&prefix) { return Ok(None); }
+                let row = rows.key();
+                let owner = NodeId(row.user_key()[33..].try_into().map_err(|_| "invalid Check partial support index")?);
+                (owner, rows.value_ref()?.as_ref().to_vec())
+            };
+            let (id, node, partial) = read_partial_projection(&tx, &bytes, proof.key, owner)?;
             if tx.get(&partial_index(CHECK_PARTIAL_BY_OWNER, owner, proof.key))?.as_deref() != Some(id.0.as_slice())
+                || tx.get(&partial_index(CHECK_PARTIAL_BY_SUPPORT, proof.key, owner))?.as_deref() != Some(id.0.as_slice())
                 || node.kind != proof.kind || node.children != proof.children
             {
                 return Err("Check partial was not derived from selected support".into());
@@ -269,18 +298,18 @@ impl SourceStore {
             let marker = tx.get(&key(SNAPSHOT_ROOTS, owner))?.ok_or("retired Check partial owner")?;
             super::check_source_marker(owner, &marker)?;
             proof.verify_owner(&tx, owner)?;
-            Ok(Some(partial.bytes))
+            Ok(Some(RetainedPartial { inherited: owner != root, bytes: partial.bytes }))
         }).collect()
     }
 
     pub(super) fn stage_check_partials(
-        &self, input: &super::MainFlowSourceInput, artifacts: Vec<(PartialSupport, Vec<u8>)>,
+        &self, input: &super::MainFlowSourceInput, artifacts: Vec<(PartialSupport, Vec<u8>, bool)>,
     ) -> Result<Option<IndependentCheckPlan>> {
         if artifacts.is_empty() { return Ok(None); }
         let owner = input.selection().root;
         let Some((read, source)) = self.begin_source_read(owner)? else { return Ok(None); };
         let mut keys = std::collections::BTreeSet::new();
-        for (proof, _) in &artifacts {
+        for (proof, _, _) in &artifacts {
             if !keys.insert(proof.key) { return Err("duplicate Check partial support key".into()); }
             proof.verify_owner(&read, owner)?;
         }
@@ -290,7 +319,7 @@ impl SourceStore {
         let Some(marker) = tx.get_for_update(&key(SNAPSHOT_ROOTS, owner))? else { return Ok(None); };
         super::check_source_marker(owner, &marker)?;
         let mut written = None;
-        for (proof, bytes) in artifacts {
+        for (proof, bytes, adopt_only) in artifacts {
             let node = Node {
                 kind: proof.kind,
                 data: serde_json::to_vec(&PartialCheckProjection { support_key: proof.key, owner, bytes })?,
@@ -301,7 +330,7 @@ impl SourceStore {
             let primary = partial_index(CHECK_PARTIAL_BY_OWNER, owner, proof.key);
             let old = tx.get_for_update(&primary)?;
             if old != tx.get_for_update(&reverse)? { return Err("Check partial index mismatch".into()); }
-            if old.as_deref() == Some(id.0.as_slice()) { continue; }
+            if (adopt_only && old.is_some()) || old.as_deref() == Some(id.0.as_slice()) { continue; }
             if let Some(old) = old {
                 let (old, projection, _) = read_partial_projection(&tx, &old, proof.key, owner)?;
                 delete_semantic_node(&mut tx, old, &projection)?;
