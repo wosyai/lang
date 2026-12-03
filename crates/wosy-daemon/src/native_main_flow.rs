@@ -58,6 +58,7 @@ impl<C: NativeMainFlowChecker> EmbeddedMainFlowChecker for NativeMainFlowBinding
                 source:module.source(),text:module.text(),roles:module.role_stamp().0,locked_git:module.is_locked_git(),
                 edges:module.edges().iter().map(|edge|wosy_compiler::NativeMainFlowEdge{
                     target:edge.target(),binding:edge.import().binding.clone(),
+                    authored_path:edge.import().path.as_path().to_string_lossy().into_owned(),
                     span:wosy_syntax::ByteSpan::new(edge.import().span.start,edge.import().span.end),
                 }).collect(),
             }).collect();

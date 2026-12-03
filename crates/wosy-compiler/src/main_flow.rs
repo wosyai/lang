@@ -60,7 +60,7 @@ impl NativeMainFlowSource {
                 let selected=authored.get(edge.target)?;
                 let target=selected.source;
                 if (target.project!=module.source.project && !selected.locked_git && !module.locked_git) || namespace.binding!=edge.binding || namespace.package!=target.package
-                    || serde_json::from_str::<String>(&namespace.path).ok()?.as_str()!=target.path || namespace.span!=edge.span {return None;}
+                    || serde_json::from_str::<String>(&namespace.path).ok()?.as_str()!=edge.authored_path || namespace.span!=edge.span {return None;}
                 bindings.push(super::ScalarNamespaceBinding{binding:edge.binding.clone(),target:target.clone(),span:edge.span});
             }
             modules.push((parsed,bindings));
@@ -125,6 +125,7 @@ pub struct NativeMainFlowModule<'a>{
 pub struct NativeMainFlowEdge {
     pub target:usize,
     pub binding:String,
+    pub authored_path:String,
     pub span:wosy_syntax::ByteSpan,
 }
 
