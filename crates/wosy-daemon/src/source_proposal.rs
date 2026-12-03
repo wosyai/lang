@@ -282,12 +282,29 @@ fn comptime_digest(domain: &str, input: &impl serde::Serialize) -> Result<NodeId
 }
 
 #[cfg(target_os = "linux")]
+pub struct OwnedComptimeMemberEvidence {
+    inputs: wosy_protocol::ComptimeInputs,
+    resolved_type: NodeId,
+    value: wosy_protocol::ComptimeScalarValue,
+    stdout: Vec<u8>,
+}
+
+#[cfg(target_os = "linux")]
+impl OwnedComptimeMemberEvidence {
+    pub fn inputs(&self) -> &wosy_protocol::ComptimeInputs { &self.inputs }
+    pub fn resolved_type(&self) -> NodeId { self.resolved_type }
+    pub fn value(&self) -> &wosy_protocol::ComptimeScalarValue { &self.value }
+    pub fn stdout(&self) -> &[u8] { &self.stdout }
+}
+
+#[cfg(target_os = "linux")]
 pub(super) struct PairDecodedResults {
     pub root: wosy_protocol::ComptimeResultRoot,
     pub members: NodeId,
     pub values: Vec<wosy_compiler::ScalarExpression>,
     pub modules: Vec<NodeId>,
     pub observed_evaluators: Vec<wosy_project::ObservedArtifactEvaluator>,
+    pub evidence: Vec<OwnedComptimeMemberEvidence>,
 }
 
 #[cfg(target_os = "linux")]
@@ -496,6 +513,7 @@ fn decode_owned_concrete_results(
     let mut values = Vec::with_capacity(executions.len());
     let mut modules = Vec::with_capacity(executions.len());
     let mut observed_evaluators = Vec::with_capacity(executions.len());
+    let mut evidence = Vec::with_capacity(executions.len());
     for ((expected, evaluator), receipt) in expected.iter().zip(evaluators).zip(executions) {
         if expected.fragment_ir.0 != *receipt.ir().as_bytes()
             || !matches_owned_comptime_tool(observed.project(), receipt.builder(), &builder.command, &builder.args, 3)
@@ -507,16 +525,19 @@ fn decode_owned_concrete_results(
             .map_err(|error| format!("owned comptime stdout failed typed decoding: {error:?}"))?;
         let (type_name, value) = canonical_comptime_scalar(&expected.result_type, &decoded)?;
         let specialization = comptime_digest("Wosy concrete comptime specialization v1", &expected.concrete_values)?;
-        let key = ComptimeInputs {
+        let inputs = ComptimeInputs {
             fragment_ir: expected.fragment_ir, function, specialization,
             concrete_values: expected.concrete_values.iter().cloned().map(ComptimeValue::Scalar).collect(),
             target: selected.target.to_owned(), profile: selected.profile.to_owned(), compiler_image: selected.compiler_image,
             builder: builder_id, runner: runner_id, toolchain, params: no_parameters, permissions: no_permissions,
             watches: watches.clone(),
-        }.key()?;
+        };
+        let key = inputs.clone().key()?;
         let resolved_type = comptime_digest("Wosy resolved comptime scalar type v1", &type_name)?;
         let result = key.identify_result(resolved_type, &ComptimeValue::Scalar(value.clone()))?;
-        observed_evaluators.push(evaluator_observation(key, result, receipt, selected.id, resolved_type, value));
+        observed_evaluators.push(evaluator_observation(key, result, receipt, selected.id, resolved_type, value.clone()));
+        evidence.push(OwnedComptimeMemberEvidence { inputs, resolved_type, value,
+            stdout: receipt.runner().stdout().to_vec() });
         results.push(result);
         values.push(decoded);
         modules.push(NodeId(*receipt.module().as_bytes()));
@@ -524,7 +545,7 @@ fn decode_owned_concrete_results(
     let (root, members) = ComptimeResultRoot::identify_with_members(
         selected.root, selected.target, selected.profile, results,
     )?;
-    Ok(PairDecodedResults { root, members, values, modules, observed_evaluators })
+    Ok(PairDecodedResults { root, members, values, modules, observed_evaluators, evidence })
 }
 
 impl PreparedPendingPairCallGraphComptime {

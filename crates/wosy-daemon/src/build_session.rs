@@ -61,6 +61,7 @@ pub struct SelectedComptimeContinuation<'a> {
     lease: &'a SourceLease,
     independent_export_inputs: Option<(NodeId, [u8; 32])>,
     result_members: NodeId,
+    member_evidence: Vec<super::source_proposal::OwnedComptimeMemberEvidence>,
     observed_evaluators: Vec<wosy_project::ObservedArtifactEvaluator>,
     source_root: NodeId,
     result_root: wosy_protocol::ComptimeResultRoot,
@@ -81,6 +82,11 @@ impl SelectedComptimeContinuation<'_> {
     /// dependency-free explicit export emitter can issue this projection.
     pub fn independent_export_inputs(&self) -> Option<(NodeId, [u8; 32], NodeId)> {
         self.independent_export_inputs.map(|(authored, emitter)| (authored, emitter, self.result_members))
+    }
+
+    /// These freshly verified members are not a cache-hit or publication receipt.
+    pub fn member_evidence(&self) -> Option<&[super::source_proposal::OwnedComptimeMemberEvidence]> {
+        self.lease.finish_current(|| self.member_evidence.as_slice())
     }
 
     pub fn is_live(&self) -> bool { self.lease.finish_current(|| ()).is_some() }
@@ -127,6 +133,7 @@ impl SelectedPairComptimeOwner<'_> {
             lease: self.lease, source_root: plan.source_root(), result_root: decoded.root, compiler_image: plan.compiler_image(),
             independent_export_inputs: None,
             result_members: decoded.members,
+            member_evidence: decoded.evidence,
             observed_evaluators: decoded.observed_evaluators,
             emit: Box::new(move || output.emit_ordinary_startup(&decoded.values)
                 .map_err(|error| format!("ordinary comptime continuation rejected: {error:?}").into())),
@@ -173,6 +180,7 @@ impl SelectedExportedComptimeOwner<'_> {
             lease: self.lease, source_root: plan.source_root(), result_root: decoded.root, compiler_image: plan.compiler_image(),
             independent_export_inputs,
             result_members: decoded.members,
+            member_evidence: decoded.evidence,
             observed_evaluators: decoded.observed_evaluators,
             emit: Box::new(move || plan.evaluator.emit(&decoded.values)
                 .map_err(|error| format!("selected comptime export continuation rejected: {error:?}").into())),
@@ -222,6 +230,7 @@ impl SelectedOrderedComptimeOwner<'_> {
             lease: self.lease, source_root: plan.source_root(), result_root, compiler_image: plan.compiler_image(),
             independent_export_inputs: None,
             result_members,
+            member_evidence: Vec::new(),
             observed_evaluators: observations,
             emit: Box::new(move || plan.evaluator.emit_with_values(values)
                 .map_err(|error| format!("ordered comptime continuation rejected: {error:?}").into())),
