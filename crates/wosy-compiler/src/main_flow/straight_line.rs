@@ -22,9 +22,9 @@ struct TypedObligation { kind: ObligationKind, predicate: bool, origin: SourceSp
 
 type Fault = Box<dyn std::error::Error + Send + Sync>;
 impl NativeMainFlowChecker for StraightLineCheck {
-    type Evidence = Vec<(String,bool)>;
+    type Evidence = Vec<(String,u64)>;
     fn version(&self) -> NativeMainFlowVersion {
-        NativeMainFlowVersion { image: self.image, semantics: *b"WOSY literal obligation rules v1", evidence_schema: *b"WOSY Check bool witness schema 1" }
+        NativeMainFlowVersion { image: self.image, semantics: *b"WOSY literal obligation rules v1", evidence_schema: *b"WOSY Check scalar witness ABI v1" }
     }
     fn check(&self, source: &NativeMainFlowSource, _: Option<&NativeCheckReport<Self::Evidence>>) -> Result<NativeCheckProgress<Self::Evidence>, Fault> {
         let cst = source.canonical();
@@ -88,25 +88,45 @@ impl NativeMainFlowChecker for StraightLineCheck {
         };
         let items=&checked.project().modules[0].items;
         let symbolic_inputs: Vec<_> = items.iter().filter_map(|item| match item {
-            ScalarItem::Binding(binding) if facts.checked_external_bool(&binding.value) => Some(binding.name.as_str()),
+            ScalarItem::Binding(binding) if facts.checked_external_scalar(&binding.value,&ScalarType::Bool) => Some(binding.name.as_str()),
             _=>None,
         }).collect();
+        let mut numeric=items.iter().filter_map(|item| match item {
+            ScalarItem::Binding(binding) if binding.declared_type==ScalarType::U32
+                && facts.checked_external_scalar(&binding.value,&ScalarType::U32) => Some(binding.name.as_str()),
+            _=>None,
+        });
+        let numeric_name=numeric.next();
+        if numeric.next().is_some() { return Err("multiple symbolic numeric Check sources not implemented".into()); }
+        let mut cuts=std::collections::BTreeSet::from([0u32]);
+        let mut tested_cuts=std::collections::BTreeSet::new();
         let mut choices=vec![false;symbolic_inputs.len()];
         let mut results=BTreeMap::<(u32,u32),(TypedObligation,bool,Option<Self::Evidence>)>::new();
+        while let Some(sample)=cuts.difference(&tested_cuts).next().copied() {
+        tested_cuts.insert(sample);
+        choices.fill(false);
         loop {
         let values:BTreeMap<_,_>=symbolic_inputs.iter().copied().zip(choices.iter().copied()).collect();
         let mut locals=BTreeMap::new();
+        let mut numeric_live=false;
         for item in &checked.project().modules[0].items {
             if matches!(item,ScalarItem::Function(_)|ScalarItem::Extern(_)) {continue;}
             if let ScalarItem::Binding(binding) = item {
+                if numeric_name==Some(binding.name.as_str()) && binding.declared_type==ScalarType::U32 {
+                    if numeric_live || binding.is_allocation || binding.receivers.len()!=1 || locals.contains_key(binding.name.as_str()) {
+                        return Err("invalid symbolic numeric binding".into());
+                    }
+                    numeric_live=true;
+                    continue;
+                }
                 if binding.is_allocation || binding.receivers.len() != 1
                     || !matches!(binding.declared_type, ScalarType::Bool)
-                    || binding.name == "core" || locals.contains_key(binding.name.as_str())
+                    || binding.name == "core" || numeric_name==Some(binding.name.as_str()) || locals.contains_key(binding.name.as_str())
                 {
                     return Err("unsupported or duplicate Check binding".into());
                 }
                 let value = if let Some(value)=values.get(binding.name.as_str()) {*value}
-                    else {closed_bool(&binding.value, &locals,&evaluate_call)?};
+                    else {closed_bool(&binding.value, &locals,&evaluate_call, numeric_name.filter(|_|numeric_live).map(|name|(name,sample)), &mut cuts)?};
                 locals.insert(binding.name.as_str(), value);
                 continue;
             }
@@ -114,7 +134,7 @@ impl NativeMainFlowChecker for StraightLineCheck {
             if receiver.as_deref()!=Some("core") || !type_arguments.is_empty() { return Err("Check call lowering not implemented".into()) }
             let kind = check_builtin(receiver.as_deref(), name).ok_or("Check builtin not implemented")?;
             let [condition, Expr::StructLiteral {fields,..}] = arguments.as_slice() else { return Err("require expects a predicate and effect record; nonliteral lowering not implemented".into()) };
-            let predicate=closed_bool(condition, &locals,&evaluate_call)?;
+            let predicate=closed_bool(condition, &locals,&evaluate_call, numeric_name.filter(|_|numeric_live).map(|name|(name,sample)), &mut cuts)?;
             let (mut stdout,mut stderr,mut code,mut files)=(None,None,None,None);
             for field in fields {
                 match (field.name.as_ref(), &field.value) {
@@ -128,7 +148,8 @@ impl NativeMainFlowChecker for StraightLineCheck {
             let ((stdout,out),(stderr,err),(code,status),(files,file))=(stdout.ok_or("missing stdout")?,stderr.ok_or("missing stderr")?,code.ok_or("missing code")?,files.ok_or("missing files")?);
             let obligation=TypedObligation { kind,predicate, origin:loc(*span), output:DeferredCheckEffects {stdout,stderr,code:code.into(),files,stdout_span:Some(out),stderr_span:Some(err),code_span:Some(status),files_span:Some(file)} };
             let row=results.entry((span.start,span.end)).or_insert((obligation,false,None));
-            if !predicate && row.2.is_none() { row.2=Some(values.iter().map(|(name,value)| ((*name).to_owned(),*value)).collect()); }
+            if !predicate && row.2.is_none() { row.2=Some(values.iter().map(|(name,value)| ((*name).to_owned(),u64::from(*value)))
+                .chain(numeric_name.filter(|_|numeric_live).map(|name|(name.to_owned(),u64::from(sample)))).collect()); }
             row.0.predicate &= predicate;
             row.1 |= predicate;
             if matches!(kind,ObligationKind::Narrow) && !predicate {break;}
@@ -137,6 +158,7 @@ impl NativeMainFlowChecker for StraightLineCheck {
         let Some(next)=choices.iter().position(|choice| !choice) else {break};
         choices[..next].fill(false);
         choices[next]=true;
+        }
         }
         let entries=results.into_values().flat_map(|(obligation,any_true,witness)| {
             let report=match obligation.kind {ObligationKind::Require=>!obligation.predicate,
@@ -160,7 +182,7 @@ type FunctionKey = (u32,u32);
 struct CallBody<'a> { key:FunctionKey, parameters:&'a [String], body:&'a Expr }
 
 fn closed_bool<'a>(expression:&'a Expr, locals:&BTreeMap<&'a str,bool>,
-    resolve_call:&impl Fn(&'a Expr, Option<FunctionKey>,usize)->Result<CallBody<'a>,Fault>) -> Result<bool,Fault> {
+    resolve_call:&impl Fn(&'a Expr, Option<FunctionKey>,usize)->Result<CallBody<'a>,Fault>, numeric:Option<(&str,u32)>, cuts:&mut std::collections::BTreeSet<u32>) -> Result<bool,Fault> {
     use crate::scalar::{BinaryOperator as B,UnaryOperator as U};
     enum Step<'a> { Visit(&'a Expr), Not, Binary(&'a B), Call(&'a Expr,usize), Return(usize), Choose(&'a Expr,&'a Expr) }
     let mut agenda=vec![Step::Visit(expression)];
@@ -209,8 +231,29 @@ fn closed_bool<'a>(expression:&'a Expr, locals:&BTreeMap<&'a str,bool>,
             Step::Visit(Expr::Name{name,..})=>values.push(*frames.last().and_then(|frame|frame.1.get(name.as_str())).ok_or("unknown Check boolean binding")?),
             Step::Visit(Expr::Boolean{value,..})=>values.push(*value),
             Step::Visit(Expr::Unary{operator:U::LogicalNot,operand,..})=>{agenda.push(Step::Not);agenda.push(Step::Visit(operand));}
-            Step::Visit(Expr::Binary{operator,left,right,..}) if matches!(operator,B::And|B::Or|B::Equal|B::NotEqual)=>{
-                agenda.extend([Step::Binary(operator),Step::Visit(right),Step::Visit(left)]);
+            Step::Visit(Expr::Binary{operator,left,right,..})=>{
+                // Source-only scalar binding. A function parameter with the same spelling
+                // is a different value and never reads this partition.
+                let relation = if frames.len()==1 {
+                    numeric.and_then(|(name,sample)| match (left.as_ref(),right.as_ref()) {
+                        (Expr::Name{name:actual,..}, Expr::Integer{value,..}) if actual==name => Some((sample,value,false)),
+                        (Expr::Integer{value,..},Expr::Name{name:actual,..}) if actual==name => Some((sample,value,true)),
+                        _=>None,
+                    })
+                } else {None};
+                if let Some((sample,value,reversed))=relation {
+                    let threshold=u32::try_from(value).map_err(|_|"Check u32 threshold outside its type")?;
+                    cuts.insert(threshold);
+                    if let Some(after)=threshold.checked_add(1) {cuts.insert(after);}
+                    let (l,r)=if reversed {(threshold,sample)} else {(sample,threshold)};
+                    values.push(match operator {
+                        B::Equal=>l==r,B::NotEqual=>l!=r,B::Less=>l<r,B::LessEqual=>l<=r,
+                        B::Greater=>l>r,B::GreaterEqual=>l>=r,
+                        _=>return Err("unsupported arithmetic over symbolic Check input".into()),
+                    });
+                } else if matches!(operator,B::And|B::Or|B::Equal|B::NotEqual) {
+                    agenda.extend([Step::Binary(operator),Step::Visit(right),Step::Visit(left)]);
+                } else { return Err("unsupported Check relation".into()); }
             }
             Step::Visit(_)=>return Err("unsupported or non-boolean Check predicate".into()),
             Step::Not=>{let v=values.pop().ok_or("missing bool operand")?; values.push(!v);}
