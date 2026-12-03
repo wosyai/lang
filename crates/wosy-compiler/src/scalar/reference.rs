@@ -6213,6 +6213,7 @@ enum MemberFacts {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct FunctionCallSites {
+    pub(super) function_span: ByteSpan,
     pub(super) boundary: CallableBoundary,
     pub(super) sites: Vec<ResolvedCallSite>,
     pub(super) arms: Vec<FunctionCallSites>,
@@ -6488,13 +6489,16 @@ impl WalkBinding {
     }
 
     fn reference_id(self, source: &SourceIdentity, function_span: ByteSpan) -> ReferenceBindingId {
-        ReferenceBindingId {
-            source: source.clone(),
-            function_span,
-            declaration_span: self.declaration_span,
-            block_span: self.block_span,
-            kind: ReferenceBindingKind::Declared,
-        }
+        declared_lexical_binding_id(source,function_span,self.declaration_span,self.block_span)
+    }
+}
+
+pub(super) fn declared_lexical_binding_id(
+    source:&SourceIdentity, function_span:ByteSpan,declaration_span:ByteSpan,block_span:ByteSpan,
+)->ReferenceBindingId {
+    ReferenceBindingId {
+        source:source.clone(), function_span, declaration_span, block_span,
+        kind:ReferenceBindingKind::Declared,
     }
 }
 
@@ -8363,6 +8367,7 @@ fn resolve_function_call_sites(
         unreachable!("callable structural traversal")
     };
     Ok(FunctionCallSites {
+        function_span: function.span,
         boundary,
         sites: callable.sites,
         arms,

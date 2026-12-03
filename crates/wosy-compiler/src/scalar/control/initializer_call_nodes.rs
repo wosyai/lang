@@ -932,6 +932,39 @@ impl<'a> CallableBodyCallNodes<'a> {
             .get(ordinal)
     }
 
+    /// The ordinary callable topology already owns the formal occurrence.
+    /// This does not need a Build/loan query or a second lexical resolver.
+    pub(crate) fn checked_formal_identity(
+        &self, ordinal:usize,
+    )->Option<(crate::scalar::ReferenceBindingId,&'a ScalarType)>{
+        let calls=self.proof_nodes.calls?;
+        let slot=calls.boundary.parameters.get(ordinal).filter(|slot|slot.ordinal==ordinal)?;
+        let root=calls.structure.blocks.get(calls.structure.root.0)?;
+        Some((super::super::reference::declared_lexical_binding_id(
+            self.source,calls.function_span,slot.span,root.span,
+        ),&slot.ty))
+    }
+
+    /// Project one ordinary single-output local install with its canonical
+    /// lexical identity and storage type. Allocation and projection are
+    /// separate operation roles, not substituted by an authored type name.
+    pub(crate) fn checked_local_install(
+        &self,binding:&ScalarBinding,
+    )->Option<(crate::scalar::ReferenceBindingId,&'a ScalarType)> {
+        let calls=self.proof_nodes.calls?;
+        let position=self.proof_nodes.bindings.get(&std::ptr::from_ref(binding))?;
+        let block=calls.structure.blocks.get(position.block.0)?;
+        let super::BlockItemKind::Binding(region)=&block.items.get(position.item)?.kind else {return None;};
+        let [slot]=region.receivers() else {return None;};
+        let super::BindingInitialization::Outputs(outputs)=&region.initialization else {return None;};
+        if !outputs.secondary.is_empty() || slot.position!=0 ||
+            self.proof_nodes.expressions.get(&std::ptr::from_ref(&binding.value))
+                !=Some(&outputs.primary) {return None;}
+        Some((super::super::reference::declared_lexical_binding_id(
+            self.source,calls.function_span,slot.span,block.span,
+        ),&slot.ty))
+    }
+
     pub(crate) fn plain_name(&self, value: &ScalarExpression) -> Option<&'a PlainNameIdentity> {
         let ordinal = *self
             .proof_nodes
