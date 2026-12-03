@@ -529,24 +529,25 @@ impl<C: EmbeddedMainFlowChecker> MainFlowCheckCoordinator<C> {
                 return Ok((MainFlowCheckOrigin::Derived, MainFlowEvaluation::Unavailable, None));
             }
             use crate::semantic_snapshot::PartialSupport;
-            let proof = owner.checker.partial_proof_context(&selected);
-            let previous = match (previous, proof) {
-                (None, Some(proof)) => {
-                    let support = PartialSupport::selected(&selected, key.epoch, proof, None)?;
-                    match store.find_check_partials(&selected, [&support])?.pop().flatten() {
-                        Some(bytes) => owner.checker.decode_partial(&selected, &bytes)?.map(Arc::new),
-                        None => None,
-                    }
-                }
-                (previous, _) => previous,
-            };
+            let coarse = owner.checker.partial_proof_context(&selected)
+                .map(|proof| PartialSupport::selected(&selected, key.epoch, proof, None)).transpose()?;
             let modules = owner.checker.partial_module_proofs(&selected).into_iter()
                 .map(|(module, proof)| PartialSupport::selected(&selected, key.epoch, proof, Some(module)))
                 .collect::<Result<Vec<_>>>()?;
-            let mut modules = modules.into_iter().map(Some).collect::<Vec<_>>();
-            let retained = if modules.is_empty() { Vec::new() } else {
-                store.find_check_partials(&selected, modules.iter().flatten())?
-            };
+            // Read the entire persisted provider batch from the same
+            // transaction. Otherwise a concurrent publisher could advance
+            // module state between the coarse and per-module reads.
+            let read_coarse = previous.is_none() && coarse.is_some();
+            let mut retained = if read_coarse || !modules.is_empty() {
+                store.find_check_partials(&selected,
+                    modules.iter().chain(coarse.iter().filter(|_| read_coarse)))?
+            } else { Vec::new() };
+            let previous = if read_coarse {
+                match retained.pop().flatten() {
+                    Some(bytes) => owner.checker.decode_partial(&selected, &bytes)?.map(Arc::new),
+                    None => None,
+                }
+            } else { previous };
             let origin = if previous.is_some() || retained.iter().any(Option::is_some) {
                 MainFlowCheckOrigin::Resumed
             } else { MainFlowCheckOrigin::Derived };
@@ -554,11 +555,12 @@ impl<C: EmbeddedMainFlowChecker> MainFlowCheckCoordinator<C> {
             let continuation = match &evaluated {
                 MainFlowEvaluation::Partial(report) if owner.accepts_epoch(key.epoch) => {
                     let mut artifacts = Vec::new();
-                    if let Some(proof) = proof {
+                    if let Some(coarse) = coarse {
                         if let Some(bytes) = owner.checker.encode_partial(report)? {
-                            artifacts.push((PartialSupport::selected(&selected, key.epoch, proof, None)?, bytes));
+                            artifacts.push((coarse, bytes));
                         }
                     }
+                    let mut modules = modules.into_iter().map(Some).collect::<Vec<_>>();
                     for (index, payload) in owner.checker.encode_module_partials(report)? {
                         let support = modules.get_mut(index).and_then(Option::take)
                             .ok_or("invalid or duplicate module continuation index")?;
