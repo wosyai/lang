@@ -1951,7 +1951,7 @@ unit() examine = fn {
             let mut staged = prepared();
             let mut incumbent = prepared();
             incumbent.proof_points.local_borrow = None;
-            let sealed = staged.proof_points.local_borrow.as_ref().expect("authored field child");
+            let sealed = staged.proof_points.local_borrow.as_ref().unwrap_or_else(|| panic!("authored field child: {text}"));
             let points = &staged.cfg.initial_points;
             let [(&child, &issue)] = sealed.child_parents.iter().collect::<Vec<_>>().as_slice()
                 else { panic!("one exact field child and original whole parent"); };

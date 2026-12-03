@@ -4977,7 +4977,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
         if let (Some(author), CheckedReadSource::Place(ordinal), Some(_)) =
             (&mut self.local_borrow, source, pointer_point)
         {
-            if checked_pointee && !reads_checked_value && !reads_checked_aggregate
+            // The holder points to an aggregate; the selected field, not
+            // the pointee structure, determines whether this read carries a loan.
+            if checked_pointee && !reads_checked_value
                 && matches!(proof_place.as_ref(), ScalarPlace::Field {
                     base, field: ScalarFieldReference::Resolved(_), ..
                 } if matches!(base.as_ref(), ScalarPlace::Dereference { .. }))
