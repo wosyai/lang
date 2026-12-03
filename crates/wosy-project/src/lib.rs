@@ -549,6 +549,38 @@ pub struct ProjectConfiguration {
 /// The existing immutable manifest parse paired with project configuration.
 pub type ParsedProjectManifest = toml_edit::ImDocument<String>;
 
+fn package_authored_paths(project: &Path, root: &Path, name: &str) -> Result<Vec<PathBuf>, String> {
+    let root = root.strip_prefix(".").unwrap_or(root);
+    let mut paths = Vec::new();
+    let mut pending = vec![root.to_owned()];
+    while let Some(parent) = pending.pop() {
+        let physical = project.join(&parent);
+        let entries = fs::read_dir(&physical)
+            .map_err(|error| format!("cannot list source root of package {name} at {}: {error}", parent.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|error| error.to_string())?;
+            let basename = entry.file_name();
+            if basename == ".git" || basename == ".wosy" || (parent.as_os_str().is_empty() && basename == "deps") { continue; }
+            let child = parent.join(&basename);
+            let kind = entry.file_type().map_err(|error| error.to_string())?;
+            if kind.is_dir() {
+                // A nested manifest denotes another authored package, not
+                // extra dormant roots of this one, imported or otherwise.
+                if !entry.path().join("wosy.toml").is_file() {
+                    pending.push(child);
+                }
+            } else if child.extension().is_some_and(|extension| extension == "w") {
+                if !kind.is_file() {
+                    return Err(format!("authored source of package {name} at {} must be a regular file", child.display()));
+                }
+                paths.push(child);
+            }
+        }
+    }
+    paths.sort_unstable();
+    Ok(paths)
+}
+
 impl ProjectConfiguration {
     pub fn load(root: &Path) -> Result<Self, String> {
         Self::load_with_manifest(root).map(|(configuration, _)| configuration)
@@ -645,27 +677,8 @@ impl ProjectConfiguration {
                 checkout.authored_sources(package.identity.path.as_path())?
                     .into_iter().map(|(path, file)| (path, Some(file))).collect::<Vec<_>>()
             } else {
-                let mut paths = Vec::new();
-                let mut pending = vec![package.identity.path.as_path().to_owned()];
-                while let Some(parent) = pending.pop() {
-                    let entries = fs::read_dir(package.project_root.join(&parent))
-                        .map_err(|error| format!("cannot list source root of package {name} at {}: {error}", parent.display()))?;
-                    for entry in entries {
-                        let entry = entry.map_err(|error| error.to_string())?;
-                        if entry.file_name() == ".git" { continue; }
-                        let child = parent.join(entry.file_name());
-                        let kind = entry.file_type().map_err(|error| error.to_string())?;
-                        if kind.is_dir() {
-                            pending.push(child);
-                        } else if child.extension().is_some_and(|extension| extension == "w") {
-                            if !kind.is_file() {
-                                return Err(format!("authored source of package {name} at {} must be a regular file", child.display()));
-                            }
-                            paths.push((child, None));
-                        }
-                    }
-                }
-                paths
+                package_authored_paths(&package.project_root, package.identity.path.as_path(), name)?
+                    .into_iter().map(|path| (path, None)).collect()
             };
             paths.sort_unstable_by(|left, right| left.0.cmp(&right.0));
             for (path, file) in paths {
@@ -677,6 +690,17 @@ impl ProjectConfiguration {
             }
         }
         Ok(sources)
+    }
+
+    /// The primary package owns sources under its configured module root,
+    /// excluding nested packages, installed dependencies, and project state.
+    pub fn primary_package_sources(&self, project: &Path) -> Result<Vec<SourceIdentity>, String> {
+        let root = self.module_source_root.as_ref().map_or(Path::new("."), PackageRelativePath::as_path);
+        let name = self.package_name.as_str();
+        package_authored_paths(project, root, name)?.into_iter().map(|path| {
+            Ok(SourceIdentity::new(project.to_str().ok_or("project path is not UTF-8")?.to_owned(), name.to_owned(),
+                PackageRelativePath::new(path)?))
+        }).collect()
     }
 
     pub fn resolve_target(&self, target: Option<&str>) -> Result<String, String> {
