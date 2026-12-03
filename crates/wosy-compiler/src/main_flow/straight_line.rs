@@ -139,20 +139,35 @@ impl StraightLineCheck {
                 return Err("Check function must have a single closed bool return".into());
             };
             if function.body.terminated_items.last()!=Some(&false) {return Err("missing Check function result".into());}
-            if !prefix.is_empty() {
-                if function.body.terminated_items[..prefix.len()].iter().any(|x| !x)
-                    || prefix.iter().any(|item| !matches!(item,ScalarBlockItem::Expression(Expr::Call{receiver,name,..}) if check_builtin(receiver.as_deref(),name).is_some()))
-                {return Err("unsupported statements in Check function body".into());}
+            if function.body.terminated_items[..prefix.len()].iter().any(|item| !item) {
+                return Err("untagged prepared statement in Check function".into());
             }
             let nodes=checked.bind_callable_body_call_nodes(module,index,None,&function.body)?;
+            let formals=(0..parameters.len()).map(|ordinal| {
+                let (identity,ty)=nodes.checked_formal_identity(ordinal).ok_or("missing prepared Check formal")?;
+                if *ty!=ScalarType::Bool {return Err("unsupported prepared Check formal type");}
+                Ok(identity)
+            }).collect::<Result<Vec<_>,_>>()?;
+            let mut instructions=Vec::with_capacity(prefix.len());
             for item in prefix {
-                let ScalarBlockItem::Expression(expression)=item else {unreachable!()};
-                if !matches!(nodes.target(expression)?,crate::scalar::ResolvedCallTarget::Core(ObligationKind::Require|ObligationKind::Narrow)) {
-                    return Err("prepared Check obligation has a non-core destination".into());
+                match item {
+                    ScalarBlockItem::LocalBinding(binding)=>{
+                        let (identity,ty)=nodes.checked_local_install(binding).ok_or("missing ordinary typed local install")?;
+                        if *ty!=ScalarType::Bool {return Err("unsupported prepared Check local type".into());}
+                        instructions.push(PreparedBodyStep::Install(identity,&binding.value));
+                    }
+                    ScalarBlockItem::Expression(expression @ Expr::Call {arguments,span,..})=>{
+                        let crate::scalar::ResolvedCallTarget::Core(kind @ (ObligationKind::Require|ObligationKind::Narrow)) = nodes.target(expression)?
+                            else {return Err("prepared Check obligation has a non-core destination".into());};
+                        let [condition,Expr::StructLiteral { fields,.. }]=arguments.as_slice()
+                            else {return Err("missing typed body obligation input".into());};
+                        instructions.push(PreparedBodyStep::Obligation(*kind,*span,fields,condition));
+                    }
+                    _=>return Err("unsupported statements in Check function body".into()),
                 }
             }
             if prepared.source.package==cst.source.package {package_roots.push((module,function));}
-            closed_functions.insert((module,function.name_span.start,function.name_span.end),(&function.parameters,body,nodes,prefix));
+            closed_functions.insert((module,function.name_span.start,function.name_span.end),(formals,body,nodes,instructions));
         }
         }
         let evaluate_call = |initializer:usize,expression:&Expr, frame:Option<FunctionKey>, arity:usize| -> Result<CallBody<'_>,Fault> {
@@ -175,6 +190,12 @@ impl StraightLineCheck {
             if parameters.len() != arity { return Err("Check declaration arity mismatch".into()); }
             reached.borrow_mut().insert(key);
             Ok(CallBody { key, parameters, body, prefix })
+        };
+        let lexical_name=|frame:FunctionKey,expression:&Expr| -> Result<crate::ReferenceBindingId,Fault>{
+            let nodes=&closed_functions.get(&frame).ok_or("missing prepared Check body for a lexical value")?.2;
+            let Some(crate::scalar::reference::PlainNameIdentity::Lexical(identity))=nodes.plain_name(expression)
+                else {return Err("unsupported prepared callable name (expected lexical storage)".into());};
+            Ok(identity.clone())
         };
         let typed_items=|| modules.iter().enumerate().flat_map(|(module,prepared)|
             prepared.items.iter().map(move |item|(module,item)));
@@ -235,7 +256,7 @@ impl StraightLineCheck {
                         return Err("unsupported or duplicate Check binding".into());
                     }
                     let value=if let Some(value)=values.get(&key){Some(*value)}else{
-                        closed_bool(&binding.value,locals,&resolve_call,numeric_live,&mut cuts,&mut call_values,None,&mut called_observations,&resolve_member)?
+                        closed_bool(&binding.value,locals,&resolve_call,numeric_live,&mut cuts,&mut call_values,None,&mut called_observations,&resolve_member,&lexical_name)?
                     };
                     if let Some(value)=value {
                         initialized.insert(loc(binding.name_span),value);
@@ -249,7 +270,7 @@ impl StraightLineCheck {
                     let kind=facts[initializer].checked_initializer_obligation(expression)
                         .map_err(|error|format!("prepared initializer obligation: {error:?}"))?;
                     let [condition,Expr::StructLiteral{fields,..}]=arguments.as_slice() else {return Err("expected checked initializer predicate and output".into());};
-                    let value=closed_bool(condition,locals,&resolve_call,numeric_live,&mut cuts,&mut call_values,None,&mut called_observations,&resolve_member)?;
+                    let value=closed_bool(condition,locals,&resolve_call,numeric_live,&mut cuts,&mut call_values,None,&mut called_observations,&resolve_member,&lexical_name)?;
                     (value,value.map(|v|(initializer,kind,*span,fields.as_slice(),v)))
                 }
                 _=>return Err("expected a checked initializer statement".into()),
@@ -281,9 +302,9 @@ impl StraightLineCheck {
                 let (parameters,tail,_,prefix)=closed_functions.get(&key).ok_or("missing prepared package root")?;
                 let mut symbolic=vec![false;parameters.len()];
                 loop {
-                    let locals:BTreeMap<_,_>=parameters.iter().map(String::as_str).zip(symbolic.iter().copied()).collect();
+                    let locals:BTreeMap<_,_>=parameters.iter().cloned().zip(symbolic.iter().copied()).collect();
                     let mut observations=Vec::new();
-                    closed_bool(tail,&locals,&|expr,frame,arity|evaluate_call(module,expr,frame,arity),&BTreeMap::new(),&mut cuts,&mut call_values,Some((key,prefix)),&mut observations,&|_|Err("external member in symbolic function root unsupported".into()))?;
+                    closed_bool(tail,&BTreeMap::new(),&|expr,frame,arity|evaluate_call(module,expr,frame,arity),&BTreeMap::new(),&mut cuts,&mut call_values,Some((key,prefix,locals)),&mut observations,&|_|Err("external member in symbolic function root unsupported".into()),&lexical_name)?;
                     for (sequence,(observation_module,kind,span,fields,verdict)) in observations.into_iter().enumerate() {
                         let loc=|span|owner(observation_module,span);
                         merge_obligation(&mut results,(observation_module,span.start,span.end),(order.len()+root_pos,sequence),
@@ -418,19 +439,29 @@ fn ordered_worlds(cuts:&std::collections::BTreeSet<u32>, input_count:usize) -> i
 }
 
 type FunctionKey = (usize,u32,u32);
-struct CallBody<'a> { key:FunctionKey, parameters:&'a [String], body:&'a Expr, prefix:&'a [ScalarBlockItem] }
+enum PreparedBodyStep<'a> {
+    Install(crate::ReferenceBindingId,&'a Expr),
+    Obligation(ObligationKind,ByteSpan,&'a [crate::ScalarStructLiteralField],&'a Expr),
+}
+struct CallBody<'a> { key:FunctionKey, parameters:&'a [crate::ReferenceBindingId], body:&'a Expr, prefix:&'a [PreparedBodyStep<'a>] }
 
 type CallObservation<'a>=(usize,ObligationKind,ByteSpan,&'a [crate::ScalarStructLiteralField],bool);
 
 fn closed_bool<'a>(expression:&'a Expr, locals:&BTreeMap<&'a str,bool>,
     resolve_call:&impl Fn(&'a Expr, Option<FunctionKey>,usize)->Result<CallBody<'a>,Fault>, numeric:&BTreeMap<&str,u32>, cuts:&mut std::collections::BTreeSet<u32>, call_values:&mut BTreeMap<(FunctionKey,Vec<bool>),bool>,
-    initial:Option<(FunctionKey,&'a [ScalarBlockItem])>, observations:&mut Vec<CallObservation<'a>>, member:&impl Fn(&Expr)->Result<bool,Fault>) -> Result<Option<bool>,Fault> {
+    initial:Option<(FunctionKey,&'a [PreparedBodyStep<'a>],BTreeMap<crate::ReferenceBindingId,bool>)>,
+    observations:&mut Vec<CallObservation<'a>>, member:&impl Fn(&Expr)->Result<bool,Fault>,
+    lexical_name:&impl Fn(FunctionKey,&Expr)->Result<crate::ReferenceBindingId,Fault>,
+) -> Result<Option<bool>,Fault> {
     use crate::scalar::{BinaryOperator as B,UnaryOperator as U};
-    enum Step<'a> { Visit(&'a Expr), Not, Binary(&'a B), Call(&'a Expr,usize), Return(usize,usize), Body(&'a [ScalarBlockItem]), Observe(ObligationKind,ByteSpan,&'a [crate::ScalarStructLiteralField]), Choose(&'a Expr,&'a Expr) }
+    enum Step<'a> { Visit(&'a Expr), Not, Binary(&'a B), Call(&'a Expr,usize), Return(usize,usize), Body(&'a [PreparedBodyStep<'a>]), Install(&'a crate::ReferenceBindingId), Observe(ObligationKind,ByteSpan,&'a [crate::ScalarStructLiteralField]), Choose(&'a Expr,&'a Expr) }
     let mut agenda=vec![Step::Visit(expression)];
     let mut values=Vec::new();
-    let mut frames=vec![(initial.map(|(key,_)|key), locals.clone(), Vec::new())];
-    if let Some((_,body))=initial {agenda.push(Step::Body(body));}
+    let mut frames=vec![(None, BTreeMap::new(), Vec::new())];
+    if let Some((key,body,bindings))=initial {
+        frames[0]=(Some(key),bindings,Vec::new());
+        agenda.push(Step::Body(body));
+    }
     let mut active=std::collections::BTreeSet::new();
     while let Some(step)=agenda.pop() {
         match step {
@@ -450,7 +481,7 @@ fn closed_bool<'a>(expression:&'a Expr, locals:&BTreeMap<&'a str,bool>,
                 if !active.insert(invocation) {
                     return Err("recursive Check call repeated the same concrete input; recursive analysis is not implemented".into());
                 }
-                let locals=body.parameters.iter().map(String::as_str).zip(arguments.iter().copied()).collect();
+                let locals=body.parameters.iter().cloned().zip(arguments.iter().copied()).collect();
                 frames.push((Some(body.key),locals,arguments));
                 agenda.extend([Step::Return(start,observations.len()),Step::Visit(body.body),Step::Body(body.prefix)]);
             }
@@ -463,12 +494,19 @@ fn closed_bool<'a>(expression:&'a Expr, locals:&BTreeMap<&'a str,bool>,
             }
             Step::Body(prefix)=>{
                 let Some((first,rest))=prefix.split_first() else {continue;};
-                let ScalarBlockItem::Expression(Expr::Call{receiver,name,arguments,span,..})=first else {
-                    return Err("unsupported statement in prepared Check call".into());
-                };
-                let kind=check_builtin(receiver.as_deref(),name).ok_or("expected checked body obligation")?;
-                let [condition,Expr::StructLiteral{fields,..}]=arguments.as_slice() else {return Err("missing body obligation input".into());};
-                agenda.extend([Step::Body(rest),Step::Observe(kind,*span,fields),Step::Visit(condition)]);
+                match first {
+                    PreparedBodyStep::Install(identity,value)=>{
+                        agenda.extend([Step::Body(rest),Step::Install(identity),Step::Visit(value)]);
+                    }
+                    PreparedBodyStep::Obligation(kind,span,fields,condition)=>{
+                        agenda.extend([Step::Body(rest),Step::Observe(*kind,*span,fields),Step::Visit(condition)]);
+                    }
+                }
+            }
+            Step::Install(identity)=>{
+                let value=values.pop().ok_or("missing typed Check local initializer")?;
+                let frame=frames.last_mut().ok_or("missing typed Check local frame")?;
+                if frame.1.insert(identity.clone(),value).is_some(){return Err("duplicate prepared local identity".into());}
             }
             Step::Observe(kind,span,fields)=>{
                 let value=values.pop().ok_or("missing Check body predicate")?;
@@ -494,7 +532,13 @@ fn closed_bool<'a>(expression:&'a Expr, locals:&BTreeMap<&'a str,bool>,
                 agenda.push(Step::Visit(if condition {yes} else {no}));
             }
             Step::Visit(expr @ Expr::Member{..}) if frames.last().is_some_and(|f|f.0.is_none())=>values.push(member(expr)?),
-            Step::Visit(Expr::Name{name,..})=>values.push(*frames.last().and_then(|frame|frame.1.get(name.as_str())).ok_or("unknown Check boolean binding")?),
+            Step::Visit(expr @ Expr::Name{name,..})=>{
+                let frame=frames.last().ok_or("missing typed Check lexical frame")?;
+                let value=if let Some(key)=frame.0 {
+                    frame.1.get(&lexical_name(key,expr)?)
+                } else {locals.get(name.as_str())};
+                values.push(*value.ok_or("unknown Check boolean binding")?);
+            }
             Step::Visit(Expr::Boolean{value,..})=>values.push(*value),
             Step::Visit(Expr::Unary{operator:U::LogicalNot,operand,..})=>{agenda.push(Step::Not);agenda.push(Step::Visit(operand));}
             Step::Visit(Expr::Binary{operator,left,right,..})=>{
