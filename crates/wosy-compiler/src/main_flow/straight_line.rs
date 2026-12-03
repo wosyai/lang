@@ -134,40 +134,16 @@ impl StraightLineCheck {
             if parameters.iter().any(|ty| *ty!=ScalarType::Bool) || !function.generic_parameters.is_empty() || !function.overload_arms.is_empty()
                 || outputs.outputs.len()!=1 || outputs.outputs[0].ty!=ScalarType::Bool || function.body.unsafe_context
             { return Err("unsupported Check function body or signature".into()); }
-            let entries=function.body.items.as_slice();
-            let Some((ScalarBlockItem::Expression(body),prefix)) = entries.split_last() else {
-                return Err("Check function must have a single closed bool return".into());
-            };
-            if function.body.terminated_items.last()!=Some(&false) {return Err("missing Check function result".into());}
             let nodes=checked.bind_callable_body_call_nodes(module,index,None,&function.body)?;
+            let returned=nodes.checked_boolean_return(&function.body).ok_or("missing prepared Boolean return slot")?;
             let formals=(0..parameters.len()).map(|ordinal| {
                 let (identity,ty)=nodes.checked_formal_identity(ordinal).ok_or("missing prepared Check formal")?;
                 if *ty!=ScalarType::Bool {return Err("unsupported prepared Check formal type");}
                 Ok(identity)
             }).collect::<Result<Vec<_>,_>>()?;
-            let mut instructions=Vec::with_capacity(prefix.len());
-            for item in prefix {
-                match item {
-                    ScalarBlockItem::LocalBinding(binding)=>{
-                        let (identity,ty)=nodes.checked_local_install(binding).ok_or("missing ordinary typed local install")?;
-                        if *ty!=ScalarType::Bool {return Err("unsupported prepared Check local type".into());}
-                        instructions.push(PreparedBodyStep::Install(identity,&binding.value));
-                    }
-                    ScalarBlockItem::Expression(expression @ Expr::Call {arguments,span,..})=>{
-                        if nodes.final_output(expression).is_some() {
-                            return Err("Check body obligation unexpectedly owns a final output".into());
-                        }
-                        let crate::scalar::ResolvedCallTarget::Core(kind @ (ObligationKind::Require|ObligationKind::Narrow)) = nodes.target(expression)?
-                            else {return Err("prepared Check obligation has a non-core destination".into());};
-                        let [condition,Expr::StructLiteral { fields,.. }]=arguments.as_slice()
-                            else {return Err("missing typed body obligation input".into());};
-                        instructions.push(PreparedBodyStep::Obligation(*kind,*span,fields,condition));
-                    }
-                    _=>return Err("unsupported statements in Check function body".into()),
-                }
-            }
+            let instructions=prepare_body_steps(&nodes,returned.statements)?;
             if prepared.source.package==cst.source.package {package_roots.push((module,function));}
-            closed_functions.insert((module,function.name_span.start,function.name_span.end),(formals,body,nodes,instructions));
+            closed_functions.insert((module,function.name_span.start,function.name_span.end),(formals,returned.output,nodes,instructions));
         }
         }
         let evaluate_call = |initializer:usize,expression:&Expr, frame:Option<FunctionKey>, arity:usize| -> Result<CallBody<'_>,Fault> {
@@ -196,6 +172,25 @@ impl StraightLineCheck {
             let Some(identity)=nodes.checked_lexical_use(expression)
                 else {return Err("unsupported prepared callable name (expected lexical storage)".into());};
             Ok(identity.clone())
+        };
+        let conditional=|module:usize,frame:Option<FunctionKey>,expression| -> Result<PreparedBranchChoice<'_>,Fault>{
+            let (view,nodes)=if let Some(frame)=frame {
+                let nodes=&closed_functions.get(&frame).ok_or("missing typed condition owner")?.2;
+                (nodes.checked_boolean_conditional(expression),Some(nodes))
+            } else {
+                (facts[module].checked_boolean_conditional(expression),None)
+            };
+            let view=view.ok_or("missing prepared Boolean condition or return position")?;
+            let steps=|prefix| -> Result<Vec<PreparedBodyStep<'_>>,Fault>{
+                if let Some(nodes)=nodes {prepare_body_steps(nodes,prefix)}
+                else if prefix.is_empty() {Ok(Vec::new())}
+                else {Err("unsupported initializer conditional statements".into())}
+            };
+            Ok(PreparedBranchChoice {
+                condition:view.condition,
+                yes:(view.yes.output,steps(view.yes.statements)?),
+                no:(view.no.output,steps(view.no.statements)?),
+            })
         };
         let typed_items=|| modules.iter().enumerate().flat_map(|(module,prepared)|
             prepared.items.iter().map(move |item|(module,item)));
@@ -256,7 +251,7 @@ impl StraightLineCheck {
                         return Err("unsupported or duplicate Check binding".into());
                     }
                     let value=if let Some(value)=values.get(&key){Some(*value)}else{
-                        closed_bool(&binding.value,locals,&resolve_call,numeric_live,&mut cuts,&mut call_values,None,&mut called_observations,&resolve_member,&lexical_name)?
+                        closed_bool(&binding.value,locals,&resolve_call,numeric_live,&mut cuts,&mut call_values,None,&mut called_observations,&resolve_member,&lexical_name,&|frame,expr|conditional(initializer,frame,expr))?
                     };
                     if let Some(value)=value {
                         initialized.insert(loc(binding.name_span),value);
@@ -270,7 +265,7 @@ impl StraightLineCheck {
                     let kind=facts[initializer].checked_initializer_obligation(expression)
                         .map_err(|error|format!("prepared initializer obligation: {error:?}"))?;
                     let [condition,Expr::StructLiteral{fields,..}]=arguments.as_slice() else {return Err("expected checked initializer predicate and output".into());};
-                    let value=closed_bool(condition,locals,&resolve_call,numeric_live,&mut cuts,&mut call_values,None,&mut called_observations,&resolve_member,&lexical_name)?;
+                    let value=closed_bool(condition,locals,&resolve_call,numeric_live,&mut cuts,&mut call_values,None,&mut called_observations,&resolve_member,&lexical_name,&|frame,expr|conditional(initializer,frame,expr))?;
                     (value,value.map(|v|(initializer,kind,*span,fields.as_slice(),v)))
                 }
                 _=>return Err("expected a checked initializer statement".into()),
@@ -304,7 +299,7 @@ impl StraightLineCheck {
                 loop {
                     let locals:BTreeMap<_,_>=parameters.iter().cloned().zip(symbolic.iter().copied()).collect();
                     let mut observations=Vec::new();
-                    closed_bool(tail,&BTreeMap::new(),&|expr,frame,arity|evaluate_call(module,expr,frame,arity),&BTreeMap::new(),&mut cuts,&mut call_values,Some((key,prefix,locals)),&mut observations,&|_|Err("external member in symbolic function root unsupported".into()),&lexical_name)?;
+                    closed_bool(tail,&BTreeMap::new(),&|expr,frame,arity|evaluate_call(module,expr,frame,arity),&BTreeMap::new(),&mut cuts,&mut call_values,Some((key,prefix,locals)),&mut observations,&|_|Err("external member in symbolic function root unsupported".into()),&lexical_name,&|frame,expr|conditional(module,frame,expr))?;
                     for (sequence,(observation_module,kind,span,fields,verdict)) in observations.into_iter().enumerate() {
                         let loc=|span|owner(observation_module,span);
                         merge_obligation(&mut results,(observation_module,span.start,span.end),(order.len()+root_pos,sequence),
@@ -439,6 +434,40 @@ fn ordered_worlds(cuts:&std::collections::BTreeSet<u32>, input_count:usize) -> i
 }
 
 type FunctionKey = (usize,u32,u32);
+fn prepare_body_steps<'a>(
+    nodes:&crate::scalar::control::CallableBodyCallNodes<'a>,prefix:&'a [ScalarBlockItem],
+)->Result<Vec<PreparedBodyStep<'a>>,Fault>{
+    let mut instructions=Vec::with_capacity(prefix.len());
+    for item in prefix {
+        match item {
+            ScalarBlockItem::LocalBinding(binding)=>{
+                let (identity,ty)=nodes.checked_local_install(binding).ok_or("missing ordinary typed local install")?;
+                if *ty!=ScalarType::Bool {return Err("unsupported prepared Check local type".into());}
+                instructions.push(PreparedBodyStep::Install(identity,&binding.value));
+            }
+            ScalarBlockItem::Expression(expression @ Expr::Call {arguments,span,..})=>{
+                if nodes.final_output(expression).is_some() {
+                    return Err("Check body obligation unexpectedly owns a final output".into());
+                }
+                let crate::scalar::ResolvedCallTarget::Core(kind @ (ObligationKind::Require|ObligationKind::Narrow)) = nodes.target(expression)?
+                    else {return Err("prepared Check obligation has a non-core destination".into());};
+                let [condition,Expr::StructLiteral { fields,.. }]=arguments.as_slice()
+                    else {return Err("missing typed body obligation input".into());};
+                instructions.push(PreparedBodyStep::Obligation(*kind,*span,fields,condition));
+            }
+            _=>return Err("unsupported statements in Check function body".into()),
+        }
+    }
+    Ok(instructions)
+}
+
+struct PreparedBranchChoice<'a> {
+    condition:&'a Expr,
+    yes:(&'a Expr,Vec<PreparedBodyStep<'a>>),
+    no:(&'a Expr,Vec<PreparedBodyStep<'a>>),
+}
+
+#[derive(Clone)]
 enum PreparedBodyStep<'a> {
     Install(crate::scalar::ReferenceBindingId,&'a Expr),
     Obligation(ObligationKind,ByteSpan,&'a [crate::ScalarStructLiteralField],&'a Expr),
@@ -452,15 +481,16 @@ fn closed_bool<'a>(expression:&'a Expr, locals:&BTreeMap<&'a str,bool>,
     initial:Option<(FunctionKey,&'a [PreparedBodyStep<'a>],BTreeMap<crate::scalar::ReferenceBindingId,bool>)>,
     observations:&mut Vec<CallObservation<'a>>, member:&impl Fn(&Expr)->Result<bool,Fault>,
     lexical_name:&impl Fn(FunctionKey,&Expr)->Result<crate::scalar::ReferenceBindingId,Fault>,
+    conditional:&impl Fn(Option<FunctionKey>,&'a Expr)->Result<PreparedBranchChoice<'a>,Fault>,
 ) -> Result<Option<bool>,Fault> {
     use crate::scalar::{BinaryOperator as B,UnaryOperator as U};
-    enum Step<'a> { Visit(&'a Expr), Not, Binary(&'a B), Call(&'a Expr,usize), Return(usize,usize), Body(&'a [PreparedBodyStep<'a>]), Install(&'a crate::scalar::ReferenceBindingId), Observe(ObligationKind,ByteSpan,&'a [crate::ScalarStructLiteralField]), Choose(&'a Expr,&'a Expr) }
+    enum Step<'a> { Visit(&'a Expr), Not, Binary(&'a B), Call(&'a Expr,usize), Return(usize,usize), Body(std::vec::IntoIter<PreparedBodyStep<'a>>), Install(crate::scalar::ReferenceBindingId), Observe(ObligationKind,ByteSpan,&'a [crate::ScalarStructLiteralField]), Choose(PreparedBranchChoice<'a>) }
     let mut agenda=vec![Step::Visit(expression)];
     let mut values=Vec::new();
     let mut frames=vec![(None, BTreeMap::new(), Vec::new())];
     if let Some((key,body,bindings))=initial {
         frames[0]=(Some(key),bindings,Vec::new());
-        agenda.push(Step::Body(body));
+        agenda.push(Step::Body(body.to_vec().into_iter()));
     }
     let mut active=std::collections::BTreeSet::new();
     while let Some(step)=agenda.pop() {
@@ -483,7 +513,7 @@ fn closed_bool<'a>(expression:&'a Expr, locals:&BTreeMap<&'a str,bool>,
                 }
                 let locals=body.parameters.iter().cloned().zip(arguments.iter().copied()).collect();
                 frames.push((Some(body.key),locals,arguments));
-                agenda.extend([Step::Return(start,observations.len()),Step::Visit(body.body),Step::Body(body.prefix)]);
+                agenda.extend([Step::Return(start,observations.len()),Step::Visit(body.body),Step::Body(body.prefix.to_vec().into_iter())]);
             }
             Step::Return(start,before)=>{
                 let (key,_,arguments)=frames.pop().ok_or("missing Check return frame")?;
@@ -492,21 +522,22 @@ fn closed_bool<'a>(expression:&'a Expr, locals:&BTreeMap<&'a str,bool>,
                 if values.len()!=start+1 { return Err("invalid checked return stack".into()); }
                 if observations.len()==before {call_values.insert(invocation,values[start]);}
             }
-            Step::Body(prefix)=>{
-                let Some((first,rest))=prefix.split_first() else {continue;};
+            Step::Body(mut instructions)=>{
+                let Some(first)=instructions.next() else {continue;};
+                agenda.push(Step::Body(instructions));
                 match first {
                     PreparedBodyStep::Install(identity,value)=>{
-                        agenda.extend([Step::Body(rest),Step::Install(identity),Step::Visit(value)]);
+                        agenda.extend([Step::Install(identity),Step::Visit(value)]);
                     }
                     PreparedBodyStep::Obligation(kind,span,fields,condition)=>{
-                        agenda.extend([Step::Body(rest),Step::Observe(*kind,*span,fields),Step::Visit(condition)]);
+                        agenda.extend([Step::Observe(kind,span,fields),Step::Visit(condition)]);
                     }
                 }
             }
             Step::Install(identity)=>{
                 let value=values.pop().ok_or("missing typed Check local initializer")?;
                 let frame=frames.last_mut().ok_or("missing typed Check local frame")?;
-                if frame.1.insert(identity.clone(),value).is_some(){return Err("duplicate prepared local identity".into());}
+                if frame.1.insert(identity,value).is_some(){return Err("duplicate prepared local identity".into());}
             }
             Step::Observe(kind,span,fields)=>{
                 let value=values.pop().ok_or("missing Check body predicate")?;
@@ -514,22 +545,15 @@ fn closed_bool<'a>(expression:&'a Expr, locals:&BTreeMap<&'a str,bool>,
                 observations.push((module,kind,span,fields,value));
                 if matches!(kind,ObligationKind::Narrow) && !value {return Ok(None);}
             }
-            Step::Visit(Expr::If{condition,then_branch,else_branch,..})=>{
-                let [ScalarBlockItem::Expression(yes)]=then_branch.items.as_slice() else {
-                    return Err("unsupported checked true branch body".into());
-                };
-                let [ScalarBlockItem::Expression(no)]=else_branch.items.as_slice() else {
-                    return Err("unsupported checked false branch body".into());
-                };
-                if then_branch.unsafe_context || else_branch.unsafe_context
-                    || then_branch.terminated_items.as_slice()!=[false]
-                    || else_branch.terminated_items.as_slice()!=[false]
-                { return Err("expected checked boolean value in both branches".into()); }
-                agenda.extend([Step::Choose(yes,no),Step::Visit(condition)]);
+            Step::Visit(expression @ Expr::If{..})=>{
+                let view=conditional(frames.last().and_then(|frame|frame.0),expression)?;
+                let condition=view.condition;
+                agenda.extend([Step::Choose(view),Step::Visit(condition)]);
             }
-            Step::Choose(yes,no)=>{
-                let condition=values.pop().ok_or("missing checked branch condition")?;
-                agenda.push(Step::Visit(if condition {yes} else {no}));
+            Step::Choose(view)=>{
+                let condition=values.pop().ok_or("missing prepared branch condition")?;
+                let (output,steps)=if condition {view.yes} else {view.no};
+                agenda.extend([Step::Visit(output),Step::Body(steps.into_iter())]);
             }
             Step::Visit(expr @ Expr::Member{..}) if frames.last().is_some_and(|f|f.0.is_none())=>values.push(member(expr)?),
             Step::Visit(expr @ Expr::Name{name,..})=>{
