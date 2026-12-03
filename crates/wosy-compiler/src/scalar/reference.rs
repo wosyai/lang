@@ -2260,6 +2260,17 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 }
             }
         }
+        // Both primitive values have already been read by the enclosing
+        // eager CFG. The operation carries neither a checked holder nor a place.
+        if let (Some(author), Some(right_point)) = (&mut self.local_borrow, self.cursor) {
+            if left_point < right_point
+                && [left_point, right_point].iter().all(|point| self.cfg.points[point.0].scope == scope)
+                && [left_ordinal, right_ordinal].iter().all(|ordinal|
+                    calls.structure.checked_types.expressions.get(ordinal).is_some_and(aggregate::ordinary_value))
+            {
+                author.prepare_scalar_binary(CfgPointId(self.cfg.points.len()));
+            }
+        }
         let point = self.point(CfgPointKind::Evaluate(expression.clone()), expression_span(expression), scope, BTreeSet::new());
         if let Some(comparison) = checked_comparison {
             self.aggregate_facts.passive_checked_comparisons.insert(point, comparison);

@@ -108,6 +108,7 @@ pub(crate) struct Author {
     identity_calls: Vec<(CfgPointId, CfgPointId)>,
     pending_scalar_read: Option<(CfgPointId, CfgPointId, usize)>,
     prepared_projected_write: Option<CfgPointId>,
+    prepared_scalar_binary: Option<CfgPointId>,
     holders: BTreeMap<ReferenceBindingId, Holder>,
     owners: HashMap<ReferenceBindingId, usize>,
     authored_roots: HashSet<ReferenceBindingId>,
@@ -169,6 +170,7 @@ impl Author {
         let child_hint = self.prepared_child.take();
         let scalar_read = self.pending_scalar_read.take();
         let projected_write = self.prepared_projected_write.take();
+        let scalar_binary = self.prepared_scalar_binary.take();
         // A typed ordinary result carries no checked holder. The root lifetime
         // still ends at ScopeExit; a terminal Return may only follow that exit.
         if matches!(kind, CfgPointKind::Return) {
@@ -209,6 +211,7 @@ impl Author {
                     && *value_point < id && self.pending_loan.is_none(),
             CfgPointKind::Evaluate(ScalarExpression::CheckedAddress { .. })
                 if self.deferred_child.is_some_and(|receipt| receipt.child == id) => true,
+            CfgPointKind::Evaluate(ScalarExpression::Binary { .. }) if scalar_binary == Some(id) => true,
             CfgPointKind::Evaluate(expression) => {
                 if !scalar_literal_tree(expression) { return false; }
                 if matches!(expression, ScalarExpression::ArrayLiteral { .. } | ScalarExpression::StructLiteral { .. }) {
@@ -356,6 +359,10 @@ impl Author {
             }
             _ => false,
         }
+    }
+
+    pub(super) fn prepare_scalar_binary(&mut self, at: CfgPointId) {
+        self.prepared_scalar_binary = Some(at);
     }
 
     pub(super) fn prepare_projected_write(&mut self, at: CfgPointId) {
@@ -1754,12 +1761,16 @@ pub(super) mod tests {
                 ("Pair owner = { .left = 7; .right = 9; };", "owner.left", "owner.right"),
                 ("u16[2] owner = [7, 9];", "owner[0]", "owner[1]"),
             ] {
-                for (result, tail) in [("unit", "observed;"), ("u16", "observed")] {
+                for (result, tail, scalar) in [
+                    ("unit", "observed;", ""), ("u16", "observed", ""),
+                    ("u16", "observed", "u16 term = 1; u16 sum = term + (term + 1); sum;"),
+                ] {
                 let text = format!("%%start
 struct Pair {{ u16 left; u16 right; }}
 {result}() examine = fn {{
     {declaration}
     *u16 held = &{borrowed};
+    {scalar}
     {sibling} = 3;
     u16 observed = *held;
     {tail}
