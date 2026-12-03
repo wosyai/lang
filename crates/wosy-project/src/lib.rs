@@ -291,6 +291,18 @@ pub fn load_reachable_source_graph(
     root: SourceNodeInput,
     available: Vec<SourceNodeInput>,
 ) -> Result<SourceGraph, GraphLoadError> {
+    load_source_graph_with_dormant_roots(packages, root, available, &[])
+}
+
+/// Put authenticated declared roots and their transitive namespace bindings in
+/// the same identity table. Only the selected program root contributes to
+/// startup order; merely declaring an unused source never executes it.
+pub fn load_source_graph_with_dormant_roots(
+    packages: &NamespacePackages<'_>,
+    root: SourceNodeInput,
+    available: Vec<SourceNodeInput>,
+    dormant_roots: &[ProjectSourceIdentity],
+) -> Result<SourceGraph, GraphLoadError> {
     let root_key = source_key(&root.source);
     let root_span = SourceSpan {
         source: root.source.clone(),
@@ -318,6 +330,13 @@ pub fn load_reachable_source_graph(
         &root_span,
         &root_key.2,
     )?;
+    let startup_length = graph.initialization_order.len();
+    for identity in dormant_roots {
+        let key = source_key(identity);
+        let incoming = SourceSpan { source: identity.clone(), range: ByteSpan::new(0, 0) };
+        visit_source(packages, &key, &sources, &mut graph, &mut node_by_path, &mut stack, &incoming, &key.2)?;
+    }
+    graph.initialization_order.truncate(startup_length);
     Ok(graph)
 }
 
