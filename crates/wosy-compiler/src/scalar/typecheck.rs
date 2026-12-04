@@ -7942,14 +7942,16 @@ pub(super) fn validate(
 }
 
 #[derive(Clone)]
-struct StaticBinding {
+struct StaticBinding<'tree> {
     identity: ReferenceBindingId,
     diagnostic_span: ByteSpan,
+    declared_type: Option<&'tree ScalarType>,
 }
 
 #[derive(Default)]
 pub(super) struct LocalCallableLexicalInventory {
     pub(super) captures: BTreeMap<ReferenceBindingId, BTreeSet<ReferenceBindingId>>,
+    captured_declaration_types: BTreeMap<ReferenceBindingId, ScalarType>,
 }
 
 /// Source-level cell topology, not an ABI layout. Slot identity is scoped to
@@ -7957,6 +7959,9 @@ pub(super) struct LocalCallableLexicalInventory {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct LocalCallableCaptureCells {
     pub(super) origins: Vec<ReferenceBindingId>,
+    // Parallel to origins: the canonical source annotation, not a lifetime or
+    // a substitute for the normalized type from the child-body checker.
+    pub(super) declared_types: Vec<Option<ScalarType>>,
     pub(super) callable_slots: BTreeMap<ReferenceBindingId, Vec<usize>>,
 }
 
@@ -7969,14 +7974,16 @@ impl LocalCallableLexicalInventory {
                 .expect("capture has a canonical source cell")).collect();
             (callable.clone(), slots)
         }).collect();
-        LocalCallableCaptureCells { origins, callable_slots }
+        let declared_types = origins.iter().map(|origin|
+            self.captured_declaration_types.get(origin).cloned()).collect();
+        LocalCallableCaptureCells { origins, declared_types, callable_slots }
     }
 }
 
 struct StaticUseAnalyzer<'tree> {
     source: &'tree SourceIdentity,
-    visible: BTreeMap<&'tree str, StaticBinding>,
-    scope_changes: Vec<(&'tree str, Option<StaticBinding>)>,
+    visible: BTreeMap<&'tree str, StaticBinding<'tree>>,
+    scope_changes: Vec<(&'tree str, Option<StaticBinding<'tree>>)>,
     declarations: Vec<ByteSpan>,
     used_spans: HashSet<ByteSpan>,
     block_span: ByteSpan,
@@ -7997,13 +8004,17 @@ impl<'tree> StaticUseAnalyzer<'tree> {
             frames: vec![(function.span, None)],
             inventory: LocalCallableLexicalInventory::default(),
         };
-        for (name, &span) in function.parameters.iter().zip(&function.parameter_spans) {
-            analyzer.declare(name, span, span, false);
+        let parameter_types = match &function.signature {
+            ScalarType::Callable { parameters, .. } => parameters.as_slice(),
+            _ => &[],
+        };
+        for (index, (name, &span)) in function.parameters.iter().zip(&function.parameter_spans).enumerate() {
+            analyzer.declare(name, span, span, parameter_types.get(index), false);
         }
         analyzer
     }
 
-    fn declare(&mut self, name: &'tree str, span: ByteSpan, diagnostic_span: ByteSpan, nested: bool)
+    fn declare(&mut self, name: &'tree str, span: ByteSpan, diagnostic_span: ByteSpan, declared_type: Option<&'tree ScalarType>, nested: bool)
         -> ReferenceBindingId
     {
         let identity = ReferenceBindingId {
@@ -8013,7 +8024,7 @@ impl<'tree> StaticUseAnalyzer<'tree> {
             declaration_span: span,
             kind: ReferenceBindingKind::Declared,
         };
-        let previous = self.visible.insert(name, StaticBinding { identity: identity.clone(), diagnostic_span });
+        let previous = self.visible.insert(name, StaticBinding { identity: identity.clone(), diagnostic_span, declared_type });
         if nested {
             self.scope_changes.push((name, previous));
         }
@@ -8046,16 +8057,17 @@ impl<'tree> StaticUseAnalyzer<'tree> {
         match item {
             ScalarBlockItem::LocalBinding(binding) => {
                 if let ScalarExpression::AnonymousCallable { parameters, body, span } = &binding.value {
-                    if matches!(binding.declared_type, ScalarType::Callable { .. })
+                    if let ScalarType::Callable { parameters: parameter_types, .. } = &binding.declared_type
                         && binding.receivers.len() == 1 && !binding.is_allocation
                     {
-                        let identity = self.declare(&binding.name, binding.name_span, binding.span, nested);
+                        let identity = self.declare(&binding.name, binding.name_span, binding.span,
+                            Some(&binding.declared_type), nested);
                         self.inventory.captures.entry(identity.clone()).or_default();
                         self.frames.push((*span, Some(identity)));
                         let checkpoint = self.scope_changes.len();
                         let prior_block = std::mem::replace(&mut self.block_span, body.span);
-                        for (parameter, span) in parameters {
-                            self.declare(parameter, *span, *span, true);
+                        for (index, (parameter, span)) in parameters.iter().enumerate() {
+                            self.declare(parameter, *span, *span, parameter_types.get(index), true);
                         }
                         self.block(body);
                         self.pop_scope(checkpoint);
@@ -8073,7 +8085,8 @@ impl<'tree> StaticUseAnalyzer<'tree> {
                 } else {
                     self.expression(&binding.value);
                 }
-                self.declare(&binding.name, binding.name_span, binding.span, nested);
+                self.declare(&binding.name, binding.name_span, binding.span,
+                    Some(&binding.declared_type), nested);
             }
             ScalarBlockItem::Expression(expression) => self.expression(expression),
             ScalarBlockItem::Assignment(assignment) => {
@@ -8182,6 +8195,7 @@ impl<'tree> StaticUseAnalyzer<'tree> {
     fn use_name(&mut self, name: &str) {
         let Some(binding) = self.visible.get(name) else { return };
         self.used_spans.insert(binding.diagnostic_span);
+        let mut captured = false;
         for (frame, callable) in self.frames.iter().rev() {
             if *frame == binding.identity.function_span || callable.as_ref() == Some(&binding.identity) {
                 break;
@@ -8189,7 +8203,12 @@ impl<'tree> StaticUseAnalyzer<'tree> {
             if let Some(callable) = callable {
                 self.inventory.captures.get_mut(callable).expect("registered lexical callable")
                     .insert(binding.identity.clone());
+                captured = true;
             }
+        }
+        if captured && let Some(ty) = binding.declared_type {
+            self.inventory.captured_declaration_types.entry(binding.identity.clone())
+                .or_insert_with(|| ty.clone());
         }
     }
 

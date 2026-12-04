@@ -87,6 +87,8 @@ i32(i32)(i32) make = fn(outer) {
         .find(|(key, _)| key.declaration_span == span(name)).unwrap().1.as_slice();
     assert_eq!(slots("relay"), &[outer]);
     assert_eq!(slots("sibling"), &[outer]);
+    assert_eq!(cells.declared_types[outer], Some(ScalarType::I32));
+    assert_eq!(cells.declared_types[local], Some(ScalarType::I32));
     assert_eq!(slots("leaf").len(), 2);
     assert!(slots("leaf").contains(&outer) && slots("leaf").contains(&local));
     assert!(unused_binding_spans(&declarations.source, &declarations.items).is_empty());
