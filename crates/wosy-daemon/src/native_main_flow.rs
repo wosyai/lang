@@ -1,7 +1,7 @@
 //! Adapter for a real in-process Check evaluator. A fixture or process is
 //! not part of this contract, and no default backend is selected here.
 use super::{
-    EmbeddedMainFlowChecker, MainFlowCheckCoordinator, MainFlowEvaluation, MainFlowSemanticEpoch,
+    EmbeddedMainFlowChecker, MainFlowCheckCoordinator, MainFlowEvaluation, MainFlowPartialProofContext, MainFlowSemanticEpoch,
     MainFlowSourceInput, Result, SourceStorageWorker,
 };
 use std::sync::Arc;
@@ -25,6 +25,16 @@ pub struct NativeMainFlowBinding<C> {
     checker: C,
 }
 
+fn verify_source(input: &MainFlowSourceInput) -> Option<NativeMainFlowSource> {
+    let layout = ScalarTargetLayout {
+        pointer_size: input.layout().pointer_size,
+        pointer_alignment: input.layout().pointer_alignment,
+    };
+    NativeMainFlowSource::verify(
+        input.source(), input.text(), input.categories(), input.shape().0, input.profile(), layout,
+    )
+}
+
 impl<C: NativeMainFlowChecker> EmbeddedMainFlowChecker for NativeMainFlowBinding<C> {
     type Report = NativeCheckReport<C::Evidence>;
 
@@ -43,16 +53,29 @@ impl<C: NativeMainFlowChecker> EmbeddedMainFlowChecker for NativeMainFlowBinding
         }
     }
 
+    fn partial_proof_context(&self, _: &MainFlowSourceInput) -> Option<MainFlowPartialProofContext> {
+        self.checker.exact_checkpoint_codec().map(|codec| MainFlowPartialProofContext::ExactRevision(NodeId(codec)))
+    }
+
+    fn encode_partial(&self, partial: &Self::Report) -> Result<Option<Vec<u8>>> {
+        if self.checker.exact_checkpoint_codec().is_none() { return Ok(None); }
+        self.checker.encode_exact_checkpoint(partial)
+    }
+
+    fn decode_partial(&self, input: &MainFlowSourceInput, bytes: &[u8]) -> Result<Option<Self::Report>> {
+        if self.checker.exact_checkpoint_codec().is_none() { return Ok(None); }
+        let Some(source) = verify_source(input) else { return Ok(None); };
+        let Some(previous) = self.checker.decode_exact_checkpoint(&source, bytes)? else { return Ok(None); };
+        if !source.admits(&previous) {
+            return Err("native Check checkpoint contains locations outside its exact authored source".into());
+        }
+        Ok(Some(previous))
+    }
+
     fn evaluate(
         &self, input: &MainFlowSourceInput, previous: Option<&Self::Report>,
     ) -> Result<MainFlowEvaluation<Self::Report>> {
-        let layout = ScalarTargetLayout {
-            pointer_size: input.layout().pointer_size,
-            pointer_alignment: input.layout().pointer_alignment,
-        };
-        let Some(source) = NativeMainFlowSource::verify(
-            input.source(), input.text(), input.categories(), input.shape().0, input.profile(), layout,
-        ) else { return Ok(MainFlowEvaluation::Unavailable); };
+        let Some(source) = verify_source(input) else { return Ok(MainFlowEvaluation::Unavailable); };
         let progress = self.checker.check(&source, previous)?;
         let report = match &progress {
             NativeCheckProgress::Complete(report) | NativeCheckProgress::Partial(report)

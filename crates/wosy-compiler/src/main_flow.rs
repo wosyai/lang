@@ -122,6 +122,24 @@ pub trait NativeMainFlowChecker: Send + Sync + 'static {
     /// querying or returning a report from cache.
     fn version(&self) -> NativeMainFlowVersion;
 
+    /// Optional codec identity for an exact-revision checkpoint. Updating
+    /// its format or call-frame derivation must change this identity.
+    fn exact_checkpoint_codec(&self) -> Option<[u8; 32]> { None }
+
+    /// Encode only a real suspended state produced by this checker.
+    fn encode_exact_checkpoint(&self, _partial: &NativeCheckReport<Self::Evidence>)
+        -> Result<Option<Vec<u8>>, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(None)
+    }
+
+    /// Revalidate the types, active frames and pending witness in the exact
+    /// compiler-owned input before admitting a previous checkpoint. Invalid or
+    /// no longer applicable evidence is not resumable.
+    fn decode_exact_checkpoint(&self, _source: &NativeMainFlowSource, _bytes: &[u8])
+        -> Result<Option<NativeCheckReport<Self::Evidence>>, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(None)
+    }
+
     /// Produce statements of fact and deferred intents only. The native
     /// evaluator must not write diagnostics, invoke tools, or apply effects.
     fn check(
