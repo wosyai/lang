@@ -2310,6 +2310,20 @@ fn rooted_compiler_analysis_reuses_exact_dependency_closure_after_reopen() {
         assert_eq!(warm.diagnostics, cold.diagnostics);
         assert!(!warm.receipt_written);
 
+        // Target-independent front-end bodies are shared, while the rooted
+        // analysis receipt must distinguish the selected layout and profile.
+        {
+            let alternate = store.rooted_prepared_project(initial.root, "wasm").await.unwrap().unwrap();
+            let declared = alternate.declarations();
+            assert_eq!((declared.report.modules_reused, declared.report.bodies_derived), (3, 0));
+            assert!(declared.modules().iter().all(|module|
+                module.body == original_bodies[module.key.path.as_path().to_str().unwrap()]));
+            let alternate = alternate.build_analysis().await.unwrap();
+            assert_eq!(alternate.origin, BuildAnalysisOrigin::Derived);
+            assert_ne!(alternate.key, cold.key);
+            assert!(alternate.receipt_written);
+        }
+
         fs::write(workspace.0.join("leaf.w"), "%%start\ni32 value = 91;\n%%end\n").unwrap();
         select(&mut client, &store).await;
         let changed = client.acknowledged_build_source("app").unwrap().unwrap();
