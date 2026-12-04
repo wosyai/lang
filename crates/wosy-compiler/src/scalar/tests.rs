@@ -54,8 +54,9 @@ fn lexical_local_callables_predeclare_self_and_capture_exact_binding_cells() {
     let text = "%%start
 i32(i32)(i32) make = fn(outer) {
     i32(i32) relay = fn(local) {
-        i32(i32) leaf = fn(outer) { if (outer == 0) { local } else { leaf(0) } };
-        leaf(outer)
+        i32(i32) leaf = fn(step) { if (step == 0) { local + outer } else { leaf(0) } };
+        i32(i32) sibling = fn(extra) { extra + outer };
+        leaf(sibling(0))
     };
     relay
 };
@@ -71,8 +72,23 @@ i32(i32)(i32) make = fn(outer) {
     let relay = captures(span("relay"));
     let leaf = captures(span("leaf"));
     assert_eq!(relay.iter().map(|binding| binding.declaration_span).collect::<Vec<_>>(), [span("outer")]);
-    assert_eq!(leaf.iter().map(|binding| binding.declaration_span).collect::<Vec<_>>(), [span("local")]);
+    let sibling = captures(span("sibling"));
+    for name in ["outer", "local"] {
+        assert!(leaf.iter().any(|binding| binding.declaration_span == span(name)));
+    }
+    assert_eq!(leaf.len(), 2);
+    assert_eq!(sibling, relay);
     assert!(relay.iter().chain(leaf).all(|binding| binding.source == declarations.source));
+    let cells = inventory.capture_cells();
+    assert_eq!(cells.origins.len(), 2);
+    let outer = cells.origins.iter().position(|origin| origin.declaration_span == span("outer")).unwrap();
+    let local = cells.origins.iter().position(|origin| origin.declaration_span == span("local")).unwrap();
+    let slots = |name| cells.callable_slots.iter()
+        .find(|(key, _)| key.declaration_span == span(name)).unwrap().1.as_slice();
+    assert_eq!(slots("relay"), &[outer]);
+    assert_eq!(slots("sibling"), &[outer]);
+    assert_eq!(slots("leaf").len(), 2);
+    assert!(slots("leaf").contains(&outer) && slots("leaf").contains(&local));
     assert!(unused_binding_spans(&declarations.source, &declarations.items).is_empty());
 }
 

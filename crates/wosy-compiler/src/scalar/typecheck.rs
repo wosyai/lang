@@ -7952,6 +7952,27 @@ pub(super) struct LocalCallableLexicalInventory {
     pub(super) captures: BTreeMap<ReferenceBindingId, BTreeSet<ReferenceBindingId>>,
 }
 
+/// Source-level cell topology, not an ABI layout. Slot identity is scoped to
+/// its declaring activation. This says nothing about allocation or lifetimes.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct LocalCallableCaptureCells {
+    pub(super) origins: Vec<ReferenceBindingId>,
+    pub(super) callable_slots: BTreeMap<ReferenceBindingId, Vec<usize>>,
+}
+
+impl LocalCallableLexicalInventory {
+    pub(super) fn capture_cells(&self) -> LocalCallableCaptureCells {
+        let origins: Vec<_> = self.captures.values().flatten().cloned()
+            .collect::<BTreeSet<_>>().into_iter().collect();
+        let callable_slots = self.captures.iter().map(|(callable, captures)| {
+            let slots = captures.iter().map(|origin| origins.binary_search(origin)
+                .expect("capture has a canonical source cell")).collect();
+            (callable.clone(), slots)
+        }).collect();
+        LocalCallableCaptureCells { origins, callable_slots }
+    }
+}
+
 struct StaticUseAnalyzer<'tree> {
     source: &'tree SourceIdentity,
     visible: BTreeMap<&'tree str, StaticBinding>,
