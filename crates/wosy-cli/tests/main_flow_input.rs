@@ -1650,6 +1650,15 @@ fn fixture_provider_resumes_only_authenticated_partial_support_after_reopening()
         let (warm_original, _) = execute(gate(&store, 71, 42), executable_edit.clone(), "dev").await;
         assert_eq!(warm_original.origin(), MainFlowCheckOrigin::Resumed);
         assert_eq!(warm_original.root(), executable_edit.root);
+
+        assert_eq!(store.withdraw_inactive_source_markers(&executable_edit, &[old.root]).await.unwrap(),
+            Some(vec![old.root]));
+        let exact = gate(&store, 73, 42);
+        assert!(matches!(exact.prepare_input(old, "dev".into(), None, deadline().into()).await.unwrap(),
+            MainFlowInputPreparation::Refused(MainFlowInputRefusal::SourceUnavailable)));
+        let (new_revision, _) = execute(exact, executable_edit, "dev").await;
+        assert_eq!(new_revision.origin(), MainFlowCheckOrigin::Derived);
+
     });
 }
 
