@@ -63,10 +63,14 @@ pub trait EmbeddedMainFlowChecker: Send + Sync + 'static {
     /// Ordinals are current-input handles, never persistent identities.
     fn partial_module_proofs(&self, _input: &MainFlowSourceInput) -> Vec<(usize, NodeId)> { Vec::new() }
 
+    /// Return indices actually validated and applied by this evaluation.
+    /// Merely offering checkpoint bytes is not evidence of reuse.
     fn evaluate_with_module_partials(
         &self, input: &MainFlowSourceInput, previous: Option<&Self::Report>,
         _modules: &[Option<Vec<u8>>],
-    ) -> Result<MainFlowEvaluation<Self::Report>> { self.evaluate(input, previous) }
+    ) -> Result<(MainFlowEvaluation<Self::Report>, Vec<usize>)> {
+        Ok((self.evaluate(input, previous)?, Vec::new()))
+    }
 
     /// The indices address this call's partial_module_proofs roster, not the
     /// input's module array. The whole batch commits or none of it does.
@@ -552,10 +556,18 @@ impl<C: EmbeddedMainFlowChecker> MainFlowCheckCoordinator<C> {
                     Some(state) => (state.inherited, Some(state.bytes)),
                     None => (false, None),
                 }).unzip();
-            let origin = if previous.is_some() || retained.iter().any(Option::is_some) {
+            let (evaluated, consumed) =
+                owner.checker.evaluate_with_module_partials(&selected, previous.as_deref(), &retained)?;
+            let mut consumed_modules = vec![false; retained.len()];
+            for index in consumed {
+                let Some(used) = consumed_modules.get_mut(index).filter(|used| !**used
+                    && retained.get(index).is_some_and(Option::is_some))
+                    else { return Err("provider confirmed an invalid, missing or duplicate module partial".into()); };
+                *used = true;
+            }
+            let origin = if previous.is_some() || consumed_modules.contains(&true) {
                 MainFlowCheckOrigin::Resumed
             } else { MainFlowCheckOrigin::Derived };
-            let evaluated = owner.checker.evaluate_with_module_partials(&selected, previous.as_deref(), &retained)?;
             let continuation = match &evaluated {
                 MainFlowEvaluation::Partial(_) | MainFlowEvaluation::Complete(_) if owner.accepts_epoch(key.epoch) => {
                     let mut artifacts = Vec::new();
@@ -585,8 +597,8 @@ impl<C: EmbeddedMainFlowChecker> MainFlowCheckCoordinator<C> {
                     // A compatible checkpoint already used by this selected
                     // root should survive retirement of its original author.
                     // Never overwrite a more recent result in the new owner.
-                    for ((support, inherited), bytes) in modules.into_iter().zip(inherited_modules).zip(retained) {
-                        if let (Some(support), true, Some(bytes)) = (support, inherited, bytes) {
+                    for (((support, inherited), bytes), consumed) in modules.into_iter().zip(inherited_modules).zip(retained).zip(consumed_modules) {
+                        if let (Some(support), true, Some(bytes), true) = (support, inherited, bytes, consumed) {
                             artifacts.push((support, bytes, true));
                         }
                     }

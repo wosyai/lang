@@ -1644,7 +1644,7 @@ fn fixture_provider_resumes_only_authenticated_partial_support_after_reopening()
 #[cfg(target_os = "linux")]
 #[test]
 fn fixture_module_continuation_batch_keeps_only_unaffected_dependency_closure() {
-    struct ModuleFixture { invalid_batch: bool }
+    struct ModuleFixture { invalid_batch: bool, ignore_partials: bool }
     impl EmbeddedMainFlowChecker for ModuleFixture {
         type Report = Vec<Option<Vec<u8>>>;
         fn semantic_epoch(&self) -> MainFlowSemanticEpoch { epoch(82) }
@@ -1658,11 +1658,15 @@ fn fixture_module_continuation_batch_keeps_only_unaffected_dependency_closure() 
             }).collect()
         }
         fn evaluate_with_module_partials(&self, _: &MainFlowSourceInput, _: Option<&Self::Report>,
-            found: &[Option<Vec<u8>>]) -> Result<MainFlowEvaluation<Self::Report>, CheckError> {
-            Ok(MainFlowEvaluation::Partial(found.to_vec()))
+            found: &[Option<Vec<u8>>]) -> Result<(MainFlowEvaluation<Self::Report>, Vec<usize>), CheckError> {
+            let used = if self.ignore_partials { Vec::new() } else {
+                found.iter().enumerate().filter_map(|(i, value)| value.is_some().then_some(i)).collect()
+            };
+            Ok((MainFlowEvaluation::Partial(found.to_vec()), used))
         }
         fn encode_module_partials(&self, report: &Self::Report) -> Result<Vec<(usize, Vec<u8>)>, CheckError> {
             assert_eq!(report.len(), 2);
+            if self.ignore_partials { return Ok(Vec::new()); }
             if self.invalid_batch {
                 return Ok(vec![(0, vec![71]), (0, vec![72])]);
             }
@@ -1677,7 +1681,7 @@ fn fixture_module_continuation_batch_keeps_only_unaffected_dependency_closure() 
 
     async fn execute(store: &Arc<SourceStore>, selection: wosy_protocol::BuildSourceSelection,
         profile: &str) -> (MainFlowCheckOrigin, Vec<Option<Vec<u8>>>) {
-        let owner = Arc::new(MainFlowCheckCoordinator::new(storage(store), ModuleFixture { invalid_batch: false }));
+        let owner = Arc::new(MainFlowCheckCoordinator::new(storage(store), ModuleFixture { invalid_batch: false, ignore_partials: false }));
         let MainFlowInputPreparation::Ready(input) =
             owner.prepare_input(selection, profile.into(), None, deadline().into()).await.unwrap()
             else { panic!("fixture graph should be selected"); };
@@ -1695,11 +1699,21 @@ fn fixture_module_continuation_batch_keeps_only_unaffected_dependency_closure() 
             let client = client(&source);
             let store = Arc::new(SourceStore::open(&source.join("module-partial-store"), 8 << 20).unwrap());
             let second = client.acknowledged_build_source("app").unwrap().unwrap();
+            let ignored = Arc::new(MainFlowCheckCoordinator::new(storage(&store),
+                ModuleFixture { invalid_batch: false, ignore_partials: true }));
+            let MainFlowInputPreparation::Ready(input) =
+                ignored.prepare_input(second.clone(), "dev".into(), None, deadline().into()).await.unwrap()
+                else { panic!("fixture must admit the selected source"); };
+            let wosy_daemon::MainFlowCheck::Evaluated(report) = ignored.check(input, deadline().into()).await.unwrap()
+                else { panic!("fixture must evaluate"); };
+            assert_eq!(report.report(), &vec![None, Some(vec![42])], "the provider was offered compatible bytes");
+            assert_eq!(report.origin(), MainFlowCheckOrigin::Derived, "offered bytes alone are not reuse");
+            drop(ignored);
             assert_eq!(execute(&store, second.clone(), "dev").await,
                 (MainFlowCheckOrigin::Resumed, vec![None, Some(vec![42])]),
                 "transitive leaf edit invalidates only left, although left source is unchanged");
             let reject = Arc::new(MainFlowCheckCoordinator::new(storage(&store),
-                ModuleFixture { invalid_batch: true }));
+                ModuleFixture { invalid_batch: true, ignore_partials: false }));
             let MainFlowInputPreparation::Ready(wasm) =
                 reject.prepare_input(second, "wasm".into(), None, deadline().into()).await.unwrap()
                 else { panic!("WASI fixture must admit the selected source"); };
@@ -1841,8 +1855,9 @@ fn partial_batch_is_not_visible_while_collecting_or_after_epoch_abort() {
             panic!("fixture must observe the combined batch")
         }
         fn evaluate_with_module_partials(&self, _: &MainFlowSourceInput, prior: Option<&Report>,
-            entries: &[Option<Vec<u8>>]) -> Result<MainFlowEvaluation<Report>, CheckError> {
-            Ok(MainFlowEvaluation::Partial((prior.is_some(), entries.to_vec())))
+            entries: &[Option<Vec<u8>>]) -> Result<(MainFlowEvaluation<Report>, Vec<usize>), CheckError> {
+            let used = entries.iter().enumerate().filter_map(|(i, value)| value.is_some().then_some(i)).collect();
+            Ok((MainFlowEvaluation::Partial((prior.is_some(), entries.to_vec())), used))
         }
     }
 
