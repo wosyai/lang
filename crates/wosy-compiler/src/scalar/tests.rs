@@ -50,6 +50,33 @@ fn local_fn_declaration_retains_capture_occurrence_and_callable_result_structure
 }
 
 #[test]
+fn lexical_local_callables_predeclare_self_and_capture_exact_binding_cells() {
+    let text = "%%start
+i32(i32)(i32) make = fn(outer) {
+    i32(i32) relay = fn(local) {
+        i32(i32) leaf = fn(outer) { if (outer == 0) { local } else { leaf(0) } };
+        leaf(outer)
+    };
+    relay
+};
+%%end";
+    let parsed = parse_source(source(), text.to_owned(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+    let [ScalarItem::Function(make)] = declarations.items.as_slice() else { panic!("outer declaration"); };
+    let inventory = super::typecheck::local_callable_lexical_inventory(&declarations.source, make);
+    let span = |token| { let start = text.find(token).unwrap() as u32; ByteSpan::new(start, start + token.len() as u32) };
+    let captures = |declaration| inventory.captures.iter().find(|(binding, _)|
+        binding.declaration_span == declaration).expect("local lexical declaration").1;
+    let relay = captures(span("relay"));
+    let leaf = captures(span("leaf"));
+    assert_eq!(relay.iter().map(|binding| binding.declaration_span).collect::<Vec<_>>(), [span("outer")]);
+    assert_eq!(leaf.iter().map(|binding| binding.declaration_span).collect::<Vec<_>>(), [span("local")]);
+    assert!(relay.iter().chain(leaf).all(|binding| binding.source == declarations.source));
+    assert!(unused_binding_spans(&declarations.source, &declarations.items).is_empty());
+}
+
+#[test]
 fn source_aggregate_copy_policies_in_both_validators() {
     for (text, expected, invalid_modifier) in [
             (
@@ -9056,7 +9083,7 @@ fn static_uses_share_a_source_span_without_reordering_unused_declarations() {
         function.parameter_spans[3],
         function.parameter_spans[4],
     ];
-    assert_eq!(unused_binding_spans(&items), expected);
+    assert_eq!(unused_binding_spans(&source(), &items), expected);
 }
 
 #[test]
@@ -9078,7 +9105,7 @@ unit(i32, i32, bool) f = fn(value, earlier, branch) {
 };
 %%end";
     let result = validate_text(text);
-    let spans = unused_binding_spans(&result.program.items);
+    let spans = unused_binding_spans(&result.program.source, &result.program.items);
     let expected_starts = ["i32 value = value;", "i32 scope_only = 2;", "i32 earlier = earlier;"]
         .map(|declaration| text.find(declaration).unwrap() as u32);
     assert_eq!(

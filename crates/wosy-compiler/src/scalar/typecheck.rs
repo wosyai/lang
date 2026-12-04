@@ -7930,7 +7930,7 @@ pub(super) fn validate(
             }
         }
     }
-    for span in unused_binding_spans(items) {
+    for span in unused_binding_spans(program.source, items) {
         diagnostics.push(diagnostic(
             program,
             "B0009",
@@ -7941,48 +7941,108 @@ pub(super) fn validate(
     diagnostics
 }
 
+#[derive(Clone)]
+struct StaticBinding {
+    identity: ReferenceBindingId,
+    diagnostic_span: ByteSpan,
+}
+
+#[derive(Default)]
+pub(super) struct LocalCallableLexicalInventory {
+    pub(super) captures: BTreeMap<ReferenceBindingId, BTreeSet<ReferenceBindingId>>,
+}
+
 struct StaticUseAnalyzer<'tree> {
-    visible: BTreeMap<&'tree str, ByteSpan>,
-    scope_changes: Vec<(&'tree str, Option<ByteSpan>)>,
+    source: &'tree SourceIdentity,
+    visible: BTreeMap<&'tree str, StaticBinding>,
+    scope_changes: Vec<(&'tree str, Option<StaticBinding>)>,
     declarations: Vec<ByteSpan>,
     used_spans: HashSet<ByteSpan>,
+    block_span: ByteSpan,
+    // The root frame does not denote a local callable declaration.
+    frames: Vec<(ByteSpan, Option<ReferenceBindingId>)>,
+    inventory: LocalCallableLexicalInventory,
 }
 
 impl<'tree> StaticUseAnalyzer<'tree> {
-    fn new(function: &'tree ScalarFunction) -> Self {
+    fn new(source: &'tree SourceIdentity, function: &'tree ScalarFunction) -> Self {
         let mut analyzer = Self {
+            source,
             visible: BTreeMap::new(),
             scope_changes: Vec::new(),
             declarations: Vec::new(),
             used_spans: HashSet::new(),
+            block_span: function.body.span,
+            frames: vec![(function.span, None)],
+            inventory: LocalCallableLexicalInventory::default(),
         };
-        for (index, name) in function.parameters.iter().enumerate() {
-            if let Some(span) = function.parameter_spans.get(index) {
-                analyzer.visible.insert(name.as_str(), *span);
-                analyzer.declarations.push(*span);
-            }
+        for (name, &span) in function.parameters.iter().zip(&function.parameter_spans) {
+            analyzer.declare(name, span, span, false);
         }
         analyzer
     }
 
-    fn block(&mut self, block: &'tree ScalarBlock) {
-        let checkpoint = self.scope_changes.len();
-        for item in &block.items {
-            self.item(item, true);
+    fn declare(&mut self, name: &'tree str, span: ByteSpan, diagnostic_span: ByteSpan, nested: bool)
+        -> ReferenceBindingId
+    {
+        let identity = ReferenceBindingId {
+            source: self.source.clone(),
+            function_span: self.frames.last().expect("active function").0,
+            block_span: self.block_span,
+            declaration_span: span,
+            kind: ReferenceBindingKind::Declared,
+        };
+        let previous = self.visible.insert(name, StaticBinding { identity: identity.clone(), diagnostic_span });
+        if nested {
+            self.scope_changes.push((name, previous));
         }
+        self.declarations.push(diagnostic_span);
+        identity
+    }
+
+    fn pop_scope(&mut self, checkpoint: usize) {
         while self.scope_changes.len() > checkpoint {
-            let (name, previous) = self.scope_changes.pop().unwrap();
-            if let Some(span) = previous {
-                self.visible.insert(name, span);
+            let (name, previous) = self.scope_changes.pop().expect("scope entries after checkpoint");
+            if let Some(binding) = previous {
+                self.visible.insert(name, binding);
             } else {
                 self.visible.remove(name);
             }
         }
     }
 
+    fn block(&mut self, block: &'tree ScalarBlock) {
+        let checkpoint = self.scope_changes.len();
+        let prior_block = std::mem::replace(&mut self.block_span, block.span);
+        for item in &block.items {
+            self.item(item, true);
+        }
+        self.pop_scope(checkpoint);
+        self.block_span = prior_block;
+    }
+
     fn item(&mut self, item: &'tree ScalarBlockItem, nested: bool) {
         match item {
             ScalarBlockItem::LocalBinding(binding) => {
+                if let ScalarExpression::AnonymousCallable { parameters, body, span } = &binding.value {
+                    if matches!(binding.declared_type, ScalarType::Callable { .. })
+                        && binding.receivers.len() == 1 && !binding.is_allocation
+                    {
+                        let identity = self.declare(&binding.name, binding.name_span, binding.span, nested);
+                        self.inventory.captures.entry(identity.clone()).or_default();
+                        self.frames.push((*span, Some(identity)));
+                        let checkpoint = self.scope_changes.len();
+                        let prior_block = std::mem::replace(&mut self.block_span, body.span);
+                        for (parameter, span) in parameters {
+                            self.declare(parameter, *span, *span, true);
+                        }
+                        self.block(body);
+                        self.pop_scope(checkpoint);
+                        self.block_span = prior_block;
+                        self.frames.pop();
+                        return;
+                    }
+                }
                 if binding.is_allocation {
                     for receiver in &binding.receivers {
                         if let Some(length) = &receiver.allocation_length {
@@ -7992,12 +8052,7 @@ impl<'tree> StaticUseAnalyzer<'tree> {
                 } else {
                     self.expression(&binding.value);
                 }
-                let name = binding.name.as_str();
-                let previous = self.visible.insert(name, binding.span);
-                if nested {
-                    self.scope_changes.push((name, previous));
-                }
-                self.declarations.push(binding.span);
+                self.declare(&binding.name, binding.name_span, binding.span, nested);
             }
             ScalarBlockItem::Expression(expression) => self.expression(expression),
             ScalarBlockItem::Assignment(assignment) => {
@@ -8005,7 +8060,9 @@ impl<'tree> StaticUseAnalyzer<'tree> {
                     self.expression(value);
                 }
                 for (position, target) in assignment.targets.iter().enumerate() {
-                    if position == 0 || !matches!(&target.place, ScalarPlace::Name { .. }) {
+                    if position == 0 || !matches!(&target.place, ScalarPlace::Name { .. })
+                        || self.frames.len() > 1
+                    {
                         self.place(&target.place);
                     }
                 }
@@ -8102,8 +8159,16 @@ impl<'tree> StaticUseAnalyzer<'tree> {
     }
 
     fn use_name(&mut self, name: &str) {
-        if let Some(span) = self.visible.get(name) {
-            self.used_spans.insert(*span);
+        let Some(binding) = self.visible.get(name) else { return };
+        self.used_spans.insert(binding.diagnostic_span);
+        for (frame, callable) in self.frames.iter().rev() {
+            if *frame == binding.identity.function_span || callable.as_ref() == Some(&binding.identity) {
+                break;
+            }
+            if let Some(callable) = callable {
+                self.inventory.captures.get_mut(callable).expect("registered lexical callable")
+                    .insert(binding.identity.clone());
+            }
         }
     }
 
@@ -8115,24 +8180,26 @@ impl<'tree> StaticUseAnalyzer<'tree> {
     }
 }
 
-pub(super) fn unused_binding_spans(items: &[ScalarItem]) -> Vec<ByteSpan> {
-    items
-        .iter()
-        .filter_map(|item| match item {
-            ScalarItem::Function(function) => {
-                let mut analyzer = StaticUseAnalyzer::new(function);
-                for item in &function.body.items {
-                    analyzer.item(item, false);
-                }
-                Some(analyzer.unused())
-            }
-            ScalarItem::Namespace(_)
-            | ScalarItem::Extern(_)
-            | ScalarItem::Binding(_)
-            | ScalarItem::Executable(_) => None,
-        })
-        .flatten()
-        .collect()
+fn lexical_function_analysis<'a>(source: &'a SourceIdentity, function: &'a ScalarFunction) -> StaticUseAnalyzer<'a> {
+    let mut analyzer = StaticUseAnalyzer::new(source, function);
+    for item in &function.body.items {
+        analyzer.item(item, false);
+    }
+    analyzer
+}
+
+pub(super) fn local_callable_lexical_inventory(
+    source: &SourceIdentity, function: &ScalarFunction,
+) -> LocalCallableLexicalInventory {
+    lexical_function_analysis(source, function).inventory
+}
+
+pub(super) fn unused_binding_spans(source: &SourceIdentity, items: &[ScalarItem]) -> Vec<ByteSpan> {
+    items.iter().filter_map(|item| match item {
+        ScalarItem::Function(function) => Some(lexical_function_analysis(source, function).unused()),
+        ScalarItem::Namespace(_) | ScalarItem::Extern(_) | ScalarItem::Binding(_)
+        | ScalarItem::Executable(_) => None,
+    }).flatten().collect()
 }
 
 fn validate_type(

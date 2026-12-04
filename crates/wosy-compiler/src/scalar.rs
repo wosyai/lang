@@ -3651,7 +3651,7 @@ fn typecheck_scalar_project_with_occurrences_for(
                 }
             }
         }
-        for span in unused_binding_spans(items) {
+        for span in unused_binding_spans(module.source, items) {
             diagnostics.push(module_diagnostic(
                 module,
                 "B0009",
