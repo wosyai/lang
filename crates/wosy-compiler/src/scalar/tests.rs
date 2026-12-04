@@ -101,23 +101,34 @@ struct copy Row { i32 value; }
 i32()(i32) make = fn(input) {
     i32() relay = fn {
         Row row = { .value = input; };
-        i32() leaf = fn { row.value };
+        i32() leaf = fn {
+            *i32 borrowed = &row.value;
+            *borrowed
+        };
         leaf()
     };
     relay
 };
 %%end";
-    fn assert_row_cell(source: &SourceIdentity, items: &[ScalarItem], row: &ScalarStructId) {
+    fn assert_row_cell(source: &SourceIdentity, items: &[ScalarItem], row: &ScalarStruct) {
         let [ScalarItem::Function(make)] = items else { panic!("outer function"); };
         let cells = super::typecheck::local_callable_lexical_inventory(source, make).capture_cells();
         let row_slot = cells.declared_types.iter().position(|ty|
-            ty.as_ref() == Some(&ScalarType::Struct(row.clone()))).expect("canonical Row cell");
+            ty.as_ref() == Some(&ScalarType::Struct(row.id.clone()))).expect("canonical Row cell");
         let users: Vec<_> = cells.callable_slots.values().filter(|slots| slots.contains(&row_slot)).collect();
         assert_eq!(users.len(), 1);
         assert_eq!(users[0].as_slice(), &[row_slot]);
+        let ScalarBlockItem::LocalBinding(relay) = &make.body.items[0] else { panic!("relay"); };
+        let ScalarExpression::AnonymousCallable { body, .. } = &relay.value else { panic!("relay body"); };
+        let ScalarBlockItem::LocalBinding(leaf) = &body.items[1] else { panic!("leaf"); };
+        let ScalarExpression::AnonymousCallable { body, .. } = &leaf.value else { panic!("leaf body"); };
+        let ScalarBlockItem::LocalBinding(borrowed) = &body.items[0] else { panic!("borrowed field"); };
+        assert!(matches!(&borrowed.value, ScalarExpression::CheckedAddress { place, .. }
+            if matches!(place.as_ref(), ScalarPlace::Field { field: ScalarFieldReference::Resolved(id), .. }
+                if id == &row.fields[0].id)));
     }
     let standalone = validate_text(text);
-    assert_row_cell(&standalone.program.source, &standalone.program.items, &standalone.program.structs[0].id);
+    assert_row_cell(&standalone.program.source, &standalone.program.items, &standalone.program.structs[0]);
     assert!(standalone.diagnostics.iter().any(|diagnostic|
         diagnostic.message.contains("inline callable lacks its prepared fixed array owner")));
 
@@ -126,8 +137,12 @@ i32()(i32) make = fn(input) {
     let mut module = ScalarModule::new(declarations.source, declarations.items, Vec::new());
     module.structs = declarations.structs;
     module.enums = declarations.enums;
-    super::declarations::resolve_project_types(std::slice::from_mut(&mut module));
-    assert_row_cell(&module.source, &module.items, &module.structs[0].id);
+    let order = vec![module.source.clone()];
+    let project = validate_scalar_project(ScalarProject::new(vec![module], order));
+    let [module] = project.project.modules.as_slice() else { panic!("one module"); };
+    assert_row_cell(&module.source, &module.items, &module.structs[0]);
+    assert!(project.diagnostics.iter().any(|diagnostic|
+        diagnostic.message.contains("inline callable lacks its prepared fixed array owner")));
 }
 
 #[test]
