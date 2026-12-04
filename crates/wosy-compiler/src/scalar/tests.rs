@@ -124,7 +124,7 @@ i32()(i32) make = fn(input) {
         let ScalarExpression::AnonymousCallable { body, .. } = &leaf.value else { panic!("leaf body"); };
         let ScalarBlockItem::LocalBinding(borrowed) = &body.items[0] else { panic!("borrowed field"); };
         assert!(matches!(&borrowed.value, ScalarExpression::CheckedAddress { place, .. }
-            if matches!(place.as_ref(), ScalarPlace::Field { field: ScalarFieldReference::Resolved(id), .. }
+            if matches!(place, ScalarPlace::Field { field: ScalarFieldReference::Resolved(id), .. }
                 if id == &row.fields[0].id)));
     }
     let standalone = validate_text(text);
