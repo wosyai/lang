@@ -890,6 +890,74 @@ mod native_check_boundary {
     }
 
     #[test]
+    fn native_exact_codec_restores_owned_state_only_after_root_and_location_validation() {
+        struct CodecFixture { codec: u8, stale_location: bool }
+        impl NativeMainFlowChecker for CodecFixture {
+            type Evidence = u8;
+            fn version(&self) -> NativeMainFlowVersion {
+                NativeMainFlowVersion { image: [31; 32], semantics: [32; 32], evidence_schema: [33; 32] }
+            }
+            fn exact_checkpoint_codec(&self) -> Option<[u8; 32]> { Some([self.codec; 32]) }
+            fn encode_exact_checkpoint(&self, report: &NativeCheckReport<u8>) -> Result<Option<Vec<u8>>, CheckError> {
+                let [NativeCheckEntry::Evidence { owned: 71, .. }] = report.ordered()
+                    else { panic!("wrong producer-owned state"); };
+                Ok(Some(vec![71]))
+            }
+            fn decode_exact_checkpoint(&self, source: &NativeMainFlowSource, bytes: &[u8])
+                -> Result<Option<NativeCheckReport<u8>>, CheckError> {
+                assert_eq!(bytes, [71]);
+                let mut origin = source.canonical().source.clone();
+                if self.stale_location { origin.revision.push_str("-old"); }
+                Ok(Some(NativeCheckReport::from_ordered(vec![NativeCheckEntry::Evidence {
+                    origin: SourceSpan::new(origin, ByteSpan::new(0, 1)), owned: 71,
+                }])))
+            }
+            fn check(&self, source: &NativeMainFlowSource, previous: Option<&NativeCheckReport<u8>>)
+                -> Result<NativeCheckProgress<u8>, CheckError> {
+                assert!(!self.stale_location, "a stale restored span must never reach the checker");
+                if let Some(previous) = previous {
+                    assert!(matches!(previous.ordered(), [NativeCheckEntry::Evidence { owned: 71, .. }]));
+                    return Ok(NativeCheckProgress::Complete(NativeCheckReport::from_ordered(Vec::new())));
+                }
+                Ok(NativeCheckProgress::Partial(NativeCheckReport::from_ordered(vec![NativeCheckEntry::Evidence {
+                    origin: SourceSpan::new(source.canonical().source.clone(), ByteSpan::new(0, 1)), owned: 71,
+                }])))
+            }
+        }
+
+        let workspace = project();
+        let path = workspace.0.join("native-exact-codec");
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            async fn run(store: &Arc<SourceStore>, selected: wosy_protocol::BuildSourceSelection,
+                codec: u8, stale_location: bool) -> Result<(MainFlowCheckOrigin, MainFlowCheckCompletion), CheckError> {
+                let owner = storage(store).attach_native_main_flow(CodecFixture { codec, stale_location });
+                let MainFlowInputPreparation::Ready(input) = owner.prepare_input(
+                    selected, "dev".into(), None, deadline().into()).await?
+                    else { panic!("native fixture source refused"); };
+                let wosy_daemon::MainFlowCheck::Evaluated(result) = owner.check(input, deadline().into()).await?
+                    else { panic!("native fixture evaluation unavailable"); };
+                Ok((result.origin(), result.completion()))
+            }
+            let mut client = client(&workspace.0);
+            let store = Arc::new(SourceStore::open(&path, 8 << 20).unwrap());
+            select(&mut client, &store).await;
+            let selected = client.acknowledged_build_source("app").unwrap().unwrap();
+            assert_eq!(run(&store, selected.clone(), 41, false).await.unwrap(),
+                (MainFlowCheckOrigin::Derived, MainFlowCheckCompletion::Partial));
+            Arc::into_inner(store).unwrap().close().await.unwrap();
+
+            let store = Arc::new(SourceStore::open(&path, 8 << 20).unwrap());
+            assert!(matches!(run(&store, selected.clone(), 41, true).await,
+                Err(error) if error.to_string().contains("outside its exact authored source")));
+            assert_eq!(run(&store, selected.clone(), 41, false).await.unwrap(),
+                (MainFlowCheckOrigin::Resumed, MainFlowCheckCompletion::Complete));
+            assert_eq!(run(&store, selected, 42, false).await.unwrap(),
+                (MainFlowCheckOrigin::Derived, MainFlowCheckCompletion::Partial));
+            Arc::into_inner(store).unwrap().close().await.unwrap();
+        });
+    }
+
+    #[test]
     fn internal_native_boundary_preserves_ordered_reports_without_executing_intents() {
         let scratch = project();
         let root = &scratch.0;
