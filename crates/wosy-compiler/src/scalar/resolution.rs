@@ -382,6 +382,29 @@ pub(super) fn resolve_program_places(
     }
 }
 
+// The provisional place resolver uses the same lexical signatures as
+// ordinary named functions. This scope is not a capture/lifetime proof.
+fn named_local_place_scope(
+    binding: &ScalarBinding,
+    outer: &BTreeMap<String, ScalarType>,
+) -> Option<BTreeMap<String, ScalarType>> {
+    if !is_named_local_callable(binding) {
+        return None;
+    }
+    let ScalarExpression::AnonymousCallable { parameters: names, .. } = &binding.value else {
+        return None;
+    };
+    let ScalarType::Callable { parameters, .. } = &binding.declared_type else {
+        return None;
+    };
+    let mut scope = outer.clone();
+    scope.insert(binding.name.clone(), binding.declared_type.clone());
+    for ((name, _), ty) in names.iter().zip(parameters) {
+        scope.insert(name.clone(), ty.clone());
+    }
+    Some(scope)
+}
+
 fn resolve_item_places(
     item: &mut ScalarBlockItem,
     scope: &mut BTreeMap<String, ScalarType>,
@@ -393,15 +416,15 @@ fn resolve_item_places(
 ) {
     match item {
         ScalarBlockItem::LocalBinding(binding) => {
-            resolve_expression_places(
-                &mut binding.value,
-                scope,
-                program,
-                names,
-                unsafe_context,
-                overloads,
-                owners,
-            );
+            if let Some(mut child_scope) = named_local_place_scope(binding, scope) {
+                if let ScalarExpression::AnonymousCallable { body, .. } = &mut binding.value {
+                    resolve_block_places(body, &mut child_scope, program, names, false, overloads, owners);
+                }
+            } else {
+                resolve_expression_places(
+                    &mut binding.value, scope, program, names, unsafe_context, overloads, owners,
+                );
+            }
             for initializer in binding.secondary_initializers_mut() {
                 resolve_expression_places(
                     initializer,
@@ -1227,18 +1250,19 @@ fn resolve_item_module_places(
 ) {
     match item {
         ScalarBlockItem::LocalBinding(binding) => {
-            resolve_expression_module_places(
-                &mut binding.value,
-                scope,
-                module,
-                modules,
-                names,
-                unsafe_context,
-                declarations,
-                current_module,
-                overloads,
-                owners,
-            );
+            if let Some(mut child_scope) = named_local_place_scope(binding, scope) {
+                if let ScalarExpression::AnonymousCallable { body, .. } = &mut binding.value {
+                    resolve_block_module_places(
+                        body, &mut child_scope, module, modules, names, false,
+                        declarations, current_module, overloads, owners,
+                    );
+                }
+            } else {
+                resolve_expression_module_places(
+                    &mut binding.value, scope, module, modules, names, unsafe_context,
+                    declarations, current_module, overloads, owners,
+                );
+            }
             for initializer in binding.secondary_initializers_mut() {
                 resolve_expression_module_places(
                     initializer,
