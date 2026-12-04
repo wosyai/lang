@@ -99,6 +99,7 @@ pub enum SyntaxKind {
     CallableLiteral,
     GeneratedArray,
     IndexedCallableInvocation,
+    CallableParameterSuffix,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -197,6 +198,7 @@ impl Language for WosyLanguage {
             86 => SyntaxKind::CallableLiteral,
             87 => SyntaxKind::GeneratedArray,
             88 => SyntaxKind::IndexedCallableInvocation,
+            89 => SyntaxKind::CallableParameterSuffix,
             _ => panic!("invalid syntax kind: {}", raw.0),
         }
     }
@@ -941,10 +943,13 @@ fn kind(rule: Rule) -> SyntaxKind {
         Rule::enum_variant => SyntaxKind::EnumVariant,
         Rule::struct_field => SyntaxKind::StructField,
         Rule::callable_output => SyntaxKind::CallableOutput,
-        Rule::receiver_list | Rule::fallible_receiver_list => SyntaxKind::ReceiverList,
+        Rule::receiver_list | Rule::fallible_receiver_list | Rule::local_callable_receiver_list => SyntaxKind::ReceiverList,
         Rule::fallible_assignment_operator => SyntaxKind::FallibleAssignmentOperator,
-        Rule::receiver => SyntaxKind::Receiver,
-        Rule::output_list | Rule::single_output_list | Rule::generated_callable_output_list => SyntaxKind::OutputList,
+        Rule::receiver | Rule::local_callable_receiver => SyntaxKind::Receiver,
+        Rule::local_callable_expression => SyntaxKind::Expression,
+        Rule::callable_parameter_suffix => SyntaxKind::CallableParameterSuffix,
+        Rule::output_list | Rule::single_output_list | Rule::generated_callable_output_list
+        | Rule::local_callable_output_list => SyntaxKind::OutputList,
         Rule::assignment_targets => SyntaxKind::AssignmentTargets,
         Rule::struct_literal => SyntaxKind::StructLiteral,
         Rule::struct_literal_field => SyntaxKind::StructLiteralField,
@@ -1042,6 +1047,25 @@ mod tests {
         assert_eq!(result.reconstruct(), BASE);
         assert_eq!(result.range(), ByteSpan::new(0, BASE.len() as u32));
     }
+    #[test]
+    fn local_fn_is_a_typed_binding_and_callable_results_keep_parameter_groups() {
+        let text = "%%start\ni32(i32)(i32) make_adder = fn(amount) {\n    i32(i32) add = fn(value) { value + amount };\n    add\n};\n%%end";
+        let result = parse(identity(), text.into(), &[]);
+        assert!(result.is_valid(), "{:?}", result.errors);
+        assert_eq!(result.reconstruct(), text);
+        let suffix = result.root.descendants()
+            .find(|node| node.kind() == SyntaxKind::CallableParameterSuffix).expect("outer signature");
+        assert_eq!(suffix.text().to_string().trim(), "(i32)");
+        let binding = result.root.descendants()
+            .find(|node| node.kind() == SyntaxKind::LocalBinding).expect("inner declaration");
+        assert!(binding.children().any(|node| node.kind() == SyntaxKind::ReceiverList));
+        assert!(binding.descendants().any(|node| node.kind() == SyntaxKind::CallableLiteral));
+        for statement in ["add = fn(value) { value };", "i32 add = fn(value) { value };", "fn(value) { value };"] {
+            let text = format!("%%start\nunit() main = fn {{ {statement} }};\n%%end");
+            assert!(!parse(identity(), text, &[]).is_valid(), "{statement}");
+        }
+    }
+
     #[test]
     fn fallible_local_assignment_preserves_a_distinct_operator() {
         let text = "%%start\ni32() example = fn {\n\ti32 result =? 3;\n\tresult\n};\n%%end";

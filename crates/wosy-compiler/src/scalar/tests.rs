@@ -27,6 +27,29 @@ fn validate_text(text: &str) -> ScalarValidation {
 }
 
 #[test]
+fn local_fn_declaration_retains_capture_occurrence_and_callable_result_structure() {
+    let text = "%%start\ni32(i16)(u8) make_adder = fn(amount) {\n    i32(i16) add = fn(value) { value + amount };\n    add\n};\n%%end";
+    let parsed = parse_source(source(), text.to_owned(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+    assert!(declarations.diagnostics.is_empty(), "{:?}", declarations.diagnostics);
+    let [ScalarItem::Function(make_adder)] = declarations.items.as_slice() else { panic!("outer callable"); };
+    let ScalarType::Callable { outputs, parameters } = &make_adder.signature else { panic!("outer signature"); };
+    assert_eq!(parameters.as_slice(), [ScalarType::U8]);
+    let [ScalarOutput { ty: ScalarType::Callable { outputs, parameters }, .. }] = outputs.outputs.as_slice()
+        else { panic!("callable result"); };
+    assert_eq!(parameters.as_slice(), [ScalarType::I16]);
+    assert!(matches!(outputs.outputs.as_slice(), [ScalarOutput { ty: ScalarType::I32, .. }]));
+    let Some(ScalarBlockItem::LocalBinding(binding)) = make_adder.body.items.first() else { panic!("inner binding"); };
+    assert_eq!(binding.name, "add");
+    let [ScalarExpression::AnonymousCallable { parameters, body, .. }] = binding.outputs.as_slice()
+        else { panic!("authored local body"); };
+    assert_eq!(parameters[0].0, "value");
+    assert!(matches!(body.items.as_slice(), [ScalarBlockItem::Expression(ScalarExpression::Binary { right, .. })]
+        if matches!(right.as_ref(), ScalarExpression::Name { name, .. } if name == "amount")));
+}
+
+#[test]
 fn source_aggregate_copy_policies_in_both_validators() {
     for (text, expected, invalid_modifier) in [
             (

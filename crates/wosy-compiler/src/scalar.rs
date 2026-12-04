@@ -4522,18 +4522,26 @@ fn derive_type(node: &CstNode) -> ScalarType {
                     .collect(),
                 span: wosy_syntax::byte_span(&actual),
             };
-            let parameters = actual
-                .children()
-                .filter(|child| child.kind() != SyntaxKind::CallableOutput)
-                .filter(|child| child.kind() == SyntaxKind::Punctuation)
-                .filter(|child| child.text() != "(")
-                .filter(|child| child.text() != ")")
-                .map(|child| derive_callable_array_type(&child))
-                .collect();
-            ScalarType::Callable {
-                outputs,
-                parameters,
+            let parameter_types = |node: &CstNode| {
+                node.children()
+                    .filter(|child| child.kind() == SyntaxKind::Punctuation)
+                    .filter(|child| child.text() != "(" && child.text() != ")")
+                    .map(|child| derive_callable_array_type(&child))
+                    .collect()
+            };
+            let mut signature = ScalarType::Callable { outputs, parameters: parameter_types(&actual) };
+            let mut receiver = ByteSpan::new(wosy_syntax::byte_span(&actual).start,
+                actual.children().find(|child| child.kind() == SyntaxKind::CallableParameterSuffix)
+                    .map_or_else(|| wosy_syntax::byte_span(&actual).end, |child| wosy_syntax::byte_span(&child).start));
+            for suffix in actual.children().filter(|child| child.kind() == SyntaxKind::CallableParameterSuffix) {
+                let span = ByteSpan::new(receiver.start, wosy_syntax::byte_span(&suffix).end);
+                signature = ScalarType::Callable {
+                    outputs: ScalarOutputSequence { outputs: vec![ScalarOutput { ty: signature, span: receiver }], span: receiver },
+                    parameters: parameter_types(&suffix),
+                };
+                receiver = span;
             }
+            signature
         }
         _ => {
             let token = actual

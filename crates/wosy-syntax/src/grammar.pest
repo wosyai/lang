@@ -30,7 +30,8 @@ overload_arm = { generic_decl? ~ callable_type ~ "=>" ~ "fn" ~ parameters? ~ blo
 binding_decl = { allocation_binding | receiver_list ~ "=" ~ output_list ~ ";" }
 type_spec = { (callable_type | checked_pointer_type | raw_pointer_type | parenthesized_type | qualified_type | type_name) ~ (fixed_array_suffix | erased_array_suffix)* }
 array_type = { (checked_pointer_type | raw_pointer_type | parenthesized_type | qualified_type | type_name) ~ (fixed_array_suffix | erased_array_suffix)* }
-callable_type = { callable_output ~ "(" ~ (array_type ~ ("," ~ array_type)*)? ~ ")" }
+callable_type = { callable_output ~ "(" ~ (array_type ~ ("," ~ array_type)*)? ~ ")" ~ callable_parameter_suffix* }
+callable_parameter_suffix = { "(" ~ (array_type ~ ("," ~ array_type)*)? ~ ")" }
 callable_output = { array_type | "(" ~ array_type ~ ("," ~ array_type)* ~ ")" }
 checked_pointer_type = { "*" ~ checked_pointer_mutability? ~ (parenthesized_type | qualified_type | type_name) }
 checked_pointer_mutability = { "!" }
@@ -53,7 +54,13 @@ conditional_unterminated = { !";" ~ !"}" }
 block_item = { local_binding | unsafe_block_item ~ !";" | expression ~ ";" }
 unsafe_block_item = { unsafe_expr }
 final_output_list = { output_list }
-local_binding = { allocation_binding | fallible_receiver_list ~ fallible_assignment_operator ~ single_output_list ~ ";" | receiver_list ~ "=" ~ output_list ~ ";" }
+local_binding = { local_callable_initializer | allocation_binding | fallible_receiver_list ~ fallible_assignment_operator ~ single_output_list ~ ";" | receiver_list ~ "=" ~ output_list ~ ";" }
+// Local fn is a named, typed declaration, not a general expression.
+local_callable_initializer = _{ local_callable_receiver_list ~ "=" ~ local_callable_output_list ~ ";" }
+local_callable_receiver_list = { local_callable_receiver }
+local_callable_receiver = { callable_type ~ identifier }
+local_callable_output_list = { local_callable_expression }
+local_callable_expression = { callable_literal }
 fallible_receiver_list = { receiver }
 fallible_assignment_operator = @{ "=?" }
 single_output_list = { expression }
