@@ -1644,7 +1644,11 @@ fn fixture_provider_resumes_only_authenticated_partial_support_after_reopening()
 #[cfg(target_os = "linux")]
 #[test]
 fn fixture_module_continuation_batch_keeps_only_unaffected_dependency_closure() {
-    struct ModuleFixture { invalid_batch: bool, ignore_partials: bool }
+    struct ModuleFixture {
+        invalid_batch: bool,
+        ignore_partials: bool,
+        claimed_indices: Option<Vec<usize>>,
+    }
     impl EmbeddedMainFlowChecker for ModuleFixture {
         type Report = Vec<Option<Vec<u8>>>;
         fn semantic_epoch(&self) -> MainFlowSemanticEpoch { epoch(82) }
@@ -1659,7 +1663,8 @@ fn fixture_module_continuation_batch_keeps_only_unaffected_dependency_closure() 
         }
         fn evaluate_with_module_partials(&self, _: &MainFlowSourceInput, _: Option<&Self::Report>,
             found: &[Option<Vec<u8>>]) -> Result<(MainFlowEvaluation<Self::Report>, Vec<usize>), CheckError> {
-            let used = if self.ignore_partials { Vec::new() } else {
+            let used = if let Some(claimed) = &self.claimed_indices { claimed.clone() }
+            else if self.ignore_partials { Vec::new() } else {
                 found.iter().enumerate().filter_map(|(i, value)| value.is_some().then_some(i)).collect()
             };
             Ok((MainFlowEvaluation::Partial(found.to_vec()), used))
@@ -1681,7 +1686,7 @@ fn fixture_module_continuation_batch_keeps_only_unaffected_dependency_closure() 
 
     async fn execute(store: &Arc<SourceStore>, selection: wosy_protocol::BuildSourceSelection,
         profile: &str) -> (MainFlowCheckOrigin, Vec<Option<Vec<u8>>>) {
-        let owner = Arc::new(MainFlowCheckCoordinator::new(storage(store), ModuleFixture { invalid_batch: false, ignore_partials: false }));
+        let owner = Arc::new(MainFlowCheckCoordinator::new(storage(store), ModuleFixture { invalid_batch: false, ignore_partials: false, claimed_indices: None }));
         let MainFlowInputPreparation::Ready(input) =
             owner.prepare_input(selection, profile.into(), None, deadline().into()).await.unwrap()
             else { panic!("fixture graph should be selected"); };
@@ -1700,7 +1705,7 @@ fn fixture_module_continuation_batch_keeps_only_unaffected_dependency_closure() 
             let store = Arc::new(SourceStore::open(&source.join("module-partial-store"), 8 << 20).unwrap());
             let second = client.acknowledged_build_source("app").unwrap().unwrap();
             let ignored = Arc::new(MainFlowCheckCoordinator::new(storage(&store),
-                ModuleFixture { invalid_batch: false, ignore_partials: true }));
+                ModuleFixture { invalid_batch: false, ignore_partials: true, claimed_indices: None }));
             let MainFlowInputPreparation::Ready(input) =
                 ignored.prepare_input(second.clone(), "dev".into(), None, deadline().into()).await.unwrap()
                 else { panic!("fixture must admit the selected source"); };
@@ -1709,11 +1714,24 @@ fn fixture_module_continuation_batch_keeps_only_unaffected_dependency_closure() 
             assert_eq!(report.report(), &vec![None, Some(vec![42])], "the provider was offered compatible bytes");
             assert_eq!(report.origin(), MainFlowCheckOrigin::Derived, "offered bytes alone are not reuse");
             drop(ignored);
+            // A provider cannot claim the invalidated left module, a
+            // coordinate outside the roster, or the same live right
+            // module twice. Reject before adopting any inherited row.
+            for indices in [vec![0], vec![2], vec![1, 1]] {
+                let invalid = Arc::new(MainFlowCheckCoordinator::new(storage(&store), ModuleFixture {
+                    invalid_batch: false, ignore_partials: true, claimed_indices: Some(indices),
+                }));
+                let MainFlowInputPreparation::Ready(input) =
+                    invalid.prepare_input(second.clone(), "dev".into(), None, deadline().into()).await.unwrap()
+                    else { panic!("fixture must admit the selected source"); };
+                assert!(matches!(invalid.check(input, deadline().into()).await, Err(error)
+                    if error.to_string().contains("provider confirmed an invalid, missing or duplicate module partial")));
+            }
             assert_eq!(execute(&store, second.clone(), "dev").await,
                 (MainFlowCheckOrigin::Resumed, vec![None, Some(vec![42])]),
                 "transitive leaf edit invalidates only left, although left source is unchanged");
             let reject = Arc::new(MainFlowCheckCoordinator::new(storage(&store),
-                ModuleFixture { invalid_batch: true, ignore_partials: false }));
+                ModuleFixture { invalid_batch: true, ignore_partials: false, claimed_indices: None }));
             let MainFlowInputPreparation::Ready(wasm) =
                 reject.prepare_input(second, "wasm".into(), None, deadline().into()).await.unwrap()
                 else { panic!("WASI fixture must admit the selected source"); };

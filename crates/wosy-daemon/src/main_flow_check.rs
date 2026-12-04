@@ -48,6 +48,12 @@ pub trait EmbeddedMainFlowChecker: Send + Sync + 'static {
     /// Versioned proof context for an annotation-independent continuation.
     /// Opting in promises that the payload contains no stale authored
     /// positions and can be decoded relative to the newly selected input.
+    /// A producer whose checkpoint still contains authored coordinates or
+    /// suspended call frames must bind the exact selected input and revision
+    /// in this proof context, and revalidate the typed call edge, callable
+    /// identity and the active parent/child frames on decode. Only the
+    /// compiler owns these identities; the daemon cannot infer them from a
+    /// module shape, a returned diagnostic, or an available byte payload.
     fn partial_proof_context(&self, _input: &MainFlowSourceInput) -> Option<NodeId> { None }
 
     fn encode_partial(&self, _report: &Self::Report) -> Result<Option<Vec<u8>>> { Ok(None) }
