@@ -1582,6 +1582,8 @@ struct Payload { u8 value; }
 *u8(*u8) select = fn(input) {
     Payload owner = { .value = 1; };
     *u8 held = &owner.value;
+    input;
+    held;
     Payload moved = owner;
     moved;
     held
