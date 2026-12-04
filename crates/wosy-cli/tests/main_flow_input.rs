@@ -891,13 +891,15 @@ mod native_check_boundary {
 
     #[test]
     fn native_exact_codec_restores_owned_state_only_after_root_and_location_validation() {
-        struct CodecFixture { codec: u8, stale_location: bool }
+        struct CodecFixture { codec: Arc<AtomicUsize>, stale_location: bool }
         impl NativeMainFlowChecker for CodecFixture {
             type Evidence = u8;
             fn version(&self) -> NativeMainFlowVersion {
                 NativeMainFlowVersion { image: [31; 32], semantics: [32; 32], evidence_schema: [33; 32] }
             }
-            fn exact_checkpoint_codec(&self) -> Option<[u8; 32]> { Some([self.codec; 32]) }
+            fn exact_checkpoint_codec(&self) -> Option<[u8; 32]> {
+                Some([self.codec.load(Ordering::SeqCst) as u8; 32])
+            }
             fn encode_exact_checkpoint(&self, report: &NativeCheckReport<u8>) -> Result<Option<Vec<u8>>, CheckError> {
                 let [NativeCheckEntry::Evidence { owned: 71, .. }] = report.ordered()
                     else { panic!("wrong producer-owned state"); };
@@ -930,7 +932,9 @@ mod native_check_boundary {
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
             async fn run(store: &Arc<SourceStore>, selected: wosy_protocol::BuildSourceSelection,
                 codec: u8, stale_location: bool) -> Result<(MainFlowCheckOrigin, MainFlowCheckCompletion), CheckError> {
-                let owner = storage(store).attach_native_main_flow(CodecFixture { codec, stale_location });
+                let owner = storage(store).attach_native_main_flow(CodecFixture {
+                    codec: Arc::new(AtomicUsize::new(codec.into())), stale_location,
+                });
                 let MainFlowInputPreparation::Ready(input) = owner.prepare_input(
                     selected, "dev".into(), None, deadline().into()).await?
                     else { panic!("native fixture source refused"); };
@@ -951,8 +955,22 @@ mod native_check_boundary {
                 Err(error) if error.to_string().contains("outside its exact authored source")));
             assert_eq!(run(&store, selected.clone(), 41, false).await.unwrap(),
                 (MainFlowCheckOrigin::Resumed, MainFlowCheckCompletion::Complete));
-            assert_eq!(run(&store, selected, 42, false).await.unwrap(),
+            assert_eq!(run(&store, selected.clone(), 42, false).await.unwrap(),
                 (MainFlowCheckOrigin::Derived, MainFlowCheckCompletion::Partial));
+
+            let active = Arc::new(AtomicUsize::new(43));
+            let owner = storage(&store).attach_native_main_flow(CodecFixture {
+                codec: Arc::clone(&active), stale_location: false,
+            });
+            let MainFlowInputPreparation::Ready(input) = owner.prepare_input(
+                selected, "dev".into(), None, deadline().into()).await.unwrap()
+                else { panic!("exact source refused"); };
+            assert!(matches!(owner.check(Arc::clone(&input), deadline().into()).await.unwrap(),
+                wosy_daemon::MainFlowCheck::Evaluated(result) if result.completion() == MainFlowCheckCompletion::Partial));
+            active.store(44, Ordering::SeqCst);
+            assert!(matches!(owner.check(input, deadline().into()).await.unwrap(),
+                wosy_daemon::MainFlowCheck::Unavailable));
+            drop(owner);
             Arc::into_inner(store).unwrap().close().await.unwrap();
         });
     }
