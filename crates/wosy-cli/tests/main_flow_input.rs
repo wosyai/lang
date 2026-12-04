@@ -1539,8 +1539,10 @@ fn fixture_provider_resumes_only_authenticated_partial_support_after_reopening()
     impl EmbeddedMainFlowChecker for ContinuationFixture {
         type Report = String;
         fn semantic_epoch(&self) -> MainFlowSemanticEpoch { epoch(self.epoch) }
-        fn partial_proof_context(&self, _: &MainFlowSourceInput) -> Option<NodeId> {
-            Some(NodeId([self.proof; 32]))
+        fn partial_proof_context(&self, _: &MainFlowSourceInput) -> Option<wosy_daemon::MainFlowPartialProofContext> {
+            use wosy_daemon::MainFlowPartialProofContext::{ExactRevision, Relocatable};
+            let proof = NodeId([self.proof; 32]);
+            Some(if self.epoch == 73 { ExactRevision(proof) } else { Relocatable(proof) })
         }
         fn encode_partial(&self, report: &String) -> Result<Option<Vec<u8>>, CheckError> {
             assert_eq!(report, "opaque state");
@@ -1616,6 +1618,16 @@ fn fixture_provider_resumes_only_authenticated_partial_support_after_reopening()
         assert_eq!(changed.origin(), MainFlowCheckOrigin::Derived);
         assert_eq!(cold.load(Ordering::SeqCst), 5);
         assert_eq!(warm.load(Ordering::SeqCst), 1);
+
+        let (exact_seed, _) = execute(gate(&store, 73, 42), old.clone(), "dev").await;
+        assert_eq!(exact_seed.origin(), MainFlowCheckOrigin::Derived);
+        let (exact_same, _) = execute(gate(&store, 73, 42), old.clone(), "dev").await;
+        assert_eq!(exact_same.origin(), MainFlowCheckOrigin::Resumed);
+        let (exact_edited, _) = execute(gate(&store, 73, 42), edited, "dev").await;
+        assert_eq!(exact_edited.origin(), MainFlowCheckOrigin::Derived,
+            "same provider context cannot relocate exact-revision frames after an annotation edit");
+        assert_eq!(exact_edited.completion(), MainFlowCheckCompletion::Partial);
+
 
         // Same provider epoch, proof, profile and executable input are not
         // sufficient to route another project's retained continuation.
@@ -1835,7 +1847,9 @@ fn partial_batch_is_not_visible_while_collecting_or_after_epoch_abort() {
         type Report = Report;
         fn semantic_epoch(&self) -> MainFlowSemanticEpoch { epoch(self.policy.load(Ordering::SeqCst) as u8) }
         fn accepts_local_graphs(&self) -> bool { true }
-        fn partial_proof_context(&self, _: &MainFlowSourceInput) -> Option<NodeId> { Some(NodeId([13; 32])) }
+        fn partial_proof_context(&self, _: &MainFlowSourceInput) -> Option<wosy_daemon::MainFlowPartialProofContext> {
+            Some(wosy_daemon::MainFlowPartialProofContext::Relocatable(NodeId([13; 32])))
+        }
         fn partial_module_proofs(&self, input: &MainFlowSourceInput) -> Vec<(usize, NodeId)> {
             assert_eq!(input.modules().unwrap().len(), 2);
             vec![(1, NodeId([14; 32]))]

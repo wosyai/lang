@@ -29,6 +29,15 @@ pub enum MainFlowEvaluation<T> {
     Unavailable,
 }
 
+/// Select how far the producer's state may be carried to another input.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MainFlowPartialProofContext {
+    /// Suspended frames with authored locations are specific to this input.
+    ExactRevision(NodeId),
+    /// The producer can revalidate and relocate against equivalent support.
+    Relocatable(NodeId),
+}
+
 /// Implemented by a trusted compiler embedding, not by the client or the
 /// transport. It owns the semantic parser, exact authority check and owned
 /// diagnostic/witness layout. No result values are converted by the daemon.
@@ -54,7 +63,7 @@ pub trait EmbeddedMainFlowChecker: Send + Sync + 'static {
     /// identity and the active parent/child frames on decode. Only the
     /// compiler owns these identities; the daemon cannot infer them from a
     /// module shape, a returned diagnostic, or an available byte payload.
-    fn partial_proof_context(&self, _input: &MainFlowSourceInput) -> Option<NodeId> { None }
+    fn partial_proof_context(&self, _input: &MainFlowSourceInput) -> Option<MainFlowPartialProofContext> { None }
 
     fn encode_partial(&self, _report: &Self::Report) -> Result<Option<Vec<u8>>> { Ok(None) }
 
@@ -540,9 +549,9 @@ impl<C: EmbeddedMainFlowChecker> MainFlowCheckCoordinator<C> {
             }
             use crate::semantic_snapshot::PartialSupport;
             let coarse = owner.checker.partial_proof_context(&selected)
-                .map(|proof| PartialSupport::selected(&selected, key.epoch, proof, None)).transpose()?;
+                .map(|proof| PartialSupport::whole(&selected, key.epoch, proof)).transpose()?;
             let modules = owner.checker.partial_module_proofs(&selected).into_iter()
-                .map(|(module, proof)| PartialSupport::selected(&selected, key.epoch, proof, Some(module)))
+                .map(|(module, proof)| PartialSupport::module(&selected, key.epoch, proof, module))
                 .collect::<Result<Vec<_>>>()?;
             // Read the entire persisted provider batch from the same
             // transaction. Otherwise a concurrent publisher could advance

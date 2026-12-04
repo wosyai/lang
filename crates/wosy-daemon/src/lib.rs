@@ -72,7 +72,7 @@ mod main_flow_input;
 mod main_flow_check;
 mod native_main_flow;
 pub use native_main_flow::NativeMainFlowBinding;
-pub use main_flow_check::{EmbeddedMainFlowChecker, MainFlowCheck, MainFlowCheckCompletion, MainFlowCheckCoordinator, MainFlowCheckOrigin, MainFlowEvaluation, MainFlowSemanticEpoch, RootedMainFlowCheck};
+pub use main_flow_check::{EmbeddedMainFlowChecker, MainFlowCheck, MainFlowCheckCompletion, MainFlowCheckCoordinator, MainFlowCheckOrigin, MainFlowEvaluation, MainFlowPartialProofContext, MainFlowSemanticEpoch, RootedMainFlowCheck};
 pub use main_flow_input::{MainFlowAuthoredEdge, MainFlowAuthoredModule, MainFlowInputPreparation, MainFlowInputRefusal, MainFlowSourceInput};
 mod rooted_llvm;
 mod retention_plan;

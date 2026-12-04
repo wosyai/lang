@@ -326,27 +326,39 @@ pub(super) struct PartialSupport {
 }
 
 impl PartialSupport {
-    pub(super) fn selected(
+    pub(super) fn module(
         input: &super::MainFlowSourceInput, epoch: super::MainFlowSemanticEpoch, proof: NodeId,
-        module: Option<usize>,
+        module: usize,
     ) -> Result<Self> {
-        if let Some(module) = module {
-            let module = input.modules().and_then(|modules| modules.get(module))
-                .ok_or("checkpoint module is outside the selected source graph")?.checkpoint_module();
-            let config = input.checkpoint_support()[0];
-            let mut hash = blake3::Hasher::new_derive_key("Wosy local Check module partial support v1");
-            hash.update(&config.0).update(&module.0)
-                .update(&epoch.checker_image.0).update(&epoch.semantic_policy.0)
-                .update(&epoch.result_schema.0).update(&proof.0)
-                .update(&input.layout().pointer_size.to_be_bytes())
-                .update(&input.layout().pointer_alignment.to_be_bytes());
-            serde_json::to_writer(&mut hash, &(&input.selection().project, &input.selection().target, input.profile()))?;
-            Ok(Self { kind: Kind::SemanticCheckModulePartial, key: NodeId(*hash.finalize().as_bytes()),
-                children: vec![config, module] })
-        } else {
-            Ok(Self { kind: Kind::SemanticCheckPartial, key: partial_context(input, epoch, proof)?,
-                children: input.checkpoint_support().into() })
-        }
+        let module = input.modules().and_then(|modules| modules.get(module))
+            .ok_or("checkpoint module is outside the selected source graph")?.checkpoint_module();
+        let config = input.checkpoint_support()[0];
+        let mut hash = blake3::Hasher::new_derive_key("Wosy local Check module partial support v1");
+        hash.update(&config.0).update(&module.0)
+            .update(&epoch.checker_image.0).update(&epoch.semantic_policy.0)
+            .update(&epoch.result_schema.0).update(&proof.0)
+            .update(&input.layout().pointer_size.to_be_bytes())
+            .update(&input.layout().pointer_alignment.to_be_bytes());
+        serde_json::to_writer(&mut hash, &(&input.selection().project, &input.selection().target, input.profile()))?;
+        Ok(Self { kind: Kind::SemanticCheckModulePartial, key: NodeId(*hash.finalize().as_bytes()),
+            children: vec![config, module] })
+    }
+
+    pub(super) fn whole(
+        input: &super::MainFlowSourceInput, epoch: super::MainFlowSemanticEpoch,
+        proof: super::MainFlowPartialProofContext,
+    ) -> Result<Self> {
+        use super::MainFlowPartialProofContext::{ExactRevision, Relocatable};
+        let key = match proof {
+            Relocatable(proof) => partial_context(input, epoch, proof)?,
+            ExactRevision(proof) => {
+                let support = partial_context(input, epoch, proof)?;
+                let mut hash = blake3::Hasher::new_derive_key("Wosy exact Check continuation revision v1");
+                hash.update(&support.0).update(&input.selection().root.0).update(&input.identity().0);
+                NodeId(*hash.finalize().as_bytes())
+            }
+        };
+        Ok(Self { kind: Kind::SemanticCheckPartial, key, children: input.checkpoint_support().into() })
     }
 
 }
