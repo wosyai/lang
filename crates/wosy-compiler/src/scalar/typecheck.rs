@@ -8057,9 +8057,12 @@ impl<'tree> StaticUseAnalyzer<'tree> {
         match item {
             ScalarBlockItem::LocalBinding(binding) => {
                 if let ScalarExpression::AnonymousCallable { parameters, body, span } = &binding.value {
-                    if let ScalarType::Callable { parameters: parameter_types, .. } = &binding.declared_type
-                        && binding.receivers.len() == 1 && !binding.is_allocation
-                    {
+                    let parameter_types = match &binding.declared_type {
+                        ScalarType::Callable { parameters, .. }
+                            if binding.receivers.len() == 1 && !binding.is_allocation => Some(parameters),
+                        _ => None,
+                    };
+                    if let Some(parameter_types) = parameter_types {
                         let identity = self.declare(&binding.name, binding.name_span, binding.span,
                             Some(&binding.declared_type), nested);
                         self.inventory.captures.entry(identity.clone()).or_default();
@@ -8206,7 +8209,7 @@ impl<'tree> StaticUseAnalyzer<'tree> {
                 captured = true;
             }
         }
-        if captured && let Some(ty) = binding.declared_type {
+        if let Some(ty) = binding.declared_type.filter(|_| captured) {
             self.inventory.captured_declaration_types.entry(binding.identity.clone())
                 .or_insert_with(|| ty.clone());
         }
