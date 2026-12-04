@@ -46,6 +46,12 @@ impl<C: NativeMainFlowChecker> EmbeddedMainFlowChecker for NativeMainFlowBinding
             .update(&version.semantics);
         let mut schema = blake3::Hasher::new_derive_key("Wosy rooted native MainFlow ordered report ABI v1");
         schema.update(&version.evidence_schema);
+        // The native extent of an owned partial includes its codec. Treat
+        // replacing or disabling it as retirement of an already attached
+        // instance, not permission to resume a process-local old report.
+        if let Some(codec) = self.checker.exact_checkpoint_codec() {
+            schema.update(b"\0native exact continuation codec v1\0").update(&codec);
+        }
         MainFlowSemanticEpoch {
             checker_image: NodeId(version.image),
             semantic_policy: NodeId(*semantic.finalize().as_bytes()),
