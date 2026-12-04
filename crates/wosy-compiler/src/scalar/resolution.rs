@@ -1,5 +1,5 @@
 use super::typecheck::{
-    expression_type, expression_type_in_module, place_type, place_type_in_module,
+    expression_type, expression_type_in_module, is_named_local_callable, place_type, place_type_in_module,
 };
 use super::*;
 
@@ -113,7 +113,13 @@ fn resolve_block_types(
                 for receiver in &mut binding.receivers {
                     receiver.ty = resolve_scoped_type(&receiver.ty, names, generics);
                 }
-                resolve_expression_types(&mut binding.value, names, generics);
+                if is_named_local_callable(binding) {
+                    if let ScalarExpression::AnonymousCallable { body, .. } = &mut binding.value {
+                        resolve_block_types(body, names, generics);
+                    }
+                } else {
+                    resolve_expression_types(&mut binding.value, names, generics);
+                }
                 for initializer in binding.secondary_initializers_mut() {
                     resolve_expression_types(initializer, names, generics);
                 }
@@ -885,7 +891,13 @@ fn resolve_binding_types_project(
         receiver.ty =
             resolve_scoped_type_in_project(&receiver.ty, declarations, current_module, generics);
     }
-    resolve_expression_types_project(&mut binding.value, declarations, current_module, generics);
+    if is_named_local_callable(binding) {
+        if let ScalarExpression::AnonymousCallable { body, .. } = &mut binding.value {
+            resolve_block_types_project(body, declarations, current_module, generics);
+        }
+    } else {
+        resolve_expression_types_project(&mut binding.value, declarations, current_module, generics);
+    }
     for initializer in binding.secondary_initializers_mut() {
         resolve_expression_types_project(initializer, declarations, current_module, generics);
     }

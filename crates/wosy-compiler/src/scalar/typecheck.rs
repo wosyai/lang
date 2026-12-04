@@ -7941,6 +7941,16 @@ pub(super) fn validate(
     diagnostics
 }
 
+/// Ordinary lexical declarations use a typed, single named receiver. Other
+/// anonymous callable positions (such as generated array elements) are separate.
+pub(super) fn is_named_local_callable(binding: &ScalarBinding) -> bool {
+    matches!(binding.declared_type, ScalarType::Callable { .. })
+        && matches!(binding.value, ScalarExpression::AnonymousCallable { .. })
+        && binding.receivers.len() == 1
+        && !binding.is_allocation
+        && binding.fallible_assignment.is_none()
+}
+
 #[derive(Clone)]
 struct StaticBinding<'tree> {
     identity: ReferenceBindingId,
@@ -8058,8 +8068,7 @@ impl<'tree> StaticUseAnalyzer<'tree> {
             ScalarBlockItem::LocalBinding(binding) => {
                 if let ScalarExpression::AnonymousCallable { parameters, body, span } = &binding.value {
                     let parameter_types = match &binding.declared_type {
-                        ScalarType::Callable { parameters, .. }
-                            if binding.receivers.len() == 1 && !binding.is_allocation => Some(parameters),
+                        ScalarType::Callable { parameters, .. } if is_named_local_callable(binding) => Some(parameters),
                         _ => None,
                     };
                     if let Some(parameter_types) = parameter_types {
