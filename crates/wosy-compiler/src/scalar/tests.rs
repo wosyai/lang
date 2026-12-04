@@ -95,6 +95,42 @@ i32(i32)(i32) make = fn(outer) {
 }
 
 #[test]
+fn named_local_capture_cell_gets_the_canonical_nominal_type_on_both_routes() {
+    let text = "%%start
+struct copy Row { i32 value; }
+i32()(i32) make = fn(input) {
+    i32() relay = fn {
+        Row row = { .value = input; };
+        i32() leaf = fn { row.value };
+        leaf()
+    };
+    relay
+};
+%%end";
+    fn assert_row_cell(source: &SourceIdentity, items: &[ScalarItem], row: &ScalarStructId) {
+        let [ScalarItem::Function(make)] = items else { panic!("outer function"); };
+        let cells = super::typecheck::local_callable_lexical_inventory(source, make).capture_cells();
+        let row_slot = cells.declared_types.iter().position(|ty|
+            ty.as_ref() == Some(&ScalarType::Struct(row.clone()))).expect("canonical Row cell");
+        let users: Vec<_> = cells.callable_slots.values().filter(|slots| slots.contains(&row_slot)).collect();
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0].as_slice(), &[row_slot]);
+    }
+    let standalone = validate_text(text);
+    assert_row_cell(&standalone.program.source, &standalone.program.items, &standalone.program.structs[0].id);
+    assert!(standalone.diagnostics.iter().any(|diagnostic|
+        diagnostic.message.contains("inline callable lacks its prepared fixed array owner")));
+
+    let parsed = parse_source(source(), text.to_owned(), &[]);
+    let declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+    let mut module = ScalarModule::new(declarations.source, declarations.items, Vec::new());
+    module.structs = declarations.structs;
+    module.enums = declarations.enums;
+    super::declarations::resolve_project_types(std::slice::from_mut(&mut module));
+    assert_row_cell(&module.source, &module.items, &module.structs[0].id);
+}
+
+#[test]
 fn source_aggregate_copy_policies_in_both_validators() {
     for (text, expected, invalid_modifier) in [
             (
