@@ -2726,7 +2726,10 @@ impl<'a> InlineResultShapes<'a> {
         memo: &mut HashMap<&'a crate::scalar::ScalarStructId, bool>,
     ) -> bool {
         match ty {
-            ScalarType::Bool | ScalarType::Char | ScalarType::Enum(_) | ScalarType::F32 | ScalarType::F64 => true,
+            // Raw pointers copy only their target-width scalar representation;
+            // the pointee layout and its lifetime do not enter this result shape.
+            ScalarType::Bool | ScalarType::Char | ScalarType::Enum(_) | ScalarType::F32
+            | ScalarType::F64 | ScalarType::RawPointer(_) => true,
             ty if integer_width(ty).is_some() => true,
             ScalarType::Array { element, .. } => self.fixed_inline(element, memo),
             ScalarType::Struct(id) => {

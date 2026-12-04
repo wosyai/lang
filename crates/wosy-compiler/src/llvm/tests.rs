@@ -18811,15 +18811,20 @@ Vector(f64) vector = fn(value) { { .x = value + 1.0; .y = 2.0; .z = 3.0; } };
 }
 
 #[test]
-fn inline_copy_result_preserves_static_multi_outputs_and_declines_unknown_singletons() {
+fn inline_copy_result_preserves_static_multi_outputs_and_fixed_raw_pointer_fields() {
     let static_pair = "%%start
 struct copy Sample { u32 number; }
 Sample fixed = { .number = 11; };
 (Sample, u32)() pair = fn { fixed, 7 };
 %%end";
-    let unsupported = "%%start
-struct copy Packet { *?u8 data; }
-Packet() packet = fn { { .data = null; } };
+    let pointer_fields = "%%start
+struct copy Words { *?u8 data; i64 length; }
+Words(*?u8,i64) field = fn(data, length) { { .data = data; .length = length; } };
+Words(*?u8,i64) trim = fn(data, length) { field(data, length) };
+i64(*?u8,i64) word_length = fn(data, length) {
+    Words result = trim(data, length);
+    result.length
+};
 %%end";
     for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         let prepared = prepare_initializer_test(static_pair, layout);
@@ -18827,11 +18832,18 @@ Packet() packet = fn { { .data = null; } };
         assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
         let llvm = emit_scalar_build_single_module_llvm(&checked).unwrap().to_text();
         assert!(llvm.contains("define { ptr, i32 } @pair("), "{llvm}");
-        let prepared = prepare_initializer_test(unsupported, layout);
+
+        let prepared = prepare_initializer_test(pointer_fields, layout);
         let checked = analyze_scalar_build(&prepared);
         assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
-        let result = emit_scalar_build_single_module_llvm(&checked);
-        assert!(result.unwrap_err().contains("supported fixed inline data layout"));
+        let llvm = emit_scalar_build_single_module_llvm(&checked).unwrap().to_text();
+        let width = layout.pointer_size * 8;
+        let field = llvm.lines().find(|line| line.starts_with("define [") && line.contains(" @field("))
+            .expect("fixed inline raw-pointer struct result");
+        assert!(field.contains(&format!("@field(i{width} %data, i64 %length)")), "{llvm}");
+        assert!(llvm.contains("define [") && llvm.lines().any(|line|
+            line.trim_start().contains("call [") && line.contains(" @trim(")), "{llvm}");
+        assert!(!llvm.contains("allocbacked_result"), "{llvm}");
     }
 }
 
