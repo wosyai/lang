@@ -1575,6 +1575,44 @@ fn validated_return_origins_materialize_local_pointees_and_forward_existing_owne
 }
 
 #[test]
+fn projected_owner_move_does_not_escape_as_a_checked_result() {
+    let source = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "r1".into());
+    let text = "%%start
+struct Payload { u8 value; }
+*u8(*u8) select = fn(input) {
+    Payload owner = { .value = 1; };
+    *u8 held = &owner.value;
+    Payload moved = owner;
+    moved;
+    held
+};
+%%end";
+    let caller_owned = text.replace("    held\n", "    input\n");
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        for (text, escapes) in [(text, true), (caller_owned.as_str(), false)] {
+            let parsed = parse_source(source.clone(), text.to_owned(), &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            let single = derive_scalar_program_with_layout(&parsed.result, layout);
+            let project = validate_scalar_project(ScalarProject::new(
+                vec![ScalarModule::from_program(single.program.clone(), Vec::new())], vec![source.clone()],
+            ));
+            for diagnostics in [&single.diagnostics, &project.diagnostics] {
+                if escapes {
+                    let returned = text.rfind("held\n").unwrap() as u32;
+                    let loan = text.find("&owner.value").unwrap() as u32;
+                    assert!(diagnostics.iter().any(|diagnostic| diagnostic.code == "B0003"
+                        && diagnostic.labels.first().is_some_and(|label| label.span.range.start == returned)
+                        && diagnostic.labels.iter().skip(1).any(|label| label.span.range.start == loan)),
+                        "{diagnostics:?}");
+                } else {
+                    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn invalid_checked_return_escape_is_diagnosed_before_llvm_on_both_layouts() {
     let source = SourceIdentity::new(
         "project".into(),
