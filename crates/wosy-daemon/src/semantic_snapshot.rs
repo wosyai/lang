@@ -322,6 +322,7 @@ pub(super) struct RetainedPartial {
 pub(super) struct PartialSupport {
     kind: Kind,
     key: NodeId,
+    may_inherit: bool,
     children: Vec<NodeId>,
 }
 
@@ -341,7 +342,7 @@ impl PartialSupport {
             .update(&input.layout().pointer_alignment.to_be_bytes());
         serde_json::to_writer(&mut hash, &(&input.selection().project, &input.selection().target, input.profile()))?;
         Ok(Self { kind: Kind::SemanticCheckModulePartial, key: NodeId(*hash.finalize().as_bytes()),
-            children: vec![config, module] })
+            may_inherit: true, children: vec![config, module] })
     }
 
     pub(super) fn whole(
@@ -358,7 +359,8 @@ impl PartialSupport {
                 NodeId(*hash.finalize().as_bytes())
             }
         };
-        Ok(Self { kind: Kind::SemanticCheckPartial, key, children: input.checkpoint_support().into() })
+        Ok(Self { kind: Kind::SemanticCheckPartial, key,
+            may_inherit: matches!(proof, Relocatable(_)), children: input.checkpoint_support().into() })
     }
 
 }
@@ -417,7 +419,7 @@ impl SourceStore {
             owners.verify(root, proof.kind, &proof.children, |id| read_verified_node_with(&tx, id, |_| Ok(())))?;
             let (owner, bytes) = if let Some(bytes) = tx.get(&partial_index(CHECK_PARTIAL_BY_OWNER, root, proof.key))? {
                 (root, bytes.to_vec())
-            } else {
+            } else if proof.may_inherit {
                 let prefix = key(CHECK_PARTIAL_BY_SUPPORT, proof.key);
                 let mut rows = tx.range(prefix.as_slice(), [CHECK_PARTIAL_BY_SUPPORT + 1].as_slice())?;
                 rows.seek_first()?;
@@ -425,6 +427,10 @@ impl SourceStore {
                 let row = rows.key();
                 let owner = NodeId(row.user_key()[33..].try_into().map_err(|_| "invalid Check partial support index")?);
                 (owner, rows.value_ref()?.as_ref().to_vec())
+            } else {
+                // Exact suspended frames have no successor owner. An
+                // owner-index miss is final, even if reverse rows exist.
+                return Ok(None);
             };
             let (id, node, partial) = read_partial_projection(&tx, &bytes, proof.key, owner)?;
             if tx.get(&partial_index(CHECK_PARTIAL_BY_OWNER, owner, proof.key))?.as_deref() != Some(id.0.as_slice())
@@ -459,6 +465,9 @@ impl SourceStore {
         super::check_source_marker(owner, &marker)?;
         let mut written = None;
         for (proof, bytes, adopt_only) in artifacts {
+            if adopt_only && !proof.may_inherit {
+                return Err("exact revision Check state cannot be adopted".into());
+            }
             let node = Node {
                 kind: proof.kind,
                 data: serde_json::to_vec(&PartialCheckProjection { support_key: proof.key, owner, bytes })?,

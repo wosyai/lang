@@ -33,6 +33,12 @@ pub enum MainFlowEvaluation<T> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MainFlowPartialProofContext {
     /// Suspended frames with authored locations are specific to this input.
+    /// For the exact call cursor, the compiler captures after preparing and
+    /// pushing the child and recording the authored Call, before advancing
+    /// the child. The same compiler restores the pending witness, active
+    /// frame stack, incoming places/domains and child program counter only
+    /// after validating that exact typed call edge. The daemon does not
+    /// reconstruct any of these from source offsets or diagnostic output.
     ExactRevision(NodeId),
     /// The producer can revalidate and relocate against equivalent support.
     Relocatable(NodeId),
