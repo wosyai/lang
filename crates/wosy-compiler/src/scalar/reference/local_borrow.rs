@@ -120,6 +120,7 @@ pub(crate) struct Author {
     nested: bool,
     root_exit: Option<CfgPointId>,
     pending_exit: Option<(CfgPointId, ReferenceScopeId)>,
+    scope_stack: Vec<ReferenceScopeId>,
 }
 
 pub(super) fn direct_fixed_projection(place: &ReferencePlaceId) -> bool {
@@ -207,10 +208,17 @@ impl Author {
             CfgPointKind::Join => self.open_forks.last_mut()
                 .is_some_and(|top| top.scope == scope && top.join.replace(id).is_none()),
             CfgPointKind::ScopeExit => {
+                if self.scope_stack.last() != Some(&scope) { return false; }
                 self.pending_exit = Some((id, scope));
                 true
             }
-            CfgPointKind::Entry | CfgPointKind::ScopeEnter => true,
+            CfgPointKind::ScopeEnter => {
+                if self.scope_stack.is_empty() != (scope == ReferenceScopeId(0))
+                    || self.scope_stack.contains(&scope) { return false; }
+                self.scope_stack.push(scope);
+                true
+            }
+            CfgPointKind::Entry => true,
             CfgPointKind::ReturnOutput { checked: false, value_point, .. } =>
                 scope == ReferenceScopeId(0) && self.open_forks.is_empty()
                     && *value_point < id && self.pending_loan.is_none(),
@@ -308,7 +316,9 @@ impl Author {
                 Some(ScalarType::CheckedReference { .. }) => {
                     let arm = self.arm();
                     let Some(holder) = self.holders.get_mut(binding) else { return false };
-                    if holder.lexical.is_some_and(|(bound_scope, exit)| bound_scope != scope || exit.is_some()) {
+                    if holder.lexical.is_some_and(|(bound_scope, exit)| exit.is_some()
+                        || self.scope_stack.last() != Some(&scope) || !self.scope_stack.contains(&bound_scope))
+                    {
                         return false;
                     }
                     holder.record_read(id, arm);
@@ -510,7 +520,7 @@ impl Author {
         &mut self, point: CfgPointId, leaving: &super::super::control::ScopeExitBindings,
     ) -> bool {
         let Some((expected, scope)) = self.pending_exit.take() else { return false };
-        if expected != point {
+        if expected != point || self.scope_stack.pop() != Some(scope) {
             return false;
         }
         if scope == ReferenceScopeId(0) {
@@ -576,7 +586,7 @@ impl Author {
     }
 
     pub(super) fn seal(self, points: &[ReferenceFlowPoint]) -> Option<Box<Sealed>> {
-        if !self.open_forks.is_empty() {
+        if !self.open_forks.is_empty() || !self.scope_stack.is_empty() {
             return None;
         }
         let exit = self.root_exit?;
@@ -1837,8 +1847,11 @@ unit(bool) examine = fn(choose) {
             .replace("} else { owner.left = 4; };", "};");
         let recursive = text.replace("        observed;\n    } else", "        observed;\n        examine(false);\n    } else")
             .replace("    owner.left = 5;\n", "");
+        let nested = text.replace("unit(bool) examine = fn(choose)", "unit(bool, bool) examine = fn(choose, inner)")
+            .replace("        owner.right = 3;\n        u16 observed = *held;\n        observed;",
+                "        if (inner) { owner.right = 3; u16 observed = *held; observed; } else { owner.left = 6; };");
         for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
-            for safe in [text, reversed.as_str(), recursive.as_str()] {
+            for safe in [text, reversed.as_str(), recursive.as_str(), nested.as_str()] {
                 let conflict = safe.replace("owner.right = 3", "owner.left = 3");
                 for (program, expected_error) in [(safe, false), (conflict.as_str(), true)] {
                     let source = SourceIdentity::new("p".into(), "local".into(), "branch-holder.w".into(), "r1".into());
@@ -1862,6 +1875,12 @@ unit(bool) examine = fn(choose) {
                     let [local] = sealed.holders.as_slice() else { panic!("expected the single branch holder"); };
                     let (_, Some(exit)) = local.holder.lexical.expect("branch-local holder scope") else { panic!("scope exit"); };
                     assert!(matches!(staged.cfg.initial_points[exit.0].kind, CfgPointKind::ScopeExit));
+                    if safe == nested {
+                        let (declared, _) = local.holder.lexical.unwrap();
+                        assert!(sealed.nested.is_some());
+                        assert!(local.holder.reads.iter().any(|read|
+                            staged.cfg.initial_points[read.0].scope != declared));
+                    }
                     if safe == recursive {
                         let mut calls = staged.cfg.initial_points.iter().filter(|point|
                             matches!(point.kind, CfgPointKind::Call { .. }));
