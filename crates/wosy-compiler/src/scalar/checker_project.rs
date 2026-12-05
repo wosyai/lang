@@ -2527,7 +2527,11 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                     record_observed_initializer_call(actual,topology,source,outputs.primary,target,failures)?;
                     initialized_exact_scalar_value(value,ty).ok_or(ProjectCheck::Unsupported)?
                 },
-                #[cfg(feature = "internal-checker")]
+                (ty, expression) if is_integer_type(ty)
+                    || (COLLECT && matches!(ty, ScalarType::Bool | ScalarType::Char)
+                        && matches!(expression, ScalarExpression::Call { .. })) =>
+                {
+                    #[cfg(feature = "internal-checker")]
                     let wide = if COLLECT && is_integer_type(ty) && receiver.contextual_storage.is_none()
                         && matches!(expression, ScalarExpression::Call { .. })
                         && !failures.as_ref().and_then(|effects| effects.startup_search.as_ref())
