@@ -5575,7 +5575,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             NestedIntegerArgument::UnitHistory(_) => return Err(ProjectCheck::Unsupported),
         };
         self.run(
-            &caller.structure, call, signature, projected, source, *declaration_span, expected, None, false, collection,
+            &caller.structure, call, signature, projected, source, *declaration_span, expected, None, false, collection, None,
             #[cfg(feature = "internal-checker")] proof_site,
         )
     }
