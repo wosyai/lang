@@ -4732,11 +4732,15 @@ enum PassiveLiteral<'a> {
 fn prepared_closed_float_initializer(
     syntax:&ScalarExpression,root:OccurrenceOrdinal,structure:&super::reference::OccurrenceStructure,ty:&ScalarType,
 )->Option<(ranked_float::Atom,usize)> {
-    prepared_float_initializer(syntax,root,structure,ty,None,|_,_|None,|_|None,|_|None,|_,_,_|None)
+    prepared_float_initializer(syntax,root,structure,ty,None,|_,_|None,|_|None,|_|None,|_,_,_|None,|_,_|None)
 }
 
 #[cfg(feature = "internal-checker")]
-type StartupLexicalFloats = HashMap<(ByteSpan, ByteSpan), ranked_float::Atom>;
+type StartupLexicalValues = HashMap<(ByteSpan, ByteSpan), StartupLexicalValue>;
+
+#[cfg(feature = "internal-checker")]
+#[derive(Clone, Copy)]
+enum StartupLexicalValue { Float(ranked_float::Atom), Boolean(bool) }
 
 #[cfg(feature = "internal-checker")]
 fn prepared_float_initializer(
@@ -4745,7 +4749,8 @@ fn prepared_float_initializer(
     read:impl Fn(&ScalarExpression,OccurrenceOrdinal)->Option<(ranked_float::Atom,usize)>,
     lexical:impl Fn(OccurrenceOrdinal)->Option<(ByteSpan,ByteSpan)>,
     assigned_lexical:impl Fn(OccurrenceOrdinal)->Option<(ByteSpan,ByteSpan)>,
-    select:impl Fn(OccurrenceOrdinal,OccurrenceOrdinal,&StartupLexicalFloats)->Option<(super::reference::BlockOrdinal,bool)>,
+    select:impl Fn(OccurrenceOrdinal,OccurrenceOrdinal,&StartupLexicalValues)->Option<(super::reference::BlockOrdinal,bool)>,
+    evaluate_bool:impl Fn(OccurrenceOrdinal,&StartupLexicalValues)->Option<bool>,
 )->Option<(ranked_float::Atom,usize)> {
     use super::checker_flow::projected_f32::ExactF32;
     use super::reference::{OccurrenceEdge,OccurrenceNode,OccurrenceParent};
@@ -4757,22 +4762,27 @@ fn prepared_float_initializer(
         OccurrenceNode::Expression(at)=>Some(*at),_=>None,
     };
     let mut tasks=vec![Task::Visit(syntax,root)];
-    let mut locals=StartupLexicalFloats::new();
-    let mut values=Vec::<ranked_float::Atom>::new();
+    let mut locals=StartupLexicalValues::new();
+    let mut values=Vec::<StartupLexicalValue>::new();
     let mut work=0usize;
     while let Some(task)=tasks.pop() {
         work=work.checked_add(1)?;
         match task {
             Task::Visit(syntax,at)=>{
-                if structure.checked_types.expressions.get(&at)!=Some(ty) {return None;}
-                if let Some(atom)=ranked_float::Atom::literal(syntax,ty) {values.push(atom);continue;}
+                let actual=structure.checked_types.expressions.get(&at)?;
+                if actual==&ScalarType::Bool {
+                    values.push(StartupLexicalValue::Boolean(evaluate_bool(at,&locals)?));
+                    continue;
+                }
+                if actual!=ty {return None;}
+                if let Some(atom)=ranked_float::Atom::literal(syntax,ty) {values.push(StartupLexicalValue::Float(atom));continue;}
                 if let Some(identity)=lexical(at) {
                     values.push(*locals.get(&identity)?);
                     continue;
                 }
                 if let Some((atom,steps))=read(syntax,at) {
                     work=work.checked_add(steps)?;
-                    values.push(atom);
+                    values.push(StartupLexicalValue::Float(atom));
                     continue;
                 }
                 match syntax {
@@ -4810,7 +4820,7 @@ fn prepared_float_initializer(
                                     for (position,receiver) in receivers.iter().enumerate() {
                                         let span=if position==0 {authored.name_span}
                                             else {authored.receivers.get(position)?.name_span};
-                                        if receiver.position!=position || receiver.ty!=*ty
+                                        if receiver.position!=position || (receiver.ty!=*ty && receiver.ty!=ScalarType::Bool)
                                             || receiver.contextual_storage.is_some() || receiver.span!=span {return None;}
                                         let ordinal=if position==0 {outputs.primary} else {
                                             let super::control::BindingOutput::Evaluate {position:slot,expression}=
@@ -4844,7 +4854,7 @@ fn prepared_float_initializer(
                                         if !matches!(target.place,super::ScalarPlace::Name {..})
                                             || destination.position!=position || evaluation.position!=position
                                             || destination.target_span!=target.target_span
-                                            || destination.replacement!=AssignmentReplacement::Resolved(ty.clone())
+                                            || !matches!(&destination.replacement,AssignmentReplacement::Resolved(t) if t==ty || *t==ScalarType::Bool)
                                         {return None;}
                                         identities.push(assigned_lexical(destination.destination)?);
                                         statements.push(Task::Visit(&authored.values[position],evaluation.expression));
@@ -4874,25 +4884,26 @@ fn prepared_float_initializer(
             }
             Task::Leave(identity)=>{locals.remove(&identity)?;}
             Task::Binary(operator)=>{
-                let right=values.pop()?;
-                let left=values.pop()?;
+                let StartupLexicalValue::Float(right)=values.pop()? else {return None;};
+                let StartupLexicalValue::Float(left)=values.pop()? else {return None;};
                 let result=match (left,right) {
                     (ranked_float::Atom::Single(left),ranked_float::Atom::Single(right))=>
                         ranked_float::Atom::Single(ExactF32::checked_bits(left)?.binary(operator,ExactF32::checked_bits(right)?)?.0),
                     _=>left.arithmetic(right,operator)?,
                 };
-                values.push(result);
+                values.push(StartupLexicalValue::Float(result));
             }
             Task::Negate=>{
-                let result=match values.pop()? {
+                let StartupLexicalValue::Float(value)=values.pop()? else {return None;};
+                let result=match value {
                     ranked_float::Atom::Single(value)=>ranked_float::Atom::Single(value^(1<<31)),
                     ranked_float::Atom::Double(value)=>ranked_float::Atom::Double(value^(1<<63)),
                 };
-                values.push(result);
+                values.push(StartupLexicalValue::Float(result));
             }
         }
     }
-    (values.len()==1).then(||(values[0],work))
+    match values.as_slice() { [StartupLexicalValue::Float(value)]=>Some((*value,work)),_=>None }
 }
 
 #[cfg(feature = "internal-checker")]
@@ -4959,6 +4970,8 @@ fn initialized_float_expression(
         if *condition!=test || *resume!=at {return None;}
         let accepted=evaluate_initializer_predicate_in_scope(topology.initializer_predicates.get(&test)?,storage,true,Some(reads),Some(locals))?;
         Some((if accepted {*then_block} else {*else_block},accepted))
+    }, |at,locals| {
+        evaluate_initializer_predicate_in_scope(topology.initializer_predicates.get(&at)?,storage,true,Some(reads),Some(locals))
     })
 }
 
@@ -5532,7 +5545,7 @@ fn try_symbolic_integer_initializer_call<'a, Observer: ActualIntegerObserver>(
 fn evaluate_initializer_logic(
     nodes: &[super::checker_directive::InitializerLogic], storage: &HashMap<ByteSpan, InitializerValue<'_>>,
     reads:Option<QualifiedStartupReads<'_,'_>>,
-    locals: Option<&StartupLexicalFloats>,
+    locals: Option<&StartupLexicalValues>,
     mut evaluate_call: impl FnMut(&super::checker_directive::InitializerLogic,&[ObservedExactValue]) -> Option<bool>,
 ) -> Option<bool> {
     walk_initializer_logic(nodes,storage,reads,locals,(),|(),_| Ok(()),|(),call,arguments|
@@ -5544,7 +5557,7 @@ fn evaluate_initializer_logic(
 fn walk_initializer_logic<S:Copy>(
     nodes: &[super::checker_directive::InitializerLogic], storage: &HashMap<ByteSpan, InitializerValue<'_>>,
     reads:Option<QualifiedStartupReads<'_,'_>>,
-    locals:Option<&StartupLexicalFloats>,
+    locals:Option<&StartupLexicalValues>,
     root:S,child:impl Fn(S,super::reference::OccurrenceEdge)->Result<S,ProjectCheck>,
     mut evaluate_call:impl FnMut(S,&super::checker_directive::InitializerLogic,&[ObservedExactValue])->Result<Option<bool>,ProjectCheck>,
 ) -> Result<Option<bool>,ProjectCheck> {
@@ -5739,7 +5752,7 @@ fn evaluate_initializer_predicate_in_scope(
     storage: &HashMap<ByteSpan, InitializerValue<'_>>,
     #[cfg_attr(not(feature = "internal-checker"), allow(unused_variables))] allow_logic: bool,
     #[cfg(feature = "internal-checker")] reads:Option<QualifiedStartupReads<'_,'_>>,
-    #[cfg(feature = "internal-checker")] locals:Option<&StartupLexicalFloats>,
+    #[cfg(feature = "internal-checker")] locals:Option<&StartupLexicalValues>,
 ) -> Option<bool> {
     match predicate {
         #[cfg(feature = "internal-checker")]
@@ -5753,6 +5766,11 @@ fn evaluate_initializer_predicate_in_scope(
             ObservedExactValue::Boolean(value)=>Some(value),
             _=>None,
         },
+        #[cfg(feature = "internal-checker")]
+        InitializerPredicate::BooleanLexical(local) => match locals?.get(&(local.block_span,local.declaration_span))? {
+            StartupLexicalValue::Boolean(value)=>Some(*value),
+            _=>None,
+        },
         InitializerPredicate::BooleanStorage(span) => match storage.get(span)? {
             InitializerValue::Boolean(value) => Some(*value),
             _ => None,
@@ -5762,7 +5780,9 @@ fn evaluate_initializer_predicate_in_scope(
             use super::checker_directive::InitializerFloatOperand as Operand;
             let atom = |operand: &Operand| match operand {
                 Operand::Literal(atom) => Some(*atom),
-                Operand::Lexical(local) => locals?.get(&(local.block_span,local.declaration_span)).copied(),
+                Operand::Lexical(local) => match locals?.get(&(local.block_span,local.declaration_span))? {
+                    StartupLexicalValue::Float(value)=>Some(*value), _=>None,
+                },
                 Operand::Qualified(slot)=>match reads?.observed(slot)? {
                     ObservedExactValue::F32(value)=>Some(ranked_float::Atom::Single(value.0)),
                     ObservedExactValue::F64(value)=>Some(ranked_float::Atom::Double(value)),

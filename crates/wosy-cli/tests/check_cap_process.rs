@@ -6542,3 +6542,8 @@ fn startup_parallel_assignment_reads_both_previous_values() {
 fn startup_independent_binding_results_keep_distinct_lexical_receivers() {
     check_startup_selected_lexical_pair("f64 q,f64 r = -seed,seed;");
 }
+
+#[test]
+fn startup_boolean_lexical_binding_selects_the_observed_float_arm() {
+    check_startup_selected_lexical_pair("bool choose=seed>0.0; f64 q=if (choose) { -2.0 } else { 2.0 }; f64 r=0.0;");
+}

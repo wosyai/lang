@@ -8841,6 +8841,13 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
             return Some(InitializerPredicate::BooleanStorage(span));
         }
         #[cfg(feature = "internal-checker")]
+        if let ScalarExpression::Name { name, .. } = expression
+            && let Some(InitializationStorage::Lexical(local)) =
+                initializer_storage(name, names, source, declarations)
+        {
+            return Some(InitializerPredicate::BooleanLexical(local));
+        }
+        #[cfg(feature = "internal-checker")]
         if let Some(slot) = self.checked_qualified_initializer_slot(expression).filter(|slot|slot.ty==ScalarType::Bool) {
             return Some(InitializerPredicate::QualifiedBoolean(slot));
         }
@@ -9112,10 +9119,10 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
         }
         #[cfg(feature = "internal-checker")]
         let prepare_initializer_bool_binding = matches!(self.mode, WalkMode::ModuleInitialization { .. })
-            && parent == OccurrenceParent::Block(self.structure.root)
-            && (matches!(edge, OccurrenceEdge::BindingRoot { output: 0, .. })
-                && !matches!(expression, ScalarExpression::Boolean { .. } | ScalarExpression::Call { .. })
-                || matches!(edge, OccurrenceEdge::AssignmentRhs { output: 0, .. }));
+            && (matches!(edge, OccurrenceEdge::BindingRoot { .. })
+                && !(parent == OccurrenceParent::Block(self.structure.root)
+                    && matches!(expression, ScalarExpression::Boolean { .. } | ScalarExpression::Call { .. }))
+                || matches!(edge, OccurrenceEdge::AssignmentRhs { .. }));
         #[cfg(all(test, not(feature = "internal-checker")))]
         let prepare_initializer_bool_binding = false;
         #[cfg(feature = "internal-checker")]

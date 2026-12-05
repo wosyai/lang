@@ -38,6 +38,8 @@ pub(super) enum InitializerPredicate {
     Boolean(bool),
     BooleanStorage(ByteSpan),
     #[cfg(feature = "internal-checker")]
+    BooleanLexical(super::control::InitializationLocal),
+    #[cfg(feature = "internal-checker")]
     QualifiedBoolean(QualifiedInitializerSlot),
     IntegerComparison {
         relation: IntegerRelation,
