@@ -29,6 +29,9 @@ pub(in crate::scalar) enum ProjectedOwnerTransition<'a> {
         element: &'a ScalarType, transfer: CfgPointId, rhs: OccurrenceOrdinal,
     },
     RootReplacement { receipt: &'a super::IndexedRootReplacement, rhs: CfgPointId },
+    RecordInput {
+        owner: &'a ReferenceBindingId, field: &'a ScalarStructFieldId, call: OccurrenceOrdinal,
+    },
     FieldFromLiteral {
         owner: &'a ReferenceBindingId, field: &'a ScalarStructFieldId,
         rhs: OccurrenceOrdinal, source: &'a ReferenceBindingId, transfer: CfgPointId,
@@ -324,6 +327,8 @@ pub(crate) struct ClosedProjectedOwner {
     pub(crate) releases: Vec<ProjectedFieldLane>,
     pub(crate) returning: Option<EmittableProjectedReturn>,
     pub(crate) returning_record: Option<EmittableProjectedRecordReturn>,
+    pub(crate) received_record_fields: BTreeMap<(usize, usize, usize),
+        (ReferenceBindingId, usize, BTreeMap<ScalarStructFieldId, ScalarType>)>,
     pub(crate) returning_tree: Option<(ReferenceBindingId, usize, super::projected_tree::IndexedTreeShape)>,
     pub(crate) inline_tree_abi: Option<super::projected_tree::IndexedTreeAbiProjection>,
     pub(crate) forwarded_tree: Option<super::projected_tree::IndexedTreeForward>,
@@ -436,6 +441,8 @@ pub(in crate::scalar) struct ProjectedExtents<'a> {
     initialized: HashMap<CfgPointId, Option<CfgPointId>>,
     expression_at: HashMap<CfgPointId, Option<OccurrenceOrdinal>>,
     installed: HashMap<CfgPointId, Option<(OccurrenceOrdinal, CfgPointId)>>,
+    record_inputs: BTreeMap<CfgPointId, (ReferenceBindingId, CfgPointId,
+        OccurrenceOrdinal, BTreeMap<ScalarStructFieldId, ScalarType>)>,
     #[cfg(test)]
     authored_accesses: HashMap<OccurrenceOrdinal, Option<CfgPointId>>,
     #[cfg(test)]
@@ -483,7 +490,7 @@ impl<'a> ProjectedExtents<'a> {
         for (&point, access) in &facts.projected_array_accesses {
             authored_accesses.entry(access.place).and_modify(|point| *point = None).or_insert(Some(point));
         }
-        Some(Self { cfg, facts, predecessors, initialized, installed, expression_at,
+        Some(Self { cfg, facts, predecessors, initialized, installed, expression_at, record_inputs: BTreeMap::new(),
             #[cfg(test)]
             authored_accesses,
             #[cfg(test)]
@@ -745,6 +752,27 @@ impl<'a> ProjectedExtents<'a> {
             owner: binding.clone(), source: source.clone(), field: field.clone(),
             ordinal: ordinal.0, checked_reference: false, indexed: None, read, moved, output: *output,
         }), None, None, None, None, &BTreeSet::new())
+    }
+
+    pub(in crate::scalar) fn with_owning_record_input(
+        mut self, call: CfgPointId, returned: &ClosedProjectedOwner,
+    ) -> Option<Self> {
+        let proof = returned.returning_record.as_ref()?;
+        let mut candidates = self.facts.owning_record_call_receivers.iter()
+            .filter(|(_, (point, _, _, _))| *point == call);
+        let (owner, (_, bind, ordinal, structure)) = candidates.next()?;
+        if candidates.next().is_some()
+            || self.initialized.get(bind).copied().flatten() != Some(call)
+            || self.predecessors.get(bind.0)?.as_slice() != [call]
+            || self.facts.evaluations.get(ordinal) != Some(&call)
+        { return None; }
+        let fields = proof.fields.iter().map(|field| {
+            (&field.structure == structure).then_some((field.clone(), returned.elements.get(field)?.clone()))
+        }).collect::<Option<BTreeMap<_, _>>>()?;
+        if fields.is_empty() || self.record_inputs.insert(*bind, (owner.clone(), call, *ordinal, fields)).is_some() {
+            return None;
+        }
+        Some(self)
     }
 
     pub(in crate::scalar) fn closed_owning_record_return(
@@ -2316,6 +2344,7 @@ impl<'a> ProjectedExtents<'a> {
             scalar_members.insert(point);
         }
         let mut typed_effects = scalar_calls.clone();
+        typed_effects.extend(self.record_inputs.values().map(|(_, call, _, _)| *call));
         for point in &self.cfg.points {
             let K::Call { target: ResolvedCallTarget::Core(CoreOperationId::ArrayLen), argument_points, .. } =
                 &point.kind else { continue; };
@@ -2516,6 +2545,8 @@ impl<'a> ProjectedExtents<'a> {
                 receipt.carrier.as_ref().map(|(owner, field)| (&field.structure, owner))))
             .chain(self.facts.indexed_carrier_roots.keys().map(|(owner, field)| (&field.structure, owner)))
             .chain(self.facts.indexed_carrier_installs.values().map(|((owner, field), _)| (&field.structure, owner)))
+            .chain(self.record_inputs.values().flat_map(|(owner, _, _, fields)|
+                fields.keys().map(move |field| (&field.structure, owner))))
             .chain(returning.as_ref().map(|output| (&output.field.structure, &output.source)))
             .chain(returning_record.iter().flat_map(|record|
                 record.fields.iter().map(move |field| (&field.structure, &record.owner))))
@@ -2830,11 +2861,27 @@ impl<'a> ProjectedExtents<'a> {
         }
         let recover_standard_origin = recovery_birth.is_some();
         let mut planned_bind_events = 0;
+        let mut received_record_fields = BTreeMap::new();
         for (&(block, item, position), definition) in &self.facts.definitions {
             let bind = match *definition {
                 BindingDefinition::Allocation { bind } | BindingDefinition::Initialized { bind, .. } => bind,
             };
             let Some(transitions) = transitions.get(&bind) else { continue; };
+            if let Some((owner, _, call, fields)) = self.record_inputs.get(&bind) {
+                let proved = transitions.iter().map(|transition| match transition {
+                    T::RecordInput { owner: actual, field, call: actual_call }
+                        if *actual == owner && actual_call == call => Some(*field),
+                    _ => None,
+                }).collect::<Option<BTreeSet<_>>>()?;
+                if proved.len() != transitions.len() || !proved.into_iter().eq(fields.keys())
+                    || received_record_fields.insert((block.0, item, position),
+                        (owner.clone(), call.0, fields.clone())).is_some()
+                    || !installs.insert(bind)
+                { return None; }
+                planned_bind_events += transitions.len();
+                owners.insert(owner);
+                continue;
+            }
             let events = bindings.entry((block.0, item, position)).or_default();
             for transition in transitions {
                 let (owner, element, kind) = match transition {
@@ -2874,7 +2921,7 @@ impl<'a> ProjectedExtents<'a> {
                             field: (*field).clone(), source: (*source).clone(), rhs: rhs.0,
                         })
                     }
-                    T::FieldReplacement { .. } | T::RootReplacement { .. } => return None,
+                    T::FieldReplacement { .. } | T::RootReplacement { .. } | T::RecordInput { .. } => return None,
                 };
                 if events.first().is_some_and(|prior: &EmittableProjectedBindingEvent| prior.owner != *owner
                     || std::mem::discriminant(&prior.kind) != std::mem::discriminant(&kind))
@@ -2987,7 +3034,7 @@ impl<'a> ProjectedExtents<'a> {
             indexed_root_release_points: root_release_at.into_keys().collect(), conditional_root_releases, conditional_children, branch_children, initially_absent_children, absent_child_joins,
             indexed_release_points: index_release_at.into_keys().collect(), indexed_borrows: indexed_loans.borrows,
             indexed_accesses: indexed_loans.reads, replacements, root_replacements, accesses, borrows,
-            elements: lanes.clone(), releases, returning, returning_record, returning_tree, inline_tree_abi: None, forwarded_tree: None, forwarded_checked: BTreeSet::new(), forwarded_other_checked: BTreeSet::new(), checked_indexed_alternatives, received_trees: BTreeMap::new(), formal_trees: BTreeMap::new(), tree_handoffs: BTreeMap::new(), tree_handoff_inputs: BTreeSet::new(), conditional_handoff_inputs: BTreeMap::new(), received_block_releases: BTreeMap::new(), indexed_branch_releases, recover_standard_origin, indexed_plain_releases, detached_releases, vacant_releases })
+            elements: lanes.clone(), releases, returning, returning_record, received_record_fields, returning_tree, inline_tree_abi: None, forwarded_tree: None, forwarded_checked: BTreeSet::new(), forwarded_other_checked: BTreeSet::new(), checked_indexed_alternatives, received_trees: BTreeMap::new(), formal_trees: BTreeMap::new(), tree_handoffs: BTreeMap::new(), tree_handoff_inputs: BTreeSet::new(), conditional_handoff_inputs: BTreeMap::new(), received_block_releases: BTreeMap::new(), indexed_branch_releases, recover_standard_origin, indexed_plain_releases, detached_releases, vacant_releases })
     }
 
     fn verify_closed_owner_flow<'b>(
@@ -3115,7 +3162,7 @@ impl<'a> ProjectedExtents<'a> {
         let mut conditional_root_releases = BTreeSet::new();
         for (&assignment, transition) in transitions.iter().flat_map(|(point, events)| events.iter().map(move |event| (point, event))) {
             let (from, key, transfer, detached) = match transition {
-                T::Construction { .. } | T::Standard { .. } => continue,
+                T::Construction { .. } | T::Standard { .. } | T::RecordInput { .. } => continue,
                 T::IndexedMove { source, transfer, .. } =>
                     ((*source, None), None, *transfer, Vacancy::IndexedMove),
                 T::RootReplacement { receipt, .. } =>
@@ -3356,6 +3403,9 @@ impl<'a> ProjectedExtents<'a> {
                         if let Some(children) = live.nested.remove(source) {
                             if live.nested.insert(owner, children).is_some() { return None; }
                         }
+                    }
+                    T::RecordInput { owner, field, .. } => {
+                        if !live.owners.insert((owner, Some(field))) { return None; }
                     }
                     T::FieldFromLiteral { owner, field, source, transfer, .. } => {
                         if !live.pending.remove(&(*transfer, None)) || !live.owners.insert((owner, Some(field))) {
@@ -3961,6 +4011,15 @@ impl<'a> ProjectedExtents<'a> {
                         if !at.contains(&event) { at.push(event); }
                         continue;
                     }
+                }
+            }
+            if let Probe::After(point, owner, [field]) = probe {
+                if let Some((actual, _, call, fields)) = self.record_inputs.get(&point) {
+                    if actual != owner || !fields.contains_key(field) { return None; }
+                    let event = ProjectedOwnerTransition::RecordInput { owner, field, call: *call };
+                    let at = transitions.entry(point).or_default();
+                    if !at.contains(&event) { at.push(event); }
+                    continue;
                 }
             }
             match self.step(probe)? {

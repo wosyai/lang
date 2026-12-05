@@ -4735,6 +4735,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     if types.places.get(&ordinal).is_some_and(aggregate::ordinary_value)
                         && matches!(types.places.get(&root), Some(ScalarType::Struct(id)) if id == &field.structure)
                         && (self.proof_points.ordinary_projected_carriers.contains(owner)
+                            || self.proof_points.owning_record_call_receivers.contains_key(owner)
                             || self.proof_points.indexed_carrier_roots.keys().any(|(carrier, _)| carrier == owner)
                             || self.proof_points.indexed_carrier_installs.values().any(|((carrier, _), _)| carrier == owner))
                     {
@@ -5051,6 +5052,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 let canonical = self.proof_place(place, ordinal).into_owned();
                 self.record_runtime_array_field_site(point, ordinal, &canonical, None);
                 if pointer_point.is_none() && (!self.proof_points.ordinary_projected_carriers.is_empty()
+                    || !self.proof_points.owning_record_call_receivers.is_empty()
                     || !self.proof_points.indexed_carrier_roots.is_empty()
                     || !self.proof_points.indexed_carrier_installs.is_empty()
                     || matches!(place, ScalarPlace::Field { base, .. } if matches!(base.as_ref(), ScalarPlace::Index { .. })))
@@ -5067,6 +5069,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             if self.capture_call_points && self.capture_projected_owners && pointer_point.is_none()
                 && aggregate::ordinary_value(ty)
                 && (self.proof_points.ordinary_projected_carriers.contains(binding)
+                    || self.proof_points.owning_record_call_receivers.contains_key(binding)
                     || self.proof_points.indexed_carrier_roots.keys().any(|(carrier, _)| carrier == binding)
                     || self.proof_points.indexed_carrier_installs.values().any(|((carrier, _), _)| carrier == binding))
             {

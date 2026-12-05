@@ -1178,6 +1178,19 @@ impl<'a> ScalarBuildValidation<'a> {
     }
 
     #[cfg(test)]
+    pub(crate) fn prove_record_receiver_fixture(
+        &self, module: usize, item: usize, producer: &control::ClosedProjectedOwner,
+    ) -> Option<control::ClosedProjectedOwner> {
+        let facts = self.results.callable_point_facts(module, item, None)?;
+        let mut inputs = facts.owning_record_call_receivers.values();
+        let (call, _, _, _) = inputs.next()?;
+        if inputs.next().is_some() { return None; }
+        self.results.projected_array_extents(module, item, None)?
+            .with_owning_record_input(*call, producer)?
+            .closed_plain_scalar_owner(&producer.elements, &BTreeSet::new())
+    }
+
+    #[cfg(test)]
     pub(crate) fn owning_record_receiver_count(&self, module: usize, item: usize) -> Option<usize> {
         let facts = self.results.callable_point_facts(module, item, None)?;
         Some(facts.owning_record_call_receivers.len())
