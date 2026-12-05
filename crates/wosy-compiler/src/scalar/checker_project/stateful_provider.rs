@@ -216,7 +216,7 @@ fn requirement_condition(body:&FunctionCallSites,at:OccurrenceOrdinal) -> Option
             // read-only lane throughout the executed nested predicate.
             let signature=body.checked_call_signatures.get(&at)?;
             if !matches!(signature.outputs.outputs.as_slice(),[output] if &output.ty==ty)
-                || !signature.parameters.iter().all(is_integer_type)
+                || !signature.parameters.iter().all(|p| *p==ScalarType::Bool || is_integer_type(p))
             { return None; }
             for (position, parameter) in signature.parameters.iter().enumerate() {
                 let OccurrenceNode::Expression(arg)=st.edges.get(&(
