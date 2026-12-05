@@ -17299,14 +17299,8 @@ fn run_private_named_after_startup(
     let (records, end, mut trace, mut active) = run_startup_authored_path_with_binary(&owner.prepared, cap, &[], qualified,
         authored, None, verified_rank.as_ref().map(|rank| (rank.target, ranked_sites)), reached_scalar_relation, wide_rank, &binary_bare, has_dormant,
         stop_after_qualified_authored_limit, &invoked)?;
-    if stop_after_qualified_authored_limit && end == StartupAuthoredCompletion::LimitReached {
-        return Ok((MainFlowProofReceipt {
-            active, directives: records, diagnostics: Vec::new(), contextual_diagnostic: None,
-            additional_contextual_diagnostics: Vec::new(), mixed_context_after_scalar: None, pointer_effect_diagnostic: None,
-            aggregate_diagnostics: Vec::new(), symbolic_diagnostic: None, additional_symbolic_diagnostics: Vec::new(),
-            entry_evidence: None,
-        }, end));
-    }
+    let selected_qualified_prefix = stop_after_qualified_authored_limit
+        && end == StartupAuthoredCompletion::LimitReached;
     if let Some(rank) = &mut verified_rank {
         if trace.wide_rank_recipe.is_some() {
             if !trace.ranked_observations.is_empty() || trace.wide_rank_observations.len() != ranked_sites.len() {
@@ -17329,14 +17323,21 @@ fn run_private_named_after_startup(
         active = true;
     }
     let mut effects = OrderedFailures { records, ..OrderedFailures::default() };
-    if trace.named_observations.len() != activation_count { return Err(ProjectCheck::Unsupported); }
-    // The execution already consumed the exact (origin, occurrence,
-    // target, role). Only those authenticated receipts can reach replay.
+    let observed_count=trace.named_observations.len();
+    if observed_count > activation_count || (!selected_qualified_prefix && observed_count != activation_count) {
+        return Err(ProjectCheck::Unsupported);
+    }
+    // The authored cutoff may precede a planned call. Replay the proved
+    // prefix, without dropping any observations or claiming the later call
+    // took place. Planned real call targets still aren't dormant roots.
     let invoked = invoked.into_iter().map(|(target, _)| target).collect::<HashSet<_>>();
+    let observed_targets=trace.named_observations.iter().map(|observation|observation.target).collect::<HashSet<_>>();
+    if !observed_targets.is_subset(&invoked) { return Err(ProjectCheck::Unsupported); }
+    let replayed = if selected_qualified_prefix { &observed_targets } else { &invoked };
     if let Some(observer) = &mut observer {
         if !shared_bare_targets.is_empty() {
             let mut costs = HashMap::with_capacity(shared_bare_targets.len());
-            for &target in shared_bare_targets.intersection(&invoked) {
+            for &target in shared_bare_targets.intersection(replayed) {
                 let group = if observer.first.0 == target { &observer.first.1 }
                     else { observer.other.get(&target).ok_or(ProjectCheck::Unsupported)? };
                 let MainFlowProofCases::Bare { first, rest } = &group.cases
@@ -17354,17 +17355,17 @@ fn run_private_named_after_startup(
                     trace.charge_formal_replay(1, cost).ok_or(ProjectCheck::Unsupported)?;
                     publish_capped_bare_observation(observer, observed);
                 } else {
-                    observe_capped_bare_receipt(observer, &mut trace, &invoked, None, observed)?;
+                    observe_capped_bare_receipt(observer, &mut trace, replayed, None, observed)?;
                 }
             }
-            if !observer.complete(&invoked) { return Err(ProjectCheck::Unsupported); }
-        } else if invoked.len() <= 1 && (activation_count <= 1 || plans.len() == 1) {
-            observe_capped_bare_receipts(observer, &mut trace, invoked.iter().copied().next(), None)?;
+            if !observer.complete(replayed) { return Err(ProjectCheck::Unsupported); }
+        } else if replayed.len() <= 1 && (observed_count <= 1 || plans.len() == 1) {
+            observe_capped_bare_receipts(observer, &mut trace, replayed.iter().copied().next(), None)?;
         } else {
             for observed in std::mem::take(&mut trace.named_observations) {
-                observe_capped_bare_receipt(observer, &mut trace, &invoked, None, observed)?;
+                observe_capped_bare_receipt(observer, &mut trace, replayed, None, observed)?;
             }
-            if !observer.complete(&invoked) { return Err(ProjectCheck::Unsupported); }
+            if !observer.complete(replayed) { return Err(ProjectCheck::Unsupported); }
         }
         active |= observer.active;
     }
