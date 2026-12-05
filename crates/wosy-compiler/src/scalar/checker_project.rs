@@ -4751,7 +4751,7 @@ fn prepared_float_initializer(
     use super::reference::{OccurrenceEdge,OccurrenceNode,OccurrenceParent};
     enum Task<'a> {
         Visit(&'a ScalarExpression,OccurrenceOrdinal),Binary(&'a BinaryOperator),Negate,
-        Bind((ByteSpan,ByteSpan)),Replace(Vec<(ByteSpan,ByteSpan)>),Leave((ByteSpan,ByteSpan)),
+        Bind(Vec<(ByteSpan,ByteSpan)>),Replace(Vec<(ByteSpan,ByteSpan)>),Leave((ByteSpan,ByteSpan)),
     }
     let child=|parent,edge| match structure.edges.get(&(OccurrenceParent::Expression(parent),edge))? {
         OccurrenceNode::Expression(at)=>Some(*at),_=>None,
@@ -4804,13 +4804,29 @@ fn prepared_float_initializer(
                             match (&item.kind,syntax_item) {
                                 (BlockItemKind::Binding(binding),ScalarBlockItem::LocalBinding(authored))=>{
                                     let BindingInitialization::Outputs(outputs)=&binding.initialization else {return None;};
-                                    let [receiver]=binding.receivers() else {return None;};
-                                    if receiver.ty!=*ty || receiver.contextual_storage.is_some() || !outputs.secondary.is_empty()
-                                        || receiver.span!=authored.name_span {return None;}
-                                    let identity=(block.span,receiver.span);
-                                    tasks.push(Task::Leave(identity));
-                                    statements.push(Task::Visit(&authored.value,outputs.primary));
-                                    statements.push(Task::Bind(identity));
+                                    let receivers=binding.receivers();
+                                    if receivers.len()!=outputs.secondary.len()+1 {return None;}
+                                    let mut identities=Vec::with_capacity(receivers.len());
+                                    for (position,receiver) in receivers.iter().enumerate() {
+                                        let span=if position==0 {authored.name_span}
+                                            else {authored.receivers.get(position)?.name_span};
+                                        if receiver.position!=position || receiver.ty!=*ty
+                                            || receiver.contextual_storage.is_some() || receiver.span!=span {return None;}
+                                        let ordinal=if position==0 {outputs.primary} else {
+                                            let super::control::BindingOutput::Evaluate {position:slot,expression}=
+                                                outputs.secondary.get(position-1)? else {return None;};
+                                            if *slot!=position || authored.output_values.get(position)?.position!=position
+                                                {return None;}
+                                            *expression
+                                        };
+                                        let super::ScalarBindingOutput::Evaluate(value)=authored.output_source(position)
+                                            else {return None;};
+                                        let identity=(block.span,receiver.span);
+                                        tasks.push(Task::Leave(identity));
+                                        statements.push(Task::Visit(value,ordinal));
+                                        identities.push(identity);
+                                    }
+                                    statements.push(Task::Bind(identities));
                                 }
                                 (BlockItemKind::Assignment {group},ScalarBlockItem::Assignment(authored))=>{
                                     let assignment=assignments?.get(&(group.block,group.item))?;
@@ -4844,8 +4860,11 @@ fn prepared_float_initializer(
                     _=>return None,
                 }
             }
-            Task::Bind(identity)=>{
-                if locals.insert(identity,values.pop()?).is_some() {return None;}
+            Task::Bind(identities)=>{
+                let start=values.len().checked_sub(identities.len())?;
+                for (identity,value) in identities.into_iter().zip(values.drain(start..)) {
+                    if locals.insert(identity,value).is_some() {return None;}
+                }
             }
             Task::Replace(identities)=>{
                 let start=values.len().checked_sub(identities.len())?;

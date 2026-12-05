@@ -6506,8 +6506,7 @@ fn startup_assignment_replaces_only_the_selected_lexical_binding() {
     }
 }
 
-#[test]
-fn startup_parallel_assignment_reads_both_previous_values() {
+fn check_startup_selected_lexical_pair(statements: &str) {
     for target in ["native", "wasm-wasip1"] {
         for (seed, code, diagnostic) in [("2.0", 74, b"positive".as_slice()), ("-2.0", 73, b"negative".as_slice())] {
             let project = Fixture::new();
@@ -6516,9 +6515,7 @@ fn startup_parallel_assignment_reads_both_previous_values() {
                     service=namespace dep "service.w";
                     f64 seed={seed};
                     service.outer(if (true) {{
-                        f64 q=seed;
-                        f64 r=-seed;
-                        q, r = r, q;
+                        {statements}
                         r-q
                     }} else {{ 0.0 }});
                     %%end"#));
@@ -6534,4 +6531,14 @@ fn startup_parallel_assignment_reads_both_previous_values() {
             }
         }
     }
+}
+
+#[test]
+fn startup_parallel_assignment_reads_both_previous_values() {
+    check_startup_selected_lexical_pair("f64 q=seed; f64 r=-seed; q,r = r,q;");
+}
+
+#[test]
+fn startup_independent_binding_results_keep_distinct_lexical_receivers() {
+    check_startup_selected_lexical_pair("f64 q,f64 r = -seed,seed;");
 }
