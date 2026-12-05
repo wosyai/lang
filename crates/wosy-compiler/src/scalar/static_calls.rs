@@ -704,7 +704,17 @@ impl<'a> ScalarBuildValidation<'a> {
                             }
                         }
                     }
-                    query.closed_plain_scalar_owner(&lanes, &BTreeSet::new())
+                    let ScalarItem::Function(function) = self.prepared.project.modules.get(module)?.items.get(item)? else {
+                        return None;
+                    };
+                    let ScalarType::Callable { outputs, .. } = &function.signature else { return None; };
+                    let [output] = outputs.outputs.as_slice() else { return None; };
+                    match &output.ty {
+                        ScalarType::Unit => query.closed_owners(&lanes, HashMap::new()),
+                        ty if reference::aggregate::ordinary_value(ty) =>
+                            query.closed_plain_scalar_owner(&lanes, &BTreeSet::new()),
+                        _ => None,
+                    }
                 })?;
         }
 
