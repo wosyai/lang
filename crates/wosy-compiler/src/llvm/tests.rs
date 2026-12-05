@@ -9880,31 +9880,31 @@ u64(bool) count = fn(short) { u8[] values = make(short); core.array_len(&values)
     ] {
         let text = source.replace("SHORT", short).replace("LONG", long);
         for layout in [ScalarTargetLayout::WASM32, ScalarTargetLayout::NATIVE64] {
-        let prepared = prepare_initializer_test(&text, layout);
-        let source = &prepared.project().modules[0].source;
-        let build = analyze_scalar_build(&prepared);
-        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
-        for (llvm, make, count) in [
-            (emit_scalar_build_single_module_llvm(&build), "make".into(), "count".into()),
-            (emit_scalar_build_project_llvm(&build), project_function_name(source, "make"), project_function_name(source, "count")),
-        ] {
-            let llvm = llvm.expect("runtime array conditional return").to_text();
-            let body = |symbol: &str| {
-                let signature = format!("@{symbol}(");
-                let definition = llvm.lines().find(|line| line.starts_with("define ") && line.contains(&signature)).expect("descriptor function definition");
-                llvm.split_once(definition).unwrap().1.split_once("\n}").unwrap().0
-            };
-            let make = body(&make);
-            assert!(make.contains("phi { ptr, i64 }"), "{make}");
-            assert!(make.contains("i64 2, 1") && make.contains("i64 3, 1"), "{make}");
-            assert_eq!(make.matches("call ptr @__wosy_core_alloc").count(), 2, "{make}");
-            assert!(!make.contains("call void @__wosy_core_free"), "{make}");
-            let count = body(&count);
-            assert_eq!(count.matches("call void @__wosy_core_free").count(), 1, "{count}");
+            let prepared = prepare_initializer_test(&text, layout);
+            let source = &prepared.project().modules[0].source;
+            let build = analyze_scalar_build(&prepared);
+            assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+            for (llvm, make, count) in [
+                (emit_scalar_build_single_module_llvm(&build), "make".into(), "count".into()),
+                (emit_scalar_build_project_llvm(&build), project_function_name(source, "make"), project_function_name(source, "count")),
+            ] {
+                let llvm = llvm.expect("runtime array conditional return").to_text();
+                let body = |symbol: &str| {
+                    let signature = format!("@{symbol}(");
+                    let definition = llvm.lines().find(|line| line.starts_with("define ") && line.contains(&signature)).expect("descriptor function definition");
+                    llvm.split_once(definition).unwrap().1.split_once("\n}").unwrap().0
+                };
+                let make = body(&make);
+                assert!(make.contains("phi { ptr, i64 }"), "{make}");
+                assert!(make.contains("i64 2, 1") && make.contains("i64 3, 1"), "{make}");
+                assert_eq!(make.matches("call ptr @__wosy_core_alloc").count(), 2, "{make}");
+                assert!(!make.contains("call void @__wosy_core_free"), "{make}");
+                let count = body(&count);
+                assert_eq!(count.matches("call void @__wosy_core_free").count(), 1, "{count}");
+            }
         }
     }
 }
-    }
 
 #[test]
 fn named_fixed_array_widens_to_owned_runtime_descriptor() {
