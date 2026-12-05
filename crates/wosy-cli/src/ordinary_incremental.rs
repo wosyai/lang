@@ -80,7 +80,9 @@ pub(super) fn try_retained_partition(
     artifact_profile: &ArtifactProfile,
 ) -> Result<bool, String> {
     let manifest_path = paths.output.join("artifact-manifest.json");
-    let Ok(Some(previous)) = select_for_run(&manifest_path) else { return Ok(false); };
+    let Some(previous) = select_for_run(&manifest_path)
+        .map_err(|error| format!("cannot read retained compiler generation: {error}"))?
+    else { return Ok(false); };
     let previous_manifest = previous.manifest();
     if previous_manifest.comptime.is_some() { return Ok(false); }
     let configuration_changed = previous_manifest.identity.configuration_identity != config_identity;
