@@ -17,6 +17,7 @@ mod diagnostics;
 mod diagnostic_report;
 mod publication_selection;
 #[cfg(target_os = "linux")]
+mod semantic_pins;
 mod semantic_selection;
 mod delta;
 mod current_view;
@@ -184,7 +185,7 @@ impl SqliteSourceState {
                  PRAGMA main.user_version = 1;
                  PRAGMA cst.user_version = 1;",
             )?,
-            (1..=7, 1) => {}
+            (1..=8, 1) => {}
             _ => return Err("incompatible local source state schema".into()),
         }
         if version < 2 {
@@ -233,6 +234,7 @@ impl SqliteSourceState {
                  PRAGMA main.user_version = 7;",
             )?;
         }
+        if version < 8 { semantic_pins::initialize(&tx)?; }
         tx.commit()?;
         Ok(Self { project, db, limits })
     }
