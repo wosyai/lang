@@ -67,7 +67,7 @@ pub(super) enum InitializerLogic {
 #[cfg(feature = "internal-checker")]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum HypotheticalArgument {
-    Boolean(InitializerPredicate),
+    Boolean(usize),
     Integer(Vec<StartupIntegerStep>),
     Float(InitializerFloatOperand),
 }

@@ -8704,7 +8704,7 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                     Logic::Not(child)
                 }
                 ScalarExpression::Call { arguments, .. } if hypothetical_types.is_some() => {
-                    let prepare = || {
+                    let mut prepare = || {
                         use super::checker_directive::{HypotheticalArgument as Argument,
                             InitializerFloatOperand as Float};
                         let WalkMode::ModuleInitialization { source, declarations } = &self.mode else { return None; };
@@ -8717,6 +8717,7 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                             = initialization_call_target(source, declarations, expression, names, hypothetical_types?,
                                 Some(signature), Some(&mut target)).ok()?
                         else { return None; };
+                        let mut boolean_nodes = Vec::new();
                         let args = arguments.iter().zip(&signature.parameters).map(|(arg, ty)| {
                             if self.occurrence_typing.checked_expression_type(arg)? != ty { return None; }
                             let cell = || {
@@ -8726,7 +8727,11 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                                 Some(span)
                             };
                             let value = match ty {
-                                ScalarType::Bool => Argument::Boolean(self.checked_initializer_predicate_atom(arg,names)?),
+                                ScalarType::Bool => {
+                                    let node=nodes.len()+boolean_nodes.len();
+                                    boolean_nodes.push((node,arg));
+                                    Argument::Boolean(node)
+                                },
                                 ScalarType::F32 | ScalarType::F64 => Argument::Float(
                                     super::checker_project::ranked_float::Atom::literal(arg,ty)
                                         .map(Float::Literal).or_else(|| cell().map(Float::Storage))?),
@@ -8736,7 +8741,10 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                             };
                             Some((ty.clone(), value))
                         }).collect::<Option<Vec<_>>>()?;
-                        Some(Logic::HypotheticalCall { declaration, target: target?, arguments: args })
+                        let target=target?;
+                        nodes.resize(nodes.len()+boolean_nodes.len(),Logic::Opaque);
+                        pending.extend(boolean_nodes);
+                        Some(Logic::HypotheticalCall { declaration,target,arguments:args })
                     };
                     prepare().unwrap_or(Logic::Opaque)
                 }

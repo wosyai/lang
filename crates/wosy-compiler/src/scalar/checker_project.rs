@@ -3327,7 +3327,7 @@ fn check_initializer_step<const COLLECT: bool, const PRIVATE_NESTED_SCALAR: bool
             let value = if let InitializerPredicate::Logic(nodes) = predicate {
                 if !allow_authored_startup { return Err(ProjectCheck::Unsupported); }
                 let mut plans = HashMap::new();
-                evaluate_initializer_logic(nodes, storage, |node| {
+                evaluate_initializer_logic(nodes, storage, |node, values| {
                     use super::checker_directive::InitializerLogic;
                     let InitializerLogic::HypotheticalCall { declaration, target, arguments } = node else { return None; };
                     let module = actual.project.modules.get(target.0)?;
@@ -3341,9 +3341,11 @@ fn check_initializer_step<const COLLECT: bool, const PRIVATE_NESTED_SCALAR: bool
                     if !plan.function.formals.iter().map(|(_,ty)|ty).eq(arguments.iter().map(|(ty,_)|ty)) {
                         return None;
                     }
-                    let formals = plan.function.formals.iter().zip(arguments).map(|((id, _),(ty,input))|
-                        Some((id.clone(), exact_hypothetical_argument(input,ty,storage)?)))
-                        .collect::<Option<HashMap<_,_>>>()?;
+                    if !arguments.iter().map(|(ty,_)|ty.clone()).eq(values.iter().map(ObservedExactValue::ty)) {
+                        return None;
+                    }
+                    let formals = plan.function.formals.iter().zip(values)
+                        .map(|((id,_),value)|(id.clone(),value.clone())).collect();
                     let (result, trace) = ordered_float_prefix::evaluate_observed_prefix(
                         &plan.certificate, Some(&plan.function), formals,
                         |declaration,index,field| {
@@ -4759,10 +4761,10 @@ fn try_symbolic_integer_initializer_call<'a, Observer: ActualIntegerObserver>(
 #[cfg(feature = "internal-checker")]
 fn evaluate_initializer_logic(
     nodes: &[super::checker_directive::InitializerLogic], storage: &HashMap<ByteSpan, InitializerValue<'_>>,
-    mut evaluate_call: impl FnMut(&super::checker_directive::InitializerLogic) -> Option<bool>,
+    mut evaluate_call: impl FnMut(&super::checker_directive::InitializerLogic,&[ObservedExactValue]) -> Option<bool>,
 ) -> Option<bool> {
-    walk_initializer_logic(nodes,storage,(),|(),_| Ok(()),|(),call|
-        evaluate_call(call).map(Some).ok_or(ProjectCheck::Unsupported))
+    walk_initializer_logic(nodes,storage,(),|(),_| Ok(()),|(),call,arguments|
+        evaluate_call(call,arguments).map(Some).ok_or(ProjectCheck::Unsupported))
         .ok().flatten()
 }
 
@@ -4770,21 +4772,26 @@ fn evaluate_initializer_logic(
 fn walk_initializer_logic<S:Copy>(
     nodes: &[super::checker_directive::InitializerLogic], storage: &HashMap<ByteSpan, InitializerValue<'_>>,
     root:S,child:impl Fn(S,super::reference::OccurrenceEdge)->Result<S,ProjectCheck>,
-    mut evaluate_call:impl FnMut(S,&super::checker_directive::InitializerLogic)->Result<Option<bool>,ProjectCheck>,
+    mut evaluate_call:impl FnMut(S,&super::checker_directive::InitializerLogic,&[ObservedExactValue])->Result<Option<bool>,ProjectCheck>,
 ) -> Result<Option<bool>,ProjectCheck> {
-    use super::checker_directive::InitializerLogic as Logic;
+    use super::checker_directive::{HypotheticalArgument as Argument,InitializerLogic as Logic};
     use super::reference::OccurrenceEdge as Edge;
-    enum Work<S> { Visit(usize,S),Not,Then(bool,usize,S) }
+    enum Work<S> {
+        Visit(usize,S),Not,Then(bool,usize,S),
+        Arguments { call:usize, at:S, next:usize, base:usize, collect:bool },
+    }
     let mut work=vec![Work::Visit(0,root)];
+    let mut values=Vec::new();
     let mut value=false;
     while let Some(step)=work.pop() {
         match step {
             Work::Visit(index,at)=> match nodes.get(index).ok_or(ProjectCheck::MissingRootOccurrences)? {
                 Logic::Opaque => return Err(ProjectCheck::Unsupported),
-                call @ (Logic::ActualCall | Logic::HypotheticalCall {..}) => {
-                    let Some(result)=evaluate_call(at,call)? else { return Ok(None); };
+                call @ Logic::ActualCall => {
+                    let Some(result)=evaluate_call(at,call,&[])? else { return Ok(None); };
                     value=result;
                 }
+                Logic::HypotheticalCall {..} => work.push(Work::Arguments {call:index,at,next:0,base:values.len(),collect:false}),
                 Logic::Atom(atom) => value=evaluate_initializer_predicate(atom,storage,false).ok_or(ProjectCheck::Unsupported)?,
                 Logic::And(left,right) | Logic::Or(left,right) => work.extend([
                     Work::Then(matches!(nodes[index],Logic::And(..)),*right,at),
@@ -4795,6 +4802,24 @@ fn walk_initializer_logic<S:Copy>(
             Work::Not => value=!value,
             Work::Then(on,next,at) if value==on => work.push(Work::Visit(next,child(at,Edge::BinaryRight)?)),
             Work::Then(..) => {}
+            Work::Arguments {call,at,next,base,collect} => {
+                if collect { values.push(ObservedExactValue::Boolean(value)); }
+                let node=nodes.get(call).ok_or(ProjectCheck::MissingRootOccurrences)?;
+                let Logic::HypotheticalCall { arguments,.. }=node else { return Err(ProjectCheck::MissingRootOccurrences); };
+                if let Some((ty,argument))=arguments.get(next) {
+                    if let Argument::Boolean(child)=argument {
+                        work.push(Work::Arguments {call,at,next:next+1,base,collect:true});
+                        work.push(Work::Visit(*child,at));
+                    } else {
+                        values.push(exact_hypothetical_argument(argument,ty,storage).ok_or(ProjectCheck::Unsupported)?);
+                        work.push(Work::Arguments {call,at,next:next+1,base,collect:false});
+                    }
+                } else {
+                    let Some(result)=evaluate_call(at,node,&values[base..])? else { return Ok(None); };
+                    values.truncate(base);
+                    value=result;
+                }
+            }
         }
     }
     Ok(Some(value))
@@ -4819,7 +4844,7 @@ fn run_actual_initializer_logic(
         let Some(OccurrenceNode::Expression(site))=topology.structure.edges.get(&(OccurrenceParent::Expression(at),edge))
             else { return Err(ProjectCheck::MissingRootOccurrences); };
         Ok(*site)
-    },|at,node| {
+    },|at,node,_| {
         if !matches!(node,super::checker_directive::InitializerLogic::ActualCall)
             || topology.structure.checked_types.expressions.get(&at)!=Some(&ScalarType::Bool)
         { return Err(ProjectCheck::MissingRootOccurrences); }
@@ -4856,7 +4881,7 @@ fn exact_hypothetical_argument(
     use super::checker_directive::{HypotheticalArgument as Argument, InitializerFloatOperand as Float};
     use ranked_float::Atom;
     let value = match input {
-        Argument::Boolean(value) => ObservedExactValue::Boolean(evaluate_initializer_predicate(value,storage,false)?),
+        Argument::Boolean(_) => return None,
         Argument::Integer(tape) => ObservedExactValue::Integer(ty.clone(), evaluate_startup_integer_expression(tape, storage)?),
         Argument::Float(Float::Literal(Atom::Single(bits))) =>
             ObservedExactValue::F32(super::checker_flow::projected_f32::ExactF32::checked_bits(*bits)?),
@@ -4902,7 +4927,7 @@ fn evaluate_initializer_predicate(
         #[cfg(feature = "internal-checker")]
         InitializerPredicate::Logic(nodes) => {
             if !allow_logic { return None; }
-            evaluate_initializer_logic(nodes, storage, |_| None)
+            evaluate_initializer_logic(nodes, storage, |_,_| None)
         }
         InitializerPredicate::Boolean(value) => Some(*value),
         InitializerPredicate::BooleanStorage(span) => match storage.get(span)? {
