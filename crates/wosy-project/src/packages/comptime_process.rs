@@ -229,11 +229,15 @@ impl super::ComptimeScratch {
         };
         check_inputs()?;
         let builder = execute_selected_comptime_tool(builder, None, deadline, cancelled)?;
-        if !builder.status().success() { return Err(io::Error::other("selected comptime builder failed")); }
+        if !builder.status().success() {
+            return Err(io::Error::other(format!("selected comptime builder failed: {}", builder.status())));
+        }
         check_inputs()?;
         let (module_file, module_len, module) = self.observe_owned_module(input.max_module_bytes)?;
         let runner = execute_selected_comptime_tool(runner, Some(input.max_stdout), deadline, cancelled)?;
-        if !runner.status().success() { return Err(io::Error::other("selected comptime runner failed")); }
+        if !runner.status().success() {
+            return Err(io::Error::other(format!("selected comptime runner failed: {}", runner.status())));
+        }
         check_inputs()?;
         let (after, after_len, after_digest) = self.observe_owned_module(input.max_module_bytes)?;
         use std::os::unix::fs::MetadataExt;
