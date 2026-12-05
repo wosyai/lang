@@ -1,0 +1,13 @@
+[[steps]]
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[steps]]
+write = "src/main.w"
+contents = "%%start\ni32 result = ;\n%%end\n"
+
+
+[[assert]]
+command = ["wosy", "run", "app"]
+exit = 1
+stderr_contains = ["artifact manifest is stale"]

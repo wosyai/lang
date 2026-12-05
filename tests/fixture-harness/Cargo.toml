@@ -1,0 +1,13 @@
+[package]
+name = "parse-fixture-harness"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace]
+
+[dependencies]
+serde_json = "1"
+toml_edit = "0.22"
+wasmtime = "48.0.1"
+wasmtime-wasi = "48.0.1"

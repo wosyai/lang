@@ -1,0 +1,15 @@
+[[steps]]
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "app"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+
+[[assert]]
+source = "project/src/bad_import.w"
+command = ["wosy", "build", "app"]
+exit = 1
+stderr_contains = ["src/main.w", "src/a-b.w", "snake_case"]

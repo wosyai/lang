@@ -1,0 +1,8 @@
+[[steps]]
+command = ["wosy", "parse", "app"]
+exit = 0
+
+[[assert]]
+command = ["python", "-c", "import sys; sys.stdout.buffer.write(open('.wosy/cst/current.json', 'rb').read())"]
+exit = 0
+stdout = "expected/cst.json"

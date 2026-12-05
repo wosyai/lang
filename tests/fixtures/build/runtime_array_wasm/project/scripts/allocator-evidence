@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+import subprocess
+import sys
+
+runtime = ".wosy/artifacts/app/dev/main/runtime.ll"
+evidence = """target triple = \"wasm32-wasi\"
+declare ptr @__wosy_core_alloc(i64, i64)
+declare void @__wosy_core_free(ptr)
+declare i32 @llvm.wasm.memory.size.i32(i32)
+declare void @proc_exit(i32) #0
+attributes #0 = { \"wasm-import-module\"=\"wasi_snapshot_preview1\" \"wasm-import-name\"=\"proc_exit\" }
+define void @_start() {
+entry:
+  %unit_pointer = call ptr @__wosy_core_alloc(i64 1, i64 1)
+  %unit_allocated = icmp ne ptr %unit_pointer, null
+  br i1 %unit_allocated, label %release_unit, label %failed
+release_unit:
+  call void @__wosy_core_free(ptr %unit_pointer)
+  %reused_unit = call ptr @__wosy_core_alloc(i64 1, i64 1)
+  %reused_unit_allocated = icmp ne ptr %reused_unit, null
+  br i1 %reused_unit_allocated, label %reuse_unit, label %failed
+reuse_unit:
+  %reused_unit_matches = icmp eq ptr %unit_pointer, %reused_unit
+  br i1 %reused_unit_matches, label %release_reused_unit, label %failed
+release_reused_unit:
+  call void @__wosy_core_free(ptr %reused_unit)
+  br label %allocate_aligned
+allocate_aligned:
+  %pointer = call ptr @__wosy_core_alloc(i64 1, i64 64)
+  %allocated = icmp ne ptr %pointer, null
+  br i1 %allocated, label %alignment, label %failed
+alignment:
+  %address = ptrtoint ptr %pointer to i32
+  %mask = and i32 %address, 63
+  %is_aligned = icmp eq i32 %mask, 0
+  br i1 %is_aligned, label %release, label %failed
+release:
+  call void @__wosy_core_free(ptr %pointer)
+  %reused = call ptr @__wosy_core_alloc(i64 1, i64 64)
+  %is_reused = icmp eq ptr %pointer, %reused
+  br i1 %is_reused, label %release_reused, label %failed
+release_reused:
+  call void @__wosy_core_free(ptr %reused)
+  %large = call ptr @__wosy_core_alloc(i64 1024, i64 8)
+  %large_allocated = icmp ne ptr %large, null
+  br i1 %large_allocated, label %allocate_small, label %failed
+allocate_small:
+  %small = call ptr @__wosy_core_alloc(i64 1, i64 8)
+  %small_allocated = icmp ne ptr %small, null
+  br i1 %small_allocated, label %release_large, label %failed
+release_large:
+  call void @__wosy_core_free(ptr %large)
+  br label %release_small
+release_small:
+  call void @__wosy_core_free(ptr %small)
+  %pages_before = call i32 @llvm.wasm.memory.size.i32(i32 0)
+  %reused_large = call ptr @__wosy_core_alloc(i64 1024, i64 8)
+  %reused_large_matches = icmp eq ptr %large, %reused_large
+  br i1 %reused_large_matches, label %pages_after, label %failed
+pages_after:
+  %pages_after_count = call i32 @llvm.wasm.memory.size.i32(i32 0)
+  %did_not_grow = icmp eq i32 %pages_before, %pages_after_count
+  br i1 %did_not_grow, label %retain_small, label %failed
+retain_small:
+  %reused_small = call ptr @__wosy_core_alloc(i64 1, i64 8)
+  %reused_small_matches = icmp eq ptr %small, %reused_small
+  br i1 %reused_small_matches, label %overflow, label %failed
+overflow:
+  %overflow_pointer = call ptr @__wosy_core_alloc(i64 -1, i64 64)
+  %overflow_failed = icmp eq ptr %overflow_pointer, null
+  br i1 %overflow_failed, label %complete, label %failed
+complete:
+  call void @__wosy_core_free(ptr %reused_large)
+  call void @__wosy_core_free(ptr %reused_small)
+  ret void
+failed:
+  call void @proc_exit(i32 17)
+  unreachable
+}
+"""
+with open("allocator-evidence.ll", "w", encoding="utf-8") as file:
+    file.write(evidence)
+subprocess.run(["clang", "--target=wasm32-wasi", "-c", "-x", "ir", "allocator-evidence.ll", "-o", "allocator-evidence.o"], check=True)
+subprocess.run(["clang", "--target=wasm32-wasi", "-c", "-x", "ir", runtime, "-o", "allocator-runtime.o"], check=True)
+subprocess.run(["wasm-ld", "--no-entry", "--allow-undefined", "--export=_start", "allocator-evidence.o", "allocator-runtime.o", "-o", "allocator-evidence.wasm"], check=True)
+subprocess.run(["wasmtime", "run", "allocator-evidence.wasm"], check=True)
+subprocess.run(["clang", "--target=wasm32-wasi", "-c", "-x", "ir", "scripts/allocator-fragmentation.ll", "-o", "allocator-fragmentation.o"], check=True)
+subprocess.run(["wasm-ld", "--no-entry", "--export=_start", "--initial-memory=196608", "--max-memory=196608", "allocator-fragmentation.o", "allocator-runtime.o", "-o", "allocator-fragmentation.wasm"], check=True)
+subprocess.run(["wasmtime", "run", "allocator-fragmentation.wasm"], check=True)
+subprocess.run(["clang", "--target=wasm32-wasi", "-c", "-x", "ir", "scripts/allocator-layout.ll", "-o", "allocator-layout.o"], check=True)
+subprocess.run(["wasm-ld", "--no-entry", "--export=_start", "allocator-layout.o", "allocator-runtime.o", "-o", "allocator-layout.wasm"], check=True)
+subprocess.run(["wasmtime", "run", "allocator-layout.wasm"], check=True)
+with open("allocator-panic.ll", "w", encoding="utf-8") as file:
+    file.write("target triple = \"wasm32-wasi\"\ndeclare void @__wosy_core_system_panic()\ndefine void @_start() { entry: call void @__wosy_core_system_panic() unreachable }\n")
+subprocess.run(["clang", "--target=wasm32-wasi", "-c", "-x", "ir", "allocator-panic.ll", "-o", "allocator-panic.o"], check=True)
+subprocess.run(["wasm-ld", "--no-entry", "--allow-undefined", "--export=_start", "allocator-panic.o", "allocator-runtime.o", "-o", "allocator-panic.wasm"], check=True)
+panic = subprocess.run(["wasmtime", "run", "allocator-panic.wasm"])
+sys.exit(0 if panic.returncode == 1 else 1)
