@@ -2111,15 +2111,10 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
             let NamespaceTarget::Bound(target) = target else { return Err(ProjectCheck::Unsupported); };
             #[cfg(feature = "internal-checker")]
             if let Some(search) = failures.as_deref_mut().and_then(|effects| effects.startup_search.as_mut()) {
-                if source.project != target.project || source.package != target.package {
-                    // The exact typed namespace dispatch is part of this
-                    // startup path, independently of its package's own roots.
-                    let imported=*ordinals.get(target).ok_or(ProjectCheck::RootSourceOutsideInitOrder)?;
-                    if !search.borrow().proof_free_scalar_initializers
-                        || !definitions_only_namespace(calls,imported,target) {
-                        return Err(ProjectCheck::Unsupported);
-                    }
-                }
+                // This edge is an actual typed import in main, not a
+                // request to enumerate the dependency's independent roots.
+                // The same initialization frame and visit ordering applies
+                // whether its source belongs to this package or another.
                 search.borrow_mut().append(failure_search::PathStep::Namespace {
                     binding:wosy_syntax::SourceSpan::new(source.clone(),*binding_span),target:target.clone(),
                 }).ok_or(ProjectCheck::Unsupported)?;
@@ -14187,14 +14182,11 @@ impl PreparedScalarOrderedCheck {
                 => (owner.prepared, startup_count),
             _ => return Err(ScalarOrderedCheckerOutcome::Unsupported),
         };
-        let (project, calls) = owner.parts();
+        let (project, _) = owner.parts();
         let startup = project.modules.get(..startup_count).ok_or(ScalarOrderedCheckerOutcome::Unsupported)?;
         let (root, ordinals) = package_startup_order(project, startup).map_err(configured_ordered_error)?;
-        if startup.iter().enumerate().any(|(ordinal,module)|
-            (module.source.project != root.project || module.source.package != root.package)
-                && !definitions_only_namespace(calls,ordinal,&module.source))
-            || (self.scope != ScalarCheckerScope::CurrentPackage
-                && project.modules[startup_count..].iter().any(|module| !is_linked_access_source(&module.source)))
+        if self.scope != ScalarCheckerScope::CurrentPackage
+            && project.modules[startup_count..].iter().any(|module| !is_linked_access_source(&module.source))
         { return Err(ScalarOrderedCheckerOutcome::Unsupported); }
         // Match the incumbent's authoritative zero-obligation outcome on
         // this exact prepared proof-free owner. An empty deferred-root map

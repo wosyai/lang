@@ -2237,6 +2237,44 @@ fn reached_qualified_scalar_result_keeps_its_original_unit_continuation() {
 }
 
 #[test]
+fn imported_package_initializes_once_at_first_reached_namespace_in_bounded_check() {
+    let app = format!(r#"%%start
+        first = namespace foreign "library.w";
+        {}
+        second = namespace foreign "library.w";
+        {}
+    %%end"#, require("app", 52, "app.txt"), require("after", 53, "after.txt"));
+    for layout in ["native", "wasm-wasip1"] {
+        for provider_passes in [false, true] {
+            let project = Fixture::new();
+            project.package("", layout, "dev", "[dependencies.foreign]\npath = \"foreign\"", &app);
+            project.package("foreign", layout, "dev", "", "%%start\n%%end");
+            let requirement = require("foreign", 51, "foreign.txt").replacen(
+                "false", if provider_passes { "seed == 7" } else { "seed != 7" }, 1);
+            let provider = format!("%%start\n i8 seed = 7; {requirement} \n%%end");
+            fs::write(project.0.join("foreign/src/library.w"), provider).unwrap();
+            for scope in ["--main-flow-only", "--declared-package"] {
+                let (first, status) = if provider_passes { ("app", 52) } else { ("foreign", 51) };
+                let result = project.run(&[scope, "--max-errors=1"]);
+                assert_terminal(&result, status, first.as_bytes(), format!("[{first}]").as_bytes());
+                assert_eq!(fs::read(project.output().join(format!("{first}.txt"))).unwrap(), first.as_bytes());
+                assert!(!project.output().join("after.txt").exists());
+                assert!(!project.output().join(if provider_passes { "foreign.txt" } else { "app.txt" }).exists());
+                project.clear();
+                let result = project.run(&[scope, "--all-errors"]);
+                let (stdout, stderr) = if provider_passes { ("appafter", "[app][after]") }
+                    else { ("foreignappafter", "[foreign][app][after]") };
+                assert_terminal(&result, status, stdout.as_bytes(), stderr.as_bytes());
+                assert_eq!(fs::read(project.output().join("app.txt")).unwrap(), b"app");
+                assert_eq!(fs::read(project.output().join("after.txt")).unwrap(), b"after");
+                assert_eq!(project.output().join("foreign.txt").exists(), !provider_passes);
+                project.clear();
+            }
+        }
+    }
+}
+
+#[test]
 fn reached_integer_result_from_the_imported_package_resumes_the_selected_caller() {
     let source=r#"%%start
         lib=namespace foreign "library.w";
