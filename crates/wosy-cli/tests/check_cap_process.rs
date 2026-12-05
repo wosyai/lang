@@ -2692,18 +2692,20 @@ fn qualified_startup_branch_yields_the_original_width_and_selected_float_state()
     let rest=require("last",62,"last.txt");
     for layout in ["native","wasm-wasip1"] {
         for width in ["f32","f64"] {
-            for flag in [true,false] {
+            for (getter,flag) in [(false,true),(false,false),(true,true),(true,false)] {
+                let selected=if getter {"lib.read()"} else {"lib.value"};
                 let app=format!(r#"%%start
                     lib=namespace foreign "source.w";
-                    {width} selected=if (lib.flag) {{ lib.value }} else {{ 0.25 + 0.25 }};
+                    {width} selected=if (lib.flag) {{ {selected} }} else {{ 0.25 + 0.25 }};
                     {checked}
                     {rest}
                 %%end"#);
                 let project=Fixture::new();
                 project.package("",layout,"dev","[dependencies.foreign]\npath = \"foreign\"",&app);
                 project.package("foreign",layout,"dev","","%%start\n%%end");
+                let read=if getter {format!("{width}() read=fn{{value}};")} else {String::new()};
                 fs::write(project.0.join("foreign/src/source.w"),format!(
-                    "%%start bool flag={flag}; {width} value=0.25; value=1.0+0.000000059604644775390625; %%end")).unwrap();
+                    "%%start bool flag={flag}; {width} value=0.25; value=1.0+0.000000059604644775390625; {read} %%end")).unwrap();
                 let passes=width=="f32"&&flag;
                 for scope in ["--main-flow-only","--declared-package"] {
                     for (budget,all) in [("--max-errors=1",false),("--all-errors",true)] {

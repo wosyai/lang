@@ -2524,28 +2524,10 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                 #[cfg(feature = "internal-checker")]
                 (ty, _) if observed_scalar_getter.is_some() => {
                     let (target,value) = observed_scalar_getter.ok_or(ProjectCheck::Unsupported)?;
-                    if let Some(trace) = failures.as_deref().and_then(|effects| effects.startup_search.as_ref()) {
-                        let span = topology.occurrences.get(outputs.primary.0)
-                            .ok_or(ProjectCheck::MissingRootOccurrences)?.span;
-                        let site = wosy_syntax::SourceSpan::new(source.clone(),span);
-                        let mut trace = trace.borrow_mut();
-                        trace.append(failure_search::PathStep::Call(site.clone())).ok_or(ProjectCheck::Unsupported)?;
-                        trace.append(failure_search::PathStep::Return(site)).ok_or(ProjectCheck::Unsupported)?;
-                    }
-                    actual.note_reached(target);
-                    match value {
-                        ObservedExactValue::Integer(_,value) => InitializerValue::Integer {ty,value:Cow::Owned(value)},
-                        ObservedExactValue::Boolean(value) => InitializerValue::Boolean(value),
-                        ObservedExactValue::F32(value) => InitializerValue::PassiveFloat { _atom:ranked_float::Atom::Single(value.0) },
-                        ObservedExactValue::F64(value) => InitializerValue::PassiveFloat { _atom:ranked_float::Atom::Double(value) },
-                        _ => return Err(ProjectCheck::Unsupported),
-                    }
+                    record_observed_initializer_call(actual,topology,source,outputs.primary,target,failures)?;
+                    initialized_exact_scalar_value(value,ty).ok_or(ProjectCheck::Unsupported)?
                 },
-                (ty, expression) if is_integer_type(ty)
-                    || (COLLECT && matches!(ty, ScalarType::Bool | ScalarType::Char)
-                        && matches!(expression, ScalarExpression::Call { .. })) =>
-                {
-                    #[cfg(feature = "internal-checker")]
+                #[cfg(feature = "internal-checker")]
                     let wide = if COLLECT && is_integer_type(ty) && receiver.contextual_storage.is_none()
                         && matches!(expression, ScalarExpression::Call { .. })
                         && !failures.as_ref().and_then(|effects| effects.startup_search.as_ref())
@@ -2870,6 +2852,36 @@ impl<'a> PreparedScalarGetter<'a> {
         let ObservedExactValue::Boolean(value) = result else { return None; };
         Some(ObservedExactValue::Boolean(!value))
     }
+}
+
+#[cfg(feature = "internal-checker")]
+fn initialized_exact_scalar_value<'a>(value:ObservedExactValue,ty:&'a ScalarType)->Option<InitializerValue<'a>> {
+    match (ty,value) {
+        (ScalarType::Bool,ObservedExactValue::Boolean(value))=>Some(InitializerValue::Boolean(value)),
+        (ty,ObservedExactValue::Integer(actual,value)) if ty==&actual =>
+            Some(InitializerValue::Integer {ty,value:Cow::Owned(value)}),
+        (ScalarType::F32,ObservedExactValue::F32(value))=>
+            Some(InitializerValue::PassiveFloat { _atom:ranked_float::Atom::Single(value.0) }),
+        (ScalarType::F64,ObservedExactValue::F64(value))=>
+            Some(InitializerValue::PassiveFloat { _atom:ranked_float::Atom::Double(value) }),
+        _=>None,
+    }
+}
+
+#[cfg(feature = "internal-checker")]
+fn record_observed_initializer_call(
+    actual:&mut CheckedCalls<'_,impl ActualIntegerObserver>,topology:&ModuleInitializationTopology,
+    source:&SourceIdentity,site:OccurrenceOrdinal,target:PreparedCallable,failures:&mut Option<&mut OrderedFailures>,
+)->Result<(),ProjectCheck> {
+    if let Some(trace)=failures.as_deref().and_then(|effects|effects.startup_search.as_ref()) {
+        let span=topology.occurrences.get(site.0).ok_or(ProjectCheck::MissingRootOccurrences)?.span;
+        let occurrence=wosy_syntax::SourceSpan::new(source.clone(),span);
+        let mut trace=trace.borrow_mut();
+        trace.append(failure_search::PathStep::Call(occurrence.clone())).ok_or(ProjectCheck::Unsupported)?;
+        trace.append(failure_search::PathStep::Return(occurrence)).ok_or(ProjectCheck::Unsupported)?;
+    }
+    actual.note_reached(target);
+    Ok(())
 }
 
 #[cfg(feature = "internal-checker")]
@@ -3906,13 +3918,7 @@ fn selected_startup_scalar<'a>(
                 topology.identities.members.get(&occurrence) else { return Err(ProjectCheck::Unsupported); };
             let value=reads.and_then(|reads|reads.observed_member(*qualifier,declaration,expected))
                 .ok_or(ProjectCheck::Unsupported)?;
-            match value {
-                ObservedExactValue::Boolean(value)=>InitializerValue::Boolean(value),
-                ObservedExactValue::Integer(_,value)=>InitializerValue::Integer {ty:expected,value:Cow::Owned(value)},
-                ObservedExactValue::F32(value)=>InitializerValue::PassiveFloat { _atom:ranked_float::Atom::Single(value.0) },
-                ObservedExactValue::F64(value)=>InitializerValue::PassiveFloat { _atom:ranked_float::Atom::Double(value) },
-                _=>return Err(ProjectCheck::Unsupported),
-            }
+            initialized_exact_scalar_value(value,expected).ok_or(ProjectCheck::Unsupported)?
         }
         syntax if matches!(expected,ScalarType::F32|ScalarType::F64)
             && !matches!(syntax,ScalarExpression::Call { .. }) => {
@@ -3923,7 +3929,18 @@ fn selected_startup_scalar<'a>(
                 .ok_or(ProjectCheck::Unsupported)?;
             InitializerValue::PassiveFloat { _atom:atom }
         }
-        ScalarExpression::Call { .. } => {
+        ScalarExpression::Call { receiver, arguments, .. } => {
+            if receiver.is_some() && arguments.is_empty()
+                && actual.initializer_proof_site(topology,source,occurrence,failures.as_deref()).is_none()
+            {
+                if let Some((target,value))=reads.filter(|reads|reads.live.is_none_or(|live|live.get()))
+                    .and_then(|reads|initialized_qualified_scalar_getter(
+                        actual,topology,source,occurrence,expected,visits,reads.storage))
+                {
+                    record_observed_initializer_call(actual,topology,source,occurrence,target,failures)?;
+                    return initialized_exact_scalar_value(value,expected).map(Some).ok_or(ProjectCheck::Unsupported);
+                }
+            }
             if let Some(reads)=reads {reads.invalidate_after_unprojected_call();}
             let value = match run_scalar_initializer_call(
                 topology, actual, source, occurrence, expected, None, storage, failures, visits, false, None,
