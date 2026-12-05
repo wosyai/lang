@@ -489,21 +489,6 @@ fn export_shapes(plan: &super::RootedExportedComptime) -> Vec<PreparedPairEvalua
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn rooted_export_input_roster(
-    plan: &super::RootedExportedComptime, configuration_inputs: NodeId,
-    observed: &wosy_project::packages::OwnedLocalComptimeInputs,
-) -> Result<Vec<wosy_protocol::ComptimeInputs>> {
-    let tools = observed.declarations().tools();
-    if observed.project() != std::path::Path::new(plan.project()) || observed.site() != plan.id()
-        || observed.configuration_identity() != configuration_inputs.0
-        || tools.target() != plan.target() || tools.profile() != plan.profile()
-        || !observed.declarations().parameters().is_empty()
-    { return Err("observed inputs differ from the selected exported comptime scope".into()); }
-    concrete_comptime_input_roster(plan.authored_cst(), plan.id(), plan.compiler_image(),
-        plan.target(), plan.profile(), observed, &export_shapes(plan))
-}
-
-#[cfg(target_os = "linux")]
 pub(super) fn concrete_comptime_input_roster(
     authored_cst: NodeId, id: &str, compiler_image: NodeId, target: &str, profile: &str,
     observed: &wosy_project::packages::OwnedLocalComptimeInputs, expected: &[PreparedPairEvaluatorShape],

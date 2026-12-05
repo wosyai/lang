@@ -1922,6 +1922,9 @@ u32 tied = first ^ second;
     assert_eq!(chosen().manifest_path(), refreshed.manifest_path());
     assert_eq!(builder_calls(), b"build\n".repeat(3));
     assert_eq!(fs::read(&order).unwrap(), b"14\n10\n".repeat(4));
+    // Restore the working runner so a wrongly launched evaluator would
+    // append to the order log during the inactive-plan test below.
+    fs::write(root.join("ordered_runner.py"), include_str!("fixtures/ordinary_wasip1_pair.py")).unwrap();
 
     // A second body capturing the first is outside the closed plan; do
     // not run any of the batch or admit a result for the supported prefix.
@@ -2299,6 +2302,7 @@ u32() unknown = fn { solve(nonliteral(), 1) };
     assert!(stderr.contains("replacement ordered runner executed") && stderr.contains("exit status: 73"), "{stderr}");
     assert_eq!(count("final-builds"), builder_calls);
     assert_eq!(chosen("dev").manifest_path(), current.manifest_path());
+    fs::write(project.join("ordered_runner.py"), include_str!("fixtures/ordinary_wasip1_pair.py")).unwrap();
 
     // Making the unknown edge reachable rejects the complete plan before
     // any selected evaluator or the final artifact builder is called.
@@ -2306,6 +2310,7 @@ u32() unknown = fn { solve(nonliteral(), 1) };
     fs::write(&manifest_path, revised_manifest.replace("replica = \"first\"", "replica = \"unknown\"")).unwrap();
     assert!(!command("build", "dev").status.success());
     assert_eq!(fs::read(order).unwrap(), prior);
+    assert_eq!(count("final-builds"), builder_calls);
     assert_eq!(chosen("dev").manifest_path(), current.manifest_path());
 }
 
@@ -2354,7 +2359,7 @@ fn typed_aggregate_success(root: &Path, verb: &str) -> std::process::Output {
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires ordinary clang, wasm-ld, python3 and wasmtime on PATH"]
-fn ordinary_cli_replays_exact_typed_aggregate_terminal_after_restart() {
+fn ordinary_cli_executes_exact_typed_aggregate_terminal_after_restart() {
     use wosy_project::SelectedArtifactGeneration;
     let fixture = Scratch::new();
     let root = &fixture.0;
