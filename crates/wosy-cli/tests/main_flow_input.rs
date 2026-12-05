@@ -813,28 +813,28 @@ mod native_check_boundary {
         // Fixture tests the real store and native binding, not the solver.
         struct GraphCodec { stale_dependency: bool }
         impl NativeMainFlowChecker for GraphCodec {
-            type Evidence = u8;
+            type Evidence = u64;
             fn version(&self) -> NativeMainFlowVersion {
                 NativeMainFlowVersion { image: [51; 32], semantics: [52; 32], evidence_schema: [53; 32] }
             }
             fn accepts_verified_local_graphs(&self) -> bool { true }
             fn exact_checkpoint_codec(&self) -> Option<[u8; 32]> { Some([54; 32]) }
-            fn encode_exact_checkpoint(&self, report: &NativeCheckReport<u8>) -> Result<Option<Vec<u8>>, CheckError> {
+            fn encode_exact_checkpoint(&self, report: &NativeCheckReport<u64>) -> Result<Option<Vec<u8>>, CheckError> {
                 let [NativeCheckEntry::Evidence { owned, .. }] = report.ordered() else { panic!("missing evidence"); };
-                Ok(Some(vec![*owned]))
+                Ok(Some(owned.to_be_bytes().to_vec()))
             }
             fn decode_exact_checkpoint(&self, source: &NativeMainFlowSource, bytes: &[u8])
-                -> Result<Option<NativeCheckReport<u8>>, CheckError> {
-                assert_eq!(bytes, [source.layout().pointer_size]);
+                -> Result<Option<NativeCheckReport<u64>>, CheckError> {
+                assert_eq!(bytes, source.layout().pointer_size.to_be_bytes());
                 let (modules, _) = source.local_graph().expect("verified local graph");
                 let mut origin = modules.canonical_modules().nth(1).unwrap().source.clone();
                 if self.stale_dependency { origin.revision.push_str("-old"); }
                 Ok(Some(NativeCheckReport::from_ordered(vec![NativeCheckEntry::Evidence {
-                    origin: SourceSpan::new(origin, ByteSpan::new(0, 1)), owned: bytes[0],
+                    origin: SourceSpan::new(origin, ByteSpan::new(0, 1)), owned: source.layout().pointer_size,
                 }])))
             }
-            fn check(&self, source: &NativeMainFlowSource, previous: Option<&NativeCheckReport<u8>>)
-                -> Result<NativeCheckProgress<u8>, CheckError> {
+            fn check(&self, source: &NativeMainFlowSource, previous: Option<&NativeCheckReport<u64>>)
+                -> Result<NativeCheckProgress<u64>, CheckError> {
                 assert!(!self.stale_dependency, "invalid recovered spans must not reach the provider");
                 let (modules, edges) = source.local_graph().expect("verified local graph");
                 assert_eq!(edges[0][0].target, 1);
