@@ -3468,6 +3468,8 @@ impl<'a> ProjectedExtents<'a> {
             Transferred,
         }
         let mut moves = BTreeMap::<_, Vec<(Owner<'b>, Option<&'b ScalarStructFieldId>, Vacancy<'b>)>>::new();
+        let mut selected_record_moves = BTreeMap::<CfgPointId, Vec<(Owner<'b>, CfgPointId)>>::new();
+        let mut selected_record_exits = BTreeMap::<CfgPointId, BTreeSet<(CfgPointId, Option<&'b ScalarStructFieldId>)>>::new();
         let mut retirements = BTreeMap::new();
         let mut indexed_replacements = BTreeMap::new();
         let mut conditional_children = BTreeMap::new();
@@ -3502,6 +3504,13 @@ impl<'a> ProjectedExtents<'a> {
                     ((*source, Some(*field)), None, *transfer, Vacancy::Transferred),
                 T::WholeMove { source, field, transfer, .. } =>
                     ((*source, Some(*field)), Some(*field), *transfer, Vacancy::Unchanged),
+                T::SelectRecord { field, join, arms, .. } => {
+                    for arm in arms {
+                        selected_record_moves.entry(arm.moved).or_default().push(((arm.owner, Some(*field)), *join));
+                        selected_record_exits.entry(arm.end).or_default().insert((*join, Some(*field)));
+                    }
+                    continue;
+                }
                 T::DetachField { owner, source, field, transfer, .. } =>
                     ((*source, Some(*field)), Some(*field), *transfer, Vacancy::Detached(owner)),
             };
@@ -3649,6 +3658,14 @@ impl<'a> ProjectedExtents<'a> {
                 { return None; }
                 live.transferred_result = true;
             }
+            if let Some(selected) = selected_record_moves.get(&point.id) {
+                for &(source, join) in selected {
+                    if live.loans.contains_key(&source) || live.carried.contains_key(&source)
+                        || live.vacant.contains_key(&source) || !live.owners.remove(&source)
+                        || !live.pending.insert((join, source.1))
+                    { return None; }
+                }
+            }
             if let Some(moved) = moves.get(&point.id) {
                 for &(source, key, detached) in moved {
                     let carrier_root = live.carried.get(&source).copied();
@@ -3742,6 +3759,11 @@ impl<'a> ProjectedExtents<'a> {
                         }
                         if let Some(root) = live.carried.remove(&(*source, Some(*field))) {
                             if live.carried.insert((owner, Some(field)), root).is_some() { return None; }
+                        }
+                    }
+                    T::SelectRecord { owner, field, join, .. } => {
+                        if !live.pending.remove(&(*join, Some(*field))) || !live.owners.insert((owner, Some(field))) {
+                            return None;
                         }
                     }
                     T::DetachField { owner, field, source, transfer, .. } => {
@@ -3956,7 +3978,8 @@ impl<'a> ProjectedExtents<'a> {
             }
             if matches!(point.kind, K::ScopeExit) {
                 let leaving = self.facts.scope_exit_bindings.as_ref()?.get(&point.id);
-                if !live.pending.is_empty()
+                let selected = selected_record_exits.get(&point.id);
+                if live.pending.iter().any(|pending| !selected.is_some_and(|lanes| lanes.contains(pending)))
                     || leaving.is_some_and(|leaving| live.loans.keys().any(|(owner, _)| leaving.contains(owner)))
                 { return None; }
                 let mut retirement = |owner: &ReferenceBindingId, rows: ChildRows<'b>| {

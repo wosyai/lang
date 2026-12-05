@@ -7648,8 +7648,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             [self.cfg.points.get(left.0).map(|point| &point.kind),
                              self.cfg.points.get(right.0).map(|point| &point.kind)]
                         {
-                            if source == alternative && (self.proof_points.ordinary_projected_carriers.contains(source)
-                                || self.proof_points.owning_record_call_receivers.contains_key(source))
+                            if [source, alternative].into_iter().all(|owner|
+                                self.proof_points.ordinary_projected_carriers.contains(owner)
+                                    || self.proof_points.owning_record_call_receivers.contains_key(owner))
                             {
                                 self.proof_points.ordinary_projected_carriers.insert(carrier.clone());
                             }
