@@ -76,7 +76,7 @@ pub(crate) enum EmittableProjectedBinding {
     FixedArrayMove { source: ReferenceBindingId, rhs: usize },
     Literal { field: ScalarStructFieldId, source: ReferenceBindingId, rhs: usize },
     Move { field: ScalarStructFieldId, source: ReferenceBindingId, choice: Option<[usize; 2]> },
-    SelectRecord { field: ScalarStructFieldId, arms: [(ReferenceBindingId, usize); 2] },
+    SelectRecord { field: ScalarStructFieldId, arms: [(ReferenceBindingId, usize); 2], retain_unselected: bool },
     Detach { field: ScalarStructFieldId, source: ReferenceBindingId, rhs: usize },
 }
 
@@ -698,8 +698,18 @@ impl<'a> ProjectedExtents<'a> {
         let incoming = self.predecessors.get(join.0)?;
         if first.end == second.end || incoming.len() != 2 || !incoming.contains(&first.end)
             || !incoming.contains(&second.end) || structure != right_type
-            || if first.owner == second.owner { first.local || second.local } else { !(first.local && second.local) }
+            || if first.owner == second.owner { first.local || second.local } else { first.local != second.local }
         { return None; }
+        if first.owner != second.owner && !first.local {
+            // Both preexisting owners must share the function cleanup
+            // endpoint. Branch-local choices have no unselected allocation.
+            let root = crate::scalar::ReferenceScopeId(0);
+            if self.cfg.points.get(bind.0)?.scope != root
+                || [first.owner, second.owner].into_iter().any(|owner| !self.cfg.points.iter().any(|point|
+                    point.id < join && point.scope == root
+                    && matches!(&point.kind, K::Bind { binding } if binding == owner)))
+            { return None; }
+        }
         Some((structure, [first, second]))
     }
 
@@ -3227,6 +3237,7 @@ impl<'a> ProjectedExtents<'a> {
                         transfers.extend(arms.iter().map(|arm| arm.moved));
                         (*owner, lanes.get(field)?, EmittableProjectedBinding::SelectRecord {
                             field: (*field).clone(), arms: arms.map(|arm| (arm.owner.clone(), arm.ordinal)),
+                            retain_unselected: arms.iter().all(|arm| !arm.local),
                         })
                     }
                     T::DetachField { owner, field, source, transfer, rhs } => {
@@ -3436,6 +3447,8 @@ impl<'a> ProjectedExtents<'a> {
         struct Live<'a> {
             owners: BTreeSet<Owner<'a>>,
             pending: BTreeSet<(CfgPointId, Option<&'a ScalarStructFieldId>)>,
+            // Complementary live backing, with no usable source binding.
+            selected_cleanup: BTreeSet<(CfgPointId, Option<&'a ScalarStructFieldId>)>,
             loans: BTreeMap<Owner<'a>, CfgPointId>,
             // A vacant lane remembers exactly which detached local owns the
             // allocation, if it is still local. Its surviving slot isn't live.
@@ -3470,7 +3483,8 @@ impl<'a> ProjectedExtents<'a> {
             Transferred,
         }
         let mut moves = BTreeMap::<_, Vec<(Owner<'b>, Option<&'b ScalarStructFieldId>, Vacancy<'b>)>>::new();
-        let mut selected_record_moves = BTreeMap::<CfgPointId, Vec<(Owner<'b>, CfgPointId)>>::new();
+        let mut selected_record_moves = BTreeMap::<CfgPointId, Vec<(Owner<'b>, CfgPointId, Option<Owner<'b>>)>>::new();
+        let mut expected_selected_cleanup = BTreeSet::new();
         let mut selected_record_exits = BTreeMap::<CfgPointId, BTreeSet<(CfgPointId, Option<&'b ScalarStructFieldId>)>>::new();
         let mut retirements = BTreeMap::new();
         let mut indexed_replacements = BTreeMap::new();
@@ -3507,8 +3521,12 @@ impl<'a> ProjectedExtents<'a> {
                 T::WholeMove { source, field, transfer, .. } =>
                     ((*source, Some(*field)), Some(*field), *transfer, Vacancy::Unchanged),
                 T::SelectRecord { field, join, arms, .. } => {
-                    for arm in arms {
-                        selected_record_moves.entry(arm.moved).or_default().push(((arm.owner, Some(*field)), *join));
+                    let retain = arms.iter().all(|arm| !arm.local);
+                    if retain && !expected_selected_cleanup.insert((*join, Some(*field))) { return None; }
+                    for (i, arm) in arms.iter().enumerate() {
+                        let complement = retain.then_some((arms[1 - i].owner, Some(*field)));
+                        selected_record_moves.entry(arm.moved).or_default()
+                            .push(((arm.owner, Some(*field)), *join, complement));
                         selected_record_exits.entry(arm.end).or_default().insert((*join, Some(*field)));
                     }
                     continue;
@@ -3661,11 +3679,17 @@ impl<'a> ProjectedExtents<'a> {
                 live.transferred_result = true;
             }
             if let Some(selected) = selected_record_moves.get(&point.id) {
-                for &(source, join) in selected {
+                for &(source, join, complement) in selected {
                     if live.loans.contains_key(&source) || live.carried.contains_key(&source)
                         || live.vacant.contains_key(&source) || !live.owners.remove(&source)
                         || !live.pending.insert((join, source.1))
                     { return None; }
+                    if let Some(other) = complement {
+                        if live.loans.contains_key(&other) || live.carried.contains_key(&other)
+                            || live.vacant.contains_key(&other) || !live.owners.remove(&other)
+                            || !live.selected_cleanup.insert((join, source.1))
+                        { return None; }
+                    }
                 }
             }
             if let Some(moved) = moves.get(&point.id) {
@@ -4014,7 +4038,9 @@ impl<'a> ProjectedExtents<'a> {
                 }
                 if point.id == release {
                     if (returning.is_some() || returning_record.is_some() || checked_indexed_alternatives.is_some()) && !live.transferred_result { return None; }
-                    if !live.loans.is_empty() || !live.indexed_loans.is_empty() { return None; }
+                    if !live.loans.is_empty() || !live.indexed_loans.is_empty()
+                        || std::mem::take(&mut live.selected_cleanup) != expected_selected_cleanup
+                    { return None; }
                     let leaving = leaving?;
                     for (owner, former) in std::mem::take(&mut live.standalone) {
                         if !leaving.contains(owner) || !live.owners.remove(&(owner, None)) {
@@ -4067,7 +4093,7 @@ impl<'a> ProjectedExtents<'a> {
                     .is_some_and(|leaving| live.owners.iter().any(|(owner, _)| leaving.contains(owner)))
                 { return None; }
             }
-            if point.successors.is_empty() && (!live.owners.is_empty() || !live.pending.is_empty()
+            if point.successors.is_empty() && (!live.owners.is_empty() || !live.pending.is_empty() || !live.selected_cleanup.is_empty()
                 || !live.vacant.is_empty() || !live.carried.is_empty() || !live.aliases.is_empty() || !live.standalone.is_empty() || !live.children.is_empty() || !live.nested.is_empty() || !live.nested_owners.is_empty() || !live.root_retired.is_empty()
                 || !live.maybe_root_retired.is_empty()) {
                 return None;
