@@ -7071,11 +7071,12 @@ impl<'a> ReferenceFlowBuilder<'a> {
         let runtime_returned = binding.fallible_assignment.is_some()
             && matches!(receiver.ty, ScalarType::RuntimeArray { .. })
             && super::typecheck::guarded_runtime_rhs(primary);
-        let ordinary_runtime_receive = !block.unsafe_context && self.generic_parameters.is_empty()
+        let ordinary_runtime_destination = !block.unsafe_context && self.generic_parameters.is_empty()
             && !binding.is_allocation && binding.fallible_assignment.is_none()
             && binding_region.receivers().len() == 1 && outputs.secondary.is_empty()
             && binding.output_origin == ScalarBindingOutputOrigin::SingleExpression
-            && matches!(&receiver.ty, ScalarType::RuntimeArray { element, .. } if aggregate::ordinary_value(element))
+            && matches!(&receiver.ty, ScalarType::RuntimeArray { element, .. } if aggregate::ordinary_value(element));
+        let ordinary_runtime_receive = ordinary_runtime_destination
             && super::typecheck::guarded_runtime_rhs(primary);
         let walk_fallible_expression = !runtime_returned && !ordinary_runtime_receive
             && (binding.fallible_assignment.is_some() || ordinary_root_binding)
@@ -7311,7 +7312,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     (point, primary_ordinal, receiver.ty.clone()));
             }
         }
-        if ordinary_runtime_receive && self.capture_projected_owners
+        if ordinary_runtime_destination && self.capture_projected_owners
             && matches!(primary, ScalarExpression::Call { .. })
             && !calls.declared_unsafe_calls.contains(&primary_ordinal.0)
         {
