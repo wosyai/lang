@@ -192,6 +192,8 @@ pub(super) struct InitializationIdentities {
     pub(super) names: HashMap<OccurrenceOrdinal, InitializationName>,
     pub(super) roots: HashMap<OccurrenceOrdinal, InitializationStorage>,
     pub(super) destinations: HashMap<OccurrenceOrdinal, InitializationDestination>,
+    #[cfg(feature = "internal-checker")]
+    pub(super) qualified_destinations: HashMap<OccurrenceOrdinal, (ByteSpan, SourceSpan)>,
     pub(super) members: HashMap<OccurrenceOrdinal, InitializationMember>,
 }
 

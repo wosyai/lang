@@ -2414,6 +2414,48 @@ fn qualified_integer_reads_use_exact_initialized_owner_and_last_write() {
 }
 
 #[test]
+fn qualified_scalar_replacement_updates_the_completed_owner_without_reinitializing_or_aliasing() {
+    let checks = [
+        require("before", 46, "before.txt").replacen("false", "prior == 2", 1),
+        require("after", 47, "after.txt").replacen("false", "later == 7", 1),
+        require("certain", 48, "certain.txt"),
+    ];
+    for layout in ["native", "wasm-wasip1"] {
+        for replacement in ["7", "8"] {
+            let app=format!(r#"%%start
+                first = namespace foreign "source.w";
+                i8 prior = first.value;
+                first.value = {replacement};
+                second = namespace foreign "source.w";
+                i8 later = second.read();
+                {}
+                {}
+                {}
+            %%end"#,checks[0],checks[1],checks[2]);
+            let project=Fixture::new();
+            project.package("",layout,"dev","[dependencies.foreign]\npath = \"foreign\"",&app);
+            project.package("foreign",layout,"dev","","%%start\n%%end");
+            fs::write(project.0.join("foreign/src/source.w"),"%%start i8 value=2; i8() read=fn{value}; %%end").unwrap();
+            for scope in ["--main-flow-only","--declared-package"] {
+                for (budget,exhaustive) in [("--max-errors=1",false),("--all-errors",true)] {
+                    let result=project.run(&[scope,budget]);
+                    let (status,out,err) = match (replacement,exhaustive) {
+                        ("7",_) => (48,"certain","[certain]"),
+                        (_,true) => (47,"aftercertain","[after][certain]"),
+                        (_,false) => (47,"after","[after]"),
+                    };
+                    assert_terminal(&result,status,out.as_bytes(),err.as_bytes());
+                    assert!(!project.output().join("before.txt").exists());
+                    assert_eq!(project.output().join("after.txt").exists(),replacement=="8");
+                    assert_eq!(project.output().join("certain.txt").exists(),exhaustive||replacement=="7");
+                    project.clear();
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn check_cap_process_preserves_exact_values_beyond_former_passive_nesting_ceiling() {
     let layers = 20;
     let ty = format!("f32{}", "[1]".repeat(layers));

@@ -10389,6 +10389,12 @@ impl StructuralWalker<'_, '_> {
                         self.structure.projected_place_fields.insert(ordinal, field.clone());
                     }
                 }
+                #[cfg(feature = "internal-checker")]
+                let qualified_receiver = match base.as_ref() {
+                    ScalarPlace::Name { name, .. } if matches!(edge, OccurrenceEdge::AssignmentDestination { .. })
+                        => Some(name.as_str()),
+                    _ => None,
+                };
                 let base = self.place_at(base, names, types, parent, OccurrenceEdge::PlaceBase, storage_role)?;
                 if let (Some(source), ScalarFieldReference::Unresolved { name, .. }) =
                     (self.structure.resolved_namespace_places.get(&base).cloned(), field)
@@ -10401,6 +10407,17 @@ impl StructuralWalker<'_, '_> {
                     };
                     if let Some(declarations) = declarations {
                         Self::storage_use(&mut self.structure, declarations, &source, name, ordinal, storage_role);
+                    }
+                    #[cfg(feature = "internal-checker")]
+                    if let (Some(receiver), WalkMode::ModuleInitialization { source:caller,declarations }) =
+                        (qualified_receiver, &self.mode)
+                    {
+                        if let (Some(qualifier),Some(declaration)) =
+                            (declarations.value_token(caller,receiver),declarations.value_token(&source,name))
+                        {
+                            self.initialization_identities.qualified_destinations
+                                .insert(ordinal,(qualifier,SourceSpan::new(source,declaration)));
+                        }
                     }
                 }
             }

@@ -2583,13 +2583,30 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                 let mut operands = assignment.rhs_evaluations();
                 let (Some(destination),None,Some(rhs),None) = (destinations.next(),destinations.next(),operands.next(),operands.next())
                     else { return Err(ProjectCheck::Unsupported); };
-                let (AssignmentReplacement::Resolved(ty),Some(InitializationDestination::Existing(InitializationStorage::Module(place)))) =
-                    (&destination.replacement,topology.identities.destinations.get(&destination.destination))
-                else { return Err(ProjectCheck::Unsupported); };
+                let AssignmentReplacement::Resolved(ty) = &destination.replacement
+                    else { return Err(ProjectCheck::Unsupported); };
                 if destination.position != rhs.position || assignment.projected_outputs().len() != 0
                     || !topology.structure.checked_types.expressions.get(&rhs.expression)
                         .is_some_and(|actual| super::scalar_type_equal(actual,ty))
                 { return Err(ProjectCheck::Unsupported); }
+                if let Some((qualifier,declaration)) = topology.identities.qualified_destinations.get(&destination.destination) {
+                    if !is_integer_type(ty) || topology.structure.checked_types.places.get(&destination.destination)!=Some(ty)
+                        || frame.completed_qualifiers.get(qualifier).copied()!=Some(&declaration.source)
+                        || ordinals.get(&declaration.source).and_then(|&owner| visits.get(owner))!=Some(&InitializationVisit::Completed)
+                    { return Err(ProjectCheck::Unsupported); }
+                    let tape=topology.structure.checker_initializer_integer_rhs.get(&rhs.expression)
+                        .ok_or(ProjectCheck::Unsupported)?;
+                    let value=evaluate_startup_integer_expression(tape,storage).ok_or(ProjectCheck::Unsupported)?;
+                    projected_storage.overwrite_scalar(declaration,ty,&value).ok_or(ProjectCheck::Unsupported)?;
+                    projected_storage.settle(|slot,index,_| (slot==declaration && index.is_none()).then_some(()))
+                        .ok_or(ProjectCheck::Unsupported)?;
+                    frame.passive_generation=generation+1;
+                    completed_passive.clear();
+                    continue;
+                }
+                let Some(InitializationDestination::Existing(InitializationStorage::Module(place))) =
+                    topology.identities.destinations.get(&destination.destination)
+                else { return Err(ProjectCheck::Unsupported); };
                 let identity = wosy_syntax::SourceSpan::new(source.clone(),*place);
                 let replacement = match (ty,storage.get(place)) {
                     (ScalarType::Bool,Some(InitializerValue::Boolean(_))) => {
