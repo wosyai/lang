@@ -54,14 +54,20 @@ pub(super) enum InitializerLogic {
     Opaque,
     ActualCall,
     HypotheticalCall {
-        declaration: wosy_syntax::SourceSpan,
-        target: (usize, usize),
+        target: HypotheticalTarget,
         arguments: Vec<(ScalarType, HypotheticalArgument)>,
     },
     Atom(InitializerPredicate),
     And(usize, usize),
     Or(usize, usize),
     Not(usize),
+}
+
+#[cfg(feature = "internal-checker")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum HypotheticalTarget {
+    Direct { declaration:wosy_syntax::SourceSpan, target:(usize,usize) },
+    Cell(wosy_syntax::SourceSpan),
 }
 
 #[cfg(feature = "internal-checker")]

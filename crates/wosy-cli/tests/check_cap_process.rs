@@ -2087,6 +2087,40 @@ fn hypothetical_requirements_see_writes_to_original_typed_module_cells() {
 }
 
 #[test]
+fn hypothetical_call_reads_current_callable_without_changing_its_prior_copy() {
+    let source = r#"%%start
+        bool(i32) positive=fn(input){input>0};
+        bool(i32) negative=fn(input){input<0};
+        bool(i32) selected=positive;
+        bool(i32) original=selected;
+        core.require(selected(1),{.stdout="";.stderr="initial callable";.code=61;.files=[];});
+        selected=negative;
+        core.require(original(1),{.stdout="";.stderr="copied callable";.code=62;.files=[];});
+        PREDICATE
+    %%end"#;
+    let failure=require("current callable",63,"selected.txt");
+    for layout in ["native","wasm-wasip1"] {
+        for (condition,status) in [("!selected(1)",0),("selected(1)",63)] {
+            let project=Fixture::new();
+            project.package("",layout,"dev","",&source.replace("PREDICATE",&failure.replacen("false",condition,1)));
+            for scope in ["--main-flow-only","--declared-package"] {
+                for budget in ["--max-errors=1","--all-errors"] {
+                    let result=project.run(&[scope,budget]);
+                    if status==63 {
+                        assert_terminal(&result,63,b"current callable",b"[current callable]");
+                        assert_eq!(fs::read(project.output().join("selected.txt")).unwrap(),b"current callable");
+                        project.clear();
+                    } else {
+                        assert_terminal(&result,0,b"",b"");
+                        assert!(!project.output().exists());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn check_cap_process_preserves_exact_values_beyond_former_passive_nesting_ceiling() {
     let layers = 20;
     let ty = format!("f32{}", "[1]".repeat(layers));

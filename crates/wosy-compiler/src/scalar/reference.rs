@@ -8706,17 +8706,21 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                 ScalarExpression::Call { arguments, .. } if hypothetical_types.is_some() => {
                     let mut prepare = || {
                         use super::checker_directive::{HypotheticalArgument as Argument,
-                            InitializerFloatOperand as Float};
+                            HypotheticalTarget as Target, InitializerFloatOperand as Float};
                         let WalkMode::ModuleInitialization { source, declarations } = &self.mode else { return None; };
                         let signature = self.occurrence_typing.checked_call_signature(expression)?;
                         if !matches!(signature.outputs.outputs.as_slice(), [result] if result.ty == ScalarType::Bool)
                             || signature.parameters.len() != arguments.len()
                         { return None; }
-                        let mut target = None;
-                        let ModuleInitializationCallTarget::Direct { declaration, concrete: ConcreteCallSelection::Declaration }
-                            = initialization_call_target(source, declarations, expression, names, hypothetical_types?,
-                                Some(signature), Some(&mut target)).ok()?
-                        else { return None; };
+                        let mut direct = None;
+                        let target = match initialization_call_target(source, declarations, expression, names, hypothetical_types?,
+                                Some(signature), Some(&mut direct)).ok()? {
+                            ModuleInitializationCallTarget::Direct { declaration, concrete: ConcreteCallSelection::Declaration } =>
+                                Target::Direct {declaration,target:direct?},
+                            ModuleInitializationCallTarget::CallableBinding(cell)
+                                if signature.overload.is_none() && signature.overload_origin.is_none() => Target::Cell(cell),
+                            _ => return None,
+                        };
                         let mut boolean_nodes = Vec::new();
                         let args = arguments.iter().zip(&signature.parameters).map(|(arg, ty)| {
                             if self.occurrence_typing.checked_expression_type(arg)? != ty { return None; }
@@ -8741,10 +8745,9 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                             };
                             Some((ty.clone(), value))
                         }).collect::<Option<Vec<_>>>()?;
-                        let target=target?;
                         nodes.resize(nodes.len()+boolean_nodes.len(),Logic::Opaque);
                         pending.extend(boolean_nodes);
-                        Some(Logic::HypotheticalCall { declaration,target,arguments:args })
+                        Some(Logic::HypotheticalCall { target,arguments:args })
                     };
                     prepare().unwrap_or(Logic::Opaque)
                 }

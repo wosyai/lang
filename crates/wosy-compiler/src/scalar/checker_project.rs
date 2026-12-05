@@ -2221,7 +2221,10 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                 } else { (evaluate_initializer_predicate(predicate,storage,true),false) }
             } else { (None,false) };
             #[cfg(feature = "internal-checker")]
-            let passive_scalar = passive_integer.is_some() || passive_float.is_some() || passive_enum.is_some()
+            let passive_callable=passive_receiver.filter(|receiver|matches!(receiver.ty,ScalarType::Callable {..}))
+                .and_then(|receiver| initialized_callable_value(topology,source,outputs.primary,&receiver.ty,storage));
+            #[cfg(feature = "internal-checker")]
+            let passive_scalar = passive_callable.is_some() || passive_integer.is_some() || passive_float.is_some() || passive_enum.is_some()
                 || passive_boolean.is_some() || passive_receiver.is_some_and(|receiver| matches!((&receiver.ty, &binding.value),
                     (ScalarType::Bool, ScalarExpression::Boolean { .. })
                     | (ScalarType::Char, ScalarExpression::Char { .. })));
@@ -2452,6 +2455,9 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                     InitializerValue::Integer { ty, value: Cow::Owned(value.clone()) }
                 }
                 #[cfg(feature = "internal-checker")]
+                (_, _) if passive_callable.is_some() =>
+                    InitializerValue::Callable(passive_callable.ok_or(ProjectCheck::Unsupported)?),
+                #[cfg(feature = "internal-checker")]
                 (ty, _) if passive_integer.is_some() =>
                     InitializerValue::Integer { ty, value: passive_integer.ok_or(ProjectCheck::Unsupported)? },
                 (ty, expression) if is_integer_type(ty)
@@ -2550,6 +2556,9 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                         projected_storage.observe_boolean(identity,value);
                         InitializerValue::Boolean(value)
                     }
+                    (ty @ ScalarType::Callable {..},Some(InitializerValue::Callable(prior))) if prior.ty==ty =>
+                        InitializerValue::Callable(initialized_callable_value(topology,source,rhs.expression,ty,storage)
+                            .ok_or(ProjectCheck::Unsupported)?),
                     (ty,Some(InitializerValue::Integer {ty: actual_ty,..})) if is_integer_type(ty) && *actual_ty==ty => {
                         let tape=topology.structure.checker_initializer_integer_rhs.get(&rhs.expression).ok_or(ProjectCheck::Unsupported)?;
                         let value=evaluate_startup_integer_expression(tape,storage).ok_or(ProjectCheck::Unsupported)?;
@@ -3328,15 +3337,26 @@ fn check_initializer_step<const COLLECT: bool, const PRIVATE_NESTED_SCALAR: bool
                 if !allow_authored_startup { return Err(ProjectCheck::Unsupported); }
                 let mut plans = HashMap::new();
                 evaluate_initializer_logic(nodes, storage, |node, values| {
-                    use super::checker_directive::InitializerLogic;
-                    let InitializerLogic::HypotheticalCall { declaration, target, arguments } = node else { return None; };
+                    use super::checker_directive::{HypotheticalTarget as Target,InitializerLogic};
+                    let InitializerLogic::HypotheticalCall { target, arguments } = node else { return None; };
+                    let (declaration,target) = match target {
+                        Target::Direct { declaration,target } => (declaration,*target),
+                        Target::Cell(cell) if &cell.source==source => {
+                            let InitializerValue::Callable(reached)=storage.get(&cell.range)? else { return None; };
+                            let ScalarType::Callable { outputs,parameters }=reached.ty else { return None; };
+                            if !matches!(outputs.outputs.as_slice(),[output] if output.ty==ScalarType::Bool)
+                                || !parameters.iter().eq(arguments.iter().map(|(ty,_)|ty)) { return None; }
+                            (&reached.declaration,reached.target)
+                        }
+                        _ => return None,
+                    };
                     let module = actual.project.modules.get(target.0)?;
                     let Some(ScalarItem::Function(function)) = module.items.get(target.1) else { return None; };
                     if module.source != declaration.source || function.name_span != declaration.range { return None; }
-                    let plan = match plans.entry(*target) {
+                    let plan = match plans.entry(target) {
                         std::collections::hash_map::Entry::Occupied(plan) => plan.into_mut(),
                         std::collections::hash_map::Entry::Vacant(plan) => plan.insert(
-                            ordered_float_prefix::plan_readonly_value_call(actual.project, actual.calls, *target)?),
+                            ordered_float_prefix::plan_readonly_value_call(actual.project, actual.calls, target)?),
                     };
                     if !plan.function.formals.iter().map(|(_,ty)|ty).eq(arguments.iter().map(|(ty,_)|ty)) {
                         return None;
@@ -4032,9 +4052,35 @@ fn run_initializer_call<'a, Observer: ActualIntegerObserver>(
     )
 }
 
+#[cfg(feature = "internal-checker")]
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct InitializerCallable<'a> {
+    ty:&'a ScalarType,
+    declaration:wosy_syntax::SourceSpan,
+    target:(usize,usize),
+}
+
+#[cfg(feature = "internal-checker")]
+fn initialized_callable_value<'a>(
+    topology:&ModuleInitializationTopology,source:&SourceIdentity,at:OccurrenceOrdinal,ty:&'a ScalarType,
+    storage:&HashMap<ByteSpan,InitializerValue<'_>>,
+)->Option<InitializerCallable<'a>> {
+    if topology.structure.checked_types.expressions.get(&at)?!=ty { return None; }
+    let use_site=topology.structure.prepared_callable_value_uses.get(&at)?;
+    if &use_site.declaration.source!=source { return None; }
+    if let Some(target)=use_site.direct {
+        return Some(InitializerCallable {ty,declaration:use_site.declaration.clone(),target});
+    }
+    let InitializerValue::Callable(value)=storage.get(&use_site.declaration.range)? else { return None; };
+    if value.ty!=ty { return None; }
+    Some(InitializerCallable {ty,declaration:value.declaration.clone(),target:value.target})
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum InitializerValue<'a> {
     Boolean(bool),
+    #[cfg(feature = "internal-checker")]
+    Callable(InitializerCallable<'a>),
     #[cfg(feature = "internal-checker")]
     Character(BigInt),
     Integer { ty: &'a ScalarType, value: Cow<'a, BigInt> },
