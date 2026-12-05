@@ -2346,6 +2346,15 @@ impl<'a> ProjectedExtents<'a> {
         let mut typed_effects = scalar_calls.clone();
         typed_effects.extend(self.record_inputs.values().map(|(_, call, _, _)| *call));
         for point in &self.cfg.points {
+            // The intrinsic has no arguments, exposes no owner or loan,
+            // and terminates execution rather than unwinding this scope.
+            if matches!(&point.kind, K::Call { output: 0, argument_points,
+                target: ResolvedCallTarget::Core(CoreOperationId::SystemPanic), .. }
+                if argument_points.is_empty())
+            {
+                typed_effects.insert(point.id);
+                continue;
+            }
             let K::Call { target: ResolvedCallTarget::Core(CoreOperationId::ArrayLen), argument_points, .. } =
                 &point.kind else { continue; };
             let [argument] = argument_points.as_slice() else { continue; };
