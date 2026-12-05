@@ -2201,9 +2201,23 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                     .or_else(|| current_passive_float_projection(topology,storage,outputs.primary,&binding.value,
                         &receiver.ty,frame.passive_generation,source,projected_storage)));
             #[cfg(feature = "internal-checker")]
-            let passive_integer = passive_receiver.filter(|receiver| is_integer_type(&receiver.ty)).and_then(|receiver|
-                failures.as_deref_mut().and_then(|effects| super::checker_flow::startup_checked_integer_constant(
-                    &binding.value, outputs.primary, structure, &receiver.ty, &mut effects.passive_literal_work)));
+            let passive_integer = passive_receiver.filter(|receiver| is_integer_type(&receiver.ty)).and_then(|receiver| {
+                if matches!(&binding.value, ScalarExpression::Member { .. }) {
+                    let super::control::InitializationMember::Module { qualifier, declaration, .. } =
+                        topology.identities.members.get(&outputs.primary)? else { return None; };
+                    // The spelling is not an authority: the lowered member,
+                    // exact completed alias and live owner slot must agree.
+                    if topology.structure.checked_types.expressions.get(&outputs.primary) != Some(&receiver.ty)
+                        || *frame.completed_qualifiers.get(qualifier)? != &declaration.source
+                        || visits.get(*ordinals.get(&declaration.source)?) != Some(&InitializationVisit::Completed)
+                    { return None; }
+                    let ObservedExactValue::Integer(ty, value) = projected_storage.observed_atom(declaration)? else { return None; };
+                    (ty == receiver.ty).then_some(Cow::Owned(value))
+                } else {
+                    failures.as_deref_mut().and_then(|effects| super::checker_flow::startup_checked_integer_constant(
+                        &binding.value, outputs.primary, structure, &receiver.ty, &mut effects.passive_literal_work))
+                }
+            });
             #[cfg(feature = "internal-checker")]
             let passive_enum = passive_receiver.and_then(|receiver| {
                 let ScalarType::Enum(expected) = &receiver.ty else { return None; };

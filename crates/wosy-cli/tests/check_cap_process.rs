@@ -2363,6 +2363,54 @@ fn imported_initializer_and_closed_recursive_return_share_one_ordered_check() {
 }
 
 #[test]
+fn qualified_integer_reads_use_exact_initialized_owner_and_last_write() {
+    let app = format!(r#"%%start
+        first = namespace foreign "left.w";
+        second = namespace foreign "right.w";
+        i8 copied = first.value;
+        i8 other = second.value;
+        {}
+        {}
+    %%end"#,
+        require("first", 48, "first.txt").replacen("false", "copied == 7", 1),
+        require("second", 49, "second.txt").replacen("false", "other == 7", 1));
+    for layout in ["native", "wasm-wasip1"] {
+        for updated in [false, true] {
+            let project = Fixture::new();
+            project.package("", layout, "dev", "[dependencies.foreign]\npath = \"foreign\"", &app);
+            project.package("foreign", layout, "dev", "", "%%start\n%%end");
+            let root = project.0.join("foreign/src");
+            fs::write(root.join("left.w"), if updated { "%%start i8 value = 2; value = 7; %%end" }
+                else { "%%start i8 value = 2; %%end" }).unwrap();
+            fs::write(root.join("right.w"), "%%start i8 value = 3; %%end").unwrap();
+            for scope in ["--main-flow-only", "--declared-package"] {
+                let first = project.run(&[scope, "--max-errors=1"]);
+                if updated {
+                    assert_terminal(&first, 49, b"second", b"[second]");
+                    assert!(!project.output().join("first.txt").exists());
+                    assert_eq!(fs::read(project.output().join("second.txt")).unwrap(), b"second");
+                } else {
+                    assert_terminal(&first, 48, b"first", b"[first]");
+                    assert_eq!(fs::read(project.output().join("first.txt")).unwrap(), b"first");
+                    assert!(!project.output().join("second.txt").exists());
+                }
+                project.clear();
+                let whole = project.run(&[scope, "--all-errors"]);
+                if updated {
+                    assert_terminal(&whole, 49, b"second", b"[second]");
+                    assert!(!project.output().join("first.txt").exists());
+                } else {
+                    assert_terminal(&whole, 48, b"firstsecond", b"[first][second]");
+                    assert_eq!(fs::read(project.output().join("first.txt")).unwrap(), b"first");
+                }
+                assert_eq!(fs::read(project.output().join("second.txt")).unwrap(), b"second");
+                project.clear();
+            }
+        }
+    }
+}
+
+#[test]
 fn check_cap_process_preserves_exact_values_beyond_former_passive_nesting_ceiling() {
     let layers = 20;
     let ty = format!("f32{}", "[1]".repeat(layers));
