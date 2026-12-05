@@ -235,6 +235,14 @@ fn indexed_inventory_root<'a>(plan: &'a ClosedProjectedOwner, owner: &'a Referen
     plan.subtree_choices.get(actual).unwrap_or(actual)
 }
 
+#[derive(Clone)]
+struct SelectedRecordField {
+    from: ReferenceBindingId,
+    destination: ReferenceBindingId,
+    field: ScalarStructFieldId,
+    element: ScalarType,
+}
+
 pub(super) struct ProjectedOwnerEmitter<'ctx> {
     plan: ClosedProjectedOwner,
     branch_child_slots: BTreeMap<IndexedChildKey, BranchChildSlot<'ctx>>,
@@ -264,6 +272,9 @@ pub(super) struct ProjectedOwnerEmitter<'ctx> {
     pending_records: BTreeMap<usize, (PointerValue<'ctx>, PointerValue<'ctx>)>,
     received_records: BTreeSet<usize>,
     record_return_arms: BTreeSet<usize>,
+    selected_record_arms: BTreeMap<usize, Vec<SelectedRecordField>>,
+    used_selected_record_arms: BTreeSet<usize>,
+    selected_record_slots: BTreeMap<(ReferenceBindingId, ScalarStructFieldId), ProjectedPairSlot<'ctx>>,
     tree_formals: BTreeSet<usize>,
     handoff_sidecars: BTreeMap<IndexedTreeInputKey, PointerValue<'ctx>>,
     handed_off_trees: BTreeSet<usize>,
@@ -288,11 +299,22 @@ impl<'ctx> ProjectedOwnerEmitter<'ctx> {
         }
         let record_calls = plan.received_record_fields.values()
             .map(|(_, call, fields)| (*call, fields.keys().cloned().collect())).collect();
+        let mut selected_record_arms: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for event in plan.bindings.values().flatten() {
+            if let EmittableProjectedBinding::SelectRecord { field, arms } = &event.kind {
+                for (source, ordinal) in arms {
+                    selected_record_arms.entry(*ordinal).or_default().push(SelectedRecordField {
+                        from: source.clone(), destination: event.owner.clone(), field: field.clone(), element: event.element.clone(),
+                    });
+                }
+            }
+        }
         Self { plan, branch_child_slots: BTreeMap::new(), live_roots: BTreeMap::new(), literal_members, generated: BTreeMap::new(), children: BTreeMap::new(), vacant: BTreeSet::new(), fields: BTreeMap::new(), bindings: BTreeSet::new(),
             fixed_arrays: BTreeMap::new(),
             indexed_releases: BTreeSet::new(), indexed_root_releases: BTreeSet::new(), indexed_accesses: BTreeSet::new(), indexed_borrows: BTreeSet::new(), indexed_installs: BTreeSet::new(), replacements: BTreeSet::new(), accesses: BTreeSet::new(), borrows: BTreeSet::new(), indexed_return_base: None, indexed_return_arms: BTreeSet::new(), indexed_null_arms: BTreeSet::new(),
             root_replacements: BTreeSet::new(), pending_trees: BTreeMap::new(), received_trees: BTreeSet::new(), tree_formals: BTreeSet::new(),
             record_calls, pending_records: BTreeMap::new(), received_records: BTreeSet::new(), record_return_arms: BTreeSet::new(),
+            selected_record_arms, used_selected_record_arms: BTreeSet::new(), selected_record_slots: BTreeMap::new(),
             handoff_sidecars: BTreeMap::new(), handed_off_trees: BTreeSet::new(), released: false, returned: false }
     }
 
@@ -304,6 +326,8 @@ impl<'ctx> ProjectedOwnerEmitter<'ctx> {
     pub(super) fn finish(self) -> Result<(), String> {
         if !self.released || self.returned != (self.plan.returning.is_some() || self.plan.returning_record.is_some() || self.plan.returning_tree.is_some() || self.plan.checked_indexed_alternatives.is_some())
             || !self.pending_records.is_empty() || self.received_records.len() != self.record_calls.len()
+            || !self.selected_record_slots.is_empty()
+            || self.used_selected_record_arms.len() != self.selected_record_arms.len()
             || !self.pending_trees.is_empty() || self.received_trees.len() != self.plan.received_trees.len() || !self.generated.is_empty() || !self.fixed_arrays.is_empty() || !self.fields.is_empty() || !self.vacant.is_empty()
             || self.tree_formals.len() != self.plan.formal_trees.len()
             || !self.handed_off_trees.iter().eq(self.plan.tree_handoffs.keys()) || !self.handoff_sidecars.is_empty()
@@ -624,6 +648,21 @@ pub(super) fn finish_binding<'ctx>(
                 }
                 let slot = frame.fields.remove(&(source, field.clone()))
                     .ok_or("projected whole move lacks an exclusive field slot")?;
+                (field, slot)
+            }
+            EmittableProjectedBinding::SelectRecord { field, arms } => {
+                let ScalarExpression::If { then_branch, else_branch, .. } = &binding.value
+                else { return Err("selected record lost its exact authored conditional".into()); };
+                if !matches!(receiver.ty, ScalarType::Struct(ref structure) if structure == &field.structure)
+                    || ![then_branch, else_branch].into_iter().zip(&arms).all(|(branch, (source, ordinal))| {
+                        let mut values = branch.final_expressions();
+                        values.next().is_some_and(|(expression, _)| nodes.expression_ordinal(expression) == Some(*ordinal)
+                            && nodes.lexical_expression_binding(expression) == Some(source))
+                            && values.next().is_none() && frame.used_selected_record_arms.contains(ordinal)
+                    })
+                { return Err("selected record binding did not receive both closed predecessors".into()); }
+                let slot = frame.selected_record_slots.remove(&(event.owner.clone(), field.clone()))
+                    .ok_or("selected record has no paired predecessor slot")?;
                 (field, slot)
             }
             EmittableProjectedBinding::Generated { .. } | EmittableProjectedBinding::Standard { .. }
@@ -1471,6 +1510,47 @@ pub(super) fn publish_record_return<'ctx>(
         || returned.movements.iter().any(|arm| arm.scope_exit.is_none() || !frame.record_return_arms.contains(&arm.ordinal))
     { return Err("owning record return lost an exact conditional arm".into()); }
     frame.returned = true;
+    state.projected_owner = Some(frame);
+    Ok(())
+}
+
+pub(super) fn publish_local_record_arm<'ctx>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, '_>, block: &ScalarBlock, result: &EmitValue<'ctx>,
+) -> Result<(), String> {
+    let Some(nodes) = state.body_call_nodes else { return Ok(()); };
+    let mut outputs = block.final_expressions();
+    let Some((expression, _)) = outputs.next() else { return Ok(()); };
+    let Some(ordinal) = nodes.expression_ordinal(expression) else { return Ok(()); };
+    let Some(events) = state.projected_owner.as_ref()
+        .and_then(|frame| frame.selected_record_arms.get(&ordinal)).cloned() else { return Ok(()); };
+    let ScalarExpression::Name { name, .. } = expression
+    else { return Err("selected local record arm no longer moves a named owner".into()); };
+    let mut frame = state.projected_owner.take().ok_or("selected local record lost its owner frame")?;
+    if outputs.next().is_some() || !frame.used_selected_record_arms.insert(ordinal) {
+        return Err("selected local record arm changed arity or published twice".into());
+    }
+    for event in events {
+        let owner = &event.from;
+        let field = &event.field;
+        if nodes.lexical_expression_binding(expression) != Some(owner)
+            || !matches!(state.storage.get(name), Some((base, ScalarType::Struct(actual)))
+                if actual == &field.structure
+                    && matches!(result, EmitValue::Basic(BasicValueEnum::PointerValue(value)) if value == base))
+        { return Err("selected local record arm changed its exact moved owner".into()); }
+        let original = (owner.clone(), field.clone());
+        if frame.vacant.contains(&original) || frame.plan.indexed_carrier_roots.contains_key(&original) {
+            return Err("selected local record arm has an unproved owner lane".into());
+        }
+        let pair = frame.fields.remove(&original).ok_or("selected local record lost its original owned pair")?
+            .current(context, state)?;
+        let destination = (event.destination, event.field);
+        let slot = match frame.selected_record_slots.entry(destination) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) =>
+                entry.insert(ProjectedPairSlot::reserve(context, state, state.target_layout, &event.element)?),
+        };
+        slot.publish(context, state, pair)?;
+    }
     state.projected_owner = Some(frame);
     Ok(())
 }
