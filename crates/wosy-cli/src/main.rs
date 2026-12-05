@@ -4037,13 +4037,31 @@ main_artifact = "main"
                     clean();
                 }
 
-                // Do not silently enable this newly enrolled goal in a provider catalog.
+                // The inequality changes the first named claim, not the
+                // authenticated invocations or the author's startup order.
                 fs::write(&source, &roster_root).unwrap();
                 fs::write(&shared_source, provider(&first).replace("out == 8", "out >= 8")).unwrap();
                 fs::write(&additional_source, provider(&second)).unwrap();
-                let outside = selected(1);
-                assert!(matches!(outside[0].outcome, Err(wosy_compiler::ScalarOrderedCheckerOutcome::Unsupported)));
-                assert!(!state.exists());
+                let independently_checked = legacy();
+                let expected = independently_checked.outcome.as_ref().unwrap();
+                let limited = selected(1);
+                let actual = limited[0].outcome.as_ref().unwrap();
+                assert_eq!(actual.directives, expected.directives[..1]);
+                let [left, right] = actual.diagnostics.as_slice() else {
+                    panic!("the changed theorem must not hide either authenticated refutation");
+                };
+                for (diagnostic, (owner, call, returned)) in [left, right].into_iter().zip([
+                    ("src/shared.w", "lib.echo(3)", 3), ("src/extra.w", "second_lib.echo(5)", 5),
+                ]) {
+                    let span = diagnostic.invocation.call.range;
+                    assert_eq!(&roster_root[span.start as usize..span.end as usize], call);
+                    assert_eq!(diagnostic.proof.source.path, owner);
+                    assert_eq!(diagnostic.invocation.returned, returned.into());
+                }
+                let clipped = terminal(&limited, scope, false);
+                assert_eq!((clipped.0, clipped.1), (Ok(1), b"first".to_vec()));
+                assert_eq!(files(), first_file);
+                clean();
                 fs::remove_file(&shared_source).unwrap();
                 fs::remove_file(&additional_source).unwrap();
 
