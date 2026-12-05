@@ -24412,3 +24412,26 @@ fn returned_owning_record_proves_the_exact_field_move_without_releasing_it() {
         assert_eq!(count(consumer, free), 1, "receiver releases the original backing once");
     }
 }
+
+#[test]
+fn direct_array_return_proves_the_original_binding_without_a_size_formal() {
+    let text = "%%start
+u8[]() make = fn {
+    u64 count = 3;
+    u8[count] owned;
+    owned[0] = 17;
+    owned
+};
+%%end";
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, layout);
+        let checked = analyze_scalar_build(&prepared);
+        assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
+        let producer = prepared.project().modules[0].items.iter()
+            .position(|item| matches!(item, crate::ScalarItem::Function(function) if function.name == "make"))
+            .unwrap();
+        let closed = checked.closed_direct_array_return(0, producer).expect("exact standard backing and return");
+        assert_eq!(closed.element, ScalarType::U8);
+        assert_eq!(closed.binding_position.1, 1);
+    }
+}

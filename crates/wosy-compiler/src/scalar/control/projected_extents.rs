@@ -127,6 +127,14 @@ pub(crate) struct EmittableProjectedReturn {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct ClosedDirectArrayReturn {
+    pub(crate) owner: ReferenceBindingId,
+    pub(crate) output: usize,
+    pub(crate) element: ScalarType,
+    pub(crate) binding_position: (usize, usize, usize),
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct EmittableProjectedRecordReturn {
     pub(crate) owner: ReferenceBindingId,
     pub(crate) ordinal: usize,
@@ -752,6 +760,36 @@ impl<'a> ProjectedExtents<'a> {
             owner: binding.clone(), source: source.clone(), field: field.clone(),
             ordinal: ordinal.0, checked_reference: false, indexed: None, read, moved, output: *output,
         }), None, None, None, None, &BTreeSet::new())
+    }
+
+    pub(in crate::scalar) fn direct_array_return(
+        &self, ordinal: OccurrenceOrdinal, ty: &ScalarType,
+    ) -> Option<ClosedDirectArrayReturn> {
+        use CfgPointKind as K;
+        let ScalarType::RuntimeArray { element, .. } = ty else { return None; };
+        let &read = self.facts.evaluations.get(&ordinal)?;
+        let node = self.cfg.points.get(read.0)?;
+        let K::Read { binding: owner } = &node.kind else { return None; };
+        let moved = point_of_exact_move(self.cfg, read)?;
+        let move_point = self.cfg.points.get(moved.0)?;
+        if !matches!(&move_point.kind, K::Move { ty: actual, .. }
+            if matches!(actual, ScalarType::RuntimeArray { element: other, .. } if other == element)) { return None; }
+        let [output] = move_point.successors.as_slice() else { return None; };
+        if !matches!(self.cfg.points.get(output.0)?.kind, K::ReturnOutput {
+            output: 0, value_point, checked: false,
+        } if value_point == read)
+        { return None; }
+        let mut storage = self.facts.definitions.iter().filter_map(|(&(block, item, position), definition)| {
+            let BindingDefinition::Allocation { bind } = *definition else { return None; };
+            matches!(&self.cfg.points.get(bind.0)?.kind, K::Bind { binding } if binding == owner)
+                .then_some(((block.0, item, position), bind))
+        });
+        let (binding_position, birth) = storage.next()?;
+        if storage.next().is_some() || birth >= read || !self.cfg.allocations.contains(owner)
+            || !self.facts.standard_projected_births.contains_key(&birth)
+        { return None; }
+        Some(ClosedDirectArrayReturn { owner: owner.clone(), output: ordinal.0,
+            element: element.as_ref().clone(), binding_position })
     }
 
     pub(in crate::scalar) fn with_owning_record_input(
