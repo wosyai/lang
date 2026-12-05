@@ -6157,3 +6157,26 @@ fn observed_float_startup_feeds_real_float_return_into_nested_call() {
         }
     }
 }
+
+#[test]
+fn mixed_float_startup_preserves_integer_return_and_boolean_actuals() {
+    for target in ["native","wasm-wasip1"] {
+        let project = Fixture::new();
+        project.package("",target,"dev","[dependencies.dep]\npath=\"dep\"",
+            r#"%%start service=namespace dep "service.w"; i32 first=7; service.outer(1.0,first,true); service.outer(2.0,8,false); %%end"#);
+        project.package("dep",target,"dev","","%%start %%end");
+        fs::write(project.0.join("dep/src/service.w"),r#"%%start
+            i32(i32) identity=fn(n){n};
+            unit(i32) leaf=fn(n){core.require(n==7,{.stdout="integer";.stderr="";.code=73;.files=[];});};
+            unit(f64,i32,bool) outer=fn(x,n,b){
+                leaf(identity(n));
+                core.require(b,{.stdout="bool";.stderr="";.code=74;.files=[];});
+                core.require(x==1.0,{.stdout="float";.stderr="";.code=75;.files=[];});
+            };
+            %%end"#).unwrap();
+        for scope in ["--main-flow-only","--declared-package"] {
+            assert_terminal(&project.run(&[scope,"--max-errors=1"]),73,b"integer",b"");
+            assert_terminal(&project.run(&[scope,"--all-errors"]),73,b"integerboolfloat",b"");
+        }
+    }
+}

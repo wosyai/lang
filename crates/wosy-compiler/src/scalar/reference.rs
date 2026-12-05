@@ -9087,7 +9087,15 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
             let root_ty = &self.structure.checked_types.expressions[&ordinal];
             if let Some(operand) = self.prepare_startup_integer_operand(expression, names, root_ty) {
                 use super::checker_directive::{StartupIntegerOperand, StartupIntegerStep};
-                if !matches!(edge, OccurrenceEdge::CallArgument(_)) || operand.iter().any(|step|
+                // Float startup uses the observed machine for every typed argument,
+                // including integer expressions with only local reads.
+                let mixed_float_call = match (parent, edge) {
+                    (OccurrenceParent::Expression(call), OccurrenceEdge::CallArgument(_)) =>
+                        self.checked_call_signatures.get(&call).is_some_and(|signature|
+                            signature.parameters.iter().any(|ty| matches!(ty,ScalarType::F32 | ScalarType::F64))),
+                    _ => false,
+                };
+                if mixed_float_call || !matches!(edge, OccurrenceEdge::CallArgument(_)) || operand.iter().any(|step|
                     matches!(step, StartupIntegerStep::Operand(_, StartupIntegerOperand::Qualified(_))))
                 {
                     self.structure.checker_initializer_integer_tapes.insert(ordinal, operand);

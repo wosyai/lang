@@ -3052,12 +3052,12 @@ fn observed_float_unit_graph(
         // may instead produce a typed scalar used by its caller; the observed
         // machine checks the authenticated call's result type on return.
         let allowed_result = body.checker_returns_unit() || (target != root
-            && matches!(body.boundary.results.as_slice(), [result] if matches!(result.ty, ScalarType::Bool | ScalarType::F32 | ScalarType::F64)));
+            && matches!(body.boundary.results.as_slice(), [result] if matches!(result.ty, ScalarType::Bool | ScalarType::F32 | ScalarType::F64) || is_integer_type(&result.ty)));
         if !allowed_result
             || (target == root && !body.boundary.parameters.iter().any(|parameter|
                 matches!(parameter.ty, ScalarType::F32 | ScalarType::F64)))
             || body.boundary.parameters.iter().any(|parameter|
-                !matches!(parameter.ty, ScalarType::F32 | ScalarType::F64 | ScalarType::Bool))
+                !is_integer_type(&parameter.ty) && !matches!(parameter.ty, ScalarType::F32 | ScalarType::F64 | ScalarType::Bool))
             || !body.structure.module_storage_uses.is_empty() || !body.callable_escapes.is_empty()
             || !body.assignments.is_empty() || !body.allocation_length_calls.is_empty()
             || body.structure.blocks.iter().any(|block| block.unsafe_context)
@@ -3090,7 +3090,7 @@ fn try_closed_float_startup_arguments(
     if !actual.permits_authored_startup_scalars() { return Ok(false); }
     let Some(signature) = topology.checked_call_signatures.get(&site) else { return Ok(false); };
     if !signature.parameters.iter().any(|ty| matches!(ty, ScalarType::F32 | ScalarType::F64))
-        || !signature.parameters.iter().all(|ty| matches!(ty, ScalarType::F32 | ScalarType::F64 | ScalarType::Bool))
+        || !signature.parameters.iter().all(|ty| is_integer_type(ty) || matches!(ty, ScalarType::F32 | ScalarType::F64 | ScalarType::Bool))
         || !matches!(signature.outputs.outputs.as_slice(), [output] if output.ty == ScalarType::Unit)
     { return Ok(false); }
     let Some(ModuleInitializationCallTarget::Direct { declaration, concrete: ConcreteCallSelection::Declaration }) =
@@ -3130,6 +3130,10 @@ fn try_closed_float_startup_arguments(
             let value = evaluate_initializer_predicate(predicate, initialized, true, Some(reads))
                 .ok_or(ProjectCheck::Unsupported)?;
             (ObservedExactValue::Boolean(value), 0)
+        } else if is_integer_type(ty) {
+            let tape = topology.structure.checker_initializer_integer_tapes.get(at).ok_or(ProjectCheck::Unsupported)?;
+            let value = evaluate_startup_integer_expression(tape, initialized, Some(reads)).ok_or(ProjectCheck::Unsupported)?;
+            (ObservedExactValue::Integer(ty.clone(), value), tape.len())
         } else {
             let (atom, work) = initialized_float_expression(
                 topology, source, argument, *at, initialized, generation, ty, reads,
