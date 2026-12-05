@@ -16149,7 +16149,7 @@ fn closed_callable_history_shape(body: &FunctionCallSites, actual: bool) -> bool
     body.checker_returns_unit() && forwarded_float_history_frame(body) && (body.checker_named_route_frame() || scoped_context)
         && body.contextual_formal().is_none() && body.boundary.parameters.iter().all(|parameter|
             is_integer_type(&parameter.ty) || matches!(parameter.ty, ScalarType::F32 | ScalarType::F64)
-            || (parameter.ty == ScalarType::Bool && body.checker_has_authored_match_history()))
+            || (parameter.ty == ScalarType::Bool && (actual || body.checker_has_authored_match_history())))
         && body.call_occurrences.iter().all(|call| body.structure.checker_direct_targets.contains_key(&call.ordinal)
             || (actual && matches!(body.resolved_call_site(call.ordinal).map(|site| &site.target),
                 Some(ResolvedCallTarget::Core(crate::scalar::CoreOperationId::SystemPanic)))))
