@@ -39,6 +39,7 @@ pub(in crate::scalar) enum ProjectedOwnerTransition<'a> {
     WholeMove {
         owner: &'a ReferenceBindingId, field: &'a ScalarStructFieldId,
         source: &'a ReferenceBindingId, transfer: CfgPointId,
+        arm_moves: Option<[CfgPointId; 2]>,
     },
     DetachField {
         owner: &'a ReferenceBindingId, field: &'a ScalarStructFieldId,
@@ -654,6 +655,40 @@ impl<'a> ProjectedExtents<'a> {
         })
     }
 
+    fn same_owner_record_choice(&self, join: CfgPointId, bind: CfgPointId)
+        -> Option<(&ScalarStructId, &ReferenceBindingId, [(CfgPointId, CfgPointId); 2])>
+    {
+        use CfgPointKind as K;
+        let node = self.cfg.points.get(join.0)?;
+        if node.successors.as_slice() != [bind] || self.predecessors.get(bind.0)?.as_slice() != [join]
+            || !matches!(node.kind, K::Join | K::ConditionalOutput { .. })
+        { return None; }
+        let mut candidates = self.facts.conditional_record_returns.values().filter(|(root, _)| *root == join);
+        let (_, arms) = candidates.next()?;
+        if candidates.next().is_some() { return None; }
+        let exits = self.facts.scope_exit_bindings.as_ref()?;
+        let qualify = |(ordinal, read, end): (OccurrenceOrdinal, CfgPointId, CfgPointId)| {
+            if self.facts.evaluations.get(&ordinal) != Some(&read) { return None; }
+            let moved = point_of_exact_move(self.cfg, read)?;
+            let point = self.cfg.points.get(moved.0)?;
+            let endpoint = self.cfg.points.get(end.0)?;
+            let K::Move { owner, place, ty: ScalarType::Struct(structure) } = &point.kind else { return None; };
+            if &place.binding != owner || !place.projections.is_empty()
+                || point.scope != endpoint.scope || !matches!(endpoint.kind, K::ScopeExit)
+                || point.successors.as_slice() != [end] || endpoint.successors.as_slice() != [join]
+                || exits.get(&end).is_some_and(|leaving| leaving.contains(owner))
+            { return None; }
+            Some((structure, owner, (read, moved), end))
+        };
+        let (structure, owner, first, left_end) = qualify(arms[0])?;
+        let (right_type, right_owner, second, right_end) = qualify(arms[1])?;
+        let incoming = self.predecessors.get(join.0)?;
+        if left_end == right_end || incoming.len() != 2 || !incoming.contains(&left_end)
+            || !incoming.contains(&right_end) || structure != right_type || owner != right_owner
+        { return None; }
+        Some((structure, owner, [first, second]))
+    }
+
     // Follow only exact whole-value binding moves of this nominal struct.
     // The same aggregate before and after relocation identifies one
     // retirement, while different aggregates keep separate field lanes.
@@ -667,10 +702,14 @@ impl<'a> ProjectedExtents<'a> {
         let mut successors = BTreeMap::new();
         for (&bind, &value) in &self.initialized {
             let Some(value) = value else { continue; };
-            let Some(moved) = point_of_exact_move(self.cfg, value) else { continue; };
-            let K::Move { owner: source, place, ty: ScalarType::Struct(structure), .. } =
-                &self.cfg.points.get(moved.0)?.kind else { continue; };
-            if !place.projections.is_empty() { continue; }
+            let (moved, structure, source) = if let Some(moved) = point_of_exact_move(self.cfg, value) {
+                let K::Move { owner: source, place, ty: ScalarType::Struct(structure), .. } =
+                    &self.cfg.points.get(moved.0)?.kind else { continue; };
+                if !place.projections.is_empty() { continue; }
+                (moved, structure, source)
+            } else if let Some((structure, source, _)) = self.same_owner_record_choice(value, bind) {
+                (value, structure, source)
+            } else { continue; };
             let K::Bind { binding: destination } = &self.cfg.points.get(bind.0)?.kind else { continue; };
             // This index only nominates the exit binding. closed_lineage
             // checks the actual frozen install corridor for each reached move.
@@ -3156,8 +3195,9 @@ impl<'a> ProjectedExtents<'a> {
                             field: (*field).clone(), source: (*source).clone(), rhs: rhs.0,
                         })
                     }
-                    T::WholeMove { owner, field, source, transfer } => {
+                    T::WholeMove { owner, field, source, transfer, arm_moves } => {
                         transfers.insert(*transfer);
+                        if let Some(arms) = arm_moves { transfers.extend(arms.iter().copied()); }
                         (*owner, lanes.get(field)?, EmittableProjectedBinding::Move { field: (*field).clone(), source: (*source).clone() })
                     }
                     T::DetachField { owner, field, source, transfer, rhs } => {
@@ -4275,6 +4315,22 @@ impl<'a> ProjectedExtents<'a> {
                     continue;
                 }
             }
+            if let Probe::After(bind, owner, fields @ [field]) = probe {
+                if let Some((structure, source, arms, join)) = self.initialized.get(&bind).copied().flatten()
+                    .and_then(|join| self.same_owner_record_choice(join, bind)
+                        .map(|(structure, source, arms)| (structure, source, arms, join)))
+                {
+                    if structure != &field.structure || source == owner
+                        || !matches!(&self.cfg.points.get(bind.0)?.kind, CfgPointKind::Bind { binding } if binding == owner)
+                    { return None; }
+                    let event = ProjectedOwnerTransition::WholeMove { owner, field, source, transfer: join,
+                        arm_moves: Some(arms.map(|(_, moved)| moved)) };
+                    let at = transitions.entry(bind).or_default();
+                    if !at.contains(&event) { at.push(event); }
+                    for (read, _) in arms { pending.push(Probe::Before(read, source, fields)); }
+                    continue;
+                }
+            }
             match self.step(probe)? {
                 Step::Extent(_) => {},
                 Step::Depends(dependencies) => pending.extend(dependencies.iter()),
@@ -4357,7 +4413,7 @@ impl<'a> ProjectedExtents<'a> {
                             }))
                         } else {
                             let (source, transfer) = checked_source(value)?;
-                            Some(Some(Transition::WholeMove { owner: binding, field, source, transfer }))
+                            Some(Some(Transition::WholeMove { owner: binding, field, source, transfer, arm_moves: None }))
                         }
                     }
                     _ => None,
