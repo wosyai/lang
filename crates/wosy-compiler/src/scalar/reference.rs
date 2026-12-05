@@ -9111,7 +9111,8 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
         if self.occurrence_typing.checker_directives_enabled()
             && matches!(self.mode, WalkMode::ModuleInitialization { .. })
             && matches!(edge, OccurrenceEdge::AssignmentRhs { .. }
-                | OccurrenceEdge::BindingRoot { .. } | OccurrenceEdge::CallArgument(_))
+                | OccurrenceEdge::BindingRoot { .. } | OccurrenceEdge::CallArgument(_)
+                | OccurrenceEdge::FinalOutput { .. })
             && self.structure.checked_types.expressions.get(&ordinal).is_some_and(is_integer_type)
         {
             let root_ty = &self.structure.checked_types.expressions[&ordinal];
@@ -9137,7 +9138,7 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
             && (matches!(edge, OccurrenceEdge::BindingRoot { .. })
                 && !(parent == OccurrenceParent::Block(self.structure.root)
                     && matches!(expression, ScalarExpression::Boolean { .. } | ScalarExpression::Call { .. }))
-                || matches!(edge, OccurrenceEdge::AssignmentRhs { .. }));
+                || matches!(edge, OccurrenceEdge::AssignmentRhs { .. } | OccurrenceEdge::FinalOutput { .. }));
         #[cfg(all(test, not(feature = "internal-checker")))]
         let prepare_initializer_bool_binding = false;
         #[cfg(feature = "internal-checker")]

@@ -4781,23 +4781,27 @@ fn prepared_float_initializer(
         match task {
             Task::Visit(syntax,at)=>{
                 let actual=structure.checked_types.expressions.get(&at)?;
-                if actual==&ScalarType::Bool || is_integer_type(actual) {
-                    values.push(evaluate_scalar(at,actual,&locals)?);
-                    continue;
-                }
-                if !is_float(actual) {return None;}
-                if let Some(atom)=ranked_float::Atom::literal(syntax,actual) {values.push(StartupLexicalValue::Float(atom));continue;}
-                if let Some(identity)=lexical(at) {
-                    let StartupLexicalValue::Float(atom)=locals.get(&identity)? else { return None; };
-                    if !atom_matches(*atom,actual) {return None;}
-                    values.push(StartupLexicalValue::Float(*atom));
-                    continue;
-                }
-                if let Some((atom,steps))=read(syntax,at,actual) {
-                    if !atom_matches(atom,actual) {return None;}
-                    work=work.checked_add(steps)?;
-                    values.push(StartupLexicalValue::Float(atom));
-                    continue;
+                if matches!(syntax, ScalarExpression::If { .. }) {
+                    if !is_local_type(actual) { return None; }
+                } else {
+                    if actual==&ScalarType::Bool || is_integer_type(actual) {
+                        values.push(evaluate_scalar(at,actual,&locals)?);
+                        continue;
+                    }
+                    if !is_float(actual) {return None;}
+                    if let Some(atom)=ranked_float::Atom::literal(syntax,actual) {values.push(StartupLexicalValue::Float(atom));continue;}
+                    if let Some(identity)=lexical(at) {
+                        let StartupLexicalValue::Float(atom)=locals.get(&identity)? else { return None; };
+                        if !atom_matches(*atom,actual) {return None;}
+                        values.push(StartupLexicalValue::Float(*atom));
+                        continue;
+                    }
+                    if let Some((atom,steps))=read(syntax,at,actual) {
+                        if !atom_matches(atom,actual) {return None;}
+                        work=work.checked_add(steps)?;
+                        values.push(StartupLexicalValue::Float(atom));
+                        continue;
+                    }
                 }
                 match syntax {
                     ScalarExpression::Unary {operator:UnaryOperator::Negate,operand,..}=>{
@@ -4820,7 +4824,8 @@ fn prepared_float_initializer(
                         let (tail,prefix)=block.items.split_last()?;
                         let BlockItemKind::FinalOutput(output)=tail.kind else {return None;};
                         if block.unsafe_context || output.output!=0 || syntax.items.len()!=block.items.len()
-                            || syntax.final_output_values.len()!=1 {return None;}
+                            || syntax.final_output_values.len()!=1
+                            || structure.checked_types.expressions.get(&output.expression)!=Some(actual) {return None;}
                         let (value,_)=syntax.final_expressions().next()?;
                         use super::control::AssignmentReplacement;
                         let mut statements=Vec::with_capacity(prefix.len());

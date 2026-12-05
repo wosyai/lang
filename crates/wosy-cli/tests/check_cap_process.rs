@@ -6617,3 +6617,12 @@ fn startup_mixed_float_widths_preserve_each_lexical_rounding_rule() {
          f64 q=if (quantized==1.0 && precise!=1.0 && seed>0.0) { -2.0 } else { 2.0 }; f64 r=0.0;",
     );
 }
+
+#[test]
+fn startup_typed_boolean_and_integer_branch_outputs_reach_the_float_caller() {
+    check_startup_selected_lexical_pair(
+        "bool choice=if (seed>0.0) { true } else { false }; \
+         i32 side=if (choice) { 3 } else { 2 }; \
+         f64 q=if (side==3) { -2.0 } else { 2.0 }; f64 r=0.0;",
+    );
+}
