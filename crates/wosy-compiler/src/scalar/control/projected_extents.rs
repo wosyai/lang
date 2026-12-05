@@ -41,6 +41,10 @@ pub(in crate::scalar) enum ProjectedOwnerTransition<'a> {
         source: &'a ReferenceBindingId, transfer: CfgPointId,
         arm_moves: Option<[(CfgPointId, usize); 2]>,
     },
+    SelectRecord {
+        owner: &'a ReferenceBindingId, field: &'a ScalarStructFieldId,
+        join: CfgPointId, arms: [RecordChoiceArm<'a>; 2],
+    },
     DetachField {
         owner: &'a ReferenceBindingId, field: &'a ScalarStructFieldId,
         source: &'a ReferenceBindingId, transfer: CfgPointId, rhs: OccurrenceOrdinal,
@@ -53,6 +57,16 @@ pub(in crate::scalar) enum ProjectedOwnerTransition<'a> {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RecordChoiceArm<'a> {
+    owner: &'a ReferenceBindingId,
+    read: CfgPointId,
+    moved: CfgPointId,
+    end: CfgPointId,
+    ordinal: usize,
+    local: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum EmittableProjectedBinding {
     Generated { construction: usize },
@@ -62,6 +76,7 @@ pub(crate) enum EmittableProjectedBinding {
     FixedArrayMove { source: ReferenceBindingId, rhs: usize },
     Literal { field: ScalarStructFieldId, source: ReferenceBindingId, rhs: usize },
     Move { field: ScalarStructFieldId, source: ReferenceBindingId, choice: Option<[usize; 2]> },
+    SelectRecord { field: ScalarStructFieldId, arms: [(ReferenceBindingId, usize); 2] },
     Detach { field: ScalarStructFieldId, source: ReferenceBindingId, rhs: usize },
 }
 
@@ -655,8 +670,8 @@ impl<'a> ProjectedExtents<'a> {
         })
     }
 
-    fn same_owner_record_choice(&self, join: CfgPointId, bind: CfgPointId)
-        -> Option<(&ScalarStructId, &ReferenceBindingId, [(CfgPointId, CfgPointId, usize); 2])>
+    fn local_record_choice(&self, join: CfgPointId, bind: CfgPointId)
+        -> Option<(&ScalarStructId, [RecordChoiceArm<'_>; 2])>
     {
         use CfgPointKind as K;
         let node = self.cfg.points.get(join.0)?;
@@ -674,17 +689,18 @@ impl<'a> ProjectedExtents<'a> {
             if &place.binding != owner || !place.projections.is_empty()
                 || point.scope != endpoint.scope || !matches!(endpoint.kind, K::ScopeExit)
                 || point.successors.as_slice() != [end] || endpoint.successors.as_slice() != [join]
-                || exits.get(&end).is_some_and(|leaving| leaving.contains(owner))
             { return None; }
-            Some((structure, owner, (read, moved, ordinal.0), end))
+            let local = exits.get(&end).is_some_and(|leaving| leaving.contains(owner));
+            Some((structure, RecordChoiceArm { owner, read, moved, end, ordinal: ordinal.0, local }))
         };
-        let (structure, owner, first, left_end) = qualify(arms[0])?;
-        let (right_type, right_owner, second, right_end) = qualify(arms[1])?;
+        let (structure, first) = qualify(arms[0])?;
+        let (right_type, second) = qualify(arms[1])?;
         let incoming = self.predecessors.get(join.0)?;
-        if left_end == right_end || incoming.len() != 2 || !incoming.contains(&left_end)
-            || !incoming.contains(&right_end) || structure != right_type || owner != right_owner
+        if first.end == second.end || incoming.len() != 2 || !incoming.contains(&first.end)
+            || !incoming.contains(&second.end) || structure != right_type
+            || if first.owner == second.owner { first.local || second.local } else { !(first.local && second.local) }
         { return None; }
-        Some((structure, owner, [first, second]))
+        Some((structure, [first, second]))
     }
 
     // Follow only exact whole-value binding moves of this nominal struct.
@@ -705,8 +721,13 @@ impl<'a> ProjectedExtents<'a> {
                     &self.cfg.points.get(moved.0)?.kind else { continue; };
                 if !place.projections.is_empty() { continue; }
                 (moved, structure, source)
-            } else if let Some((structure, source, _)) = self.same_owner_record_choice(value, bind) {
-                (value, structure, source)
+            } else if let Some((structure, [left, right])) = self.local_record_choice(value, bind) {
+                let K::Bind { binding: destination } = &self.cfg.points.get(bind.0)?.kind else { continue; };
+                let mut insert = |source| successors.entry((structure, source)).and_modify(|entry| *entry = None)
+                    .or_insert((source != destination && value < bind).then_some(destination));
+                insert(left.owner);
+                if left.owner != right.owner { insert(right.owner); }
+                continue;
             } else { continue; };
             let K::Bind { binding: destination } = &self.cfg.points.get(bind.0)?.kind else { continue; };
             // This index only nominates the exit binding. closed_lineage
@@ -3200,6 +3221,12 @@ impl<'a> ProjectedExtents<'a> {
                         (*owner, lanes.get(field)?, EmittableProjectedBinding::Move { field: (*field).clone(), source: (*source).clone(),
                             choice: arm_moves.map(|arms| arms.map(|(_, ordinal)| ordinal)) })
                     }
+                    T::SelectRecord { owner, field, arms, .. } => {
+                        transfers.extend(arms.iter().map(|arm| arm.moved));
+                        (*owner, lanes.get(field)?, EmittableProjectedBinding::SelectRecord {
+                            field: (*field).clone(), arms: arms.map(|arm| (arm.owner.clone(), arm.ordinal)),
+                        })
+                    }
                     T::DetachField { owner, field, source, transfer, rhs } => {
                         if !transfers.insert(*transfer) || !exact_detaches.insert(*transfer) { return None; }
                         if self.facts.indexed_detached_roots.contains_key(owner) {
@@ -3256,7 +3283,8 @@ impl<'a> ProjectedExtents<'a> {
         { return None; }
         for events in bindings.values() {
             let planned: BTreeSet<_> = events.iter().filter_map(|event| match &event.kind {
-                EmittableProjectedBinding::Literal { field, .. } | EmittableProjectedBinding::Move { field, .. } => Some(field),
+                EmittableProjectedBinding::Literal { field, .. } | EmittableProjectedBinding::Move { field, .. }
+                | EmittableProjectedBinding::SelectRecord { field, .. } => Some(field),
                 EmittableProjectedBinding::Generated { .. } | EmittableProjectedBinding::Standard { .. }
                     | EmittableProjectedBinding::Detach { .. } | EmittableProjectedBinding::IndexedMove { .. }
                     | EmittableProjectedBinding::FixedArray { .. } | EmittableProjectedBinding::FixedArrayMove { .. } => None,
@@ -4316,18 +4344,23 @@ impl<'a> ProjectedExtents<'a> {
                 }
             }
             if let Probe::After(bind, owner, fields @ [field]) = probe {
-                if let Some((structure, source, arms, join)) = self.initialized.get(&bind).copied().flatten()
-                    .and_then(|join| self.same_owner_record_choice(join, bind)
-                        .map(|(structure, source, arms)| (structure, source, arms, join)))
+                if let Some((structure, arms, join)) = self.initialized.get(&bind).copied().flatten()
+                    .and_then(|join| self.local_record_choice(join, bind)
+                        .map(|(structure, arms)| (structure, arms, join)))
                 {
-                    if structure != &field.structure || source == owner
+                    let [left, right] = arms;
+                    if structure != &field.structure || left.owner == owner || right.owner == owner
                         || !matches!(&self.cfg.points.get(bind.0)?.kind, CfgPointKind::Bind { binding } if binding == owner)
                     { return None; }
-                    let event = ProjectedOwnerTransition::WholeMove { owner, field, source, transfer: join,
-                        arm_moves: Some(arms.map(|(_, moved, ordinal)| (moved, ordinal))) };
+                    let event = if left.owner == right.owner {
+                        ProjectedOwnerTransition::WholeMove { owner, field, source: left.owner, transfer: join,
+                            arm_moves: Some(arms.map(|arm| (arm.moved, arm.ordinal))) }
+                    } else {
+                        ProjectedOwnerTransition::SelectRecord { owner, field, join, arms }
+                    };
                     let at = transitions.entry(bind).or_default();
                     if !at.contains(&event) { at.push(event); }
-                    for (read, _, _) in arms { pending.push(Probe::Before(read, source, fields)); }
+                    for arm in arms { pending.push(Probe::Before(arm.read, arm.owner, fields)); }
                     continue;
                 }
             }
