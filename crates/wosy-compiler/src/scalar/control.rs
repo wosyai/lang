@@ -71,6 +71,10 @@ pub(crate) struct CallablePointFacts {
     pub(super) generated_array_extents: HashMap<super::CfgPointId, GeneratedArrayExtent>,
     pub(super) generated_array_bindings: HashMap<super::CfgPointId, super::CfgPointId>,
     pub(super) standard_projected_births: HashMap<super::CfgPointId, StandardProjectedBirth>,
+    // A nomination is not a receipt: the concrete producer and its
+    // exact fields still have to be sealed before this binding owns a pair.
+    pub(super) owning_record_call_receivers: HashMap<super::ReferenceBindingId,
+        (super::CfgPointId, super::CfgPointId, OccurrenceOrdinal, super::ScalarStructId)>,
     pub(super) ordinary_projected_carriers: std::collections::HashSet<super::ReferenceBindingId>,
     pub(super) projected_array_inputs: HashMap<super::CfgPointId, Vec<ProjectedArrayInput>>,
     pub(super) detached_projected_arrays: HashMap<super::ReferenceBindingId, (super::ReferenceBindingId, ScalarStructFieldId)>,
