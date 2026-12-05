@@ -5969,3 +5969,36 @@ fn declared_package_checked_snapshot_reads_group_the_same_real_refutations() {
         assert_terminal(&fixture.run(&["--main-flow-only"]), 0, b"", b"");
     }
 }
+#[test]
+fn qualified_float_input_crosses_a_real_nested_call_before_its_caller_resumes() {
+    let inner=require("inner",75,"inner.txt").replacen("false","input==1.0",1);
+    let tail=require("tail",76,"tail.txt");
+    let end=require("end",77,"end.txt");
+    for output in ["native","wasm-wasip1"] {
+        for ty in ["f32","f64"] {
+            let project=Fixture::new();
+            let source=format!(r#"%%start
+                service=namespace dep "service.w";
+                service.outer(2.0);
+                {end}
+            %%end"#);
+            project.package("",output,"dev","[dependencies.dep]\npath=\"dep\"",&source);
+            project.package("dep",output,"dev","","%%start %%end");
+            fs::write(project.0.join("dep/src/service.w"),format!(
+                "%%start unit({ty}) inner=fn(input){{ {inner} }}; unit({ty}) outer=fn(value){{ inner(value); {tail} }}; %%end"
+            )).unwrap();
+            for scope in ["--main-flow-only","--declared-package"] {
+                for (budget,out,err) in [
+                    ("--max-errors=1","inner","[inner]"),
+                    ("--all-errors","innertailend","[inner][tail][end]"),
+                ] {
+                    let result=project.run(&[scope,budget]);
+                    assert_terminal(&result,75,out.as_bytes(),err.as_bytes());
+                    assert_eq!(project.output().join("tail.txt").exists(),budget=="--all-errors");
+                    assert_eq!(project.output().join("end.txt").exists(),budget=="--all-errors");
+                    project.clear();
+                }
+            }
+        }
+    }
+}
