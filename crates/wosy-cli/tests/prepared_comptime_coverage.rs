@@ -1754,6 +1754,23 @@ os.execv(sys.executable, [sys.executable, "ordinary_wasip1_pair.py", *sys.argv[1
 }
 
 #[cfg(target_os = "linux")]
+fn install_replaceable_ordered_runner(project: &Path, manifest: &str) -> String {
+    let entry = r#"command = ["python3", "ordinary_wasip1_pair.py", "ordered-run"]"#;
+    assert_eq!(manifest.matches(entry).count(), 1);
+    fs::write(project.join("ordered_runner.py"), include_str!("fixtures/ordinary_wasip1_pair.py")).unwrap();
+    manifest.replace(entry, r#"command = ["python3", "ordered_runner.py", "ordered-run"]"#)
+}
+
+#[cfg(target_os = "linux")]
+fn refuse_replaced_ordered_runner(project: &Path) {
+    let entry = "elif operation == \"ordered-run\":";
+    let original = include_str!("fixtures/ordinary_wasip1_pair.py");
+    assert_eq!(original.matches(entry).count(), 1);
+    fs::write(project.join("ordered_runner.py"), original.replace(entry,
+        "elif operation == \"ordered-run\":\n    print(\"replacement ordered runner executed\", file=sys.stderr)\n    sys.exit(73)")).unwrap();
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires ordinary clang, wasm-ld, python3 and wasmtime on PATH"]
 fn ordinary_cli_compiles_all_closed_sites_in_source_order_and_publishes_once() {
@@ -1763,7 +1780,7 @@ fn ordinary_cli_compiles_all_closed_sites_in_source_order_and_publishes_once() {
     let fixture = Scratch::new();
     let root = &fixture.0;
     let manifest = MANIFEST.replace("output = \"native\"", "output = \"wasm-wasip1\"")
-        .replace(r#""fixture-must-not-build""#, r#""python3", "ordinary_wasip1_pair.py", "artifact-build-ordered""#)
+        .replace(r#""fixture-must-not-build""#, r#""python3", "counted_builder.py", "artifact-build-ordered""#)
         .replace(r#""fixture-must-not-run""#, r#""python3", "ordinary_wasip1_pair.py", "artifact-run""#)
         .replace("[targets.app.profiles.dev]", "[targets.app.profiles.dev]\ncomptime_builder = \"closed\"\ncomptime_runner = \"closed\"\nbuild_permissions = []\nbuild_mounts = []")
         + r#"
@@ -1777,7 +1794,16 @@ watch = ["first.txt"]
 [comptime.alpha]
 watch = ["second.txt"]
 "#;
+    let manifest = install_replaceable_ordered_runner(root, &manifest);
     fs::write(root.join("wosy.toml"), &manifest).unwrap();
+    fs::write(root.join("counted_builder.py"), r#"
+import os
+import sys
+
+with open("ordered-final-builder-calls", "ab") as log:
+    log.write(b"build\n")
+os.execv(sys.executable, [sys.executable, "ordinary_wasip1_pair.py", *sys.argv[1:]])
+"#).unwrap();
     fs::write(root.join("ordinary_wasip1_pair.py"), include_str!("fixtures/ordinary_wasip1_pair.py")).unwrap();
     fs::write(root.join("first.txt"), b"first watched contents").unwrap();
     let watch = root.join("second.txt");
@@ -1858,17 +1884,17 @@ u32 tied = first ^ second;
     assert!(String::from_utf8_lossy(&stale.stderr).contains("artifact comptime inputs are stale"));
 
     let refuse = root.join("refuse-second-evaluator");
-    fs::write(&refuse, b"first evaluator is reused; publication must not happen").unwrap();
+    fs::write(&refuse, b"first evaluator ran; later failure must not publish").unwrap();
     let failed = command("build");
     assert!(!failed.status.success());
     assert!(String::from_utf8_lossy(&failed.stderr).contains("selected comptime runner failed"));
-    assert_eq!(fs::read(&order).unwrap(), b"14\n10\n10\n");
+    assert_eq!(fs::read(&order).unwrap(), b"14\n10\n".repeat(2));
     assert_eq!(chosen().manifest_path(), first.manifest_path());
     fs::remove_file(&refuse).unwrap();
 
     checked("build");
     checked("run");
-    assert_eq!(fs::read(&order).unwrap(), b"14\n10\n10\n10\n");
+    assert_eq!(fs::read(&order).unwrap(), b"14\n10\n".repeat(3));
     let current = chosen();
     let observation = current.manifest().comptime.as_ref().unwrap();
     assert_ne!(current.manifest_path(), first.manifest_path());
@@ -1879,18 +1905,29 @@ u32 tied = first ^ second;
 
     let warm = command("build");
     assert!(warm.status.success());
-    assert!(String::from_utf8_lossy(&warm.stderr).contains("reused compiler LLVM after reusing current comptime"));
+    assert!(String::from_utf8_lossy(&warm.stderr).contains("reused compiler LLVM after executing current comptime"));
     checked("run");
     let refreshed = chosen();
     assert_ne!(current.manifest_path(), refreshed.manifest_path());
     assert_eq!(current.manifest().identity.llvm_input_identity, refreshed.manifest().identity.llvm_input_identity);
-    assert_eq!(fs::read(&order).unwrap(), b"14\n10\n10\n10\n");
+    assert_eq!(fs::read(&order).unwrap(), b"14\n10\n".repeat(4));
+
+    let builder_calls = || fs::read(root.join("ordered-final-builder-calls")).unwrap();
+    assert_eq!(builder_calls(), b"build\n".repeat(3));
+    refuse_replaced_ordered_runner(root);
+    let refused = command("build");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "{stderr}");
+    assert!(stderr.contains("replacement ordered runner executed") && stderr.contains("exit status: 73"), "{stderr}");
+    assert_eq!(chosen().manifest_path(), refreshed.manifest_path());
+    assert_eq!(builder_calls(), b"build\n".repeat(3));
+    assert_eq!(fs::read(&order).unwrap(), b"14\n10\n".repeat(4));
 
     // A second body capturing the first is outside the closed plan; do
     // not run any of the batch or admit a result for the supported prefix.
     fs::write(&source_path, source.replace("base ^ 7", "base ^ first")).unwrap();
     assert!(!command("build").status.success());
-    assert_eq!(fs::read(&order).unwrap(), b"14\n10\n10\n10\n");
+    assert_eq!(fs::read(&order).unwrap(), b"14\n10\n".repeat(4));
     assert_eq!(chosen().manifest_path(), refreshed.manifest_path());
 }
 
@@ -1959,6 +1996,7 @@ comptime_runner = "pair"
 build_permissions = []
 build_mounts = []
 "#);
+    let manifest = install_replaceable_ordered_runner(project, &manifest);
     let manifest_path = project.join("wosy.toml");
     fs::write(&manifest_path, &manifest).unwrap();
     fs::write(project.join("ordinary_wasip1_pair.py"), include_str!("fixtures/ordinary_wasip1_pair.py")).unwrap();
@@ -2110,8 +2148,8 @@ u32() unknown = fn { solve(nonliteral(), 1) };
     assert_no_pack(&first);
     assert_no_pack(&warm);
 
-    assert_eq!(count("evaluator-builds"), 0);
-    assert_eq!(count("evaluator-order"), start_runs);
+    assert_eq!(count("evaluator-builds"), 2);
+    assert_eq!(count("evaluator-order"), start_runs + 2);
     assert_eq!(count("final-builds"), 1);
 
     // Corrupt only a disposable generation, then re-derive LLVM from
@@ -2122,15 +2160,18 @@ u32() unknown = fn { solve(nonliteral(), 1) };
     let repaired = chosen("dev");
     assert_eq!(read_ir(&repaired), read_ir(&current));
 
-    // An opaque runner's undeclared reads never become implicit invalidation inputs.
+    // The runner's ambient inputs are not implicit watches or key authority.
+    // Its fresh typed result is nevertheless an input to the actual LLVM.
     fs::write(project.join("different-result"), b"vary a future tool execution").unwrap();
-    build(true);
-    check_export(&chosen("dev"), "north", "10");
-    assert_eq!(count("evaluator-order"), start_runs);
-
-    fs::write(&watch, b"declared new evaluator inputs").unwrap();
     let expected_north = project.join("expected-north");
     fs::write(&expected_north, b"11").unwrap();
+    build(false);
+    let different_value = chosen("dev");
+    check_export(&different_value, "north", "11");
+    assert_ne!(read_ir(&different_value), read_ir(&repaired));
+    assert_eq!(count("evaluator-order"), start_runs + 6);
+
+    fs::write(&watch, b"declared new evaluator inputs").unwrap();
     build(false);
     let changed = chosen("dev");
     let before = repaired.manifest().comptime.as_ref().unwrap();
@@ -2139,21 +2180,23 @@ u32() unknown = fn { solve(nonliteral(), 1) };
     assert_ne!(after.result_root, before.result_root);
     check_export(&changed, "north", "11");
     build(true);
-    assert_eq!(count("evaluator-builds"), 2);
-    assert_eq!(count("evaluator-order"), start_runs + 2);
+    assert_eq!(count("evaluator-builds"), 10);
+    assert_eq!(count("evaluator-order"), start_runs + 10);
     fs::remove_file(project.join("different-result")).unwrap();
+    fs::write(&expected_north, b"12").unwrap();
 
     let run_order = count("evaluator-order");
-    for _ in 0..2 {
+    for previous_value_matches in [false, true] {
         let output = invoking("build", "app", "dev", true);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{stderr}");
-        assert!(stderr.contains("after reusing current comptime"), "{stderr}");
+        assert!(stderr.contains("after executing current comptime"), "{stderr}");
+        assert_eq!(stderr.contains(hit), previous_value_matches, "{stderr}");
         let selected = chosen("dev");
-        assert_eq!(after, selected.manifest().comptime.as_ref().unwrap());
-        check_export(&selected, "north", "11");
+        assert_ne!(after.result_root, selected.manifest().comptime.as_ref().unwrap().result_root);
+        check_export(&selected, "north", "12");
     }
-    assert_eq!(count("evaluator-order"), run_order);
+    assert_eq!(count("evaluator-order"), run_order + 4);
     fs::write(&watch, b"partition matrix inputs").unwrap();
     fs::remove_file(expected_north).unwrap();
 
@@ -2175,8 +2218,8 @@ u32() unknown = fn { solve(nonliteral(), 1) };
     check_partition_build("app", "dev", false, 2);
     check_partition_build("app", "subset", false, 1);
     check_partition_build("utility", "dev", false, 1);
-    for (target, profile) in [("app", "dev"), ("app", "subset"), ("utility", "dev")] {
-        check_partition_build(target, profile, true, 0);
+    for (target, profile, tuples) in [("app", "dev", 2), ("app", "subset", 1), ("utility", "dev", 1)] {
+        check_partition_build(target, profile, true, tuples);
     }
     let before_dev = chosen("dev");
     let before_subset = chosen("subset");
@@ -2212,8 +2255,8 @@ u32() unknown = fn { solve(nonliteral(), 1) };
     let utility_stale = partition_command("run", "utility", "dev");
     assert!(String::from_utf8_lossy(&utility_stale.stderr).contains("artifact comptime inputs are stale"));
     check_partition_build("utility", "dev", false, 1);
-    check_partition_build("app", "dev", true, 0);
-    check_partition_build("app", "subset", true, 0);
+    check_partition_build("app", "dev", true, 2);
+    check_partition_build("app", "subset", true, 1);
     let current = chosen("dev");
 
     // Tampering with the completed WASI bytes must not reach the configured
@@ -2228,7 +2271,7 @@ u32() unknown = fn { solve(nonliteral(), 1) };
     let rejected = command("run", "dev");
     assert!(!rejected.status.success());
     assert!(String::from_utf8_lossy(&rejected.stderr).contains("selected artifact output verification failed"));
-    check_partition_build("app", "dev", true, 0);
+    check_partition_build("app", "dev", true, 2);
     let current = chosen("dev");
 
     // The builder returns a completed artifact, then the normal live
@@ -2247,6 +2290,15 @@ u32() unknown = fn { solve(nonliteral(), 1) };
     assert_eq!(chosen("dev").manifest_path(), current.manifest_path());
     fs::remove_file(edit_after_link).unwrap();
     fs::write(project.join("main.w"), source).unwrap();
+
+    let builder_calls = count("final-builds");
+    refuse_replaced_ordered_runner(project);
+    let failed = command("build", "dev");
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(!failed.status.success(), "{stderr}");
+    assert!(stderr.contains("replacement ordered runner executed") && stderr.contains("exit status: 73"), "{stderr}");
+    assert_eq!(count("final-builds"), builder_calls);
+    assert_eq!(chosen("dev").manifest_path(), current.manifest_path());
 
     // Making the unknown edge reachable rejects the complete plan before
     // any selected evaluator or the final artifact builder is called.
@@ -2334,9 +2386,9 @@ fn ordinary_cli_replays_exact_typed_aggregate_terminal_after_restart() {
     assert!(wosy_cli::artifact_inputs::revalidated_artifact_compiler_identity(&tampered, "app", "dev").is_err());
 
     let warm = checked("build");
-    assert!(String::from_utf8_lossy(&warm.stderr).contains("reused compiler LLVM after reusing current comptime"));
+    assert!(String::from_utf8_lossy(&warm.stderr).contains("reused compiler LLVM after executing current comptime"));
     checked("run");
-    assert_eq!(order(), b"[14,10]\n");
+    assert_eq!(order(), b"[14,10]\n".repeat(2));
     assert_eq!(selected().manifest().comptime.as_ref().unwrap().result_root, previous.result_root);
 
     fs::write(&watch, b"different declared value").unwrap();
@@ -2344,10 +2396,10 @@ fn ordinary_cli_replays_exact_typed_aggregate_terminal_after_restart() {
     checked("build");
     checked("run");
     assert_ne!(selected().manifest().comptime.as_ref().unwrap().result_root, previous.result_root);
-    assert_eq!(order(), b"[14,10]\n[14,10]\n");
+    assert_eq!(order(), b"[14,10]\n".repeat(3));
     checked("build");
-    assert_eq!(order(), b"[14,10]\n[14,10]\n");
-    assert_eq!(fs::read(root.join("evaluator-builds")).unwrap(), b"build\nbuild\n");
+    assert_eq!(order(), b"[14,10]\n".repeat(4));
+    assert_eq!(fs::read(root.join("evaluator-builds")).unwrap(), b"build\n".repeat(4));
 
     let generation = selected();
     let mut broken = generation.manifest().clone();

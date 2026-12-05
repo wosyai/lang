@@ -43,7 +43,10 @@ boundary. The generic typed project path therefore runs the selected tools on
 each Build; it may reuse the compiler partition only after the actual current
 terminal is observed. Its real CLI control substitutes just the runner script
 under the same manifest and Python executable and requires the new failure
-to surface without publication or final builder invocation. The ordinary closed scalar pair now also runs its selected tools before
-using any result. Its retained members are evidence of actual completed
-execution, not authority to replay a terminal. The separate exported and
-ordered lookup paths have not been qualified as closed-tool providers.
+to surface without publication or final builder invocation. The ordinary closed scalar pair, ordered sites and selected export tuples
+also run their tools before accepting results. The retained member encoding
+remains evidence of completed execution, not read authority. Exported LLVM
+reuse depends on the freshly decoded typed values in addition to the
+compiled projection; it remains independent of unrelated configuration.
+This does not establish a closed-tool provider or turn ambient reads into
+implicit watches.
