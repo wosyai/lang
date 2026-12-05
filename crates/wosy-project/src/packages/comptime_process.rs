@@ -174,27 +174,27 @@ pub fn empty_wasip1_comptime_manifest(module: &Path) -> io::Result<Vec<u8>> {
 
 impl super::ComptimeScratch {
     pub fn observe_module_digest(&self, max_bytes: u64) -> io::Result<(u64, blake3::Hash)> {
-            let (_, expected, digest) = self.observe_owned_module(max_bytes)?;
-            Ok((reader.into_inner(), expected, digest))
+        let (_, expected, digest) = self.observe_owned_module(max_bytes)?;
+        Ok((expected, digest))
     }
 
     fn observe_owned_module(&self, max_bytes: u64) -> io::Result<(std::fs::File, u64, blake3::Hash)> {
-            let (file, metadata) = self.open_module()?;
-            let expected = metadata.len();
-            if expected == 0 || expected > max_bytes {
-                return Err(io::Error::other("staged evaluator module is empty or exceeds its observation budget"));
-            }
-            let mut reader = file.take(expected.saturating_add(1));
-            let digest = blake3::Hasher::new().update_reader(&mut reader)?.finalize();
-            let end = reader.get_ref().metadata()?;
-            use std::os::unix::fs::MetadataExt;
-            let version = |meta: &std::fs::Metadata| {
-                (meta.len(), meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec(), meta.nlink())
-            };
-            if reader.limit() != 1 || version(&metadata) != version(&end) {
-                return Err(io::Error::other("staged evaluator module changed during observation"));
-            }
-            Ok((expected, digest))
+        let (file, metadata) = self.open_module()?;
+        let expected = metadata.len();
+        if expected == 0 || expected > max_bytes {
+            return Err(io::Error::other("staged evaluator module is empty or exceeds its observation budget"));
+        }
+        let mut reader = file.take(expected.saturating_add(1));
+        let digest = blake3::Hasher::new().update_reader(&mut reader)?.finalize();
+        let end = reader.get_ref().metadata()?;
+        use std::os::unix::fs::MetadataExt;
+        let version = |meta: &std::fs::Metadata| {
+            (meta.len(), meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec(), meta.nlink())
+        };
+        if reader.limit() != 1 || version(&metadata) != version(&end) {
+            return Err(io::Error::other("staged evaluator module changed during observation"));
+        }
+        Ok((reader.into_inner(), expected, digest))
     }
 
 
