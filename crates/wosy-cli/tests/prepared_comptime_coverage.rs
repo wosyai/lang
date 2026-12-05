@@ -2528,6 +2528,39 @@ fn exact_comptime_capture_of_concrete_imported_namespace_binding() {
     assert_eq!(fs::read(root.join("evaluator-order")).unwrap(), b"[14,10]\n[15,11]\n[15,11]\n");
 }
 
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires clang, wasm-ld, python3 and wasmtime"]
+fn imported_comptime_capture_observes_exact_wide_integer_values() {
+    let fixture = Scratch::new();
+    let root = &fixture.0;
+    typed_aggregate_project(root);
+    let manifest = root.join("wosy.toml");
+    fs::write(&manifest, fs::read_to_string(&manifest).unwrap()
+        .replace(r#""artifact-build-ordered""#, r#""artifact-build-ordered-project""#)).unwrap();
+    fs::write(root.join("library.w"),
+        "%%start\ni64 signed_value = -9223372036854775808;\nu64 unsigned_value = 18446744073709551615;\n%%end\n").unwrap();
+    fs::write(root.join("main.w"), r#"%%start
+lib = namespace app "library.w";
+struct copy Pair { u32 left; u32 right; bool low_correct; bool high_correct; }
+Pair result = comptime solve {
+    i64 low = lib.signed_value;
+    u64 high = lib.unsigned_value;
+    bool low_correct = low == -9223372036854775808;
+    bool high_correct = high == 18446744073709551615;
+    { .left = 14; .right = 10; .low_correct = low_correct; .high_correct = high_correct; }
+};
+u32 first = result.left;
+u32 second = result.right;
+u32 tied = first ^ second;
+%%end
+"#).unwrap();
+    typed_aggregate_success(root, "build");
+    typed_aggregate_success(root, "run");
+    assert_eq!(fs::read(root.join("evaluator-order")).unwrap(), b"[14,10,true,true]\n");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires clang, wasm-ld, python3 and wasmtime if an invalid capture reaches tools"]
