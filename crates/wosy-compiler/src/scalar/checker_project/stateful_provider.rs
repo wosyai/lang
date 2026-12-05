@@ -191,6 +191,9 @@ fn requirement_condition(body:&FunctionCallSites,at:OccurrenceOrdinal) -> Option
         } else if let Some(leaf)=st.observed_f32_negations.get(&at) {
             if *ty!=ScalarType::F32 { return None; }
             pending.push(*leaf);
+        } else if let Some(leaf)=st.observed_integer_negations.get(&at) {
+            if !is_integer_type(ty) || st.checked_types.expressions.get(leaf)?!=ty { return None; }
+            pending.push(*leaf);
         } else if let Some(leaf)=st.observed_bool_negations.get(&at) {
             if *ty!=ScalarType::Bool { return None; }
             pending.push(*leaf);
