@@ -3715,11 +3715,31 @@ main_artifact = "main"
                 assert_eq!(directives.iter().map(|record| record.source.path.as_str()).collect::<Vec<_>>(), expected);
                 assert_eq!(terminal(&full, scope, false), legacy_graph);
                 clean();
-                // The shared visit and original result are retained, but
-                // an unsupported condition still cannot authorize full search.
+                // This Boolean is well typed and true, so only the relay
+                // path disappears. Preserve the shared, main and independent
+                // authored receipts, their ordering, and result transaction.
                 fs::write(&relay_source, relay.replace("core.require(false,", "core.require(false || true,")).unwrap();
-                let unsupported = selected(8);
-                assert!(matches!(unsupported[0].outcome, Err(wosy_compiler::ScalarOrderedCheckerOutcome::Unsupported)));
+                let with_proved_relay = selected(8);
+                let records=&with_proved_relay[0].outcome.as_ref().unwrap().directives;
+                assert_eq!(records.iter().map(|record|record.source.path.as_str()).collect::<Vec<_>>(),
+                    expected.iter().copied().filter(|source|*source!="src/relay.w").collect::<Vec<_>>());
+                let mut expected_files=both_files.clone();
+                let (expected_out,expected_err)=if during {
+                    expected_files.insert("unused.txt".to_owned(),b"file:unused".to_vec());
+                    (&b"firstsecondunused"[..],&b"[first][second][unused]"[..])
+                } else { (&b"firstsecond"[..],&b"[first][second]"[..]) };
+                assert_eq!(terminal(&with_proved_relay,scope,false),
+                    (Ok(19),expected_out.to_vec(),expected_err.to_vec()));
+                assert_eq!(files(),expected_files);
+                clean();
+
+                // A genuine type error in that same reached module blocks
+                // the entire transaction before any earlier receipt escapes.
+                fs::write(&relay_source, relay.replace("core.require(false,", "core.require(false || 7,")).unwrap();
+                let invalid=selected(8);
+                assert!(matches!(invalid[0].outcome,Err(wosy_compiler::ScalarOrderedCheckerOutcome::Invalid(_))));
+                let rejected=terminal(&invalid,scope,false);
+                assert!(rejected.0.is_err() && rejected.1.is_empty());
                 assert!(!state.exists());
                 fs::remove_file(relay_source).unwrap();
 
