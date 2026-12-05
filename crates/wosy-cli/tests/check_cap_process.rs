@@ -2375,14 +2375,18 @@ fn qualified_integer_reads_use_exact_initialized_owner_and_last_write() {
         require("first", 48, "first.txt").replacen("false", "copied == 7", 1),
         require("second", 49, "second.txt").replacen("false", "other == 7", 1));
     for layout in ["native", "wasm-wasip1"] {
+      for getter in [false,true] {
         for updated in [false, true] {
             let project = Fixture::new();
-            project.package("", layout, "dev", "[dependencies.foreign]\npath = \"foreign\"", &app);
+            let caller=if getter { app.replace("first.value", "first.read()").replace("second.value", "second.read()") }
+                else { app.clone() };
+            project.package("", layout, "dev", "[dependencies.foreign]\npath = \"foreign\"", &caller);
             project.package("foreign", layout, "dev", "", "%%start\n%%end");
             let root = project.0.join("foreign/src");
-            fs::write(root.join("left.w"), if updated { "%%start i8 value = 2; value = 7; %%end" }
-                else { "%%start i8 value = 2; %%end" }).unwrap();
-            fs::write(root.join("right.w"), "%%start i8 value = 3; %%end").unwrap();
+            let read=if getter { "i8() read = fn { value };" } else { "" };
+            let write=if updated { "value = 7;" } else { "" };
+            fs::write(root.join("left.w"), format!("%%start i8 value = 2; {write} {read} %%end")).unwrap();
+            fs::write(root.join("right.w"), format!("%%start i8 value = 3; {read} %%end")).unwrap();
             for scope in ["--main-flow-only", "--declared-package"] {
                 let first = project.run(&[scope, "--max-errors=1"]);
                 if updated {
@@ -2408,6 +2412,7 @@ fn qualified_integer_reads_use_exact_initialized_owner_and_last_write() {
             }
         }
     }
+  }
 }
 
 #[test]

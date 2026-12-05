@@ -2201,6 +2201,14 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                     .or_else(|| current_passive_float_projection(topology,storage,outputs.primary,&binding.value,
                         &receiver.ty,frame.passive_generation,source,projected_storage)));
             #[cfg(feature = "internal-checker")]
+            let observed_integer_getter = passive_receiver.filter(|receiver|
+                is_integer_type(&receiver.ty)
+                    && matches!(&binding.value, ScalarExpression::Call { receiver: Some(_), arguments, .. }
+                        if arguments.is_empty())
+                    && actual.initializer_proof_site(topology,source,outputs.primary,failures.as_deref()).is_none())
+                .and_then(|receiver| initialized_qualified_integer_getter(
+                    actual,topology,source,outputs.primary,&receiver.ty,visits,projected_storage));
+            #[cfg(feature = "internal-checker")]
             let passive_integer = passive_receiver.filter(|receiver| is_integer_type(&receiver.ty)).and_then(|receiver| {
                 if matches!(&binding.value, ScalarExpression::Member { .. }) {
                     let super::control::InitializationMember::Module { qualifier, declaration, .. } =
@@ -2242,6 +2250,7 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                 .and_then(|receiver| initialized_callable_value(topology,source,outputs.primary,&receiver.ty,storage));
             #[cfg(feature = "internal-checker")]
             let passive_scalar = passive_callable.is_some() || passive_integer.is_some() || passive_float.is_some() || passive_enum.is_some()
+                || observed_integer_getter.is_some()
                 || passive_boolean.is_some() || passive_receiver.is_some_and(|receiver| matches!((&receiver.ty, &binding.value),
                     (ScalarType::Bool, ScalarExpression::Boolean { .. })
                     | (ScalarType::Char, ScalarExpression::Char { .. })));
@@ -2294,7 +2303,8 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
             }
             #[cfg(feature = "internal-checker")]
             if startup_trace_requested(failures) && !passive_literal && passive_return.is_none() && passive_import.is_none()
-                && external_integer.is_none() && symbolic_return.is_none() && passive_float.is_none() && observed_f64_return.is_none() && passive_integer.is_none() && passive_enum.is_none()
+                && external_integer.is_none() && symbolic_return.is_none() && passive_float.is_none() && observed_f64_return.is_none()
+                && passive_integer.is_none() && observed_integer_getter.is_none() && passive_enum.is_none()
                 && passive_boolean.is_none() && passive_callable.is_none()
                 && !matches!(binding.value, ScalarExpression::Boolean { .. } | ScalarExpression::Char { .. })
                 && !(matches!(binding.value, ScalarExpression::If { .. }) && startup_ordinary_scalars_requested(failures))
@@ -2478,6 +2488,20 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                 #[cfg(feature = "internal-checker")]
                 (ty, _) if passive_integer.is_some() =>
                     InitializerValue::Integer { ty, value: passive_integer.ok_or(ProjectCheck::Unsupported)? },
+                #[cfg(feature = "internal-checker")]
+                (ty, _) if observed_integer_getter.is_some() => {
+                    let (target,value) = observed_integer_getter.ok_or(ProjectCheck::Unsupported)?;
+                    if let Some(trace) = failures.as_deref().and_then(|effects| effects.startup_search.as_ref()) {
+                        let span = topology.occurrences.get(outputs.primary.0)
+                            .ok_or(ProjectCheck::MissingRootOccurrences)?.span;
+                        let site = wosy_syntax::SourceSpan::new(source.clone(),span);
+                        let mut trace = trace.borrow_mut();
+                        trace.append(failure_search::PathStep::Call(site.clone())).ok_or(ProjectCheck::Unsupported)?;
+                        trace.append(failure_search::PathStep::Return(site)).ok_or(ProjectCheck::Unsupported)?;
+                    }
+                    actual.note_reached(target);
+                    InitializerValue::Integer {ty,value:Cow::Owned(value)}
+                },
                 (ty, expression) if is_integer_type(ty)
                     || (COLLECT && matches!(ty, ScalarType::Bool | ScalarType::Char)
                         && matches!(expression, ScalarExpression::Call { .. })) =>
@@ -2730,6 +2754,26 @@ impl<'a> PreparedScalarGetter<'a> {
         let ObservedExactValue::Boolean(value) = result else { return None; };
         Some(ObservedExactValue::Boolean(!value))
     }
+}
+
+#[cfg(feature = "internal-checker")]
+fn initialized_qualified_integer_getter(
+    actual: &CheckedCalls<'_,impl ActualIntegerObserver>, topology: &ModuleInitializationTopology,
+    source: &SourceIdentity, site: OccurrenceOrdinal, expected: &ScalarType, visits: &[InitializationVisit],
+    storage: &super::checker_flow::ProjectedStorage,
+) -> Option<(PreparedCallable,BigInt)> {
+    let ModuleInitializationCallTarget::Direct {declaration,concrete:ConcreteCallSelection::Declaration} =
+        topology.call_targets.get(&site)? else { return None; };
+    let signature = topology.checked_call_signatures.get(&site)?;
+    if !signature.parameters.is_empty() || !matches!(signature.outputs.outputs.as_slice(),[output] if &output.ty==expected)
+        || &declaration.source==source { return None; }
+    let (target,_,_,_) = actual.validated_direct_body(&topology.structure,site,source,declaration.range).ok()?;
+    if visits.get(target.0)!=Some(&InitializationVisit::Completed)
+        || actual.project.modules.get(target.0)?.source!=declaration.source { return None; }
+    let getter=PreparedScalarGetter::from_body(actual.calls.function_body(target.0,target.1,None)?)?;
+    if getter.declaration.source!=declaration.source || getter.ty!=expected { return None; }
+    let ObservedExactValue::Integer(ty,value)=getter.evaluate(storage)? else { return None; };
+    (&ty==expected).then_some((target,value))
 }
 
 #[cfg(feature = "internal-checker")]
