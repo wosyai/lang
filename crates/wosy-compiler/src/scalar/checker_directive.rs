@@ -67,8 +67,15 @@ pub(super) enum InitializerLogic {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum HypotheticalArgument {
     Boolean(InitializerPredicate),
-    Integer(InitializerIntegerOperand),
+    Integer(Vec<StartupIntegerStep>),
     Float(InitializerFloatOperand),
+}
+
+#[cfg(feature = "internal-checker")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum StartupIntegerStep {
+    Operand(ScalarType, InitializerIntegerOperand),
+    Operation(ScalarType, super::BinaryOperator),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

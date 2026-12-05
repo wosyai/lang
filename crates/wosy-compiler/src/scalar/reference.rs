@@ -6508,6 +6508,8 @@ pub(super) struct OccurrenceStructure {
     #[cfg(feature = "internal-checker")]
     pub(super) checker_ordinary_scalar_locals: HashMap<(BlockOrdinal, usize), CheckerOrdinaryScalarLocal>,
     #[cfg(feature = "internal-checker")]
+    pub(super) checker_initializer_integer_rhs: HashMap<OccurrenceOrdinal, Vec<super::checker_directive::StartupIntegerStep>>,
+    #[cfg(feature = "internal-checker")]
     pub(super) checker_has_extended_scalar_local: bool,
     #[cfg(feature = "internal-checker")]
     checker_has_authored_match_history: bool,
@@ -6749,6 +6751,8 @@ impl OccurrenceStructure {
             checker_array_returns: HashMap::new(),
             #[cfg(feature = "internal-checker")]
             checker_ordinary_scalar_locals: HashMap::new(),
+            #[cfg(feature = "internal-checker")]
+            checker_initializer_integer_rhs: HashMap::new(),
             #[cfg(feature = "internal-checker")]
             checker_has_extended_scalar_local: false,
             #[cfg(feature = "internal-checker")]
@@ -8702,7 +8706,7 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                 ScalarExpression::Call { arguments, .. } if hypothetical_types.is_some() => {
                     let prepare = || {
                         use super::checker_directive::{HypotheticalArgument as Argument,
-                            InitializerFloatOperand as Float, InitializerIntegerOperand as Integer};
+                            InitializerFloatOperand as Float};
                         let WalkMode::ModuleInitialization { source, declarations } = &self.mode else { return None; };
                         let signature = self.occurrence_typing.checked_call_signature(expression)?;
                         if !matches!(signature.outputs.outputs.as_slice(), [result] if result.ty == ScalarType::Bool)
@@ -8727,8 +8731,7 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                                     super::checker_project::ranked_float::Atom::literal(arg,ty)
                                         .map(Float::Literal).or_else(|| cell().map(Float::Storage))?),
                                 ty if is_integer_type(ty) => Argument::Integer(
-                                    super::checker_flow::concrete_integer_literal(arg)
-                                        .map(|n| Integer::Literal(n.into_owned())).or_else(|| cell().map(Integer::Storage))?),
+                                    self.prepare_startup_integer_operand(arg,names)?),
                                 _ => return None,
                             };
                             Some((ty.clone(), value))
@@ -8742,6 +8745,34 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
             };
         }
         InitializerPredicate::Logic(nodes)
+    }
+
+    #[cfg(feature = "internal-checker")]
+    fn prepare_startup_integer_operand(
+        &self, expression: &ScalarExpression, names: &BTreeMap<String, WalkBinding>,
+    ) -> Option<Vec<super::checker_directive::StartupIntegerStep>> {
+        use super::checker_directive::{InitializerIntegerOperand as Operand,StartupIntegerStep as Step};
+        let WalkMode::ModuleInitialization { source,declarations } = &self.mode else { return None; };
+        let mut tape = Vec::new();
+        let mut pending = vec![(expression,false)];
+        while let Some((expression,post)) = pending.pop() {
+            let ty = self.occurrence_typing.checked_expression_type(expression)?;
+            if !is_integer_type(ty) { return None; }
+            match expression {
+                ScalarExpression::Binary { operator,left,right,.. } if post =>
+                    tape.push(Step::Operation(ty.clone(),operator.clone())),
+                ScalarExpression::Binary { left,right,.. } =>
+                    pending.extend([(expression,true),(right.as_ref(),false),(left.as_ref(),false)]),
+                ScalarExpression::Name { name,.. } => {
+                    let InitializationStorage::Module(span) = initializer_storage(name,names,source,declarations)?
+                        else { return None; };
+                    tape.push(Step::Operand(ty.clone(),Operand::Storage(span)));
+                }
+                _ => tape.push(Step::Operand(ty.clone(),Operand::Literal(
+                    super::checker_flow::concrete_integer_literal(expression)?.into_owned()))),
+            }
+        }
+        Some(tape)
     }
 
     #[cfg(any(test, feature = "internal-checker"))]
@@ -8991,10 +9022,22 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
             return Ok(ordinal);
         }
         #[cfg(feature = "internal-checker")]
+        if self.occurrence_typing.checker_directives_enabled()
+            && matches!(self.mode, WalkMode::ModuleInitialization { .. })
+            && parent == OccurrenceParent::Block(self.structure.root)
+            && matches!(edge, OccurrenceEdge::AssignmentRhs { output: 0, .. })
+            && self.structure.checked_types.expressions.get(&ordinal).is_some_and(is_integer_type)
+        {
+            if let Some(operand) = self.prepare_startup_integer_operand(expression, names) {
+                self.structure.checker_initializer_integer_rhs.insert(ordinal, operand);
+            }
+        }
+        #[cfg(feature = "internal-checker")]
         let prepare_initializer_bool_binding = matches!(self.mode, WalkMode::ModuleInitialization { .. })
             && parent == OccurrenceParent::Block(self.structure.root)
-            && matches!(edge, OccurrenceEdge::BindingRoot { output: 0, .. })
-            && !matches!(expression, ScalarExpression::Boolean { .. } | ScalarExpression::Call { .. });
+            && (matches!(edge, OccurrenceEdge::BindingRoot { output: 0, .. })
+                && !matches!(expression, ScalarExpression::Boolean { .. } | ScalarExpression::Call { .. })
+                || matches!(edge, OccurrenceEdge::AssignmentRhs { output: 0, .. }));
         #[cfg(all(test, not(feature = "internal-checker")))]
         let prepare_initializer_bool_binding = false;
         #[cfg(any(test, feature = "internal-checker"))]

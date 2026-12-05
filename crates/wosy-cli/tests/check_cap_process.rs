@@ -2046,6 +2046,43 @@ fn reached_hypothetical_floats_keep_the_original_ieee_width() {
 }
 
 #[test]
+fn hypothetical_requirements_see_writes_to_original_typed_module_cells() {
+    let source = r#"%%start
+        bool ready = true;
+        i8 current = 1;
+        i8 stride = 127;
+        bool() active = fn { ready };
+        bool(i8) nonnegative = fn(input) { input >= 0 };
+        core.require(active(), {.stdout="";.stderr="initial state";.code=59;.files=[];});
+        ready = false;
+        current = current +@ stride;
+        core.require(current == -128 && !active(), {.stdout="";.stderr="first write";.code=60;.files=[];});
+        current = current +@ stride;
+        PREDICATE
+    %%end"#;
+    let failure = require("integer write", 61, "write.txt");
+    for layout in ["native", "wasm-wasip1"] {
+        let project = Fixture::new();
+        for (claim, expected) in [("!nonnegative(current)", 0), ("nonnegative(current)", 61)] {
+            project.package("", layout, "dev", "", &source.replace("PREDICATE", &failure.replacen("false", claim, 1)));
+            for scope in ["--main-flow-only", "--declared-package"] {
+                for budget in ["--max-errors=1", "--all-errors"] {
+                    let result = project.run(&[scope, budget]);
+                    assert_eq!(result.status.code(), Some(expected), "{layout} {scope} {budget} {claim}: {result:?}");
+                    if expected == 61 {
+                        assert_terminal(&result, 61, b"integer write", b"[integer write]");
+                        assert_eq!(fs::read(project.output().join("write.txt")).unwrap(), b"integer write");
+                        project.clear();
+                    } else {
+                        assert!(!project.output().exists());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn check_cap_process_preserves_exact_values_beyond_former_passive_nesting_ceiling() {
     let layers = 20;
     let ty = format!("f32{}", "[1]".repeat(layers));

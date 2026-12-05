@@ -2518,6 +2518,46 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
             storage.insert(receiver.span, value);
             continue;
         }
+        #[cfg(feature = "internal-checker")]
+        if COLLECT && matches!(step.kind, ModuleInitializationStepKind::ExecutableItem) {
+            if let BlockItemKind::Assignment { group } = checked_item.kind {
+                use super::control::{AssignmentReplacement,InitializationDestination};
+                let assignment = topology.assignments.get(&(group.block,group.item)).ok_or(ProjectCheck::MissingRootOccurrences)?;
+                let mut destinations = assignment.destinations();
+                let mut operands = assignment.rhs_evaluations();
+                let (Some(destination),None,Some(rhs),None) = (destinations.next(),destinations.next(),operands.next(),operands.next())
+                    else { return Err(ProjectCheck::Unsupported); };
+                let (AssignmentReplacement::Resolved(ty),Some(InitializationDestination::Existing(InitializationStorage::Module(place)))) =
+                    (&destination.replacement,topology.identities.destinations.get(&destination.destination))
+                else { return Err(ProjectCheck::Unsupported); };
+                if destination.position != rhs.position || assignment.projected_outputs().len() != 0
+                    || topology.structure.checked_types.expressions.get(&rhs.expression) != Some(ty)
+                { return Err(ProjectCheck::Unsupported); }
+                let identity = wosy_syntax::SourceSpan::new(source.clone(),*place);
+                let replacement = match (ty,storage.get(place)) {
+                    (ScalarType::Bool,Some(InitializerValue::Boolean(_))) => {
+                        let allowed=actual.permits_authored_startup_scalars();
+                        let Some(value) = reached_startup_condition(topology,actual,source,rhs.expression,storage,failures,visits,allowed)?
+                            else { return Ok(StartupLane::Empty); };
+                        projected_storage.observe_boolean(identity,value);
+                        InitializerValue::Boolean(value)
+                    }
+                    (ty,Some(InitializerValue::Integer {ty: actual_ty,..})) if is_integer_type(ty) && *actual_ty==ty => {
+                        let tape=topology.structure.checker_initializer_integer_rhs.get(&rhs.expression).ok_or(ProjectCheck::Unsupported)?;
+                        let value=evaluate_startup_integer_expression(tape,storage).ok_or(ProjectCheck::Unsupported)?;
+                        if !super::typecheck::integer_literal_fits_type(&value,ty) { return Err(ProjectCheck::Unsupported); }
+                        projected_storage.observe_scalar(identity,ty,&value);
+                        InitializerValue::Integer {ty,value:Cow::Owned(value)}
+                    }
+                    _ => return Err(ProjectCheck::Unsupported),
+                };
+                // Evaluate every selected source operand before replacing its cell.
+                storage.insert(*place,replacement);
+                frame.passive_generation=generation+1;
+                completed_passive.clear();
+                continue;
+            }
+        }
         let (ModuleInitializationStepKind::ExecutableItem, BlockItemKind::Evaluation { expression }) =
             (&step.kind, &checked_item.kind) else {
                 return Err(ProjectCheck::Unsupported);
@@ -4750,20 +4790,44 @@ fn exact_hypothetical_argument(
     input: &super::checker_directive::HypotheticalArgument, ty: &ScalarType,
     storage: &HashMap<ByteSpan, InitializerValue<'_>>,
 ) -> Option<ObservedExactValue> {
-    use super::checker_directive::{HypotheticalArgument as Argument, InitializerFloatOperand as Float, InitializerIntegerOperand as Integer};
+    use super::checker_directive::{HypotheticalArgument as Argument, InitializerFloatOperand as Float};
     use ranked_float::Atom;
     let value = match input {
         Argument::Boolean(value) => ObservedExactValue::Boolean(evaluate_initializer_predicate(value,storage,false)?),
-        Argument::Integer(Integer::Literal(value)) => ObservedExactValue::Integer(ty.clone(),value.clone()),
+        Argument::Integer(tape) => ObservedExactValue::Integer(ty.clone(), evaluate_startup_integer_expression(tape, storage)?),
         Argument::Float(Float::Literal(Atom::Single(bits))) =>
             ObservedExactValue::F32(super::checker_flow::projected_f32::ExactF32::checked_bits(*bits)?),
         Argument::Float(Float::Literal(Atom::Double(bits))) if f64::from_bits(*bits).is_finite() =>
             ObservedExactValue::F64(*bits),
-        Argument::Integer(Integer::Storage(span)) | Argument::Float(Float::Storage(span)) =>
+        Argument::Float(Float::Storage(span)) =>
             exact_hypothetical_cell(storage.get(span)?)?,
         _ => return None,
     };
     (&value.ty() == ty).then_some(value)
+}
+
+#[cfg(feature = "internal-checker")]
+fn evaluate_startup_integer_expression(
+    tape: &[super::checker_directive::StartupIntegerStep], storage: &HashMap<ByteSpan, InitializerValue<'_>>,
+) -> Option<BigInt> {
+    use super::checker_directive::{InitializerIntegerOperand as Operand,StartupIntegerStep as Step};
+    let mut values = Vec::new();
+    for step in tape {
+        match step {
+            Step::Operand(_,Operand::Literal(value)) => values.push(value.clone()),
+            Step::Operand(ty,Operand::Storage(span)) => {
+                let InitializerValue::Integer { ty: actual,value } = storage.get(span)? else { return None; };
+                if *actual != ty { return None; }
+                values.push(value.as_ref().clone());
+            }
+            Step::Operation(ty,op) => {
+                let right=values.pop()?;
+                let left=values.pop()?;
+                values.push(super::checker_flow::apply_observed_integer_operator(ty,op,left,right)?);
+            }
+        }
+    }
+    if values.len()==1 { values.pop() } else { None }
 }
 
 fn evaluate_initializer_predicate(
