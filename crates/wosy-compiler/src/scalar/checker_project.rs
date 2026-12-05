@@ -2316,7 +2316,7 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
             #[cfg(not(feature = "internal-checker"))]
             let passive_literal = false;
             if !outputs.secondary.is_empty() || (!passive_literal && structure.checked_types.expressions.get(&outputs.primary).is_none_or(|actual| {
-                if matches!(&receiver.ty, ScalarType::Array { .. }) {
+                if matches!(&receiver.ty, ScalarType::Array { .. } | ScalarType::Callable { .. }) {
                     !super::scalar_type_equal(actual, &receiver.ty)
                 } else {
                     actual != &receiver.ty
@@ -2546,7 +2546,8 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                     (&destination.replacement,topology.identities.destinations.get(&destination.destination))
                 else { return Err(ProjectCheck::Unsupported); };
                 if destination.position != rhs.position || assignment.projected_outputs().len() != 0
-                    || topology.structure.checked_types.expressions.get(&rhs.expression) != Some(ty)
+                    || !topology.structure.checked_types.expressions.get(&rhs.expression)
+                        .is_some_and(|actual| super::scalar_type_equal(actual,ty))
                 { return Err(ProjectCheck::Unsupported); }
                 let identity = wosy_syntax::SourceSpan::new(source.clone(),*place);
                 let replacement = match (ty,storage.get(place)) {
@@ -2557,7 +2558,8 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                         projected_storage.observe_boolean(identity,value);
                         InitializerValue::Boolean(value)
                     }
-                    (ty @ ScalarType::Callable {..},Some(InitializerValue::Callable(prior))) if prior.ty==ty =>
+                    (ty @ ScalarType::Callable {..},Some(InitializerValue::Callable(prior)))
+                        if super::scalar_type_equal(prior.ty,ty) =>
                         InitializerValue::Callable(initialized_callable_value(topology,source,rhs.expression,ty,storage)
                             .ok_or(ProjectCheck::Unsupported)?),
                     (ty,Some(InitializerValue::Integer {ty: actual_ty,..})) if is_integer_type(ty) && *actual_ty==ty => {
@@ -4066,14 +4068,16 @@ fn initialized_callable_value<'a>(
     topology:&ModuleInitializationTopology,source:&SourceIdentity,at:OccurrenceOrdinal,ty:&'a ScalarType,
     storage:&HashMap<ByteSpan,InitializerValue<'_>>,
 )->Option<InitializerCallable<'a>> {
-    if topology.structure.checked_types.expressions.get(&at)?!=ty { return None; }
+    // The callable signature includes the source spans of its type tokens.
+    // Those spans differ between the source and destination declarations.
+    if !super::scalar_type_equal(topology.structure.checked_types.expressions.get(&at)?,ty) { return None; }
     let use_site=topology.structure.prepared_callable_value_uses.get(&at)?;
     if &use_site.declaration.source!=source { return None; }
     if let Some(target)=use_site.direct {
         return Some(InitializerCallable {ty,declaration:use_site.declaration.clone(),target});
     }
     let InitializerValue::Callable(value)=storage.get(&use_site.declaration.range)? else { return None; };
-    if value.ty!=ty { return None; }
+    if !super::scalar_type_equal(value.ty,ty) { return None; }
     Some(InitializerCallable {ty,declaration:value.declaration.clone(),target:value.target})
 }
 
