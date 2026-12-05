@@ -4751,7 +4751,7 @@ fn prepared_float_initializer(
     use super::reference::{OccurrenceEdge,OccurrenceNode,OccurrenceParent};
     enum Task<'a> {
         Visit(&'a ScalarExpression,OccurrenceOrdinal),Binary(&'a BinaryOperator),Negate,
-        Bind((ByteSpan,ByteSpan)),Replace((ByteSpan,ByteSpan)),Leave((ByteSpan,ByteSpan)),
+        Bind((ByteSpan,ByteSpan)),Replace(Vec<(ByteSpan,ByteSpan)>),Leave((ByteSpan,ByteSpan)),
     }
     let child=|parent,edge| match structure.edges.get(&(OccurrenceParent::Expression(parent),edge))? {
         OccurrenceNode::Expression(at)=>Some(*at),_=>None,
@@ -4809,33 +4809,37 @@ fn prepared_float_initializer(
                                         || receiver.span!=authored.name_span {return None;}
                                     let identity=(block.span,receiver.span);
                                     tasks.push(Task::Leave(identity));
-                                    statements.push((Task::Bind(identity),&authored.value,outputs.primary));
+                                    statements.push(Task::Visit(&authored.value,outputs.primary));
+                                    statements.push(Task::Bind(identity));
                                 }
                                 (BlockItemKind::Assignment {group},ScalarBlockItem::Assignment(authored))=>{
                                     let assignment=assignments?.get(&(group.block,group.item))?;
-                                    let [value]=authored.values.as_slice() else {return None;};
-                                    let [target]=authored.targets.as_slice() else {return None;};
-                                    let super::ScalarPlace::Name {..}=target.place else {return None;};
-                                    let mut destinations=assignment.destinations();
-                                    let mut evaluations=assignment.rhs_evaluations();
-                                    let destination=destinations.next()?;
-                                    let evaluation=evaluations.next()?;
-                                    if destinations.next().is_some() || evaluations.next().is_some()
-                                        || assignment.projected_outputs().len()!=0 || destination.position!=evaluation.position
-                                        || destination.target_span!=target.target_span
-                                        || destination.replacement!=AssignmentReplacement::Resolved(ty.clone())
-                                    {return None;}
-                                    let identity=assigned_lexical(destination.destination)?;
-                                    statements.push((Task::Replace(identity),value,evaluation.expression));
+                                    // Capture every RHS before installing any destination.
+                                    // In particular a swap reads both original bindings.
+                                    let count=authored.targets.len();
+                                    if count==0 || assignment.projected_outputs().len()!=0
+                                        || assignment.destinations().len()!=count
+                                        || assignment.rhs_evaluations().len()!=count
+                                        || authored.values.len()!=count {return None;}
+                                    let mut identities=Vec::with_capacity(count);
+                                    for (position,(destination,evaluation)) in assignment.destinations()
+                                        .zip(assignment.rhs_evaluations()).enumerate() {
+                                        let target=&authored.targets[position];
+                                        if !matches!(target.place,super::ScalarPlace::Name {..})
+                                            || destination.position!=position || evaluation.position!=position
+                                            || destination.target_span!=target.target_span
+                                            || destination.replacement!=AssignmentReplacement::Resolved(ty.clone())
+                                        {return None;}
+                                        identities.push(assigned_lexical(destination.destination)?);
+                                        statements.push(Task::Visit(&authored.values[position],evaluation.expression));
+                                    }
+                                    statements.push(Task::Replace(identities));
                                 }
                                 _=>return None,
                             }
                         }
                         tasks.push(Task::Visit(value,output.expression));
-                        for (store,expr,ordinal) in statements.into_iter().rev() {
-                            tasks.push(store);
-                            tasks.push(Task::Visit(expr,ordinal));
-                        }
+                        tasks.extend(statements.into_iter().rev());
                     }
                     _=>return None,
                 }
@@ -4843,7 +4847,12 @@ fn prepared_float_initializer(
             Task::Bind(identity)=>{
                 if locals.insert(identity,values.pop()?).is_some() {return None;}
             }
-            Task::Replace(identity)=>{*locals.get_mut(&identity)?=values.pop()?;}
+            Task::Replace(identities)=>{
+                let start=values.len().checked_sub(identities.len())?;
+                for (identity,value) in identities.into_iter().zip(values.drain(start..)) {
+                    *locals.get_mut(&identity)?=value;
+                }
+            }
             Task::Leave(identity)=>{locals.remove(&identity)?;}
             Task::Binary(operator)=>{
                 let right=values.pop()?;
