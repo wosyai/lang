@@ -3040,6 +3040,44 @@ fn startup_branch_uses_the_actual_boolean_return_and_original_qualified_input() 
 }
 
 #[test]
+fn startup_unit_with_real_boolean_arguments_preserves_authored_failure_prefix() {
+    let predicate=require("argument",63,"argument.txt").replacen("false","accepted",1);
+    let terminal=require("last",64,"last.txt");
+    for layout in ["native","wasm-wasip1"] {
+        for (argument,input,passes) in [
+            ("true",false,true),("false",true,false),
+            ("lib.flag",true,true),("lib.flag",false,false),
+        ] {
+            let app=format!(r#"%%start
+                lib=namespace foreign "source.w";
+                unit(bool) observe=fn(accepted) {{ {predicate} }};
+                observe({argument});
+                {terminal}
+            %%end"#);
+            let project=Fixture::new();
+            project.package("",layout,"dev","[dependencies.foreign]\npath = \"foreign\"",&app);
+            project.package("foreign",layout,"dev","","%%start\n%%end");
+            fs::write(project.0.join("foreign/src/source.w"),
+                format!("%%start bool flag={input}; %%end")).unwrap();
+            for scope in ["--main-flow-only","--declared-package"] {
+                for (budget,all) in [("--max-errors=1",false),("--all-errors",true)] {
+                    let observed=project.run(&[scope,budget]);
+                    let (status,out,err)=match(passes,all) {
+                        (true,_) => (64,"last","[last]"),
+                        (false,true) => (63,"argumentlast","[argument][last]"),
+                        (false,false) => (63,"argument","[argument]"),
+                    };
+                    assert_terminal(&observed,status,out.as_bytes(),err.as_bytes());
+                    assert_eq!(project.output().join("argument.txt").exists(),!passes);
+                    assert_eq!(project.output().join("last.txt").exists(),all||passes);
+                    project.clear();
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn check_cap_process_preserves_exact_values_beyond_former_passive_nesting_ceiling() {
     let layers = 20;
     let ty = format!("f32{}", "[1]".repeat(layers));

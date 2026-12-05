@@ -8080,6 +8080,14 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             let ordinary_qualified = search.proof_free_scalar_initializers
                 && (matches_plain_scalar || plain_unit_tree || (*expected == ScalarType::Unit
                     && body.checker_named_route_frame() && literal_history_directives(body)));
+            // A reached Unit frame in this authenticated source can use
+            // the original exact Boolean atoms as well as integer inputs.
+            // Reporting a smaller prefix does not change that typed entry.
+            let plain_unit_scalar_formals = search.proof_free_scalar_initializers
+                && caller == &owner.source && *expected == ScalarType::Unit
+                && signature.parameters.iter().any(|ty| *ty == ScalarType::Bool)
+                && signature.parameters.iter().all(|ty| is_integer_type(ty) || *ty == ScalarType::Bool)
+                && body.checker_named_route_frame();
             let cross_proof = matches_aggregate || matches_ranked
                 || (matches_named && search.allows_qualified_scalar_proof(caller, call, target)
                     && qualified_integer_proof_leaf(body, expected));
@@ -8102,7 +8110,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 || !body.structure.module_storage_uses.is_empty()
                 || !body.callable_escapes.is_empty()
                 || !function.generic_parameters.is_empty() || !function.overload_arms.is_empty()
-                || (!matches_plain_scalar && !signature.parameters.iter().all(is_integer_type))
+                || (!matches_plain_scalar && !plain_unit_scalar_formals && !signature.parameters.iter().all(is_integer_type))
             { return Err(ProjectCheck::Unsupported); }
             if plain_unit_tree {
                 search.charge_plain_history_frame(body).ok_or(ProjectCheck::Unsupported)?;
