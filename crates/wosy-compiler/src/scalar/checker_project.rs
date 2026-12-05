@@ -34010,15 +34010,26 @@ core.require(false, {leaf_output});
                             &format!("(!ready || truth({argument}))"));
                         let prepared = prepare(&live);
                         let receipt = run_closed_without_named_proofs(&prepared, scope, 1).unwrap();
-                        let [failure] = receipt.directives.as_slice() else { panic!("one original obligation"); };
-                        assert_eq!(failure.code(), &BigInt::from(expected_code));
-                        assert_eq!(failure.witness.axes().len(), 0);
-                        if expected_code == 37 {
-                            assert_eq!(failure.stderr(), b"selected");
-                            assert_eq!(failure.files()[0].text.as_ref(), b"{\"type\":{\"kind\":\"bool\"},\"value\":true}\n");
-                        } else {
-                            assert_eq!(failure.stderr(), b"wrong branch");
-                            assert!(failure.files().is_empty());
+                        match (expected_code, receipt.directives.as_slice()) {
+                            (37, [failure]) => {
+                                assert_eq!(failure.code(), &BigInt::from(37));
+                                assert_eq!(failure.witness.axes().len(), 0);
+                                assert_eq!(failure.stderr(), b"selected");
+                                assert_eq!(failure.files()[0].text.as_ref(), b"{\"type\":{\"kind\":\"bool\"},\"value\":true}\n");
+                            }
+                            (13, [branch, following]) => {
+                                // This lower API collects every reachable authored
+                                // result. Its third input counts startup sources,
+                                // not the public command's reporting cap.
+                                assert_eq!(branch.code(), &BigInt::from(13));
+                                assert_eq!(branch.stderr(), b"wrong branch");
+                                assert_eq!(following.code(), &BigInt::from(17));
+                                assert_eq!(following.stderr(), b"unreachable");
+                                assert!(branch.files().is_empty() && following.files().is_empty());
+                                assert_eq!((branch.witness.axes().len(), following.witness.axes().len()), (0, 0));
+                            }
+                            (_, observed) => panic!("unexpected ordered obligations in {argument}: {:?}", observed.iter()
+                                .map(|failure| failure.code()).collect::<Vec<_>>()),
                         }
                     }
                 }
