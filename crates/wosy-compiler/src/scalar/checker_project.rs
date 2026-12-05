@@ -5964,12 +5964,12 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
         #[cfg(feature = "internal-checker")]
         {
             // Another package's arbitrary entry is a different proof root.
-            // The currently bound typed import, however, is an actual call
-            // in this exact history. Only a closed integer-returning body in
-            // a visited definitions-only owner acquires this authority.
+            // The selected typed import is an actual call in this history.
+            // Require the exact initialized source; the closed body cannot
+            // read or mutate that module's storage.
             let completed_import = (caller.project!=owner.source.project || caller.package!=owner.source.package)
                 && visits.and_then(|order|order.get(target))==Some(&InitializationVisit::Completed)
-                && definitions_only_namespace(self.calls,target,&owner.source)
+                && self.calls.initialization_region(target).is_some_and(|region| region.source==owner.source)
                 && is_integer_type(expected) && body.structure.checker_directives.is_empty()
                 && (closed_startup_scalar_history(body) || closed_exact_integer_self_history(self.calls,body));
             // Only a real exact, proof-free startup call may cross into
@@ -8196,15 +8196,6 @@ fn authorize_direct_proof_initializer<'a>(
     }
     let span = topology.occurrences.get(call.0).ok_or(ProjectCheck::MissingRootOccurrences)?.span;
     Ok((source, span))
-}
-
-#[cfg(feature = "internal-checker")]
-fn definitions_only_namespace(calls: &ProjectCallSiteResults, ordinal: usize, source: &SourceIdentity) -> bool {
-    calls.initialization_region(ordinal).is_some_and(|region|
-        region.source==*source && region.steps.is_empty()
-            && matches!(&region.detail,ModuleInitializationDetail::Occurrences(topology)
-                if topology.structure.blocks.get(topology.structure.root.0)
-                    .is_some_and(|root|root.items.is_empty())))
 }
 
 fn completed_namespace_owner(

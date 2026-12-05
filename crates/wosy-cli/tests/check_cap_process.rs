@@ -2315,6 +2315,54 @@ fn reached_integer_result_from_the_imported_package_resumes_the_selected_caller(
 }
 
 #[test]
+fn imported_initializer_and_closed_recursive_return_share_one_ordered_check() {
+    let source = format!(r#"%%start
+        lib = namespace foreign "library.w";
+        unit(i8) visit = fn(entry) {{
+            i8 result = lib.walk(80);
+            i8 shifted = result + 1;
+            if (entry == 2) {{ {} }};
+        }};
+        visit(1);
+        visit(2);
+    %%end"#, require("caller", 96, "caller.txt").replacen("false", "shifted == 9", 1));
+    for layout in ["native", "wasm-wasip1"] {
+        for early_failure in [false, true] {
+            let fixture = Fixture::new();
+            fixture.package("", layout, "dev", "[dependencies.foreign]\npath = \"foreign\"", &source);
+            fixture.package("foreign", layout, "dev", "", "%%start\n%%end");
+            let requirement = require("provider", 95, "provider.txt").replacen(
+                "false", if early_failure { "ready != 7" } else { "ready == 7" }, 1);
+            let provider = format!(r#"%%start
+                i8 ready = 7;
+                {requirement}
+                i8(u8) walk = fn(n) {{ if (n < 1) {{ 7 }} else {{ i8 cached = walk(n - 1); cached }} }};
+            %%end"#);
+            fs::write(fixture.0.join("foreign/src/library.w"), provider).unwrap();
+            for scope in ["--main-flow-only", "--declared-package"] {
+                for budget in ["--max-errors=1", "--max-errors=2", "--all-errors"] {
+                    let observed = fixture.run(&[scope, budget]);
+                    let includes_caller = !early_failure || budget != "--max-errors=1";
+                    let (status, stdout, stderr) = match (early_failure, includes_caller) {
+                        (true, true) => (95, "providercaller", "[provider][caller]"),
+                        (true, false) => (95, "provider", "[provider]"),
+                        (false, true) => (96, "caller", "[caller]"),
+                        (false, false) => unreachable!(),
+                    };
+                    assert_terminal(&observed, status, stdout.as_bytes(), stderr.as_bytes());
+                    assert_eq!(fixture.output().join("provider.txt").exists(), early_failure);
+                    assert_eq!(fixture.output().join("caller.txt").exists(), includes_caller);
+                    if includes_caller {
+                        assert_eq!(fs::read(fixture.output().join("caller.txt")).unwrap(), b"caller");
+                    }
+                    fixture.clear();
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn check_cap_process_preserves_exact_values_beyond_former_passive_nesting_ceiling() {
     let layers = 20;
     let ty = format!("f32{}", "[1]".repeat(layers));
