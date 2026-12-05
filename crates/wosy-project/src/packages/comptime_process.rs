@@ -121,6 +121,8 @@ pub struct OwnedStagedComptimePair {
     ir: blake3::Hash,
     manifest: blake3::Hash,
     module: blake3::Hash,
+    module_file: std::fs::File,
+    module_len: u64,
     builder: OwnedComptimeToolResult,
     runner: OwnedComptimeToolResult,
 }
@@ -129,6 +131,20 @@ impl OwnedStagedComptimePair {
     pub fn ir(&self) -> blake3::Hash { self.ir }
     pub fn manifest(&self) -> blake3::Hash { self.manifest }
     pub fn module(&self) -> blake3::Hash { self.module }
+    /// Read only the executable inode that actually completed the declared
+    /// evaluator run, rechecking its length and content before retention.
+    pub fn verified_module_bytes(&self) -> io::Result<Vec<u8>> {
+        use std::os::unix::fs::FileExt;
+        let len = usize::try_from(self.module_len).map_err(io::Error::other)?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(len).map_err(io::Error::other)?;
+        bytes.resize(len, 0);
+        self.module_file.read_exact_at(&mut bytes, 0)?;
+        if self.module_file.metadata()?.len() != self.module_len || blake3::hash(&bytes) != self.module {
+            return Err(io::Error::other("completed evaluator module differs from its observed content"));
+        }
+        Ok(bytes)
+    }
     pub fn builder(&self) -> &OwnedComptimeToolResult { &self.builder }
     pub fn runner(&self) -> &OwnedComptimeToolResult { &self.runner }
 }
@@ -158,6 +174,11 @@ pub fn empty_wasip1_comptime_manifest(module: &Path) -> io::Result<Vec<u8>> {
 
 impl super::ComptimeScratch {
     pub fn observe_module_digest(&self, max_bytes: u64) -> io::Result<(u64, blake3::Hash)> {
+            let (_, expected, digest) = self.observe_owned_module(max_bytes)?;
+            Ok((reader.into_inner(), expected, digest))
+    }
+
+    fn observe_owned_module(&self, max_bytes: u64) -> io::Result<(std::fs::File, u64, blake3::Hash)> {
             let (file, metadata) = self.open_module()?;
             let expected = metadata.len();
             if expected == 0 || expected > max_bytes {
@@ -210,15 +231,21 @@ impl super::ComptimeScratch {
         let builder = execute_selected_comptime_tool(builder, None, deadline, cancelled)?;
         if !builder.status().success() { return Err(io::Error::other("selected comptime builder failed")); }
         check_inputs()?;
-        let (_, module) = self.observe_module_digest(input.max_module_bytes)?;
+        let (module_file, module_len, module) = self.observe_owned_module(input.max_module_bytes)?;
         let runner = execute_selected_comptime_tool(runner, Some(input.max_stdout), deadline, cancelled)?;
         if !runner.status().success() { return Err(io::Error::other("selected comptime runner failed")); }
         check_inputs()?;
-        if self.observe_module_digest(input.max_module_bytes)?.1 != module {
+        let (after, after_len, after_digest) = self.observe_owned_module(input.max_module_bytes)?;
+        use std::os::unix::fs::MetadataExt;
+        let prior_inode = module_file.metadata()?;
+        let current_inode = after.metadata()?;
+        if after_digest != module || after_len != module_len
+            || (prior_inode.dev(), prior_inode.ino()) != (current_inode.dev(), current_inode.ino())
+        {
             return Err(io::Error::other("staged comptime module changed during run"));
         }
         Ok(OwnedStagedComptimePair {
-            ir: input.ir, manifest: blake3::hash(&expected_manifest), module, builder, runner,
+            ir: input.ir, manifest: blake3::hash(&expected_manifest), module, module_file, module_len, builder, runner,
         })
     }
 }
