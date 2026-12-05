@@ -16,7 +16,7 @@ This script:
      - element reads lower mechanically: three
        `getelementptr inbounds i8` offset sites and eight
        `load i8` read sites (four element reads plus their format reloads);
-     - the pure raw path carries no guard code (`deref_null` is absent).
+     - the pure raw path carries no guard code (`call void @__wosy_std_check_non_null_address` is absent).
 2. Copies the partition verbatim to `partition.normalized.ll` for the
    exact-compare file assert in case.toml. No normalization remains: there
    is no absolute path material left to strip.
@@ -70,7 +70,7 @@ def main():
     loads = re.findall(r"load i8", body)
     if len(loads) < 8:
         failures.append(f"expected at least 8 raw read sites, found {len(loads)}")
-    if "deref_null" in body:
+    if "call void @__wosy_std_check_non_null_address" in body:
         failures.append("unexpected guard code on the pure raw path")
     if re.search(r"\b(?:bitcast|inttoptr|ptrtoint)\b", body):
         failures.append("unexpected pointer conversion in project function")

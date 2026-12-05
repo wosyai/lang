@@ -29,24 +29,17 @@ def inspect(partition):
     require(re.search(r"%raw\d* = load ptr, ptr %raw, align 4\n  store ptr %raw\d*, ptr %writer", body), "bound mutable cast must pass through the raw pointer")
     require(not re.search(r"\b(?:bitcast|inttoptr|ptrtoint)\b", body), "unexpected pointer conversion")
 
-    branches = []
-    for label, instructions in blocks.items():
-        match = re.search(
-            r"%deref_is_null\d* = icmp eq ptr (%\w+), null\n"
-            r"  br i1 %deref_is_null\d*, label %(deref_null_panic\d*), label %(deref_null_continue\d*)",
-            instructions,
-        )
-        if match:
-            branches.append((label, *match.groups()))
-    require(len(branches) == 6, f"expected exactly six checked-use guards, found {len(branches)}")
+    guards = list(re.finditer(r"call void @__wosy_std_check_non_null_address\(ptr (%\w+)\)", body))
+    require(len(guards) == 6, f"expected exactly six checked-use guards, found {len(guards)}")
+    require("deref_null" not in body, "checked-use branches must live in the library")
+    helper = next((fn for fn in functions if "define internal void @__wosy_std_check_non_null_address(" in fn), None)
+    require(helper and "icmp eq ptr" in helper and ", null" in helper
+            and "call void @__wosy_core_system_panic()" in helper, "missing authored null/panic path")
 
     destinations = ["writer", "shared_scalar", "mutable_scalar", "writer", "shared_field", "mutable_field"]
-    for (origin, address, panic, continuation), destination in zip(branches, destinations):
-        require(panic in blocks and continuation in blocks, f"missing successors for {origin}")
-        require(f"; preds = %{origin}" in body.split(f"\n{panic}:", 1)[1].split("\n", 1)[0], f"panic predecessor differs for {panic}")
-        require(f"; preds = %{origin}" in body.split(f"\n{continuation}:", 1)[1].split("\n", 1)[0], f"continuation predecessor differs for {continuation}")
-        require(re.fullmatch(r"  call void @__wosy_core_system_panic\(\)\n  unreachable\n\n?", blocks[panic]), f"panic block {panic} must terminate")
-        instructions = blocks[continuation]
+    for index, (guard, destination) in enumerate(zip(guards, destinations)):
+        address = guard.group(1)
+        instructions = body[guard.end():guards[index + 1].start() if index + 1 < len(guards) else len(body)]
         if "scalar" in destination:
             access = re.search(r"%place\d* = load i8, ptr " + re.escape(address) + r", align 1\n  store i8 %place\d*, ptr %" + destination, instructions)
             require(access, f"scalar load must follow the guard for {destination}")
@@ -59,10 +52,7 @@ def inspect(partition):
                 access = re.search(r"%place\d* = load i8, ptr " + re.escape(field.group(1)) + r", align 1\n  store i8 %place\d*, ptr %" + destination, instructions)
                 require(access and field.start() < access.start(), f"field load must follow guarded GEP for {destination}")
         if destination != "writer":
-            require(re.search(r"%raw\d* = load ptr, ptr %raw, align 4\n  %deref_is_null\d* = icmp eq ptr " + re.escape(address) + r", null", blocks[origin]), f"direct cast must flow unchanged into guard for {destination}")
-
-    for index in range(1, len(branches)):
-        require(branches[index][0] == branches[index - 1][3], "checked-use guards must form a single ordered continuation chain")
+            require(re.search(re.escape(address) + r" = load ptr, ptr %raw, align 4\n  $", body[:guard.start()]), f"direct cast must flow unchanged into guard for {destination}")
 
 
 def main():
