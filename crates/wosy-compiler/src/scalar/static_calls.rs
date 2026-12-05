@@ -742,6 +742,24 @@ impl<'a> ScalarBuildValidation<'a> {
                     let [output] = outputs.outputs.as_slice() else { return None; };
                     match &output.ty {
                         ScalarType::Unit => query.closed_owners(&lanes, HashMap::new()),
+                        ScalarType::Struct(structure) => {
+                            if arm.is_some() || function.body.unsafe_context || !function.generic_parameters.is_empty()
+                                || !function.overload_arms.is_empty()
+                            { return None; }
+                            let sites = self.prepared.calls.function_body(module, item, arm)?;
+                            let mut outputs = sites.structure.blocks.get(sites.structure.root.0)?.final_outputs();
+                            let output = outputs.next()?;
+                            if output.output != 0 || outputs.next().is_some() { return None; }
+                            let fields = self.results.callable_point_facts(module, item, arm)?;
+                            let authored = fields.projected_array_inputs.values().flatten().map(|input| &input.field)
+                                .chain(fields.projected_array_accesses.values().map(|access| &access.field));
+                            for (field, element) in projected_field_lanes(&self.prepared.project, authored)? {
+                                if lanes.insert(field, element.clone()).is_some_and(|previous| previous != element) {
+                                    return None;
+                                }
+                            }
+                            query.closed_owning_record_return(&lanes, output.expression, structure)
+                        }
                         ty if reference::aggregate::ordinary_value(ty) =>
                             query.closed_plain_scalar_owner(&lanes, &BTreeSet::new()),
                         _ => None,

@@ -6955,41 +6955,67 @@ impl ClosedAggregates {
             let sites = calls.modules.get(module)?.as_ref().ok()?;
             Some(ModuleInput { source: &row.source, items: &row.items, structs: &row.structs, calls: sites })
         };
-        let declarations = producers.keys().map(|&(module, item, arm)| {
+        let declarations: HashMap<_, _> = reservations.bodies.iter().filter_map(|(&(module, item, arm), &eligible)| {
+            if !eligible || arm.is_some() { return None; }
             let input = module_at(module)?;
-            let ScalarItem::Function(function) = input.items.get(item)? else { return None };
-            if arm.is_some() { return None; }
-            Some(((input.source, function.name_span), (module, item)))
-        }).collect::<Option<HashMap<_, _>>>().ok_or("missing owning record producer declaration")?;
-        let initializers = reservations.modules.iter().map(|&module|
+            let ScalarItem::Function(function) = input.items.get(item)? else { return None; };
+            let ScalarType::Callable { outputs, .. } = &function.signature else { return None; };
+            let [output] = outputs.outputs.as_slice() else { return None; };
+            matches!(output.ty, ScalarType::Struct(_)).then_some(((input.source, function.name_span), (module, item)))
+        }).collect();
+        let initializer_regions = reservations.modules.iter().map(|&module|
             module_at(module).map(|row| &row.calls.initialization)).collect::<Option<Vec<_>>>()
             .ok_or("owning record call census lacks module initialization")?;
-        let census = CheckedBackingUseCensus::collect(reservations, &module_at, &declarations, initializers.into_iter())?;
-        let mut by_receiver = BTreeMap::<BodyKey, Vec<_>>::new();
+        let census = CheckedBackingUseCensus::collect(reservations, &module_at, &declarations, initializer_regions.into_iter())?;
+        let identities: HashMap<_, _> = declarations.iter().map(|(&(source, span), &(module, item))|
+            ((module, item, None), SourceSpan::new(source.clone(), span))).collect();
+        let mut proved = producers.clone();
+        let mut to_propagate: BTreeSet<_> = proved.keys().copied().collect();
+        let mut by_receiver = BTreeMap::<BodyKey, BTreeMap<OccurrenceOrdinal, BodyKey>>::new();
         let mut activated = BTreeSet::new();
-        for (&producer, proof) in producers {
+        while let Some(producer) = to_propagate.pop_first() {
             let Some(uses) = census.consumers.get(&producer) else { continue; };
-            if census.opaque || census.excluded.contains(&(producer.0, producer.1))
+            if !identities.contains_key(&producer) || census.opaque || census.excluded.contains(&(producer.0, producer.1))
                 || census.exact_external_uses.contains(&producer)
-                || uses.iter().any(|site| !site.closed || site.body.2.is_some() || producers.contains_key(&site.body))
+                || uses.iter().any(|site| !site.closed || site.body.2.is_some())
             { return Err("owning record result requires a complete typed call inventory".into()); }
-            let (&(source, span), _) = declarations.iter().find(|(_, key)| **key == (producer.0, producer.1))
-                .ok_or("owning record declaration absent from census")?;
-            for site in uses {
-                by_receiver.entry(site.body).or_default().push((site.occurrence, proof, SourceSpan::new(source.clone(), span)));
-            }
             activated.insert(producer);
+            let mut affected = BTreeSet::new();
+            for site in uses {
+                if by_receiver.entry(site.body).or_default().insert(site.occurrence, producer).is_some() {
+                    return Err("owning record call has two distinct producers".into());
+                }
+                if identities.contains_key(&site.body) && !proved.contains_key(&site.body) {
+                    affected.insert(site.body);
+                }
+            }
+            for receiver in affected {
+                let receipts = by_receiver[&receiver].iter().map(|(&call, producer)| (call, &proved[producer])).collect::<Vec<_>>();
+                if let Some(plan) = close_receiver(receiver, &receipts).filter(|plan| plan.returning_record.is_some()) {
+                    proved.insert(receiver, plan);
+                    to_propagate.insert(receiver);
+                }
+            }
         }
         let mut closed_receivers = BTreeMap::new();
         for (&receiver, sites) in &by_receiver {
-            let receipts: Vec<_> = sites.iter().map(|(call, proof, _)| (*call, *proof)).collect();
+            let receipts = sites.iter().map(|(&call, producer)| (call, &proved[producer])).collect::<Vec<_>>();
             let plan = close_receiver(receiver, &receipts).ok_or("owning record lacks an exact receiver lifecycle")?;
+            if let Some(original) = proved.get(&receiver) {
+                let before = original.returning_record.as_ref().ok_or("owning record producer lacks its output proof")?;
+                let after = plan.returning_record.as_ref().ok_or("owning record relay lost its output proof")?;
+                if before.fields != after.fields || before.fields.iter().any(|field| original.elements.get(field) != plan.elements.get(field)) {
+                    return Err("owning record relay changed its closed descriptor layout".into());
+                }
+            } else if plan.returning_record.is_some() {
+                return Err("owning record producer was not resolved in its typed call graph".into());
+            }
             closed_receivers.insert(receiver, plan);
         }
         for producer in activated {
             let plan = self.bodies.entry(producer).or_default();
             if plan.ordinary_result || plan.returning.is_some() || plan.projected_tree.is_some()
-                || plan.projected_record_return.replace(producers[&producer].clone()).is_some()
+                || plan.projected_record_return.replace(closed_receivers.get(&producer).unwrap_or(&proved[&producer]).clone()).is_some()
             { return Err("owning record producer claims a competing result ABI".into()); }
             plan.ordinary_result = true;
         }
@@ -6998,8 +7024,9 @@ impl ClosedAggregates {
             if plan.projected_tree.is_some() || plan.projected_record_receiver.replace(projected).is_some() {
                 return Err("owning record receiver claims a competing lifecycle".into());
             }
-            for (ordinal, _, declaration) in by_receiver.remove(&receiver).ok_or("missing owning record receipt sites")? {
-                if plan.ordinary_calls.insert(ordinal.0, declaration).is_some() {
+            for (ordinal, producer) in by_receiver.remove(&receiver).ok_or("missing owning record receipt sites")? {
+                let declaration = identities.get(&producer).ok_or("owning record declaration absent from census")?;
+                if plan.ordinary_calls.insert(ordinal.0, declaration.clone()).is_some() {
                     return Err("owning record call has another ownership route".into());
                 }
             }
