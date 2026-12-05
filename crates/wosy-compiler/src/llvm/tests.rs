@@ -9840,3 +9840,29 @@ unit(*!Buffer, *Buffer, u64, u64) partial = fn(a,b,i,n) {
         }
     }
 }
+
+#[test]
+fn returns_literal_initialized_runtime_array_as_one_owner() {
+    let text = "%%start
+u8[]() make = fn { u8[] values = [7, 8]; values };
+u64() count = fn { u8[] values = make(); core.array_len(&values) };
+%%end";
+    for layout in [ScalarTargetLayout::WASM32, ScalarTargetLayout::NATIVE64] {
+        let prepared = prepare_initializer_test(text, layout);
+        let source = &prepared.project().modules[0].source;
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        for (llvm, make, count) in [
+            (emit_scalar_build_single_module_llvm(&build), "make".into(), "count".into()),
+            (emit_scalar_build_project_llvm(&build), project_function_name(source, "make"), project_function_name(source, "count")),
+        ] {
+            let llvm = llvm.expect("erasable runtime array return").to_text();
+            for (symbol, expected_releases) in [(make, 0), (count, 1)] {
+                let signature = format!("@{symbol}(");
+                let definition = llvm.lines().find(|line| line.starts_with("define ") && line.contains(&signature)).expect("descriptor function definition");
+                let body = llvm.split_once(definition).unwrap().1.split_once("\n}").unwrap().0;
+                assert_eq!(body.matches("call void @__wosy_core_free").count(), expected_releases, "{symbol}: {body}");
+            }
+        }
+    }
+}

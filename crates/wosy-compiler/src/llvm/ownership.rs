@@ -592,7 +592,9 @@ pub(super) fn function_runtime_array_result_provenance(
     }
     let expression = function.body.final_output_values.first()?.value.clone();
     match expression {
-        ScalarExpression::Call { .. } => Some(RuntimeArrayResultProvenance::FreshCall),
+        ScalarExpression::Call { .. } | ScalarExpression::ArrayLiteral { .. } => {
+            Some(RuntimeArrayResultProvenance::FreshCall)
+        }
         ScalarExpression::Name { name, .. } => {
             if function.parameters.contains(&name) {
                 return Some(RuntimeArrayResultProvenance::ParameterAlias);
@@ -607,7 +609,10 @@ pub(super) fn function_runtime_array_result_provenance(
                         Some(RuntimeArrayResultProvenance::LocalOwner)
                     } else if matches!(binding.declared_type, ScalarType::Array { .. }) {
                         Some(RuntimeArrayResultProvenance::FixedWidening)
-                    } else if matches!(binding.value, ScalarExpression::Call { .. }) {
+                    } else if matches!(
+                        binding.value,
+                        ScalarExpression::Call { .. } | ScalarExpression::ArrayLiteral { .. }
+                    ) {
                         Some(RuntimeArrayResultProvenance::FreshCall)
                     } else {
                         Some(RuntimeArrayResultProvenance::ParameterAlias)
