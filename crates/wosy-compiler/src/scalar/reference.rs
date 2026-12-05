@@ -8859,8 +8859,13 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                     if let Some(value) = Atom::literal(expression, ty) {
                         Some(Operand::Literal(value))
                     } else {
-                        storage(expression).map(Operand::Storage).or_else(||
-                            self.checked_qualified_initializer_slot(expression).filter(|slot|&slot.ty==ty).map(Operand::Qualified))
+                        match expression {
+                            ScalarExpression::Name {name,..} => match initializer_storage(name,names,source,declarations)? {
+                                InitializationStorage::Module(span) => Some(Operand::Storage(span)),
+                                InitializationStorage::Lexical(local) => Some(Operand::Lexical(local)),
+                            },
+                            _ => self.checked_qualified_initializer_slot(expression).filter(|slot|&slot.ty==ty).map(Operand::Qualified),
+                        }
                     }
                 };
                 let operands = Box::new([operand(left)?, operand(right)?]);

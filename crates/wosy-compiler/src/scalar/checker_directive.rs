@@ -115,6 +115,7 @@ pub(super) struct QualifiedInitializerSlot {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum InitializerFloatOperand {
     Storage(ByteSpan),
+    Lexical(super::control::InitializationLocal),
     Literal(super::checker_project::ranked_float::Atom),
     Qualified(QualifiedInitializerSlot),
 }

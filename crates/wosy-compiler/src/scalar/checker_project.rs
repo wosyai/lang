@@ -3799,7 +3799,7 @@ fn check_initializer_step<const COLLECT: bool, const PRIVATE_NESTED_SCALAR: bool
             let value = if let InitializerPredicate::Logic(nodes) = predicate {
                 if !allow_authored_startup { return Err(ProjectCheck::Unsupported); }
                 let mut plans = HashMap::new();
-                evaluate_initializer_logic(nodes, storage, reads, |node, values| {
+                evaluate_initializer_logic(nodes, storage, reads, None, |node, values| {
                     use super::checker_directive::{HypotheticalTarget as Target,InitializerLogic};
                     let InitializerLogic::HypotheticalCall { target, arguments } = node else { return None; };
                     let (declaration,target) = match target {
@@ -4732,15 +4732,18 @@ enum PassiveLiteral<'a> {
 fn prepared_closed_float_initializer(
     syntax:&ScalarExpression,root:OccurrenceOrdinal,structure:&super::reference::OccurrenceStructure,ty:&ScalarType,
 )->Option<(ranked_float::Atom,usize)> {
-    prepared_float_initializer(syntax,root,structure,ty,|_,_|None,|_|None,|_,_|None)
+    prepared_float_initializer(syntax,root,structure,ty,|_,_|None,|_|None,|_,_,_|None)
 }
+
+#[cfg(feature = "internal-checker")]
+type StartupLexicalFloats = HashMap<(ByteSpan, ByteSpan), ranked_float::Atom>;
 
 #[cfg(feature = "internal-checker")]
 fn prepared_float_initializer(
     syntax:&ScalarExpression,root:OccurrenceOrdinal,structure:&super::reference::OccurrenceStructure,ty:&ScalarType,
     read:impl Fn(&ScalarExpression,OccurrenceOrdinal)->Option<(ranked_float::Atom,usize)>,
     lexical:impl Fn(OccurrenceOrdinal)->Option<(ByteSpan,ByteSpan)>,
-    select:impl Fn(OccurrenceOrdinal,OccurrenceOrdinal)->Option<(super::reference::BlockOrdinal,bool)>,
+    select:impl Fn(OccurrenceOrdinal,OccurrenceOrdinal,&StartupLexicalFloats)->Option<(super::reference::BlockOrdinal,bool)>,
 )->Option<(ranked_float::Atom,usize)> {
     use super::checker_flow::projected_f32::ExactF32;
     use super::reference::{OccurrenceEdge,OccurrenceNode,OccurrenceParent};
@@ -4749,7 +4752,7 @@ fn prepared_float_initializer(
         OccurrenceNode::Expression(at)=>Some(*at),_=>None,
     };
     let mut tasks=vec![Task::Visit(syntax,root)];
-    let mut locals=HashMap::<(ByteSpan,ByteSpan),ranked_float::Atom>::new();
+    let mut locals=StartupLexicalFloats::new();
     let mut values=Vec::<ranked_float::Atom>::new();
     let mut work=0usize;
     while let Some(task)=tasks.pop() {
@@ -4782,7 +4785,7 @@ fn prepared_float_initializer(
                     ScalarExpression::If {condition:_,then_branch,else_branch,..}=>{
                         let test=child(at,OccurrenceEdge::Condition)?;
                         if structure.checked_types.expressions.get(&test)!=Some(&ScalarType::Bool) {return None;}
-                        let (block,accepted)=select(at,test)?;
+                        let (block,accepted)=select(at,test,&locals)?;
                         let syntax=if accepted {then_branch} else {else_branch};
                         let block=structure.blocks.get(block.0)?;
                         let (tail,prefix)=block.items.split_last()?;
@@ -4892,10 +4895,10 @@ fn initialized_float_expression(
         let InitializationName::Storage(InitializationStorage::Lexical(local))=topology.identities.names.get(&at)?
             else {return None;};
         Some((local.block_span, local.declaration_span))
-    }, |at,test| {
+    }, |at,test,locals| {
         let ConditionalRegion::Value {condition,then_block,else_block,resume,..}=topology.conditionals.get(&at)? else {return None;};
         if *condition!=test || *resume!=at {return None;}
-        let accepted=evaluate_initializer_predicate(topology.initializer_predicates.get(&test)?,storage,true,Some(reads))?;
+        let accepted=evaluate_initializer_predicate_in_scope(topology.initializer_predicates.get(&test)?,storage,true,Some(reads),Some(locals))?;
         Some((if accepted {*then_block} else {*else_block},accepted))
     })
 }
@@ -5470,9 +5473,10 @@ fn try_symbolic_integer_initializer_call<'a, Observer: ActualIntegerObserver>(
 fn evaluate_initializer_logic(
     nodes: &[super::checker_directive::InitializerLogic], storage: &HashMap<ByteSpan, InitializerValue<'_>>,
     reads:Option<QualifiedStartupReads<'_,'_>>,
+    locals: Option<&StartupLexicalFloats>,
     mut evaluate_call: impl FnMut(&super::checker_directive::InitializerLogic,&[ObservedExactValue]) -> Option<bool>,
 ) -> Option<bool> {
-    walk_initializer_logic(nodes,storage,reads,(),|(),_| Ok(()),|(),call,arguments|
+    walk_initializer_logic(nodes,storage,reads,locals,(),|(),_| Ok(()),|(),call,arguments|
         evaluate_call(call,arguments).map(Some).ok_or(ProjectCheck::Unsupported))
         .ok().flatten()
 }
@@ -5481,6 +5485,7 @@ fn evaluate_initializer_logic(
 fn walk_initializer_logic<S:Copy>(
     nodes: &[super::checker_directive::InitializerLogic], storage: &HashMap<ByteSpan, InitializerValue<'_>>,
     reads:Option<QualifiedStartupReads<'_,'_>>,
+    locals:Option<&StartupLexicalFloats>,
     root:S,child:impl Fn(S,super::reference::OccurrenceEdge)->Result<S,ProjectCheck>,
     mut evaluate_call:impl FnMut(S,&super::checker_directive::InitializerLogic,&[ObservedExactValue])->Result<Option<bool>,ProjectCheck>,
 ) -> Result<Option<bool>,ProjectCheck> {
@@ -5502,7 +5507,7 @@ fn walk_initializer_logic<S:Copy>(
                     value=result;
                 }
                 Logic::HypotheticalCall {..} => work.push(Work::Arguments {call:index,at,next:0,base:values.len(),collect:false}),
-                Logic::Atom(atom) => value=evaluate_initializer_predicate(atom,storage,false,reads).ok_or(ProjectCheck::Unsupported)?,
+                Logic::Atom(atom) => value=evaluate_initializer_predicate_in_scope(atom,storage,false,reads,locals).ok_or(ProjectCheck::Unsupported)?,
                 Logic::And(left,right) | Logic::Or(left,right) => work.extend([
                     Work::Then(matches!(nodes[index],Logic::And(..)),*right,at),
                     Work::Visit(*left,child(at,Edge::BinaryLeft)?),
@@ -5551,7 +5556,7 @@ fn run_actual_initializer_logic(
 )->Result<(Option<bool>,bool),ProjectCheck> {
     use super::reference::{OccurrenceNode,OccurrenceParent};
     let mut called=false;
-    let result=walk_initializer_logic(nodes,storage,reads,root,|at,edge| {
+    let result=walk_initializer_logic(nodes,storage,reads,None,root,|at,edge| {
         let Some(OccurrenceNode::Expression(site))=topology.structure.edges.get(&(OccurrenceParent::Expression(at),edge))
             else { return Err(ProjectCheck::MissingRootOccurrences); };
         Ok(*site)
@@ -5665,11 +5670,23 @@ fn evaluate_initializer_predicate(
     #[cfg_attr(not(feature = "internal-checker"), allow(unused_variables))] allow_logic: bool,
     #[cfg(feature = "internal-checker")] reads:Option<QualifiedStartupReads<'_,'_>>,
 ) -> Option<bool> {
+    evaluate_initializer_predicate_in_scope(predicate,storage,allow_logic,
+        #[cfg(feature = "internal-checker")] reads,
+        #[cfg(feature = "internal-checker")] None)
+}
+
+fn evaluate_initializer_predicate_in_scope(
+    predicate: &InitializerPredicate,
+    storage: &HashMap<ByteSpan, InitializerValue<'_>>,
+    #[cfg_attr(not(feature = "internal-checker"), allow(unused_variables))] allow_logic: bool,
+    #[cfg(feature = "internal-checker")] reads:Option<QualifiedStartupReads<'_,'_>>,
+    #[cfg(feature = "internal-checker")] locals:Option<&StartupLexicalFloats>,
+) -> Option<bool> {
     match predicate {
         #[cfg(feature = "internal-checker")]
         InitializerPredicate::Logic(nodes) => {
             if !allow_logic { return None; }
-            evaluate_initializer_logic(nodes, storage, reads, |_,_| None)
+            evaluate_initializer_logic(nodes, storage, reads, locals, |_,_| None)
         }
         InitializerPredicate::Boolean(value) => Some(*value),
         #[cfg(feature = "internal-checker")]
@@ -5686,6 +5703,7 @@ fn evaluate_initializer_predicate(
             use super::checker_directive::InitializerFloatOperand as Operand;
             let atom = |operand: &Operand| match operand {
                 Operand::Literal(atom) => Some(*atom),
+                Operand::Lexical(local) => locals?.get(&(local.block_span,local.declaration_span)).copied(),
                 Operand::Qualified(slot)=>match reads?.observed(slot)? {
                     ObservedExactValue::F32(value)=>Some(ranked_float::Atom::Single(value.0)),
                     ObservedExactValue::F64(value)=>Some(ranked_float::Atom::Double(value)),
