@@ -1254,7 +1254,7 @@ pub(super) fn direct_array_return_construction(state: &EmitState<'_, '_>, bindin
         state.body_call_nodes.and_then(|nodes| nodes.binding_position(binding))
             == Some((returned.binding_position.0, returned.binding_position.1))
         && matches!(binding.receivers.as_slice(), [receiver]
-            if receiver.name_span == returned.owner.declaration_span
+            if receiver.name_span == returned.construction_owner.declaration_span
                 && returned.binding_position.2 == 0))
 }
 
@@ -3300,17 +3300,26 @@ pub(super) fn commit_return<'ctx>(
                 if matches!(&output.ty, ScalarType::RuntimeArray { element, .. } if element.as_ref() == &returned.element))
             || state.runtime_array_owners.get(name) != Some(&false)
         { return Err("direct array return changed its exact move".into()); }
-        let Some((backing, _)) = state.storage.get(name) else { return Err("direct array return lost its lexical backing".into()); };
-        let Some((declaration, LocalRuntimeExtent::Construction { length, signed: Some(domain) }, true)) =
-            state.local_runtime_extents.get(backing)
+        let Some((slot, _)) = state.storage.get(name) else { return Err("direct array return lost its lexical backing".into()); };
+        let Some((declaration, extent, true)) = state.local_runtime_extents.get(slot)
         else { return Err("direct array return lost its authenticated construction extent".into()); };
+        let EmitValue::Basic(BasicValueEnum::PointerValue(backing)) = result
+        else { return Err("direct array return lost its original address".into()); };
+        let (length, domain) = match *extent {
+            LocalRuntimeExtent::Construction { length, signed: Some(domain) }
+                if returned.owner == returned.construction_owner && slot == backing
+                && state.runtime_array_allocations.get(name) == Some(&true) => (length, domain),
+            LocalRuntimeExtent::MovedDescriptor { length, signed: Some(domain), .. }
+                if returned.owner != returned.construction_owner && memory::loaded_from_slot(*backing, *slot)
+                && state.runtime_array_allocations.get(name) == Some(&false) => (length, domain),
+            _ => return Err("direct array return changed its checked construction route".into()),
+        };
         if declaration != &returned.owner.declaration_span || !domain.matches_consumer(state.target_layout, &returned.element)
-            || !matches!(result, EmitValue::Basic(BasicValueEnum::PointerValue(value)) if value == backing)
         { return Err("direct array return changed its authentic backing".into()); }
         let pair = array_descriptor_type(context);
         let value = state.builder.build_insert_value(pair.get_undef(), *backing, 0, "direct_array_backing")
             .map_err(builder_error)?.into_struct_value();
-        let value = state.builder.build_insert_value(value, *length, 1, "direct_array_extent")
+        let value = state.builder.build_insert_value(value, length, 1, "direct_array_extent")
             .map_err(builder_error)?.into_struct_value();
         let frame = state.aggregate.as_mut().ok_or("missing direct array return frame")?;
         if frame.array_descriptor_result.replace(value).is_some() { return Err("duplicate direct array return".into()); }

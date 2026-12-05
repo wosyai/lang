@@ -129,6 +129,7 @@ pub(crate) struct EmittableProjectedReturn {
 #[derive(Clone, Debug)]
 pub(crate) struct ClosedDirectArrayReturn {
     pub(crate) owner: ReferenceBindingId,
+    pub(crate) construction_owner: ReferenceBindingId,
     pub(crate) output: usize,
     pub(crate) element: ScalarType,
     pub(crate) binding_position: (usize, usize, usize),
@@ -821,17 +822,37 @@ impl<'a> ProjectedExtents<'a> {
             output: 0, value_point, checked: false,
         } if value_point == read)
         { return None; }
+        // Walk only whole moves into fresh lexical owners. A rebind is not
+        // a definition of the allocation represented by this receipt.
+        let mut construction_owner = owner;
+        if !self.cfg.allocations.contains(owner) {
+            let mut seen = BTreeSet::new();
+            while !self.cfg.allocations.contains(construction_owner) {
+                if !seen.insert(construction_owner) { return None; }
+                let mut inputs = self.facts.direct_local_array_moves.values()
+                    .filter(|(_, _, destination)| destination == construction_owner);
+                let (occurrence, source, _) = inputs.next()?;
+                if inputs.next().is_some() || *self.facts.evaluations.get(occurrence)? >= read {
+                    return None;
+                }
+                construction_owner = source;
+            }
+            if self.cfg.points.iter().any(|point| matches!(&point.kind,
+                K::Assign { target, .. } if target.projections.is_empty()
+                    && (seen.contains(&target.binding) || &target.binding == construction_owner)))
+            { return None; }
+        }
         let mut storage = self.facts.definitions.iter().filter_map(|(&(block, item, position), definition)| {
             let BindingDefinition::Allocation { bind } = *definition else { return None; };
-            matches!(&self.cfg.points.get(bind.0)?.kind, K::Bind { binding } if binding == owner)
+            matches!(&self.cfg.points.get(bind.0)?.kind, K::Bind { binding } if binding == construction_owner)
                 .then_some(((block.0, item, position), bind))
         });
         let (binding_position, birth) = storage.next()?;
-        if storage.next().is_some() || birth >= read || !self.cfg.allocations.contains(owner)
+        if storage.next().is_some() || birth >= read
             || !self.facts.standard_projected_births.contains_key(&birth)
         { return None; }
-        Some(ClosedDirectArrayReturn { owner: owner.clone(), output: ordinal.0,
-            element: element.as_ref().clone(), binding_position, owned_formal: None })
+        Some(ClosedDirectArrayReturn { owner: owner.clone(), construction_owner: construction_owner.clone(),
+            output: ordinal.0, element: element.as_ref().clone(), binding_position, owned_formal: None })
     }
 
     pub(in crate::scalar) fn with_owning_record_input(
