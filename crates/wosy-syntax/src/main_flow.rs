@@ -164,14 +164,16 @@ mod verified_native_graph_tests {
         let source = SourceIdentity::new("test-project".into(), "test-package".into(),
             path.into(), blake3::hash(text.as_bytes()).to_hex().to_string());
         let fresh = crate::parse_with_snapshot(source.clone(), text.into(), &[]);
-        let roles = local_main_flow_role_stamp(&fresh.result().canonical_cst().root, text).unwrap();
+        assert!(fresh.result().is_valid(), "fixture does not belong to the existing grammar: {path}");
+        let roles = local_main_flow_role_stamp(&fresh.result().canonical_cst().root, text)
+            .unwrap_or_else(|| panic!("fixture is outside the original local graph role alphabet: {path}"));
         (source, roles)
     }
 
     #[test]
     fn native_graph_sources_bind_order_revision_roles_and_exact_spans() {
         let root = "%%start\nn = namespace local \"src/helper.w\";\n%%end";
-        let helper = "%%start\n%%end";
+        let helper = "%%start\n1;\n%%end";
         let (entry, entry_roles) = authored("src/main.w", root);
         let (module, module_roles) = authored("src/helper.w", helper);
         fn make<'a>(source: &'a SourceIdentity, text: &'a str, roles: [u8; 32]) -> SelectedNativeGraphModule<'a> {
