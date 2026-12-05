@@ -4698,9 +4698,13 @@ fn emit_checked_access_call<'ctx>(
     let parameters = ty.get_param_types();
     if ty.get_return_type().is_some() || parameters.len() != arguments.len()
         || !parameters.iter().zip(arguments).all(|(expected, value)| {
-            matches!((expected, value),
-                (BasicMetadataTypeEnum::IntType(expected), BasicMetadataValueEnum::IntValue(value))
-                    if *expected == value.get_type())
+            match (expected, value) {
+                (BasicMetadataTypeEnum::IntType(expected), BasicMetadataValueEnum::IntValue(value)) =>
+                    *expected == value.get_type(),
+                (BasicMetadataTypeEnum::PointerType(expected), BasicMetadataValueEnum::PointerValue(value)) =>
+                    *expected == value.get_type(),
+                _ => false,
+            }
         })
     {
         return Err("invalid release checked-access function ABI".to_owned());
