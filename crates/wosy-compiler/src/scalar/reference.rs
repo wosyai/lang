@@ -8785,6 +8785,11 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                         else { return None; };
                     tape.push(Step::Operand(ty.clone(),Operand::Storage(span)));
                 }
+                ScalarExpression::Member { .. } => {
+                    let slot=self.checked_qualified_initializer_slot(expression)?;
+                    if &slot.ty!=ty {return None;}
+                    tape.push(Step::Operand(ty.clone(),Operand::Qualified(slot)));
+                }
                 _ => tape.push(Step::Operand(ty.clone(),Operand::Literal(
                     super::checker_flow::concrete_integer_literal(expression)?.into_owned()))),
             }

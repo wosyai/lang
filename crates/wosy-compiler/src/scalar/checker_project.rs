@@ -2641,7 +2641,9 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                     } else if is_integer_type(ty) {
                         let tape=topology.structure.checker_initializer_integer_rhs.get(&rhs.expression)
                             .ok_or(ProjectCheck::Unsupported)?;
-                        evaluate_startup_integer_expression(tape,storage).ok_or(ProjectCheck::Unsupported)?
+                        evaluate_startup_integer_expression(tape,storage,
+                            Some(QualifiedStartupReads {aliases:&frame.completed_qualifiers,storage:projected_storage,live:Some(&assignment_live)}))
+                            .ok_or(ProjectCheck::Unsupported)?
                     } else {
                         return Err(ProjectCheck::Unsupported);
                     };
@@ -2697,7 +2699,9 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                     }
                     (ty,Some(InitializerValue::Integer {ty: actual_ty,..})) if is_integer_type(ty) && *actual_ty==ty => {
                         let tape=topology.structure.checker_initializer_integer_rhs.get(&rhs.expression).ok_or(ProjectCheck::Unsupported)?;
-                        let value=evaluate_startup_integer_expression(tape,storage).ok_or(ProjectCheck::Unsupported)?;
+                        let value=evaluate_startup_integer_expression(tape,storage,
+                            Some(QualifiedStartupReads {aliases:&frame.completed_qualifiers,storage:projected_storage,live:Some(&assignment_live)}))
+                            .ok_or(ProjectCheck::Unsupported)?;
                         if !super::typecheck::integer_literal_fits_type(&value,ty) { return Err(ProjectCheck::Unsupported); }
                         projected_storage.observe_scalar(identity,ty,&value);
                         InitializerValue::Integer {ty,value:Cow::Owned(value)}
@@ -5249,7 +5253,7 @@ fn exact_hypothetical_argument(
     use ranked_float::Atom;
     let value = match input {
         Argument::Boolean(_) => return None,
-        Argument::Integer(tape) => ObservedExactValue::Integer(ty.clone(), evaluate_startup_integer_expression(tape, storage)?),
+        Argument::Integer(tape) => ObservedExactValue::Integer(ty.clone(), evaluate_startup_integer_expression(tape, storage,reads)?),
         Argument::Float(Float::Literal(Atom::Single(bits))) =>
             ObservedExactValue::F32(super::checker_flow::projected_f32::ExactF32::checked_bits(*bits)?),
         Argument::Float(Float::Literal(Atom::Double(bits))) if f64::from_bits(*bits).is_finite() =>
@@ -5265,6 +5269,7 @@ fn exact_hypothetical_argument(
 #[cfg(feature = "internal-checker")]
 fn evaluate_startup_integer_expression(
     tape: &[super::checker_directive::StartupIntegerStep], storage: &HashMap<ByteSpan, InitializerValue<'_>>,
+    reads:Option<QualifiedStartupReads<'_,'_>>,
 ) -> Option<BigInt> {
     use super::checker_directive::{StartupIntegerOperand as Operand,StartupIntegerStep as Step};
     let mut values = Vec::new();
@@ -5275,6 +5280,11 @@ fn evaluate_startup_integer_expression(
                 let InitializerValue::Integer { ty: actual,value } = storage.get(span)? else { return None; };
                 if *actual != ty { return None; }
                 values.push(value.as_ref().clone());
+            }
+            Step::Operand(ty,Operand::Qualified(slot)) => {
+                let ObservedExactValue::Integer(actual,value)=reads?.observed(slot)? else {return None;};
+                if &actual!=ty {return None;}
+                values.push(value);
             }
             Step::Operation(ty,op) => {
                 let right=values.pop()?;

@@ -100,6 +100,7 @@ pub(super) enum InitializerIntegerOperand {
 pub(super) enum StartupIntegerOperand {
     Storage(ByteSpan),
     Literal(BigInt),
+    Qualified(QualifiedInitializerSlot),
 }
 
 #[cfg(feature = "internal-checker")]
