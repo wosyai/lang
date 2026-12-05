@@ -1258,9 +1258,7 @@ impl SqliteSourceState {
         max_authored_source_bytes: usize,
     ) -> Result<Option<PathBuf>> {
         let deadline = diagnostic_deadline(timeout)?;
-        let Some((source, ordinary, prepared)) = execution.into_selected_parts() else {
-            return Ok(None);
-        };
+        let (source, ordinary, prepared) = execution.into_selected_parts();
         let selection = source.selection();
         if Path::new(&selection.project) != self.project
             || ordinary.manifest.comptime.as_ref().is_some_and(|item| item.source_root != selection.root.0)

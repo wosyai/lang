@@ -58,8 +58,9 @@ pub(super) fn build(
     let pending = pending_builder_inputs(config, config_identity.into(), target, profile, artifact,
         artifact_profile, observations.to_vec(), blake3::hash(&partition).to_hex().to_string(), &ordinary_paths.output)?;
     let comparison = selected_source(root, target, profile, Some(&pending), false)
-        .map_err(|error| format!("cannot compare the selected incremental compiler input: {error}"))?;
-    publish_generation(root, target, profile, ordinary_paths, pending, Some(&partition), comparison, false, None)
+        .map_err(|error| format!("cannot compare the selected incremental compiler input: {error}"))?
+        .ok_or("incremental Build has no acknowledged source selection")?;
+    publish_generation(root, profile, ordinary_paths, pending, Some(&partition), comparison, false, None)
 }
 
 struct SelectedOrdinarySource {
@@ -127,7 +128,7 @@ pub(super) fn try_retained_partition(
             pending_builder_inputs(config, config_identity.into(), target, profile, artifact,
                 artifact_profile, manifest.source_observations.clone(), manifest.identity.llvm_input_identity.clone(), &paths.output)?
         };
-        if publish_generation(root, target, profile, paths, pending, None, Some(selected), true, None)? {
+        if publish_generation(root, profile, paths, pending, None, selected, true, None)? {
             return Ok(true);
         }
         // A live source edit can make the still-acknowledged cut stale.
@@ -264,14 +265,14 @@ pub(super) fn try_selected_comptime(
     }
     let (source, pending, partition, _runtime, compiler_partition) = result.into_builder_inputs();
     let selected = SelectedOrdinarySource { state, acknowledged: source, cut: None, verified: None };
-    publish_generation(root, target, profile, paths, pending, Some(&partition), Some(selected),
+    publish_generation(root, profile, paths, pending, Some(&partition), selected,
         false, Some(compiler_partition))
 }
 
 fn publish_generation(
-    root: &Path, target: &str, profile: &str, ordinary_paths: &BuilderInputPaths,
+    root: &Path, profile: &str, ordinary_paths: &BuilderInputPaths,
     mut pending: PendingBuilderInputs, partition: Option<&[u8]>,
-    mut comparison: Option<SelectedOrdinarySource>, warm: bool,
+    mut selected: SelectedOrdinarySource, warm: bool,
     comptime_partition: Option<wosy_cli::source_state::SelectedComptimePartitionReceipt>,
 ) -> Result<bool, String> {
     fs::create_dir_all(&ordinary_paths.output).map_err(|e| e.to_string())?;
@@ -281,38 +282,28 @@ fn publish_generation(
     let paths = BuilderInputPaths::new(stage.output_dir());
     pending.manifest.executable = paths.output.join("main");
     let selected_comptime = pending.manifest.comptime.is_some();
-    if comparison.is_none() {
-        if selected_comptime { return Err("selected comptime no longer has publication authority".into()); }
-        if warm { return Ok(false); }
+    if !selected.state.revalidate_ordinary_build_inputs(
+        &selected.acknowledged, profile, &pending, Duration::from_secs(120),
+    ).map_err(|error| error.to_string())? {
+        return if warm && !selected_comptime { Ok(false) }
+            else { Err("workspace changed before incremental build".into()) };
     }
-    if let Some(selected) = comparison.as_mut() {
-        if !selected.state.revalidate_ordinary_build_inputs(&selected.acknowledged, profile, &pending, Duration::from_secs(120)).unwrap_or(false) {
-            return if warm && !selected_comptime { Ok(false) }
-                else { Err("workspace changed before incremental build".into()) };
-        }
-        if warm {
-            eprintln!("incremental build reused compiler LLVM for {}", selected.acknowledged.selection().root.hex());
-        }
+    if warm {
+        eprintln!("incremental build reused compiler LLVM for {}", selected.acknowledged.selection().root.hex());
     }
     let verified = if selected_comptime {
         comptime_partition.as_ref().map(|partition| partition.verified())
     } else {
-        comparison.as_ref().and_then(|selected| selected.verified.as_ref())
-    };
-    let source = comparison.as_ref().map(|selected| selected.acknowledged.clone());
-    let execution = ExecutedOrdinaryGeneration::execute(root, stage, pending, partition, profile, source, verified)?;
+        selected.verified.as_ref()
+    }.ok_or("incremental Build has no verified compiler projection")?;
+    let execution = ExecutedOrdinaryGeneration::execute(
+        root, stage, pending, partition, profile, selected.acknowledged, verified,
+    )?;
     let builder_elapsed = execution.builder_elapsed();
-    match comparison {
-        Some(SelectedOrdinarySource { mut state, .. }) => {
-            if state.publish_ordinary_build_generation(profile, execution,
-                Duration::from_secs(120), usize::MAX).map_err(|e| e.to_string())?.is_none() {
-                return Err("workspace changed during incremental build".into());
-            }
-        }
-        None => {
-            execution.publish_without_selection(|manifest|
-                validate_current_generation(root, target, profile, manifest))?;
-        }
+    if selected.state.publish_ordinary_build_generation(profile, execution,
+        Duration::from_secs(120), usize::MAX).map_err(|e| e.to_string())?.is_none()
+    {
+        return Err("workspace changed during incremental build".into());
     }
     if let Some(partition) = comptime_partition {
         eprintln!("incremental build {} compiler LLVM after {} current comptime (LLVM {} us; evaluator tools {} us; final builder {} us)",
@@ -323,14 +314,6 @@ fn publish_generation(
     Ok(true)
 }
 
-pub(super) fn validate_current_generation(root: &Path, target: &str, profile: &str, manifest: &wosy_project::ArtifactManifest) -> Result<(), String> {
-    let (current, document) = ProjectConfiguration::load_with_manifest(root)?;
-    let identity = project_configuration_identity(document.raw().as_bytes(), &current)?;
-    let (_, artifact, artifact_profile, _) = current.artifact_profile(target, profile)?;
-    validate_run_observation(root, manifest, &current, &identity, target, profile, artifact, artifact_profile)?;
-    Ok(())
-}
-
 fn selected_source(
     root: &Path, target: &str, profile: &str, pending: Option<&PendingBuilderInputs>, refresh: bool,
 ) -> Result<Option<SelectedOrdinarySource>, Box<dyn std::error::Error + Send + Sync>> {
@@ -338,7 +321,10 @@ fn selected_source(
     runtime.enable_time();
     if pending.is_some() { runtime.enable_io(); }
     let session = runtime.build()?;
-    let Some(custody) = SourceStoreCustody::try_acquire(root)? else { return Ok(None); };
+    let Some(custody) = SourceStoreCustody::try_acquire(root)? else {
+        if pending.is_some() { return Err("incremental source store is busy".into()); }
+        return Ok(None);
+    };
     session.block_on(async {
         let source_started = Instant::now();
         let mut state = SqliteSourceState::open(root, ClientSourceLimits { nodes: usize::MAX, encoded_bytes: usize::MAX })?;

@@ -1,14 +1,14 @@
 //! Custody over one actual ordinary builder run, not an immutable tool image.
 use crate::source_state::AcknowledgedSourceGeneration;
 use super::{invoke_configured_builder, BuilderInputPaths, PendingBuilderInputs};
-use std::{fs, path::{Path, PathBuf}, time::{Duration, Instant}};
+use std::{fs, path::Path, time::{Duration, Instant}};
 use wosy_project::{PreparedArtifactGeneration, StagedArtifactGeneration};
 
 /// Owns one successful builder invocation and its still-unpublished output.
 /// No constructor accepts a caller-supplied exit status or previous binary.
 /// This is not an attestation of the builder's transitive inputs or behavior.
 pub struct ExecutedOrdinaryGeneration {
-    source: Option<AcknowledgedSourceGeneration>,
+    source: AcknowledgedSourceGeneration,
     inputs: PendingBuilderInputs,
     prepared: PreparedArtifactGeneration,
     builder_elapsed: Duration,
@@ -17,16 +17,13 @@ pub struct ExecutedOrdinaryGeneration {
 impl ExecutedOrdinaryGeneration {
     pub fn execute(
         project: &Path, mut stage: StagedArtifactGeneration, mut inputs: PendingBuilderInputs,
-        partition: Option<&[u8]>, profile: &str, source: Option<AcknowledgedSourceGeneration>,
-        verified: Option<&VerifiedCompilerPartition>,
+        partition: Option<&[u8]>, profile: &str, source: AcknowledgedSourceGeneration,
+        verified: &VerifiedCompilerPartition,
     ) -> Result<Self, String> {
         if inputs.manifest.committed_builder_output.is_some() {
             return Err("ordinary builder observation must come from this execution".into());
         }
-        if source.is_none() && (inputs.manifest.comptime.is_some() || verified.is_some()) {
-            return Err("unselected ordinary build cannot publish a selected compiler receipt".into());
-        }
-        if source.as_ref().is_some_and(|source| Path::new(&source.selection().project) != project) {
+        if Path::new(&source.selection().project) != project {
             return Err("ordinary builder source does not belong to this workspace".into());
         }
         if !stage.is_workspace_subdirectory(project).map_err(|error| error.to_string())? {
@@ -34,22 +31,19 @@ impl ExecutedOrdinaryGeneration {
         }
         let identity = &inputs.manifest.identity;
         let supplied_digest;
-        let (partition, digest) = match (partition, verified) {
-            (Some(bytes), _) => {
+        let (partition, digest) = match partition {
+            Some(bytes) => {
                 supplied_digest = blake3::hash(bytes).to_hex();
                 (bytes, supplied_digest.as_str())
             }
-            (None, Some(receipt)) => (receipt.retained.as_deref()
-                .ok_or("verified receipt does not own retained LLVM bytes")?, receipt.digest.as_str()),
-            (None, None) => return Err("ordinary builder requires materialized LLVM".into()),
+            None => (verified.retained.as_deref().ok_or("verified receipt does not own retained LLVM bytes")?,
+                verified.digest.as_str()),
         };
         if digest != identity.llvm_input_identity {
             return Err("ordinary builder partition differs from its selected LLVM identity".into());
         }
-        if let Some(source) = source.as_ref() {
-            if !verified.is_some_and(|verified| verified.matches(source, profile, digest)) {
-                return Err("ordinary builder input differs from its verified compiler projection".into());
-            }
+        if !verified.matches(&source, profile, digest) {
+            return Err("ordinary builder input differs from its verified compiler projection".into());
         }
         let paths = BuilderInputPaths::new(stage.output_dir());
         if inputs.manifest.executable != paths.output.join("main") {
@@ -64,7 +58,7 @@ impl ExecutedOrdinaryGeneration {
         stage.finish_owned_builder_inputs().map_err(|error| error.to_string())?;
         let mut output = stage.capture_output().map_err(|error| error.to_string())?;
         inputs.manifest.committed_builder_output = Some(output.committed_observation().map_err(|error| error.to_string())?);
-        if let Some(key) = verified.and_then(|verified| verified.key.as_ref()) {
+        if let Some(key) = verified.key.as_ref() {
             // Only retained compiler LLVM; never emit a tool or binary
             // cache receipt from an ordinary, unsealed tool environment.
             let _ = stage.record_compiler_partition(key, &identity.llvm_input_identity);
@@ -75,24 +69,10 @@ impl ExecutedOrdinaryGeneration {
 
     pub fn builder_elapsed(&self) -> Duration { self.builder_elapsed }
 
-    /// Only the ordinary no-comparison fallback uses this path. It validates
-    /// the live manifest, without claiming an acknowledged generation.
-    pub fn publish_without_selection(
-        self, validate_current: impl FnOnce(&wosy_project::ArtifactManifest) -> Result<(), String>,
-    ) -> Result<PathBuf, String> {
-        if self.source.is_some() {
-            return Err("selected builder output requires its source-generation reservation".into());
-        }
-        // Reobserve the workspace against the exact typed builder input,
-        // not against a second read of an unpublished scratch pathname.
-        validate_current(&self.inputs.manifest)?;
-        self.prepared.publish().map_err(|error| error.to_string())
-    }
-
     pub(crate) fn into_selected_parts(self)
-        -> Option<(AcknowledgedSourceGeneration, PendingBuilderInputs, PreparedArtifactGeneration)>
+        -> (AcknowledgedSourceGeneration, PendingBuilderInputs, PreparedArtifactGeneration)
     {
-        Some((self.source?, self.inputs, self.prepared))
+        (self.source, self.inputs, self.prepared)
     }
 }
 
