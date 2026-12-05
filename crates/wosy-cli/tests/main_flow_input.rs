@@ -1145,7 +1145,21 @@ fn durable_common_semantic_snapshot_requires_two_exact_owned_projections_and_reo
     let root = &scratch.0;
     fs::write(root.join("main.w"), "%%start\nlib = namespace app \"library.w\";\ni32 selected = lib.value;\n%%end\n").unwrap();
     fs::write(root.join("library.w"), "%%start\ni32 value = 7;\n%%end\n").unwrap();
-    let path = root.join("snapshots");
+    let cli = |verb: &str, name: Option<&str>| {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_wosy"));
+        command.current_dir(root).args(["cache",verb]);
+        if let Some(name) = name { command.arg(name); }
+        command.output().unwrap()
+    };
+    let empty = cli("list",None);
+    assert!(empty.status.success() && empty.stdout.is_empty());
+    assert!(!root.join(".wosy").exists(),"read-only cache list must not initialize a fresh project");
+    let path = root.join(".wosy/incremental-daemon");
+    fs::create_dir_all(&path).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let limits = BaseCstAdmissionLimits { records: usize::MAX, record_bytes: usize::MAX,
         graph_edges: usize::MAX, expanded_record_bytes: usize::MAX, cst_occurrences: usize::MAX,
         cst_depth: usize::MAX, authored_bytes: usize::MAX };
@@ -1200,12 +1214,6 @@ fn durable_common_semantic_snapshot_requires_two_exact_owned_projections_and_reo
         assert!(store.reflect_semantic_pin(&wrong).await.is_err());
         assert_eq!(store.reflect_semantic_pin(&pin).await.unwrap(), SemanticPinReflection::Durable);
         assert_eq!(store.reflect_semantic_pin(&pin).await.unwrap(), SemanticPinReflection::Durable);
-        let cli = |verb: &str, name: Option<&str>| {
-            let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_wosy"));
-            command.current_dir(root).args(["cache",verb]);
-            if let Some(name) = name { command.arg(name); }
-            command.output().unwrap()
-        };
         let db = root.join(".wosy/client.sqlite");
         let before = fs::read(&db).unwrap();
         let listed = cli("list",None);
@@ -1267,6 +1275,13 @@ fn durable_common_semantic_snapshot_requires_two_exact_owned_projections_and_reo
         assert_ne!(changed_root, old);
         assert_eq!(restarted_calls.load(Ordering::Relaxed), 1);
         drop(changed);
+        fs::write(root.join("library.w"), "%%start\ni32 value = 9;\n%%end\n").unwrap();
+        select(&mut client, &historical).await;
+        assert_eq!(client.acknowledged_build_source("app").unwrap().unwrap().root, new.root);
+        let active = ready(client.prepare_selected_embedded_main_flow(&restarted, "app", "dev",
+            Instant::from_std(deadline()), usize::MAX, None).await.unwrap());
+        assert_eq!(active.persist_semantic_snapshot(&mut client, &restarted, limits,
+            usize::MAX, false, Instant::from_std(deadline()), usize::MAX).await.unwrap(), Some(newer));
         drop(restarted);
         drop(restarted_worker);
         assert_eq!(historical.read_semantic_snapshot(old).unwrap().unwrap().root, old);
@@ -1276,11 +1291,6 @@ fn durable_common_semantic_snapshot_requires_two_exact_owned_projections_and_reo
         assert_eq!(historical.read_semantic_snapshot(newer).unwrap().unwrap().root, newer);
         fs::write(&cas, &report).unwrap();
         assert_eq!(historical.read_semantic_snapshot(old).unwrap().unwrap().root, old);
-        // Re-establish the actual current source while retaining the old
-        // revision only through its semantic pin.
-        fs::write(root.join("library.w"), "%%start\ni32 value = 9;\n%%end\n").unwrap();
-        select(&mut client, &historical).await;
-        assert_eq!(client.acknowledged_build_source("app").unwrap().unwrap().root, new.root);
         assert!(client.retire_unreferenced_local_source(&[]).unwrap().retained_roots >= 2);
         assert_eq!(historical.evict_inactive_owned_semantic_snapshot(&new, selected.root, old).await.unwrap(), None);
         drop(client);
@@ -1296,6 +1306,19 @@ fn durable_common_semantic_snapshot_requires_two_exact_owned_projections_and_reo
         assert!(historical.read_semantic_snapshot(old).unwrap().is_none());
         assert!(historical.read_semantic_snapshot(newer).unwrap().is_some());
         Arc::into_inner(historical).unwrap().close().await.unwrap();
+        let pinned = cli("pin",Some("from-cli"));
+        assert!(pinned.status.success(),"{}",String::from_utf8_lossy(&pinned.stderr));
+        let listed = cli("list",None);
+        assert!(listed.status.success(),"{}",String::from_utf8_lossy(&listed.stderr));
+        assert_eq!(String::from_utf8(listed.stdout).unwrap(),
+            format!("named from-cli app dev {}\n",newer.identity().hex()));
+        let unpinned = cli("unpin",Some("from-cli"));
+        assert!(unpinned.status.success(),"{}",String::from_utf8_lossy(&unpinned.stderr));
+        let listed = cli("list",None);
+        assert!(listed.status.success() && listed.stdout.is_empty());
+        fs::write(root.join("library.w"), "%%start\ni32 value = 99;\n%%end\n").unwrap();
+        let stale = cli("pin",Some("obsolete"));
+        assert!(!stale.status.success() && String::from_utf8_lossy(&stale.stderr).contains("no active semantic SnapshotRoot"));
         assert!(!root.join(".wosy/artifacts").exists());
     });
 }
